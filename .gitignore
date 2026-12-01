@@ -1,0 +1,5 @@
+.tmp/
+.agents/worktrees/
+__pycache__/
+.pytest_cache/
+.venv/

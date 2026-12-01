@@ -1,0 +1,45 @@
+name: Governance
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+    branches: ['main']
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    name: governance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 检查协作底座
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          actual_sha=$(git rev-parse HEAD)
+          if [[ "$actual_sha" != "$HEAD_SHA" ]]; then
+            printf '检出的提交 %s 与预期 %s 不符\n' "$actual_sha" "$HEAD_SHA" >&2
+            exit 1
+          fi
+
+          if [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            BASE_SHA=$(git hash-object -w -t tree --stdin </dev/null)
+          elif [[ "$EVENT_NAME" == pull_request ]]; then
+            BASE_SHA=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          fi
+
+          bash scripts/check-governance.sh "$BASE_SHA" "$HEAD_SHA"
+          printf '### 协作底座检查\n\n- 提交 `%s`\n- 文档入口和差异空白检查通过\n' "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
