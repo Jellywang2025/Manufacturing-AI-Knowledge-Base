@@ -28,6 +28,7 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_COLUMNS = 256
 _TRACE_COLUMNS = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 _DOC_COLUMNS = ("doc_no", "单号", "编号")
+_CUSTOMER_COLUMNS = frozenset({"customer_no", "客户编号", "客户单号"})
 _WRITE_LOCKS = tuple(Lock() for _ in range(32))
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
@@ -118,7 +119,7 @@ def _xlsx_grids(content: bytes, sheet_name: str | None) -> list[RawGrid]:
         book.close()
 
 
-def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -> RawGrid:
+def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -> list[RawGrid]:
     try:
         if PurePath(filename).suffix.lower() == ".csv":
             if sheet_name:
@@ -135,22 +136,7 @@ def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -
         raise ValueError("无法读取文件，请检查 XLSX 是否完整，或将 CSV 保存为 UTF-8") from None
     if not grids:
         raise ValueError("文件中没有可用的列名")
-
-    combined: dict[str, str] = {}
-    for columns, _ in grids:
-        for column in columns:
-            combined.setdefault(column.casefold(), column)
-    columns = _columns(list(combined.values()))
-    positions = {column.casefold(): idx for idx, column in enumerate(columns)}
-    results: list[tuple[object, ...]] = []
-    for source_columns, rows in grids:
-        indexes = [positions[column.casefold()] for column in source_columns]
-        for row in rows:
-            aligned: list[object] = [None] * len(columns)
-            for idx, value in zip(indexes, row, strict=True):
-                aligned[idx] = value
-            results.append(tuple(aligned))
-    return columns, results
+    return grids
 
 
 def _source_value(value: object) -> str | None:
@@ -164,30 +150,46 @@ def _source_value(value: object) -> str | None:
 
 
 def normalize_rows(
-    columns: list[str],
-    rows: list[tuple[object, ...]],
+    grids: list[RawGrid],
     doc_no_column: str | None,
-) -> list[NormalizedRow]:
-    if len(rows) > MAX_ROWS:
+    *,
+    excel: bool = False,
+) -> tuple[list[str], list[NormalizedRow]]:
+    if sum(len(rows) for _, rows in grids) > MAX_ROWS:
         raise ValueError("单批最多处理 100,000 行，请分批落仓")
-    labels = _columns(columns)
-    by_name = {column.casefold(): idx for idx, column in enumerate(labels)}
-    if doc_no_column:
-        index = by_name.get(doc_no_column.casefold())
-        if index is None:
-            raise ValueError("在数据中找不到所选的单号列")
-        candidates = [index]
-    else:
-        candidates = [idx for name, idx in by_name.items() if name.endswith(("_no", *_DOC_COLUMNS))]
+    grids = [(_columns(columns), rows) for columns, rows in grids]
+    combined: dict[str, str] = {}
+    for columns, _ in grids:
+        for column in columns:
+            combined.setdefault(column.casefold(), column)
+    columns = _columns(list(combined.values()))
+    positions = {column.casefold(): idx for idx, column in enumerate(columns)}
+    explicit_key = doc_no_column.casefold() if doc_no_column else None
+    if explicit_key is not None and explicit_key not in positions:
+        raise ValueError("在数据中找不到所选的单号列")
 
     normalized: list[NormalizedRow] = []
-    for line, row in enumerate(rows, start=1):
-        values = tuple(_source_value(value) for value in row)
-        doc_no = next(
-            (value for idx in candidates if (value := values[idx]) and value.strip()), None
-        )
-        normalized.append((values, doc_no or f"row:{line}"))
-    return normalized
+    for source_columns, rows in grids:
+        names = [column.casefold() for column in source_columns]
+        indexes = [positions[name] for name in names]
+        if explicit_key is not None:
+            keys = [explicit_key]
+        else:
+            keys = [name for name in names if name.endswith(("_no", *_DOC_COLUMNS))]
+            if excel:
+                # 单号按本表列序确定，且客户外键不能抢占单据主键。
+                keys.sort(key=lambda name: name in _CUSTOMER_COLUMNS)
+                keys = keys[:1]
+        candidates = [positions[name] for name in keys]
+        for row in rows:
+            values: list[str | None] = [None] * len(columns)
+            for idx, cell in zip(indexes, row, strict=True):
+                values[idx] = _source_value(cell)
+            doc_no = next(
+                (value for idx in candidates if (value := values[idx]) and value.strip()), None
+            )
+            normalized.append((tuple(values), doc_no or f"row:{len(normalized) + 1}"))
+    return columns, normalized
 
 
 def _quote(name: str) -> str:
@@ -231,12 +233,13 @@ def land_batch(
     warehouse: DuckDBManager,
     storage: StorageProvider,
     batch: IngestionBatch,
-    grid: RawGrid,
+    grids: list[RawGrid],
     doc_no_column: str | None,
     archive: Archive | None = None,
 ) -> IngestionBatch:
-    columns = _columns(grid[0])
-    rows = normalize_rows(columns, grid[1], doc_no_column)
+    columns, rows = normalize_rows(
+        grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
+    )
     batch.status = "processing"
     db.add(batch)
     # 首先登记批次，进程中断后仍可按批次定位已生成的归档或原始行。

@@ -74,7 +74,7 @@ def _land(
     db: Database,
     context: PermissionContext,
     batch: IngestionBatch,
-    rows: RawGrid,
+    grids: list[RawGrid],
     doc_no_column: str | None,
     archive: Archive | None = None,
 ) -> BatchView:
@@ -85,7 +85,7 @@ def _land(
             request.app.state.duckdb_manager,
             request.app.state.storage_provider,
             batch,
-            rows,
+            grids,
             doc_no_column,
             archive,
         )
@@ -114,7 +114,7 @@ def upload_file(
         raise HTTPException(413, "上传文件不得超过 25 MB，请拆分后再上传")
     try:
         target = target_table(target_table_name.strip())
-        rows = parse_upload(filename, content, sheet_name)
+        grids = parse_upload(filename, content, sheet_name)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     archive = Archive(filename, content)
@@ -125,7 +125,7 @@ def upload_file(
         filename=filename,
         sheet_name=sheet_name,
     )
-    return _land(request, db, context, batch, rows, doc_no_column, archive)
+    return _land(request, db, context, batch, grids, doc_no_column, archive)
 
 
 @router.get("/batches")
@@ -241,4 +241,4 @@ def sync_datasource(
         source_system=datasource.source_system,
         target_table=target,
     )
-    return _land(request, db, context, batch, grid, payload.doc_no_column)
+    return _land(request, db, context, batch, [grid], payload.doc_no_column)

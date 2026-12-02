@@ -1,9 +1,12 @@
 import sqlite3
+from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from app.infra.duckdb_manager import DuckDBManager
 from app.modules.ingestion.connectors_db import (
     SourceInputError,
     connection_url,
@@ -15,10 +18,15 @@ from tests.test_ingestion_raw_contract import (
     BATCHES,
     CDE_LIST,
     DATASOURCES,
+    FIXTURE_DIR,
     SOURCE_SYSTEM,
+    UPLOADS,
+    XLSX_MIME,
     OpenClient,
     csv_orders,
+    tabular_records,
     upload,
+    xlsx_grids,
 )
 from tests.test_system_contract import (
     EMPLOYEE_PASSWORD,
@@ -81,9 +89,24 @@ def test_readonly_query_accepts_cte_columns_and_common_functions(tmp_path: Path)
 
 
 def test_upload_preserves_whitespace_and_missing_keys_have_distinct_trace_ids() -> None:
-    columns, rows = parse_upload("orders.csv", b"order_no,amount\n, -5 \n,0\n0007,42\n")
-    normalized = normalize_rows(columns, rows, "order_no")
+    grids = parse_upload("orders.csv", b"order_no,amount\n, -5 \n,0\n0007,42\n")
+    _, normalized = normalize_rows(grids, "order_no")
     assert normalized == [(("", " -5 "), "row:1"), (("", "0"), "row:2"), (("0007", "42"), "0007")]
+
+
+def test_excel_primary_column_outranks_customer_reference_and_keeps_missing_key_visible() -> None:
+    grids = [
+        (
+            ["customer_no", "shipment_no", "sales_order_no"],
+            [
+                ("C-01", "SH-01", "0007"),
+                ("C-02", None, "0012"),
+            ],
+        ),
+        (["customer_no", "sales_order_no", "shipment_no"], [("C-03", "0020", "SH-03")]),
+    ]
+    _, rows = normalize_rows(grids, None, excel=True)
+    assert [doc_no for _, doc_no in rows] == ["SH-01", "row:2", "0020"]
 
 
 @pytest.mark.parametrize(
@@ -92,6 +115,68 @@ def test_upload_preserves_whitespace_and_missing_keys_have_distinct_trace_ids() 
 def test_upload_rejects_reserved_invalid_and_case_duplicate_columns(header: str) -> None:
     with pytest.raises(ValueError):
         parse_upload("orders.csv", f"{header}\n1\n".encode())
+
+
+@pytest.mark.parametrize("doc_no_column", [None, "customer_no"], ids=["automatic", "explicit"])
+def test_whole_otc_workbook_preserves_each_sheets_document_trace(
+    open_client: OpenClient, isolated_env: dict[str, str], doc_no_column: str | None
+) -> None:
+    fixture = FIXTURE_DIR / "otc-workbook.xlsx"
+    content = fixture.read_bytes()
+    data = {"source_system": SOURCE_SYSTEM, "target_table": "raw_otc_whole_book"}
+    if doc_no_column is not None:
+        data["doc_no_column"] = doc_no_column
+    with open_client() as client:
+        token = admin_token(client, isolated_env)
+        workspace = create_workspace(client, token, "factory-a", "工厂 A")["id"]
+        started = datetime.now(UTC).replace(tzinfo=None)
+        response = client.post(
+            UPLOADS,
+            headers=headers(token, workspace),
+            data=data,
+            files={"file": (fixture.name, content, XLSX_MIME)},
+        )
+        finished = datetime.now(UTC).replace(tzinfo=None)
+        assert response.status_code == 201
+        batch = response.json()
+        assert batch["row_count"] == 29
+
+    document_columns = {
+        "customers": "customer_no",
+        "contracts": "contract_no",
+        "opportunities": "opportunity_no",
+        "sales_orders": "sales_order_no",
+        "work_orders": "work_order_no",
+        "production_allocations": "allocation_no",
+        "shipments": "shipment_no",
+        "invoices": "invoice_no",
+        "payments": "payment_no",
+    }
+    columns = tuple(document_columns.values())
+    sheets = xlsx_grids(content)
+    assert set(sheets) == set(document_columns)
+    expected = Counter()
+    line = 0
+    for sheet, grid in sheets.items():
+        document_key = document_columns[sheet]
+        for row in tabular_records(grid):
+            line += 1
+            assert row[document_key], (sheet, line)
+            trace = row.get(doc_no_column or document_key) or f"row:{line}"
+            expected[(*[row.get(column) or None for column in columns], trace)] += 1
+
+    warehouse = DuckDBManager(isolated_env["DUCKDB_DATA_DIR"])
+    with warehouse.connect(workspace, read_only=True) as raw:
+        records = raw.execute(
+            f"SELECT {', '.join(columns)}, raw_doc_no, source_system, ingest_batch_id, ingested_at "
+            "FROM raw_otc_whole_book"
+        ).fetchall()
+
+    assert line == len(records) == 29
+    assert Counter(row[:-3] for row in records) == expected
+    assert {(row[-3], row[-2]) for row in records} == {(SOURCE_SYSTEM, batch["batch_id"])}
+    [ingested_at] = {row[-1] for row in records}
+    assert started <= ingested_at <= finished
 
 
 def test_postgres_connection_address_extracts_credentials_and_rejects_startup_options() -> None:
