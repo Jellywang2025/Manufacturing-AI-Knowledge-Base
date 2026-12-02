@@ -85,7 +85,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         {current.key === 'details' && <ResourceState state={{
           value: run ?? (canReadQuality ? latest.value : null),
           error: run ? undefined : latest.error,
-        }}>{(value) => <Inspection run={value} />}</ResourceState>}
+        }}>{(value) => <Inspection key={value?.id} run={value} />}</ResourceState>}
         {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
           runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
         {current.key === 'gaps' && <GapLedger api={api} transfer={transfer} ledger={gapList}

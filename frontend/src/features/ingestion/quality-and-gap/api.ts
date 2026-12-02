@@ -56,5 +56,5 @@ export async function download(transfer: IngestionTransfer, path: string, name: 
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

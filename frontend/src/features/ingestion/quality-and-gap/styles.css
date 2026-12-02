@@ -65,6 +65,7 @@
 .quality-issue-table td { vertical-align: top; }
 .quality-doc { color: var(--text-primary); }
 .quality-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.quality-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
 .quality-actions + :is(.muted, .quality-questions, .quality-gap-list) { margin-top: 12px; }
 .quality-question, .quality-gap-item {
   display: grid;
@@ -109,6 +110,14 @@
 .quality-delete { color: #991B1B; }
 .quality-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .quality-break { overflow-wrap: anywhere; }
+.quality-copy-buffer {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 
 @media (width < 1180px) {
   .quality-dimensions { grid-template-columns: repeat(2, minmax(0, 1fr)); }

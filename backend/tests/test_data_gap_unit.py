@@ -5,6 +5,7 @@ from tests.test_data_gap_contract import (
     GAPS,
     RECEIPT,
     create_gap,
+    gap_payload,
     raw_objects,
     read_gap,
 )
@@ -18,6 +19,16 @@ from tests.test_ingestion_raw_contract import workspace_client as ingestion_work
 from tests.test_system_contract import ObjectId, assert_status
 
 workspace_client = ingestion_workspace_client
+
+
+def test_gap_rejects_invisible_null_character_before_persisting(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+) -> None:
+    client, _, auth = workspace_client
+    payload = gap_payload("custom")
+    payload["title"] = "订单\x00复核"
+    assert_status(client.post(GAPS, headers=auth, json=payload), 422)
+    assert client.get(GAPS, headers=auth).json() == []
 
 
 def test_invalid_supplement_does_not_archive_file_or_publish_count(

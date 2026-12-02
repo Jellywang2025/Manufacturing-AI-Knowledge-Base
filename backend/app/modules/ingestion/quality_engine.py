@@ -64,6 +64,8 @@ class Findings:
         issue_type, summary = failure
         self.failures[dimension] += 1
         doc_no = text_value(row.get("raw_doc_no")) or text_value(row.get(PRIMARY_KEYS[table]))
+        # 原始文件保持原样，单据定位文本兼容 PostgreSQL。
+        doc_no = doc_no.replace("\x00", "�")
         self.issues.append(
             IssueDetail(
                 dimension=dimension,

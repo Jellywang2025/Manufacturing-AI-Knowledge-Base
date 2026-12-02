@@ -56,16 +56,33 @@ function ReconciliationQuestion({ item, api, canConfirm }: {
   </form>;
 }
 
-function copyQuestions(items: Reconciliation[]) {
-  if (!navigator.clipboard) throw new ApiError(400, '浏览器无法访问剪贴板，可导出核对单。');
+async function copyQuestions(items: Reconciliation[]) {
   const text = items.map((item) => [
     `${tableName(item.table_name)} · ${item.raw_doc_no}`,
     item.question,
     ...item.options.map((option, index) => `${index + 1}. ${option}`),
   ].join('\n')).join('\n\n');
-  return navigator.clipboard.writeText(text).catch(() => {
+  if (navigator.clipboard) {
+    const copied = await navigator.clipboard.writeText(text).then(() => true, () => false);
+    if (copied) return;
+  }
+  // 企业内网通过 HTTP 访问时，使用当前点击事件中的文本选区复制。
+  const active = document.activeElement;
+  const buffer = document.createElement('textarea');
+  buffer.className = 'quality-copy-buffer';
+  buffer.tabIndex = -1;
+  buffer.readOnly = true;
+  buffer.value = text;
+  document.body.append(buffer);
+  try {
+    buffer.select();
+    if (!document.execCommand('copy')) throw new Error();
+  } catch {
     throw new ApiError(400, '未能复制到剪贴板，可导出核对单。');
-  });
+  } finally {
+    buffer.remove();
+    if (active instanceof HTMLElement) active.focus({ preventScroll: true });
+  }
 }
 
 export function ReconciliationPanel({ api, transfer, runId, canRead, canConfirm, canExport }: {

@@ -152,9 +152,10 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
         () => api(gaps, { method: 'POST', body: values }), '已登记数据缺口',
       )} />}
     {dialog?.kind === 'edit' && <GapEditor current={dialog.item} onClose={() => setDialog(undefined)}
-      pending={action.pending} error={error} onSave={({ gap_type, ...changes }) => {
-        void gap_type;
-        mutate(() => api(`${gaps}/${dialog.item.id}`, { method: 'PATCH', body: changes }), '数据缺口已更新');
+      pending={action.pending} error={error} onSave={({ title, affected_scope, degradation_strategy, owner_name, status }) => {
+        mutate(() => api(`${gaps}/${dialog.item.id}`, {
+          method: 'PATCH', body: { title, affected_scope, degradation_strategy, owner_name, status },
+        }), '数据缺口已更新');
       }} />}
     {dialog?.kind === 'upload' && <SupplementUpload item={dialog.item} pending={action.pending}
       onClose={() => setDialog(undefined)} error={error} onUpload={(form) => mutate(

@@ -21,18 +21,21 @@ const question: Reconciliation = {
   status: 'PENDING', selected_option: null, business_note: null,
 };
 
-function summary(id: number, supplemented: boolean): QualityRun {
+function summary(id: number, supplemented: boolean, issueCount: number): QualityRun {
   const pass_rate = supplemented ? 100 : 75;
   return {
     id, workspace_id: 1, alignment_rate: pass_rate, overall_score: pass_rate,
-    created_at: '2026-05-17T00:00:00Z', issues: supplemented ? [] : [issue],
+    created_at: '2026-05-17T00:00:00Z',
+    issues: supplemented ? [] : Array.from({ length: issueCount }, (_, index) => ({
+      ...issue, id: index + 1, raw_doc_no: String(index + 2).padStart(4, '0'),
+    })),
     dimensions: dimensions.map(([code, name]) => ({
       code, name, pass_rate, total_count: 4, issue_count: supplemented ? 0 : 1,
     })),
   };
 }
 
-function setup(admin = true) {
+function setup(admin = true, issueCount = 1) {
   let saved: Reconciliation = { ...question };
   let ledger: DataGap[] = [];
   let run: QualityRun | null = null;
@@ -45,7 +48,7 @@ function setup(admin = true) {
     if (path === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (path === `${prefix}/quality/checks/latest`) return Response.json(run);
     if (path === `${prefix}/quality/checks` && method === 'POST') {
-      run = summary((run?.id ?? 0) + 1, ledger.some((item) => item.supplement_row_count > 0));
+      run = summary((run?.id ?? 0) + 1, ledger.some((item) => item.supplement_row_count > 0), issueCount);
       return Response.json(run);
     }
     if (path === `${prefix}/quality/reconciliation?run_id=1`) return Response.json([saved]);
@@ -79,6 +82,17 @@ function setup(admin = true) {
 }
 
 describe('体检与 Data Gap', () => {
+  it('分批渲染大量异常并能定位后续单据', async () => {
+    const { user } = setup(true, 102);
+    await user.click(await screen.findByRole('button', { name: '执行六维质量体检' }));
+    const table = within(await screen.findByRole('table'));
+    expect(table.getAllByRole('row')).toHaveLength(101);
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    expect(table.getAllByRole('row')).toHaveLength(3);
+    expect(table.getByText('0103')).toBeVisible();
+    expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled();
+  });
+
   it('从正式路由执行体检、定位原单并持久提交核对选择', async () => {
     const { user, fetch } = setup();
     const run = await screen.findByRole('button', { name: '执行六维质量体检' });

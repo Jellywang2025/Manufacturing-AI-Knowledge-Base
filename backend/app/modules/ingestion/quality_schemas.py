@@ -11,11 +11,16 @@ type DimensionCode = Literal[
 type FileFormat = Literal["csv", "xlsx"]
 type GapType = Literal["missing_receipt_date", "missing_production_allocation", "custom"]
 type GapStatus = Literal["OPEN", "IN_PROGRESS", "RESOLVED"]
-type Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-type Detail = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+type TextWithoutNull = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
+type Title = Annotated[
+    TextWithoutNull, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
 ]
-type Owner = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+type Detail = Annotated[
+    TextWithoutNull, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+]
+type Owner = Annotated[
+    TextWithoutNull, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+]
 
 
 class DimensionResult(BaseModel):
@@ -64,7 +69,7 @@ class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     selected_option: str = Field(min_length=1, max_length=160)
-    business_note: str | None = Field(default=None, max_length=2000)
+    business_note: TextWithoutNull | None = Field(default=None, max_length=2000)
 
 
 class ReconciliationView(BaseModel):
