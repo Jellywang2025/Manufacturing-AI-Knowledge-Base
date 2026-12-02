@@ -4,7 +4,7 @@ import { Button, Feedback, Field, Modal } from '../../components/ui';
 import type { Api } from '../../lib/api';
 import { useMutation } from '../../lib/use-resource';
 import {
-  fdePaths, type ArchiveAttachment, type ArchiveNote, type AttachmentTransfer,
+  fdePaths, maxAttachmentMiB, type ArchiveAttachment, type ArchiveNote, type AttachmentTransfer,
   type ChecklistItem, useFdeResource,
 } from './api';
 import { AttachmentList, NoteTimeline } from './ArchiveRecords';
@@ -12,8 +12,9 @@ import { ArchiveBoundary, ConfirmDelete, FdeResourceState, ToolLink } from './sh
 
 type RecordToDelete = { kind: 'note'; value: ArchiveNote } | { kind: 'attachment'; value: ArchiveAttachment };
 
-export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
-  item: ChecklistItem; api: Api; transfer: AttachmentTransfer; onClose: () => void; onChange: () => void;
+export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange }: {
+  drawerId: string; item: ChecklistItem; api: Api; transfer: AttachmentTransfer;
+  onClose: () => void; onChange: () => void;
 }) {
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState('');
@@ -30,6 +31,7 @@ export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
     if (window.matchMedia?.('(width < 1180px)').matches) {
       heading.current?.scrollIntoView?.({ block: 'nearest' });
     }
+    heading.current?.focus({ preventScroll: true });
   }, []);
 
   function refresh() {
@@ -41,32 +43,34 @@ export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
     onChange();
   }
 
-  function submitNote(content: string, note?: ArchiveNote) {
+  function addNote(content: string) {
     void changes.run(async () => {
-      const path = note ? `${fdePaths.notes}/${note.id}` : `${itemPath}/notes`;
-      await api(path, { method: note ? 'PATCH' : 'POST', body: { content } });
-      if (note) setEditing(undefined);
-      else setDraft('');
+      await api(`${itemPath}/notes`, { method: 'POST', body: { content } });
+      setDraft('');
       refreshRecords();
-    }, note ? '已更新备注' : '已添加备注');
+    }, '已添加备注');
   }
 
-  function removeRecord(record: RecordToDelete) {
-    void changes.run(async () => {
-      const base = record.kind === 'note' ? fdePaths.notes : fdePaths.attachments;
-      try {
-        await api(`${base}/${record.value.id}`, { method: 'DELETE' });
-        setDeleting(undefined);
-      } finally {
-        refreshRecords();
-      }
-    }, record.kind === 'note' ? '已删除备注' : '已删除附件');
+  async function updateNote(note: ArchiveNote, content: string) {
+    await api(`${fdePaths.notes}/${note.id}`, { method: 'PATCH', body: { content } });
+    setEditing(undefined);
+    refreshRecords();
   }
 
-  return <aside className="panel fde-drawer" aria-label="核对项留痕">
+  async function removeRecord(record: RecordToDelete) {
+    const base = record.kind === 'note' ? fdePaths.notes : fdePaths.attachments;
+    try {
+      await api(`${base}/${record.value.id}`, { method: 'DELETE' });
+      setDeleting(undefined);
+    } finally {
+      refreshRecords();
+    }
+  }
+
+  return <aside id={drawerId} className="panel fde-drawer" aria-label="核对项留痕">
     <ArchiveBoundary />
     <div className="fde-drawer-heading">
-      <h2 ref={heading}>{item.title}</h2>
+      <h2 ref={heading} tabIndex={-1}>{item.title}</h2>
       <Button aria-label="关闭留痕" onClick={onClose}><X size={16} aria-hidden="true" /></Button>
     </div>
     <div className="fde-drawer-body">
@@ -79,7 +83,7 @@ export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
         <h3>过程备注</h3>
         {!item.deletion_pending && <form className="fde-note-form" onSubmit={(event) => {
           event.preventDefault();
-          if (canChange && draft.trim()) submitNote(draft.trim());
+          if (canChange && draft.trim()) addNote(draft.trim());
         }}>
           <Field label="添加过程备注">
             <textarea value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={16000}
@@ -96,7 +100,7 @@ export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
       </section>
       <section className="fde-attachments" aria-label="过程附件">
         <h3>过程附件</h3>
-        {!item.deletion_pending && <Field label="上传附件" hint="单份文件上限 25 MiB">
+        {!item.deletion_pending && <Field label="上传附件" hint={`单份文件上限 ${maxAttachmentMiB} MiB`}>
           <input type="file" disabled={!canChange} onChange={(event) => {
             const input = event.currentTarget;
             const file = input.files?.[0];
@@ -117,28 +121,28 @@ export function ProcessDrawer({ item, api, transfer, onClose, onChange }: {
       </section>
       {!editing && !deleting && <Feedback {...changes.result} />}
     </div>
-    {editing && <EditNote note={editing} pending={changes.pending} error={changes.result.error}
-      onClose={() => setEditing(undefined)} onSave={(content) => submitNote(content, editing)} />}
+    {editing && <EditNote note={editing}
+      onClose={() => setEditing(undefined)} onSave={(content) => updateNote(editing, content)} />}
     {deleting && <ConfirmDelete title={deleting.kind === 'note' ? '删除过程备注' : '删除过程附件'}
-      pending={changes.pending} error={changes.result.error} onCancel={() => setDeleting(undefined)}
-      onConfirm={() => removeRecord(deleting)}>
+      onCancel={() => setDeleting(undefined)} onConfirm={() => removeRecord(deleting)}>
       {deleting.kind === 'note' ? '确认删除这条过程备注？' : `确认删除「${deleting.value.filename}」？`}
     </ConfirmDelete>}
   </aside>;
 }
 
-function EditNote({ note, pending, error, onClose, onSave }: {
-  note: ArchiveNote; pending: boolean; error?: string; onClose: () => void; onSave: (content: string) => void;
+function EditNote({ note, onClose, onSave }: {
+  note: ArchiveNote; onClose: () => void; onSave: (content: string) => Promise<void>;
 }) {
   const [content, setContent] = useState(note.content);
+  const { pending, result, run } = useMutation();
   return <Modal title="编辑过程备注" onDismiss={pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
-      if (!pending && content.trim()) onSave(content.trim());
+      if (!pending && content.trim()) void run(() => onSave(content.trim()), '');
     }}>
       <Field label="备注内容"><textarea rows={5} value={content} maxLength={16000} required
         onChange={(event) => setContent(event.target.value)} /></Field>
-      <Feedback error={error} />
+      <Feedback error={result.error} />
       <div className="form-actions">
         <Button onClick={onClose} disabled={pending}>取消</Button>
         <Button type="submit" className="fde-primary" disabled={pending || !content.trim()}>保存备注</Button>

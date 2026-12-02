@@ -1,14 +1,12 @@
 import { ChevronRight, MessageSquare, Paperclip, Plus } from 'lucide-react';
-import { Fragment, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Button, Feedback, Field, Modal } from '../../components/ui';
 import { useMutation } from '../../lib/use-resource';
 import {
   fdePaths, type Checklist, type ChecklistItem, type ItemInput, type ItemStatus, type Stage, useFdeResource,
 } from './api';
-import { NoWorkspace, type FdePageProps } from './ArchivePage';
 import { ProcessDrawer } from './ProcessDrawer';
-import { ConfirmDelete, FdeResourceState, Timestamp, ToolLink, toolLinks } from './shared';
-import './fde.css';
+import { ConfirmDelete, FdeResourceState, NoWorkspace, Timestamp, ToolLink, toolLinks, type FdePageProps } from './shared';
 
 type ItemEditor = { item?: ChecklistItem; stage: string };
 
@@ -25,6 +23,8 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
   const [editor, setEditor] = useState<ItemEditor>();
   const [deleting, setDeleting] = useState<ChecklistItem>();
   const [revision, setRevision] = useState(0);
+  const drawerId = useId();
+  const opener = useRef<{ itemId: number; button: HTMLButtonElement }>(null);
   const checklist = useFdeResource<Checklist>(api, fdePaths.checklist, revision);
   const changes = useMutation();
 
@@ -32,15 +32,30 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
     setRevision((value) => value + 1);
   }
 
-  function saveItem(form: ItemInput, item?: ChecklistItem) {
-    void changes.run(async () => {
-      const path = item ? `${fdePaths.items}/${item.id}` : fdePaths.items;
-      const saved = await api<ChecklistItem>(path, { method: item ? 'PATCH' : 'POST', body: form });
-      setEditor(undefined);
-      if (stageFilter) setStageFilter(saved.stage_code);
-      setSelected(saved.id);
-      refresh();
-    }, item ? '已更新核对项' : '已新增核对项');
+  function closeDrawer() {
+    const trigger = opener.current?.itemId === selected ? opener.current?.button
+      : document.getElementById(`${drawerId}-title-${selected}`);
+    trigger?.focus();
+    opener.current = null;
+    setSelected(undefined);
+  }
+
+  function toggleDrawer(itemId: number, button: HTMLButtonElement) {
+    if (itemId === selected) {
+      closeDrawer();
+      return;
+    }
+    opener.current = { itemId, button };
+    setSelected(itemId);
+  }
+
+  async function saveItem(form: ItemInput, item?: ChecklistItem) {
+    const path = item ? `${fdePaths.items}/${item.id}` : fdePaths.items;
+    const saved = await api<ChecklistItem>(path, { method: item ? 'PATCH' : 'POST', body: form });
+    setEditor(undefined);
+    if (stageFilter) setStageFilter(saved.stage_code);
+    setSelected(saved.id);
+    refresh();
   }
 
   function setStatus(item: ChecklistItem, status: ItemStatus) {
@@ -50,16 +65,14 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
     }, { COMPLETED: '已标记完成', PENDING: '已恢复待办', SKIPPED: '已标记本厂跳过' }[status]);
   }
 
-  function deleteItem(item: ChecklistItem) {
-    void changes.run(async () => {
-      try {
-        await api(`${fdePaths.items}/${item.id}`, { method: 'DELETE' });
-        if (selected === item.id) setSelected(undefined);
-        setDeleting(undefined);
-      } finally {
-        refresh();
-      }
-    }, '已删除核对项');
+  async function deleteItem(item: ChecklistItem) {
+    try {
+      await api(`${fdePaths.items}/${item.id}`, { method: 'DELETE' });
+      if (selected === item.id) setSelected(undefined);
+      setDeleting(undefined);
+    } finally {
+      refresh();
+    }
   }
 
   return <FdeResourceState data={checklist} retry={refresh}>{({ items, summary }) => {
@@ -86,25 +99,26 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
               <h3>{stage.stage_name}</h3>
               {stageItems.length ? <ul>{stageItems.map((item) =>
                 <ItemRow key={item.id} item={item} selected={item.id === selected} pending={changes.pending}
-                  onSelect={() => setSelected(item.id === selected ? undefined : item.id)}
+                  drawerId={drawerId} onSelect={(button) => toggleDrawer(item.id, button)}
                   onStatus={(status) => setStatus(item, status)}
                   onEdit={() => setEditor({ item, stage: item.stage_code })} onDelete={() => setDeleting(item)} />,
               )}</ul> : <p className="muted fde-empty-stage">这个阶段还没有核对项。</p>}
             </section>;
           })}
         </section>
-        {selectedItem && <ProcessDrawer key={selectedItem.id} item={selectedItem} api={api} transfer={transfer}
-          onClose={() => setSelected(undefined)} onChange={refresh} />}
+        {selectedItem && <ProcessDrawer key={selectedItem.id} drawerId={drawerId} item={selectedItem}
+          api={api} transfer={transfer} onClose={closeDrawer} onChange={refresh} />}
       </div>
-      {editor && <EditItem editor={editor} stages={summary.stages} pending={changes.pending} error={changes.result.error}
+      {editor && <EditItem editor={editor} stages={summary.stages}
         onClose={() => setEditor(undefined)} onSave={(form) => saveItem(form, editor.item)} />}
-      {deleting && <ConfirmDelete title="删除核对项" pending={changes.pending} error={changes.result.error}
-        onCancel={() => setDeleting(undefined)} onConfirm={() => deleteItem(deleting)}>
+      {deleting && <ConfirmDelete title="删除核对项" onCancel={() => setDeleting(undefined)} onConfirm={() => deleteItem(deleting)}>
         确认删除「{deleting.title}」及其过程备注和附件？
       </ConfirmDelete>}
     </>;
   }}</FdeResourceState>;
 }
+
+const stageLabels = { done: '已完成', active: '进行中', waiting: '待开始' };
 
 function Overview({ summary, stageFilter, onFilter }: {
   summary: Checklist['summary']; stageFilter?: string; onFilter: (code?: string) => void;
@@ -119,23 +133,24 @@ function Overview({ summary, stageFilter, onFilter }: {
     <progress className="fde-progress" max={100} value={summary.progress} aria-label="总体进度" />
     <div className="fde-stage-steps" role="group" aria-label="按阶段筛选">
       {summary.stages.map((stage, index) => {
-        const done = stage.total > 0 && stage.total === stage.completed + stage.skipped;
-        const active = stage.stage_code === currentStage;
-        const state = done ? 'done' : active ? 'active' : 'waiting';
+        let state: keyof typeof stageLabels = 'waiting';
+        if (stage.total > 0 && stage.total === stage.completed + stage.skipped) state = 'done';
+        if (stage.stage_code === currentStage) state = 'active';
         return <button key={stage.stage_code} type="button" className={`fde-step fde-step-${state}`}
           aria-pressed={stageFilter === stage.stage_code}
           onClick={() => onFilter(stageFilter === stage.stage_code ? undefined : stage.stage_code)}>
           <span className="fde-step-index tabular">{String(index + 1).padStart(2, '0')}</span>
           <span className="fde-step-name">{stage.stage_name}</span>
-          <span className="fde-step-state"><span aria-hidden="true" />{done ? '已完成' : active ? '进行中' : '待开始'}</span>
+          <span className="fde-step-state"><span aria-hidden="true" />{stageLabels[state]}</span>
         </button>;
       })}
     </div>
   </section>;
 }
 
-function ItemRow({ item, selected, pending, onSelect, onStatus, onEdit, onDelete }: {
-  item: ChecklistItem; selected: boolean; pending: boolean; onSelect: () => void;
+function ItemRow({ item, selected, pending, drawerId, onSelect, onStatus, onEdit, onDelete }: {
+  item: ChecklistItem; selected: boolean; pending: boolean; drawerId: string;
+  onSelect: (button: HTMLButtonElement) => void;
   onStatus: (status: ItemStatus) => void; onEdit: () => void; onDelete: () => void;
 }) {
   const complete = item.status === 'COMPLETED';
@@ -144,19 +159,14 @@ function ItemRow({ item, selected, pending, onSelect, onStatus, onEdit, onDelete
     <input type="checkbox" aria-label={`${complete ? '撤销完成' : '标记完成'} ${item.title}`}
       checked={complete} disabled={!canChange} onChange={() => onStatus(complete ? 'PENDING' : 'COMPLETED')} />
     <div className="fde-item-content">
-      <button type="button" className="fde-item-title" aria-expanded={selected} onClick={onSelect}>{item.title}</button>
-      <div className="fde-meta">
-        {item.deletion_pending ? <span className="fde-warn">待完成删除</span> : item.status === 'SKIPPED'
-          ? <span className="fde-warn">本厂跳过</span>
-          : complete && <Fragment>
-            <span className="quiet-status"><span />已完成{item.completed_by != null && ` · ${item.completed_by_name ?? `用户 ${item.completed_by}`}`}</span>
-            {item.completed_at && <Timestamp value={item.completed_at} />}
-          </Fragment>}
-      </div>
+      <button id={`${drawerId}-title-${item.id}`} type="button" className="fde-item-title" aria-expanded={selected}
+        aria-controls={selected ? drawerId : undefined} onClick={(event) => onSelect(event.currentTarget)}>{item.title}</button>
+      <ItemRecord item={item} />
       <div className="fde-item-tools">
         <ToolLink path={item.tool_path} />
         <button type="button" className="fde-record-open" aria-expanded={selected}
-          aria-label={`过程留痕 ${item.title}`} onClick={onSelect}>
+          aria-controls={selected ? drawerId : undefined}
+          aria-label={`过程留痕 ${item.title}`} onClick={(event) => onSelect(event.currentTarget)}>
           <MessageSquare size={13} aria-hidden="true" /><span className="tabular">备注 {item.note_count}</span>
           <Paperclip size={13} aria-hidden="true" /><span className="tabular">附件 {item.attachment_count}</span>
           <ChevronRight size={14} aria-hidden="true" />
@@ -175,10 +185,21 @@ function ItemRow({ item, selected, pending, onSelect, onStatus, onEdit, onDelete
   </li>;
 }
 
-function EditItem({ editor, stages, pending, error, onClose, onSave }: {
-  editor: ItemEditor; stages: Stage[]; pending: boolean; error?: string; onClose: () => void;
-  onSave: (form: ItemInput) => void;
+function ItemRecord({ item }: { item: ChecklistItem }) {
+  if (item.deletion_pending) return <div className="fde-meta fde-warn">待完成删除</div>;
+  if (item.status === 'SKIPPED') return <div className="fde-meta fde-warn">本厂跳过</div>;
+  if (item.status !== 'COMPLETED') return null;
+  const actor = item.completed_by_name ?? (item.completed_by === null ? '' : `用户 ${item.completed_by}`);
+  return <div className="fde-meta">
+    <span className="quiet-status"><span />已完成{actor && ` · ${actor}`}</span>
+    {item.completed_at && <Timestamp value={item.completed_at} />}
+  </div>;
+}
+
+function EditItem({ editor, stages, onClose, onSave }: {
+  editor: ItemEditor; stages: Stage[]; onClose: () => void; onSave: (form: ItemInput) => Promise<void>;
 }) {
+  const { pending, result, run } = useMutation();
   const [form, setForm] = useState<ItemInput>(() => ({
     stage_code: editor.stage, title: editor.item?.title ?? '', guide: editor.item?.guide ?? '',
     tool_path: editor.item?.tool_path ?? null, sort_order: editor.item?.sort_order ?? 100,
@@ -186,7 +207,7 @@ function EditItem({ editor, stages, pending, error, onClose, onSave }: {
   return <Modal title={editor.item ? '编辑核对项' : '新增核对项'} onDismiss={pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
-      if (!pending && form.title.trim()) onSave({ ...form, title: form.title.trim() });
+      if (!pending && form.title.trim()) void run(() => onSave({ ...form, title: form.title.trim() }), '');
     }}>
       <Field label="阶段"><select value={form.stage_code} required
         onChange={(event) => setForm({ ...form, stage_code: event.target.value })}>
@@ -201,7 +222,7 @@ function EditItem({ editor, stages, pending, error, onClose, onSave }: {
         <option value="">无</option>
         {toolLinks.map((link) => <option key={link.path} value={link.path}>{link.label}</option>)}
       </select></Field>
-      <Feedback error={error} />
+      <Feedback error={result.error} />
       <div className="form-actions">
         <Button onClick={onClose} disabled={pending}>取消</Button>
         <Button type="submit" className="fde-primary" disabled={pending || !form.title.trim()}>保存核对项</Button>

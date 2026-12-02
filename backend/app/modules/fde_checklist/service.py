@@ -1,3 +1,4 @@
+import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from uuid import uuid4
@@ -5,6 +6,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from minio.error import MinioException
 from sqlalchemy import Row, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
@@ -36,6 +38,7 @@ MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 OCTET_STREAM = "application/octet-stream"
 STORAGE_ERRORS = (OSError, MinioException, HTTPError)
 MEDIA_TYPE = re.compile(r"[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")
+logger = logging.getLogger(__name__)
 
 
 def clone_otc_template(db: Session, workspace: Workspace) -> None:
@@ -182,8 +185,9 @@ class WorkspaceChecklist:
         item = ChecklistItem(workspace_id=self.workspace_id, **form.model_dump(mode="json"))
         self.db.add(item)
         self.db.flush()
+        view = self.item(item.id)
         self._save("item.create", item.id)
-        return self.item(item.id)
+        return view
 
     def update_item(self, item_id: int, form: ItemPatch) -> ItemView:
         item = self.writable_item(item_id)
@@ -196,8 +200,9 @@ class WorkspaceChecklist:
             mode="json", exclude_unset=True, exclude={"status"}
         ).items():
             setattr(item, name, value)
+        view = self.item(item.id)
         self._save("item.update", item.id)
-        return self.item(item.id)
+        return view
 
     def delete_item(self, item_id: int) -> None:
         item = self._find(ChecklistItem, item_id, lock=True)
@@ -337,16 +342,22 @@ class WorkspaceChecklist:
         )
         self.db.add(attachment)
         self.db.flush()
-        self._storage_call(
-            lambda: self.storage.put(
-                ARCHIVE_NAMESPACE, self.workspace_id, object_id, data, content_type=content_type
-            )
-        )
         try:
+            self._storage_call(
+                lambda: self.storage.put(
+                    ARCHIVE_NAMESPACE, self.workspace_id, object_id, data, content_type=content_type
+                )
+            )
             self._save("attachment.upload", attachment.id)
-        except Exception:
+        except (HTTPException, SQLAlchemyError):
             self.db.rollback()
-            self._delete_object(attachment)
+            try:
+                self._delete_object(attachment)
+            except HTTPException:
+                logger.warning(
+                    "未提交的 FDE 附件未能完成清理",
+                    extra={"workspace_id": self.workspace_id, "object_id": object_id},
+                )
             raise
         return self._attachment_view(attachment, item.title)
 

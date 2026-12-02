@@ -2,14 +2,22 @@ import { ArrowUpRight, ShieldCheck } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, Feedback, Modal } from '../../components/ui';
+import { paths } from '../../layout/navigation';
+import type { Api } from '../../lib/api';
+import { useMutation } from '../../lib/use-resource';
+import type { Workspace } from '../system/types';
+import type { AttachmentTransfer } from './api';
+import './fde.css';
+
+export type FdePageProps = { api: Api; transfer: AttachmentTransfer; workspace?: Workspace };
 
 export const toolLinks = [
-  { path: '/system/organization', label: '组织与权限' },
-  { path: '/data/sources', label: '数据源与落仓' },
-  { path: '/data/quality', label: '体检与 Data Gap' },
-  { path: '/data/mapping', label: '对象与表映射' },
-  { path: '/data/metrics', label: '指标口径裁决' },
-  { path: '/services/mcp', label: 'MCP 服务发布' },
+  { path: paths.organization, label: '组织与权限' },
+  { path: paths.dataSources, label: '数据源与落仓' },
+  { path: paths.dataQuality, label: '体检与 Data Gap' },
+  { path: paths.dataMapping, label: '对象与表映射' },
+  { path: paths.dataMetrics, label: '指标口径裁决' },
+  { path: paths.mcpServices, label: 'MCP 服务发布' },
 ];
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -35,6 +43,13 @@ export function ArchiveBoundary() {
   </div>;
 }
 
+export function NoWorkspace() {
+  return <section className="panel empty-panel fde-empty">
+    <p>建立企业工作空间后即可开始记录入企过程。</p>
+    <Link className="button button-default" to={paths.organization}>前往组织与权限</Link>
+  </section>;
+}
+
 export function FdeResourceState<T>({ data, retry, children }: {
   data: { value?: T; error?: string }; retry: () => void; children: (value: T) => ReactNode;
 }) {
@@ -48,16 +63,18 @@ export function FdeResourceState<T>({ data, retry, children }: {
   </>;
 }
 
-export function ConfirmDelete({ title, children, pending, error, onCancel, onConfirm }: {
-  title: string; children: ReactNode; pending: boolean; error?: string;
-  onCancel: () => void; onConfirm: () => void;
+export function ConfirmDelete({ title, children, onCancel, onConfirm }: {
+  title: string; children: ReactNode; onCancel: () => void; onConfirm: () => Promise<void>;
 }) {
+  const { pending, result, run } = useMutation();
   return <Modal title={title} onDismiss={pending ? undefined : onCancel}>
     <p className="fde-wrap">{children}</p>
-    <Feedback error={error} />
+    <Feedback error={result.error} />
     <div className="form-actions">
       <Button onClick={onCancel} disabled={pending}>取消</Button>
-      <Button variant="danger" onClick={onConfirm} disabled={pending}>{pending ? '正在删除…' : '确认删除'}</Button>
+      <Button variant="danger" onClick={() => void run(onConfirm, '')} disabled={pending}>
+        {pending ? '正在删除…' : '确认删除'}
+      </Button>
     </div>
   </Modal>;
 }

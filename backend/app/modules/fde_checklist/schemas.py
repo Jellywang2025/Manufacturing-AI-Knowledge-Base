@@ -8,10 +8,16 @@ from app.modules.fde_checklist.models import ItemStatus
 from app.modules.fde_checklist.templates import Stage, ToolPath
 from app.modules.system.schemas import Input
 
-Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
-Guide = Annotated[str, StringConstraints(strip_whitespace=True, max_length=16_000)]
+# SQLite 与 PostgreSQL 使用同一输入约束，拒绝数据库文本不支持的空字符。
+TextWithoutNull = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
+Title = Annotated[
+    TextWithoutNull, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)
+]
+Guide = Annotated[TextWithoutNull, StringConstraints(strip_whitespace=True, max_length=16_000)]
 SortOrder = Annotated[int, Field(ge=0, le=2_147_483_647)]
-NoteText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16_000)]
+NoteText = Annotated[
+    TextWithoutNull, StringConstraints(strip_whitespace=True, min_length=1, max_length=16_000)
+]
 
 
 class ItemInput(Input):

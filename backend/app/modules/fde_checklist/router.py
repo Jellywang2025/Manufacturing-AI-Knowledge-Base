@@ -22,6 +22,7 @@ from app.modules.fde_checklist.schemas import (
 )
 from app.modules.fde_checklist.service import (
     MAX_ATTACHMENT_BYTES,
+    OCTET_STREAM,
     WorkspaceChecklist,
     attachment_filename,
     attachment_media_type,
@@ -95,7 +96,7 @@ class BodyTooLarge(MultiPartException):
     pass
 
 
-async def bounded_form_stream(request: Request) -> AsyncGenerator[bytes]:
+async def bounded_form_stream(request: Request) -> AsyncGenerator[bytes, None]:
     size = 0
     async for chunk in request.stream():
         size += len(chunk)
@@ -147,7 +148,7 @@ def download_attachment(attachment_id: Id, checklist: Checklist) -> StreamingRes
 
     return StreamingResponse(
         chunks(),
-        media_type=attachment.content_type,
+        media_type=OCTET_STREAM,
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachment.filename, safe='')}",
             "Content-Length": str(len(data)),

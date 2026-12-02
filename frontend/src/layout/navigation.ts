@@ -6,6 +6,8 @@ type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; l
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
+  dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
+  dataMetrics: '/data/metrics', mcpServices: '/services/mcp',
 };
 
 const navigation: NavigationGroup[] = [
@@ -19,13 +21,13 @@ const navigation: NavigationGroup[] = [
     { to: '/knowledge/library', label: '企业资料库', empty: '在所属知识空间内查阅已授权的企业资料。' },
   ] },
   { title: '数据与本体', icon: Database, links: [
-    { to: '/data/sources', label: '数据源与落仓', empty: '在所选工作空间内归集业务系统数据和 Excel 台账。' },
-    { to: '/data/quality', label: '体检与 Data Gap', empty: '完成数据落仓后，可核对数据质量并登记缺口。' },
-    { to: '/data/mapping', label: '对象与表映射', empty: '按业务对象核对与落仓表的对应关系。' },
-    { to: '/data/metrics', label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },
+    { to: paths.dataSources, label: '数据源与落仓', empty: '在所选工作空间内归集业务系统数据和 Excel 台账。' },
+    { to: paths.dataQuality, label: '体检与 Data Gap', empty: '完成数据落仓后，可核对数据质量并登记缺口。' },
+    { to: paths.dataMapping, label: '对象与表映射', empty: '按业务对象核对与落仓表的对应关系。' },
+    { to: paths.dataMetrics, label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
-    { to: '/services/mcp', label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
+    { to: paths.mcpServices, label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
     { to: paths.organization, label: '组织与权限' },
     { to: paths.settings, label: '系统设置', adminOnly: true },
   ] },

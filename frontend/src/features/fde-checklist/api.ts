@@ -54,6 +54,8 @@ export type ArchiveAttachment = {
 
 export type Archive = { notes: ArchiveNote[]; attachments: ArchiveAttachment[] };
 
+export const maxAttachmentMiB = 25;
+
 export function createAttachmentTransfer(token: string, workspaceId: number | null, expired: () => void) {
   async function request(path: string, body?: FormData, signal?: AbortSignal) {
     const headers = new Headers({ Authorization: `Bearer ${token}` });
@@ -69,6 +71,9 @@ export function createAttachmentTransfer(token: string, workspaceId: number | nu
 
   return {
     async upload(itemId: number, file: File) {
+      if (file.size > maxAttachmentMiB * 1024 * 1024) {
+        throw new ApiError(413, `附件不能超过 ${maxAttachmentMiB} MiB`);
+      }
       const data = new FormData();
       data.set('file', file);
       await request(`${fdePaths.items}/${itemId}/attachments`, data);
@@ -77,7 +82,7 @@ export function createAttachmentTransfer(token: string, workspaceId: number | nu
       const response = await request(`${fdePaths.attachments}/${attachment.id}/download`, undefined, signal);
       const contents = await response.blob();
       if (signal.aborted) return;
-      const url = URL.createObjectURL(new Blob([contents], { type: 'application/octet-stream' }));
+      const url = URL.createObjectURL(contents);
       const link = document.createElement('a');
       link.href = url;
       link.download = attachment.filename;
@@ -103,10 +108,11 @@ export function useFdeResource<T>(api: Api, path: string, revision: number): { v
         if (!controller.signal.aborted) setState({ api, path, value });
       },
       (error: unknown) => {
+        const lostAccess = error instanceof ApiError && [401, 403, 404].includes(error.status);
         if (!controller.signal.aborted) setState((previous) => ({
           api,
           path,
-          value: previous?.api === api && previous.path === path ? previous.value : undefined,
+          value: !lostAccess && previous?.api === api && previous.path === path ? previous.value : undefined,
           error: errorMessage(error),
         }));
       },

@@ -1,13 +1,8 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import { Panel } from '../../components/ui';
-import type { Workspace } from '../system/types';
-import type { Api } from '../../lib/api';
-import { type Archive, type AttachmentTransfer, fdePaths, useFdeResource } from './api';
+import { type Archive, fdePaths, useFdeResource } from './api';
 import { AttachmentList, NoteTimeline } from './ArchiveRecords';
-import { ArchiveBoundary, FdeResourceState } from './shared';
-
-export type FdePageProps = { api: Api; transfer: AttachmentTransfer; workspace?: Workspace };
+import { ArchiveBoundary, FdeResourceState, NoWorkspace, type FdePageProps } from './shared';
 
 export function ArchivePage({ api, transfer, workspace }: FdePageProps) {
   return <div className="page-stack fde-page">
@@ -15,13 +10,6 @@ export function ArchivePage({ api, transfer, workspace }: FdePageProps) {
     <ArchiveBoundary />
     {workspace ? <WorkspaceArchive api={api} transfer={transfer} /> : <NoWorkspace />}
   </div>;
-}
-
-export function NoWorkspace() {
-  return <section className="panel empty-panel fde-empty">
-    <p>建立企业工作空间后即可开始记录入企过程。</p>
-    <Link className="button button-default" to="/system/organization">前往组织与权限</Link>
-  </section>;
 }
 
 function WorkspaceArchive({ api, transfer }: Omit<FdePageProps, 'workspace'>) {

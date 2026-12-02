@@ -7,6 +7,9 @@ from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
     CHECKLISTS,
+    CONTENT_TYPE,
+    EVIDENCE,
+    FILENAME,
     ITEMS,
     NOTES,
     create_item,
@@ -147,4 +150,54 @@ def test_upload_encodes_the_display_name_and_uses_an_opaque_object_key(
         )
         assert download.headers["cache-control"] == "private, no-store"
         assert download.headers["x-content-type-options"] == "nosniff"
+        assert download.headers["content-type"] == "application/octet-stream"
         assert download.content == b"abc"
+
+
+def test_checklist_rejects_text_that_postgresql_cannot_store(
+    open_client: OpenClient, isolated_env: dict[str, str]
+) -> None:
+    with open_client() as client:
+        auth = factory_auth(client, admin_token(client, isolated_env))
+        item = get_json(client, auth, CHECKLISTS)["items"][0]
+        item_path = f"{ITEMS}/{item['id']}"
+        assert_status(
+            client.post(
+                ITEMS, headers=auth, json=item_payload(item["stage_code"], title="含\x00空字符")
+            ),
+            422,
+        )
+        assert_status(client.patch(item_path, headers=auth, json={"guide": "含\x00空字符"}), 422)
+        assert_status(
+            client.post(f"{item_path}/notes", headers=auth, json={"content": "含\x00空字符"}), 422
+        )
+        assert get_json(client, auth, item_path) == item
+
+
+def test_failed_upload_receipt_leaves_no_attachment_object_or_metadata(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with open_client() as client:
+        auth = factory_auth(client, admin_token(client, isolated_env))
+        item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
+        provider: LocalFsStorageProvider = cast(FastAPI, client.app).state.storage_provider
+        put = provider.put
+
+        def fail_after_write(
+            namespace: str, workspace_id: int, relative_key: str, data: bytes, *, content_type: str
+        ) -> str:
+            put(namespace, workspace_id, relative_key, data, content_type=content_type)
+            raise OSError("本机测试模拟收到存储错误回执")
+
+        monkeypatch.setattr(provider, "put", fail_after_write)
+        response = client.post(
+            f"{ITEMS}/{item_id}/attachments",
+            headers=auth,
+            files={"file": (FILENAME, EVIDENCE, CONTENT_TYPE)},
+        )
+        assert_status(response, 503)
+        archive = get_json(client, auth, ARCHIVE)
+        assert archive["attachments"] == []
+        assert not any(
+            path.is_file() for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*")
+        )
