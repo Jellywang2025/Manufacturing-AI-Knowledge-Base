@@ -2,6 +2,9 @@ import { useCallback, useMemo, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { Brand, Button, Feedback } from '../components/ui';
 import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth/Login';
+import { createAttachmentTransfer } from '../features/fde-checklist/api';
+import { ArchivePage } from '../features/fde-checklist/ArchivePage';
+import { ChecklistPage } from '../features/fde-checklist/ChecklistPage';
 import { Organization } from '../features/system/Organization';
 import { SystemSettings } from '../features/system/SystemSettings';
 import type { Profile, Workspace } from '../features/system/types';
@@ -57,6 +60,7 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
     ?? workspaces[0];
   const workspaceId = activeWorkspace?.id ?? null;
   const scopedApi = useMemo(() => createApi(token, workspaceId, logout), [token, workspaceId, logout]);
+  const attachmentTransfer = useMemo(() => createAttachmentTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
 
   const error = profile.error ?? workspaceResource.error;
   if (error) return <main className="login-page"><div className="login-card">
@@ -77,6 +81,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
         }} />} />
       <Route path={paths.settings} element={user.is_fde_admin
         ? <SystemSettings key={workspaceId} api={scopedApi} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
+      <Route path={paths.fdeChecklist} element={user.is_fde_admin
+        ? <ChecklistPage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
+      <Route path={paths.fdeArchive} element={user.is_fde_admin
+        ? <ArchivePage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>

@@ -15,6 +15,8 @@ from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
+from app.modules.fde_checklist.router import router as checklist_router
+from app.modules.fde_checklist.service import clone_otc_template
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -56,7 +58,7 @@ def create_app(
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
     app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
-    app.state.workspace_created_hooks = tuple(workspace_created_hooks)
+    app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -72,6 +74,7 @@ def create_app(
         return {"status": "ok"}
 
     app.include_router(system_router, prefix="/api/v1")
+    app.include_router(checklist_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
 

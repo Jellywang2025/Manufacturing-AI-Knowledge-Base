@@ -3,7 +3,10 @@ import { BarChart3, BookOpen, Database, ShieldCheck, Workflow, type LucideIcon }
 type NavigationLink = { to: string; label: string; empty?: string; adminOnly?: boolean };
 type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; links: NavigationLink[] };
 
-export const paths = { overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings' };
+export const paths = {
+  overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
+  fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
+};
 
 const navigation: NavigationGroup[] = [
   { title: '经营分析', icon: BarChart3, links: [
@@ -27,8 +30,8 @@ const navigation: NavigationGroup[] = [
     { to: paths.settings, label: '系统设置', adminOnly: true },
   ] },
   { title: 'FDE 入企治理', icon: Workflow, adminOnly: true, links: [
-    { to: '/fde/checklists', label: '入企里程碑核对表', empty: '选择企业工作空间，核对入企实施事项。' },
-    { to: '/fde/archive', label: '内部过程档案', empty: '按工作空间查阅入企过程中的访谈纪要与留痕附件。' },
+    { to: paths.fdeChecklist, label: '入企里程碑核对表' },
+    { to: paths.fdeArchive, label: '内部过程档案' },
   ] },
 ];
 
