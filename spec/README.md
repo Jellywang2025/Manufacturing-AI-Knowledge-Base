@@ -10,3 +10,19 @@
 | `archived/` | 已完成的业务规格与验收索引 | 所有相关切片已验收并合入 |
 
 有业务规格时再创建相应目录，将同一文件随状态移动。历史 Issue 与 PR 用提交 SHA 和文件路径引用当时所依据的版本。
+
+## 版本号约定与规格列表
+
+本项目按语义化迭代版本与 Spec 一一对应，并与 GitHub Milestone / Issue / PR 同步维护：
+- `Spec-01` = **`0.0.1`**（当前实施中）
+- `Spec-02` = **`0.0.2`**（规划中）
+- `Spec-03` = **`0.0.3`**（规划中）
+
+### 当前实施中的规格（`implement/`）
+
+1. [Spec-01（版本 `0.0.1`）：共性底座骨架、FDE 入企里程碑核对表与 OTC 落仓体检](implement/01-core-fde-checklist-and-otc-ingestion.md)
+
+### 规划中的后续规格（`planned/`）
+
+2. [Spec-02（版本 `0.0.2-planned`）：可视化本体映射、口径裁决与企业文档知识空间（含分层 OCR 与四态 ACL）](planned/02-ontology-mapping-ruling-and-document-acl.md)
+3. [Spec-03（版本 `0.0.3-planned`）：OTC 经营分析工作台、场景指导书与受控 MCP 出口](planned/03-otc-analysis-playbook-and-mcp-server.md)
