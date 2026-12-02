@@ -11,6 +11,8 @@ export function SystemSettings({ api, workspace }: { api: Api; workspace?: Works
   const [revision, setRevision] = useState(0);
   const [pending, setPending] = useState<'save' | 'test'>();
   const [result, setResult] = useState<{ error?: string; message?: string }>({});
+  const [replaceKey, setReplaceKey] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
   const settings = useResource<ModelSettings>(api, workspace ? resource : null, revision);
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -18,12 +20,14 @@ export function SystemSettings({ api, workspace }: { api: Api; workspace?: Works
     const form = new FormData(event.currentTarget);
     const apiKey = String(form.get('api_key'));
     const body = { base_url: form.get('base_url'), model_name: form.get('model_name'),
-      ...(form.has('clear_key') ? { api_key: '' } : apiKey ? { api_key: apiKey } : {}),
+      ...(apiKey || clearKey ? { api_key: apiKey } : {}),
     };
     setPending('save');
     setResult({});
     try {
       await api<void>(resource, { method: 'PUT', body });
+      setReplaceKey(false);
+      setClearKey(false);
       setRevision((value) => value + 1);
       setResult({ message: '模型设置已保存' });
     } catch (error) {
@@ -57,8 +61,10 @@ export function SystemSettings({ api, workspace }: { api: Api; workspace?: Works
         <form key={revision} className="form-stack settings-form" onSubmit={save}>
           <Field label="服务地址"><input name="base_url" type="url" required defaultValue={current.base_url} placeholder="https://模型服务地址/v1" maxLength={2048} /></Field>
           <Field label="模型名称"><input name="model_name" required defaultValue={current.model_name} maxLength={160} /></Field>
-          <Field label="更新 API Key" hint="留空保留当前凭据"><input type="password" name="api_key" autoComplete="off" maxLength={4096} /></Field>
-          {current.api_key_masked && <label className="checkbox-option"><input type="checkbox" name="clear_key" />清除 API Key</label>}
+          <Field label="更新 API Key" hint="留空保留当前凭据"><input type="password" name="api_key" autoComplete="off" maxLength={4096}
+            onChange={(event) => { setReplaceKey(!!event.target.value); if (event.target.value) setClearKey(false); }} /></Field>
+          {current.api_key_masked && <label className="checkbox-option"><input type="checkbox" name="clear_key" checked={clearKey} disabled={replaceKey}
+            onChange={(event) => setClearKey(event.target.checked)} />清除 API Key</label>}
           <div className="form-actions">
             <Button onClick={testConnection} disabled={!!pending}><Plug size={15} aria-hidden="true" />{pending === 'test' ? '正在测试…' : '测试已保存的连接'}</Button>
             <Button variant="primary" type="submit" disabled={!!pending}><Save size={15} aria-hidden="true" />{pending === 'save' ? '正在保存…' : '保存设置'}</Button>

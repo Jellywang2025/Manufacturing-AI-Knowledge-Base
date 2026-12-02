@@ -19,7 +19,7 @@ function setupSession(admin: boolean, handle?: (path: string, request?: RequestI
       workspace_id: admin ? null : 1, user_id: 17, username: admin ? 'fde_admin' : 'operator',
       is_fde_admin: admin, permissions: [], role_ids: [], dept_id: null, dept_descendants: [],
     });
-    if (path === '/api/v1/workspaces') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
+    if (path === '/api/v1/workspaces' && request?.method === 'GET') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
     if (!handle) throw new Error(`Unexpected request: ${path}`);
     return handle(path, request);
   });
@@ -73,6 +73,23 @@ test('企业角色直接打开 FDE 地址也只渲染四组企业导航', async 
   expect(screen.queryByText('FDE 入企治理')).not.toBeInTheDocument();
   expect(screen.queryByText('内部过程档案')).not.toBeInTheDocument();
   expect(screen.queryByText('FDE 实施视角 · 仅超管可见')).not.toBeInTheDocument();
+});
+
+test('创建第二个工作空间后保留现有列表并显示创建回执', async () => {
+  setupSession(true, (path, request) => {
+    expect(path).toBe('/api/v1/workspaces');
+    expect(request?.method).toBe('POST');
+    return json({ id: 2, code: 'factory-b', name: '协作工厂' }, 201);
+  });
+  sessionStorage.setItem('makb.session', 'admin-session');
+  const user = mount('/system/organization');
+  await user.type(await screen.findByLabelText('企业名称'), '协作工厂');
+  await user.type(screen.getByLabelText('工作空间编码', { exact: true }), 'factory-b');
+  await user.click(screen.getByRole('button', { name: '建立工作空间' }));
+  expect(await screen.findByText('企业工作空间已建立')).toBeVisible();
+  const picker = screen.getByRole('combobox', { name: '企业工作空间' });
+  expect(picker).toHaveValue('2');
+  expect(within(picker).getByRole('option', { name: '精工制造' })).toBeInTheDocument();
 });
 
 test('系统设置仅展示掩码，保存其他字段时不会把掩码作为新 Key 提交', async () => {

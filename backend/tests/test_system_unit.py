@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from test_system_contract import (
@@ -43,16 +43,19 @@ def test_role_bound_mcp_credential_uses_live_grants_but_cannot_manage_org(
         authorization = headers(admin, workspace["id"])
         form = role_payload("SELF_ONLY", permissions=[DEPT_CREATE_PERMISSION])
         role_id = create_role(client, authorization, form)["id"]
+        deadline = (datetime.now(UTC) + timedelta(hours=1)).astimezone(timezone(timedelta(hours=8)))
         token = client.post(
             MCP_TOKENS,
             headers=authorization,
             json={
                 "name": "角色令牌",
                 "bound_role_id": role_id,
-                "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                "expires_at": deadline.isoformat(),
             },
         )
         assert token.status_code == 201
+        stored = client.get(MCP_TOKENS, headers=authorization).json()[0]
+        assert datetime.fromisoformat(stored["expires_at"]) == deadline
         auth = headers(token.json()["plain_token"])
         profile = client.get(f"{API}/auth/me", headers=auth).json()
         assert profile["user_id"] is None

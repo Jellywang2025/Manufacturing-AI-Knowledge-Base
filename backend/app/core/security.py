@@ -22,7 +22,7 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash: str | None) -> bool:
     try:
         return _password_hasher.verify(password_hash or _dummy_password_hash, password)
-    except VerificationError:
+    except (VerificationError, ValueError):
         return False
 
 

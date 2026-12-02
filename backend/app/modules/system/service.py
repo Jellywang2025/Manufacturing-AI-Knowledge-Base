@@ -22,6 +22,7 @@ from app.modules.system.models import (
     User,
     UserRole,
     Workspace,
+    as_utc,
     utc_now,
 )
 from app.modules.system.schemas import (
@@ -246,7 +247,7 @@ def create_mcp_token(db: Session, workspace_id: int, form: McpTokenInput) -> tup
         bound_role_id=form.bound_role_id,
         token_hash=digest,
         token_mask=mask_secret(plain),
-        expires_at=form.expires_at,
+        expires_at=as_utc(form.expires_at),
     )
     db.add(token)
     db.flush()

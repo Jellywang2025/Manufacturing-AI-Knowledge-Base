@@ -5,7 +5,7 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     )
 
     database_url: SecretStr
+
+
+class Settings(DatabaseSettings):
     app_secret_encryption_key: SecretStr
     jwt_signing_key: SecretStr | None = None
     jwt_ttl_minutes: int = Field(default=480, ge=1, le=1440)

@@ -1,5 +1,5 @@
 import { Factory } from 'lucide-react';
-import { useEffect, useId, useRef, type ComponentProps, type ReactNode } from 'react';
+import { cloneElement, useEffect, useId, useRef, type ComponentProps, type ReactElement, type ReactNode } from 'react';
 
 export function Brand() {
   return <div className="brand"><span className="brand-mark"><Factory size={17} aria-hidden="true" /></span><span>制造业 AI 知识中心</span></div>;
@@ -10,8 +10,18 @@ ComponentProps<'button'> & { variant?: 'default' | 'primary' | 'danger' }) {
   return <button type={type} className={`button button-${variant} ${className}`} {...props} />;
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>;
+export function Field({ label, hint, children }: {
+  label: string; hint?: string; children: ReactElement<{ id?: string; 'aria-describedby'?: string }>;
+}) {
+  const id = useId();
+  const controlId = children.props.id ?? id;
+  const hintId = hint ? `${id}-hint` : undefined;
+  const description = [children.props['aria-describedby'], hintId].filter(Boolean).join(' ') || undefined;
+  return <div className="field">
+    <label htmlFor={controlId}>{label}</label>
+    {cloneElement(children, { id: controlId, 'aria-describedby': description })}
+    {hint && <small id={hintId}>{hint}</small>}
+  </div>;
 }
 
 export function Panel({ title, children }: { title: string; children: ReactNode }) {

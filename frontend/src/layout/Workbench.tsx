@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { Link, NavLink, Outlet } from 'react-router-dom';
 import { Brand, Button, Field, Modal } from '../components/ui';
 import type { Profile, Workspace } from '../features/system/types';
-import { navigation } from './navigation';
+import { visibleNavigation } from './navigation';
 
 export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLogout }: {
   profile: Profile; workspaces: Workspace[]; workspaceId: number | null;
@@ -11,22 +11,20 @@ export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLog
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const groups = navigation.filter((group) => !group.adminOnly || profile.is_fde_admin).map((group) => ({
-    ...group, links: group.links.filter((link) => !link.adminOnly || profile.is_fde_admin),
-  }));
+  const groups = visibleNavigation(profile.is_fde_admin);
   const matches = groups.flatMap((group) => group.links).filter((link) =>
     link.label.toLowerCase().includes(keyword.trim().toLowerCase()));
 
   useEffect(() => {
     function openSearch(event: KeyboardEvent) {
       if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
-      if (document.querySelector('dialog[open]')) return;
       event.preventDefault();
+      if (searchOpen || document.querySelector('dialog[open]')) return;
       setSearchOpen(true);
     }
     window.addEventListener('keydown', openSearch);
     return () => window.removeEventListener('keydown', openSearch);
-  }, []);
+  }, [searchOpen]);
 
   function closeSearch() {
     setSearchOpen(false);

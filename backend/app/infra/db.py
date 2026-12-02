@@ -11,14 +11,14 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from alembic import command
-from app.core.config import Settings
+from app.core.config import DatabaseSettings
 
 
 class Base(DeclarativeBase):
     pass
 
 
-def make_engine(settings: Settings) -> Engine:
+def make_engine(settings: DatabaseSettings) -> Engine:
     url = make_url(settings.database_url.get_secret_value())
     if url.drivername in {"postgresql", "postgres"}:
         url = url.set(drivername="postgresql+psycopg")

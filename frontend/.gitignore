@@ -3,3 +3,4 @@ dist/
 coverage/
 *.local
 .env*
+!.env.example

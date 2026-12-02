@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { type Api, errorMessage } from './api';
 
+// 客户端应在凭据或工作空间变化时重新创建，通常通过 useMemo 保持其余渲染稳定。
 export function useResource<T>(api: Api, path: string | null, revision = 0): { value?: T; error?: string } {
   const [state, setState] = useState<{ api: Api; path: string; revision: number; value?: T; error?: string }>();
   useEffect(() => {

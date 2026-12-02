@@ -3,9 +3,11 @@ import { BarChart3, BookOpen, Database, ShieldCheck, Workflow, type LucideIcon }
 type NavigationLink = { to: string; label: string; empty?: string; adminOnly?: boolean };
 type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; links: NavigationLink[] };
 
-export const navigation: NavigationGroup[] = [
+export const paths = { overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings' };
+
+const navigation: NavigationGroup[] = [
   { title: '经营分析', icon: BarChart3, links: [
-    { to: '/analysis/overview', label: '经营预警概览', empty: '完成数据落仓后，可查看企业经营风险。' },
+    { to: paths.overview, label: '经营预警概览', empty: '完成数据落仓后，可查看企业经营风险。' },
     { to: '/analysis/otc', label: 'OTC 场景分析', empty: '归集产销履约与合同回款数据后，可开展场景分析。' },
     { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
   ] },
@@ -21,11 +23,17 @@ export const navigation: NavigationGroup[] = [
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
     { to: '/services/mcp', label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
-    { to: '/system/organization', label: '组织与权限' },
-    { to: '/system/settings', label: '系统设置', adminOnly: true },
+    { to: paths.organization, label: '组织与权限' },
+    { to: paths.settings, label: '系统设置', adminOnly: true },
   ] },
   { title: 'FDE 入企治理', icon: Workflow, adminOnly: true, links: [
     { to: '/fde/checklists', label: '入企里程碑核对表', empty: '选择企业工作空间，核对入企实施事项。' },
     { to: '/fde/archive', label: '内部过程档案', empty: '按工作空间查阅入企过程中的访谈纪要与留痕附件。' },
   ] },
 ];
+
+export function visibleNavigation(isAdmin: boolean): NavigationGroup[] {
+  return navigation.filter((group) => !group.adminOnly || isAdmin).map((group) => ({
+    ...group, links: group.links.filter((link) => !link.adminOnly || isAdmin),
+  }));
+}

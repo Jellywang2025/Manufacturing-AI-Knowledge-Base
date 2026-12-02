@@ -18,7 +18,7 @@ const sections = [
 type SectionProps = { api: Api; admin: boolean; profile: Profile };
 
 export function Organization({ api, profile, workspace, workspaces, onWorkspaceCreated }: {
-  api: Api; profile: Profile; workspace?: Workspace; workspaces: Workspace[]; onWorkspaceCreated: (id: number) => void;
+  api: Api; profile: Profile; workspace?: Workspace; workspaces: Workspace[]; onWorkspaceCreated: (workspace: Workspace) => void;
 }) {
   const [section, setSection] = useState<(typeof sections)[number]['id']>('workspaces');
   const admin = profile.is_fde_admin;
@@ -32,11 +32,11 @@ export function Organization({ api, profile, workspace, workspaces, onWorkspaceC
   let content: ReactNode;
   if (section === 'workspaces') content = <Workspaces api={api} admin={admin} workspaces={workspaces} selected={workspace?.id} onCreated={onWorkspaceCreated} />;
   else if (!workspace) content = <section className="panel empty-panel"><p>请先建立企业工作空间，再配置组织和权限。</p></section>;
-  else if (section === 'departments') content = <Departments {...props} />;
-  else if (section === 'roles') content = <Roles {...props} />;
-  else if (section === 'users') content = <Users {...props} />;
-  else if (section === 'tokens') content = <TokensPanel api={api} />;
-  else content = <AuditPanel api={api} />;
+  else if (section === 'departments') content = <Departments key={workspace.id} {...props} />;
+  else if (section === 'roles') content = <Roles key={workspace.id} {...props} />;
+  else if (section === 'users') content = <Users key={workspace.id} {...props} />;
+  else if (section === 'tokens') content = <TokensPanel key={workspace.id} api={api} />;
+  else content = <AuditPanel key={workspace.id} api={api} />;
 
   return <div className="page-stack">
     <div className="page-heading"><h1>组织与权限</h1>{workspace && <p>{workspace.name}</p>}</div>
@@ -48,7 +48,7 @@ export function Organization({ api, profile, workspace, workspaces, onWorkspaceC
 }
 
 function Workspaces({ api, admin, workspaces, selected, onCreated }: {
-  api: Api; admin: boolean; workspaces: Workspace[]; selected?: number; onCreated: (id: number) => void;
+  api: Api; admin: boolean; workspaces: Workspace[]; selected?: number; onCreated: (workspace: Workspace) => void;
 }) {
   const mutation = useMutation();
 
@@ -59,7 +59,7 @@ function Workspaces({ api, admin, workspaces, selected, onCreated }: {
     void mutation.run(async () => {
       const workspace = await api<Workspace>('/workspaces', { method: 'POST', body: { name: form.get('name'), code: form.get('code') } });
       element.reset();
-      onCreated(workspace.id);
+      onCreated(workspace);
     }, '企业工作空间已建立');
   }
 
@@ -106,7 +106,8 @@ function Departments({ api, admin, profile }: SectionProps) {
     </Panel>}
     {canCreate && <Panel title="新建部门"><form className="form-stack" onSubmit={create}>
       <Field label="部门名称"><input name="name" required maxLength={120} /></Field>
-      <Field label="上级部门"><select name="parent_id"><option value="">无上级部门</option>{departments.value?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
+      {canRead ? <Field label="上级部门"><select name="parent_id"><option value="">无上级部门</option>{departments.value?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
+        : <p className="muted">当前权限可创建一级部门。</p>}
       <Feedback {...mutation.result} /><div className="form-actions"><Button variant="primary" type="submit" disabled={mutation.pending}>创建部门</Button></div>
     </form></Panel>}
   </div>;
@@ -185,6 +186,7 @@ function RoleForm({ role, departments, permissions, pending, onReset, onSave }: 
 
 function Users({ api, admin }: SectionProps) {
   const mutation = useMutation();
+  const [roleRequired, setRoleRequired] = useState(false);
   const employees = useResource<Employee[]>(api, '/system/users', mutation.revision);
   const departments = useResource<Department[]>(api, admin ? '/system/depts' : null);
   const roles = useResource<Role[]>(api, admin ? '/system/roles' : null);
@@ -193,9 +195,12 @@ function Users({ api, admin }: SectionProps) {
     event.preventDefault();
     const element = event.currentTarget;
     const form = new FormData(element);
+    const roleIds = form.getAll('role_ids').map(Number);
+    setRoleRequired(roleIds.length === 0);
+    if (!roleIds.length) return;
     void mutation.run(async () => {
       await api('/system/users', { method: 'POST', body: {
-        username: form.get('username'), password: form.get('password'), dept_id: Number(form.get('dept_id')), role_ids: form.getAll('role_ids').map(Number),
+        username: form.get('username'), password: form.get('password'), dept_id: Number(form.get('dept_id')), role_ids: roleIds,
       } });
       element.reset();
     }, '企业用户已创建');
@@ -212,8 +217,8 @@ function Users({ api, admin }: SectionProps) {
         <Field label="用户名"><input name="username" autoComplete="off" required maxLength={80} /></Field>
         <Field label="初始密码" hint="至少 8 个字符"><input type="password" name="password" autoComplete="new-password" required minLength={8} maxLength={256} /></Field>
         <Field label="所属部门"><select required name="dept_id"><option value="">请选择</option>{depts.map((dept) => <option key={dept.id} value={dept.id}>{dept.name}</option>)}</select></Field>
-        <fieldset><legend>企业角色</legend>{roles.map((role) => <label className="checkbox-option" key={role.id}><input type="checkbox" name="role_ids" value={role.id} />{role.name}</label>)}</fieldset>
-        <Feedback {...mutation.result} /><div className="form-actions"><Button variant="primary" type="submit" disabled={mutation.pending}>创建用户</Button></div>
+        <fieldset onChange={() => setRoleRequired(false)}><legend>企业角色</legend>{roles.map((role) => <label className="checkbox-option" key={role.id}><input type="checkbox" name="role_ids" value={role.id} />{role.name}</label>)}</fieldset>
+        <Feedback {...mutation.result} error={roleRequired ? '请至少选择一个企业角色' : mutation.result.error} /><div className="form-actions"><Button variant="primary" type="submit" disabled={mutation.pending}>创建用户</Button></div>
       </form> : <p className="muted">请先建立部门并配置企业角色。</p>
     }</ResourceState>}</ResourceState></Panel>}
   </div>;

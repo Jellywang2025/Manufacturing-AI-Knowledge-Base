@@ -1,5 +1,6 @@
 FROM node:24-bookworm-slim AS frontend
 WORKDIR /build
+# 与 frontend/package.json 的 packageManager 一致。
 RUN npm install --global pnpm@10.30.2
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile

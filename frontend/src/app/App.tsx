@@ -5,7 +5,7 @@ import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth
 import { Organization } from '../features/system/Organization';
 import { SystemSettings } from '../features/system/SystemSettings';
 import type { Profile, Workspace } from '../features/system/types';
-import { navigation } from '../layout/navigation';
+import { paths, visibleNavigation } from '../layout/navigation';
 import { Workbench } from '../layout/Workbench';
 import { createApi } from '../lib/api';
 import { useResource } from '../lib/use-resource';
@@ -45,34 +45,39 @@ export function App() {
 
 function Authenticated({ token, logout }: { token: string; logout: () => void }) {
   const [preferredWorkspace, setWorkspace] = useState<number | null>(null);
-  const [revision, setRevision] = useState(0);
+  const [createdWorkspaces, setCreatedWorkspaces] = useState<Workspace[]>([]);
   const [retry, setRetry] = useState(0);
   const api = useMemo(() => createApi(token, null, logout), [token, logout]);
   const profile = useResource<Profile>(api, '/auth/me', retry);
-  const workspaces = useResource<Workspace[]>(api, profile.value ? '/workspaces' : null, revision + retry);
-  const activeWorkspace = workspaces.value?.find((workspace) => workspace.id === preferredWorkspace)
-    ?? workspaces.value?.find((workspace) => workspace.id === profile.value?.workspace_id)
-    ?? workspaces.value?.[0];
+  const workspaceResource = useResource<Workspace[]>(api, profile.value ? '/workspaces' : null, retry);
+  const workspaces = [...workspaceResource.value ?? [], ...createdWorkspaces.filter((item) =>
+    !workspaceResource.value?.some((workspace) => workspace.id === item.id))];
+  const activeWorkspace = workspaces.find((workspace) => workspace.id === preferredWorkspace)
+    ?? workspaces.find((workspace) => workspace.id === profile.value?.workspace_id)
+    ?? workspaces[0];
   const workspaceId = activeWorkspace?.id ?? null;
   const scopedApi = useMemo(() => createApi(token, workspaceId, logout), [token, workspaceId, logout]);
 
-  const error = profile.error ?? workspaces.error;
+  const error = profile.error ?? workspaceResource.error;
   if (error) return <main className="login-page"><div className="login-card">
     <Brand /><Feedback error={error} />
     <div className="form-actions"><Button onClick={logout}>退出登录</Button><Button variant="primary" onClick={() => setRetry(retry + 1)}>重新连接</Button></div>
   </div></main>;
-  if (!profile.value || (!workspaces.value && !revision)) return <main className="login-page" aria-busy="true"><p role="status">正在进入工作台…</p></main>;
+  if (!profile.value || !workspaceResource.value) return <main className="login-page" aria-busy="true"><p role="status">正在进入工作台…</p></main>;
 
   const user = profile.value;
-  const target = user.is_fde_admin ? '/system/organization' : '/analysis/overview';
+  const target = user.is_fde_admin ? paths.organization : paths.overview;
   return <Routes>
-    <Route element={<Workbench profile={user} workspaces={workspaces.value ?? []} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
+    <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
       <Route index element={<Navigate to={target} replace />} />
-      <Route path="/system/organization" element={<Organization key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace}
-        workspaces={workspaces.value ?? []} onWorkspaceCreated={(id) => { setWorkspace(id); setRevision((value) => value + 1); }} />} />
-      <Route path="/system/settings" element={user.is_fde_admin
+      <Route path={paths.organization} element={<Organization api={scopedApi} profile={user} workspace={activeWorkspace}
+        workspaces={workspaces} onWorkspaceCreated={(workspace) => {
+          setCreatedWorkspaces((current) => [...current, workspace]);
+          setWorkspace(workspace.id);
+        }} />} />
+      <Route path={paths.settings} element={user.is_fde_admin
         ? <SystemSettings key={workspaceId} api={scopedApi} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
-      {navigation.filter((group) => !group.adminOnly || user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
+      {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>
           <section className="panel empty-panel"><p>{link.empty}</p></section>
