@@ -191,12 +191,12 @@ def _allocation_totals(
         qty = valid_quantity(row, "allocated_qty")
         if qty is None:
             continue
-        work_no, _ = key
+        work_no, sales_no = key
         completed = decimal_value(index["raw_work_orders"][work_no].get("completed_quantity"))
         # 原始分货已齐时沿用原单，缺口补录按工单与销售订单填写累计数量。
         if completed is not None and original_by_work.get(work_no, Decimal(0)) == completed:
             continue
-        assigned[work_no] += qty - original_by_pair.get(key, Decimal(0))
+        assigned[work_no] += qty - original_by_pair.get((work_no, sales_no), Decimal(0))
     return assigned
 
 
