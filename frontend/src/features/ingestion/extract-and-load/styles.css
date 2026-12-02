@@ -1,0 +1,32 @@
+.ingestion-toolbar { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; padding-bottom: 14px; }
+.ingestion-toolbar .field { min-width: 136px; }
+.ingestion-catalog { display: grid; }
+.ingestion-cde-item { display: grid; gap: 8px; padding: 14px 0; border-top: 1px solid var(--border-subtle); }
+.ingestion-cde-item:last-child { padding-bottom: 0; }
+.ingestion-item-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.ingestion-item-title > code { color: var(--text-muted); font-size: 12px; }
+.ingestion-facts { display: grid; gap: 5px; }
+.ingestion-facts > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 8px; }
+.ingestion-facts dt { color: var(--text-secondary); }
+.ingestion-facts dd { overflow-wrap: anywhere; }
+.ingestion-cde-item summary { width: fit-content; cursor: pointer; color: var(--accent-enterprise); }
+.ingestion-cde-item details .table-scroll { margin-top: 8px; background: var(--bg-sidebar); border-radius: 5px; }
+.ingestion-cde-item th code { display: block; font-size: 12px; }
+.ingestion-fields, .ingestion-source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; align-items: start; }
+.ingestion-source-grid > :only-child { grid-column: 1 / -1; }
+.ingestion-page textarea { width: 100%; resize: vertical; border: 1px solid var(--border-default); border-radius: 6px; padding: 7px 9px; background: var(--bg-surface); }
+.ingestion-page input[type='file']::file-selector-button { margin-inline-end: 7px; color: var(--accent-enterprise); }
+.ingestion-source-list { display: grid; gap: 7px; margin-bottom: 13px; }
+.ingestion-source-list > li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 7px 9px; border-radius: 5px; background: var(--bg-sidebar); }
+.ingestion-source-list > li > span, .ingestion-source-list code { color: var(--text-muted); }
+.ingestion-batch-detail { margin-bottom: 12px; }
+.ingestion-status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--text-muted); }
+.ingestion-status > span { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--text-subtle); }
+.ingestion-status[data-state='completed'] > span { background: var(--status-ok-dot); }
+.ingestion-status[data-state='failed'] > span { background: var(--status-error); }
+.ingestion-status[data-state='processing'] > span { background: var(--status-warn-dot); }
+.ingestion-page .ingestion-detail-button { min-height: 28px; color: var(--accent-enterprise); }
+
+@media (width < 860px) {
+  .ingestion-fields, .ingestion-source-grid { grid-template-columns: minmax(0, 1fr); }
+}

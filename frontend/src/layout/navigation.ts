@@ -6,7 +6,7 @@ type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; l
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
-  dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
+  sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', mcpServices: '/services/mcp',
 };
 
@@ -21,7 +21,7 @@ const navigation: NavigationGroup[] = [
     { to: '/knowledge/library', label: '企业资料库', empty: '在所属知识空间内查阅已授权的企业资料。' },
   ] },
   { title: '数据与本体', icon: Database, links: [
-    { to: paths.dataSources, label: '数据源与落仓', empty: '在所选工作空间内归集业务系统数据和 Excel 台账。' },
+    { to: paths.sources, label: '数据源与落仓' },
     { to: paths.dataQuality, label: '体检与 Data Gap', empty: '完成数据落仓后，可核对数据质量并登记缺口。' },
     { to: paths.dataMapping, label: '对象与表映射', empty: '按业务对象核对与落仓表的对应关系。' },
     { to: paths.dataMetrics, label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },

@@ -1,0 +1,164 @@
+import { RefreshCw } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
+import type { Api } from '../../../lib/api';
+import { useMutation, useResource } from '../../../lib/use-resource';
+import { dbNames, formText, ingestionPath, landedMessage, type Batch, type DbType, type Source } from './api';
+import { TargetFields } from './Upload';
+
+const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const emptyAddresses: Record<DbType, string> = { postgresql: '', sqlite: '' };
+
+function ConfigureSource({ api, onSaved }: { api: Api; onSaved: () => void }) {
+  const save = useMutation();
+  const [kind, setKind] = useState<DbType>('postgresql');
+  const [addresses, setAddresses] = useState(emptyAddresses);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    void save.run(async () => {
+      await api(`${ingestionPath}/datasources`, {
+        method: 'POST', body: {
+          name: formText(values, 'name'), source_system: formText(values, 'source_system'), db_type: kind,
+          connection_uri: formText(values, 'connection_uri'), password: String(values.get('password') ?? ''),
+        },
+      });
+      form.reset();
+      setAddresses(emptyAddresses);
+      onSaved();
+    }, '已保存只读数据源');
+  }
+
+  return <Panel title="配置只读数据源">
+    <form className="form-stack" onSubmit={submit}>
+      <Field label="数据源名称"><input name="name" required maxLength={120} /></Field>
+      <Field label="来源系统"><input name="source_system" placeholder="例如 ERP" required maxLength={120} /></Field>
+      <Field label="数据库类型"><select value={kind} disabled={save.pending} onChange={(event) => setKind(event.target.value as DbType)}>
+        {Object.entries(dbNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select></Field>
+      <Field label="连接地址" hint={kind === 'sqlite' ? '请使用当前工作空间源库目录中的文件绝对路径。' : '使用源库只读账号，并在下方单独填写密码。'}>
+        <input name="connection_uri" value={addresses[kind]} onChange={(event) => {
+          const address = event.target.value;
+          setAddresses((current) => ({ ...current, [kind]: address }));
+        }} required maxLength={2048} autoComplete="off" spellCheck={false}
+          placeholder={kind === 'sqlite' ? 'sqlite:////data/sources/1/source.sqlite3' : 'postgresql://reader@db:5432/erp'} />
+      </Field>
+      {kind === 'postgresql' && <Field label="只读密码"><input name="password" type="password" autoComplete="new-password" maxLength={256} /></Field>}
+      <div className="form-actions"><Button variant="primary" type="submit" disabled={save.pending}>{save.pending ? '正在保存…' : '保存数据源'}</Button></div>
+    </form>
+    <Feedback {...save.result} />
+  </Panel>;
+}
+
+function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Source[]; refreshBatches: () => void }) {
+  const sync = useMutation();
+  const [result, setResult] = useState<Batch>();
+  const [showFeedback, setShowFeedback] = useState(false);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const docNo = formText(form, 'doc_no_column');
+    setResult(undefined);
+    setShowFeedback(true);
+    void sync.run(async () => {
+      try {
+        const batch = await api<Batch>(`${ingestionPath}/datasources/${formText(form, 'source_id')}/sync`, {
+          method: 'POST', body: { query: formText(form, 'query'), target_table: formText(form, 'target_table'),
+            ...(docNo ? { doc_no_column: docNo } : {}) },
+        });
+        setResult(batch);
+      } finally {
+        refreshBatches();
+      }
+    }, '');
+  }
+
+  return <>
+    <form className="form-stack" onSubmit={submit}>
+      <Field label="只读数据源"><select name="source_id" defaultValue="" required disabled={sync.pending} onChange={() => setShowFeedback(false)}>
+        <option value="" disabled>请选择数据源</option>
+        {sources.map((source) => <option key={source.datasource_id} value={source.datasource_id}>{source.name}</option>)}
+      </select></Field>
+      <Field label="只读查询" hint="每次执行一条 SELECT 或 WITH … SELECT。请给计算列设置列名。">
+        <textarea name="query" className="code-text" rows={4} required maxLength={24000} spellCheck={false}
+          placeholder="SELECT sales_order_no, contract_no FROM sales_orders" />
+      </Field>
+      <TargetFields />
+      <div className="form-actions"><Button variant="primary" type="submit" disabled={sync.pending}>
+        <RefreshCw size={14} aria-hidden="true" />{sync.pending ? '正在同步…' : '同步并落仓'}
+      </Button></div>
+    </form>
+    {showFeedback && <Feedback error={sync.result.error} message={result ? landedMessage(result) : undefined} />}
+  </>;
+}
+
+function BatchStatus({ status }: { status: string }) {
+  const known: Record<string, string> = { completed: '已落仓', processing: '处理中', failed: '落仓失败' };
+  return <span className="ingestion-status" data-state={status}><span aria-hidden="true" />{known[status] ?? status}</span>;
+}
+
+function BatchDetail({ api, id, onClose }: { api: Api; id: number; onClose: () => void }) {
+  const batch = useResource<Batch>(api, `${ingestionPath}/batches/${id}`);
+  return <Modal title={`落仓批次 ${id}`} onDismiss={onClose}>
+    <ResourceState state={batch}>{(item) => <dl className="ingestion-facts ingestion-batch-detail">
+      <div><dt>状态</dt><dd><BatchStatus status={item.status} /></dd></div>
+      <div><dt>来源系统</dt><dd>{item.source_system}</dd></div>
+      <div><dt>目标原始表</dt><dd><code>{item.target_table}</code></dd></div>
+      <div><dt>落仓行数</dt><dd className="tabular">{item.row_count.toLocaleString('zh-CN')}</dd></div>
+      <div><dt>创建时间</dt><dd className="tabular">{dateTime.format(new Date(item.created_at))}</dd></div>
+      {item.datasource_id !== null && <div><dt>数据源编号</dt><dd className="tabular">{item.datasource_id}</dd></div>}
+      {item.filename && <div><dt>原始文件</dt><dd>{item.filename}</dd></div>}
+      {item.sheet_name && <div><dt>工作表</dt><dd>{item.sheet_name}</dd></div>}
+      {item.storage_key && <div><dt>归档位置</dt><dd><code>{item.storage_key}</code></dd></div>}
+    </dl>}</ResourceState>
+    <div className="form-actions"><Button onClick={onClose}>关闭详情</Button></div>
+  </Modal>;
+}
+
+function BatchLedger({ api, revision }: { api: Api; revision: number }) {
+  const [detail, setDetail] = useState<number>();
+  const [refresh, setRefresh] = useState(0);
+  const batches = useResource<Batch[]>(api, `${ingestionPath}/batches`, revision + refresh);
+  return <Panel title="落仓批次台账">
+    <div className="list-actions"><Button onClick={() => setRefresh((current) => current + 1)}>
+      <RefreshCw size={14} aria-hidden="true" />刷新台账
+    </Button></div>
+    <ResourceState state={batches}>{(items) => items.length ? <div className="table-scroll" tabIndex={0} aria-label="落仓批次记录">
+      <table><thead><tr><th>批次</th><th>来源系统</th><th>目标原始表</th><th>行数</th><th>状态</th><th>创建时间</th></tr></thead>
+        <tbody>{items.map((item) => <tr key={item.batch_id}>
+          <td><Button className="ingestion-detail-button tabular" aria-label={`查看批次 ${item.batch_id}`} onClick={() => setDetail(item.batch_id)}>{item.batch_id}</Button></td>
+          <td>{item.source_system}</td><td><code>{item.target_table}</code></td>
+          <td className="tabular">{item.row_count.toLocaleString('zh-CN')}</td><td><BatchStatus status={item.status} /></td>
+          <td className="tabular">{dateTime.format(new Date(item.created_at))}</td>
+        </tr>)}</tbody>
+      </table>
+    </div> : <p className="muted">当前工作空间还没有落仓批次。</p>}</ResourceState>
+    {detail !== undefined && <BatchDetail api={api} id={detail} onClose={() => setDetail(undefined)} />}
+  </Panel>;
+}
+
+export function Sources({ api, read, configure, sync, revision, refreshBatches }: {
+  api: Api; read: boolean; configure: boolean; sync: boolean; revision: number; refreshBatches: () => void;
+}) {
+  const [sourceRevision, setSourceRevision] = useState(0);
+  const sources = useResource<Source[]>(api, read || sync ? `${ingestionPath}/datasources` : null, sourceRevision);
+
+  return <>
+    <div className="ingestion-source-grid">
+      {configure && <ConfigureSource api={api} onSaved={() => setSourceRevision((current) => current + 1)} />}
+      {(read || sync) && <Panel title={sync ? '执行只读同步' : '已配置的只读数据源'}>
+        <ResourceState state={sources}>{(items) => items.length ? <>
+          <ul className="ingestion-source-list">{items.map((item) => <li key={item.datasource_id}>
+            <h3>{item.name}</h3><span>{dbNames[item.db_type]} · {item.source_system}</span>
+            {item.password_masked && <code aria-label="密码掩码">{item.password_masked}</code>}
+          </li>)}</ul>
+          {sync && <SyncSource api={api} sources={items} refreshBatches={refreshBatches} />}
+        </> : <p className="muted">当前工作空间还没有配置只读数据源。</p>}</ResourceState>
+      </Panel>}
+    </div>
+    {read && <BatchLedger api={api} revision={revision} />}
+  </>;
+}
