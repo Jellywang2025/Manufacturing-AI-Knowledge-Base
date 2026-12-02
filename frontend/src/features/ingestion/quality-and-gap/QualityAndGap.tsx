@@ -26,6 +26,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
   const allows = (permission: string) => profile.is_fde_admin || profile.permissions.includes(`ingestion:${permission}`);
   const canReadQuality = allows('quality:read');
   const canRun = allows('quality:run');
+  const canViewQuality = canReadQuality || canRun;
   const canConfirm = allows('quality:confirm');
   const canExport = allows('quality:export');
   const gapPermissions = { canRead: allows('gap:read'), canWrite: allows('gap:write'), canUpload: allows('gap:upload') };
@@ -38,10 +39,11 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
     error: run ? undefined : latest.error,
   };
   const tabs = [
-    { key: 'details', label: '字段体检明细', visible: canReadQuality || canRun },
+    { key: 'details', label: '字段体检明细', visible: canViewQuality },
     { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
   ].filter((item) => item.visible);
   const current = tabs.find((item) => item.key === section) ?? tabs[0];
+  const summaryState = current?.key === 'details' ? { value: run ?? null } : runState;
   const inspected = run?.dimensions.some((item) => item.total_count > 0);
   const aligned = run?.dimensions.some((item) => item.code === 'alignment' && item.total_count > 0);
 
@@ -79,8 +81,8 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         <div><dt>跨表关联对齐率</dt><dd className="tabular">{run && aligned ? percent(run.alignment_rate) : '—'}</dd></div>
         <div><dt>已登记 Data Gap 数量</dt><dd className="tabular">{gapList.value ? countText(gapList.value.length) : '—'}</dd></div>
       </dl>
-      {(canReadQuality || canRun) && <Panel title="六维合格率">
-        <ResourceState state={runState}>{(result) => result ? <>
+      {canViewQuality && <Panel title="六维合格率">
+        <ResourceState state={summaryState}>{(result) => result ? <>
           {!inspected && <p className="muted">当前工作空间暂无可体检的落仓记录。</p>}
           <ul className="quality-dimensions">
             {result.dimensions.map((dimension) => <li key={dimension.code} className="quality-dimension">
@@ -103,7 +105,9 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
             aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => setSection(item.key)}>{item.label}</Button>)}
         </div>
         <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
-          {current.key === 'details' && runState.value !== undefined && <Inspection key={run?.id} run={runState.value} />}
+          {current.key === 'details' && <ResourceState state={runState}>
+            {(value) => <Inspection key={value?.id} run={value} />}
+          </ResourceState>}
           {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
             runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
         </div>

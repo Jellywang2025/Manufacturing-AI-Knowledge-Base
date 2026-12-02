@@ -35,7 +35,7 @@ function summary(id: number, supplemented: boolean, issueCount: number): Quality
   };
 }
 
-function setup(admin = true, issueCount = 1, permissions: string[] = []) {
+function setup(admin = true, issueCount = 1, permissions: string[] = [], loadLatest?: () => Promise<Response>) {
   let saved: Reconciliation = { ...question };
   let ledger: DataGap[] = [];
   let run: QualityRun | null = null;
@@ -46,7 +46,7 @@ function setup(admin = true, issueCount = 1, permissions: string[] = []) {
       username: '经办人', workspace_id: 1, user_id: 2, is_fde_admin: admin, permissions,
     });
     if (path === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
-    if (path === `${prefix}/quality/checks/latest`) return Response.json(run);
+    if (path === `${prefix}/quality/checks/latest`) return loadLatest ? loadLatest() : Response.json(run);
     if (path === `${prefix}/quality/checks` && method === 'POST') {
       run = summary((run?.id ?? 0) + 1, ledger.some((item) => item.supplement_row_count > 0), issueCount);
       return Response.json(run);
@@ -84,6 +84,17 @@ function setup(admin = true, issueCount = 1, permissions: string[] = []) {
 }
 
 describe('体检与 Data Gap', () => {
+  it('在字段明细内呈现体检结果的加载状态和请求错误', async () => {
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { respond = resolve; });
+    setup(true, 1, [], () => pending);
+    const details = within(await screen.findByRole('tabpanel'));
+    expect(details.getByRole('status')).toHaveTextContent('正在加载');
+    respond(Response.json({ detail: '暂时无法读取体检结果' }, { status: 503 }));
+    expect(await details.findByRole('alert')).toHaveTextContent('暂时无法读取体检结果');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+  });
+
   it('分批渲染大量异常并能定位后续单据', async () => {
     const { user } = setup(true, 102);
     await user.click(await screen.findByRole('button', { name: '执行六维质量体检' }));
