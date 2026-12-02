@@ -32,6 +32,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -109,12 +110,23 @@ except BaseException:
 print("ready", flush=True)
 decision = sys.stdin.readline().strip()
 if decision == "rollback":
-    rollback()
+    # 新态服务可能已经修改卷内容。先移走整个新态，再逐项恢复旧态。
+    for root, stage in zip(roots, staging, strict=True):
+        rejected = stage / "rejected"
+        rejected.mkdir()
+        for child in sorted(root.iterdir()):
+            if child != stage:
+                child.rename(rejected / child.name)
+        for child in sorted((stage / "previous").iterdir()):
+            child.rename(root / child.name)
 elif decision != "commit":
     # 控制进程中断时保留原文件，以免与可能已切换的数据库失配。
     raise SystemExit("恢复未收到提交或回滚指令，已保留各卷 previous 目录")
 for stage in staging:
-    shutil.rmtree(stage)
+    try:
+        shutil.rmtree(stage)
+    except OSError as error:
+        print(f"警告：数据卷临时目录待清理：{stage}：{error}", file=sys.stderr)
 """
 
 COVERAGE = {
@@ -206,7 +218,10 @@ def operation_lock(lock):
         raise
     finally:
         if not retain:
-            lock.rmdir()
+            try:
+                lock.rmdir()
+            except OSError as error:
+                print(f"警告：备份恢复锁待清理：{lock}：{error}", file=sys.stderr)
 
 
 def sqlite_snapshot(source, target):
@@ -217,6 +232,21 @@ def sqlite_snapshot(source, target):
         live.backup(snapshot)
         if snapshot.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("SQLite 元数据库快照完整性检查失败")
+
+
+def remove_staging(stage):
+    def clear_readonly(remove, path, error):
+        entry = Path(path)
+        if (os.name != "nt" or not isinstance(error, PermissionError)
+                or remove not in (os.unlink, os.rmdir) or entry.is_symlink() or entry.is_junction()):
+            raise error
+        os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
+        remove(path)
+
+    try:
+        shutil.rmtree(stage, onexc=clear_readonly)
+    except OSError as error:
+        print(f"警告：恢复临时目录待清理：{stage}：{error}", file=sys.stderr)
 
 
 class LocalState:
@@ -308,7 +338,7 @@ class LocalState:
         finally:
             if not isinstance(sys.exception(), RecoveryRequired):
                 for stage in staging:
-                    shutil.rmtree(stage)
+                    remove_staging(stage)
 
 
 def run(command, **kwargs):
@@ -374,6 +404,10 @@ class ComposeState:
         return run(["docker", "exec", "-i", self.container, executable,
                     "--username", self.user, *args], **kwargs)
 
+    def start_service(self, service):
+        run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
+             "--no-build", "--wait", "--wait-timeout", "90", service], stdout=sys.stderr)
+
     @contextmanager
     def offline(self):
         stopped = []
@@ -387,16 +421,15 @@ class ComposeState:
                     run([*self.compose, "stop", service], stdout=sys.stderr)
                 elif state not in ("created", "exited"):
                     raise ValueError(f"{service} 状态不支持离线维护：{state}")
-            yield
+            yield stopped
         except RecoveryRequired:
             retain = True
-            print("为保留恢复现场，应用与 MinIO 保持停机。", file=sys.stderr)
+            print("已保留恢复现场，请核对应用与 MinIO 的停机状态。", file=sys.stderr)
             raise
         finally:
             if not retain:
                 for service in reversed(stopped):
-                    run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
-                         "--no-build", "--wait", "--wait-timeout", "90", service], stdout=sys.stderr)
+                    self.start_service(service)
 
     def volume_command(self, action, archive, key):
         readonly = ",readonly" if action == "restore" else ""
@@ -422,35 +455,51 @@ class ComposeState:
         key = uuid.uuid4().hex
         staging, previous = f"makb_next_{key}", f"makb_prev_{key}"
         maintenance = "--maintenance-db=template1"
-        with self.offline():
+        with self.offline() as stopped:
             self.pg("createdb", maintenance, "--template=template0", staging)
             try:
                 with (archive / "metadata.dump").open("rb") as dump:
                     self.pg("pg_restore", "--exit-on-error", "--single-transaction",
                             "--dbname", staging, stdin=dump)
-                self.switch_volumes_and_database(archive, key, staging, previous)
+                self.switch_volumes_and_database(archive, key, staging, previous, stopped)
             except RecoveryRequired:
                 print(f"待核对数据库：{self.database}、{staging}、{previous}", file=sys.stderr)
                 raise
             except BaseException:
                 self.pg("dropdb", maintenance, "--if-exists", staging)
                 raise
-            self.pg("dropdb", maintenance, previous)
+            try:
+                self.pg("dropdb", maintenance, previous)
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"警告：恢复已提交，旧数据库待清理：{previous}：{error}", file=sys.stderr)
 
-    def switch_volumes_and_database(self, archive, key, staging, previous):
-        sql = 'ALTER DATABASE :"live" RENAME TO :"previous";\nALTER DATABASE :"staging" RENAME TO :"live";\n'
+    def replace_database(self, retained, incoming):
+        sql = 'ALTER DATABASE :"live" RENAME TO :"retained";\nALTER DATABASE :"incoming" RENAME TO :"live";\n'
+        self.pg("psql", "-X", "--quiet", "--single-transaction", "--set=ON_ERROR_STOP=1",
+                "--dbname=template1", f"--set=live={self.database}", f"--set=retained={retained}",
+                f"--set=incoming={incoming}", "--file=-", input=sql, text=True, stdout=sys.stderr)
+
+    def verify_restored_services(self, stopped):
+        for service in reversed(self.writers):
+            self.start_service(service)
+        for service in self.writers:
+            if service not in stopped:
+                run([*self.compose, "stop", service], stdout=sys.stderr)
+        # 新态已经过健康检查，离开维护窗口时无需再启动。
+        stopped.clear()
+
+    def switch_volumes_and_database(self, archive, key, staging, previous, stopped):
         with subprocess.Popen(self.volume_command("restore", archive, key), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True) as worker:
             try:
                 if worker.stdout.readline().strip() != "ready":
                     raise RecoveryRequired("无法确认数据卷恢复状态")
-                database_error = None
+                restore_error = None
+                health_failed = False
                 try:
-                    self.pg("psql", "-X", "--quiet", "--single-transaction", "--set=ON_ERROR_STOP=1",
-                            "--dbname=template1", f"--set=live={self.database}", f"--set=staging={staging}",
-                            f"--set=previous={previous}", "--file=-", input=sql, text=True, stdout=sys.stderr)
+                    self.replace_database(previous, staging)
                 except subprocess.CalledProcessError as error:
-                    database_error = error
+                    restore_error = error
                     # 仅在能确认事务未提交时回滚数据卷。
                     outcome = self.pg(
                         "psql", "-XAt", "--dbname=template1", "--set=ON_ERROR_STOP=1",
@@ -460,15 +509,26 @@ class ComposeState:
                     ).stdout.split()
                     if outcome != [staging]:
                         raise RecoveryRequired("无法确认数据库切换状态")
-                decision = "rollback" if database_error else "commit"
+                else:
+                    try:
+                        self.verify_restored_services(stopped)
+                    except (OSError, KeyboardInterrupt, subprocess.CalledProcessError) as error:
+                        restore_error = error
+                        health_failed = True
+                        run([*self.compose, "stop", *self.writers], stdout=sys.stderr)
+                        self.replace_database(staging, previous)
+                decision = "rollback" if restore_error else "commit"
                 worker.stdin.write(decision + "\n")
                 worker.stdin.close()
                 if worker.wait() != 0:
                     raise RecoveryRequired("数据卷操作未确认完成")
             except (OSError, KeyboardInterrupt, RecoveryRequired, subprocess.CalledProcessError) as error:
                 raise RecoveryRequired(f"请检查数据卷恢复目录 .makb-restore-{key}：{error}") from error
-            if database_error:
-                raise database_error
+            if health_failed:
+                print("Compose 新态服务启动或健康检查失败，已回滚到恢复前的数据库与两个数据卷。",
+                      file=sys.stderr)
+            if restore_error:
+                raise restore_error
 
 
 def main():

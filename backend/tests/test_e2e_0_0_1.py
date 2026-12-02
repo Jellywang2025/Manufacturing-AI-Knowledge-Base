@@ -2,8 +2,10 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -221,7 +223,10 @@ def inspect_and_supplement(
     return confirmed.json(), improved, gap_ids
 
 
-def run_script(script: str, root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def run_script(
+    script: str, root: Path, *args: str,
+    scripts: Path = DEPLOY_DIR / "scripts", overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     git_bash = Path("D:/Git/bin/bash.exe")
     bash = str(git_bash) if sys.platform == "win32" and git_bash.is_file() else shutil.which("bash")
     assert bash, "备份恢复演练需要 Bash"
@@ -231,10 +236,11 @@ def run_script(script: str, root: Path, *args: str) -> subprocess.CompletedProce
         "BACKUP_PYTHON": sys.executable,
         "BACKUP_METADATA_FILE": str(root / "test.db"),
         "BACKUP_DIR": str(root / "备份 演练"),
+        **(overrides or {}),
     }
     return subprocess.run(
-        [bash, (DEPLOY_DIR / "scripts" / script).as_posix(), *args],
-        check=False, env=env, encoding="utf-8", capture_output=True, timeout=60,
+        [bash, (scripts / script).as_posix(), *args],
+        check=False, env=env, encoding="utf-8", capture_output=True, timeout=300,
     )
 
 
@@ -383,3 +389,172 @@ def test_ac08_local_dump_failure_leaves_no_partial_archive(
     restored = run_script("restore.sh", tmp_path, valid.stdout.strip())
     assert restored.returncode == 0, restored.stderr
     assert metadata.read_bytes() == dump
+
+
+def test_ac08_restore_cleans_previous_readonly_object(
+    isolated_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BACKUP_METADATA_KIND", "sqlite")
+    metadata = tmp_path / "test.db"
+    warehouse = Path(isolated_env["DUCKDB_DATA_DIR"])
+    warehouse.mkdir()
+    database = warehouse / "1.duckdb"
+    obj = Path(isolated_env["STORAGE_LOCAL_ROOT"]) / "fde-archive" / "1" / "proof.txt"
+    obj.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(metadata)) as db, db:
+        db.execute("CREATE TABLE version (value TEXT)")
+        db.execute("INSERT INTO version VALUES ('A')")
+    with duckdb.connect(str(database)) as db:
+        db.execute("CREATE TABLE version AS SELECT 'A' AS value")
+    obj.write_bytes(b"A")
+    snapshot = run_script("backup.sh", tmp_path)
+    assert snapshot.returncode == 0, snapshot.stderr
+
+    with closing(sqlite3.connect(metadata)) as db, db:
+        db.execute("UPDATE version SET value = 'B'")
+    with duckdb.connect(str(database)) as db:
+        db.execute("UPDATE version SET value = 'B'")
+    obj.write_bytes(b"B")
+    obj.chmod(stat.S_IREAD)
+    assert not obj.stat().st_mode & stat.S_IWRITE
+
+    restored = run_script("restore.sh", tmp_path, snapshot.stdout.strip())
+    assert restored.returncode == 0, restored.stderr
+    with closing(sqlite3.connect(metadata)) as db:
+        assert db.execute("SELECT value FROM version").fetchall() == [("A",)]
+    with duckdb.connect(str(database), read_only=True) as db:
+        assert db.execute("SELECT value FROM version").fetchall() == [("A",)]
+    assert obj.read_bytes() == b"A"
+    assert not list(tmp_path.rglob(".makb-restore-*"))
+
+
+def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
+    image = os.environ.get("MAKB_TEST_COMPOSE_PYTHON_IMAGE")
+    if not image:
+        pytest.skip("设置 MAKB_TEST_COMPOSE_PYTHON_IMAGE 使用本机已缓存的 Python 3.12 镜像")
+    postgres = os.environ.get("MAKB_TEST_COMPOSE_POSTGRES_IMAGE", "postgres:15-alpine")
+    scripts = tmp_path / "deploy" / "scripts"
+    shutil.copytree(DEPLOY_DIR / "scripts", scripts)
+    env_file = tmp_path / "fixture.env"
+    env_file.touch()
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    stop_signal = "import signal; signal.signal(signal.SIGTERM, lambda *_: exit(0)); signal.pause()"
+    health = (
+        "from pathlib import Path; "
+        "bad = Path('/probe/fail').exists() and Path('/data/duckdb/version').read_text() == 'A'; "
+        "Path('/data/created-during-unhealthy-start').touch() if bad else None; "
+        "raise SystemExit(int(bad))"
+    )
+    compose_file = scripts.parent / "docker-compose.yml"
+    compose_file.write_text(json.dumps({
+        "services": {
+            "app": {
+                "image": image, "entrypoint": ["python", "-c", stop_signal],
+                "environment": {
+                    "DATABASE_URL": "postgresql+psycopg://fixture:fixture@postgres/restore_fixture",
+                    "DUCKDB_DATA_DIR": "/data/duckdb", "STORAGE_BACKEND": "minio",
+                    "MINIO_ENDPOINT": "minio:9000",
+                },
+                "volumes": [
+                    "app_data:/data",
+                    {"type": "bind", "source": probe.as_posix(), "target": "/probe", "read_only": True},
+                ],
+                "healthcheck": {
+                    "test": ["CMD", "python", "-c", health],
+                    "interval": "1s", "timeout": "2s", "retries": 2,
+                },
+            },
+            "minio": {
+                "image": image, "entrypoint": ["python", "-c", stop_signal],
+                "volumes": ["object_data:/data"],
+            },
+            "postgres": {
+                "image": postgres,
+                "environment": {
+                    "POSTGRES_USER": "fixture", "POSTGRES_PASSWORD": "fixture",
+                    "POSTGRES_DB": "restore_fixture",
+                },
+                "volumes": ["pg_data:/var/lib/postgresql/data"],
+                "healthcheck": {
+                    "test": ["CMD", "pg_isready", "-U", "fixture", "-d", "restore_fixture"],
+                    "interval": "1s", "timeout": "2s", "retries": 15,
+                },
+            },
+        },
+        "volumes": {"app_data": {}, "object_data": {}, "pg_data": {}},
+    }), encoding="utf-8")
+    project = f"makb-ac08-{uuid.uuid4().hex[:12]}"
+    overrides = {
+        "BACKUP_MODE": "compose", "BACKUP_ENV_FILE": str(env_file),
+        "BACKUP_DIR": str(tmp_path / "backups"), "COMPOSE_PROJECT_NAME": project,
+    }
+    compose = [
+        "docker", "compose", "--project-name", project,
+        "-f", str(compose_file), "--env-file", str(env_file),
+    ]
+
+    def docker(*args: str) -> str:
+        result = subprocess.run(
+            [*compose, *args], check=False, capture_output=True, encoding="utf-8", timeout=90,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def sql(query: str, database: str = "restore_fixture") -> str:
+        return docker("exec", "-T", "postgres", "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                      "-U", "fixture", "-d", database, "-c", query)
+
+    def write_volume(service: str, filename: str, content: str) -> None:
+        script = (
+            "import sys; from pathlib import Path; p = Path('/data') / sys.argv[1]; "
+            "p.parent.mkdir(parents=True, exist_ok=True); p.write_text(sys.argv[2])"
+        )
+        docker("exec", "-T", service, "python", "-c", script, filename, content)
+
+    def volume(service: str) -> dict[str, str]:
+        script = (
+            "import json; from pathlib import Path; root = Path('/data'); "
+            "print(json.dumps({p.relative_to(root).as_posix(): p.read_text() "
+            "for p in root.rglob('*') if p.is_file()}))"
+        )
+        return json.loads(docker("exec", "-T", service, "python", "-c", script))
+
+    try:
+        docker("up", "-d", "--pull", "never", "--wait", "--wait-timeout", "30")
+        sql("CREATE TABLE version (value text); INSERT INTO version VALUES ('A')")
+        write_volume("app", "duckdb/version", "A")
+        write_volume("minio", "fde-archive/1/proof", "A")
+        snapshot = run_script("backup.sh", tmp_path, scripts=scripts, overrides=overrides)
+        assert snapshot.returncode == 0, snapshot.stderr
+
+        sql("UPDATE version SET value = 'B'; CREATE TABLE state_b_only (id int)")
+        sql("INSERT INTO state_b_only VALUES (42)")
+        write_volume("app", "duckdb/version", "B")
+        write_volume("app", "duckdb/b-only", "warehouse B")
+        write_volume("minio", "fde-archive/1/proof", "B")
+        write_volume("minio", "raw-uploads/1/b-only", "objects B")
+        (probe / "fail").touch()
+        restored = run_script(
+            "restore.sh", tmp_path, snapshot.stdout.strip(), scripts=scripts, overrides=overrides,
+        )
+        assert restored.returncode == 1 and "unhealthy" in restored.stderr
+        assert sql("SELECT value FROM version") == "B"
+        assert sql("SELECT id FROM state_b_only") == "42"
+        assert volume("app") == {"duckdb/version": "B", "duckdb/b-only": "warehouse B"}
+        assert volume("minio") == {"fde-archive/1/proof": "B", "raw-uploads/1/b-only": "objects B"}
+        assert "已回滚" in restored.stderr
+        assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'makb_%'", "template1") == "0"
+
+        (probe / "fail").unlink()
+        restored = run_script(
+            "restore.sh", tmp_path, snapshot.stdout.strip(), scripts=scripts, overrides=overrides,
+        )
+        assert restored.returncode == 0, restored.stderr
+        assert sql("SELECT value FROM version") == "A"
+        assert sql("SELECT to_regclass('state_b_only') IS NULL") == "t"
+        assert volume("app") == {"duckdb/version": "A"}
+        assert volume("minio") == {"fde-archive/1/proof": "A"}
+        assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'makb_%'", "template1") == "0"
+    finally:
+        docker("down", "--volumes")
