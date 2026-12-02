@@ -116,7 +116,7 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
     {canWrite && <div className="quality-actions">
       <Button variant="primary" onClick={() => openDialog({ kind: 'new' })}><Plus size={15} aria-hidden="true" />登记 Data Gap</Button>
     </div>}
-    <Feedback error={dialog ? undefined : action.result.error} message={action.result.message} />
+    <Feedback message={action.result.message} />
     <Feedback {...template.result} />
     {canRead && <ResourceState state={ledger}>{(items) => items.length ? <ul className="quality-gap-list">
       {items.map((item) => <li className="quality-gap-item" key={item.id}>

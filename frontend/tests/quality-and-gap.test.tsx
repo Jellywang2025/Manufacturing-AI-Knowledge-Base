@@ -57,6 +57,7 @@ function setup(admin = true, issueCount = 1) {
       return Response.json(saved);
     }
     if (path === `${prefix}/data-gaps`) {
+      if (method === 'POST' && !body.title) return Response.json({ detail: '请填写缺口标题' }, { status: 422 });
       if (method === 'POST') ledger = [{ ...body, id: 1, status: 'OPEN', supplement_row_count: 0, supplement_table: null }];
       return Response.json(method === 'POST' ? ledger[0] : ledger);
     }
@@ -150,5 +151,20 @@ describe('体检与 Data Gap', () => {
     expect(await screen.findByText('当前账号暂无体检与 Data Gap 权限。')).toBeVisible();
     expect(screen.queryByRole('tab')).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([path]) => path.startsWith(prefix))).toBe(false);
+  });
+
+  it('关闭登记窗口后消除该次表单错误', async () => {
+    const { user } = setup();
+    await user.click(await screen.findByRole('tab', { name: 'Data Gap 与极简补录' }));
+    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    const modal = within(await screen.findByRole('dialog'));
+    await user.type(modal.getByLabelText('缺口标题'), ' ');
+    await user.type(modal.getByLabelText('影响范围'), '仓库发货');
+    await user.type(modal.getByLabelText('降级策略'), '提示待补签收日期');
+    await user.type(modal.getByLabelText('责任人'), '仓库经办人');
+    await user.click(modal.getByRole('button', { name: '保存缺口' }));
+    expect(await modal.findByRole('alert')).toHaveTextContent('请填写缺口标题');
+    await user.click(modal.getByRole('button', { name: '取消' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
