@@ -432,6 +432,8 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
     image = os.environ.get("MAKB_TEST_COMPOSE_PYTHON_IMAGE")
     if not image:
         pytest.skip("设置 MAKB_TEST_COMPOSE_PYTHON_IMAGE 使用本机已缓存的 Python 3.12 镜像")
+    docker_cli = shutil.which("docker")
+    assert docker_cli, "已启用 Compose 回归测试，请确保 Docker CLI 可用"
     postgres = os.environ.get("MAKB_TEST_COMPOSE_POSTGRES_IMAGE", "postgres:15-alpine")
     scripts = tmp_path / "deploy" / "scripts"
     shutil.copytree(DEPLOY_DIR / "scripts", scripts)
@@ -490,7 +492,7 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
         "BACKUP_DIR": str(tmp_path / "backups"), "COMPOSE_PROJECT_NAME": project,
     }
     compose = [
-        "docker", "compose", "--project-name", project,
+        docker_cli, "compose", "--project-name", project,
         "-f", str(compose_file), "--env-file", str(env_file),
     ]
 
@@ -557,4 +559,10 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
         assert volume("minio") == {"fde-archive/1/proof": "A"}
         assert sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'makb_%'", "template1") == "0"
     finally:
-        docker("down", "--volumes")
+        test_failed = sys.exception() is not None
+        try:
+            docker("down", "--volumes")
+        except (AssertionError, OSError, subprocess.SubprocessError) as error:
+            if not test_failed:
+                raise
+            print(f"测试 Compose 项目待清理：{project}：{error}", file=sys.stderr)

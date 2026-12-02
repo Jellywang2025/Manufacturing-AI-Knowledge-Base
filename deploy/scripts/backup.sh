@@ -404,9 +404,9 @@ class ComposeState:
         return run(["docker", "exec", "-i", self.container, executable,
                     "--username", self.user, *args], **kwargs)
 
-    def start_service(self, service):
+    def start_services(self, *services):
         run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
-             "--no-build", "--wait", "--wait-timeout", "90", service], stdout=sys.stderr)
+             "--no-build", "--wait", "--wait-timeout", "90", *services], stdout=sys.stderr)
 
     @contextmanager
     def offline(self):
@@ -429,7 +429,7 @@ class ComposeState:
         finally:
             if not retain:
                 for service in reversed(stopped):
-                    self.start_service(service)
+                    self.start_services(service)
 
     def volume_command(self, action, archive, key):
         readonly = ",readonly" if action == "restore" else ""
@@ -480,8 +480,8 @@ class ComposeState:
                 f"--set=incoming={incoming}", "--file=-", input=sql, text=True, stdout=sys.stderr)
 
     def verify_restored_services(self, stopped):
-        for service in reversed(self.writers):
-            self.start_service(service)
+        self.start_services("minio")
+        self.start_services("minio", "app")
         for service in self.writers:
             if service not in stopped:
                 run([*self.compose, "stop", service], stdout=sys.stderr)
@@ -515,6 +515,7 @@ class ComposeState:
                     except (OSError, KeyboardInterrupt, subprocess.CalledProcessError) as error:
                         restore_error = error
                         health_failed = True
+                        print(f"Compose 新态服务启动或健康检查失败，开始回滚：{error}", file=sys.stderr)
                         run([*self.compose, "stop", *self.writers], stdout=sys.stderr)
                         self.replace_database(staging, previous)
                 decision = "rollback" if restore_error else "commit"
@@ -525,8 +526,7 @@ class ComposeState:
             except (OSError, KeyboardInterrupt, RecoveryRequired, subprocess.CalledProcessError) as error:
                 raise RecoveryRequired(f"请检查数据卷恢复目录 .makb-restore-{key}：{error}") from error
             if health_failed:
-                print("Compose 新态服务启动或健康检查失败，已回滚到恢复前的数据库与两个数据卷。",
-                      file=sys.stderr)
+                print("已回滚到恢复前的数据库与两个数据卷。", file=sys.stderr)
             if restore_error:
                 raise restore_error
 
