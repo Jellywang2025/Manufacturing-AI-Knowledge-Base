@@ -1,0 +1,275 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useLocation } from 'react-router-dom';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from '../src/app/App';
+import type { ArchiveAttachment, ArchiveNote, ChecklistItem, ItemStatus, Stage } from '../src/features/fde-checklist/api';
+
+const stages = [
+  ['target', '借势定靶'], ['extract', '降本取数'], ['quality', '体检与缺口处置'],
+  ['mapping', '映射与口径拍板'], ['handover', '验收交付与防烂尾'],
+];
+const originalTitle = '确认本厂先做的经营问题';
+const timestamp = '2026-10-18T06:25:00Z';
+const fileName = '访谈留痕.txt';
+
+function RouteProbe() {
+  return <output aria-label="当前地址">{useLocation().pathname}</output>;
+}
+
+function openRoute(path: string) {
+  sessionStorage.setItem('makb.session', 'fixture-session');
+  render(<MemoryRouter initialEntries={[path]}><App /><RouteProbe /></MemoryRouter>);
+}
+
+function fixture(admin: boolean, { populated = false, rejectCompletion = false } = {}) {
+  const workspace = { id: 27, code: 'factory-a', name: '一号工厂' };
+  const profile = {
+    is_fde_admin: admin, user_id: 5, username: admin ? '实施工程师' : '生产经办人',
+    role_names: ['生产'], role_ids: [], workspace_id: admin ? null : workspace.id,
+  };
+  const item: ChecklistItem = {
+    id: 11, stage_code: 'target', stage_name: '借势定靶', title: originalTitle, guide: '请与销售一起核对。',
+    tool_path: '/system/organization', status: 'PENDING', completed_by: null,
+    completed_by_name: null, completed_at: null, sort_order: 10,
+    note_count: 0, attachment_count: 0, deletion_pending: false,
+  };
+  const note: ArchiveNote = {
+    id: 21, item_title: originalTitle, author_name: profile.username, created_by: profile.user_id,
+    content: '财务已确认签收口径。', created_at: timestamp, updated_at: null,
+  };
+  const file: ArchiveAttachment = {
+    id: 42, item_title: originalTitle, filename: fileName, size_bytes: 10,
+    created_at: timestamp, deletion_pending: false,
+  };
+  const items: ChecklistItem[] = [item];
+  const notes: ArchiveNote[] = populated ? [note] : [];
+  const attachments: ArchiveAttachment[] = populated ? [file] : [];
+  function totals(records: ChecklistItem[]) {
+    const completed = records.filter((entry) => entry.status === 'COMPLETED').length;
+    const skipped = records.filter((entry) => entry.status === 'SKIPPED').length;
+    const total = records.length;
+    let progress = 0;
+    if (total > 0) progress = total === skipped ? 100 : Math.round(100 * completed / (total - skipped));
+    return { total, completed, skipped, progress };
+  }
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input).replace('/api/v1', '');
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    const json = (data: unknown, status = 200) => Response.json(data, { status });
+    if (url === '/auth/me') return json(profile);
+    if (url === '/workspaces') return json([workspace]);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('Authorization')).toBe('Bearer fixture-session');
+    expect(headers.get('X-Workspace-Id')).toBe('27');
+
+    if (url === '/fde/checklists') {
+      item.note_count = notes.length;
+      item.attachment_count = attachments.length;
+      const stageSummaries: Stage[] = stages.map(([stage_code, stage_name]) => ({
+        stage_code, stage_name, ...totals(items.filter((entry) => entry.stage_code === stage_code)),
+      }));
+      return json({ items, summary: { ...totals(items), stages: stageSummaries } });
+    }
+    if (url === '/fde/checklists/items' && method === 'POST') {
+      const created: ChecklistItem = {
+        ...item, ...body, id: 12, status: 'PENDING', note_count: 0, attachment_count: 0,
+        completed_by: null, completed_by_name: null, completed_at: null,
+      };
+      items.push(created);
+      return json(created, 201);
+    }
+    if (url === '/fde/checklists/items/12') {
+      const index = items.findIndex((record) => record.id === 12);
+      if (index < 0) return json({ detail: '找不到核对项' }, 404);
+      if (method === 'PATCH') {
+        Object.assign(items[index], body);
+        return json(items[index]);
+      }
+      items.splice(index, 1);
+      return new Response(null, { status: 204 });
+    }
+    if (url === '/fde/checklists/items/11' && method === 'PATCH') {
+      if (rejectCompletion) return json({ detail: '完成状态保存失败' }, 503);
+      const status = body.status as ItemStatus;
+      item.status = status;
+      item.completed_at = status === 'COMPLETED' ? timestamp : null;
+      item.completed_by = status === 'COMPLETED' ? profile.user_id : null;
+      item.completed_by_name = status === 'COMPLETED' ? profile.username : null;
+      return json(item);
+    }
+    if (url.endsWith('/notes') && url.includes('/items/')) {
+      if (method === 'POST') notes.push({ ...note, content: body.content });
+      return json(method === 'POST' ? notes.at(-1) : notes, method === 'POST' ? 201 : 200);
+    }
+    if (url === '/fde/checklists/notes/21') {
+      const index = notes.findIndex((record) => record.id === 21);
+      if (index < 0) return json({ detail: '找不到过程备注' }, 404);
+      if (method === 'PATCH') {
+        notes[index] = { ...notes[index], content: body.content, updated_at: timestamp };
+        return json(notes[index]);
+      }
+      notes.splice(index, 1);
+      return new Response(null, { status: 204 });
+    }
+    if (url.endsWith('/attachments') && url.includes('/items/')) {
+      if (method === 'POST') {
+        expect(init?.body).toBeInstanceOf(FormData);
+        const uploaded = (init?.body as FormData).get('file') as File;
+        expect(uploaded.name).toBe(fileName);
+        expect(headers.has('Content-Type')).toBe(false);
+        attachments.push({ ...file, size_bytes: uploaded.size });
+      }
+      return json(method === 'POST' ? attachments.at(-1) : attachments, method === 'POST' ? 201 : 200);
+    }
+    if (url === '/fde/checklists/attachments/42' && method === 'DELETE') {
+      const index = attachments.findIndex((record) => record.id === 42);
+      if (index < 0) return json({ detail: '找不到过程附件' }, 404);
+      attachments.splice(index, 1);
+      return new Response(null, { status: 204 });
+    }
+    if (url === '/fde/checklists/attachments/42/download') return new Response('访谈留痕');
+    if (url === '/fde/archive') return json({ notes, attachments });
+    if (url.startsWith('/system/')) return json([]);
+    throw new Error(`未预期的测试请求 ${method} ${url}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
+describe('FDE 核对表与过程档案', () => {
+  it('筛选阶段、完成核对并支持新增、编辑、跳过及删除', async () => {
+    fixture(true);
+    const user = userEvent.setup();
+    openRoute('/fde/checklists');
+    const progress = await screen.findByRole('progressbar', { name: '总体进度' });
+    expect(progress).toHaveAttribute('value', '0');
+    await user.click(screen.getByRole('button', { name: /借势定靶/ }));
+    const checklist = screen.getByRole('region', { name: '核对项清单' });
+    expect(within(checklist).queryByRole('region', { name: '降本取数' })).not.toBeInTheDocument();
+
+    await user.click(within(checklist).getByRole('checkbox', { name: `标记完成 ${originalTitle}` }));
+    await waitFor(() => expect(progress).toHaveAttribute('value', '100'));
+    expect(within(checklist).getByText('已完成 · 实施工程师')).toBeVisible();
+    expect(checklist.querySelector('time')).toHaveAttribute('datetime', timestamp);
+
+    await user.click(within(checklist).getByRole('button', { name: '新增核对项' }));
+    const create = screen.getByRole('dialog', { name: '新增核对项' });
+    await user.type(within(create).getByLabelText('核对项标题'), '核实尾批签收');
+    await user.selectOptions(within(create).getByLabelText('快捷工具'), '/system/organization');
+    await user.click(within(create).getByRole('button', { name: '保存核对项' }));
+    const row = (await within(checklist).findByRole('button', { name: '核实尾批签收' })).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: '编辑' }));
+    const edit = screen.getByRole('dialog', { name: '编辑核对项' });
+    await user.type(within(edit).getByLabelText('核对项标题'), '明细');
+    await user.click(within(edit).getByRole('button', { name: '保存核对项' }));
+    await within(row).findByRole('button', { name: '核实尾批签收明细' });
+    await user.click(within(row).getByRole('button', { name: '本厂跳过' }));
+    expect(await within(row).findByRole('button', { name: '恢复待办' })).toBeVisible();
+    expect(progress).toHaveAttribute('value', '100');
+    expect(screen.getByText('已完成 1 / 1 项 · 已跳过 1 项')).toBeVisible();
+    await user.click(within(row).getByRole('button', { name: '删除' }));
+    await user.click(within(screen.getByRole('dialog', { name: '删除核对项' })).getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(row).not.toBeInTheDocument());
+
+    await user.click(within(checklist).getByRole('link', { name: '组织与权限' }));
+    expect(screen.getByLabelText('当前地址')).toHaveTextContent('/system/organization');
+  });
+
+  it('在隔离抽屉写、改、删过程备注并上传和删除附件', async () => {
+    fixture(true);
+    const user = userEvent.setup();
+    openRoute('/fde/checklists');
+    const trigger = await screen.findByRole('button', { name: originalTitle });
+    await user.click(trigger);
+    const region = screen.getByRole('complementary', { name: '核对项留痕' });
+    const drawer = within(region);
+    expect(trigger).toHaveAttribute('aria-controls', region.id);
+    expect(drawer.getByRole('heading', { name: originalTitle })).toHaveFocus();
+    expect(drawer.getByText('内部过程档案 · 默认绝不进入企业员工问答与 MCP 检索')).toBeVisible();
+    await user.type(drawer.getByLabelText('添加过程备注'), '经办人已核对');
+    await user.click(drawer.getByRole('button', { name: '添加备注' }));
+    expect(await drawer.findByText('经办人已核对')).toBeVisible();
+    expect(await screen.findByText('备注 1')).toBeVisible();
+
+    await user.click(drawer.getByRole('button', { name: '编辑备注' }));
+    const edit = screen.getByRole('dialog', { name: '编辑过程备注' });
+    await user.type(within(edit).getByLabelText('备注内容'), '签收日期');
+    await user.click(within(edit).getByRole('button', { name: '保存备注' }));
+    expect(await drawer.findByText('经办人已核对签收日期')).toBeVisible();
+    await user.click(drawer.getByRole('button', { name: '删除备注' }));
+    await user.click(within(screen.getByRole('dialog', { name: '删除过程备注' })).getByRole('button', { name: '确认删除' }));
+    await drawer.findByText('还没有过程备注。');
+
+    await user.upload(drawer.getByLabelText('上传附件'), new File(['访谈留痕'], fileName, { type: 'text/plain' }));
+    expect(await drawer.findByText(fileName)).toBeVisible();
+    expect(await screen.findByText('附件 1')).toBeVisible();
+    await user.click(drawer.getByRole('button', { name: '删除附件' }));
+    await user.click(within(screen.getByRole('dialog', { name: '删除过程附件' })).getByRole('button', { name: '确认删除' }));
+    await drawer.findByText('还没有过程附件。');
+    expect(await screen.findByText('附件 0')).toBeVisible();
+    await user.click(drawer.getByRole('button', { name: '关闭留痕' }));
+    expect(trigger).toHaveFocus();
+  });
+
+  it('保存完成状态失败时，新打开的编辑弹窗没有旧报错', async () => {
+    fixture(true, { rejectCompletion: true });
+    const user = userEvent.setup();
+    openRoute('/fde/checklists');
+    await user.click(await screen.findByRole('checkbox', { name: `标记完成 ${originalTitle}` }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('完成状态保存失败');
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    const dialog = screen.getByRole('dialog', { name: '编辑核对项' });
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('超过单份上限的附件在客户端提示并停止上传', async () => {
+    const fetch = fixture(true);
+    const user = userEvent.setup();
+    openRoute('/fde/checklists');
+    await user.click(await screen.findByRole('button', { name: originalTitle }));
+    const drawer = within(screen.getByRole('complementary', { name: '核对项留痕' }));
+    const oversized = new File(['内容'], fileName, { type: 'text/plain' });
+    Object.defineProperty(oversized, 'size', { value: 26 * 1024 * 1024 });
+    await user.upload(drawer.getByLabelText('上传附件'), oversized);
+    expect(await drawer.findByRole('alert')).toHaveTextContent('附件不能超过 25 MiB');
+    expect(fetch.mock.calls.some(([url, init]) => String(url).endsWith('/attachments') && init?.method === 'POST')).toBe(false);
+  });
+
+  it('按当前工作空间查看档案并使用鉴权请求下载', async () => {
+    const fetch = fixture(true, { populated: true });
+    const createObjectURL = vi.fn(() => 'blob:process-archive');
+    const revokeObjectURL = vi.fn();
+    class TestURL extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    }
+    vi.stubGlobal('URL', TestURL);
+    let downloadName: string | undefined;
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloadName = this.download;
+    });
+    try {
+      openRoute('/fde/archive');
+      expect(await screen.findByText('财务已确认签收口径。')).toBeVisible();
+      await userEvent.click(screen.getByRole('button', { name: `下载 ${fileName}` }));
+      await waitFor(() => expect(downloadName).toBe(fileName));
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls.some(([url]) => url === '/api/v1/fde/checklists/attachments/42/download')).toBe(true);
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it.each(['/fde/checklists', '/fde/archive'])('企业角色访问 %s 会跳回经营预警且不请求 FDE 数据', async (path) => {
+    const fetch = fixture(false);
+    openRoute(path);
+    expect(await screen.findByRole('heading', { name: '经营预警概览' })).toBeVisible();
+    expect(screen.getByLabelText('当前地址')).toHaveTextContent('/analysis/overview');
+    const nav = within(screen.getByRole('navigation', { name: '工作台导航' }));
+    expect(nav.queryByText('FDE 入企治理')).not.toBeInTheDocument();
+    expect(nav.queryByRole('link', { name: '内部过程档案' })).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => String(url).startsWith('/api/v1/fde/'))).toBe(false);
+  });
+});

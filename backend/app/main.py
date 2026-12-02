@@ -1,0 +1,99 @@
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
+
+from app.core.config import Settings
+from app.core.crypto import CredentialCipher
+from app.core.security import SessionTokens
+from app.infra.db import make_engine, make_session_factory, migrate
+from app.infra.duckdb_manager import DuckDBManager
+from app.infra.minio_client import create_storage_provider
+from app.infra.model_gateway import ModelGateway
+from app.modules.fde_checklist.router import router as checklist_router
+from app.modules.fde_checklist.service import clone_otc_template
+from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
+from app.modules.ingestion.router_load import router as ingestion_router
+from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
+from app.modules.ingestion.router_quality import router as quality_router
+from app.modules.system.router import router as system_router
+from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    module_routers: Sequence[APIRouter] = (),
+    workspace_created_hooks: Sequence[WorkspaceCreatedHook] = (),
+    module_permissions: Mapping[str, str] | None = None,
+) -> FastAPI:
+    settings = settings or Settings()  # pyright: ignore[reportCallIssue]
+    cipher = CredentialCipher(settings.app_secret_encryption_key.get_secret_value())
+    tokens = SessionTokens(settings)
+    gateway = ModelGateway(settings)
+    storage = create_storage_provider(settings)
+    engine = make_engine(settings)
+    factory = make_session_factory(engine)
+    permission_catalog = dict(module_permissions or {}) | INGESTION_PERMISSIONS | QUALITY_PERMISSIONS
+
+    def prepare_database() -> None:
+        migrate(engine)
+        with factory() as db:
+            initialize_system(db, settings, permission_catalog)
+
+    @asynccontextmanager
+    async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+        try:
+            await run_in_threadpool(prepare_database)
+            yield
+        finally:
+            await run_in_threadpool(engine.dispose)
+
+    app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
+    app.state.settings = settings
+    app.state.session_factory = factory
+    app.state.credential_cipher = cipher
+    app.state.session_tokens = tokens
+    app.state.model_gateway = gateway
+    app.state.storage_provider = storage
+    app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
+    app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
+        # Pydantic 的原始错误含输入值，统一返回无正文回显的错误。
+        return JSONResponse({"detail": "提交的信息格式不正确，请检查后重试"}, status_code=422)
+
+    @app.exception_handler(IntegrityError)
+    async def conflicting_record(_request: Request, _error: IntegrityError) -> JSONResponse:
+        return JSONResponse({"detail": "编码或账号已存在，或记录已发生变化"}, status_code=409)
+
+    @app.get("/api/v1/health", tags=["健康检查"])
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.include_router(system_router, prefix="/api/v1")
+    app.include_router(checklist_router, prefix="/api/v1")
+    app.include_router(ingestion_router, prefix="/api/v1")
+    app.include_router(quality_router, prefix="/api/v1")
+    for router in module_routers:
+        app.include_router(router, prefix="/api/v1")
+
+    dist = settings.frontend_dist_dir.resolve()
+    if (dist / "index.html").is_file():
+        assets = dist / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+        @app.get("/{path:path}", include_in_schema=False)
+        def frontend(path: str) -> FileResponse:
+            if path == "api" or path.startswith("api/"):
+                raise HTTPException(404, "接口不存在")
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
+
+    return app

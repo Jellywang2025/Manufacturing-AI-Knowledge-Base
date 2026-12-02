@@ -1,0 +1,265 @@
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Annotated, Literal
+
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.security import TOKEN_PREFIX, SessionTokens, hash_mcp_token
+from app.infra.db import Database
+from app.modules.system.models import (
+    AuditLog,
+    DataScope,
+    Department,
+    McpToken,
+    Role,
+    RoleDepartment,
+    RolePermission,
+    User,
+    UserRole,
+    Workspace,
+    as_utc,
+    utc_now,
+)
+
+bearer = HTTPBearer(auto_error=False)
+
+
+@dataclass(frozen=True)
+class PermissionContext:
+    workspace_id: int | None
+    user_id: int | None
+    is_fde_admin: bool
+    role_ids: tuple[int, ...]
+    dept_id: int | None
+    dept_descendants: frozenset[int]
+    data_scope: DataScope
+    permissions: frozenset[str]
+    allowed_dept_ids: frozenset[int]
+    include_self: bool
+    credential_type: Literal["web", "mcp"]
+    role_names: tuple[str, ...] = ()
+
+    def allows(self, permission: str) -> bool:
+        return self.is_fde_admin or permission in self.permissions
+
+    def selected_workspace(self) -> int:
+        if self.workspace_id is None:
+            raise HTTPException(400, "请先选择企业工作空间")
+        return self.workspace_id
+
+
+def descendants(db: Session, workspace_id: int, dept_id: int) -> Sequence[Department]:
+    return db.scalars(
+        select(Department)
+        .where(
+            Department.workspace_id == workspace_id,
+            (
+                Department.ancestors.like(f"%,{dept_id},%")
+                | Department.ancestors.like(f"%,{dept_id}")
+            ),
+        )
+        .order_by(Department.id)
+    ).all()
+
+
+def _workspace_target(request: Request) -> int | None:
+    values = [
+        *request.headers.getlist("X-Workspace-Id"),
+        *request.query_params.getlist("workspace_id"),
+    ]
+    if not values:
+        return None
+    if any(not item.isascii() or not item.isdecimal() or len(item) > 10 for item in values):
+        raise HTTPException(403, "无权访问所选工作空间")
+    selected = int(values[0])
+    if not 0 < selected <= 2_147_483_647 or any(int(item) != selected for item in values):
+        raise HTTPException(403, "无权访问所选工作空间")
+    return selected
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
+
+
+def _web_user(db: Session, request: Request, token: str) -> User:
+    session_tokens: SessionTokens = request.app.state.session_tokens
+    try:
+        user_id, version = session_tokens.verify(token)
+    except ValueError:
+        raise _unauthorized() from None
+    user = db.get(User, user_id)
+    if user is None or user.auth_version != version:
+        raise _unauthorized()
+    return user
+
+
+def get_web_user(
+    request: Request,
+    db: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> User:
+    if credentials is None or len(credentials.credentials) > 4096:
+        raise _unauthorized()
+    return _web_user(db, request, credentials.credentials)
+
+
+def _build_context(
+    db: Session,
+    workspace_id: int | None,
+    user: User | None,
+    token: McpToken | None,
+) -> PermissionContext:
+    admin = bool(user and user.is_fde_admin and token is None)
+    user_id = user.id if user else None
+    dept_id = user.dept_id if user else None
+    child_ids = (
+        frozenset(dept.id for dept in descendants(db, workspace_id, dept_id))
+        if workspace_id is not None and dept_id is not None
+        else frozenset()
+    )
+
+    roles: Sequence[Role] = ()
+    if not admin:
+        query = select(Role).where(Role.workspace_id == workspace_id).order_by(Role.id)
+        if token and token.bound_role_id is not None:
+            roles = db.scalars(query.where(Role.id == token.bound_role_id)).all()
+            if not roles:
+                raise _unauthorized()
+        elif user_id is not None:
+            roles = db.scalars(
+                query.join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
+            ).all()
+    role_ids = tuple(role.id for role in roles)
+    permissions = (
+        frozenset(
+            db.scalars(
+                select(RolePermission.permission_code).where(RolePermission.role_id.in_(role_ids))
+            )
+        )
+        if roles
+        else frozenset()
+    )
+    scopes = {DataScope(role.data_scope) for role in roles} or {DataScope.SELF_ONLY}
+    if admin:
+        scopes = {DataScope.ALL}
+    effective_scope = next(scope for scope in DataScope if scope in scopes)
+
+    # 多角色按授权范围取并集，后续查数须使用 allowed_dept_ids 和 include_self。
+    allowed_dept_ids: set[int] = set()
+    if DataScope.CUSTOM_DEPT in scopes:
+        custom_role_ids = [role.id for role in roles if role.data_scope == DataScope.CUSTOM_DEPT]
+        allowed_dept_ids.update(
+            db.scalars(
+                select(Department.id)
+                .join(RoleDepartment, RoleDepartment.dept_id == Department.id)
+                .where(
+                    Department.workspace_id == workspace_id,
+                    RoleDepartment.role_id.in_(custom_role_ids),
+                )
+            )
+        )
+    if dept_id is not None and scopes & {DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD}:
+        allowed_dept_ids.add(dept_id)
+    if DataScope.DEPT_AND_CHILD in scopes:
+        allowed_dept_ids.update(child_ids)
+
+    return PermissionContext(
+        workspace_id,
+        user_id,
+        admin,
+        role_ids,
+        dept_id,
+        child_ids,
+        effective_scope,
+        permissions,
+        frozenset(allowed_dept_ids),
+        user_id is not None and DataScope.SELF_ONLY in scopes,
+        "mcp" if token else "web",
+        role_names=tuple(role.name for role in roles),
+    )
+
+
+def get_permission_context(
+    request: Request,
+    db: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> PermissionContext:
+    if credentials is None or len(credentials.credentials) > 4096:
+        raise _unauthorized()
+    credential = credentials.credentials
+    target = _workspace_target(request)
+    if credential.startswith(TOKEN_PREFIX):
+        token = db.scalar(select(McpToken).where(McpToken.token_hash == hash_mcp_token(credential)))
+        if token is None or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
+            raise _unauthorized()
+        if target is not None and target != token.workspace_id:
+            raise HTTPException(403, "无权访问所选工作空间")
+        user = db.get(User, token.bound_user_id) if token.bound_user_id is not None else None
+        if token.bound_user_id is not None and (
+            user is None
+            or user.is_fde_admin
+            or user.must_change_password
+            or user.workspace_id != token.workspace_id
+        ):
+            raise _unauthorized()
+        context = _build_context(db, token.workspace_id, user, token)
+        db.add(
+            AuditLog(
+                workspace_id=token.workspace_id,
+                user_id=context.user_id,
+                mcp_token_id=token.id,
+                action="mcp.authenticate",
+            )
+        )
+        db.commit()
+        return context
+
+    user = _web_user(db, request, credential)
+    if user.must_change_password:
+        raise HTTPException(403, "请先修改初始密码")
+    if user.is_fde_admin:
+        if target is not None and db.get(Workspace, target) is None:
+            raise HTTPException(404, "工作空间不存在")
+        return _build_context(db, target, user, None)
+    if user.workspace_id is None or (target is not None and target != user.workspace_id):
+        raise HTTPException(403, "无权访问所选工作空间")
+    return _build_context(db, user.workspace_id, user, None)
+
+
+Context = Annotated[PermissionContext, Depends(get_permission_context)]
+
+
+def get_web_context(context: Context) -> PermissionContext:
+    if context.credential_type != "web":
+        raise HTTPException(403, "此操作需要使用工作台账号登录")
+    return context
+
+
+WebContext = Annotated[PermissionContext, Depends(get_web_context)]
+
+
+def require_fde_admin(context: WebContext) -> PermissionContext:
+    if not context.is_fde_admin:
+        raise HTTPException(403, "此操作仅向 FDE 超管开放")
+    return context
+
+
+def require_permission(permission: str) -> Callable[..., PermissionContext]:
+    def authorize(context: Context) -> PermissionContext:
+        if not context.allows(permission):
+            raise HTTPException(403, "当前账号缺少操作权限")
+        return context
+
+    return authorize
+
+
+def require_web_permission(permission: str) -> Callable[..., PermissionContext]:
+    def authorize(context: WebContext) -> PermissionContext:
+        if not context.allows(permission):
+            raise HTTPException(403, "当前账号缺少操作权限")
+        return context
+
+    return authorize

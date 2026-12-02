@@ -1,0 +1,148 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { App } from '../src/app/App';
+
+const batch = {
+  batch_id: 17, source_system: 'ERP', status: 'completed', target_table: 'raw_orders', row_count: 2,
+  filename: 'orders.csv', datasource_id: null, created_at: '2026-05-11T01:30:00Z',
+  storage_key: 'raw-uploads/5/17/original.csv', sheet_name: null,
+};
+
+function openPage(permissions: string[] = [], admin = true) {
+  sessionStorage.setItem('makb.session', 'session-for-test');
+  let failedSync = false;
+  const requests = vi.fn(async (url: string, options?: RequestInit) => {
+    const { pathname, searchParams } = new URL(url, 'https://local.test');
+    const path = pathname.replace('/api/v1', '');
+    if (path === '/auth/me') return Response.json({
+      username: '工厂成员', is_fde_admin: admin, workspace_id: admin ? null : 5, permissions,
+    });
+    if (path === '/workspaces') return Response.json([{ id: 5, name: '工厂 A' }]);
+    if (path === '/ingestion/cde-list') {
+      const finance = searchParams.get('role') === 'finance';
+      return Response.json([{
+        role: finance ? 'finance' : 'sales', table_code: 'orders', table_name: finance ? '开票台账' : '销售订单',
+        required_fields: [{ field_code: 'order_no', field_name: '单号' }],
+        sample_rows: [{ order_no: '001' }, { order_no: '002' }, { order_no: '003' }],
+        masking_boundary: '用代号替换客户', plain_guide: '按实际单号填写',
+      }]);
+    }
+    if (path === '/ingestion/uploads') return Response.json(batch);
+    if (path === '/ingestion/batches') return Response.json(failedSync ? [
+      { ...batch, batch_id: 19, status: 'failed', row_count: 0 }, batch,
+    ] : [batch]);
+    if (path === '/ingestion/batches/17') return Response.json(batch);
+    if (path === '/ingestion/datasources' && options?.method === 'POST') return Response.json({ datasource_id: 3 });
+    if (path === '/ingestion/datasources') return Response.json([
+      { datasource_id: 3, source_system: 'ERP', name: '订单库', db_type: 'postgresql', password_masked: '****9876' },
+      { datasource_id: 4, source_system: '仓储', name: '仓储库', db_type: 'sqlite', password_masked: '' },
+    ]);
+    if (path === '/ingestion/datasources/3/sync') {
+      if (String(options?.body).includes('failed_orders')) {
+        failedSync = true;
+        return Response.json({ detail: '落仓未完成，请查看批次台账后重试' }, { status: 503 });
+      }
+      return Response.json({ ...batch, batch_id: 18 });
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal('fetch', requests);
+  render(<MemoryRouter initialEntries={['/data/sources']}><App /></MemoryRouter>);
+  return { requests, user: userEvent.setup() };
+}
+
+test('按岗位切换取数清单并查看三行脱敏样例', async () => {
+  const { user, requests } = openPage();
+  expect(await screen.findByText('销售订单')).toBeVisible();
+  await user.selectOptions(screen.getByLabelText('经办岗位'), 'finance');
+  expect(await screen.findByText('开票台账')).toBeVisible();
+  expect(screen.queryByText('销售订单')).not.toBeInTheDocument();
+  await user.click(screen.getByText('查看 3 条样例'));
+  expect(screen.getByText('003')).toBeVisible();
+  expect(requests).toHaveBeenCalledWith('/api/v1/ingestion/cde-list?role=finance', expect.anything());
+});
+
+test('上传带空间头的 CSV，显示行数并从台账查看详情', async () => {
+  const { user, requests } = openPage();
+  await user.click(await screen.findByRole('button', { name: '文件上传' }));
+  await user.type(screen.getByLabelText('来源系统'), 'ERP');
+  await user.type(screen.getByLabelText('目标原始表'), 'raw_orders');
+  await user.type(screen.getByLabelText('单号列'), 'order_no');
+  const fileInput = screen.getByLabelText<HTMLInputElement>('选择文件');
+  const file = new File(['order_no\n001'], 'orders.csv', { type: 'text/csv' });
+  await user.upload(fileInput, file);
+  expect(fileInput.files?.[0]).toBe(file);
+  // jsdom 的文件选择模拟不会更新原生 required 状态，实际表单点击另外用 Chrome 验证。
+  fireEvent.submit(screen.getByRole('button', { name: '上传并落仓' }).closest('form')!);
+  expect(await screen.findByText('批次 17 已落仓 2 行')).toBeVisible();
+  const upload = requests.mock.calls.find(([path]) => path.endsWith('/uploads'))?.[1];
+  expect(new Headers(upload?.headers).get('X-Workspace-Id')).toBe('5');
+  expect((upload?.body as FormData).get('target_table')).toBe('raw_orders');
+  expect((upload?.body as FormData).get('doc_no_column')).toBe('order_no');
+  expect(((upload?.body as FormData).get('file') as File).name).toBe('orders.csv');
+
+  await user.click(screen.getByRole('button', { name: '只读同步与批次' }));
+  await user.click(await screen.findByRole('button', { name: '查看批次 17' }));
+  const detail = await screen.findByRole('dialog');
+  expect(await within(detail).findByText('raw-uploads/5/17/original.csv')).toBeVisible();
+});
+
+test('源库密码输入掩码，保存后清空，并执行所选源库的只读同步', async () => {
+  const { user, requests } = openPage();
+  await user.click(await screen.findByRole('button', { name: '只读同步与批次' }));
+  expect(await screen.findByText('****9876')).toBeVisible();
+  const configure = screen.getByRole('region', { name: '配置只读数据源' });
+  const password = within(configure).getByLabelText('只读密码');
+  expect(password).toHaveAttribute('type', 'password');
+  fireEvent.change(within(configure).getByLabelText('数据源名称'), { target: { value: '订单库' } });
+  fireEvent.change(within(configure).getByLabelText('来源系统'), { target: { value: 'ERP' } });
+  fireEvent.change(within(configure).getByLabelText('连接地址'), { target: { value: 'postgresql://reader@db/erp' } });
+  await user.selectOptions(within(configure).getByLabelText('数据库类型'), 'sqlite');
+  expect(within(configure).getByLabelText('连接地址')).toHaveValue('');
+  fireEvent.change(within(configure).getByLabelText('连接地址'), { target: { value: 'sqlite:////data/sources/5/source.sqlite3' } });
+  await user.selectOptions(within(configure).getByLabelText('数据库类型'), 'postgresql');
+  expect(within(configure).getByLabelText('连接地址')).toHaveValue('postgresql://reader@db/erp');
+  expect(within(configure).getByLabelText('只读密码')).toHaveAttribute('type', 'password');
+  const currentPassword = within(configure).getByLabelText('只读密码');
+  fireEvent.change(currentPassword, { target: { value: 'test-password-9876' } });
+  await user.click(within(configure).getByRole('button', { name: '保存数据源' }));
+  expect(await within(configure).findByText('已保存只读数据源')).toBeVisible();
+  expect(currentPassword).toHaveValue('');
+  await user.selectOptions(within(configure).getByLabelText('数据库类型'), 'sqlite');
+  expect(within(configure).getByLabelText('连接地址')).toHaveValue('');
+
+  const sync = screen.getByRole('region', { name: '执行只读同步' });
+  await user.selectOptions(await within(sync).findByLabelText('只读数据源'), '3');
+  const query = 'SELECT order_no FROM orders';
+  fireEvent.change(within(sync).getByLabelText('只读查询'), { target: { value: query } });
+  fireEvent.change(within(sync).getByLabelText('目标原始表'), { target: { value: 'raw_orders' } });
+  await user.click(within(sync).getByRole('button', { name: '同步并落仓' }));
+  expect(await within(sync).findByText('批次 18 已落仓 2 行')).toBeVisible();
+  const syncRequest = requests.mock.calls.find(([path]) => path.endsWith('/datasources/3/sync'))?.[1];
+  expect(JSON.parse(String(syncRequest?.body))).toEqual({ query, target_table: 'raw_orders' });
+  await user.selectOptions(within(sync).getByLabelText('只读数据源'), '4');
+  expect(within(sync).queryByText('批次 18 已落仓 2 行')).not.toBeInTheDocument();
+});
+
+test('同步失败时刷新台账并显示已登记的失败批次', async () => {
+  const { user } = openPage();
+  await user.click(await screen.findByRole('button', { name: '只读同步与批次' }));
+  const sync = screen.getByRole('region', { name: '执行只读同步' });
+  await user.selectOptions(await within(sync).findByLabelText('只读数据源'), '3');
+  fireEvent.change(within(sync).getByLabelText('只读查询'), { target: { value: 'SELECT order_no FROM failed_orders' } });
+  fireEvent.change(within(sync).getByLabelText('目标原始表'), { target: { value: 'raw_orders' } });
+  expect(await screen.findByRole('button', { name: '查看批次 17' })).toBeVisible();
+  await user.click(within(sync).getByRole('button', { name: '同步并落仓' }));
+  expect(await within(sync).findByRole('alert')).toHaveTextContent('落仓未完成');
+  expect(await screen.findByRole('button', { name: '查看批次 19' })).toBeVisible();
+  expect(screen.getByText('落仓失败')).toBeVisible();
+});
+
+test('企业角色仅呈现其获授权的落仓入口', async () => {
+  const { requests } = openPage(['ingestion:read'], false);
+  expect(await screen.findByText('销售订单')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '文件上传' })).not.toBeInTheDocument();
+  expect(requests.mock.calls.some(([url]) => url.includes('/ingestion/uploads'))).toBe(false);
+});

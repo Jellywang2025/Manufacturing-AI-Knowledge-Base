@@ -1,0 +1,52 @@
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from importlib import import_module
+from importlib.util import find_spec
+from pathlib import Path
+
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    environment = {
+        "DATABASE_URL": f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}",
+        "STORAGE_BACKEND": "local",
+        "STORAGE_LOCAL_ROOT": str(tmp_path / "storage"),
+        "DUCKDB_DATA_DIR": str(tmp_path / "duckdb"),
+        "LLM_MOCK_MODE": "true",
+        "APP_SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
+        "BOOTSTRAP_FDE_ADMIN_USERNAME": "fde_admin",
+        "BOOTSTRAP_FDE_ADMIN_PASSWORD": "TestOnly-InitPass!2026",
+        "DEFAULT_LLM_BASE_URL": "https://llm-default.invalid/v1",
+        "DEFAULT_LLM_API_KEY": "sk-env-default-4321",
+        "DEFAULT_LLM_MODEL": "default-fixture-model",
+    }
+    monkeypatch.chdir(tmp_path)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    return environment
+
+
+@pytest.fixture
+def open_client(
+    isolated_env: dict[str, str],
+) -> Callable[[], AbstractContextManager[TestClient]]:
+    @contextmanager
+    def start_app() -> Iterator[TestClient]:
+        # 在用例执行阶段启动应用，保持未实现基线也能收集全部用例。
+        if find_spec("app") is None or find_spec("app.main") is None:
+            pytest.fail("S1 尚未提供 app.main:create_app", pytrace=False)
+        module = import_module("app.main")
+        create_app = getattr(module, "create_app", None)
+        if not callable(create_app):
+            pytest.fail("S1 尚未提供 app.main:create_app", pytrace=False)
+        app = create_app()
+        assert isinstance(app, FastAPI), "app.main:create_app 必须返回 FastAPI 应用"
+        with TestClient(app) as client:
+            yield client
+
+    return start_app

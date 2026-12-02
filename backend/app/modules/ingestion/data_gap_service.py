@@ -1,0 +1,305 @@
+from _thread import LockType
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from threading import Lock
+from weakref import WeakValueDictionary
+
+from duckdb import DuckDBPyConnection
+from fastapi import HTTPException, UploadFile
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext
+from app.infra.duckdb_manager import DuckDBManager
+from app.infra.minio_client import StorageProvider
+from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
+from app.modules.ingestion.loader_raw import MAX_UPLOAD_BYTES, Archive, RawGrid, parse_upload
+from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
+from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
+from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
+from app.modules.system.models import utc_now
+from app.modules.system.service import audit
+
+RECEIPT = "missing_receipt_date"
+ALLOCATION = "missing_production_allocation"
+_WRITE_LOCKS: WeakValueDictionary[int, LockType] = WeakValueDictionary()
+_WRITE_LOCKS_GUARD = Lock()
+
+
+def workspace_write_lock(workspace_id: int) -> LockType:
+    # 正在持有或等待的调用保留锁的引用，空闲工作空间的锁可自动回收。
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(workspace_id)
+        if lock is None:
+            lock = _WRITE_LOCKS[workspace_id] = Lock()
+        return lock
+
+
+@dataclass(frozen=True)
+class SupplementSpec:
+    table_prefix: str
+    required: tuple[str, ...]
+    optional: tuple[str, ...] = ("note",)
+
+    def table(self, gap_id: int) -> str:
+        return f"{self.table_prefix}_{gap_id}"
+
+
+SUPPLEMENTS = {
+    RECEIPT: SupplementSpec("supplement_receipts", ("shipment_no", "signed_date")),
+    ALLOCATION: SupplementSpec(
+        "supplement_allocations", ("work_order_no", "sales_order_no", "allocated_qty")
+    ),
+    "custom": SupplementSpec("supplement_custom", ("document_no", "supplement_value")),
+}
+
+
+def get_gap(db: Session, workspace_id: int, gap_id: int) -> DataGap:
+    gap = db.scalar(
+        select(DataGap).where(
+            DataGap.workspace_id == workspace_id,
+            DataGap.id == gap_id,
+            DataGap.deleted_at.is_(None),
+        )
+    )
+    if gap is None:
+        raise HTTPException(404, "数据缺口不存在")
+    return gap
+
+
+def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[GapView]:
+    if not gaps:
+        return []
+    grouped = db.execute(
+        select(DataGapSupplement.gap_id, func.sum(DataGapSupplement.row_count))
+        .where(
+            DataGapSupplement.workspace_id == workspace_id,
+            DataGapSupplement.status == "completed",
+            DataGapSupplement.gap_id.in_([gap.id for gap in gaps]),
+        )
+        .group_by(DataGapSupplement.gap_id)
+    )
+    counts = dict(grouped.tuples().all())
+    return [
+        GapView(
+            id=gap.id,
+            workspace_id=workspace_id,
+            title=gap.title,
+            gap_type=gap.gap_type,
+            affected_scope=gap.affected_scope,
+            degradation_strategy=gap.degradation_strategy,
+            owner_name=gap.owner_name,
+            status=gap.status,
+            supplement_row_count=counts.get(gap.id, 0),
+            supplement_table=SUPPLEMENTS[gap.gap_type].table(gap.id) if gap.id in counts else None,
+        )
+        for gap in gaps
+    ]
+
+
+def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
+    gaps = db.scalars(
+        select(DataGap)
+        .where(DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None))
+        .order_by(DataGap.id.desc())
+    ).all()
+    return gap_views(db, workspace_id, gaps)
+
+
+def create_gap(db: Session, context: PermissionContext, payload: GapInput) -> GapView:
+    workspace_id = context.selected_workspace()
+    gap = DataGap(workspace_id=workspace_id, **payload.model_dump())
+    db.add(gap)
+    db.flush()
+    audit(db, context.user_id, workspace_id, "ingestion.gap.create", gap.id)
+    db.commit()
+    return gap_views(db, workspace_id, [gap])[0]
+
+
+def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch) -> GapView:
+    changes = patch.model_dump(exclude_unset=True)
+    if any(value is None for value in changes.values()):
+        raise HTTPException(422, "缺口信息和状态不能为空")
+    for key, value in changes.items():
+        setattr(gap, key, value)
+    audit(db, context.user_id, gap.workspace_id, "ingestion.gap.update", gap.id)
+    db.commit()
+    return gap_views(db, gap.workspace_id, [gap])[0]
+
+
+def delete_gap(db: Session, context: PermissionContext, gap: DataGap) -> None:
+    # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
+    gap.deleted_at = utc_now()
+    audit(db, context.user_id, gap.workspace_id, "ingestion.gap.delete", gap.id)
+    db.commit()
+
+
+def validate_supplement(grids: list[RawGrid], gap_type: str) -> list[tuple[str | None, ...]]:
+    spec = SUPPLEMENTS[gap_type]
+    if len(grids) != 1:
+        raise ValueError("请在同一张补录工作表填写数据")
+    columns, rows = grids[0]
+    if not set(spec.required) <= set(columns) <= set(spec.required + spec.optional):
+        raise ValueError("补录列与模板不一致，请下载当前缺口的模板并保留表头")
+    if not rows:
+        raise ValueError("尚未填写任何补录记录")
+
+    normalized: list[tuple[str | None, ...]] = []
+    keys: set[tuple[str, ...]] = set()
+    key_fields = spec.required[: 2 if gap_type == ALLOCATION else 1]
+    for cells in rows:
+        row = dict(zip(columns, cells, strict=True))
+        values = {name: text_value(value) for name, value in row.items()}
+        if any(not values[key] for key in spec.required):
+            raise ValueError("补录记录缺少必填项，请补齐业务单号和对应数据")
+        if gap_type == RECEIPT:
+            signed_on = date_value(row["signed_date"])
+            if signed_on is None:
+                raise ValueError("签收日期格式不正确，请填写有效日期，例如 2026-05-17")
+            values["signed_date"] = signed_on.isoformat()
+        if gap_type == ALLOCATION:
+            quantity = decimal_value(row["allocated_qty"])
+            if quantity is None or quantity <= 0:
+                raise ValueError("分配数量须为大于零的数字")
+            values["allocated_qty"] = str(quantity)
+        key = tuple(values[name] for name in key_fields)
+        if key in keys:
+            raise ValueError("同一业务单据在补录文件内重复，请合并后上传")
+        keys.add(key)
+        normalized.append(tuple(values.get(name) or None for name in spec.required + spec.optional))
+    return normalized
+
+
+def _land_supplement(
+    db: Session,
+    context: PermissionContext,
+    gap: DataGap,
+    warehouse: DuckDBManager,
+    storage: StorageProvider,
+    archive: Archive,
+    rows: list[tuple[str | None, ...]],
+    refresh_quality: Callable[[DuckDBPyConnection], None],
+) -> None:
+    workspace_id = gap.workspace_id
+    # 等待工作空间锁前结束授权及缺口查询的读事务。
+    db.commit()
+    spec = SUPPLEMENTS[gap.gap_type]
+    table = f'main."{spec.table(gap.id)}"'
+    columns = spec.required + spec.optional
+    definitions = ", ".join(f'"{column}" VARCHAR' for column in columns)
+    bindings = ", ".join(["?"] * (len(columns) + 4))
+    key = None
+    # 先落仓后提交台账。复检仅接收完成批次，跨存储故障时半成品不会成为业务依据。
+    with workspace_write_lock(workspace_id):
+        batch = DataGapSupplement(
+            workspace_id=workspace_id, gap_id=gap.id, filename=archive.filename
+        )
+        db.add(batch)
+        db.commit()
+        batch_id = batch.id
+        landing_error = "补录未能落仓，请稍后重试"
+        failure_message = landing_error
+        try:
+            key = storage.put(
+                "raw-uploads",
+                workspace_id,
+                f"supplements/{gap.id}/{batch_id}/original{archive.extension}",
+                archive.content,
+                content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
+            )
+            with warehouse.connect(workspace_id) as duck:
+                duck.begin()
+                duck.execute(
+                    f"CREATE TABLE IF NOT EXISTS {table} ({definitions}, "
+                    "source_system VARCHAR NOT NULL, raw_doc_no VARCHAR NOT NULL, "
+                    "ingest_batch_id BIGINT NOT NULL, ingested_at TIMESTAMP NOT NULL)"
+                )
+                now = utc_now().replace(tzinfo=None)
+                duck.executemany(
+                    f"INSERT INTO {table} VALUES ({bindings})",
+                    [(*row, "人工补录", row[0], batch_id, now) for row in rows],
+                )
+                batch.status = "completed"
+                batch.storage_key = key
+                batch.row_count = len(rows)
+                audit(db, context.user_id, workspace_id, "ingestion.gap.supplement", gap.id)
+                db.flush()
+                # 体检读取同一事务中的补录行，并随补录台账一起发布。
+                failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
+                refresh_quality(duck)
+                db.flush()
+                failure_message = landing_error
+                duck.commit()
+                db.commit()
+        except Exception:  # noqa: BLE001  落仓跨多个存储，向经办人返回可操作的错误。
+            db.rollback()
+            try:
+                current = db.scalar(
+                    select(DataGapSupplement).where(
+                        DataGapSupplement.workspace_id == workspace_id,
+                        DataGapSupplement.id == batch_id,
+                    )
+                )
+                if current is not None:
+                    if current.status == "completed":
+                        return
+                    current.status = "failed"
+                    current.storage_key = key
+                    audit(
+                        db,
+                        context.user_id,
+                        workspace_id,
+                        "ingestion.gap.supplement_failed",
+                        current.gap_id,
+                    )
+                    db.commit()
+            except SQLAlchemyError:  # 元数据库不可用时保留初始批次，以便按批次追溯。
+                db.rollback()
+            raise HTTPException(503, failure_message) from None
+
+
+def upload_supplements(
+    db: Session,
+    context: PermissionContext,
+    gap: DataGap,
+    warehouse: DuckDBManager,
+    storage: StorageProvider,
+    file: UploadFile,
+    refresh_quality: Callable[[DuckDBPyConnection], None],
+) -> GapView:
+    filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if not filename or len(filename) > 255 or "\x00" in filename:
+        raise HTTPException(422, "请选择有效的补录文件")
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "补录文件不得超过 25 MB，请拆分后再上传")
+    try:
+        rows = validate_supplement(parse_upload(filename, content), gap.gap_type)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    _land_supplement(
+        db, context, gap, warehouse, storage, Archive(filename, content), rows, refresh_quality
+    )
+    return gap_views(db, gap.workspace_id, [gap])[0]
+
+
+def supplement_targets(db: Session, workspace_id: int) -> dict[int, tuple[str, str]]:
+    # 删除缺口仅撤下台账项，已归档的业务补录仍作为复检依据。
+    rows = db.execute(
+        select(DataGapSupplement.id, DataGap.gap_type, DataGap.id)
+        .join(
+            DataGap,
+            (DataGap.workspace_id == DataGapSupplement.workspace_id)
+            & (DataGap.id == DataGapSupplement.gap_id),
+        )
+        .where(
+            DataGapSupplement.workspace_id == workspace_id,
+            DataGapSupplement.status == "completed",
+            DataGap.gap_type.in_([RECEIPT, ALLOCATION]),
+        )
+    )
+    return {
+        batch_id: (gap_type, SUPPLEMENTS[gap_type].table(gap_id))
+        for batch_id, gap_type, gap_id in rows.tuples()
+    }
