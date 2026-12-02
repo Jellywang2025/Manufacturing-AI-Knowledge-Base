@@ -1,7 +1,7 @@
-import type { IngestionTransfer } from '../extract-and-load/api';
+import { ingestionPath, type IngestionTransfer } from '../extract-and-load/api';
 
-export const quality = '/ingestion/quality';
-export const gaps = '/ingestion/data-gaps';
+export const quality = `${ingestionPath}/quality`;
+export const gaps = `${ingestionPath}/data-gaps`;
 export type FileFormat = 'csv' | 'xlsx';
 
 export type Dimension = {

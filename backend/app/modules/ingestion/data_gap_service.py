@@ -257,6 +257,7 @@ def upload_supplements(
 
 
 def supplement_targets(db: Session, workspace_id: int) -> dict[int, tuple[str, str]]:
+    # 删除缺口仅撤下台账项，已归档的业务补录仍作为复检依据。
     rows = db.execute(
         select(DataGapSupplement.id, DataGap.gap_type, DataGap.id)
         .join(

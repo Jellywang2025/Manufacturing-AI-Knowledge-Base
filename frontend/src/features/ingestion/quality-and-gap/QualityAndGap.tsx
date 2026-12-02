@@ -43,11 +43,12 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
 
   function switchTab(event: KeyboardEvent<HTMLDivElement>) {
     const index = tabs.findIndex((item) => item.key === current?.key);
-    const positions: Record<string, number> = {
+    const positions: Partial<Record<string, number>> = {
       ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
       Home: 0, End: tabs.length - 1,
     };
-    const next = tabs[positions[event.key]];
+    const position = positions[event.key];
+    const next = position === undefined ? undefined : tabs[position];
     if (!next) return;
     event.preventDefault();
     setSection(next.key);

@@ -70,3 +70,6 @@ def test_repeated_allocation_is_counted_once_in_quality_and_kept_out_of_raw_batc
         assert bool(problems) == (quantity == 10)
     assert read_gap(client, auth, gap_id)["supplement_row_count"] == 3
     assert client.get(BATCHES, headers=auth).json() == before
+    assert_status(client.delete(f"{GAPS}/{gap_id}", headers=auth), 204)
+    assert client.get(GAPS, headers=auth).json() == []
+    assert not quality_issues(run_quality_check(client, auth), *issue)

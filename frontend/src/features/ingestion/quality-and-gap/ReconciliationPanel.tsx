@@ -40,7 +40,7 @@ function ReconciliationQuestion({ item, api, canConfirm }: {
           </label>)}
         </div>
       </fieldset>
-      <Field label="经办人说明（选填）"><textarea value={note} rows={2} maxLength={2000}
+      <Field label="经办人说明（选填）"><textarea value={note} rows={2} maxLength={2000} disabled={save.pending}
         onChange={(event) => setNote(event.target.value)} /></Field>
       <div className="form-actions"><Button type="submit" disabled={!choice || save.pending}>
         {save.pending ? '正在保存…' : '保存确认'}
@@ -63,8 +63,10 @@ async function copyQuestions(items: Reconciliation[]) {
     ...item.options.map((option, index) => `${index + 1}. ${option}`),
   ].join('\n')).join('\n\n');
   if (navigator.clipboard) {
-    const copied = await navigator.clipboard.writeText(text).then(() => true, () => false);
-    if (copied) return;
+    await navigator.clipboard.writeText(text).catch(() => {
+      throw new ApiError(400, '未能复制到剪贴板，可导出核对单。');
+    });
+    return;
   }
   // 企业内网通过 HTTP 访问时，使用当前点击事件中的文本选区复制。
   const active = document.activeElement;
