@@ -1,0 +1,96 @@
+import { Activity } from 'lucide-react';
+import { useId, useMemo, useState, type KeyboardEvent } from 'react';
+import { Button, Feedback, ResourceState } from '../../../components/ui';
+import type { Api } from '../../../lib/api';
+import { useMutation, useResource } from '../../../lib/use-resource';
+import type { Profile, Workspace } from '../../system/types';
+import { createIngestionTransfer } from '../extract-and-load/api';
+import { countText, gaps, percent, quality, type DataGap, type QualityRun } from './api';
+import { GapLedger } from './GapLedger';
+import { Inspection } from './Inspection';
+import { ReconciliationPanel } from './ReconciliationPanel';
+
+const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
+
+export function QualityAndGap({ api, profile, workspace, token, logout }: {
+  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void;
+}) {
+  const tabsId = useId();
+  const [section, setSection] = useState<string>();
+  const [serverRun, setServerRun] = useState<QualityRun>();
+  const [gapRevision, setGapRevision] = useState(0);
+  const execute = useMutation();
+  const workspaceId = workspace?.id;
+  const transfer = useMemo(() => workspaceId == null ? undefined : createIngestionTransfer(token, workspaceId, logout),
+    [token, workspaceId, logout]);
+  const allows = (permission: string) => profile.is_fde_admin || profile.permissions.includes(`ingestion:${permission}`);
+  const canReadQuality = allows('quality:read');
+  const canRun = allows('quality:run');
+  const canConfirm = allows('quality:confirm');
+  const canExport = allows('quality:export');
+  const gapPermissions = { canRead: allows('gap:read'), canWrite: allows('gap:write'), canUpload: allows('gap:upload') };
+  const latest = useResource<QualityRun | null>(api, transfer && canReadQuality ? `${quality}/checks/latest` : null);
+  const gapList = useResource<DataGap[]>(api, transfer && gapPermissions.canRead ? gaps : null, gapRevision);
+  const run = serverRun && serverRun.id > (latest.value?.id ?? 0) ? serverRun : latest.value;
+  const tabs = [
+    { key: 'details', label: '字段体检明细', visible: canReadQuality || canRun },
+    { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
+    { key: 'gaps', label: 'Data Gap 与极简补录', visible: gapPermissions.canRead || gapPermissions.canWrite },
+  ].filter((item) => item.visible);
+  const current = tabs.find((item) => item.key === section) ?? tabs[0];
+  const inspected = run?.dimensions.some((item) => item.total_count > 0);
+  const aligned = run?.dimensions.some((item) => item.code === 'alignment' && item.total_count > 0);
+
+  function switchTab(event: KeyboardEvent<HTMLDivElement>) {
+    const index = tabs.findIndex((item) => item.key === current?.key);
+    const positions: Record<string, number> = {
+      ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+      Home: 0, End: tabs.length - 1,
+    };
+    const next = tabs[positions[event.key]];
+    if (!next) return;
+    event.preventDefault();
+    setSection(next.key);
+    document.getElementById(`${tabsId}-${next.key}`)?.focus();
+  }
+
+  return <div className="page-stack quality-page">
+    <header className="quality-page-header">
+      <div>
+        <h1>体检与 Data Gap</h1>
+        {run && <p className="muted tabular">最近体检 {time.format(new Date(run.created_at))}</p>}
+      </div>
+      {transfer && canRun && <Button variant="primary" disabled={execute.pending} onClick={() => {
+        void execute.run(async () => {
+          setServerRun(await api<QualityRun>(`${quality}/checks`, { method: 'POST' }));
+        }, '六维质量体检已完成');
+      }}><Activity size={16} aria-hidden="true" />{execute.pending ? '正在执行质量体检…' : '执行六维质量体检'}</Button>}
+    </header>
+    {!transfer || !current ? <section className="panel empty-panel" role="status">
+      {transfer ? '当前账号暂无体检与 Data Gap 权限。' : '请选择企业工作空间后进行数据体检。'}
+    </section> : <>
+      <dl className="quality-kpis" aria-label="质量与缺口概况">
+        <div><dt>综合质量得分</dt><dd className="tabular">{run && inspected ? countText(run.overall_score) : '—'}</dd></div>
+        <div><dt>跨表关联对齐率</dt><dd className="tabular">{run && aligned ? percent(run.alignment_rate) : '—'}</dd></div>
+        <div><dt>已登记 Data Gap 数量</dt><dd className="tabular">{gapList.value ? countText(gapList.value.length) : '—'}</dd></div>
+      </dl>
+      <Feedback {...execute.result} />
+      {gapList.error && current.key !== 'gaps' && <Feedback error={gapList.error} />}
+      <div className="section-nav quality-tabs" aria-label="体检与补录" role="tablist" onKeyDown={switchTab}>
+        {tabs.map((item) => <Button key={item.key} id={`${tabsId}-${item.key}`}
+          role="tab" tabIndex={current.key === item.key ? 0 : -1} aria-selected={current.key === item.key}
+          aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => setSection(item.key)}>{item.label}</Button>)}
+      </div>
+      <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
+        {current.key === 'details' && <ResourceState state={{
+          value: run ?? (canReadQuality ? latest.value : null),
+          error: run ? undefined : latest.error,
+        }}>{(value) => <Inspection run={value} />}</ResourceState>}
+        {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
+          runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
+        {current.key === 'gaps' && <GapLedger api={api} transfer={transfer} ledger={gapList}
+          refresh={() => setGapRevision((value) => value + 1)} permissions={gapPermissions} />}
+      </div>
+    </>}
+  </div>;
+}

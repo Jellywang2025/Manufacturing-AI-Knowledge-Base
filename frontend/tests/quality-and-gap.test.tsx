@@ -1,0 +1,140 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from '../src/app/App';
+import type { DataGap, QualityRun, Reconciliation } from '../src/features/ingestion/quality-and-gap/api';
+
+const prefix = '/api/v1/ingestion';
+const dimensions = [
+  ['completeness', '完整性'], ['consistency', '一致性'], ['timeliness', '及时性'],
+  ['accuracy', '准确性'], ['uniqueness', '唯一性'], ['alignment', '关联对齐率'],
+];
+const issue = {
+  id: 1, dimension: 'completeness', table_name: 'raw_shipments', raw_doc_no: '0002',
+  field_name: 'customer_signed_at', issue_type: 'missing_receipt_date', plain_summary: '发货单缺少客户签收日期。',
+};
+const question: Reconciliation = {
+  id: 1, run_id: 1, table_name: issue.table_name, raw_doc_no: issue.raw_doc_no, issue_type: issue.issue_type,
+  question: '发货单缺少签收日期，这张单据属于哪种情况？',
+  options: ['已收到回单，日期未录入', '客户尚未签收'],
+  status: 'PENDING', selected_option: null, business_note: null,
+};
+
+function summary(id: number, supplemented: boolean): QualityRun {
+  const pass_rate = supplemented ? 100 : 75;
+  return {
+    id, workspace_id: 1, alignment_rate: pass_rate, overall_score: pass_rate,
+    created_at: '2026-05-17T00:00:00Z', issues: supplemented ? [] : [issue],
+    dimensions: dimensions.map(([code, name]) => ({
+      code, name, pass_rate, total_count: 4, issue_count: supplemented ? 0 : 1,
+    })),
+  };
+}
+
+function setup(admin = true) {
+  let saved: Reconciliation = { ...question };
+  let ledger: DataGap[] = [];
+  let run: QualityRun | null = null;
+  const fetch = vi.fn(async (path: string, options?: RequestInit) => {
+    const method = options?.method ?? 'GET';
+    const body = typeof options?.body === 'string' ? JSON.parse(options.body) : undefined;
+    if (path === '/api/v1/auth/me') return Response.json({
+      username: '经办人', workspace_id: 1, user_id: 2, is_fde_admin: admin, permissions: [],
+    });
+    if (path === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
+    if (path === `${prefix}/quality/checks/latest`) return Response.json(run);
+    if (path === `${prefix}/quality/checks` && method === 'POST') {
+      run = summary((run?.id ?? 0) + 1, ledger.some((item) => item.supplement_row_count > 0));
+      return Response.json(run);
+    }
+    if (path === `${prefix}/quality/reconciliation?run_id=1`) return Response.json([saved]);
+    if (path === `${prefix}/quality/reconciliation/1` && method === 'PATCH') {
+      saved = { ...saved, ...body, status: 'CONFIRMED' };
+      return Response.json(saved);
+    }
+    if (path === `${prefix}/data-gaps`) {
+      if (method === 'POST') ledger = [{ ...body, id: 1, status: 'OPEN', supplement_row_count: 0, supplement_table: null }];
+      return Response.json(method === 'POST' ? ledger[0] : ledger);
+    }
+    if (path === `${prefix}/data-gaps/1` && method === 'PATCH') {
+      ledger = [{ ...ledger[0], ...body }];
+      return Response.json(ledger[0]);
+    }
+    if (path === `${prefix}/data-gaps/1` && method === 'DELETE') {
+      ledger = [];
+      return new Response(null, { status: 204 });
+    }
+    if (path === `${prefix}/data-gaps/1/supplements` && method === 'POST') {
+      expect((options?.body as FormData).get('file')).toBeInstanceOf(File);
+      ledger = [{ ...ledger[0], supplement_row_count: 1, supplement_table: 'supplement_receipts_1' }];
+      return Response.json(ledger[0]);
+    }
+    return Response.json({ detail: '请求未识别' }, { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetch);
+  sessionStorage.setItem('makb.session', 'session');
+  render(<MemoryRouter initialEntries={['/data/quality']}><App /></MemoryRouter>);
+  return { user: userEvent.setup(), fetch };
+}
+
+describe('体检与 Data Gap', () => {
+  it('从正式路由执行体检、定位原单并持久提交核对选择', async () => {
+    const { user, fetch } = setup();
+    const run = await screen.findByRole('button', { name: '执行六维质量体检' });
+    await screen.findByText('执行质量体检后，即可查看合格率和待核对单据。');
+    await user.click(run);
+    expect(await screen.findByText('0002')).toHaveClass('tabular');
+    expect(screen.getAllByRole('progressbar')).toHaveLength(6);
+    await user.click(screen.getByRole('tab', { name: '白话核对单' }));
+    await user.click(await screen.findByRole('radio', { name: question.options[0] }));
+    await user.type(screen.getByRole('textbox', { name: '经办人说明（选填）' }), '已查阅回单');
+    await user.click(screen.getByRole('button', { name: '保存确认' }));
+    expect(await screen.findByText('已确认')).toBeVisible();
+    const request = fetch.mock.calls.find(([path, options]) =>
+      path.endsWith('/reconciliation/1') && options?.method === 'PATCH',
+    )?.[1];
+    expect(JSON.parse(String(request?.body))).toEqual({
+      selected_option: question.options[0], business_note: '已查阅回单',
+    });
+  });
+
+  it('登记缺口、流转状态、回传补录并重新体检', async () => {
+    const { user } = setup();
+    await user.click(await screen.findByRole('tab', { name: 'Data Gap 与极简补录' }));
+    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    const registration = within(await screen.findByRole('dialog'));
+    await user.type(registration.getByLabelText('缺口标题'), '客户签收记录待补');
+    await user.type(registration.getByLabelText('影响范围'), '仓库本月发货');
+    await user.type(registration.getByLabelText('降级策略'), '签收日期空缺时标明受影响订单');
+    await user.type(registration.getByLabelText('责任人'), '仓库经办人');
+    await user.click(registration.getByRole('button', { name: '保存缺口' }));
+
+    expect(await screen.findByText('客户签收记录待补')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '编辑及流转' }));
+    const editor = within(await screen.findByRole('dialog'));
+    await user.selectOptions(editor.getByLabelText('处理状态'), 'IN_PROGRESS');
+    await user.click(editor.getByRole('button', { name: '保存缺口' }));
+    expect(await screen.findByText('处理中')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '上传补录' }));
+    const upload = within(await screen.findByRole('dialog'));
+    await user.upload(upload.getByLabelText('补录文件'), new File(['shipment_no,signed_date\nSH-02,2026-05-17'], '回单.csv'));
+    fireEvent.submit(upload.getByRole('button', { name: '上传并落仓' }).closest('form')!);
+    expect(await screen.findByText('1 行')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '执行六维质量体检' }));
+    expect(await screen.findByText('六维质量体检已完成')).toBeVisible();
+    expect(within(screen.getByLabelText('质量与缺口概况')).getByText('100%')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '确认删除' }));
+    expect(await screen.findByText('当前工作空间暂无已登记的数据缺口。')).toBeVisible();
+  });
+
+  it('企业成员缺少操作权限时不请求体检与补录数据', async () => {
+    const { fetch } = setup(false);
+    expect(await screen.findByText('当前账号暂无体检与 Data Gap 权限。')).toBeVisible();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([path]) => path.startsWith(prefix))).toBe(false);
+  });
+});

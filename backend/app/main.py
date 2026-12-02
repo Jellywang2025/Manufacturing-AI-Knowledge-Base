@@ -19,6 +19,8 @@ from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
 from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
 from app.modules.ingestion.router_load import router as ingestion_router
+from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
+from app.modules.ingestion.router_quality import router as quality_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -37,7 +39,7 @@ def create_app(
     storage = create_storage_provider(settings)
     engine = make_engine(settings)
     factory = make_session_factory(engine)
-    permission_catalog = dict(module_permissions or {}) | INGESTION_PERMISSIONS
+    permission_catalog = dict(module_permissions or {}) | INGESTION_PERMISSIONS | QUALITY_PERMISSIONS
 
     def prepare_database() -> None:
         migrate(engine)
@@ -78,6 +80,7 @@ def create_app(
     app.include_router(system_router, prefix="/api/v1")
     app.include_router(checklist_router, prefix="/api/v1")
     app.include_router(ingestion_router, prefix="/api/v1")
+    app.include_router(quality_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
 

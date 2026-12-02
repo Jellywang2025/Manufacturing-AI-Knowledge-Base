@@ -1,0 +1,123 @@
+.quality-page, .quality-gap-form { overflow-wrap: anywhere; }
+.quality-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.quality-page-header p { margin-top: 3px; }
+.quality-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.quality-kpis > div {
+  display: grid;
+  gap: 4px;
+  padding: 13px 16px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.quality-kpis dt { color: var(--text-secondary); }
+.quality-kpis dd { font-size: 22px; font-weight: 600; color: var(--text-primary); line-height: 1.3; }
+.quality-tabs .button[aria-selected='true'] {
+  border-bottom-color: var(--accent-enterprise);
+  color: var(--accent-enterprise);
+  font-weight: 500;
+}
+.quality-tab-panel { display: grid; gap: 14px; }
+.quality-dimensions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 18px; }
+.quality-dimension {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+.quality-dimension-heading, .quality-question-meta, .quality-gap-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.quality-dimension progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  appearance: none;
+  color: var(--status-ok);
+  background: var(--border-default);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.quality-dimension progress[data-warning='true'] { color: var(--status-warn-dot); }
+.quality-dimension progress::-webkit-progress-bar { background: var(--border-default); }
+.quality-dimension progress::-webkit-progress-value { background: currentColor; border-radius: 4px; }
+.quality-dimension progress::-moz-progress-bar { background: currentColor; border-radius: 4px; }
+.quality-issue-table table { min-width: 520px; table-layout: fixed; }
+.quality-issue-table th:nth-child(1) { width: 92px; }
+.quality-issue-table th:nth-child(2) { width: 120px; }
+.quality-issue-table th:nth-child(3) { width: 22%; }
+.quality-issue-table td { vertical-align: top; }
+.quality-doc { color: var(--text-primary); }
+.quality-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.quality-actions + :is(.muted, .quality-questions, .quality-gap-list) { margin-top: 12px; }
+.quality-question, .quality-gap-item {
+  display: grid;
+  gap: 10px;
+  padding-block: 15px;
+  border-top: 1px solid var(--border-subtle);
+}
+.quality-question:last-child, .quality-gap-item:last-child { padding-bottom: 0; }
+.quality-question-meta { color: var(--text-muted); }
+.quality-question fieldset { border: 0; padding-top: 6px; }
+.quality-options, .quality-read-options { display: grid; gap: 5px; }
+.quality-options label { display: flex; align-items: start; gap: 8px; cursor: pointer; }
+.quality-options input[type='radio'] {
+  width: auto;
+  min-height: auto;
+  padding: 0;
+  margin-top: 4px;
+  appearance: auto;
+  flex: none;
+  accent-color: var(--accent-enterprise);
+}
+.quality-page textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: var(--bg-surface);
+}
+.quality-state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); white-space: nowrap; }
+.quality-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--status-warn-dot); }
+.quality-state:is([data-state='CONFIRMED'], [data-state='RESOLVED'])::before { background: var(--status-ok-dot); }
+.quality-state[data-state='IN_PROGRESS']::before { background: var(--accent-enterprise); }
+.quality-gap-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 18px;
+}
+.quality-gap-facts > div { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 8px; }
+.quality-gap-facts dt { color: var(--text-secondary); }
+.quality-gap-facts dd { white-space: pre-wrap; }
+.quality-delete { color: #991B1B; }
+.quality-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.quality-break { overflow-wrap: anywhere; }
+
+@media (width < 1180px) {
+  .quality-dimensions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (width < 860px) {
+  .quality-gap-facts { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (width < 520px) {
+  .quality-kpis, .quality-dimensions, .quality-form-grid { grid-template-columns: minmax(0, 1fr); }
+}

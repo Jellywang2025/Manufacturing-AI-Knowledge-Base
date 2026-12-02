@@ -1,6 +1,7 @@
 /* 保留 Tailwind 的预检与工具类。工作台组件使用下方语义类和设计变量。 */
 @import 'tailwindcss';
 @import '../features/ingestion/extract-and-load/styles.css';
+@import '../features/ingestion/quality-and-gap/styles.css';
 
 :root {
   --bg-canvas: #F6F8FA;
