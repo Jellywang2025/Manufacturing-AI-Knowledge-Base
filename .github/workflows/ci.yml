@@ -25,6 +25,14 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pyright
       - run: uv run pytest
+      - name: Check backup and restore script syntax
+        working-directory: .
+        run: |
+          bash -n deploy/scripts/backup.sh deploy/scripts/restore.sh
+          bash -n deploy/scripts/restore.sh
+      - name: Validate Compose configuration
+        working-directory: .
+        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example config -q
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

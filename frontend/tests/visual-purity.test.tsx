@@ -1,0 +1,92 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { render, screen, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { expect, test } from 'vitest';
+import { ChangeInitialPassword, Login } from '../src/features/auth/Login';
+import type { Profile } from '../src/features/system/types';
+import { Workbench } from '../src/layout/Workbench';
+import type { Api } from '../src/lib/api';
+
+const frontend = process.cwd();
+const version = /(?<![\w.])v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?(?![\d.])/i;
+const devCopy = /\bmock\b|演示身份|切换身份|开发专用|开发模式|调试入口|原型版本|实现范围|待开发/i;
+const weightDeclaration = /\bfont-weight\s*:\s*([^;}]+)/gi;
+const forbiddenUtility = /\bfont-(?:bold|extrabold|black|light|extralight|thin)\b/;
+
+const sourceFiles = readdirSync(join(frontend, 'src'), { recursive: true, encoding: 'utf8' })
+  .filter((name) => /\.(?:ts|tsx|css)$/.test(name))
+  .map((name) => join('src', name));
+
+test('产品源文件遵守版本标识、开发文案和字重约束', () => {
+  for (const name of ['index.html', ...sourceFiles]) {
+    const source = readFileSync(join(frontend, name), 'utf8');
+    for (const pattern of [version, devCopy, forbiddenUtility]) {
+      expect(source, name).not.toMatch(pattern);
+    }
+    for (const declaration of source.matchAll(weightDeclaration)) {
+      expect(['400', '500', '600', 'inherit'], name).toContain(declaration[1].trim());
+    }
+  }
+});
+
+test('精密工业白色彩和三档布局断点由工作台样式定义', () => {
+  const styles = readFileSync(join(frontend, 'src/styles/index.css'), 'utf8');
+  const tokens = {
+    'bg-canvas': '#F6F8FA', 'bg-surface': '#FFFFFF', 'bg-sidebar': '#FAFBFD',
+    'border-default': '#E5EAF0', 'border-subtle': '#F1F5F9',
+    'text-primary': '#0F172A', 'text-body': '#334155', 'text-secondary': '#475569',
+    'text-muted': '#64748B', 'text-subtle': '#94A3B8',
+    'accent-enterprise': '#1D4ED8', 'accent-enterprise-bg': '#EFF6FF',
+    'accent-fde': '#4338CA', 'accent-fde-bg': '#EEF2FF',
+    'status-ok': '#059669', 'status-ok-dot': '#10B981', 'status-ok-bg': '#F0FDF4',
+    'status-warn': '#B45309', 'status-warn-dot': '#D97706', 'status-warn-bg': '#FFFBEB',
+    'status-error': '#DC2626', 'status-error-bg': '#FEF2F2',
+    'highlight-clause': '#FEF9C3', 'highlight-clause-line': '2.5px #CA8A04',
+  };
+  for (const [token, value] of Object.entries(tokens)) {
+    expect(styles).toMatch(new RegExp(`--${token}:\\s*${value.replace('.', '\\.')}\\s*;`, 'i'));
+  }
+  expect(styles).toMatch(/grid-template:[^;]*\/\s*204px\s+minmax\(0,\s*1fr\)/);
+  expect(styles).toMatch(/@media\s*\(width < 1180px\)\s*{[^}]*grid-template-columns:\s*184px/);
+  expect(styles).toMatch(/@media\s*\(width < 860px\)\s*{[^}]*\/\s*minmax\(0,\s*1fr\)/);
+});
+
+function expectPureDom(root: HTMLElement) {
+  const text = [
+    root.textContent,
+    ...Array.from(root.querySelectorAll('[title], [aria-label], [placeholder]'))
+      .flatMap((node) => ['title', 'aria-label', 'placeholder'].map((name) => node.getAttribute(name))),
+  ].join(' ');
+  expect(text).not.toMatch(version);
+  expect(text).not.toMatch(devCopy);
+}
+
+test('登录和初始改密只呈现账号操作', () => {
+  const unusedApi: Api = () => Promise.reject(new Error('本用例无网络操作'));
+  const { container, rerender } = render(<Login api={unusedApi} onLogin={() => {}} />);
+  expect(screen.getByRole('heading', { name: '登录工作台' })).toBeVisible();
+  expectPureDom(container);
+  rerender(<ChangeInitialPassword api={unusedApi} onChanged={() => {}} onCancel={() => {}} />);
+  expect(screen.getByRole('dialog', { name: '修改初始密码' })).toBeVisible();
+  expectPureDom(container);
+});
+
+test.each([true, false])('工作台按 FDE 权限裁剪真实导航，is_fde_admin=%s', (isAdmin) => {
+  const profile: Profile = {
+    workspace_id: 1, user_id: 1, username: isAdmin ? 'fde_admin' : 'operator',
+    is_fde_admin: isAdmin, role_ids: [], dept_id: null, dept_descendants: [], permissions: [],
+  };
+  const { container } = render(<MemoryRouter><Workbench
+    profile={profile} workspaces={[{ id: 1, code: 'factory-a', name: '精工制造' }]}
+    workspaceId={1} onWorkspace={() => {}} onLogout={() => {}}
+  /></MemoryRouter>);
+  const navigation = within(screen.getByRole('navigation', { name: '工作台导航' }));
+  expect(navigation.getAllByRole('heading').map((heading) => heading.textContent)).toEqual([
+    '经营分析', '文档知识', '数据与本体', '服务与权限', ...(isAdmin ? ['FDE 入企治理'] : []),
+  ]);
+  const links = navigation.getAllByRole('link').map((link) => link.getAttribute('href'));
+  expect(links.filter((path) => path?.startsWith('/fde/'))).toEqual(isAdmin ? ['/fde/checklists', '/fde/archive'] : []);
+  expect(links.includes('/system/settings')).toBe(isAdmin);
+  expectPureDom(container);
+});

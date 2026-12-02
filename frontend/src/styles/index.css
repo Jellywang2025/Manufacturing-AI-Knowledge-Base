@@ -26,6 +26,8 @@
   --status-warn-bg: #FFFBEB;
   --status-error: #DC2626;
   --status-error-bg: #FEF2F2;
+  --highlight-clause: #FEF9C3;
+  --highlight-clause-line: 2.5px #CA8A04;
   font-family: 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
   font-size: 13px;
   font-weight: 400;
