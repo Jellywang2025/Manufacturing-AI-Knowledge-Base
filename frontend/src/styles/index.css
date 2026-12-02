@@ -112,7 +112,7 @@ button:disabled { opacity: .55; cursor: default; }
 .department-branch svg { flex: none; color: var(--text-muted); }
 .department-branch button[aria-pressed='true'] { background: var(--accent-enterprise-bg); color: var(--accent-enterprise); }
 .department-details { margin-top: 13px; padding-top: 13px; border-top: 1px solid var(--border-subtle); }
-.detail-list { list-style: disc inside; }
+.detail-list { list-style: disc outside; padding-inline-start: 1.25em; }
 .summary-list { display: flex; flex-wrap: wrap; gap: 8px 30px; padding-bottom: 15px; margin-bottom: 15px; border-bottom: 1px solid var(--border-subtle); }
 .summary-list dt { color: var(--text-muted); font-weight: 400; }
 .settings-form { max-width: 560px; }
