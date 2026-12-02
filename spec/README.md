@@ -14,13 +14,13 @@
 ## 版本号约定与规格列表
 
 本项目按语义化迭代版本与 Spec 一一对应，并与 GitHub Milestone / Issue / PR 同步维护：
-- `Spec-01` = **`0.0.1`**（当前实施中）
+- `Spec-01` = **`0.0.1`**（已验收归档）
 - `Spec-02` = **`0.0.2`**（规划中）
 - `Spec-03` = **`0.0.3`**（规划中）
 
-### 当前实施中的规格（`implement/`）
+### 已归档的规格（`archived/`）
 
-1. [Spec-01（版本 `0.0.1`）：共性底座骨架、FDE 入企里程碑核对表与 OTC 落仓体检](implement/01-core-fde-checklist-and-otc-ingestion.md)
+1. [Spec-01（版本 `0.0.1`）：共性底座骨架、FDE 入企里程碑核对表与 OTC 落仓体检](archived/01-core-fde-checklist-and-otc-ingestion.md)
 
 ### 规划中的后续规格（`planned/`）
 

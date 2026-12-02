@@ -2,7 +2,7 @@
 
 - 名称：`core-fde-checklist-and-otc-ingestion`
 - 版本：`0.0.1`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：老板于 2026-12-02 确认业务蓝图、精密工业白 v3 视觉规范、3 容器轻量化架构、借力官方模板/芋道基础设施方案、三维统一权限模型与 4 项非功能边界，正式约定版本号 `Spec-01 = 0.0.1` 并批准移入 `spec/implement/` 投入实现（同时授予 `0.0.1` 交付阶段全流程临时批准，由独立「0.0.1 父会话统筹」派发子会话完成全量实现）。
 
 ## 目标和范围
@@ -53,4 +53,15 @@
 
 ## 切片与证据
 
-版本 `0.0.1` 已正式移入 `spec/implement/`，由独立父编排会话「0.0.1 父会话统筹」基于 `main` 固定提交 SHA 与 GitHub Milestone `0.0.1` 下拆出的切片 Issue 推进 8 阶段编排交付（单一集成 PR 合入 `main` 后归档至 `spec/archived/`）。
+版本 `0.0.1` 全部 5 张切片工单（GitHub Milestone `0.0.1`）已由独立父编排会话「0.0.1 父会话统筹」完成 8 阶段编排交付，经 `Codex ultra`（`gpt-6.2-sol`）逐票独立验收与跨模块整体意图终审 **`PASS`**（最终代码终审候选 SHA `60e0e375ecca210e5c262c4c9995d2dded86e37c`）：
+
+| 切片工单 | 验收编号 | 红灯交接 SHA | 集成/验收 SHA | `Codex ultra` 独立验收 |
+| :--- | :--- | :--- | :--- | :--- |
+| `#2` `[0.0.1][S1]` 3 容器底座、类芋道组织权限、工作空间隔离与双源加密设置 | `AC-01`, `AC-02`, `AC-04`, Compose | `1913b06cfa52467720d03f2ceebf3a3c987ddc05` | `087000c6a475c1381fc39c5c922909ea52baa1aa` | `PASS` |
+| `#3` `[0.0.1][S2]` FDE 入企治理里程碑核对表 | `AC-03` | `30b31c4bda8a49679bffa3a527da3ed789010a42` | `b5b8c11afac117276e558bdce120818d3a43f027` | `PASS` |
+| `#4` `[0.0.1][S3]` OTC 最小取数清单、脱敏夹具包与双轨落仓 | `AC-05` | `3067d46cbea6e9a10f39612835fb831691c616c7` | `ee9fd48573abeb7b0f1579e9e93af0c6837c8433` | `PASS` |
+| `#5` `[0.0.1][S4]` 六维自动质量体检、白话核对单与 Data Gap 补录闭环 | `AC-06`, `AC-07` | `b88c3cb36243402d34411182c9943a48245cabf4` | `b994760a3b1212f406ded9dc4a17c7611d064e70` → `60e0e375ecca210e5c262c4c9995d2dded86e37c` | `PASS` |
+| `#6` `[0.0.1][S5]` 精密工业白 v3 三档实测、一键备份恢复与全栈验收 | `AC-08`, E2E | 全量收口集成 | `60e0e375ecca210e5c262c4c9995d2dded86e37c` | `PASS`（兼跨模块终审 `PASS`） |
+
+- 全量本地门禁通过：后端 `ruff` / `pyright` / `pytest`（140/140）/ Alembic `0001 → 0004` 离线 SQL；前端 `lint` / `typecheck` / `test`（33/33）/ `build`；Chrome `1440 / 960 / 760px` 三档零横向溢出、三级字重与零开发文案实测；`backup.sh / restore.sh` 正常恢复、校验和篡改拒恢、NTFS 只读对象清理及隔离 PG15 故障注入回滚实测；`docker compose config` 与 `scripts/check-governance.sh` 全绿。
+- 单一集成 PR 合入 `main` 后本规格正式归档于 `spec/archived/01-core-fde-checklist-and-otc-ingestion.md`。
