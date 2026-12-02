@@ -28,7 +28,7 @@ jobs:
       - name: Check backup and restore script syntax
         working-directory: .
         run: |
-          bash -n deploy/scripts/backup.sh deploy/scripts/restore.sh
+          bash -n deploy/scripts/backup.sh
           bash -n deploy/scripts/restore.sh
       - name: Validate Compose configuration
         working-directory: .

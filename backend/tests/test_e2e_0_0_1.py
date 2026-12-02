@@ -277,12 +277,12 @@ def restore_drill(root: Path, env: dict[str, str], a: ObjectId, b: ObjectId) -> 
     original = checksum.read_bytes()
     checksum.write_bytes(b"0" * 64 + original[64:])
     denied = run_script("restore.sh", root, str(archive))
-    assert denied.returncode != 0 and "SHA256SUMS" in denied.stderr
+    assert denied.returncode == 1 and "SHA256SUMS" in denied.stderr
     checksum.write_bytes(original)
     archived_duckdb = archive / "duckdb" / f"{a}.duckdb"
     saved_file = archived_duckdb.with_suffix(".missing")
     archived_duckdb.replace(saved_file)
-    assert run_script("restore.sh", root, str(archive)).returncode != 0
+    assert run_script("restore.sh", root, str(archive)).returncode == 1
     saved_file.replace(archived_duckdb)
     assert [metadata.read_bytes(), files_at(duckdb_dir), files_at(storage)] == damaged
 
@@ -361,6 +361,8 @@ def test_ac08_local_dump_failure_leaves_no_partial_archive(
     metadata.write_bytes(dump)
     monkeypatch.setenv("BACKUP_METADATA_KIND", "dump")
     duckdb_dir = Path(isolated_env["DUCKDB_DATA_DIR"])
+    missing = run_script("backup.sh", tmp_path)
+    assert missing.returncode == 1 and "DUCKDB_DATA_DIR" in missing.stderr
     duckdb_dir.mkdir()
     wal = duckdb_dir / "1.duckdb.wal"
     wal.touch()
@@ -369,8 +371,14 @@ def test_ac08_local_dump_failure_leaves_no_partial_archive(
     assert not list((tmp_path / "备份 演练").iterdir())
 
     wal.unlink()
+    storage = Path(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage.mkdir()
+    for name in ("Z-first", "a-second"):
+        (storage / name).write_text(name, encoding="utf-8")
     valid = run_script("backup.sh", tmp_path)
     assert valid.returncode == 0, valid.stderr
+    sums = (Path(valid.stdout.strip()) / "SHA256SUMS").read_text(encoding="utf-8")
+    assert sums.index("objects/Z-first") < sums.index("objects/a-second")
     metadata.unlink()
     restored = run_script("restore.sh", tmp_path, valid.stdout.strip())
     assert restored.returncode == 0, restored.stderr

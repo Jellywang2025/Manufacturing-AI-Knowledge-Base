@@ -3,22 +3,28 @@ set -euo pipefail
 umask 077
 
 backup_main() {
-  local action="$1" deploy_dir interpreter
+  local action="$1" deploy_dir candidate interpreter=''
+  local -a candidates=(python3 python)
   shift
   deploy_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
   if [[ -n "${BACKUP_PYTHON:-}" ]]; then
-    interpreter="$BACKUP_PYTHON"
-  elif command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
-    interpreter=python3
-  else
-    interpreter=python
+    candidates=("$BACKUP_PYTHON")
+  fi
+  for candidate in "${candidates[@]}"; do
+    if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 12))' >/dev/null 2>&1; then
+      interpreter="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$interpreter" ]]; then
+    printf '%s\n' '备份恢复需要 Python 3.12 或更高版本，可通过 BACKUP_PYTHON 指定。' >&2
+    return 1
   fi
   "$interpreter" -X utf8 - "$action" "$deploy_dir" "$@" <<'PY'
 import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import sqlite3
@@ -34,7 +40,6 @@ from urllib.parse import unquote, urlsplit
 
 # 在应用镜像内复用 Python，离线读写两个具名卷并保留 Linux 文件所有者。
 VOLUME_SCRIPT = r"""
-import os
 import shutil
 import sys
 import tarfile
@@ -45,6 +50,14 @@ roots = [Path("/state") / name for name in ("app-data", "minio-data")]
 archive_dir = Path("/archive")
 prefix = ".makb-restore-"
 
+def checked_member(member):
+    name = Path(member.name)
+    if not (member.isdir() or member.isfile()) or name.is_absolute() or ".." in name.parts:
+        raise ValueError(f"数据卷归档含不支持的条目：{member.name}")
+    if name.parts and name.parts[0].startswith(prefix):
+        raise ValueError(f"数据卷归档含恢复工作目录：{member.name}")
+    return member
+
 if any(any(root.glob(prefix + "*")) for root in roots):
     raise SystemExit("数据卷含有待处理的恢复现场")
 
@@ -52,7 +65,7 @@ if action == "backup":
     for root in roots:
         with tarfile.open(archive_dir / (root.name + ".tar"), "w") as archive:
             for child in sorted(root.iterdir()):
-                archive.add(child, arcname=child.name)
+                archive.add(child, arcname=child.name, filter=checked_member)
     raise SystemExit(0)
 
 staging = []
@@ -66,15 +79,6 @@ def rollback():
     for source, destination in reversed(moves):
         destination.rename(source)
 
-def checked_members(archive):
-    for member in archive:
-        name = Path(member.name)
-        if not (member.isdir() or member.isfile()) or name.is_absolute() or ".." in name.parts:
-            raise ValueError(f"数据卷归档含不支持的条目：{member.name}")
-        if name.parts and name.parts[0].startswith(prefix):
-            raise ValueError(f"数据卷归档含恢复工作目录：{member.name}")
-        yield member
-
 try:
     for root in roots:
         stage = root / (prefix + key)
@@ -84,7 +88,7 @@ try:
         incoming.mkdir()
         (stage / "previous").mkdir()
         with tarfile.open(archive_dir / (root.name + ".tar"), "r:") as archive:
-            archive.extractall(incoming, members=checked_members(archive),
+            archive.extractall(incoming, members=(checked_member(member) for member in archive),
                                numeric_owner=True, filter="tar")
     for root, stage in zip(roots, staging, strict=True):
         for child in sorted(root.iterdir()):
@@ -142,7 +146,8 @@ def check_entry(path):
 
 
 def file_entries(root):
-    for path in sorted(root.rglob("*")):
+    # 校验清单按可跨平台复现的相对路径排序，避免 Windows 路径的大小写折叠排序。
+    for path in sorted(root.rglob("*"), key=lambda entry: entry.relative_to(root).as_posix()):
         check_entry(path)
         if path.is_file():
             yield path
@@ -227,6 +232,8 @@ class LocalState:
 
     def backup(self, archive):
         check_entry(self.metadata)
+        if not self.duckdb.is_dir():
+            raise ValueError(f"DuckDB 数据目录不存在，请检查 DUCKDB_DATA_DIR：{self.duckdb}")
         kind = os.environ.get("BACKUP_METADATA_KIND", "sqlite")
         if kind == "sqlite":
             sqlite_snapshot(self.metadata, archive / "metadata")
@@ -304,6 +311,10 @@ def run(command, **kwargs):
     return subprocess.run(command, check=True, **kwargs)
 
 
+def container_environment(container):
+    return dict(item.split("=", 1) for item in (container["Config"].get("Env") or []))
+
+
 class ComposeState:
     def __init__(self, deploy_dir):
         env_file = env_path("BACKUP_ENV_FILE", deploy_dir / ".env")
@@ -326,7 +337,9 @@ class ComposeState:
             if data is None or data["Type"] != "volume":
                 raise ValueError(f"{name} 的 /data 须使用 Compose 具名卷")
             self.mounts[name] = data["Name"]
-        app = dict(item.split("=", 1) for item in containers["app"]["Config"]["Env"])
+        if len(set(self.mounts.values())) != len(self.mounts):
+            raise ValueError("app 和 minio 的 /data 须使用独立具名卷")
+        app = container_environment(containers["app"])
         database = urlsplit(app["DATABASE_URL"])
         if database.scheme.split("+")[0] != "postgresql" or database.hostname != "postgres":
             raise ValueError("应用元数据库须位于当前 Compose 的 postgres 服务")
@@ -339,7 +352,7 @@ class ComposeState:
             path = PurePosixPath(value)
             if not path.is_relative_to("/data") or ".." in path.parts:
                 raise ValueError("DuckDB 和应用本地对象目录须在 app 的 /data 卷内")
-        pg = dict(item.split("=", 1) for item in containers["postgres"]["Config"]["Env"])
+        pg = container_environment(containers["postgres"])
         self.database, self.user = unquote(database.path.removeprefix("/")), pg["POSTGRES_USER"]
         if not self.database or self.database in ("template0", "template1"):
             raise ValueError("Compose 应用元数据库名称无效")
@@ -512,6 +525,9 @@ except subprocess.CalledProcessError as error:
     if error.stderr:
         print(error.stderr, file=sys.stderr)
     print(f"备份恢复命令失败，退出码 {error.returncode}。", file=sys.stderr)
+    sys.exit(1)
+except KeyError as error:
+    print(f"备份恢复失败：部署配置或清单缺少 {error.args[0]}", file=sys.stderr)
     sys.exit(1)
 except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
     print(f"备份恢复失败：{error}", file=sys.stderr)

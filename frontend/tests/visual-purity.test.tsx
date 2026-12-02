@@ -5,13 +5,16 @@ import { MemoryRouter } from 'react-router-dom';
 import { expect, test } from 'vitest';
 import { ChangeInitialPassword, Login } from '../src/features/auth/Login';
 import type { Profile } from '../src/features/system/types';
+import { paths } from '../src/layout/navigation';
 import { Workbench } from '../src/layout/Workbench';
 import type { Api } from '../src/lib/api';
 
 const frontend = process.cwd();
 const version = /(?<![\w.])v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?(?![\d.])/i;
 const devCopy = /\bmock\b|演示身份|切换身份|开发专用|开发模式|调试入口|原型版本|实现范围|待开发/i;
-const weightDeclaration = /\bfont-weight\s*:\s*([^;}]+)/gi;
+const weightDeclaration = /\b(?:font-weight|fontWeight)\s*:\s*([^,;}\n]+)/g;
+const fontDeclaration = /(?:^|[{;])\s*font\s*:\s*([^;}]+)/g;
+const allowedWeights = ['400', '500', '600', 'inherit', 'normal'];
 const forbiddenUtility = /\bfont-(?:bold|extrabold|black|light|extralight|thin)\b/;
 
 const sourceFiles = readdirSync(join(frontend, 'src'), { recursive: true, encoding: 'utf8' })
@@ -25,7 +28,15 @@ test('产品源文件遵守版本标识、开发文案和字重约束', () => {
       expect(source, name).not.toMatch(pattern);
     }
     for (const declaration of source.matchAll(weightDeclaration)) {
-      expect(['400', '500', '600', 'inherit'], name).toContain(declaration[1].trim());
+      expect(allowedWeights, name).toContain(declaration[1].trim().replace(/^(['"])(.*)\1$/, '$2'));
+    }
+    if (name.endsWith('.css')) {
+      for (const [, font] of source.matchAll(fontDeclaration)) {
+        const style = document.createElement('span').style;
+        style.font = font.trim();
+        expect(style.font, name).not.toBe('');
+        expect(allowedWeights, name).toContain(style.fontWeight || 'normal');
+      }
     }
   }
 });
@@ -42,11 +53,12 @@ test('精密工业白色彩和三档布局断点由工作台样式定义', () =>
     'status-ok': '#059669', 'status-ok-dot': '#10B981', 'status-ok-bg': '#F0FDF4',
     'status-warn': '#B45309', 'status-warn-dot': '#D97706', 'status-warn-bg': '#FFFBEB',
     'status-error': '#DC2626', 'status-error-bg': '#FEF2F2',
-    'highlight-clause': '#FEF9C3', 'highlight-clause-line': '2.5px #CA8A04',
+    'highlight-clause': '#FEF9C3', 'highlight-clause-line': '2.5px solid #CA8A04',
   };
-  for (const [token, value] of Object.entries(tokens)) {
-    expect(styles).toMatch(new RegExp(`--${token}:\\s*${value.replace('.', '\\.')}\\s*;`, 'i'));
-  }
+  const declarations = Object.fromEntries(
+    [...styles.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]),
+  );
+  expect(declarations).toMatchObject(tokens);
   expect(styles).toMatch(/grid-template:[^;]*\/\s*204px\s+minmax\(0,\s*1fr\)/);
   expect(styles).toMatch(/@media\s*\(width < 1180px\)\s*{[^}]*grid-template-columns:\s*184px/);
   expect(styles).toMatch(/@media\s*\(width < 860px\)\s*{[^}]*\/\s*minmax\(0,\s*1fr\)/);
@@ -86,7 +98,7 @@ test.each([true, false])('工作台按 FDE 权限裁剪真实导航，is_fde_adm
     '经营分析', '文档知识', '数据与本体', '服务与权限', ...(isAdmin ? ['FDE 入企治理'] : []),
   ]);
   const links = navigation.getAllByRole('link').map((link) => link.getAttribute('href'));
-  expect(links.filter((path) => path?.startsWith('/fde/'))).toEqual(isAdmin ? ['/fde/checklists', '/fde/archive'] : []);
-  expect(links.includes('/system/settings')).toBe(isAdmin);
+  expect(links.filter((route) => route?.startsWith('/fde/'))).toEqual(isAdmin ? [paths.fdeChecklist, paths.fdeArchive] : []);
+  expect(links.includes(paths.settings)).toBe(isAdmin);
   expectPureDom(container);
 });
