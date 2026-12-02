@@ -43,11 +43,9 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
     { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
   ].filter((item) => item.visible);
   const current = tabs.find((item) => item.key === section) ?? tabs[0];
-  let summaryHint: string | undefined;
-  if (current?.key === 'details') {
-    if (runState.error) summaryHint = '合格率暂不可用。';
-    else if (runState.value === undefined) summaryHint = '正在读取合格率…';
-  }
+  let summaryHint = '暂无体检结果。';
+  if (runState.error) summaryHint = '合格率暂不可用。';
+  else if (runState.value === undefined) summaryHint = '正在读取合格率…';
   const inspected = run?.dimensions.some((item) => item.total_count > 0);
   const aligned = run?.dimensions.some((item) => item.code === 'alignment' && item.total_count > 0);
 
@@ -86,10 +84,10 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         <div><dt>已登记 Data Gap 数量</dt><dd className="tabular">{gapList.value ? countText(gapList.value.length) : '—'}</dd></div>
       </dl>
       {canViewQuality && <Panel title="六维合格率">
-        {summaryHint ? <p className="muted">{summaryHint}</p> : <ResourceState state={runState}>{(result) => result ? <>
+        {run ? <>
           {!inspected && <p className="muted">当前工作空间暂无可体检的落仓记录。</p>}
           <ul className="quality-dimensions">
-            {result.dimensions.map((dimension) => <li key={dimension.code} className="quality-dimension">
+            {run.dimensions.map((dimension) => <li key={dimension.code} className="quality-dimension">
               <div className="quality-dimension-heading">
                 <h3>{dimension.name}</h3>
                 <span className="tabular">{dimension.total_count ? percent(dimension.pass_rate) : '暂无检查项'}</span>
@@ -99,7 +97,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
               <p className="muted tabular">{countText(dimension.total_count)} 项检查 · {countText(dimension.issue_count)} 项异常</p>
             </li>)}
           </ul>
-        </> : <p className="muted">暂无体检结果。</p>}</ResourceState>}
+        </> : <p className="muted">{summaryHint}</p>}
       </Panel>}
       <Feedback {...execute.result} />
       {current && <>

@@ -52,7 +52,7 @@ function setup(admin = true, issueCount = 1, permissions: string[] = [], loadLat
       return Response.json(run);
     }
     if (path === `${prefix}/quality/reconciliation?run_id=1`) return Response.json([saved]);
-    if (path === `${prefix}/quality/reconciliation?run_id=2`) return Response.json([]);
+    if (path === `${prefix}/quality/reconciliation` || path === `${prefix}/quality/reconciliation?run_id=2`) return Response.json([]);
     if (path === `${prefix}/quality/reconciliation/1` && method === 'PATCH') {
       saved = { ...saved, ...body, status: 'CONFIRMED' };
       return Response.json(saved);
@@ -87,7 +87,7 @@ describe('体检与 Data Gap', () => {
   it('在字段明细内呈现体检结果的加载状态和请求错误', async () => {
     let respond!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { respond = resolve; });
-    setup(true, 1, [], () => pending);
+    const { user } = setup(true, 1, [], () => pending);
     const details = within(await screen.findByRole('tabpanel'));
     const summary = within(screen.getByRole('region', { name: '六维合格率' }));
     expect(details.getByRole('status')).toHaveTextContent('正在加载');
@@ -96,6 +96,9 @@ describe('体检与 Data Gap', () => {
     expect(await details.findByRole('alert')).toHaveTextContent('暂时无法读取体检结果');
     expect(summary.getByText('合格率暂不可用。')).toBeVisible();
     expect(screen.getAllByRole('alert')).toHaveLength(1);
+    await user.click(screen.getByRole('tab', { name: '白话核对单' }));
+    expect(summary.getByText('合格率暂不可用。')).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('分批渲染大量异常并能定位后续单据', async () => {
@@ -112,7 +115,7 @@ describe('体检与 Data Gap', () => {
   it('从正式路由执行体检、定位原单并持久提交核对选择', async () => {
     const { user, fetch } = setup();
     const run = await screen.findByRole('button', { name: '执行六维质量体检' });
-    await screen.findByText('执行质量体检后，即可查看合格率和待核对单据。');
+    await screen.findByText('执行质量体检后，可在此定位待核对单据。');
     await user.click(run);
     expect(await screen.findByText('0002')).toHaveClass('tabular');
     expect(screen.getAllByRole('progressbar')).toHaveLength(6);

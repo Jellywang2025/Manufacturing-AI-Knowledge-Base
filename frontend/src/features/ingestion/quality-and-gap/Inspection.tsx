@@ -6,7 +6,7 @@ const pageSize = 100;
 
 export function Inspection({ run }: { run: QualityRun | null }) {
   const [page, setPage] = useState(0);
-  if (!run) return <section className="panel empty-panel"><p>执行质量体检后，即可查看合格率和待核对单据。</p></section>;
+  if (!run) return <section className="panel empty-panel"><p>执行质量体检后，可在此定位待核对单据。</p></section>;
   const tested = run.dimensions.some((item) => item.total_count > 0);
   const pageCount = Math.ceil(run.issues.length / pageSize);
   const start = page * pageSize;
