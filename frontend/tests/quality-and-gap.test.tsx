@@ -35,7 +35,7 @@ function summary(id: number, supplemented: boolean, issueCount: number): Quality
   };
 }
 
-function setup(admin = true, issueCount = 1) {
+function setup(admin = true, issueCount = 1, permissions: string[] = []) {
   let saved: Reconciliation = { ...question };
   let ledger: DataGap[] = [];
   let run: QualityRun | null = null;
@@ -43,7 +43,7 @@ function setup(admin = true, issueCount = 1) {
     const method = options?.method ?? 'GET';
     const body = typeof options?.body === 'string' ? JSON.parse(options.body) : undefined;
     if (path === '/api/v1/auth/me') return Response.json({
-      username: '经办人', workspace_id: 1, user_id: 2, is_fde_admin: admin, permissions: [],
+      username: '经办人', workspace_id: 1, user_id: 2, is_fde_admin: admin, permissions,
     });
     if (path === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (path === `${prefix}/quality/checks/latest`) return Response.json(run);
@@ -52,6 +52,7 @@ function setup(admin = true, issueCount = 1) {
       return Response.json(run);
     }
     if (path === `${prefix}/quality/reconciliation?run_id=1`) return Response.json([saved]);
+    if (path === `${prefix}/quality/reconciliation?run_id=2`) return Response.json([]);
     if (path === `${prefix}/quality/reconciliation/1` && method === 'PATCH') {
       saved = { ...saved, ...body, status: 'CONFIRMED' };
       return Response.json(saved);
@@ -116,8 +117,24 @@ describe('体检与 Data Gap', () => {
 
   it('登记缺口、流转状态、回传补录并重新体检', async () => {
     const { user } = setup();
-    await user.click(await screen.findByRole('tab', { name: 'Data Gap 与极简补录' }));
-    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    const tabs = await screen.findByRole('tablist');
+    expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['字段体检明细', '白话核对单']);
+    await user.click(screen.getByRole('button', { name: '执行六维质量体检' }));
+    await screen.findByRole('region', { name: '六维合格率' });
+    await user.click(within(tabs).getByRole('tab', { name: '白话核对单' }));
+    expect(await screen.findByRole('radio', { name: question.options[0] })).toBeVisible();
+    const rates = screen.getByRole('region', { name: '六维合格率' });
+    const overview = within(screen.getByLabelText('质量与缺口概况'));
+    expect(within(rates).getAllByRole('progressbar')).toHaveLength(6);
+    expect(rates).toBeVisible();
+    expect(rates.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(overview.getByText('跨表关联对齐率')).toBeVisible();
+    expect(overview.getByText('75%')).toBeVisible();
+    expect(overview.getByText('已登记 Data Gap 数量')).toBeVisible();
+
+    const ledger = await screen.findByRole('region', { name: 'Data Gap 与极简补录' });
+    expect(screen.getByRole('tabpanel').compareDocumentPosition(ledger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(within(ledger).getByRole('button', { name: '登记 Data Gap' }));
     const registration = within(await screen.findByRole('dialog'));
     await user.type(registration.getByLabelText('缺口标题'), '客户签收记录待补');
     await user.type(registration.getByLabelText('影响范围'), '仓库本月发货');
@@ -126,6 +143,8 @@ describe('体检与 Data Gap', () => {
     await user.click(registration.getByRole('button', { name: '保存缺口' }));
 
     expect(await screen.findByText('客户签收记录待补')).toBeVisible();
+    expect(overview.getByText('1')).toBeVisible();
+    expect(within(tabs).getByRole('tab', { name: '白话核对单', selected: true })).toBeVisible();
     await user.click(screen.getByRole('button', { name: '编辑及流转' }));
     const editor = within(await screen.findByRole('dialog'));
     await user.selectOptions(editor.getByLabelText('处理状态'), 'IN_PROGRESS');
@@ -153,10 +172,17 @@ describe('体检与 Data Gap', () => {
     expect(fetch.mock.calls.some(([path]) => path.startsWith(prefix))).toBe(false);
   });
 
+  it('仅获缺口权限的企业成员可直接操作独立台账', async () => {
+    const { fetch } = setup(false, 1, ['ingestion:gap:read', 'ingestion:gap:write']);
+    const ledger = await screen.findByRole('region', { name: 'Data Gap 与极简补录' });
+    expect(within(ledger).getByRole('button', { name: '登记 Data Gap' })).toBeVisible();
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([path]) => path.startsWith(`${prefix}/quality`))).toBe(false);
+  });
+
   it('关闭登记窗口后消除该次表单错误', async () => {
     const { user } = setup();
-    await user.click(await screen.findByRole('tab', { name: 'Data Gap 与极简补录' }));
-    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
     const modal = within(await screen.findByRole('dialog'));
     await user.type(modal.getByLabelText('缺口标题'), ' ');
     await user.type(modal.getByLabelText('影响范围'), '仓库发货');

@@ -1,6 +1,6 @@
 import { Activity } from 'lucide-react';
 import { useId, useMemo, useState, type KeyboardEvent } from 'react';
-import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/ui';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile, Workspace } from '../../system/types';
@@ -29,13 +29,17 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
   const canConfirm = allows('quality:confirm');
   const canExport = allows('quality:export');
   const gapPermissions = { canRead: allows('gap:read'), canWrite: allows('gap:write'), canUpload: allows('gap:upload') };
+  const canAccessGaps = gapPermissions.canRead || gapPermissions.canWrite;
   const latest = useResource<QualityRun | null>(api, transfer && canReadQuality ? `${quality}/checks/latest` : null);
   const gapList = useResource<DataGap[]>(api, transfer && gapPermissions.canRead ? gaps : null, gapRevision);
   const run = serverRun && serverRun.id > (latest.value?.id ?? 0) ? serverRun : latest.value;
+  const runState = {
+    value: run ?? (canReadQuality ? latest.value : null),
+    error: run ? undefined : latest.error,
+  };
   const tabs = [
     { key: 'details', label: '字段体检明细', visible: canReadQuality || canRun },
     { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
-    { key: 'gaps', label: 'Data Gap 与极简补录', visible: gapPermissions.canRead || gapPermissions.canWrite },
   ].filter((item) => item.visible);
   const current = tabs.find((item) => item.key === section) ?? tabs[0];
   const inspected = run?.dimensions.some((item) => item.total_count > 0);
@@ -67,7 +71,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         }, '六维质量体检已完成');
       }}><Activity size={16} aria-hidden="true" />{execute.pending ? '正在执行质量体检…' : '执行六维质量体检'}</Button>}
     </header>
-    {!transfer || !current ? <section className="panel empty-panel" role="status">
+    {!transfer || (!current && !canAccessGaps) ? <section className="panel empty-panel" role="status">
       {transfer ? '当前账号暂无体检与 Data Gap 权限。' : '请选择企业工作空间后进行数据体检。'}
     </section> : <>
       <dl className="quality-kpis" aria-label="质量与缺口概况">
@@ -75,23 +79,37 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         <div><dt>跨表关联对齐率</dt><dd className="tabular">{run && aligned ? percent(run.alignment_rate) : '—'}</dd></div>
         <div><dt>已登记 Data Gap 数量</dt><dd className="tabular">{gapList.value ? countText(gapList.value.length) : '—'}</dd></div>
       </dl>
+      {(canReadQuality || canRun) && <Panel title="六维合格率">
+        <ResourceState state={runState}>{(result) => result ? <>
+          {!inspected && <p className="muted">当前工作空间暂无可体检的落仓记录。</p>}
+          <ul className="quality-dimensions">
+            {result.dimensions.map((dimension) => <li key={dimension.code} className="quality-dimension">
+              <div className="quality-dimension-heading">
+                <h3>{dimension.name}</h3>
+                <span className="tabular">{dimension.total_count ? percent(dimension.pass_rate) : '暂无检查项'}</span>
+              </div>
+              <progress max={100} value={dimension.pass_rate} aria-label={dimension.name}
+                data-warning={dimension.issue_count > 0} />
+              <p className="muted tabular">{countText(dimension.total_count)} 项检查 · {countText(dimension.issue_count)} 项异常</p>
+            </li>)}
+          </ul>
+        </> : <p className="muted">暂无体检结果。</p>}</ResourceState>
+      </Panel>}
       <Feedback {...execute.result} />
-      {gapList.error && current.key !== 'gaps' && <Feedback error={gapList.error} />}
-      <div className="section-nav quality-tabs" aria-label="体检与补录" role="tablist" onKeyDown={switchTab}>
-        {tabs.map((item) => <Button key={item.key} id={`${tabsId}-${item.key}`}
-          role="tab" tabIndex={current.key === item.key ? 0 : -1} aria-selected={current.key === item.key}
-          aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => setSection(item.key)}>{item.label}</Button>)}
-      </div>
-      <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
-        {current.key === 'details' && <ResourceState state={{
-          value: run ?? (canReadQuality ? latest.value : null),
-          error: run ? undefined : latest.error,
-        }}>{(value) => <Inspection key={value?.id} run={value} />}</ResourceState>}
-        {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
-          runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
-        {current.key === 'gaps' && <GapLedger api={api} transfer={transfer} ledger={gapList}
-          refresh={() => setGapRevision((value) => value + 1)} permissions={gapPermissions} />}
-      </div>
+      {current && <>
+        <div className="section-nav quality-tabs" aria-label="体检与核对" role="tablist" onKeyDown={switchTab}>
+          {tabs.map((item) => <Button key={item.key} id={`${tabsId}-${item.key}`}
+            role="tab" tabIndex={current.key === item.key ? 0 : -1} aria-selected={current.key === item.key}
+            aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => setSection(item.key)}>{item.label}</Button>)}
+        </div>
+        <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
+          {current.key === 'details' && runState.value !== undefined && <Inspection key={run?.id} run={runState.value} />}
+          {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
+            runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
+        </div>
+      </>}
+      {canAccessGaps && <GapLedger api={api} transfer={transfer} ledger={gapList}
+        refresh={() => setGapRevision((value) => value + 1)} permissions={gapPermissions} />}
     </>}
   </div>;
 }

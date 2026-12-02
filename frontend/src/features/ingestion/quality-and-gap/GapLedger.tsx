@@ -112,7 +112,7 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
 
   const error = showActionError ? action.result.error : undefined;
 
-  return <Panel title="数据缺口台账">
+  return <Panel title="Data Gap 与极简补录">
     {canWrite && <div className="quality-actions">
       <Button variant="primary" onClick={() => openDialog({ kind: 'new' })}><Plus size={15} aria-hidden="true" />登记 Data Gap</Button>
     </div>}
