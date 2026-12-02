@@ -89,9 +89,12 @@ describe('体检与 Data Gap', () => {
     const pending = new Promise<Response>((resolve) => { respond = resolve; });
     setup(true, 1, [], () => pending);
     const details = within(await screen.findByRole('tabpanel'));
+    const summary = within(screen.getByRole('region', { name: '六维合格率' }));
     expect(details.getByRole('status')).toHaveTextContent('正在加载');
+    expect(summary.getByText('正在读取合格率…')).toBeVisible();
     respond(Response.json({ detail: '暂时无法读取体检结果' }, { status: 503 }));
     expect(await details.findByRole('alert')).toHaveTextContent('暂时无法读取体检结果');
+    expect(summary.getByText('合格率暂不可用。')).toBeVisible();
     expect(screen.getAllByRole('alert')).toHaveLength(1);
   });
 
