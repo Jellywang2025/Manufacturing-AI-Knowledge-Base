@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher, mask_secret
 from app.core.security import hash_password, issue_mcp_token, verify_password
-from app.infra.model_gateway import ModelConfig, ModelGateway, model_origin, validate_model_url
+from app.infra.model_gateway import (
+    ModelConfig,
+    ModelGateway,
+    contains_model_key,
+    model_origin,
+    validate_model_url,
+)
 from app.modules.system.models import (
     AuditLog,
     DataScope,
@@ -290,7 +296,7 @@ def save_model(
     if (
         "\r" in secret
         or "\n" in secret
-        or (len(secret) > 4 and (secret in form.base_url or secret in form.model_name))
+        or any(contains_model_key(value, secret) for value in (form.base_url, form.model_name))
     ):
         raise HTTPException(422, "请在 API Key 输入框中单独填写有效凭据")
     encrypted = cipher.encrypt(

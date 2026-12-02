@@ -40,6 +40,7 @@ class PermissionContext:
     allowed_dept_ids: frozenset[int]
     include_self: bool
     credential_type: Literal["web", "mcp"]
+    role_names: tuple[str, ...] = ()
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions
@@ -177,6 +178,7 @@ def _build_context(
         frozenset(allowed_dept_ids),
         user_id is not None and DataScope.SELF_ONLY in scopes,
         "mcp" if token else "web",
+        role_names=tuple(role.name for role in roles),
     )
 
 

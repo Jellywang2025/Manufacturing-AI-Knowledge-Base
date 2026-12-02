@@ -1,7 +1,7 @@
 export type Workspace = { id: number; code: string; name: string };
 export type Profile = {
   workspace_id: number | null; user_id: number; username: string; is_fde_admin: boolean;
-  role_ids: number[]; dept_id: number | null; dept_descendants: number[]; permissions: string[];
+  role_ids: number[]; role_names?: string[]; dept_id: number | null; dept_descendants: number[]; permissions: string[];
 };
 export type Department = { id: number; name: string; parent_id: number | null; ancestors: string };
 export const dataScopes = {

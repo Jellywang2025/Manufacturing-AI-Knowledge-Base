@@ -130,6 +130,7 @@ class ProfileView(ORMView):
     username: str | None
     is_fde_admin: bool
     role_ids: tuple[int, ...]
+    role_names: tuple[str, ...]
     dept_id: int | None
     dept_descendants: frozenset[int]
     data_scope: DataScope

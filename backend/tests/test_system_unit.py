@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -11,9 +12,13 @@ from test_system_contract import (
     admin_token,
     bootstrap_login,
     change_bootstrap_password,
+    create_department,
+    create_employee,
     create_role,
     create_workspace,
+    employee_payload,
     headers,
+    login,
     role_payload,
 )
 
@@ -109,6 +114,65 @@ def test_model_override_isolated_and_omitting_key_preserves_it(
         right_settings = client.get(MODEL_SETTINGS, headers=headers(admin, right["id"])).json()
         assert right_settings["source"] == "environment"
         assert right_settings["api_key_masked"] == "****4321"
+
+
+def test_profile_exposes_names_only_for_assigned_roles(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+) -> None:
+    with open_client() as client:
+        admin = admin_token(client, isolated_env)
+        workspace = create_workspace(client, admin, "factory-one", "工厂一")
+        auth = headers(admin, workspace["id"])
+        department = create_department(client, auth, "生产部")
+        first = create_role(client, auth, {**role_payload("SELF_ONLY"), "name": "生产经办人"})
+        second = create_role(client, auth, {**role_payload("DEPT_ONLY"), "name": "车间主管"})
+        create_role(client, auth, {**role_payload("ALL"), "name": "财务负责人"})
+        employee = employee_payload("production-user", department["id"], first["id"])
+        create_employee(client, auth, {**employee, "role_ids": [second["id"], first["id"]]})
+        token = login(client, employee["username"], employee["password"])["access_token"]
+        profile = client.get(f"{API}/auth/me", headers=headers(token))
+        assert profile.status_code == 200
+        assert profile.json()["role_names"] == ["生产经办人", "车间主管"]
+
+
+@pytest.mark.parametrize("secret", ["Q", "QZ", "QZX", "QZXV"])
+def test_short_model_key_is_protected_in_cross_fields(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    secret: str,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    monkeypatch.setenv("DEFAULT_LLM_API_KEY", secret)
+    contaminated_url = f"https://model.invalid/{secret}/v1"
+    contaminated_name = f"model-{secret}"
+    monkeypatch.setenv("DEFAULT_LLM_BASE_URL", contaminated_url)
+    monkeypatch.setenv("DEFAULT_LLM_MODEL", contaminated_name)
+    with open_client() as client:
+        admin = admin_token(client, isolated_env)
+        workspace = create_workspace(client, admin, "factory-one", "工厂一")
+        auth = headers(admin, workspace["id"])
+        defaults = client.get(MODEL_SETTINGS, headers=auth)
+        assert defaults.status_code == 200
+        assert defaults.json()["api_key_masked"] == "****"
+        assert secret not in defaults.text
+        test = client.post(f"{MODEL_SETTINGS}/test", headers=auth)
+        assert test.json() == {"success": False}
+
+        clean = {"base_url": "https://model.invalid/v1", "model_name": "safe-model"}
+        accepted = client.put(MODEL_SETTINGS, headers=auth, json={**clean, "api_key": secret})
+        assert accepted.status_code == 204
+        for fields in ({"base_url": contaminated_url}, {"model_name": contaminated_name}):
+            for key in ({}, {"api_key": secret}):
+                rejected = client.put(MODEL_SETTINGS, headers=auth, json={**clean, **fields, **key})
+                assert rejected.status_code == 422
+                assert secret not in rejected.text
+        stored = client.get(MODEL_SETTINGS, headers=auth).json()
+        assert stored == {**clean, "api_key_masked": "****", "source": "workspace"}
+    assert contaminated_url not in caplog.text
+    assert contaminated_name not in caplog.text
 
 
 @pytest.mark.parametrize("segment", ["../foreign", "C:private", "FACTORY-A", "nul"])

@@ -2,26 +2,29 @@ from ipaddress import IPv6Address, ip_address
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from app.core.config import Settings
 from app.core.crypto import mask_secret
 
 
+def contains_model_key(value: str, key: str) -> bool:
+    return bool(key and key in value)
+
+
 class ModelConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     base_url: str = Field(max_length=2048)
     model_name: str = Field(max_length=160)
     api_key: SecretStr = SecretStr("")
 
     def public_view(self, source: str) -> dict[str, str]:
         secret = self.api_key.get_secret_value()
-        mask = mask_secret(secret)
         return {
-            "base_url": self.base_url.replace(secret, mask) if len(secret) > 4 else self.base_url,
-            "model_name": self.model_name.replace(secret, mask)
-            if len(secret) > 4
-            else self.model_name,
-            "api_key_masked": mask,
+            "base_url": "" if contains_model_key(self.base_url, secret) else self.base_url,
+            "model_name": "" if contains_model_key(self.model_name, secret) else self.model_name,
+            "api_key_masked": mask_secret(secret),
             "source": source,
         }
 
@@ -82,13 +85,13 @@ class ModelGateway:
             validate_model_url(config.base_url)
         except ValueError:
             return False
-        if not config.model_name.strip():
+        key = config.api_key.get_secret_value()
+        if not config.model_name.strip() or any(
+            contains_model_key(value, key) for value in (config.base_url, config.model_name)
+        ):
             return False
         if self._mock:
             return True
-        key = config.api_key.get_secret_value()
-        if len(key) > 4 and key in config.base_url:
-            return False
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
             with (

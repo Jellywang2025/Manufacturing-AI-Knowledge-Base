@@ -47,7 +47,10 @@ export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLog
       <div className="topbar-end">
         <Button onClick={() => setSearchOpen(true)} aria-keyshortcuts="Control+K Meta+K"><Search size={15} aria-hidden="true" />搜索功能</Button>
         {profile.is_fde_admin && <span className="fde-badge"><Shield size={14} aria-hidden="true" />FDE 实施视角 · 仅超管可见</span>}
-        <span className="account-name">{profile.username}</span>
+        <div className="account-identity">
+          <span>{profile.username}</span>
+          {!profile.is_fde_admin && <small>{profile.role_names?.join('、') || '企业成员'}</small>}
+        </div>
         <Button aria-label="退出登录" onClick={onLogout}><LogOut size={15} aria-hidden="true" />退出</Button>
       </div>
     </header>

@@ -104,6 +104,7 @@ def profile(context: Context, db: Database) -> ProfileView:
         user_id=context.user_id,
         is_fde_admin=context.is_fde_admin,
         role_ids=context.role_ids,
+        role_names=context.role_names,
         dept_id=context.dept_id,
         dept_descendants=context.dept_descendants,
         data_scope=context.data_scope,

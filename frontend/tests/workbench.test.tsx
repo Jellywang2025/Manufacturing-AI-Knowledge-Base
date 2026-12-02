@@ -13,11 +13,12 @@ function mount(path = '/') {
   return userEvent.setup();
 }
 
-function setupSession(admin: boolean, handle?: (path: string, request?: RequestInit) => Response) {
+function setupSession(admin: boolean, handle?: (path: string, request?: RequestInit) => Response, roleNames: string[] = []) {
   const fetch = vi.fn(async (path: string, request?: RequestInit) => {
     if (path === '/api/v1/auth/me') return json({
       workspace_id: admin ? null : 1, user_id: 17, username: admin ? 'fde_admin' : 'operator',
-      is_fde_admin: admin, permissions: [], role_ids: [], dept_id: null, dept_descendants: [],
+      is_fde_admin: admin, permissions: [], role_ids: roleNames.map((_, index) => index + 1), role_names: roleNames,
+      dept_id: null, dept_descendants: [],
     });
     if (path === '/api/v1/workspaces' && request?.method === 'GET') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
     if (!handle) throw new Error(`Unexpected request: ${path}`);
@@ -64,15 +65,43 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
 });
 
 test('企业角色直接打开 FDE 地址也只渲染四组企业导航', async () => {
-  setupSession(false);
+  setupSession(false, undefined, ['车间主管', '库存经办人']);
   sessionStorage.setItem('makb.session', 'employee-session');
   mount('/fde/checklists');
   expect(await screen.findByRole('heading', { name: '经营预警概览' })).toBeVisible();
   const navigation = screen.getByRole('navigation', { name: '工作台导航' });
   expect(within(navigation).getAllByRole('heading')).toHaveLength(4);
+  const header = within(screen.getByRole('banner'));
+  expect(header.getByText('operator')).toBeVisible();
+  expect(header.getByText('车间主管、库存经办人')).toBeVisible();
   expect(screen.queryByText('FDE 入企治理')).not.toBeInTheDocument();
   expect(screen.queryByText('内部过程档案')).not.toBeInTheDocument();
   expect(screen.queryByText('FDE 实施视角 · 仅超管可见')).not.toBeInTheDocument();
+});
+
+test('未分配角色的企业账号在顶栏显示企业成员', async () => {
+  setupSession(false);
+  sessionStorage.setItem('makb.session', 'employee-session');
+  mount();
+  const header = within(await screen.findByRole('banner'));
+  expect(header.getByText('企业成员')).toBeVisible();
+});
+
+test('部门详情显示完整的父部门和子部门名称', async () => {
+  const parent = { id: 3, name: 'W'.repeat(120), parent_id: null, ancestors: '0' };
+  const child = { id: 4, name: 'M'.repeat(120), parent_id: 3, ancestors: '0,3' };
+  setupSession(true, (path) => {
+    if (path.endsWith('/system/depts')) return json([parent, child]);
+    expect(path).toBe('/api/v1/system/depts/3/descendants');
+    return json([child]);
+  });
+  sessionStorage.setItem('makb.session', 'admin-session');
+  const user = mount('/system/organization');
+  await user.click(await screen.findByRole('button', { name: '部门' }));
+  await user.click(await screen.findByRole('button', { name: parent.name }));
+  const details = within(screen.getByRole('region', { name: '部门树' }));
+  expect(details.getByRole('heading', { name: `${parent.name}的下级部门` })).toBeVisible();
+  expect(await details.findByText(child.name, { selector: '.detail-list li' })).toBeVisible();
 });
 
 test('创建第二个工作空间后保留现有列表并显示创建回执', async () => {

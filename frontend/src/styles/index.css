@@ -74,7 +74,8 @@ button:disabled { opacity: .55; cursor: default; }
 .workspace-switch select { width: auto; max-width: 240px; min-height: 30px; padding: 3px 7px; }
 .fde-badge { display: inline-flex; align-items: center; gap: 5px; border-radius: 20px; background: var(--accent-fde-bg); color: var(--accent-fde); padding: 3px 9px; }
 .fde-badge svg, .nav-group svg, .button svg, .workspace-list svg { flex: none; }
-.account-name { color: var(--text-secondary); overflow-wrap: anywhere; }
+.account-identity { display: grid; color: var(--text-secondary); overflow-wrap: anywhere; }
+.account-identity small { font-size: 12px; }
 .sidebar { background: var(--bg-sidebar); border-right: 1px solid var(--border-default); padding: 15px 10px; }
 .sidebar nav { display: grid; gap: 10px; }
 .nav-group h2 { display: flex; gap: 7px; align-items: center; padding: 3px 9px; color: var(--text-secondary); font-size: 12px; }
@@ -96,7 +97,7 @@ button:disabled { opacity: .55; cursor: default; }
 .organization-grid > .panel:only-child { grid-column: 1 / -1; }
 .panel { background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 8px; }
 .panel-heading { display: flex; align-items: center; min-height: 43px; padding: 8px 16px; border-bottom: 1px solid var(--border-subtle); }
-.panel-body { padding: 16px; }
+.panel-body { padding: 16px; overflow-wrap: anywhere; }
 .empty-panel { padding: 16px; color: var(--text-secondary); }
 .workspace-list li { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 .workspace-list li:first-child { padding-top: 0; }
