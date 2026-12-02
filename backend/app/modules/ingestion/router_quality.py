@@ -74,9 +74,7 @@ def _view(run: QualityRun, issues: list[QualityIssue]) -> QualityView:
     )
 
 
-@router.post("/quality/checks", status_code=201)
-def run_check(request: Request, db: Database, context: QualityExecute) -> QualityView:
-    workspace_id = context.selected_workspace()
+def _raw_batches(db: Session, workspace_id: int) -> dict[str, list[int]]:
     raw_batches: dict[str, list[int]] = defaultdict(list)
     target = func.lower(IngestionBatch.target_table)
     batch_rows = db.execute(
@@ -88,15 +86,16 @@ def run_check(request: Request, db: Database, context: QualityExecute) -> Qualit
     )
     for table, batch_id in batch_rows.tuples():
         raw_batches[table].append(batch_id)
-    try:
-        tables, supplements = engine.load_evidence(
-            request.app.state.duckdb_manager,
-            workspace_id,
-            raw_batches,
-            gaps.supplement_targets(db, workspace_id),
-        )
-    except (duckdb.Error, OSError, ValueError):
-        raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
+    return raw_batches
+
+
+def _record_check(
+    db: Session,
+    context: PermissionContext,
+    tables: engine.Tables,
+    supplements: engine.Tables,
+) -> tuple[QualityRun, list[QualityIssue]]:
+    workspace_id = context.selected_workspace()
     findings = engine.assess(tables, supplements)
     dimensions = findings.dimensions()
     rates = [
@@ -120,7 +119,26 @@ def run_check(request: Request, db: Database, context: QualityExecute) -> Qualit
     db.flush()
     reconciliation.create_items(db, issues)
     audit(db, context.user_id, workspace_id, "ingestion.quality.run", run.id)
-    db.commit()
+    return run, issues
+
+
+@router.post("/quality/checks", status_code=201)
+def run_check(request: Request, db: Database, context: QualityExecute) -> QualityView:
+    workspace_id = context.selected_workspace()
+    db.commit()  # 先结束授权查询的读事务，再等待工作空间锁。
+    # 手动体检与补录复检顺序发布，避免较旧快照覆盖最新补录结果。
+    with gaps.workspace_write_lock(workspace_id):
+        try:
+            tables, supplements = engine.load_evidence(
+                request.app.state.duckdb_manager,
+                workspace_id,
+                _raw_batches(db, workspace_id),
+                gaps.supplement_targets(db, workspace_id),
+            )
+        except (duckdb.Error, OSError, ValueError):
+            raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
+        run, issues = _record_check(db, context, tables, supplements)
+        db.commit()
     return _view(run, issues)
 
 
@@ -249,6 +267,16 @@ def upload_supplements(
     context: GapUpload,
     file: UploadFile,
 ) -> GapView:
+    workspace_id = context.selected_workspace()
+
+    def refresh_quality(duck: duckdb.DuckDBPyConnection) -> None:
+        raw_batches = _raw_batches(db, workspace_id)
+        if raw_batches or _run(db, workspace_id) is not None:
+            tables, supplements = engine.read_evidence(
+                duck, raw_batches, gaps.supplement_targets(db, workspace_id)
+            )
+            _record_check(db, context, tables, supplements)
+
     return gaps.upload_supplements(
         db,
         context,
@@ -256,4 +284,5 @@ def upload_supplements(
         request.app.state.duckdb_manager,
         request.app.state.storage_provider,
         file,
+        refresh_quality,
     )

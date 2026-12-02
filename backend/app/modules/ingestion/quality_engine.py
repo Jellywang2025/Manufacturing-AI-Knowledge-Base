@@ -103,6 +103,21 @@ def _read_rows(duck: DuckDBPyConnection, table: str, batch_ids: list[int]) -> li
     return [dict(zip(columns, row, strict=True)) for row in result.fetchall()]
 
 
+def read_evidence(
+    duck: DuckDBPyConnection,
+    raw_batches: dict[str, list[int]],
+    supplements: dict[int, tuple[str, str]],
+) -> tuple[Tables, Tables]:
+    grouped: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for batch_id, target in supplements.items():
+        grouped[target].append(batch_id)
+    supplied: Tables = defaultdict(list)
+    tables = {name: _read_rows(duck, name, ids) for name, ids in raw_batches.items()}
+    for (gap_type, table), batch_ids in grouped.items():
+        supplied[gap_type].extend(_read_rows(duck, table, batch_ids))
+    return tables, supplied
+
+
 def load_evidence(
     warehouse: DuckDBManager,
     workspace_id: int,
@@ -113,17 +128,11 @@ def load_evidence(
         return {}, {}
     if not (warehouse.data_dir / f"{workspace_id}.duckdb").is_file():
         raise FileNotFoundError("当前工作空间的落仓文件不存在")
-    grouped: dict[tuple[str, str], list[int]] = defaultdict(list)
-    for batch_id, target in supplements.items():
-        grouped[target].append(batch_id)
-    supplied: Tables = defaultdict(list)
     with warehouse.connect(workspace_id) as duck:
         duck.begin()
-        tables = {name: _read_rows(duck, name, ids) for name, ids in raw_batches.items()}
-        for (gap_type, table), batch_ids in grouped.items():
-            supplied[gap_type].extend(_read_rows(duck, table, batch_ids))
+        evidence = read_evidence(duck, raw_batches, supplements)
         duck.commit()
-    return tables, supplied
+    return evidence
 
 
 def _latest(rows: list[Row], *keys: str) -> dict[tuple[str, ...], Row]:

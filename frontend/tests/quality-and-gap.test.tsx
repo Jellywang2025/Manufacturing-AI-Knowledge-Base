@@ -20,6 +20,11 @@ const question: Reconciliation = {
   options: ['已收到回单，日期未录入', '客户尚未签收'],
   status: 'PENDING', selected_option: null, business_note: null,
 };
+const receiptGap: DataGap = {
+  id: 1, title: '签收日期待补', affected_scope: '本月发货', degradation_strategy: '标记缺少回单的单据',
+  owner_name: '仓库经办人', gap_type: 'missing_receipt_date', status: 'OPEN',
+  supplement_row_count: 0, supplement_table: null,
+};
 
 function summary(id: number, supplemented: boolean, issueCount: number): QualityRun {
   const pass_rate = supplemented ? 100 : 75;
@@ -35,10 +40,13 @@ function summary(id: number, supplemented: boolean, issueCount: number): Quality
   };
 }
 
-function setup(admin = true, issueCount = 1, permissions: string[] = [], loadLatest?: () => Promise<Response>) {
+function setup({ admin = true, issueCount = 1, permissions = [], loadLatest, initial, beforeCheck }: {
+  admin?: boolean; issueCount?: number; permissions?: string[]; loadLatest?: () => Promise<Response>;
+  initial?: { run: QualityRun; gap: DataGap }; beforeCheck?: () => Promise<void>;
+} = {}) {
   let saved: Reconciliation = { ...question };
-  let ledger: DataGap[] = [];
-  let run: QualityRun | null = null;
+  let ledger: DataGap[] = initial ? [initial.gap] : [];
+  let run: QualityRun | null = initial?.run ?? null;
   const fetch = vi.fn(async (path: string, options?: RequestInit) => {
     const method = options?.method ?? 'GET';
     const body = typeof options?.body === 'string' ? JSON.parse(options.body) : undefined;
@@ -48,11 +56,12 @@ function setup(admin = true, issueCount = 1, permissions: string[] = [], loadLat
     if (path === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (path === `${prefix}/quality/checks/latest`) return loadLatest ? loadLatest() : Response.json(run);
     if (path === `${prefix}/quality/checks` && method === 'POST') {
+      await beforeCheck?.();
       run = summary((run?.id ?? 0) + 1, ledger.some((item) => item.supplement_row_count > 0), issueCount);
       return Response.json(run);
     }
     if (path === `${prefix}/quality/reconciliation?run_id=1`) return Response.json([saved]);
-    if (path === `${prefix}/quality/reconciliation` || path === `${prefix}/quality/reconciliation?run_id=2`) return Response.json([]);
+    if (path === `${prefix}/quality/reconciliation` || path === `${prefix}/quality/reconciliation?run_id=${run?.id}`) return Response.json([]);
     if (path === `${prefix}/quality/reconciliation/1` && method === 'PATCH') {
       saved = { ...saved, ...body, status: 'CONFIRMED' };
       return Response.json(saved);
@@ -73,6 +82,7 @@ function setup(admin = true, issueCount = 1, permissions: string[] = [], loadLat
     if (path === `${prefix}/data-gaps/1/supplements` && method === 'POST') {
       expect((options?.body as FormData).get('file')).toBeInstanceOf(File);
       ledger = [{ ...ledger[0], supplement_row_count: 1, supplement_table: 'supplement_receipts_1' }];
+      if (run) run = summary(run.id + 1, true, issueCount);
       return Response.json(ledger[0]);
     }
     return Response.json({ detail: '请求未识别' }, { status: 404 });
@@ -87,7 +97,7 @@ describe('体检与 Data Gap', () => {
   it('在字段明细内呈现体检结果的加载状态和请求错误', async () => {
     let respond!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { respond = resolve; });
-    const { user } = setup(true, 1, [], () => pending);
+    const { user } = setup({ loadLatest: () => pending });
     const details = within(await screen.findByRole('tabpanel'));
     const summary = within(screen.getByRole('region', { name: '六维合格率' }));
     expect(details.getByRole('status')).toHaveTextContent('正在加载');
@@ -102,7 +112,7 @@ describe('体检与 Data Gap', () => {
   });
 
   it('分批渲染大量异常并能定位后续单据', async () => {
-    const { user } = setup(true, 102);
+    const { user } = setup({ issueCount: 102 });
     await user.click(await screen.findByRole('button', { name: '执行六维质量体检' }));
     const table = within(await screen.findByRole('table'));
     expect(table.getAllByRole('row')).toHaveLength(101);
@@ -183,18 +193,72 @@ describe('体检与 Data Gap', () => {
   });
 
   it('企业成员缺少操作权限时不请求体检与补录数据', async () => {
-    const { fetch } = setup(false);
+    const { fetch } = setup({ admin: false });
     expect(await screen.findByText('当前账号暂无体检与 Data Gap 权限。')).toBeVisible();
     expect(screen.queryByRole('tab')).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([path]) => path.startsWith(prefix))).toBe(false);
   });
 
   it('仅获缺口权限的企业成员可直接操作独立台账', async () => {
-    const { fetch } = setup(false, 1, ['ingestion:gap:read', 'ingestion:gap:write']);
+    const { fetch } = setup({ admin: false, permissions: ['ingestion:gap:read', 'ingestion:gap:write'] });
     const ledger = await screen.findByRole('region', { name: 'Data Gap 与极简补录' });
     expect(within(ledger).getByRole('button', { name: '登记 Data Gap' })).toBeVisible();
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([path]) => path.startsWith(`${prefix}/quality`))).toBe(false);
+  });
+
+  it('补录后自动更新对齐率、异常明细和当前白话核对单', async () => {
+    const { user, fetch } = setup({
+      admin: false, permissions: ['ingestion:quality:read', 'ingestion:gap:read', 'ingestion:gap:upload'],
+      initial: { run: summary(1, false, 1), gap: receiptGap },
+    });
+    const overview = within(await screen.findByLabelText('质量与缺口概况'));
+    expect(await overview.findByText('75%')).toBeVisible();
+    await user.click(screen.getByRole('tab', { name: '白话核对单' }));
+    expect(await screen.findByText(question.question)).toBeVisible();
+
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.upload(dialog.getByLabelText('补录文件'), new File(['shipment_no,signed_date\nSH-02,2026-05-17'], '回单.csv'));
+    fireEvent.submit(dialog.getByRole('button', { name: '上传并落仓' }).closest('form')!);
+
+    expect(await overview.findByText('100%')).toBeVisible();
+    expect(screen.getByText('补录已落仓，体检结果自动刷新')).toBeVisible();
+    expect(await screen.findByText('1 行')).toBeVisible();
+    expect(await screen.findByText('当前没有需要经办人核对的异常。')).toBeVisible();
+    const rates = within(screen.getByRole('region', { name: '六维合格率' }));
+    expect(rates.getByRole('progressbar', { name: '关联对齐率' })).toHaveValue(100);
+    await user.click(screen.getByRole('tab', { name: '字段体检明细' }));
+    expect(screen.getByText('本次体检未发现异常。')).toBeVisible();
+    expect(fetch.mock.calls.some(([path, options]) => path === `${prefix}/quality/checks` && options?.method === 'POST')).toBe(false);
+  });
+
+  it('仅有体检执行权时撤下旧结果且不请求未授权的最新结果', async () => {
+    let finishCheck!: () => void;
+    const checkPending = new Promise<void>((resolve) => { finishCheck = resolve; });
+    const { user, fetch } = setup({
+      admin: false, permissions: ['ingestion:quality:run', 'ingestion:gap:read', 'ingestion:gap:upload'],
+      initial: { run: summary(1, false, 1), gap: receiptGap }, beforeCheck: () => checkPending,
+    });
+    const execute = await screen.findByRole('button', { name: '执行六维质量体检' });
+    const overview = within(screen.getByLabelText('质量与缺口概况'));
+    await user.click(execute);
+    const uploadButton = await screen.findByRole('button', { name: '上传补录' });
+    expect(uploadButton).toBeDisabled();
+    finishCheck();
+    expect(await overview.findByText('75%')).toBeVisible();
+
+    await user.click(uploadButton);
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.upload(dialog.getByLabelText('补录文件'), new File(['shipment_no,signed_date\nSH-02,2026-05-17'], '回单.csv'));
+    fireEvent.submit(dialog.getByRole('button', { name: '上传并落仓' }).closest('form')!);
+
+    expect(await screen.findByText('补录已落仓，体检结果自动刷新')).toBeVisible();
+    expect(screen.getByText('补录已落仓，请执行体检查看最新结果。')).toBeVisible();
+    expect(overview.queryByText('75%')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([path]) => path === `${prefix}/quality/checks/latest`)).toBe(false);
+    await user.click(execute);
+    expect(await overview.findByText('100%')).toBeVisible();
   });
 
   it('关闭登记窗口后消除该次表单错误', async () => {

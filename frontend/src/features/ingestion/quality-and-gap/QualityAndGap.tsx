@@ -17,7 +17,8 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
 }) {
   const tabsId = useId();
   const [section, setSection] = useState<string>();
-  const [serverRun, setServerRun] = useState<QualityRun>();
+  const [serverRun, setServerRun] = useState<{ value: QualityRun; revision: number }>();
+  const [qualityRevision, setQualityRevision] = useState(0);
   const [gapRevision, setGapRevision] = useState(0);
   const execute = useMutation();
   const workspaceId = workspace?.id;
@@ -31,9 +32,12 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
   const canExport = allows('quality:export');
   const gapPermissions = { canRead: allows('gap:read'), canWrite: allows('gap:write'), canUpload: allows('gap:upload') };
   const canAccessGaps = gapPermissions.canRead || gapPermissions.canWrite;
-  const latest = useResource<QualityRun | null>(api, transfer && canReadQuality ? `${quality}/checks/latest` : null);
+  const latest = useResource<QualityRun | null>(api, transfer && canReadQuality ? `${quality}/checks/latest` : null, qualityRevision);
   const gapList = useResource<DataGap[]>(api, transfer && gapPermissions.canRead ? gaps : null, gapRevision);
-  const run = serverRun && serverRun.id > (latest.value?.id ?? 0) ? serverRun : latest.value;
+  // 等待补录后的最新体检时，避免回退到上一轮手动体检。
+  const awaitingRefreshedRun = latest.value === undefined && serverRun?.revision !== qualityRevision;
+  const manualRun = awaitingRefreshedRun ? undefined : serverRun?.value;
+  const run = (manualRun?.id ?? 0) > (latest.value?.id ?? 0) ? manualRun : latest.value;
   const runState = {
     value: run ?? (canReadQuality ? latest.value : null),
     error: run ? undefined : latest.error,
@@ -43,7 +47,8 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
     { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
   ].filter((item) => item.visible);
   const current = tabs.find((item) => item.key === section) ?? tabs[0];
-  let summaryHint = '暂无体检结果。';
+  const needsManualRefresh = !canReadQuality && qualityRevision > 0;
+  let summaryHint = needsManualRefresh ? '补录已落仓，请执行体检查看最新结果。' : '暂无体检结果。';
   if (runState.error) summaryHint = '合格率暂不可用。';
   else if (runState.value === undefined) summaryHint = '正在读取合格率…';
   const inspected = run?.dimensions.some((item) => item.total_count > 0);
@@ -71,7 +76,8 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
       </div>
       {transfer && canRun && <Button variant="primary" disabled={execute.pending} onClick={() => {
         void execute.run(async () => {
-          setServerRun(await api<QualityRun>(`${quality}/checks`, { method: 'POST' }));
+          const value = await api<QualityRun>(`${quality}/checks`, { method: 'POST' });
+          setServerRun({ value, revision: qualityRevision });
         }, '六维质量体检已完成');
       }}><Activity size={16} aria-hidden="true" />{execute.pending ? '正在执行质量体检…' : '执行六维质量体检'}</Button>}
     </header>
@@ -115,7 +121,9 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         </div>
       </>}
       {canAccessGaps && <GapLedger api={api} transfer={transfer} ledger={gapList}
-        refresh={() => setGapRevision((value) => value + 1)} permissions={gapPermissions} />}
+        refresh={() => setGapRevision((value) => value + 1)}
+        onSupplemented={() => setQualityRevision((value) => value + 1)}
+        qualityCheckPending={execute.pending} permissions={gapPermissions} />}
     </>}
   </div>;
 }

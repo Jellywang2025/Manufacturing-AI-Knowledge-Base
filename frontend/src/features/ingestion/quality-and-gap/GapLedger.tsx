@@ -86,9 +86,9 @@ function SupplementUpload({ item, pending, onClose, onUpload, error }: {
 
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
 
-export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
+export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qualityCheckPending, permissions }: {
   api: Api; transfer: IngestionTransfer; ledger: { value?: DataGap[]; error?: string };
-  refresh: () => void; permissions: Permissions;
+  refresh: () => void; onSupplemented: () => void; qualityCheckPending: boolean; permissions: Permissions;
 }) {
   const { canRead, canWrite, canUpload } = permissions;
   const action = useMutation();
@@ -96,12 +96,13 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
   const [dialog, setDialog] = useState<Dialog>();
   const [showActionError, setShowActionError] = useState(false);
 
-  function mutate(operation: () => Promise<unknown>, message: string) {
+  function mutate(operation: () => Promise<unknown>, message: string, onSaved?: () => void) {
     setShowActionError(true);
     void action.run(async () => {
       await operation();
       setDialog(undefined);
       refresh();
+      onSaved?.();
     }, message);
   }
 
@@ -137,7 +138,7 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
           <Button disabled={template.pending} onClick={() => {
             void template.run(() => download(transfer, `/data-gaps/${item.id}/template?format=xlsx`, `极简补录模板-${item.id}.xlsx`), '补录模板已导出');
           }}><Download size={15} aria-hidden="true" />下载 Excel 补录模板</Button>
-          {canUpload && <Button onClick={() => openDialog({ kind: 'upload', item })}>
+          {canUpload && <Button disabled={qualityCheckPending} onClick={() => openDialog({ kind: 'upload', item })}>
             <FileUp size={15} aria-hidden="true" />上传补录
           </Button>}
           {canWrite && <>
@@ -159,7 +160,7 @@ export function GapLedger({ api, transfer, ledger, refresh, permissions }: {
       }} />}
     {dialog?.kind === 'upload' && <SupplementUpload item={dialog.item} pending={action.pending}
       onClose={() => setDialog(undefined)} error={error} onUpload={(form) => mutate(
-        () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，可重新执行质量体检',
+        () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，体检结果自动刷新', onSupplemented,
       )} />}
     {dialog?.kind === 'delete' && <Modal title="删除数据缺口"
       onDismiss={action.pending ? undefined : () => setDialog(undefined)}>
