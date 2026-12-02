@@ -17,7 +17,11 @@ backup_main() {
     fi
   done
   if [[ -z "$interpreter" ]]; then
-    printf '%s\n' '备份恢复需要 Python 3.12 或更高版本，可通过 BACKUP_PYTHON 指定。' >&2
+    if [[ -n "${BACKUP_PYTHON:-}" ]]; then
+      printf '%s\n' 'BACKUP_PYTHON 指定的程序不可用或低于 Python 3.12。' >&2
+    else
+      printf '%s\n' 'python3 和 python 均不可用或低于 Python 3.12，可通过 BACKUP_PYTHON 指定。' >&2
+    fi
     return 1
   fi
   "$interpreter" -X utf8 - "$action" "$deploy_dir" "$@" <<'PY'
@@ -312,7 +316,7 @@ def run(command, **kwargs):
 
 
 def container_environment(container):
-    return dict(item.split("=", 1) for item in (container["Config"].get("Env") or []))
+    return dict(item.split("=", 1) for item in (container["Config"].get("Env") or []) if "=" in item)
 
 
 class ComposeState:

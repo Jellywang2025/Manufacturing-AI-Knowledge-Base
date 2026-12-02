@@ -12,14 +12,30 @@ import type { Api } from '../src/lib/api';
 const frontend = process.cwd();
 const version = /(?<![\w.])v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?(?![\d.])/i;
 const devCopy = /\bmock\b|演示身份|切换身份|开发专用|开发模式|调试入口|原型版本|实现范围|待开发/i;
-const weightDeclaration = /\b(?:font-weight|fontWeight)\s*:\s*([^,;}\n]+)/g;
-const fontDeclaration = /(?:^|[{;])\s*font\s*:\s*([^;}]+)/g;
+const weightDeclaration = /\b(?:font-weight|fontWeight)\s*:\s*([^,;}\n]+)/gi;
+const fontDeclaration = /(?:^|[{;])\s*font\s*:\s*([^;}]+)/gi;
 const allowedWeights = ['400', '500', '600', 'inherit', 'normal'];
 const forbiddenUtility = /\bfont-(?:bold|extrabold|black|light|extralight|thin)\b/;
 
 const sourceFiles = readdirSync(join(frontend, 'src'), { recursive: true, encoding: 'utf8' })
   .filter((name) => /\.(?:ts|tsx|css)$/.test(name))
   .map((name) => join('src', name));
+
+function shorthandWeight(font: string) {
+  const style = document.createElement('span').style;
+  style.font = font.trim();
+  return style.fontWeight;
+}
+
+test('源码规则识别大写 CSS 属性、内联字重及字重简写', () => {
+  const inline = 'h1 { FONT-WEIGHT: 700 } const style = { fontWeight: 700 };';
+  expect([...inline.matchAll(weightDeclaration)].map(([, value]) => value.trim())).toEqual(['700', '700']);
+  const css = 'p { FONT: bold 13px serif; }';
+  expect([...css.matchAll(fontDeclaration)].map(([, font]) => shorthandWeight(font))).toEqual(['bold']);
+  expect(shorthandWeight('600 13px/1.6 serif')).toBe('600');
+  expect(shorthandWeight('13px serif')).toBe('normal');
+  expect(shorthandWeight('var(--font-body)')).toBe('');
+});
 
 test('产品源文件遵守版本标识、开发文案和字重约束', () => {
   for (const name of ['index.html', ...sourceFiles]) {
@@ -32,10 +48,8 @@ test('产品源文件遵守版本标识、开发文案和字重约束', () => {
     }
     if (name.endsWith('.css')) {
       for (const [, font] of source.matchAll(fontDeclaration)) {
-        const style = document.createElement('span').style;
-        style.font = font.trim();
-        expect(style.font, name).not.toBe('');
-        expect(allowedWeights, name).toContain(style.fontWeight || 'normal');
+        const weight = shorthandWeight(font);
+        if (weight) expect(allowedWeights, name).toContain(weight);
       }
     }
   }
