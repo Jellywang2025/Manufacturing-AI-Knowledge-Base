@@ -14,7 +14,7 @@ from tests.test_ingestion_quality_contract import (
     quality_issues,
     run_quality_check,
 )
-from tests.test_ingestion_raw_contract import BATCHES, CSV_MIME, Auth
+from tests.test_ingestion_raw_contract import BATCHES, CSV_MIME, UPLOADS, Auth
 from tests.test_ingestion_raw_contract import workspace_client as ingestion_workspace_client
 from tests.test_system_contract import ObjectId, assert_status
 
@@ -54,6 +54,22 @@ def test_repeated_allocation_is_counted_once_in_quality_and_kept_out_of_raw_batc
 ) -> None:
     client, workspace, auth = workspace_client
     load_otc_workbook(client, auth)
+    partial = (
+        b"allocation_no,work_order_no,sales_order_no,allocated_quantity\nAL-04,WO-03,0040,10\n"
+    )
+    assert_status(
+        client.post(
+            UPLOADS,
+            headers=auth,
+            files={"file": ("partial.csv", partial, CSV_MIME)},
+            data={
+                "source_system": "MES",
+                "target_table": "raw_production_allocations",
+                "doc_no_column": "allocation_no",
+            },
+        ),
+        201,
+    )
     issue = ("alignment", "raw_work_orders", "WO-03")
     assert quality_issues(run_quality_check(client, auth), *issue)
     gap_id = create_gap(client, auth, workspace, ALLOCATION)["id"]

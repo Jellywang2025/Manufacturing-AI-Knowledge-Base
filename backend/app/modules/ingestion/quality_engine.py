@@ -154,10 +154,10 @@ def _key_pair(row: Row) -> tuple[str, str]:
 def _allocation_totals(
     tables: Tables, supplements: Tables, index: dict[str, dict[str, Row]]
 ) -> dict[str, Decimal]:
-    found: dict[str, Decimal] = defaultdict(Decimal)
-    recorded: set[tuple[str, str]] = set()
+    original_by_work: dict[str, Decimal] = defaultdict(Decimal)
+    original_by_pair: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
 
-    def accumulate(row: Row, quantity_field: str) -> bool:
+    def valid_quantity(row: Row, quantity_field: str) -> Decimal | None:
         work_no, sales_no = _key_pair(row)
         work = index["raw_work_orders"].get(work_no)
         sales = index["raw_sales_orders"].get(sales_no)
@@ -169,9 +169,8 @@ def _allocation_totals(
             or qty <= 0
             or text_value(work.get("product_code")) != text_value(sales.get("product_code"))
         ):
-            return False
-        found[work_no] += qty
-        return True
+            return None
+        return qty
 
     source = {
         text_value(row.get("allocation_no")): row
@@ -179,14 +178,26 @@ def _allocation_totals(
         if text_value(row.get("allocation_no"))
     }
     for row in source.values():
-        if accumulate(row, "allocated_quantity"):
-            recorded.add(_key_pair(row))
+        qty = valid_quantity(row, "allocated_quantity")
+        if qty is not None:
+            pair = _key_pair(row)
+            original_by_pair[pair] += qty
+            original_by_work[pair[0]] += qty
+
+    assigned = original_by_work.copy()
     for key, row in _latest(
         supplements.get(ALLOCATION, []), "work_order_no", "sales_order_no"
     ).items():
-        if key not in recorded:
-            accumulate(row, "allocated_qty")
-    return found
+        qty = valid_quantity(row, "allocated_qty")
+        if qty is None:
+            continue
+        work_no, _ = key
+        completed = decimal_value(index["raw_work_orders"][work_no].get("completed_quantity"))
+        # 原始分货已齐时沿用原单，缺口补录按工单与销售订单填写累计数量。
+        if completed is not None and original_by_work.get(work_no, Decimal(0)) == completed:
+            continue
+        assigned[work_no] += qty - original_by_pair.get(key, Decimal(0))
+    return assigned
 
 
 def _compare_fields(

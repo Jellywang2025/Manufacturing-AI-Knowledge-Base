@@ -12,7 +12,7 @@ type Permissions = { canRead: boolean; canWrite: boolean; canUpload: boolean };
 
 const supplementInstructions = {
   missing_receipt_date: '填写发货单号、客户签收日期，备注选填。',
-  missing_production_allocation: '填写工单号、销售订单号与实际分配数量，备注选填。',
+  missing_production_allocation: '填写工单号、销售订单号与该订单从该工单获得的累计实际分货数量，备注选填。',
   custom: '填写原始单号与需补录的信息，备注选填。',
 };
 
