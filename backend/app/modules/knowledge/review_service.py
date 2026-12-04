@@ -21,6 +21,7 @@ from app.modules.knowledge.permissions import (
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
     DATE_FIELDS,
+    NUMBER,
     CandidateLine,
     Fact,
     commercial_fact,
@@ -350,15 +351,15 @@ def covers_field_box(selection: SourceAnchor, lines: list[SourceLine], value_lef
     return (
         2 * (min(x2, right) - max(x1, left)) > x2 - x1
         and 2 * (min(y2, bottom) - max(y1, top)) > max(y2 - y1, bottom - top)
-        and 2 * (min(x2, value_right) - max(x1, value_left))
-        > min(x2 - x1, value_right - value_left)
+        and 3 * (min(x2, value_right) - max(x1, value_left)) > value_right - value_left
     )
 
 
 def is_value_cell(field: str, line: SourceLine) -> bool:
     # 数值格要保留对应字段的值形态，允许机器误读数值或用占位符标记个别字符。
     text = normalized(line.text).rstrip("。,.，;；!！?？").rstrip()
-    tokens = re.sub(r"[█■□?�]", "0", text)
+    masked_text = re.sub(r"[█■□?�]", "0", text)
+    tokens = re.sub(rf"(?<![\d.,]){NUMBER}(?![\d.,])", "1", masked_text, count=1)
     return (
         commercial_fact(CandidateLine(text, [line])) is None
         and selected_source_value(field, line.model_copy(update={"text": tokens})) is not None
@@ -373,11 +374,11 @@ def inline_value_left(field: str, line: SourceLine) -> float | None:
         field, line.model_copy(update={"text": text[value.end() :]})
     ):
         return None
-    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度定位数值起点，给拖框留少量余量。
+    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度估计数值起点。
     widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
     value_fraction = sum(widths[: value.end()]) / sum(widths)
     left, _, right, _ = line.bbox
-    return left + (right - left) * max(0, value_fraction - 0.08)
+    return left + (right - left) * value_fraction
 
 
 def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:

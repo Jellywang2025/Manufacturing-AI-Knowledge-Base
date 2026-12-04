@@ -26,6 +26,7 @@ __all__ = ["published_library", "review_case"]
         "same_box_other_page",
         "whole_page",
         "label_only",
+        "label_delimiter",
     ],
 )
 def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
@@ -41,10 +42,11 @@ def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
         wrong_box = {**total["evidence"][0], "bbox": [0, 0, 1, 1]}
     elif wrong_field == "same_box_other_page":
         wrong_box = {**total["evidence"][0], "page_no": 3}
-    elif wrong_field == "label_only":
+    elif wrong_field in {"label_only", "label_delimiter"}:
         original = total["evidence"][0]
         x1, y1, x2, y2 = original["bbox"]
-        wrong_box = {**original, "bbox": [x1, y1, x1 + (x2 - x1) / 3, y2]}
+        left, right = (0, 1 / 3) if wrong_field == "label_only" else (0.57, 0.595)
+        wrong_box = {**original, "bbox": [x1 + left * (x2 - x1), y1, x1 + right * (x2 - x1), y2]}
     else:
         wrong_box = items[wrong_field]["evidence"][0]
 
@@ -176,7 +178,13 @@ def test_label_and_separate_value_must_belong_to_the_same_field(
 
 @pytest.mark.parametrize(
     ("tail", "expected"),
-    [("2031-04-18", 422), ("2台", 422), ("78万元      交货日期：2031-04-18", 422), ("██万元", 204)],
+    [
+        ("2031-04-18", 422),
+        ("2031.04.18", 422),
+        ("2台", 422),
+        ("78万元      交货日期：2031-04-18", 422),
+        ("██万元", 204),
+    ],
 )
 def test_single_scan_line_must_have_a_value_region_for_the_amount(
     review_case: ReviewCase, tail: str, expected: int
@@ -337,3 +345,42 @@ def test_calibrated_amount_can_be_reconfirmed_if_rescan_misses_it(review_case: R
     assert formal(case)["contract_total"] == approved
     assert_status(decide(case, [{"item_id": total["id"], "action": "CONFIRM"}]), 204)
     assert formal(case)["contract_total"] == approved
+
+
+def test_machine_percentage_outside_approval_range_can_be_human_calibrated(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    recognize(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MisreadRate:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [
+                {**raw, "text": "预付款比例：120%"} if raw["text"] == "预付款比例：20%" else raw
+                for raw in lines
+            ]
+
+    app.state.ocr_provider = MisreadRate()
+    recognize(case, force=True)
+    rate = review_items(case)["advance_rate"]
+    assert rate["status"] == "PENDING"
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": rate["id"],
+                    "action": "CORRECT",
+                    "value": "0.30",
+                    "source": {**rate["evidence"][0], "text": "预付款比例：30%"},
+                }
+            ],
+        ),
+        204,
+    )
+    after = formal(case)
+    assert after["advance_rate"]["value"] == "0.30"
+    assert after["advance_payment"]["value"] == "234000.00"
