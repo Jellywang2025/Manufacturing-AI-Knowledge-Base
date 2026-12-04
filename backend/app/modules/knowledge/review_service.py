@@ -1,5 +1,6 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import date
 from decimal import Decimal
 from typing import Any
 from unicodedata import east_asian_width
@@ -20,12 +21,15 @@ from app.modules.knowledge.permissions import (
 )
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
+    DATE,
     DATE_FIELDS,
     NUMBER,
     CandidateLine,
     Fact,
+    calendar_value,
     commercial_fact,
     correction_value,
+    delivery_fact,
     normalized,
     numeric_field,
     page_lines,
@@ -45,6 +49,14 @@ from app.modules.knowledge.review_types import (
     SourceLine,
 )
 from app.modules.system.models import User, as_utc
+
+DATE_SPAN = re.compile(rf"{DATE.pattern}|(?<!\d)\d{{4}}-\d{{2}}-\d{{2}}(?!\d)")
+
+
+class DateSourceNeeded(Exception):
+    def __init__(self, document: Document, pages: set[int]) -> None:
+        self.document = document
+        self.pages = pages
 
 
 def writable_document(
@@ -324,7 +336,13 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
     if "evidence" in update and not current.dependencies:
-        observed = selected_source_value(current.field, update["evidence"][0])
+        source = update["evidence"][0]
+        observed = selected_source_value(current.field, source)
+        if observed is None and current.field in DATE_FIELDS:
+            text = normalized(source.text)
+            token = date_in_field(current.field, text, [source])
+            if token:
+                observed = observed_date(token)
         if observed is not None:
             approved = update.get("value", current.value)
             matches = (
@@ -342,11 +360,17 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 
-def covers_field_box(selection: SourceAnchor, lines: list[SourceLine], value_left: float) -> bool:
+def covers_field_box(
+    selection: SourceAnchor,
+    lines: list[SourceLine],
+    value_left: float,
+    value_right: float | None = None,
+) -> bool:
     x1, y1, x2, y2 = selection.bbox
     left = min(line.bbox[0] for line in lines)
     right = max(line.bbox[2] for line in lines)
-    _, top, value_right, bottom = lines[-1].bbox
+    _, top, last_right, bottom = lines[-1].bbox
+    value_right = last_right if value_right is None else value_right
     # 框选可只包住金额，也可带少量边距。标签和数值分框时，须选中数值格。
     return (
         2 * (min(x2, right) - max(x1, left)) > x2 - x1
@@ -366,6 +390,14 @@ def is_value_cell(field: str, line: SourceLine) -> bool:
     )
 
 
+def line_x_at(line: SourceLine, text: str, index: int) -> float:
+    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度估计位置。
+    widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
+    left, _, right, _ = line.bbox
+    value_fraction = sum(widths[:index]) / sum(widths)
+    return left + (right - left) * value_fraction
+
+
 def inline_value_left(field: str, line: SourceLine) -> float | None:
     text = normalized(line.text)
     delimiter = re.search(r"[:=]\s*", text)
@@ -374,11 +406,7 @@ def inline_value_left(field: str, line: SourceLine) -> float | None:
         field, line.model_copy(update={"text": text[value.end() :]})
     ):
         return None
-    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度估计数值起点。
-    widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
-    value_fraction = sum(widths[: value.end()]) / sum(widths)
-    left, _, right, _ = line.bbox
-    return left + (right - left) * value_fraction
+    return line_x_at(line, text, value.end())
 
 
 def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
@@ -433,8 +461,69 @@ def numeric_source(
     return matches[0]
 
 
+def observed_date(token: re.Match[str]) -> str | None:
+    if token["year"] is not None:
+        return calendar_value(token)
+    try:
+        return date.fromisoformat(token[0]).isoformat()
+    except ValueError:
+        return None
+
+
+def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
+    dates = list(DATE_SPAN.finditer(text))
+    if len(dates) != 1:
+        return None
+    token = dates[0]
+    # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
+    original_text = text[: token.start()] + "2000年1月2日" + text[token.end() :]
+    clean = [
+        line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+        for line in sources
+    ]
+    match = delivery_fact(CandidateLine(original_text, clean), None)
+    if (
+        match
+        and match.field == field
+        and (match.status == "READY" or field == "actual_arrival_date")
+    ):
+        return token
+    return None
+
+
+def date_source(
+    field: str,
+    selection: SourceAnchor,
+    page: RecognitionPage,
+    *,
+    expected: str | None = None,
+) -> list[SourceLine]:
+    matches = []
+    for line in page_lines(page):
+        if not date_in_field(field, line.text, line.sources):
+            continue
+        value_line = line.sources[-1]
+        text = normalized(value_line.text)
+        token = DATE_SPAN.search(text)
+        if token is None or (expected is not None and observed_date(token) != expected):
+            continue
+        if covers_field_box(
+            selection,
+            line.sources,
+            line_x_at(value_line, text, token.start()),
+            line_x_at(value_line, text, token.end()),
+        ):
+            matches.append(line.sources)
+    return matches[0] if len(matches) == 1 else []
+
+
 def apply_decisions(
-    db: Session, context: PermissionContext, document_id: int, decisions: list[ReviewDecision]
+    db: Session,
+    context: PermissionContext,
+    document_id: int,
+    decisions: list[ReviewDecision],
+    *,
+    checked_pages: Mapping[int, RecognitionPage] | None = None,
 ) -> None:
     document = writable_document(db, context, document_id)
     rows = {row.field: row for row in db.scalars(facts_query(document.id).where(ReviewFact.active))}
@@ -444,6 +533,7 @@ def apply_decisions(
     updates: dict[str, tuple[Fact, Fact]] = {}
     job = db.get(RecognitionJob, document.id)
     pages = {entry["page_no"]: entry for entry in job.pages} if job else {}
+    needed_pages = set()
     actor = service.actor_id(context)
     for decision in decisions:
         row = by_id.get(decision.item_id)
@@ -458,23 +548,43 @@ def apply_decisions(
             if decision.source is not None and decision.source.page_no not in pages:
                 raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
+            machine_lines = []
             if (
                 updated.value is not None
-                and numeric_field(current.field)
+                and (numeric_field(current.field) or current.field in DATE_FIELDS)
                 and not current.dependencies
                 # 重识即使漏读，也可再次确认已核准且本次不变的事实。
                 and not (decision.action == "CONFIRM" and row.manual and updated == current)
             ):
-                machine_lines = numeric_source(current.field, updated.evidence[-1], pages)
-                if decision.action == "CORRECT" and decision.source is not None:
-                    context_lines = [*updated.context]
-                    context_lines.extend(
-                        line for line in machine_lines if line not in context_lines
-                    )
-                    updated = updated.model_copy(update={"context": context_lines})
+                selection = updated.evidence[-1]
+                if current.field in DATE_FIELDS:
+                    deferred = False
+                    raw_page = pages.get(selection.page_no)
+                    if raw_page is not None:
+                        machine_lines = date_source(
+                            current.field, selection, RecognitionPage.model_validate(raw_page)
+                        )
+                    if not machine_lines and decision.source is not None and not current.evidence:
+                        if checked_pages is None:
+                            needed_pages.add(selection.page_no)
+                            deferred = True
+                        elif (checked := checked_pages.get(selection.page_no)) is not None:
+                            machine_lines = date_source(
+                                current.field, selection, checked, expected=updated.value
+                            )
+                    if not machine_lines and not deferred:
+                        raise ValueError("所选区域无法对应此日期，请核对原件后重新框选")
+                else:
+                    machine_lines = numeric_source(current.field, selection, pages)
+            if machine_lines and decision.action == "CORRECT" and decision.source is not None:
+                context_lines = [*updated.context]
+                context_lines.extend(line for line in machine_lines if line not in context_lines)
+                updated = updated.model_copy(update={"context": context_lines})
         except ValueError as error:
             raise HTTPException(422, str(error), headers=service.NO_STORE) from None
         updates[row.field] = current, updated
+    if needed_pages:
+        raise DateSourceNeeded(document, needed_pages)
 
     effective = {
         field: updates[field][1] if field in updates else Fact.model_validate(row.data)

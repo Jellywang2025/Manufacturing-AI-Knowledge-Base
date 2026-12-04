@@ -4,6 +4,7 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -19,13 +20,14 @@ from app.infra.model_gateway import ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
-from app.modules.knowledge.recognition import OcrProvider, OfflineOcr
+from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_types import (
     BatchDecision,
     RecognitionInput,
     RecognitionPage,
+    SourceLine,
     VisualInput,
 )
 from app.modules.knowledge.router import Read, no_store, original
@@ -170,8 +172,60 @@ def item(document_id: Id, item_id: Id, context: Read, db: Database) -> dict[str,
 
 
 @router.post("/documents/{document_id}/review-decisions", status_code=204)
-def decisions(document_id: Id, form: BatchDecision, context: Read, db: Database) -> None:
-    review_service.apply_decisions(db, context, document_id, form.items)
+def decisions(
+    document_id: Id, form: BatchDecision, request: Request, context: Read, db: Database
+) -> None:
+    try:
+        review_service.apply_decisions(db, context, document_id, form.items)
+        return
+    except review_service.DateSourceNeeded as needed:
+        document, page_numbers = needed.document, sorted(needed.pages)
+        engine = cast(Engine, db.get_bind())
+        db.expunge(document)
+        # 局部重读发生在写入前，等待离线识别期间释放资料锁和事务。
+        db.rollback()
+    try:
+        pages = read_date_pages(request, context, document, page_numbers, engine)
+    except HTTPException:
+        review_service.writable_document(db, context, document_id, lock=False)
+        raise
+    review_service.apply_decisions(
+        db, context, document_id, form.items, checked_pages={page.page_no: page for page in pages}
+    )
+
+
+def read_date_pages(
+    request: Request,
+    context: PermissionContext,
+    document: Document,
+    page_numbers: list[int],
+    engine: Engine,
+) -> list[RecognitionPage]:
+    data = original(request, context, document)
+    provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
+    try:
+        if isinstance(provider, OfflineOcr):
+            with recognition_queue.document_slot(engine) as acquired:
+                if not acquired:
+                    raise HTTPException(
+                        503, "离线识别正在处理其他资料，请稍后重试", headers=service.NO_STORE
+                    )
+                return provider.recognize_pages(data, page_numbers)
+        return [
+            RecognitionPage(
+                page_no=number,
+                source="LOCAL_CPU",
+                lines=[
+                    SourceLine.model_validate(raw | {"page_no": number})
+                    for raw in provider.recognize_page(data, number, engine="LOCAL_CPU")
+                ],
+            )
+            for number in page_numbers
+        ]
+    except (OSError, RecognitionError):
+        raise HTTPException(
+            503, "暂时无法重读日期原页，可保留待核对", headers=service.NO_STORE
+        ) from None
 
 
 @router.get("/documents/{document_id}/formal-evidence")

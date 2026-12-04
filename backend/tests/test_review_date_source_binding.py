@@ -1,0 +1,305 @@
+"""人工日期校准的出处须能从公开资料复核入口回读。"""
+
+import pytest
+from fastapi import FastAPI
+from test_document_review_contract import (
+    DELIVERY_DATE,
+    ReviewCase,
+    decide,
+    formal,
+    line,
+    published_library,
+    recognize,
+    review_case,
+    review_items,
+)
+from test_system_contract import assert_status
+
+from app.modules.knowledge.review_models import ReviewFact
+
+__all__ = ["published_library", "review_case"]
+
+
+def use_date_reread(case: ReviewCase) -> list[int]:
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    calls: list[int] = []
+
+    class DatePageReread:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            assert original == case.recognition.original
+            assert engine == "LOCAL_CPU"
+            calls.append(page_no)
+            if page_no != 3:
+                return case.recognition.recognize_page(original, page_no, engine=engine)
+            # 固定 PDF 第 3 页的真实离线 OCR 回执。原页有斜线穿过文字。
+            return [
+                {
+                    "text": "2031年5月7日前供货完毕。",
+                    "bbox": [0.08111702, 0.11794355, 0.49601061, 0.14264113],
+                    "confidence": 0.99917,
+                    "crossed_out": True,
+                }
+            ]
+
+    app.state.ocr_provider = DatePageReread()
+    return calls
+
+
+@pytest.mark.parametrize("wrong_origin", ["amount", "deadline", "title", "label_only"])
+def test_wrong_date_source_rejects_the_entire_batch(
+    review_case: ReviewCase, wrong_origin: str
+) -> None:
+    case = review_case
+    recognize(case)
+    fields = review_items(case)
+    date = fields["delivery_date"]
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": date["id"],
+                    "revision": date["revision"],
+                    "action": "CORRECT",
+                    "value": "2031-04-18",
+                    "source": date["evidence"][0],
+                }
+            ],
+        ),
+        204,
+    )
+    fields = review_items(case)
+    old = formal(case)
+    logs = case.get("calibration-logs")
+    date = fields["delivery_date"]
+    if wrong_origin == "amount":
+        wrong = fields["contract_total"]["evidence"][0]
+    elif wrong_origin == "deadline":
+        wrong = fields["completion_deadline"]["evidence"][0]
+    elif wrong_origin == "title":
+        wrong = fields["completion_deadline"]["context"][0]
+    else:
+        original = date["evidence"][0]
+        x1, y1, x2, y2 = original["bbox"]
+        wrong = {**original, "bbox": [x1, y1, x1 + (x2 - x1) * 0.24, y2]}
+
+    assert_status(
+        decide(
+            case,
+            [
+                {"item_id": fields["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+                {
+                    "item_id": date["id"],
+                    "revision": date["revision"],
+                    "action": "CORRECT",
+                    "value": "2031-04-19",
+                    "source": {**wrong, "text": "2031年4月19日"},
+                },
+            ],
+        ),
+        422,
+    )
+    assert formal(case) == old
+    assert case.get("calibration-logs") == logs
+    assert review_items(case) == fields
+
+
+def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MisreadDelivery:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            return [
+                {**raw, "text": raw["text"].replace("18日", "19日")}
+                if raw["text"] == DELIVERY_DATE
+                else raw
+                for raw in case.recognition.recognize_page(original, page_no, engine=engine)
+            ]
+
+    app.state.ocr_provider = MisreadDelivery()
+    recognize(case)
+    date = review_items(case)["delivery_date"]
+    old = formal(case)["delivery_date"]
+    machine = old["evidence"][0]
+    assert old["value"] == "2031-04-19"
+    source = {"page_no": 2, "bbox": [0.30, 0.485, 0.68, 0.527], "text": "2031年4月18日"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": date["id"],
+                    "action": "CORRECT",
+                    "value": "2031-04-18",
+                    "source": source,
+                }
+            ],
+        ),
+        204,
+    )
+    current = formal(case)["delivery_date"]
+    assert current["value"] == "2031-04-18"
+    assert current["evidence"][0]["manual"] is True
+    assert {key: current["evidence"][0][key] for key in source} == source
+    assert machine in current["context"]
+    reference = case.get(f"formal-evidence/{old['id']}")
+    assert isinstance(reference, dict)
+    assert reference["evidence"] == [machine]
+    assert reference["replacement"] == current
+
+
+def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    actual = "实际到货日期为2031年4月19日。"
+
+    class WithActualArrival:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, line(actual, 48, 660)] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithActualArrival()
+    recognize(case)
+    fields = review_items(case)
+    source = fields["actual_arrival_date"]["evidence"][0]
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": fields["delivery_date"]["id"],
+                    "action": "CORRECT",
+                    "value": "2031-04-19",
+                    "source": {**source, "text": "2031年4月19日"},
+                }
+            ],
+        ),
+        422,
+    )
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": fields["actual_arrival_date"]["id"],
+                    "action": "CORRECT",
+                    "value": "2031-04-19",
+                    "source": source,
+                }
+            ],
+        ),
+        204,
+    )
+    assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
+
+
+def test_missing_date_requires_readback_from_the_selected_original_page(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    case.recognition.has_deadline_line = False
+    recognize(case)
+    fields = review_items(case)
+    deadline = fields["completion_deadline"]
+    before = formal(case)
+    before_logs = case.get("calibration-logs")
+    assert not deadline["evidence"]
+    reread = use_date_reread(case)
+    correct_box = {
+        "page_no": 3,
+        "bbox": [0.079, 0.117, 0.51, 0.15],
+        "text": "2031年5月7日前供货完毕。",
+    }
+    change = {"item_id": deadline["id"], "action": "CORRECT", "value": "2031-05-07"}
+    assert_status(decide(case, [{**change, "source": correct_box}], actor=case.reader), 403, 404)
+    assert reread == []
+    for source in (
+        {**fields["contract_total"]["evidence"][0], "text": correct_box["text"]},
+        {**deadline["context"][0], "text": correct_box["text"]},
+        {**correct_box, "page_no": 2},
+    ):
+        assert_status(decide(case, [{**change, "source": source}]), 422)
+    wrong_value = {
+        **change,
+        "value": "2031-05-08",
+        "source": {**correct_box, "text": "2031年5月8日"},
+    }
+    assert_status(
+        decide(
+            case,
+            [
+                {"item_id": fields["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+                wrong_value,
+            ],
+        ),
+        422,
+    )
+    assert formal(case) == before
+    assert case.get("calibration-logs") == before_logs
+    assert review_items(case) == fields
+    assert_status(decide(case, [{**change, "source": correct_box}]), 204)
+    approved = formal(case)["completion_deadline"]
+    assert approved["value"] == "2031-05-07"
+    assert approved["evidence"][0]["text"] == correct_box["text"]
+    assert approved["evidence"][0]["manual"] is True
+    assert approved["context"][0]["page_no"] == 2
+    assert any(item["page_no"] == 3 and item["crossed_out"] for item in approved["context"])
+    assert reread == [2, 2, 2, 3, 3]
+
+
+def test_date_correction_without_new_box_uses_existing_field_origin(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    recognize(case)
+    date = review_items(case)["delivery_date"]
+    assert_status(decide(case, [{"item_id": date["id"], "action": "CONFIRM"}]), 204)
+    approved = formal(case)["delivery_date"]
+    assert approved["evidence"] == date["evidence"]
+    logs = case.get("calibration-logs")
+    assert_status(decide(case, [{"item_id": date["id"], "action": "CONFIRM"}]), 204)
+    assert case.get("calibration-logs") == logs
+    assert_status(
+        decide(case, [{"item_id": date["id"], "action": "CORRECT", "value": "2031-04-19"}]),
+        204,
+    )
+    assert formal(case)["delivery_date"]["evidence"] == date["evidence"]
+    assert_status(decide(case, [{"item_id": date["id"], "action": "KEEP_PENDING"}]), 204)
+    assert "delivery_date" not in formal(case)
+
+
+def test_date_correction_without_new_box_rejects_an_unrelated_legacy_anchor(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    recognize(case)
+    fields = review_items(case)
+    date = fields["delivery_date"]
+    amount = fields["contract_total"]["evidence"][0]
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    # 模拟旧版本保留的错误框。只从公开入口观察本次校准。
+    with app.state.session_factory() as db:
+        row = db.get_one(ReviewFact, date["id"])
+        row.manual = True
+        row.data = {
+            **row.data,
+            "value": None,
+            "status": "PENDING",
+            "evidence": [{**amount, "manual": True, "text": "2031年4月19日"}],
+        }
+        row.current_evidence_id = None
+        db.commit()
+    logs = case.get("calibration-logs")
+    assert_status(
+        decide(case, [{"item_id": date["id"], "action": "CORRECT", "value": "2031-04-19"}]),
+        422,
+    )
+    assert "delivery_date" not in formal(case)
+    assert case.get("calibration-logs") == logs
