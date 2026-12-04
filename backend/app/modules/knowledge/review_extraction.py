@@ -47,11 +47,13 @@ QUALIFIED_GOODS = re.compile(
     rf"{GOODS_NOUN_END}\s*(?:[和与及]|并非|并不|不是|不一定|没有义务|无义务|没必要|"
     r"有权不|免于|经|待|通过|原则上|通常|一般|大约|约莫|据称|可能)"
     r"|(?:调试|质检|检验|检测|测试|审批|确认|验收|核准|签收|安装|装配|完成).{0,12}"
-    r"(?:合格后|通过后|完成后|结束后|之后|后(?:其|由|再|才)|时(?:其|由|再|才))"
+    r"(?:(?:合格|通过|完成|结束)(?:时|后)|之后|后(?:其|由|再|才)|时(?:其|由|再|才))"
 )
 CONDITION_LEAD = re.compile(
-    r"(?:(?:若|如需|如果|除非)[^。！？;；]{1,32}|"
-    r"(?:质检|检验|调试|检测|审批|确认|安装|验收).{0,24}(?:之后|后|时))\s*[,，]?$"
+    r"(?:(?:若|如需|如果|除非)(?:(?!应|须|必须|不得|不能|禁止)[^。.！？!?;；]){1,32}"
+    r"|(?:质检|检验|调试|检测|审批|确认|安装|验收).{0,24}(?:之后|后|时)"
+    r"|(?:情况下|情形下|条件下|前提下|条件成立)(?:(?:其|该|相关)?(?:配件|备件|货物|设备))?)"
+    r"\s*[,，]?$"
 )
 CONDITION_CONTEXT = re.compile(
     r"(?:情况下|情形下|条件下|条件成立|前提下|前提是|以.{1,24}为(?:前提|条件)"
@@ -515,7 +517,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 if (
                     0 <= current_box[1] - previous_box[3] <= 0.035
                     and abs(current_box[0] - previous_box[0]) <= 0.08
-                    and (CONDITION_LEAD.search(prior.text) or CONDITION_CONTEXT.search(prior.text))
+                    and CONDITION_LEAD.search(prior.text)
                 ):
                     result = result.model_copy(
                         update={

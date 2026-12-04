@@ -177,6 +177,7 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机调试合格后其配件应于2031年4月18日交货。",
         "本批电机质检结束后备件应于2031年4月18日交货。",
         "本批电机质检合格的情况下其配件应于2031年4月18日交货。",
+        "本批电机质检合格时备件应于2031年4月18日交货。",
         "本批如需补发垫片应于2031年4月18日交货。",
         "本批只有发生故障时才须补发垫片并于2031年4月18日交货。",
     ],
@@ -209,6 +210,16 @@ def test_split_delivery_condition_stays_pending_with_both_original_boxes(lead: s
         [due],
         [condition],
     )
+
+
+@pytest.mark.parametrize("delivery", ["交货日期：2031年4月18日", "乙方应于2031年4月18日交货。"])
+def test_preceding_independent_condition_does_not_qualify_delivery(delivery: str) -> None:
+    prior = SourceLine(
+        page_no=1, text="本批电机在高温情况下应停机。", bbox=(0.05, 0.10, 0.7, 0.13), confidence=1
+    )
+    due = SourceLine(page_no=1, text=delivery, bbox=(0.05, 0.14, 0.7, 0.17), confidence=1)
+    [result] = extract([RecognitionPage(page_no=1, source="ELECTRONIC", lines=[prior, due])])
+    assert (result.status, result.value, result.evidence) == ("READY", "2031-04-18", [due])
 
 
 def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
