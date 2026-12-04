@@ -15,7 +15,7 @@ from app.core.policy import PermissionContext, WebContext, require_web_permissio
 from app.infra.db import Database
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge import preview, service
-from app.modules.knowledge.models import Access, Document, Space, SpaceMember
+from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, space_condition
 from app.modules.knowledge.schemas import (
     AccessInput,
@@ -77,13 +77,13 @@ def member_options(context: Manage, db: Database) -> list[dict[str, int | str]]:
 
 @router.get("/spaces/{space_id}/members", response_model=MembershipView)
 def space_members(space_id: Id, context: Manage, db: Database) -> MembershipView:
-    space = service.space_for(db, context, space_id, lock=True)
+    space = service.space_for(db, context, space_id, lock=True, operation=MANAGE)
     return service.space_membership(db, space)
 
 
 @router.put("/spaces/{space_id}", response_model=SpaceView)
 def change_space(space_id: Id, form: SpaceInput, context: Manage, db: Database) -> Space:
-    space = service.space_for(db, context, space_id, lock=True)
+    space = service.space_for(db, context, space_id, lock=True, operation=MANAGE)
     return service.save_space(db, context, form, space)
 
 
@@ -226,9 +226,7 @@ def online_preview(
     db: Database,
     page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
 ) -> Response:
-    doc, access = service.find_document(db, context, document_id)
-    if access != Access.READ:
-        raise service.unavailable()
+    doc = service.readable_document(db, context, document_id)
     data = original(request, context, doc)
     viewer_id = service.actor_id(context)
     username = db.scalar(select(User.username).where(User.id == viewer_id))
@@ -237,26 +235,18 @@ def online_preview(
         data, doc.media_type, page, (viewer_id, username) if protected else None
     )
     # 渲染期间如果权限被收回，阻止返回已生成的页面；新启用保护则重新盖水印。
-    doc, access = service.find_document(db, context, document_id)
-    if access != Access.READ:
-        raise service.unavailable()
+    doc = service.readable_document(db, context, document_id)
     if not doc.allow_download and not protected:
         body, count = preview.render_page(data, doc.media_type, page, (viewer_id, username))
-        _, access = service.find_document(db, context, document_id)
-        if access != Access.READ:
-            raise service.unavailable()
+        service.readable_document(db, context, document_id)
     return Response(body, media_type="image/png", headers={**NO_STORE, "X-Page-Count": str(count)})
 
 
 @router.get("/documents/{document_id}/download")
 def download(document_id: Id, request: Request, context: Download, db: Database) -> Response:
-    doc, access = service.find_document(db, context, document_id)
-    if not context.allows(READ) or access != Access.READ or not doc.allow_download:
-        raise service.unavailable()
+    doc = service.readable_document(db, context, document_id, download=True)
     data = original(request, context, doc)
-    doc, access = service.find_document(db, context, document_id)
-    if access != Access.READ or not doc.allow_download:
-        raise service.unavailable()
+    doc = service.readable_document(db, context, document_id, download=True)
     return Response(
         data,
         media_type="application/octet-stream",
@@ -285,11 +275,7 @@ def change_acl(document_id: Id, form: AccessInput, context: Manage, db: Database
 
 @router.get("/documents/{document_id}/permission-logs", response_model=list[PermissionLogView])
 def logs(document_id: Id, context: Catalog, db: Database) -> list[PermissionLogView]:
-    doc, access = service.find_document(db, context, document_id)
-    if access != Access.READ and not context.is_fde_admin:
-        raise service.unavailable()
+    doc = service.log_document(db, context, document_id)
     entries = service.permission_logs(db, context, doc)
-    _, access = service.find_document(db, context, document_id)
-    if access != Access.READ and not context.is_fde_admin:
-        raise service.unavailable()
+    service.log_document(db, context, document_id)
     return list(entries)

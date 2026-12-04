@@ -40,6 +40,15 @@ def upgrade() -> None:
     )
     op.create_index("ix_kb_document_space_id", "kb_document", ["space_id"])
     op.create_table(
+        "kb_pending_upload",
+        sa.Column("object_key", sa.String(80), primary_key=True),
+        sa.Column("space_id", sa.Integer(), sa.ForeignKey("kb_space.id"), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_index(
+        "ix_kb_pending_upload_space_time", "kb_pending_upload", ["space_id", "created_at"]
+    )
+    op.create_table(
         "kb_document_acl",
         sa.Column("document_id", sa.Integer(), sa.ForeignKey("kb_document.id"), primary_key=True),
         sa.Column("user_id", sa.Integer(), sa.ForeignKey("sys_user.id"), primary_key=True),
@@ -71,6 +80,7 @@ def downgrade() -> None:
     op.drop_table("kb_permission_log")
     op.drop_table("kb_document_department")
     op.drop_table("kb_document_acl")
+    op.drop_table("kb_pending_upload")
     op.drop_table("kb_document")
     op.drop_table("kb_space_member")
     op.drop_table("kb_space")

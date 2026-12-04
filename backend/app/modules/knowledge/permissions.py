@@ -12,7 +12,7 @@ from app.modules.knowledge.models import (
     Status,
     UserGrant,
 )
-from app.modules.system.models import Department
+from app.modules.system.models import Department, Role, RolePermission, User, UserRole
 
 READ = "knowledge:read"
 UPLOAD = "knowledge:upload"
@@ -38,6 +38,28 @@ def space_condition(context: PermissionContext) -> ColumnElement[bool]:
         .where(SpaceMember.space_id == Space.id, SpaceMember.user_id == context.user_id)
         .exists(),
     )
+
+
+def current_operation_condition(context: PermissionContext, permission: str) -> ColumnElement[bool]:
+    """复查当前操作权限。请求建立后提交的岗位降权应在最终数据查询时生效。"""
+    if context.user_id is None or context.workspace_id is None or not context.allows(permission):
+        return false()
+    if context.is_fde_admin:
+        return select(User.id).where(User.id == context.user_id, User.is_fde_admin).exists()
+    granted = (
+        select(RolePermission.role_id)
+        .join(Role, Role.id == RolePermission.role_id)
+        .where(
+            Role.workspace_id == context.workspace_id,
+            Role.id.in_(context.role_ids),
+            RolePermission.permission_code == permission,
+        )
+    )
+    if context.credential_type == "web":
+        granted = granted.join(UserRole, UserRole.role_id == Role.id).where(
+            UserRole.user_id == context.user_id
+        )
+    return granted.exists()
 
 
 def document_access(
@@ -90,17 +112,24 @@ def document_access(
     )
 
 
+def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
+    return (
+        select(Document)
+        .join(Space, Space.id == Document.space_id)
+        .where(
+            space_condition(context),
+            current_operation_condition(context, READ),
+            document_access(
+                context.user_id, context.dept_id, company_member=not context.is_fde_admin
+            )
+            == Access.READ,
+        )
+    )
+
+
 def readable_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
     """按当前身份返回可读资料 ID 查询，供检索在相关性计算和分页之前组合。"""
-    query = select(Document.id).join(Space, Space.id == Document.space_id)
-    if not context.allows(READ):
-        return query.where(false())
-    return query.where(
-        Space.id == space_id,
-        space_condition(context),
-        document_access(context.user_id, context.dept_id, company_member=not context.is_fde_admin)
-        == Access.READ,
-    )
+    return readable_documents(context).with_only_columns(Document.id).where(Space.id == space_id)
 
 
 def formal_document_condition() -> ColumnElement[bool]:

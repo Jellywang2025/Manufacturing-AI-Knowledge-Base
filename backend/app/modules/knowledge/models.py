@@ -77,6 +77,15 @@ class DepartmentGrant(Base):
     include_children: Mapped[bool]
 
 
+class PendingUpload(Base):
+    __tablename__ = "kb_pending_upload"
+    __table_args__ = (Index("ix_kb_pending_upload_space_time", "space_id", "created_at"),)
+
+    object_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    space_id: Mapped[int] = mapped_column(ForeignKey("kb_space.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class PermissionLog(Base):
     __tablename__ = "kb_permission_log"
     __table_args__ = (Index("ix_kb_permission_log_document_id_id", "document_id", "id"),)

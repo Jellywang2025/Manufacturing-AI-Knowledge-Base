@@ -41,7 +41,7 @@ function GrantFields({ api, spaceId, acl, setAcl, selfId }: {
         function departmentLabel(dept: GrantOptions['departments'][number]) {
           const names = [dept.name];
           let parent = dept.parent_id;
-          while (parent != null) {
+          while (parent !== null) {
             const row = byId.get(parent);
             if (!row) break;
             names.unshift(row.name);

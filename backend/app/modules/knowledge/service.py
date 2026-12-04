@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import timedelta
 from hashlib import sha256
 from logging import getLogger
 from uuid import uuid4
@@ -16,6 +17,7 @@ from app.modules.knowledge.models import (
     Access,
     DepartmentGrant,
     Document,
+    PendingUpload,
     PermissionLog,
     Scope,
     Space,
@@ -27,8 +29,11 @@ from app.modules.knowledge.permissions import (
     DOWNLOAD,
     MANAGE,
     READ,
+    UPLOAD,
+    current_operation_condition,
     document_access,
     readable_document_ids,
+    readable_documents,
     space_condition,
 )
 from app.modules.knowledge.schemas import (
@@ -41,12 +46,13 @@ from app.modules.knowledge.schemas import (
     UploadInput,
     UserGrantInput,
 )
-from app.modules.system.models import Department, User, as_utc
+from app.modules.system.models import Department, User, as_utc, utc_now
 from app.modules.system.service import audit
 
 NAMESPACE = "enterprise-docs"
 NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 logger = getLogger(__name__)
+STORAGE_FAILURES = (OSError, MinioException, HTTPError)
 
 
 def unavailable() -> HTTPException:
@@ -54,13 +60,20 @@ def unavailable() -> HTTPException:
 
 
 def space_for(
-    db: Session, context: PermissionContext, space_id: int, *, lock: bool = False
+    db: Session,
+    context: PermissionContext,
+    space_id: int,
+    *,
+    lock: bool = False,
+    operation: str | None = None,
 ) -> Space:
     query = (
         select(Space)
         .where(space_condition(context), Space.id == space_id)
         .execution_options(populate_existing=True)
     )
+    if operation is not None:
+        query = query.where(current_operation_condition(context, operation))
     space = db.scalar(query.with_for_update() if lock else query)
     if space is None or (lock and db.scalar(query) is None):
         raise HTTPException(404, "资料空间不存在或无权访问", headers=NO_STORE)
@@ -110,7 +123,7 @@ def save_space(
         db.flush()
     else:
         snapshot = space_membership(db, space)
-        if form.revision != snapshot.revision:
+        if form.revision is not None and form.revision != snapshot.revision:
             raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
         changed_members = members.symmetric_difference(snapshot.member_ids)
         before = member_access(db, space.id, user_ids=changed_members)
@@ -136,7 +149,10 @@ def document_query(context: PermissionContext) -> Select[tuple[Document, str]]:
     query = (
         select(Document, access.label("access"))
         .join(Space, Space.id == Document.space_id)
-        .where(space_condition(context))
+        .where(
+            space_condition(context),
+            current_operation_condition(context, MANAGE if context.is_fde_admin else READ),
+        )
         .execution_options(populate_existing=True)
     )
     if not context.is_fde_admin:
@@ -145,9 +161,16 @@ def document_query(context: PermissionContext) -> Select[tuple[Document, str]]:
 
 
 def find_document(
-    db: Session, context: PermissionContext, document_id: int, *, lock: bool = False
+    db: Session,
+    context: PermissionContext,
+    document_id: int,
+    *,
+    lock: bool = False,
+    operation: str | None = None,
 ) -> tuple[Document, str]:
     query = document_query(context).where(Document.id == document_id)
+    if operation is not None:
+        query = query.where(current_operation_condition(context, operation))
     if lock:
         query = query.with_for_update(of=Document)
     row = db.execute(query).one_or_none()
@@ -160,8 +183,8 @@ def find_document(
 def editable_document(
     db: Session, context: PermissionContext, document_id: int, *, lock: bool = False
 ) -> Document:
-    document, access = find_document(db, context, document_id, lock=lock)
-    if not context.is_fde_admin and (access != Access.READ or not context.allows(READ)):
+    document, access = find_document(db, context, document_id, lock=lock, operation=MANAGE)
+    if not context.is_fde_admin and access != Access.READ:
         raise unavailable()
     return document
 
@@ -224,6 +247,53 @@ def save_grants(db: Session, document: Document, form: AccessInput) -> None:
     )
 
 
+def reclaim_upload(
+    db: Session, storage: StorageProvider, workspace_id: int, pending: PendingUpload
+) -> None:
+    # 调用方持有空间行锁，确保旧上传事务已经提交或回滚。
+    if db.scalar(select(Document.id).where(Document.object_key == pending.object_key)) is None:
+        try:
+            storage.delete(NAMESPACE, workspace_id, pending.object_key)
+        except STORAGE_FAILURES:
+            logger.error("资料原件暂无法回收，保留待处理记录")
+            return
+    db.delete(pending)
+
+
+def reserve_upload(db: Session, storage: StorageProvider, space: Space) -> str:
+    # 限量重试早先因数据库或存储故障未完成的回收。
+    cutoff = utc_now() - timedelta(minutes=10)
+    stale = list(
+        db.scalars(
+            select(PendingUpload)
+            .where(PendingUpload.space_id == space.id, PendingUpload.created_at < cutoff)
+            .order_by(PendingUpload.created_at)
+            .limit(10)
+        )
+    )
+    for pending in stale:
+        reclaim_upload(db, storage, space.workspace_id, pending)
+    object_key = uuid4().hex
+    db.add(PendingUpload(space_id=space.id, object_key=object_key))
+    db.commit()
+    return object_key
+
+
+def recover_upload(
+    db: Session, storage: StorageProvider, workspace_id: int, space_id: int, object_key: str
+) -> None:
+    try:
+        db.rollback()
+        # 新事务先等原上传事务结束，再读取最终状态。提交结果不明时保留回收记录。
+        db.scalar(select(Space.id).where(Space.id == space_id).with_for_update())
+        pending = db.get(PendingUpload, object_key, populate_existing=True)
+        if pending is not None:
+            reclaim_upload(db, storage, workspace_id, pending)
+        db.commit()
+    except SQLAlchemyError:
+        logger.error("资料上传失败，数据库稍后可重试原件回收")
+
+
 def upload_document(
     db: Session,
     context: PermissionContext,
@@ -235,37 +305,36 @@ def upload_document(
     data: bytes,
 ) -> int:
     # 在写入对象前复核空间成员，上传操作本身不授予阅读权。
-    space = space_for(db, context, space_id, lock=True)
+    space = space_for(db, context, space_id, lock=True, operation=UPLOAD)
     verify_targets(db, context, form)
-    document = Document(
-        space_id=space.id,
-        filename=filename,
-        object_key=uuid4().hex,
-        media_type=media_type,
-        uploaded_by=actor_id(context),
-        version=form.version,
-        status=form.status,
-        scope_type=form.scope_type,
-        allow_download=form.allow_download is True,
-    )
-    db.add(document)
-    db.flush()
-    save_grants(db, document, form)
-    audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
-    # 先提交数据库写入准备，再写独立对象键。存储失败会使整条记录回滚。
-    db.flush()
-    workspace_id, object_key = space.workspace_id, document.object_key
+    workspace_id = space.workspace_id
+    object_key = reserve_upload(db, storage, space)
     try:
+        space_for(db, context, space_id, lock=True, operation=UPLOAD)
+        pending = db.get(PendingUpload, object_key)
+        if pending is None:
+            raise HTTPException(409, "文件上传已过期，请重试")
+        document = Document(
+            space_id=space_id,
+            filename=filename,
+            object_key=object_key,
+            media_type=media_type,
+            uploaded_by=actor_id(context),
+            version=form.version,
+            status=form.status,
+            scope_type=form.scope_type,
+            allow_download=form.allow_download is True,
+        )
+        db.add(document)
+        db.flush()
+        save_grants(db, document, form)
+        audit(db, context.user_id, workspace_id, "knowledge.document.upload", document.id)
+        db.flush()
         storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
+        db.delete(pending)
         db.commit()
-    except (SQLAlchemyError, OSError, MinioException, HTTPError):
-        try:
-            db.rollback()
-            persisted = db.scalar(select(Document.id).where(Document.object_key == object_key))
-            if persisted is None:
-                storage.delete(NAMESPACE, workspace_id, object_key)
-        except (SQLAlchemyError, OSError, MinioException, HTTPError):
-            logger.error("资料上传失败，无法确认原件存储回收结果")
+    except (SQLAlchemyError, HTTPException):
+        recover_upload(db, storage, workspace_id, space_id, object_key)
         raise
     return document.id
 
@@ -399,7 +468,9 @@ def permission_logs(
         .where(PermissionLog.document_id == document.id)
         .order_by(PermissionLog.id.desc())
     )
-    if not context.is_fde_admin:
+    if context.is_fde_admin:
+        query = query.where(current_operation_condition(context, MANAGE))
+    else:
         query = query.where(
             PermissionLog.document_id.in_(readable_document_ids(context, document.space_id))
         )
@@ -418,3 +489,22 @@ def permission_logs(
         )
         for log, name, subject_name in records
     ]
+
+
+def readable_document(
+    db: Session, context: PermissionContext, document_id: int, *, download: bool = False
+) -> Document:
+    query = readable_documents(context).where(Document.id == document_id)
+    if download:
+        query = query.where(Document.allow_download, current_operation_condition(context, DOWNLOAD))
+    document = db.scalar(query.execution_options(populate_existing=True))
+    if document is None:
+        raise unavailable()
+    return document
+
+
+def log_document(db: Session, context: PermissionContext, document_id: int) -> Document:
+    if context.is_fde_admin:
+        document, _ = find_document(db, context, document_id)
+        return document
+    return readable_document(db, context, document_id)
