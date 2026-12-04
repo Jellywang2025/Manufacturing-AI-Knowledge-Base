@@ -139,7 +139,10 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
     </form>}
     <ul className="mapping-joins">
       {draft.joins.map((join) => <li key={joinId(join)}>
-        <span>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</span>
+        <div>
+          <span>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</span>
+          {' '}<small className="mapping-tag">{join.path ? `仅${joinPathLabels[join.path]}` : '所有记录'}</small>
+        </div>
         {editable && <div className="mapping-actions">
           <Button onClick={() => { setEditing(joinId(join)); setForm(join); }}>修改</Button>
           <Button onClick={() => { onRemove(joinId(join)); if (editing === joinId(join)) {

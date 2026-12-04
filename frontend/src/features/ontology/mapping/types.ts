@@ -51,7 +51,7 @@ export function canReadMapping(profile: Profile) {
 export const emptyDraft: Draft = { enabled_paths: [], bindings: [], joins: [] };
 export const bindingLabels = { main: '主表', detail: '从表', bridge: '桥表' };
 export const joinId = (join: Join) => JSON.stringify([
-  join.from_table, join.from_column, join.to_table, join.to_column,
+  join.from_table, join.from_column, join.to_table, join.to_column, join.path ?? null,
 ]);
 
 const pathJoins = [
