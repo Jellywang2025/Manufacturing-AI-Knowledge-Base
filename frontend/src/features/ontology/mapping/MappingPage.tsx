@@ -112,7 +112,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
 
   function chooseTable(name: string) {
     setTable(name);
-    if (name !== table) {
+    if (name !== table && name !== binding?.source.table_name) {
       const index = draft.bindings.findIndex((item) => item.object === object && item.source.table_name === name);
       if (index !== -1) setBindingIndex(index);
     }
