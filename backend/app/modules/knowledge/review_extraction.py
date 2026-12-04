@@ -87,10 +87,11 @@ PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
 OBLIGATION_START = re.compile(
     rf"{PARTY_START.pattern}\s*(?:应当?|必须|须)?(?:于|在)\s*{DATE.pattern}\s*之?前\s*完成"
 )
+DELIVERY_GOODS = rf"[\u3400-\u9fffA-Za-z0-9· -]{{0,32}}?(?:{GOODS_NOUN_END}|书)"
 DELIVERY_SCOPE = re.compile(
     rf"(?:本合同约定|合同约定)?(?:实洋|价值|金额为)?\s*(?P<amount>{NUMBER})\s*(?P<unit>万元|元)"
     r"\s*(?:\(大写\s*:\s*(?P<upper>[零壹贰叁肆伍陆柒捌玖拾佰仟万]+)元(?:整|正)?\))?\s*(?:的)?"
-    rf"(?P<goods>[\u3400-\u9fffA-Za-z0-9· -]{{0,32}}?(?:{GOODS_NOUN_END}|书))的?"
+    rf"(?P<goods>{DELIVERY_GOODS})的?"
     r"全部(?:交货|供货|交付)(?:工作|义务)?\s*[,，]\s*"
     r"并(?:保证|确保)(?:甲方|买方|采购方|采购人|收货方)?指定清单(?:内|中的?)?"
     rf"(?:(?P=goods)|货物)到货率\s*(?:≥|>=|不低于|不少于)\s*(?P<rate>{NUMBER})\s*%\s*。"
@@ -126,8 +127,11 @@ DELIVERY_LIMIT_SUBJECT = re.compile(
     r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货)|第[\d零一二三四五六七八九十]+[条项款]"
 )
 DELIVERY_LIMIT = re.compile(
-    r"另议|另行|仅|只适用|为准|前提|生效|方可|才可|须待|不得|取消|终止|调整|变更|改为|延后|延期|暂停|不(?:再)?适用"
+    r"另议|另行|仅|只适用|为(?:准|条件)|前提|生效|方可|才可|须待|不得"
+    r"|取消|终止|调整|变更|改为|延后|延期|顺延|推迟|暂停|不(?:再)?适用"
 )
+DIRECT_DELIVERY_LIMIT = rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:{DELIVERY.pattern})"
+DELIVERY_ITEM_REFERENCE = re.compile(r"(?:上述|前述)?第(\d{1,3})[项款]")
 USAGE_END = re.compile(r"(?:具备|满足)(?:使用|投用)条件\s*[。.;；]?$")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
@@ -499,14 +503,18 @@ def delivery_section_heading(text: str) -> bool:
 
 
 def restricts_delivery(text: str) -> bool:
-    return bool(DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
+    return bool(
+        re.search(DIRECT_DELIVERY_LIMIT, text)
+        or (DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
+    )
 
 
 def named_delivery_goods(text: str) -> str | None:
     subject = re.match(
         rf"(?:(?:同时|且|并|但)\s*[,，]?\s*)?(?:本项目|本合同)?"
-        rf"(?P<goods>[\u3400-\u9fffA-Za-z0-9-]{{0,32}}?{GOODS_NOUN_END})"
-        r"(?:分批|分期|实际|实到|的?(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务))",
+        rf"(?P<goods>{DELIVERY_GOODS})"
+        rf"(?:分批|分期|实际|实到|的?(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务)"
+        rf"|{DIRECT_DELIVERY_LIMIT})",
         heading_text(text),
     )
     if subject and not re.search(r"货物|上述|前述|[与和及或]", subject["goods"]):
@@ -514,9 +522,15 @@ def named_delivery_goods(text: str) -> str | None:
     return None
 
 
-def limits_scoped_goods(line: CandidateLine, goods: str) -> bool:
+def limits_scoped_goods(line: CandidateLine, current: CandidateLine, goods: str) -> bool:
     if not restricts_delivery(line.text):
         return False
+    item = ITEM_START.match(current.text)
+    reference = DELIVERY_ITEM_REFERENCE.match(heading_text(line.text))
+    if item and reference:
+        number = item[0].strip(" 、.()")
+        if number.isdecimal() and int(number) != int(reference[1]):
+            return False
     # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
     subject = named_delivery_goods(line.text)
     if subject:
@@ -532,7 +546,7 @@ def preceding_clause_limits_delivery(
     line: CandidateLine, current: CandidateLine, section: SourceLine | None, goods: str
 ) -> bool:
     if restricts_delivery(line.text):
-        return limits_scoped_goods(line, goods)
+        return limits_scoped_goods(line, current, goods)
     if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
         return True
     if line.sources[0] is section:
@@ -570,13 +584,16 @@ def delivery_paragraph(
             normalized(sources[-2].text + prior.text if len(sources) > 1 else prior.text)
         ):
             independent = delivery_fact(line, None)
-            if restriction and named_delivery_goods(line.text):
+            if restriction and (
+                named_delivery_goods(line.text)
+                or DELIVERY_ITEM_REFERENCE.match(heading_text(line.text))
+            ):
                 accumulated = normalized("".join(source.text.strip() for source in sources))
                 current_opening = OBLIGATION_START.match(accumulated)
                 if current_opening:
                     current_scope = DELIVERY_SCOPE.match(accumulated, current_opening.end())
                     if current_scope and not limits_scoped_goods(
-                        line, current_scope["goods"].strip()
+                        line, first, current_scope["goods"].strip()
                     ):
                         break
             if (
@@ -603,6 +620,7 @@ def delivery_paragraph(
     if len(sources) < 2:
         return None
 
+    last_clause_source = sources[-1]
     quote = "".join(source.text.strip() for source in sources)
     # 只截去明确的违约后果。期限另行约定等句子仍须参与核对。
     remedy = re.search(r"。\s*否则", quote)
@@ -622,7 +640,6 @@ def delivery_paragraph(
             quoted_sources.append(source)
             remaining -= len(text)
         sources = quoted_sources
-        end = index + len(sources)
 
     text = normalized(quote)
     opening = OBLIGATION_START.match(text)
@@ -646,15 +663,19 @@ def delivery_paragraph(
             ) and preceding_clause_limits_delivery(prior, first, section, goods):
                 reason = "相邻原文包含交货前提，需核对完整条款"
                 context.extend(prior.sources)
-        previous = sources[-1]
+        previous = last_clause_source
         for following in lines[end:]:
             if not adjacent_clause_lines(previous, following.sources[0]):
                 break
-            if limits_scoped_goods(following, goods):
+            if limits_scoped_goods(following, first, goods):
                 reason = reason or "后续条款限制了本段的交货期限，需核对"
                 context.extend(following.sources)
                 break
-            if commercial_fact(following) is None and delivery_fact(following, None) is None:
+            if (
+                not restricts_delivery(following.text)
+                and commercial_fact(following) is None
+                and delivery_fact(following, None) is None
+            ):
                 break
             previous = following.sources[-1]
     return (
@@ -793,6 +814,7 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
 
 def extract(pages: list[RecognitionPage]) -> list[Fact]:
     occurrences: dict[str, list[Fact]] = defaultdict(list)
+    delivery_limit_boxes: set[int] = set()
     title = None
     section = None
     for page in pages:
@@ -814,6 +836,11 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                     result = delivery_fact(line, title)
                 else:
                     result, paragraph_end = paragraph
+                    delivery_limit_boxes.update(
+                        id(source)
+                        for source in result.context
+                        if restricts_delivery(normalized(source.text))
+                    )
             if result is None:
                 continue
             if (
@@ -852,6 +879,15 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
         )
     facts = continuation(pages)
     for field, matches in occurrences.items():
+        # 同一原框里的交期限制不能被逐行数量规则当成货物名称。
+        if delivery_limit_boxes and field.startswith("goods_"):
+            matches = [
+                item
+                for item in matches
+                if all(id(source) not in delivery_limit_boxes for source in item.evidence)
+            ]
+            if not matches:
+                continue
         first, *others = matches
         if any(
             (other.value, other.dependencies, other.status)

@@ -366,6 +366,7 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section(new_head
         ("before", "交货前提：甲方已支付首期款。"),
         ("before", "以下交货期限以乙方收到甲方首期款为前提。"),
         ("before", "以下交货义务仅在卖方收到首期款后生效。"),
+        ("before", "该过滤装置的交货期限另议且备件数量：10台。"),
         ("after", "否则备件数量：10台。"),
         ("after", "否则上述交期另议，备件数量：10台。"),
         ("after", "上述交货截止时间以双方确认的2042年1月8日为准。"),
@@ -429,10 +430,14 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("before", "3、甲方付清首期款后，乙方方可开始下款交货。"),
         ("before", "3、下款交货须待甲方付清首期款。"),
         ("before", "3、甲方未付清首期款，乙方不得开始下款交货。"),
+        ("before", "3、甲方未付清首期款，乙方不得交货。"),
+        ("before", "3、甲方未付清首期款，乙方不得交付过滤装置。"),
         ("after", "5、上述第4项的交货期限由双方另行约定。"),
         ("after", "5、上述第4项约定的日期仅适用于第一批过滤装置。"),
         ("after", "5、上述第4项约定的日期不适用于第二批过滤装置。"),
         ("after", "5、第4项仅适用于第一批过滤装置。"),
+        ("after", "5、第4项交货以甲方付清首期款为条件。"),
+        ("after", "5、经双方书面确认，第4项交期顺延三十日。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -450,15 +455,62 @@ def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
 
 
 @pytest.mark.parametrize("prefix", ["", "5、"])
-def test_ac05_following_deadline_for_different_goods_leaves_scope_intact(prefix: str) -> None:
+@pytest.mark.parametrize("goods", ["叉车", "图书"])
+def test_ac05_following_deadline_for_different_goods_leaves_scope_intact(
+    prefix: str, goods: str
+) -> None:
     lines = source_lines(
-        "4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, prefix + "叉车的交货期限以采购订单为准。"
+        "4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, f"{prefix}{goods}的交货期限以采购订单为准。"
     )
     [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
     assert (deadline.value, deadline.status, deadline.evidence) == (
         "2041-12-07",
         "READY",
         lines[:-1],
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", "5、"])
+def test_ac05_different_item_number_does_not_restrict_current_obligation(prefix: str) -> None:
+    lines = source_lines(
+        "3、叉车保修期为三年。",
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        prefix + "第3项仅适用于叉车。",
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[1:5],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "remedy",
+    [
+        ("否则买方有权解除合同。",),
+        ("否则买方有权要求拒收，由此产生的经济损失", "由卖方承担。"),
+    ],
+)
+def test_ac05_lookahead_passes_all_lines_of_a_recognized_remedy(remedy: tuple[str, ...]) -> None:
+    lines = source_lines(
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        *remedy,
+        "5、第4项仅适用于第一批过滤装置。",
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        None,
+        "PENDING",
+        lines[:4],
+        lines[-1:],
     )
 
 
