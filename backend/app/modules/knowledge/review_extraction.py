@@ -143,11 +143,16 @@ DELIVERY_ITEM_SUBJECT = re.compile(
 )
 DELIVERY_CLAUSE_BOUNDARY = re.compile(
     r"[,，。;；]|(?<!\d)\.|\.(?!\d)"
-    rf"|[且并但]\s*(?=(?:不得|不能|方可|才可|上(?:一)?[条项款]|下(?:一)?[条项款]"
+    rf"|[且并但]\s*(?=(?:[上下](?:一)?[条项款]"
+    rf"|(?:不得|不能|方可|才可)(?:开始)?\s*[上下](?:一)?[条项款]"
     rf"|{DELIVERY_GOODS}的?{DELIVERY_LIMIT_LABEL}))"
-    rf"|(?<=[后时])\s*(?=(?:上述|前述)?第[\d零一二三四五六七八九十]+[项款]"
-    rf"的?{DELIVERY_LIMIT_LABEL}\s*(?:顺延|延期|暂停|推迟|延后|另行|改为|取消|终止|不得|方可|才可))"
 )
+DELIVERY_CONDITION_BOUNDARY = re.compile(
+    rf"(?<=[后时])\s*(?=(?:上述|前述)?第[\d零一二三四五六七八九十]+[项款]"
+    rf"的?{DELIVERY_LIMIT_LABEL}\s*(?:由(?:甲乙)?双方\s*)?"
+    r"(?:顺延|延期|暂停|推迟|延后|另行|改为|取消|终止|不得|方可|才可))"
+)
+DATE_BASIS = re.compile(r"(?:以(?!后|前|内|上|下|来)|按照|依照)[^。；;]+?为(?:准|依据|条件)")
 PREVIOUS_ITEM_REFERENCE = re.compile(r"上(?:一)?[条项款]")
 NEXT_ITEM_REFERENCE = re.compile(r"下(?:一)?[条项款]")
 OTHER_ITEM_REFERENCE = re.compile(r"[上下](?:一)?[条项款]")
@@ -561,16 +566,30 @@ def limits_scoped_goods(
     if not restricts_delivery(line.text):
         return False
     # 按限制所在的分句核对主语，借用另一项的日期并不改变本句约束的货物。
-    text = DELIVERY_ARTICLE_PREFIX.sub("", heading_text(line.text), count=1)
+    text = heading_text(DELIVERY_ARTICLE_PREFIX.sub("", line.text, count=1))
     clauses = [
         clause.strip()
-        for clause in DELIVERY_CLAUSE_BOUNDARY.split(text)
+        for sentence in DELIVERY_CLAUSE_BOUNDARY.split(text)
+        for clause in delivery_condition_clauses(sentence)
         if restricts_delivery(clause)
     ]
     return any(
         limits_delivery_subject(clause, current.text, goods, other_ref)
         for clause in (clauses or [text])
     )
+
+
+def delivery_condition_clauses(text: str) -> list[str]:
+    # 「以……为准」内部的时间和条款编号只是依据，完整保留后再核对归属。
+    bases = [match.span() for match in DATE_BASIS.finditer(text)]
+    start = 0
+    clauses = []
+    for boundary in DELIVERY_CONDITION_BOUNDARY.finditer(text):
+        if not any(left < boundary.start() < right for left, right in bases):
+            clauses.append(text[start : boundary.start()])
+            start = boundary.end()
+    clauses.append(text[start:])
+    return clauses
 
 
 def limits_delivery_subject(
@@ -618,8 +637,11 @@ def preceding_clause_limits_delivery(
 def delivery_limit_sources(line: CandidateLine) -> list[SourceLine]:
     if len(line.sources) == 1:
         return line.sources
-    ending = normalized(line.sources[0].text)
-    if re.search(rf"{EXPLICIT_PREREQUISITE.pattern}$", ending):
+    ending = re.split(r"[。！？;；]|(?<!\d)\.|\.(?!\d)", normalized(line.sources[0].text))[-1]
+    independent_intro = re.search(
+        r",\s*(?:另外|另|此外)\s*,[^:]{1,32}(?:规格|参数|清单)如下\s*:$", ending
+    )
+    if EXPLICIT_PREREQUISITE.search(ending) and independent_intro is None:
         return line.sources
     # 邻接框可能包含独立的量价字段，只引用组成当前限制的原框。
     return [

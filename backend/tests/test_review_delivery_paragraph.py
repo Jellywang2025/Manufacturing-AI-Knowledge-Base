@@ -443,6 +443,7 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("after", "5、第3项约定的首期款未到账时，第4项交期顺延三十日。"),
         ("after", "5、第3项约定的首期款到账后第4项交期顺延三十日。"),
         ("after", "5、第3项约定的首期款到账后 第4项交期顺延三十日。"),
+        ("after", "5、第3项约定的首期款到账后第4项交期由双方另行约定。"),
         ("after", "5、交货前提：甲方已付清首期款。"),
         ("after", "5、第4项交货须在甲方付清首期款后执行。"),
         ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
@@ -570,6 +571,10 @@ def test_ac05_borrowed_date_changes_the_named_goods_deadline(prefix: str) -> Non
         "5、甲乙双方同意将第3项交期顺延三十日。",
         "第六章 交货期限变更",
         "5、第3项交期以首期款到账后第4项交期为准。",
+        "5、第3项交期顺延三十日且不得早于第4项约定的日期。",
+        "5、叉车交货期限由甲方另行指定且不得开始交货。",
+        "5、第3款交期顺延三十日。",
+        "5、第3项交期以首期款到账后第4项交期顺延三十日后的日期为准。",
     ],
 )
 def test_ac05_other_item_using_current_clause_as_reference_keeps_deadline(restriction: str) -> None:
@@ -658,12 +663,17 @@ def test_ac05_restriction_keeps_an_independent_quantity_box_available(
 
 
 @pytest.mark.parametrize("quantity_text", ["过滤装置数量：10台。", "过滤装置数量：10台以上。"])
-def test_ac05_quantity_box_is_the_condition_introduced_by_preceding_box(quantity_text: str) -> None:
+@pytest.mark.parametrize(
+    "condition", ["5、第4项交货前提：", "5、第4项交货前提：订单须同时满足下列数量："]
+)
+def test_ac05_quantity_box_is_the_condition_introduced_by_preceding_box(
+    condition: str, quantity_text: str
+) -> None:
     lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT)
     top = lines[-1].bbox[1] + 0.025
     restriction = SourceLine(
         page_no=2,
-        text="5、第4项交货前提：",
+        text=condition,
         bbox=(0.1, top, 0.49, top + 0.018),
         confidence=0.999,
     )
