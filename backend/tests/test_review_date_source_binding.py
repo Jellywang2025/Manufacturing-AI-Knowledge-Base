@@ -219,7 +219,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
         "实际到货日期为  2031年4月19日。",
         "乙方已于2031年4月19日到货。",
         "实际到货日期为2031年4月19日，是否可以付款？",
-        "乙方已于2031年4月19日到货 付款日期是2031年4月20日吗？",
+        "实际到货日期为2031年4月19日    是否可以付款？",
     ],
 )
 def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual: str) -> None:
@@ -286,7 +286,9 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方已于2031年4月19日到货的话，请安排卸货。",
         "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期：2031年4月19日，待甲方核实。",
+        "实际到货日期：2031年4月19日，对吗？",
         "实际到货日期为2031年4月19日或2031年4月20日。",
+        "实际到货日期为2031年4月19日或4月20日。",
         "实际到货日期为2031年4月19日，或2031年4月20日。",
     ],
 )
@@ -324,13 +326,16 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
 
 
 @pytest.mark.parametrize("gap", ["，", " ", "    "])
+@pytest.mark.parametrize("arrival_first", [False, True])
 def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
-    review_case: ReviewCase, gap: str
+    review_case: ReviewCase, gap: str, arrival_first: bool
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    both = line(f"付款日期为2031年4月20日{gap}实际到货日期为2031年4月19日。", 48, 660)
+    arrival, payment = "实际到货日期为2031年4月19日", "付款日期为2031年4月20日"
+    left, right = (arrival, payment) if arrival_first else (payment, arrival)
+    both = line(f"{left}{gap}{right}。", 48, 660)
 
     class WithTwoDates:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
@@ -343,12 +348,14 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     x1, y1, x2, y2 = item["evidence"][0]["bbox"]
     width = x2 - x1
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19"}
-    wrong = {"page_no": 2, "bbox": [x1, y1, x1 + width * 0.52, y2], "text": "2031年4月19日"}
-    assert_status(decide(case, [{**change, "source": wrong}]), 422)
+    first = {"page_no": 2, "bbox": [x1, y1, x1 + width * 0.52, y2], "text": "2031年4月19日"}
+    second = {**first, "bbox": [x1 + width * 0.55, y1, x2, y2]}
+    good, wrong = (first, second) if arrival_first else (second, first)
+    for bbox in (wrong["bbox"], [x1, y1, x2, y2]):
+        assert_status(decide(case, [{**change, "source": {**wrong, "bbox": bbox}}]), 422)
     assert "actual_arrival_date" not in formal(case)
-    right = {**wrong, "bbox": [x1 + width * 0.61, y1, x2, y2]}
-    assert_status(decide(case, [{**change, "source": right}]), 204)
-    assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == right["bbox"]
+    assert_status(decide(case, [{**change, "source": good}]), 204)
+    assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == good["bbox"]
 
 
 def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(

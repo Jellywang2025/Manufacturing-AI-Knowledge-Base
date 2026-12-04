@@ -499,15 +499,18 @@ def records_actual_arrival(before: str, after: str) -> bool:
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
     label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际|实付|付款|支付|签订|签署|验收|结算|发票)"
-    boundary = rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时))"
+    boundary = (
+        rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
+        r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算))"
+    )
     before = re.sub(r"\s+", "", re.split(boundary, before.rstrip())[-1])
-    parts = re.split(rf"({boundary})", after.lstrip(), maxsplit=1)
+    parts = re.split(rf"({boundary})", after, maxsplit=1)
     after = re.sub(r"\s+", "", parts[0])
     if len(parts) > 1 and (
         parts[1] in {"?", "？"}
         or re.match(
-            rf"\s*(?:否则|(?:尚|仍|有)?待[^,.，。;；!?！？]{{0,12}}(?:确认|核实|核验|核对)"
-            rf"|或\s*(?:为|是|于)?\s*(?={DATE_SPAN.pattern}))",
+            r"\s*(?:否则|或|(?:对|是|属实)[吗么否]|(?:尚|仍|有)?待[^,.，。;；!?！？]{0,12}"
+            r"(?:确认|核实|核验|核对))",
             parts[2],
         )
     ):
@@ -519,7 +522,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
         item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
     ) or re.search(
         r"待确认|待定|未确定|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
-        r"|待.{0,12}(?:确认|核实|核验|核对)|[吗么]$"
+        r"|待.{0,12}(?:确认|核实|核验|核对)|[吗么]$|或"
         r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
         r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
@@ -582,6 +585,15 @@ def date_source(
         end = token.end() - value_offset
         span = date_x_span(value_line, text, start, end)
         if span and covers_field_box(selection, line.sources, *span):
+            # 整行框同时圈入其他日期时，须缩小到能区分业务日期的原格。
+            other_date_selected = any(
+                other.span() != (start, end)
+                and (other_span := date_x_span(value_line, text, *other.span())) is not None
+                and covers_field_box(selection, line.sources, *other_span)
+                for other in DATE_SPAN.finditer(text)
+            )
+            if other_date_selected:
+                continue
             # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
             matches.setdefault((value_line.bbox, text, start, end), line.sources)
     return next(iter(matches.values())) if len(matches) == 1 else []
