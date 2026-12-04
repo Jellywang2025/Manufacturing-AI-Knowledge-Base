@@ -427,8 +427,10 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
     [
         ("before", "3、甲方付清首期款后，下款交货义务方可生效。"),
         ("before", "3、甲方付清首期款后，乙方方可开始下款交货。"),
+        ("before", "3、下款交货须待甲方付清首期款。"),
         ("after", "5、上述第4项的交货期限由双方另行约定。"),
         ("after", "5、上述第4项约定的日期仅适用于第一批过滤装置。"),
+        ("after", "5、上述第4项约定的日期不适用于第二批过滤装置。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -456,4 +458,70 @@ def test_ac05_adjacent_independent_place_and_payment_title_keep_delivery_valid()
         "2041-12-07",
         "READY",
         lines[1:5],
+    )
+
+
+def test_ac05_numbered_limit_after_an_independent_place_keeps_its_context() -> None:
+    lines = source_lines(
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        "交货地点：湖州南区仓库",
+        "5、上述第4项约定的日期仅适用于第一批过滤装置。",
+    )
+    deadline, place = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.context) == (None, "PENDING", lines[-1:])
+    assert (place.value, place.status, place.evidence) == ("湖州南区仓库", "READY", lines[-2:-1])
+
+
+@pytest.mark.parametrize("punctuation", ["", "；"])
+@pytest.mark.parametrize(
+    ("line", "field", "value", "status"),
+    [
+        ("乙方应于2041年10月7日交货。", "delivery_date", "2041-10-07", "READY"),
+        ("交货地点：湖州南区仓库", "delivery_place", "湖州南区仓库", "READY"),
+        ("叉车实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
+    ],
+)
+def test_ac05_missing_clause_period_does_not_hide_independent_facts(
+    punctuation: str,
+    line: str,
+    field: str,
+    value: str | None,
+    status: str,
+) -> None:
+    lines = source_lines(
+        DEADLINE, RATE, LOCATION, REQUIREMENT.removesuffix("。") + punctuation, line
+    )
+    facts = {
+        fact.field: fact
+        for fact in extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    }
+    independent = facts[field]
+    assert (independent.value, independent.status, independent.evidence) == (
+        value,
+        status,
+        lines[-1:],
+    )
+
+
+@pytest.mark.parametrize(
+    "preceding",
+    ["合同总金额：18.5万元", "叉车实际于2041年10月7日到货。", "叉车的交货期限以采购订单为准。"],
+)
+def test_ac05_preceding_independent_uncertain_fields_keep_clear_delivery_usable(
+    preceding: str,
+) -> None:
+    lines = source_lines(preceding, DEADLINE, RATE, LOCATION, REQUIREMENT)
+    lines[0] = lines[0].model_copy(update={"red_ratio": 0.02})
+    facts = {
+        fact.field: fact
+        for fact in extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)])
+    }
+    deadline = facts["completion_deadline"]
+    assert (deadline.value, deadline.status, deadline.evidence) == (
+        "2041-12-07",
+        "READY",
+        lines[1:],
     )
