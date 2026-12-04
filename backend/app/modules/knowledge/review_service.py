@@ -351,7 +351,7 @@ def covers_field_box(selection: SourceAnchor, lines: list[SourceLine], value_lef
     return (
         2 * (min(x2, right) - max(x1, left)) > x2 - x1
         and 2 * (min(y2, bottom) - max(y1, top)) > max(y2 - y1, bottom - top)
-        and 3 * (min(x2, value_right) - max(x1, value_left)) > value_right - value_left
+        and 3 * (min(x2, value_right) - max(x1, value_left)) >= value_right - value_left
     )
 
 
