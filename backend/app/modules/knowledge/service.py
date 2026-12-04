@@ -36,6 +36,7 @@ from app.modules.knowledge.permissions import (
     readable_documents,
     space_condition,
 )
+from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.schemas import (
     AccessInput,
     DepartmentGrantInput,
@@ -340,6 +341,7 @@ def upload_document(
         db.add(document)
         db.flush()
         save_grants(db, document, form)
+        db.add(RecognitionJob(document_id=document.id))
         audit(db, context.user_id, workspace_id, "knowledge.document.upload", document.id)
         db.flush()
         storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)

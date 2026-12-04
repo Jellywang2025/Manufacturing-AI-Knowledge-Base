@@ -231,15 +231,19 @@ def online_preview(
     viewer_id = service.actor_id(context)
     username = db.scalar(select(User.username).where(User.id == viewer_id))
     protected = not doc.allow_download
-    body, count = preview.render_page(
+    body, count, bounds = preview.render_page(
         data, doc.media_type, page, (viewer_id, username) if protected else None
     )
     # 渲染期间如果权限被收回，阻止返回已生成的页面；新启用保护则重新盖水印。
     doc = service.readable_document(db, context, document_id)
     if not doc.allow_download and not protected:
-        body, count = preview.render_page(data, doc.media_type, page, (viewer_id, username))
+        body, count, bounds = preview.render_page(data, doc.media_type, page, (viewer_id, username))
         service.readable_document(db, context, document_id)
-    return Response(body, media_type="image/png", headers={**NO_STORE, "X-Page-Count": str(count)})
+    return Response(
+        body,
+        media_type="image/png",
+        headers={**NO_STORE, "X-Page-Count": str(count), "X-Page-Content-Box": bounds},
+    )
 
 
 @router.get("/documents/{document_id}/download")
