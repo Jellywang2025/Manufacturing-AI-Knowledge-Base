@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Button, Feedback, ResourceState } from '../../../components/ui';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
+import { Calibration, CurrentEvidence, RecognitionStatus } from '../review/Calibration';
 import { EditAccessForm } from './AccessForm';
 import {
   accessNames, documentPath, scopeNames, statusNames,
@@ -90,12 +91,16 @@ function Logs({ api, id, revision }: { api: Api; id: number; revision: number })
   </section>;
 }
 
-export function DocumentDetail({ api, item, transfer, revision, backTo, onChanged }: {
-  api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; backTo: string; onChanged: () => void;
+export function DocumentDetail({ api, item, transfer, revision, backTo, onChanged, onReview }: {
+  api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; backTo: string;
+  onChanged: () => void; onReview: () => void;
 }) {
   const [showPreview, setShowPreview] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [showCalibration, setShowCalibration] = useState(false);
+  const [showEvidence, setShowEvidence] = useState(false);
+  const [showRecognition, setShowRecognition] = useState(false);
   const currentDownload = useRef<AbortController | null>(null);
   const mutation = useMutation();
   useEffect(() => () => currentDownload.current?.abort(), []);
@@ -125,10 +130,19 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, onChange
       {item.can_download && <Button onClick={download} disabled={mutation.pending}>下载原件</Button>}
       {item.can_manage && item.space_id != null && <Button onClick={() => setEditing(true)}>编辑授权</Button>}
       <Button onClick={() => setShowLogs(!showLogs)} aria-expanded={showLogs}>权限日志</Button>
+      {item.can_read && <>
+        <Button onClick={onReview}>资料复核</Button>
+        <Button onClick={() => setShowRecognition(!showRecognition)} aria-expanded={showRecognition}>文字识别</Button>
+        <Button onClick={() => setShowEvidence(!showEvidence)} aria-expanded={showEvidence}>有效证据</Button>
+        <Button onClick={() => setShowCalibration(!showCalibration)} aria-expanded={showCalibration}>校准日志</Button>
+      </>}
     </div>}
     <Feedback {...mutation.result} />
     {item.can_read && showPreview && <Preview item={item} transfer={transfer} />}
     {(item.can_read || item.can_manage) && showLogs && <Logs api={api} id={item.id} revision={revision} />}
+    {item.can_read && showRecognition && <RecognitionStatus api={api} id={item.id} writable={item.can_manage === true} />}
+    {item.can_read && showEvidence && <CurrentEvidence api={api} item={item} transfer={transfer} revision={revision} />}
+    {item.can_read && showCalibration && <Calibration api={api} item={item} transfer={transfer} revision={revision} />}
     {editing && item.can_manage && <EditAccessForm api={api} item={item} onClose={() => setEditing(false)}
       onSaved={() => { setEditing(false); onChanged(); }} />}
   </>;

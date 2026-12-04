@@ -1,0 +1,71 @@
+import { useEffect, useState } from 'react';
+import { Button, Feedback } from '../../../components/ui';
+import { errorMessage } from '../../../lib/api';
+import type { LibraryTransfer } from '../library/api';
+import type { SourceLine } from './api';
+
+export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage }: {
+  documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
+  evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
+}) {
+  const [page, setPage] = useState(initialPage);
+  const [zoom, setZoom] = useState(100);
+  const [retry, setRetry] = useState(0);
+  const [image, setImage] = useState<{
+    page: number; retry: number; url?: string; pages?: number; error?: string;
+    bounds?: [number, number, number, number];
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let url: string | undefined;
+    transfer.preview(documentId, page, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(result.blob);
+      setImage({ page, retry, url, pages: result.pages, bounds: result.bounds });
+    }, (error: unknown) => {
+      if (!controller.signal.aborted) setImage({ page, retry, error: errorMessage(error) });
+    });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [documentId, page, retry, transfer]);
+  const visible = image?.page === page && image.retry === retry ? image : undefined;
+  const boxes = [
+    ...evidence.filter((line) => line.page_no === page).map((line) => ({ line, context: false })),
+    ...context.filter((line) => line.page_no === page).map((line) => ({ line, context: true })),
+  ];
+  function changePage(value: number) {
+    setPage(value);
+    onPage?.(value);
+  }
+
+  return <section className="review-original" aria-label="整页原件">
+    <div className="review-page-tools">
+      <Button disabled={page <= 1 || !visible?.url} onClick={() => changePage(page - 1)}>上一页</Button>
+      <span>第 {page}{image?.pages ? ` / ${image.pages}` : ''} 页</span>
+      <Button disabled={!visible?.url || page >= (image?.pages ?? page)} onClick={() => changePage(page + 1)}>下一页</Button>
+      <span className="review-spacer" />
+      <Button aria-label="缩小" disabled={zoom <= 70} onClick={() => setZoom((value) => value - 30)}>−</Button>
+      <span aria-label="缩放比例">{zoom}%</span>
+      <Button aria-label="放大" disabled={zoom >= 250} onClick={() => setZoom((value) => value + 30)}>＋</Button>
+    </div>
+    <div className="review-page-scroll">
+      {visible?.error && <div><Feedback error={visible.error} />
+        <Button onClick={() => setRetry((value) => value + 1)}>重新加载原页</Button></div>}
+      {!visible && <p role="status" className="muted">正在加载第 {page} 页…</p>}
+      {visible?.url && <div className="review-page-image" style={{ width: `${zoom}%` }}>
+        <img src={visible.url} alt={`${filename}，第 ${page} 页`} draggable={false} />
+        {boxes.map(({ line, context: nearby }, index) => {
+          const [x1, y1, x2, y2] = line.bbox;
+          const [left, top, width, height] = visible.bounds ?? [0, 0, 1, 1];
+          return <span aria-label={nearby && boxes.some((box) => !box.context) ? '上下文高亮'
+            : index === 0 ? '原文高亮' : '原文位置'} key={index}
+          className={nearby ? 'review-box nearby' : 'review-box'}
+          style={{ left: `${(left + x1 * width) * 100}%`, top: `${(top + y1 * height) * 100}%`,
+            width: `${(x2 - x1) * width * 100}%`, height: `${(y2 - y1) * height * 100}%` }} />;
+        })}
+      </div>}
+    </div>
+  </section>;
+}

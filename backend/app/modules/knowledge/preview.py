@@ -99,7 +99,7 @@ def stamp(image: Image.Image, user_id: int, username: str | None) -> None:
 
 def render_page(
     data: bytes, media_type: str, page_no: int, viewer: tuple[int, str | None] | None
-) -> tuple[bytes, int]:
+) -> tuple[bytes, int, str]:
     try:
         raster, count = raster_page(data, media_type, page_no)
     except (pdfium.PdfiumError, OSError, ValueError, Image.DecompressionBombError):
@@ -107,11 +107,17 @@ def render_page(
     # 输出新生成的像素，丢弃源文件中的附件、元数据和文档脚本。
     size = (max(400, raster.width), max(144, raster.height)) if viewer else raster.size
     image = Image.new("RGBA", size, "white")
-    image.alpha_composite(
-        raster, ((image.width - raster.width) // 2, (image.height - raster.height) // 2)
-    )
+    left = (image.width - raster.width) // 2
+    top = (image.height - raster.height) // 2
+    image.alpha_composite(raster, (left, top))
     if viewer:
         stamp(image, *viewer)
     rendered = BytesIO()
     image.convert("RGB").save(rendered, format="PNG")
-    return rendered.getvalue(), count
+    bounds = (
+        left / image.width,
+        top / image.height,
+        raster.width / image.width,
+        raster.height / image.height,
+    )
+    return rendered.getvalue(), count, ",".join(f"{value:.8f}" for value in bounds)

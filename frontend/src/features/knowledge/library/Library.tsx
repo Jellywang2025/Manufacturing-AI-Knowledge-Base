@@ -5,6 +5,7 @@ import { Button, Feedback, Field, ResourceState } from '../../../components/ui';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import type { Profile, Workspace } from '../../system/types';
+import { ReviewWorkspace } from '../review/ReviewWorkspace';
 import { UploadForm } from './AccessForm';
 import { DocumentDetail } from './DocumentDetail';
 import { SpaceForm } from './SpaceForm';
@@ -13,6 +14,7 @@ import {
   type LibraryDocument, type Space,
 } from './api';
 import './library.css';
+import '../review/review.css';
 
 export function Library({ api, profile, workspace, token, logout }: {
   api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void;
@@ -23,6 +25,7 @@ export function Library({ api, profile, workspace, token, logout }: {
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<string>();
   const [dialog, setDialog] = useState<'upload' | 'create' | 'edit'>();
+  const [reviewScope, setReviewScope] = useState<{ spaceId: number; documentId?: number }>();
   const canRead = profile.is_fde_admin || profile.permissions.includes('knowledge:read');
   const canManage = profile.is_fde_admin || profile.permissions.includes('knowledge:manage');
   const canUpload = profile.is_fde_admin || profile.permissions.includes('knowledge:upload');
@@ -51,6 +54,7 @@ export function Library({ api, profile, workspace, token, logout }: {
         <ResourceState state={spaces}>{(items) => items.length ? <Field label="资料空间">
           <select value={active?.id} onChange={(event) => {
             setNotice(undefined);
+            setReviewScope(undefined);
             navigate(`${libraryPath}?space=${event.target.value}`);
           }}>
             {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
@@ -61,13 +65,19 @@ export function Library({ api, profile, workspace, token, logout }: {
             setNotice(undefined);
             setRevision((value) => value + 1);
           }}>刷新资料</Button>}
+          {active && canRead && !documentId && !reviewScope &&
+            <Button onClick={() => setReviewScope({ spaceId: active.id })}>资料复核</Button>}
           {canManage && active && <Button onClick={() => setDialog('edit')}>编辑空间</Button>}
           {canManage && <Button onClick={() => setDialog('create')}>新建资料空间</Button>}
           {canUpload && active && <Button variant="primary" onClick={() => setDialog('upload')}>上传文件</Button>}
         </div>
       </section>
       <Feedback message={notice} />
-      <div className={documentId ? 'library-content with-detail' : 'library-content'}>
+      {reviewScope && canRead && <ReviewWorkspace key={`${reviewScope.spaceId}-${reviewScope.documentId}-${revision}`}
+        api={api} transfer={transfer} spaceId={reviewScope.spaceId} documentId={reviewScope.documentId}
+        revision={revision} canReview={canManage && (!reviewScope.documentId || detail.value?.can_manage === true)}
+        onClose={() => { setReviewScope(undefined); setRevision((value) => value + 1); }} />}
+      {!reviewScope && <div className={documentId ? 'library-content with-detail' : 'library-content'}>
         {active && (canRead || canManage) && <section className="panel library-list" aria-label="资料列表">
           <ResourceState state={documents}>{(items) => items.length ? <ul>
             {items.map((item) => <li key={item.id}>
@@ -87,10 +97,11 @@ export function Library({ api, profile, workspace, token, logout }: {
           </div>}
           {!detail.error && <ResourceState state={detail}>{(item) =>
             <DocumentDetail key={item.id} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
-              onChanged={() => refresh('文件授权已保存')} />
+              onChanged={() => refresh('文件授权已保存')}
+              onReview={() => { if (active) setReviewScope({ spaceId: active.id, documentId: item.id }); }} />
           }</ResourceState>}
         </aside>}
-      </div>
+      </div>}
       {dialog === 'upload' && active && <UploadForm api={api} transfer={transfer} space={active.id} profile={profile}
         onClose={() => setDialog(undefined)} onSaved={() => refresh('文件已上传')} />}
       {(dialog === 'create' || dialog === 'edit') && <SpaceForm api={api} space={dialog === 'edit' ? active : undefined}

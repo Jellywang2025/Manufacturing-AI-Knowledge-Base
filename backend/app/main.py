@@ -1,11 +1,13 @@
+from asyncio import Event, create_task, wait_for
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from logging import getLogger
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
@@ -22,6 +24,9 @@ from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
 from app.modules.ingestion.router_quality import router as quality_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
+from app.modules.knowledge.recognition import OfflineOcr
+from app.modules.knowledge.recognition_queue import run_one
+from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
@@ -58,9 +63,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+        shutdown = Event()
+
+        async def process_recognition() -> None:
+            while not shutdown.is_set():
+                try:
+                    if await run_in_threadpool(run_one, _application, engine, factory):
+                        continue
+                except SQLAlchemyError as error:
+                    getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
+                try:
+                    await wait_for(shutdown.wait(), timeout=0.4)
+                except TimeoutError:
+                    continue
+
         try:
             await run_in_threadpool(prepare_database)
-            yield
+            worker = create_task(process_recognition())
+            try:
+                yield
+            finally:
+                shutdown.set()
+                await worker
         finally:
             await run_in_threadpool(engine.dispose)
 
@@ -71,6 +95,7 @@ def create_app(
     app.state.session_tokens = tokens
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
+    app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
 
@@ -92,6 +117,7 @@ def create_app(
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(knowledge_router, prefix="/api/v1")
+    app.include_router(review_router, prefix="/api/v1")
     app.include_router(mapping_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")

@@ -85,7 +85,11 @@ export function createLibraryTransfer(token: string, workspaceId: number | null,
     },
     async preview(id: number, page: number, signal: AbortSignal) {
       const response = await request(`${documentPath(id)}/preview?page=${page}`, signal);
-      return { blob: await response.blob(), pages: Number(response.headers.get('X-Page-Count') ?? 1) };
+      const parts = response.headers.get('X-Page-Content-Box')?.split(',').map(Number);
+      const bounds: [number, number, number, number] | undefined = parts?.length === 4
+        && parts.every((coordinate) => Number.isFinite(coordinate) && coordinate >= 0 && coordinate <= 1)
+        ? [parts[0], parts[1], parts[2], parts[3]] : undefined;
+      return { blob: await response.blob(), pages: Number(response.headers.get('X-Page-Count') ?? 1), bounds };
     },
     async download(item: LibraryDocument, signal: AbortSignal) {
       const response = await request(`${documentPath(item.id)}/download`, signal);

@@ -34,4 +34,8 @@ class Settings(DatabaseSettings):
     default_llm_api_key: SecretStr = SecretStr("")
     default_llm_model: str = ""
     llm_mock_mode: bool = False
+    ocr_python: Path | None = None
+    ocr_models_dir: Path | None = None
+    ocr_local_vision_url: SecretStr = SecretStr("")
+    ocr_local_vision_model: str = ""
     frontend_dist_dir: Path = Path(__file__).resolve().parents[3] / "frontend" / "dist"

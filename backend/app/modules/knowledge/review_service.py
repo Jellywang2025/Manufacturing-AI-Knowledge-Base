@@ -1,0 +1,350 @@
+from collections.abc import Sequence
+from typing import Any
+from uuid import uuid4
+
+from fastapi import HTTPException
+from sqlalchemy import Select, select
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext
+from app.modules.knowledge import service
+from app.modules.knowledge.models import Document
+from app.modules.knowledge.permissions import (
+    MANAGE,
+    current_operation_condition,
+    formal_document_condition,
+    readable_documents,
+)
+from app.modules.knowledge.review_extraction import Fact, correction_value, recalculated
+from app.modules.knowledge.review_models import CalibrationLog, FormalEvidence, ReviewFact
+from app.modules.knowledge.review_types import ReviewDecision
+from app.modules.system.models import User, as_utc
+
+
+def writable_document(
+    db: Session,
+    context: PermissionContext,
+    document_id: int,
+    *,
+    lock: bool = True,
+) -> Document:
+    # 与资料授权写入使用相同的加锁次序，再按当前岗位和逐件阅读权复查。
+    document = service.readable_document(db, context, document_id)
+    if lock:
+        service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
+        db.scalar(select(Document.id).where(Document.id == document_id).with_for_update())
+    if not db.scalar(select(current_operation_condition(context, MANAGE))):
+        raise service.unavailable()
+    return service.readable_document(db, context, document_id)
+
+
+def facts_query(document_id: int) -> Select[tuple[ReviewFact]]:
+    return select(ReviewFact).where(ReviewFact.document_id == document_id).order_by(ReviewFact.id)
+
+
+def item_view(item: ReviewFact, document: Document) -> dict[str, Any]:
+    value = item.data
+    return {
+        **value,
+        "id": item.id,
+        "document_id": document.id,
+        "filename": document.filename,
+        "revision": item.revision,
+        "kind": "PENDING" if value["status"] == "PENDING" else "SAMPLE",
+    }
+
+
+def review_queue(db: Session, context: PermissionContext, space_id: int) -> list[dict[str, Any]]:
+    service.space_for(db, context, space_id)
+    readable = readable_documents(context).where(Document.space_id == space_id).subquery()
+    pairs = db.execute(
+        select(ReviewFact, Document)
+        .join(Document, Document.id == ReviewFact.document_id)
+        .join(readable, readable.c.id == Document.id)
+        .where(ReviewFact.active)
+        .order_by(ReviewFact.id.desc())
+    )
+    return [item_view(item, document) for item, document in pairs]
+
+
+def indexed_row(db: Session, row: ReviewFact, value: Fact) -> None:
+    if not row.active or value.value is None or value.status == "PENDING":
+        row.current_evidence_id = None
+        return
+    content = {
+        "field": value.field,
+        "label": value.label,
+        "value": value.value,
+        "evidence": [line.model_dump(mode="json") for line in value.evidence],
+        "context": [line.model_dump(mode="json") for line in value.context],
+        "dependencies": value.dependencies,
+        "continuation_confirmed": value.continuation_confirmed,
+        "goods_owner": value.goods_owner,
+    }
+    existing = db.get(FormalEvidence, row.current_evidence_id) if row.current_evidence_id else None
+    if existing is None or existing.data != content:
+        revision = FormalEvidence(document_id=row.document_id, field=row.field, data=content)
+        db.add(revision)
+        db.flush()
+        row.current_evidence_id = revision.id
+
+
+def log_change(
+    db: Session,
+    row: ReviewFact,
+    old: Fact | None,
+    new: Fact | None,
+    operation: str,
+    actor_id: int | None,
+    old_evidence_id: int | None,
+) -> None:
+    previous, next_value = old.value if old else None, new.value if new else None
+    current = new or old
+    assert current is not None
+    db.add(
+        CalibrationLog(
+            document_id=row.document_id,
+            field=row.field,
+            operation_id=operation,
+            actor_id=actor_id,
+            data={
+                "label": current.label,
+                "old_value": previous,
+                "new_value": next_value,
+                "old_evidence_id": old_evidence_id,
+                "new_evidence_id": row.current_evidence_id,
+                "old_status": old.status if old else None,
+                "new_status": new.status if new else None,
+                "old_continuation_confirmed": old.continuation_confirmed if old else None,
+                "new_continuation_confirmed": new.continuation_confirmed if new else None,
+                "old_goods_owner": old.goods_owner if old else None,
+                "new_goods_owner": new.goods_owner if new else None,
+            },
+        )
+    )
+
+
+def set_fact(db: Session, row: ReviewFact, value: Fact) -> None:
+    payload = value.model_dump(mode="json")
+    if row.data != payload:
+        if row.id is not None:
+            row.revision += 1
+        row.data = payload
+    indexed_row(db, row, value)
+
+
+def recompute(
+    db: Session,
+    rows: dict[str, ReviewFact],
+    changed: set[str],
+    operation: str,
+    *,
+    log: bool,
+    formulas: dict[str, Fact] | None = None,
+) -> None:
+    for row in rows.values():
+        if not row.active:
+            continue
+        previous = Fact.model_validate(row.data) if row.data else None
+        current = (formulas or {}).get(row.field) or previous
+        if current is None:
+            continue
+        if not changed.intersection(current.dependencies):
+            continue
+        if row.manual and current.status == "PENDING":
+            continue
+        inputs = [
+            Fact.model_validate(rows[key].data) if key in rows and rows[key].active else None
+            for key in current.dependencies
+        ]
+        result = recalculated(current, inputs)
+        old_evidence_id = row.current_evidence_id
+        if (
+            previous is None
+            or previous.value != result.value
+            or previous.evidence != result.evidence
+        ):
+            row.manual = False
+        elif row.manual:
+            continue
+        set_fact(db, row, result)
+        if log and previous != result:
+            log_change(db, row, previous, result, operation, None, old_evidence_id)
+
+
+def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, rescan: bool) -> None:
+    rows = {row.field: row for row in db.scalars(facts_query(document.id))}
+    seen = {item.field for item in facts}
+    operation = str(uuid4())
+    previous = {row.field: Fact.model_validate(row.data) for row in rows.values() if row.active}
+    previous_refs = {row.field: row.current_evidence_id for row in rows.values() if row.active}
+    formulas = {}
+    for row in rows.values():
+        if row.active and row.field not in seen and not row.manual:
+            row.active = False
+            row.revision += 1
+            row.current_evidence_id = None
+    for item in facts:
+        row = rows.get(item.field)
+        if row is None:
+            row = ReviewFact(document_id=document.id, field=item.field, data={}, active=True)
+            db.add(row)
+            rows[item.field] = row
+        if row.manual:
+            continue
+        if not row.active:
+            row.revision += 1
+        row.active = True
+        # 公式先更新原始表达式及依赖，统一计算后再发布修订。
+        if item.dependencies:
+            formulas[item.field] = item
+        else:
+            set_fact(db, row, item)
+    recompute(db, rows, set(rows), operation, log=False, formulas=formulas)
+    if rescan:
+        for field, row in rows.items():
+            old = previous.get(field)
+            new = Fact.model_validate(row.data) if row.active else None
+            if old != new and (old is not None or new is not None):
+                log_change(db, row, old, new, operation, None, previous_refs.get(field))
+
+
+def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
+    update: dict[str, Any] = {}
+    if current.field.startswith("parameter_continuation"):
+        if "continuation_confirmed" in decision.model_fields_set:
+            update["continuation_confirmed"] = decision.continuation_confirmed is True
+        if "goods_owner" in decision.model_fields_set:
+            update["goods_owner"] = (decision.goods_owner or "").strip() or None
+        confirmed = update.get("continuation_confirmed", current.continuation_confirmed)
+        owner = update.get("goods_owner", current.goods_owner)
+        if decision.action != "KEEP_PENDING":
+            if not confirmed or owner is None:
+                raise ValueError("请分别确认文字续接和所属货物")
+            update["value"] = owner
+    elif decision.action == "CORRECT":
+        if decision.value is None or not decision.value.strip():
+            raise ValueError("请填写核准值")
+        update["value"] = correction_value(current.field, decision.value)
+
+    if decision.action == "KEEP_PENDING":
+        return current.model_copy(
+            update={**update, "value": None, "status": "PENDING", "reason": "人工保留待核对"}
+        )
+    if update.get("value", current.value) is None:
+        raise ValueError("待核字段请先填写核准值")
+    return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
+
+
+def apply_decisions(
+    db: Session, context: PermissionContext, document_id: int, decisions: list[ReviewDecision]
+) -> None:
+    document = writable_document(db, context, document_id)
+    rows = {row.field: row for row in db.scalars(facts_query(document.id).where(ReviewFact.active))}
+    by_id = {row.id: row for row in rows.values()}
+    operation = str(uuid4())
+    changed = set()
+    seen = set()
+    actor = service.actor_id(context)
+    for decision in decisions:
+        row = by_id.get(decision.item_id)
+        if row is None:
+            raise service.unavailable()
+        if decision.item_id in seen:
+            raise HTTPException(422, "同一字段在一次操作中只能提交一次", headers=service.NO_STORE)
+        seen.add(decision.item_id)
+        if decision.revision is not None and decision.revision != row.revision:
+            raise HTTPException(409, "字段已更新，请重新打开后核对", headers=service.NO_STORE)
+        current = Fact.model_validate(row.data)
+        try:
+            updated = decision_value(current, decision)
+        except ValueError as error:
+            raise HTTPException(422, str(error), headers=service.NO_STORE) from None
+        if not row.manual or current != updated:
+            old_evidence_id = row.current_evidence_id
+            row.manual = True
+            set_fact(db, row, updated)
+            log_change(db, row, current, updated, operation, actor, old_evidence_id)
+        if current.value != updated.value or current.evidence != updated.evidence:
+            changed.add(row.field)
+    db.flush()
+    recompute(db, rows, changed, operation, log=True)
+    writable_document(db, context, document_id)
+    db.commit()
+
+
+def evidence_view(row: FormalEvidence) -> dict[str, Any]:
+    return {"id": row.id, "document_id": row.document_id, **row.data}
+
+
+def formal_evidence_query(context: PermissionContext) -> Select[tuple[FormalEvidence]]:
+    """正式证据入口。可在评分、搜索和分页之前组合当前可读与有效索引条件。"""
+    eligible = readable_documents(context).where(formal_document_condition()).subquery()
+    return (
+        select(FormalEvidence)
+        .join(ReviewFact, ReviewFact.current_evidence_id == FormalEvidence.id)
+        .join(eligible, eligible.c.id == FormalEvidence.document_id)
+        .where(ReviewFact.active)
+    )
+
+
+def current_evidence(
+    db: Session, context: PermissionContext, document_id: int
+) -> list[dict[str, Any]]:
+    service.readable_document(db, context, document_id)
+    rows = db.scalars(
+        formal_evidence_query(context).where(FormalEvidence.document_id == document_id)
+    )
+    return [evidence_view(row) for row in rows]
+
+
+def reference(
+    db: Session,
+    context: PermissionContext,
+    document_id: int,
+    evidence_id: int,
+) -> dict[str, Any]:
+    service.readable_document(db, context, document_id)
+    record = db.scalar(
+        select(FormalEvidence).where(
+            FormalEvidence.id == evidence_id,
+            FormalEvidence.document_id == document_id,
+        )
+    )
+    if record is None:
+        raise service.unavailable()
+    replacement = db.scalar(
+        formal_evidence_query(context).where(
+            FormalEvidence.document_id == document_id,
+            FormalEvidence.field == record.field,
+        )
+    )
+    service.readable_document(db, context, document_id)
+    is_replaced = not replacement or replacement.id != record.id
+    return {
+        **evidence_view(record),
+        "corrected": is_replaced,
+        "replacement": evidence_view(replacement) if is_replaced and replacement else None,
+    }
+
+
+def calibration_logs(db: Session, document_id: int) -> list[dict[str, Any]]:
+    results = db.execute(
+        select(CalibrationLog, User.username)
+        .outerjoin(User, User.id == CalibrationLog.actor_id)
+        .where(CalibrationLog.document_id == document_id)
+        .order_by(CalibrationLog.id)
+    )
+    return [
+        {
+            **event.data,
+            "id": event.id,
+            "field": event.field,
+            "operation_id": event.operation_id,
+            "actor_id": event.actor_id,
+            "actor_kind": "SYSTEM" if event.actor_id is None else "HUMAN",
+            "actor_name": username,
+            "created_at": as_utc(event.created_at),
+        }
+        for event, username in results
+    ]

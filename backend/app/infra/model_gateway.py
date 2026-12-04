@@ -1,4 +1,6 @@
-from ipaddress import IPv6Address, ip_address
+from base64 import b64encode
+from ipaddress import IPv6Address, ip_address, ip_network
+from json import loads
 from urllib.parse import urlsplit
 
 import httpx
@@ -79,6 +81,65 @@ class ModelGateway:
             api_key=settings.default_llm_api_key,
         )
         self._mock = settings.llm_mock_mode
+        self._visual_url = settings.ocr_local_vision_url.get_secret_value()
+        self._visual_model = settings.ocr_local_vision_model
+
+    def local_visual_hints(self, png: bytes) -> list[dict[str, str]]:
+        if not (self._visual_url and self._visual_model):
+            raise ValueError("尚未配置厂内视觉识别服务")
+        try:
+            validate_model_url(self._visual_url)
+            address = ip_address(httpx.URL(self._visual_url).host)
+        except ValueError:
+            raise ValueError("厂内视觉服务须使用明确的内网或回环 IP") from None
+        local_networks = tuple(
+            ip_network(network)
+            for network in (
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+            )
+        )
+        if not address.is_loopback and not any(address in network for network in local_networks):
+            raise ValueError("厂内视觉服务须使用明确的内网或回环 IP")
+        image = "data:image/png;base64," + b64encode(png).decode("ascii")
+        payload = {
+            "model": self._visual_model,
+            "max_tokens": 600,
+            "temperature": 0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "转录图中难以辨认的文字。指出不确定的地方，勿按上下文补造数字。",
+                        },
+                        {"type": "image_url", "image_url": {"url": image}},
+                    ],
+                }
+            ],
+        }
+        try:
+            with (
+                httpx.Client(timeout=300, follow_redirects=False, trust_env=False) as client,
+                client.stream(
+                    "POST", self._visual_url.rstrip("/") + "/chat/completions", json=payload
+                ) as response,
+            ):
+                response.raise_for_status()
+                body = bytearray()
+                for part in response.iter_bytes():
+                    body.extend(part)
+                    if len(body) > 64_000:
+                        raise ValueError("视觉提示响应过大")
+            message = loads(body)["choices"][0]["message"]["content"]
+            if not isinstance(message, str):
+                raise TypeError("视觉提示响应格式无效")
+            return [{"text": message.strip()[:4000]}] if message.strip() else []
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            raise ValueError("厂内视觉识别暂不可用，请继续人工核对") from None
 
     def test_connection(self, config: ModelConfig) -> bool:
         try:

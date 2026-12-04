@@ -1,0 +1,437 @@
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from hashlib import sha256
+from itertools import pairwise
+from unicodedata import normalize
+
+from pydantic import BaseModel, Field
+
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+
+CONFIDENCE = 0.98
+STAMP_RATIO = 0.006
+MONEY_TOLERANCE = Decimal("0.01")
+NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+DATE = re.compile(r"(?P<year>\d{4})\s*年\s*(?P<month>\d{1,2})\s*月\s*(?P<day>\d{1,2})\s*[日号]")
+DELIVERY = re.compile(r"(?:交货|交付|送达|供货|到货)")
+OTHER_DATE = re.compile(r"(?:实际|已于|已到|实付|付款|支付|签订|签署|验收|结算|发票)")
+END_ACTION = re.compile(
+    r"(?:供货|交货|交付|到货)(?:完毕|完成)|(?:全部|最终).{0,12}(?:供货|交货|交付|到货)"
+)
+TITLE = re.compile(
+    r"^(?:第[一二三四五六七八九十百\d]+条\s*)?(?:交货|供货|交付)(?:条款|时间|期限|安排)\s*[:：]?$"
+)
+PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
+GOODS_ROW = re.compile(r"^\s*(\d{1,3})\s+([^\d\s].+)")
+HEADER = re.compile(
+    r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
+)
+
+LABELS = {
+    "delivery_date": "约定交货日",
+    "completion_deadline": "全部供货截止时间",
+    "delivery_batches": "分批交货约束",
+    "delivery_place": "约定交货地点",
+    "actual_arrival_date": "实际到货日期",
+    "contract_total": "合同总金额",
+    "advance_rate": "预付款比例",
+    "advance_payment": "预付款",
+    "parameter_continuation": "产品参数续行",
+}
+AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
+
+
+class Fact(BaseModel):
+    field: str
+    label: str
+    value: str | None = None
+    reason: str
+    evidence: list[SourceLine] = Field(default_factory=list)
+    context: list[SourceLine] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
+    printed_value: str | None = None
+    calculation_source: list[SourceLine] = Field(default_factory=list)
+    status: str = "PENDING"
+    continuation_confirmed: bool = False
+    goods_owner: str | None = None
+
+
+@dataclass(frozen=True)
+class CandidateLine:
+    text: str
+    sources: list[SourceLine]
+
+
+def quality_issue(sources: list[SourceLine]) -> str | None:
+    if not sources:
+        return "未定位到字段原文"
+    if any(line.red_ratio >= STAMP_RATIO for line in sources):
+        return "原文区域疑似章印盖字"
+    if any(line.confidence < CONFIDENCE for line in sources):
+        return "原文识别置信度不足"
+    return None
+
+
+def fact(
+    field: str,
+    label: str,
+    value: str | None,
+    sources: list[SourceLine],
+    *,
+    context: list[SourceLine] | None = None,
+    reason: str | None = None,
+    dependencies: list[str] | None = None,
+) -> Fact:
+    problem = reason or quality_issue(sources)
+    return Fact(
+        field=field,
+        label=label,
+        value=None if problem else value,
+        reason=problem
+        or ("识别清晰，已用于取材，可抽查" if value is not None else "原文缺少可核对的值"),
+        evidence=sources,
+        context=context or [],
+        dependencies=dependencies or [],
+        calculation_source=sources if dependencies else [],
+        status="READY" if value is not None and problem is None else "PENDING",
+    )
+
+
+def normalized(text: str) -> str:
+    return normalize("NFKC", text).strip()
+
+
+def page_lines(page: RecognitionPage) -> list[CandidateLine]:
+    # 仅拼合同文字中的短标签与同一行紧挨的取值。每个原框仍独立保留。
+    lines = sorted(page.lines, key=lambda line: (line.bbox[1], line.bbox[0]))
+    merged = []
+    for line in lines:
+        text = normalized(line.text)
+        sources = [line]
+        if text.endswith(":"):
+            x1, y1, x2, y2 = line.bbox
+            neighbor = min(
+                (
+                    other
+                    for other in lines
+                    if 0 <= other.bbox[0] - x2 <= 0.04
+                    and min(y2, other.bbox[3]) - max(y1, other.bbox[1]) >= (y2 - y1) * 0.55
+                ),
+                key=lambda other: other.bbox[0],
+                default=None,
+            )
+            if neighbor is not None and x1 < neighbor.bbox[0]:
+                text += normalized(neighbor.text)
+                sources.append(neighbor)
+        merged.append(CandidateLine(text, sources))
+    return merged
+
+
+def key_for_goods(name: str, attribute: str) -> str:
+    # 保留兼容的备件字段，其余货物按名称建立独立身份，避免串行或串项计算。
+    prefix = "spare" if name == "备件" else "goods_" + sha256(name.encode()).hexdigest()[:20]
+    return f"{prefix}_{attribute}"
+
+
+def monetary_value(text: str, *, percent: bool = False) -> str | None:
+    unit = "%" if percent else r"(?:万元|元)"
+    match = re.fullmatch(rf"\s*[:=]?\s*([¥￥]?)\s*({NUMBER})\s*({unit})\s*[。.;；]?", text)
+    if match is None:
+        return None
+    _, digits, suffix = match.groups()
+    amount = Decimal(digits.replace(",", ""))
+    if percent:
+        return str(amount / 100) if amount <= 100 else None
+    return str(amount * (10000 if suffix == "万元" else 1))
+
+
+def commercial_fact(line: CandidateLine) -> Fact | None:
+    text, sources = line.text, line.sources
+    for field, label, prefix in (
+        (
+            "contract_total",
+            LABELS["contract_total"],
+            r"(?:本合同)?(?:合同总金额|合同总价|合同总额|合同金额)",
+        ),
+        ("advance_rate", LABELS["advance_rate"], r"(?:预付款|预付)(?:比例|比率)"),
+        ("advance_payment", LABELS["advance_payment"], r"预付款(?:金额)?"),
+    ):
+        match = re.fullmatch(rf"{prefix}\s*([:=].*|\d.*)", text)
+        if match is None:
+            continue
+        tail = match[1].lstrip(":= ").strip()
+        value = monetary_value(tail, percent=field == "advance_rate")
+        dependencies = []
+        if field == "advance_payment" and re.fullmatch(
+            r"(?:合同总金额|合同总价|合同总额|合同金额)\s*[×xX*]\s*(?:预付款|预付)(?:比例|比率)",
+            tail,
+        ):
+            dependencies = ["contract_total", "advance_rate"]
+        return fact(field, label, value, sources, dependencies=dependencies)
+
+    entry = re.fullmatch(
+        r"(?P<goods>[^:=，。；;]{1,40}?)(?P<kind>数量|单价|小计)\s*[:=]\s*(?P<tail>.+)", text
+    )
+    if entry is None:
+        return None
+    goods, kind, tail = (entry[name].strip() for name in ("goods", "kind", "tail"))
+    if goods in {"本期", "合计", "其他", "其中"} or re.search(r"\d|[与和及、]", goods):
+        return None
+    quantity, unit_price = key_for_goods(goods, "quantity"), key_for_goods(goods, "unit_price")
+    if kind == "数量":
+        number = re.fullmatch(
+            rf"({NUMBER})\s*(台|件|套|只|个|箱|支|组|批|吨|千克|米)\s*[。.]?", tail
+        )
+        value = None if number is None else str(Decimal(number[1].replace(",", "")))
+        return fact(quantity, f"{goods}数量", value, sources)
+    if kind == "单价":
+        return fact(unit_price, f"{goods}单价", monetary_value(tail), sources)
+    formula = re.fullmatch(r"(.+?)数量\s*[×xX*]\s*(.+?)单价", tail)
+    explicit = formula is not None and formula[1].strip() == goods and formula[2].strip() == goods
+    printed = monetary_value(tail)
+    # 印刷小计保留原读值，只在同项数量、单价均可信时校验，绝不反推输入原格。
+    row = fact(
+        key_for_goods(goods, "subtotal"),
+        f"{goods}小计",
+        printed,
+        sources,
+        dependencies=[quantity, unit_price] if explicit or printed is not None else [],
+    )
+    row.printed_value = printed
+    return row
+
+
+def calendar_value(match: re.Match[str]) -> str | None:
+    try:
+        return date(int(match["year"]), int(match["month"]), int(match["day"])).isoformat()
+    except ValueError:
+        return None
+
+
+def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
+    text, sources = line.text, line.sources
+    if re.search(r"(?:实际|实到|已于).{0,18}(?:到货|送达)|(?:到货|送达).{0,12}实际", text):
+        if DATE.search(text):
+            return fact(
+                "actual_arrival_date",
+                LABELS["actual_arrival_date"],
+                None,
+                sources,
+                reason="实际到货记录，需核对收货原文",
+            )
+    if not DELIVERY.search(text) or OTHER_DATE.search(text):
+        return None
+    context = [title] if title and title.page_no >= sources[0].page_no - 1 else []
+    dates = list(DATE.finditer(text))
+    if dates:
+        endpoint = bool(END_ACTION.search(text))
+        key = "completion_deadline" if endpoint else "delivery_date"
+        value = calendar_value(dates[0])
+        reason = None
+        if (
+            len(dates) != 1
+            or len(DELIVERY.findall(text)) > 1
+            or re.search(
+                r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|视.{0,20}而定|或|除非|不少于|不低于)",
+                text,
+            )
+        ):
+            reason = "交货条件或多项义务需按原文分别核对"
+        elif not re.search(r"(?:应|须|前|约定|交[货付][日期]|[到交]货时间|交[货付]期限)", text):
+            reason = "尚不能确定该日期为约定交货时间"
+        elif re.search(r"(?:第[二三四五六七八九十\d]+批|分别|各批|另行)", text):
+            reason = "需确认批次与日期的对应关系"
+        return fact(key, LABELS[key], value, sources, context=context, reason=reason)
+    if END_ACTION.search(text):
+        return fact(
+            "completion_deadline",
+            LABELS["completion_deadline"],
+            None,
+            sources,
+            context=context,
+            reason="已找到截止义务原行，日期未能完整识别",
+        )
+    if re.search(r"(?:分批|分期|首批|最后一批)", text):
+        return fact("delivery_batches", LABELS["delivery_batches"], text, sources, context=context)
+    place = re.fullmatch(r"(?:交货|供货|交付|到货)地点\s*:\s*(.+?)\s*[。.]?", text)
+    if place:
+        value = place[1]
+        unambiguous = not re.search(
+            r"[、，,;；/及或与和]|以.+为准|指定|通知|另行|清单|更换", value
+        ) and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9-]{2,40}(?:仓库|库房|车间|厂区|收货点)", value)
+        return fact(
+            "delivery_place",
+            LABELS["delivery_place"],
+            value,
+            sources,
+            reason=None if unambiguous else "交货地点或所对应货物需按原文核对",
+        )
+    return None
+
+
+def continuation(pages: list[RecognitionPage]) -> list[Fact]:
+    rows = []
+    last_header = None
+    for prior, following in pairwise(pages):
+        left, right = prior.lines, following.lines
+        last_header = next(
+            (line for line in reversed(left) if HEADER.search(line.text)), last_header
+        )
+        if not last_header:
+            continue
+        prior_parameters = [(line, PARAMETER.match(line.text)) for line in left]
+        next_parameters = [(line, PARAMETER.match(line.text)) for line in right]
+        prior_row = next(((line, hit) for line, hit in reversed(prior_parameters) if hit), None)
+        next_row = next(((line, hit) for line, hit in next_parameters if hit), None)
+        if prior_row is None or next_row is None:
+            continue
+        before, before_hit = prior_row
+        after, after_hit = next_row
+        if (
+            int(after_hit[1]) != int(before_hit[1]) + 1
+            or abs(before.bbox[0] - after.bbox[0]) > 0.08
+        ):
+            continue
+        previous_item = next(
+            (
+                line
+                for line in reversed(left)
+                if line.bbox[1] < before.bbox[1]
+                and line.bbox[0] < before.bbox[0]
+                and GOODS_ROW.match(line.text)
+            ),
+            None,
+        )
+        next_item = next(
+            (line for line in right if line.bbox[0] < after.bbox[0] and GOODS_ROW.match(line.text)),
+            None,
+        )
+        context = list(
+            dict.fromkeys(
+                line.model_dump_json()
+                for line in (
+                    before,
+                    last_header,
+                    previous_item,
+                    next_item,
+                )
+                if line is not None
+            )
+        )
+        field = "parameter_continuation" if not rows else f"parameter_continuation_{prior.page_no}"
+        rows.append(
+            fact(
+                field,
+                LABELS["parameter_continuation"],
+                None,
+                [after],
+                context=[SourceLine.model_validate_json(line) for line in context],
+                reason="相邻页参数编号连续，需分别确认文字续接和货物归属",
+            )
+        )
+    return rows
+
+
+def extract(pages: list[RecognitionPage]) -> list[Fact]:
+    occurrences: dict[str, list[Fact]] = defaultdict(list)
+    title = None
+    for page in pages:
+        for line in page_lines(page):
+            if TITLE.fullmatch(line.text):
+                title = line.sources[0]
+                continue
+            result = commercial_fact(line) or delivery_fact(line, title)
+            if result:
+                occurrences[result.field].append(result)
+
+    if title and "completion_deadline" not in occurrences:
+        occurrences["completion_deadline"].append(
+            fact(
+                "completion_deadline",
+                LABELS["completion_deadline"],
+                None,
+                [],
+                context=[title],
+                reason="只找到条款标题，尚未定位截止日期原文",
+            )
+        )
+    facts = continuation(pages)
+    for field, matches in occurrences.items():
+        first, *others = matches
+        if any(
+            (other.value, other.dependencies, other.status)
+            != (first.value, first.dependencies, first.status)
+            or [line.text for line in other.evidence] != [line.text for line in first.evidence]
+            for other in others
+        ):
+            facts.append(
+                fact(
+                    field,
+                    first.label,
+                    None,
+                    [line for item in matches for line in item.evidence],
+                    context=[line for item in matches for line in item.context],
+                    reason="同类字段存在多处取值，需核对货物、动作和适用条件",
+                )
+            )
+        else:
+            facts.append(first)
+    return facts
+
+
+def numeric_field(field: str) -> bool:
+    return field in AMOUNT_FIELDS or field.endswith(("_quantity", "_unit_price", "_subtotal"))
+
+
+def correction_value(field: str, value: str) -> str:
+    value = normalized(value).strip()
+    if field in {"delivery_date", "completion_deadline", "actual_arrival_date"}:
+        return date.fromisoformat(value).isoformat()
+    if not numeric_field(field):
+        return value
+    if not re.fullmatch(NUMBER, value):
+        raise ValueError("数值须为十进制数字")
+    amount = Decimal(value.replace(",", ""))
+    if amount > Decimal(1000000000000000) or (field == "advance_rate" and amount > 1):
+        raise ValueError("数值超出允许范围")
+    return str(amount)
+
+
+def recalculated(item: Fact, inputs: list[Fact | None]) -> Fact:
+    item = item.model_copy(update={"evidence": item.calculation_source})
+    if len(inputs) != 2 or any(source is None or source.value is None for source in inputs):
+        return item.model_copy(
+            update={"value": None, "status": "PENDING", "reason": "依赖字段尚未核准"}
+        )
+    operands = [source for source in inputs if source is not None and source.value is not None]
+    try:
+        amount = Decimal(operands[0].value or "") * Decimal(operands[1].value or "")
+        amount = amount.quantize(MONEY_TOLERANCE, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return item.model_copy(
+            update={"value": None, "status": "PENDING", "reason": "量价或比例无法核对"}
+        )
+    if item.printed_value is not None and (
+        quality_issue(item.evidence) or abs(amount - Decimal(item.printed_value)) > MONEY_TOLERANCE
+    ):
+        return item.model_copy(
+            update={"value": None, "status": "PENDING", "reason": "原印刷金额与量价需核对"}
+        )
+    if quality_issue(item.evidence):
+        return item.model_copy(
+            update={"value": None, "status": "PENDING", "reason": quality_issue(item.evidence)}
+        )
+    return item.model_copy(
+        update={
+            "value": str(amount),
+            "status": "READY",
+            "reason": "根据已核准的输入重算，可抽查",
+            "evidence": [
+                *item.evidence,
+                *(line for source in operands for line in source.evidence),
+            ],
+        }
+    )

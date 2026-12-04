@@ -1,0 +1,7 @@
+services:
+  app:
+    build: !reset null
+    image: ${OCR_APP_IMAGE:?请指定包含已核验离线识别组件的应用镜像}
+    environment:
+      OCR_LOCAL_VISION_URL: ${OCR_LOCAL_VISION_URL:-}
+      OCR_LOCAL_VISION_MODEL: ${OCR_LOCAL_VISION_MODEL:-}

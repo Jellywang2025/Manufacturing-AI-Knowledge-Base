@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from pydantic import SecretStr
 from sqlalchemy.engine import Connection, Engine, make_url
 
@@ -63,6 +64,10 @@ def migrate(db: Connection, target: str, *, downgrade: bool = False) -> None:
 
 def revisions(db: Connection) -> set[str]:
     return set(db.scalars(sa.text("SELECT version_num FROM alembic_version")))
+
+
+def current_heads() -> set[str]:
+    return set(ScriptDirectory(str(BACKEND / "alembic")).get_heads())
 
 
 def seed_document(db: Connection) -> None:
@@ -195,7 +200,7 @@ def test_ac09_history_roundtrips_without_reusing_ids(
             ]
         with history_db.begin() as db:
             migrate(db, "head")
-            assert revisions(db) == {"0008"}
+            assert revisions(db) == current_heads()
             assert db.execute(sa.text("SELECT * FROM ontology_mapping_version")).all() == mappings
             before = expected
             expected = written + expected
@@ -214,7 +219,7 @@ def test_ac09_fresh_database_roundtrip_keeps_empty_history(history_db: Engine) -
         assert not sa.inspect(db).has_table(ARCHIVE)
         migrate(db, "head")
         assert history(db) == []
-        assert revisions(db) == {"0008"}
+        assert revisions(db) == current_heads()
 
 
 @pytest.mark.parametrize("problem", ["编号", "部门工作空间", "个人工作空间", "实际权限冲突"])
