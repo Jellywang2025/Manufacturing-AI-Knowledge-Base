@@ -427,6 +427,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             "2031-05-07",
             422,
         ),
+        (
+            "乙方应于2031年4月18日交货；付款日期为2031年4月20日；前述交货日期作废。",
+            "delivery_date",
+            "2031-04-18",
+            422,
+        ),
     ],
 )
 def test_a_specific_date_between_two_business_clauses_can_be_corrected(
@@ -467,7 +473,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     split = 0.42 if status == 422 else 0.51
     box = (
         [x1, y1, x1 + width * 0.44, y2]
-        if raw.startswith("2031")
+        if raw.startswith(("2031", "乙方"))
         else [x1 + width * split, y1, x2, y2]
     )
     source = {
@@ -478,6 +484,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     if "前述日期作废" in raw:
         # 补读即使只读回日期原句，也不得推翻现行原页的作废说明。
         raw = "2031年5月7日前供货完毕。"
+    elif "前述交货日期作废" in raw:
+        raw = "乙方应于2031年4月18日交货。"
     assert_status(
         decide(
             case, [{"item_id": item["id"], "action": "CORRECT", "value": value, "source": source}]

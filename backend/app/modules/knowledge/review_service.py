@@ -508,6 +508,8 @@ def observed_date(token: re.Match[str]) -> str | None:
 
 def states_date_status(field: str, text: str) -> bool:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
+    if field == "delivery_date":
+        label = r"(?:约定)?(?:交货|交付|供货)(?:日(?:期)?|时间)"
     return (
         re.search(
             rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
