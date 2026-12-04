@@ -2,6 +2,7 @@
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql.selectable import TableClause
 
 from alembic import op
 
@@ -30,7 +31,16 @@ DOCUMENT = sa.table("kb_document", sa.column("id"), sa.column("space_id"))
 SPACE = sa.table("kb_space", sa.column("id"), sa.column("workspace_id"))
 DEPARTMENT = sa.table("sys_dept", sa.column("id"), sa.column("workspace_id"))
 USER = sa.table("sys_user", sa.column("id"), sa.column("workspace_id"), sa.column("is_fde_admin"))
-NEW_EVENTS = sa.or_(LOG.c.field == "department", LOG.c.field.like("personal:%"))
+PERSONAL_FIELD = "personal:%"
+NEW_EVENTS = sa.or_(LOG.c.field == "department", LOG.c.field.like(PERSONAL_FIELD))
+
+
+def has_legacy_access(table: TableClause) -> sa.ColumnElement[bool]:
+    return sa.and_(
+        table.c.field.like(PERSONAL_FIELD),
+        table.c.old_access.is_not(None),
+        table.c.new_access.is_not(None),
+    )
 
 
 def lock_log() -> Connection:
@@ -82,7 +92,21 @@ def archive_new_events(bind: Connection) -> None:
 def validate_archive(bind: Connection) -> None:
     if bind.dialect.name == "postgresql":
         bind.exec_driver_sql("LOCK TABLE kb_department_log_archive IN ACCESS EXCLUSIVE MODE")
-    occupied = sa.select(ARCHIVE.c.id).select_from(ARCHIVE.join(LOG, ARCHIVE.c.id == LOG.c.id))
+    # 旧版可以读取同编号的实际权限记录，只有逐字段匹配时才允许恢复为完整事件。
+    legacy_access = sa.and_(
+        has_legacy_access(ARCHIVE),
+        LOG.c.field == "access",
+        *(
+            LOG.c[name].is_not_distinct_from(ARCHIVE.c[name])
+            for name in LOG_COLUMNS
+            if name not in {"id", "field", "subject_dept_id"}
+        ),
+    )
+    occupied = (
+        sa.select(ARCHIVE.c.id)
+        .select_from(ARCHIVE.join(LOG, ARCHIVE.c.id == LOG.c.id))
+        .where(~legacy_access)
+    )
     if (log_id := bind.scalar(occupied.limit(1))) is not None:
         raise RuntimeError(
             f"文件权限日志编号 {log_id} 已被占用，原日志与留存记录均保留。请核对冲突编号后重试。"
@@ -107,7 +131,7 @@ def validate_archive(bind: Connection) -> None:
                     ),
                 ),
                 sa.and_(
-                    ARCHIVE.c.field.like("personal:%"),
+                    ARCHIVE.c.field.like(PERSONAL_FIELD),
                     sa.or_(
                         USER.c.id.is_(None),
                         sa.and_(
@@ -133,7 +157,14 @@ def upgrade() -> None:
         batch.create_foreign_key(DEPARTMENT_FK, "sys_dept", ["subject_dept_id"], ["id"])
     if archived:
         source = sa.select(*(ARCHIVE.c[name] for name in LOG_COLUMNS))
-        bind.execute(LOG.insert().from_select(LOG_COLUMNS, source))
+        archived_field = sa.select(ARCHIVE.c.field).where(ARCHIVE.c.id == LOG.c.id)
+        bind.execute(
+            LOG.update()
+            .where(LOG.c.id.in_(sa.select(ARCHIVE.c.id)))
+            .values(field=archived_field.scalar_subquery())
+        )
+        existing = sa.select(LOG.c.id).where(LOG.c.id == ARCHIVE.c.id).exists()
+        bind.execute(LOG.insert().from_select(LOG_COLUMNS, source.where(~existing)))
         restored = sa.select(LOG).where(LOG.c.id.in_(sa.select(ARCHIVE.c.id)))
         if bind.scalar(sa.select(source.except_(restored).exists())):
             raise RuntimeError("文件权限日志恢复核对失败，留存记录仍可用于重试。")
@@ -155,4 +186,5 @@ def downgrade() -> None:
         batch.drop_constraint(DEPARTMENT_FK, type_="foreignkey")
         batch.drop_column("subject_dept_id")
     if has_history:
+        bind.execute(LOG.update().where(has_legacy_access(LOG)).values(field="access"))
         bind.execute(LOG.delete().where(NEW_EVENTS))

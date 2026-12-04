@@ -181,9 +181,13 @@ def test_ac09_history_roundtrips_without_reusing_ids(
             assert db.execute(sa.text("SELECT * FROM ontology_mapping_version")).all() == mappings
             visible = history(db)
             assert visible == [
-                {name: value for name, value in row.items() if name != "subject_dept_id"}
+                {
+                    name: "access" if name == "field" and row["id"] in archived else value
+                    for name, value in row.items()
+                    if name != "subject_dept_id"
+                }
                 for row in expected
-                if row["id"] not in archived
+                if row["id"] not in archived or row["field"] == "personal:READ:DISCOVER"
             ]
             newer = add_legacy_events(db, TIME + timedelta(minutes=turn))
             written = [
@@ -213,14 +217,16 @@ def test_ac09_fresh_database_roundtrip_keeps_empty_history(history_db: Engine) -
         assert revisions(db) == {"0008"}
 
 
-@pytest.mark.parametrize("problem", ["编号", "部门工作空间", "个人工作空间"])
+@pytest.mark.parametrize("problem", ["编号", "部门工作空间", "个人工作空间", "实际权限冲突"])
 def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, problem: str) -> None:
     with history_db.begin() as db:
         migrate(db, "head")
         seed_document(db)
         add_legacy_events(db, TIME)
         archived = (
-            add_personal_events(db) if problem == "个人工作空间" else add_department_events(db)
+            add_personal_events(db)
+            if problem in {"个人工作空间", "实际权限冲突"}
+            else add_department_events(db)
         )
         original = history(db)
         migrate(db, "0006", downgrade=True)
@@ -233,6 +239,11 @@ def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, proble
                     VALUES (:id, 1, 1, 'download', 'BLOCK', 'ALLOW', :time)
                 """),
                 {"id": min(archived), "time": TIME + timedelta(minutes=1)},
+            )
+        elif problem == "实际权限冲突":
+            db.execute(
+                sa.text("UPDATE kb_permission_log SET old_access = 'DENY' WHERE id = :id"),
+                {"id": max(archived)},
             )
         else:
             db.execute(
@@ -247,7 +258,9 @@ def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, proble
         visible = history(db)
 
     with (
-        pytest.raises(RuntimeError, match="编号" if problem == "编号" else "工作空间"),
+        pytest.raises(
+            RuntimeError, match="编号" if problem in {"编号", "实际权限冲突"} else "工作空间"
+        ),
         history_db.begin() as db,
     ):
         migrate(db, "head")
@@ -259,6 +272,11 @@ def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, proble
         if problem == "编号":
             db.execute(
                 sa.text("DELETE FROM kb_permission_log WHERE id = :id"), {"id": min(archived)}
+            )
+        elif problem == "实际权限冲突":
+            db.execute(
+                sa.text("UPDATE kb_permission_log SET old_access = 'READ' WHERE id = :id"),
+                {"id": max(archived)},
             )
         elif problem == "个人工作空间":
             db.execute(sa.text("UPDATE sys_user SET workspace_id = 1 WHERE id = 2"))

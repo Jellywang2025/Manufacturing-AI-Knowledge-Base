@@ -47,7 +47,15 @@ from app.modules.knowledge.schemas import (
     UploadInput,
     UserGrantInput,
 )
-from app.modules.system.models import Department, User, as_utc, utc_now
+from app.modules.system.models import (
+    Department,
+    Role,
+    RolePermission,
+    User,
+    UserRole,
+    as_utc,
+    utc_now,
+)
 from app.modules.system.service import audit
 
 NAMESPACE = "enterprise-docs"
@@ -374,13 +382,24 @@ def member_access(
     if user_ids is not None and not user_ids:
         return {}
     access = document_access(User.id, User.dept_id)
+    can_read = (
+        select(RolePermission.role_id)
+        .join(Role, Role.id == RolePermission.role_id)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(
+            Role.workspace_id == Space.workspace_id,
+            UserRole.user_id == User.id,
+            RolePermission.permission_code == READ,
+        )
+        .exists()
+    )
     query = (
         select(Document.id, User.id, access)
         .select_from(Document)
         .join(Space, Space.id == Document.space_id)
         .join(SpaceMember, SpaceMember.space_id == Space.id)
         .join(User, (User.id == SpaceMember.user_id) & (User.workspace_id == Space.workspace_id))
-        .where(Space.id == space_id)
+        .where(Space.id == space_id, can_read)
     )
     if document_id is not None:
         query = query.where(Document.id == document_id)

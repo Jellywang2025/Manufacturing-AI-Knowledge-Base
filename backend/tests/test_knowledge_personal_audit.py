@@ -145,3 +145,21 @@ def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(librar
         event.remove(Session, "before_commit", fail_commit)
     assert users.client.get(acl_url, headers=users.admin).json() == old
     assert permission_logs(users, document_id) == []
+
+
+def test_ac09_without_read_operation_only_personal_configuration_changes(library: Library) -> None:
+    users = library_users(library)
+    document_id = upload(users, "USER", user_grants=[user_access(users.no_operation)])
+    assert_unavailable(users, users.no_operation, document_id)
+
+    response = users.client.put(
+        document_url(document_id, "acl"),
+        headers=users.admin,
+        json={"scope_type": "USER", "user_grants": [user_access(users.no_operation, "DISCOVER")]},
+    )
+    assert_status(response, 204)
+    assert_unavailable(users, users.no_operation, document_id)
+    [entry] = permission_logs(users, document_id)
+    assert (entry["field"], entry["subject_user_id"]) == ("personal", users.no_operation.id)
+    assert (entry["old_personal_access"], entry["new_personal_access"]) == ("READ", "DISCOVER")
+    assert (entry["old_access"], entry["new_access"]) == (None, None)
