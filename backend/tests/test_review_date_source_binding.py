@@ -290,6 +290,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期：2031年4月19日，待甲方核实。",
         "实际到货日期：2031年4月19日，该日期尚待甲方核实。",
+        "实际到货日期：2031年4月19日，该日期仍待定。",
         "实际到货日期：2031年4月19日，待定。",
         "实际到货日期：2031年4月19日，是否属实？",
         "实际到货日期：2031年4月19日，对吗？",
@@ -610,6 +611,45 @@ def test_deadline_reread_can_recover_a_date_missing_from_the_known_line(
     )
     assert reread == [3]
     assert formal(case)["completion_deadline"]["value"] == "2031-05-07"
+
+
+def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class ArrivalPage:
+        def __init__(self, text: str, right: float) -> None:
+            self.arrival = {**line(text, 60, 660), "bbox": [0.10, 0.82, right, 0.86]}
+
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, self.arrival] if page_no == 2 else lines
+
+    app.state.ocr_provider = ArrivalPage("实际到货日期为2031年4月20日。", 0.51)
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    source = {"page_no": 2, "bbox": [0.31, 0.82, 0.50, 0.86], "text": "2031年4月20日"}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-20"}
+    assert_status(decide(case, [{**change, "source": source}]), 204)
+    old = formal(case)["actual_arrival_date"]
+
+    app.state.ocr_provider = ArrivalPage(
+        "实际到货日期为2031年4月19日，付款日期为2031年4月20日。", 0.90
+    )
+    recognize(case, force=True)
+    assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+    logs = case.get("calibration-logs")
+    assert_status(decide(case, [change]), 422)
+    assert_status(decide(case, [{**change, "source": source}]), 422)
+    assert "actual_arrival_date" not in formal(case)
+    assert case.get("calibration-logs") == logs
+    reference = case.get(f"formal-evidence/{old['id']}")
+    assert isinstance(reference, dict)
+    assert reference["value"] == old["value"]
+    assert reference["evidence"] == old["evidence"]
 
 
 def test_date_correction_without_new_box_uses_existing_field_origin(

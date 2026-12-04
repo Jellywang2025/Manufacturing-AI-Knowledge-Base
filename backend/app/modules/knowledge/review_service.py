@@ -513,7 +513,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if len(parts) > 1 and (
         parts[1] in {"?", "？"}
         or re.match(
-            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|待定|是否(?:属实|正确|准确)"
+            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:尚|仍|有)?待定|是否(?:属实|正确|准确)"
             r"|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)|(?:尚|仍|有)?待[^,.，。;；!?！？]{0,12}"
             r"(?:确认|核实|核验|核对))",
             parts[2],
@@ -628,8 +628,17 @@ def date_source(
     return sources
 
 
-def saved_date_source(current: Fact, selection: SourceAnchor, expected: str) -> list[SourceLine]:
-    # 原件内容固定。复用已留存的同页机器原行，人工框及转录本身不构成此处的证据。
+def saved_date_source(
+    current: Fact, selection: SourceAnchor, expected: str, page: RecognitionPage
+) -> list[SourceLine]:
+    # 现有机读行在选区确有日期时，留存的旧机读行不能推翻本次归属判定。
+    left, _, right, _ = selection.bbox
+    if any(
+        DATE_SPAN.search(normalized(line.text)) and covers_field_box(selection, [line], left, right)
+        for line in page.lines
+    ):
+        return []
+    # 当前区域漏读时，复用已留存的同页机器原行。人工框及转录本身不构成证据。
     original = [
         line for line in current.context if line.page_no == selection.page_no and not line.manual
     ]
@@ -683,14 +692,17 @@ def apply_decisions(
                     deferred = False
                     raw_page = pages.get(selection.page_no)
                     if raw_page is not None:
+                        original_page = RecognitionPage.model_validate(raw_page)
                         machine_lines = date_source(
                             current.field,
                             selection,
-                            RecognitionPage.model_validate(raw_page),
+                            original_page,
                             approved=updated.value,
                         )
                         if not machine_lines:
-                            machine_lines = saved_date_source(current, selection, updated.value)
+                            machine_lines = saved_date_source(
+                                current, selection, updated.value, original_page
+                            )
                     if not machine_lines and decision.action == "CORRECT" and decision.source:
                         if checked_pages is None:
                             needed_pages.add(selection.page_no)
