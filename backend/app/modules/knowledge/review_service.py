@@ -510,9 +510,20 @@ def states_date_status(field: str, text: str) -> bool:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     return (
         re.search(
-            rf"(?:{label}|(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期)"
-            rf"[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
+            rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
             re.sub(r"\s+", "", text),
+        )
+        is not None
+    )
+
+
+def date_reference_is_void(text: str, token: re.Match[str]) -> bool:
+    next_date = DATE_SPAN.search(text, token.end())
+    until = next_date.start() if next_date else len(text)
+    return (
+        re.search(
+            rf"(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期.{{0,12}}(?:{DATE_VOID.pattern})",
+            text[token.end() : until],
         )
         is not None
     )
@@ -579,29 +590,26 @@ def date_classification_line(line: SourceLine) -> SourceLine:
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if (
-        not dates
-        or states_date_status(field, text)
-        or re.search(
-            rf"(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期.{{0,12}}(?:{DATE_VOID.pattern})",
-            text,
-        )
-    ):
+    if not dates or states_date_status(field, text):
         return None
     if len(dates) > 1 and re.search(
-        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
+        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})",
+        text,
     ):
         return None
     if field == "actual_arrival_date":
         matches = [
             token
             for token in dates
-            if records_actual_arrival(text[: token.start()], text[token.end() :])
+            if not date_reference_is_void(text, token)
+            and records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
     clean = [date_classification_line(line) for line in sources]
     matches = []
     for token in dates:
+        if date_reference_is_void(text, token):
+            continue
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
@@ -674,12 +682,17 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
     x1, y1, x2, y2 = selection.bbox
     for original in page.lines:
         left, top, right, bottom = original.bbox
-        if (
-            states_date_status(field, original.text)
-            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
-            and (0 <= x1 - right <= 0.04 or 0 <= left - x2 <= 0.04 or left < x2 and right > x1)
-        ):
-            return True
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
+            continue
+        if 0 <= x1 - right <= 0.04 or 0 <= left - x2 <= 0.04 or left < x2 and right > x1:
+            if states_date_status(field, original.text):
+                return True
+            text = normalized(original.text)
+            for token in DATE_SPAN.finditer(text):
+                if date_reference_is_void(text, token):
+                    span = date_x_span(original, text, *token.span())
+                    if span and covers_field_box(selection, [original], *span):
+                        return True
     return False
 
 

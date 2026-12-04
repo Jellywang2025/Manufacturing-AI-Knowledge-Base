@@ -404,6 +404,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "付款日期为2031年4月20日；前述日期作废。乙方应于2031年4月18日交货。",
+            "delivery_date",
+            "2031-04-18",
+            204,
+        ),
+        (
             "约定交货日期：2031年4月18日；2031年5月7日前供货完毕；上述两个日期均待双方确认。",
             "completion_deadline",
             "2031-05-07",
