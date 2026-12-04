@@ -486,9 +486,9 @@ def records_actual_arrival(before: str, after: str) -> bool:
     ):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
-    boundary = r"[,.，。;；!?！？]|\s{2,}"
-    before = re.sub(r"\s+", "", re.split(boundary, before)[-1])
-    after = re.sub(r"\s+", "", re.split(boundary, after, maxsplit=1)[0])
+    boundary = rf"[,.，。;；!?！？]|\s{{2,}}(?={OTHER_DATE.pattern})"
+    before = re.sub(r"\s+", "", re.split(boundary, before.rstrip())[-1])
+    after = re.sub(r"\s+", "", re.split(boundary, after.lstrip(), maxsplit=1)[0])
     clause = before + after
     if DATE_SPAN.search(clause):
         return False

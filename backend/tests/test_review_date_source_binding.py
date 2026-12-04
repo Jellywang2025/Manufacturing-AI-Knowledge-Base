@@ -216,6 +216,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
     "actual",
     [
         "实际到货日期为2031年4月19日。",
+        "实际到货日期为  2031年4月19日。",
         "乙方已于2031年4月19日到货。",
         "实际到货日期为2031年4月19日，是否可以付款？",
     ],
