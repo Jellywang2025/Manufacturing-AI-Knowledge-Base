@@ -18,10 +18,15 @@ from app.modules.knowledge.permissions import (
 )
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
+    DATE,
     DATE_FIELDS,
+    CandidateLine,
     Fact,
+    commercial_fact,
     correction_value,
+    normalized,
     numeric_field,
+    page_lines,
     recalculated,
     selected_source_value,
 )
@@ -31,7 +36,12 @@ from app.modules.knowledge.review_models import (
     RecognitionJob,
     ReviewFact,
 )
-from app.modules.knowledge.review_types import ReviewDecision, SourceLine
+from app.modules.knowledge.review_types import (
+    RecognitionPage,
+    ReviewDecision,
+    SourceAnchor,
+    SourceLine,
+)
 from app.modules.system.models import User, as_utc
 
 
@@ -330,6 +340,68 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 
+def covers_field_box(selection: SourceAnchor, lines: list[SourceLine]) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    left = min(line.bbox[0] for line in lines)
+    right = max(line.bbox[2] for line in lines)
+    value_left, top, value_right, bottom = lines[-1].bbox
+    # 框选可只包住金额，也可带少量边距。标签和数值分框时，须选中数值格。
+    return (
+        2 * (min(x2, right) - max(x1, left)) > x2 - x1
+        and 2 * (min(y2, bottom) - max(y1, top)) > max(y2 - y1, bottom - top)
+        and 2 * (min(x2, value_right) - max(x1, value_left))
+        > min(x2 - x1, value_right - value_left)
+    )
+
+
+def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
+    left, top, right, bottom = label.bbox
+    # 章印可把标签和数值拆成两段，也可能抹掉分隔符。只取同一行紧随标签的数值段。
+    neighbor = min(
+        (
+            line
+            for line in original
+            if 0 <= line.bbox[0] - right <= right - left
+            and 2 * (min(bottom, line.bbox[3]) - max(top, line.bbox[1]))
+            > max(bottom - top, line.bbox[3] - line.bbox[1])
+        ),
+        key=lambda line: line.bbox[0],
+        default=None,
+    )
+    if neighbor is not None and selected_source_value(field, neighbor) is not None:
+        return neighbor
+    return None
+
+
+def numeric_source(
+    field: str, selection: SourceAnchor, pages: dict[int, dict[str, Any]]
+) -> list[SourceLine]:
+    page = pages.get(selection.page_no)
+    matches = []
+    if page is not None:
+        original = RecognitionPage.model_validate(page)
+        for line in page_lines(original):
+            fact = commercial_fact(line)
+            if fact is None or fact.field != field or fact.dependencies or DATE.search(line.text):
+                continue
+            sources = line.sources
+            if len(sources) > 1:
+                value_line = sources[-1]
+                if commercial_fact(CandidateLine(normalized(value_line.text), [value_line])):
+                    # 相邻的另一个有名字段不能当成标签后面的数值格。
+                    continue
+            elif line.text.rstrip(":= ").strip() == fact.label:
+                value_line = separated_value(field, sources[0], original.lines)
+                if value_line is None:
+                    continue
+                sources = [*sources, value_line]
+            if covers_field_box(selection, sources):
+                matches.append(sources)
+    if len(matches) != 1:
+        raise ValueError("所选区域无法对应此字段，请核对原件后重新框选")
+    return matches[0]
+
+
 def apply_decisions(
     db: Session, context: PermissionContext, document_id: int, decisions: list[ReviewDecision]
 ) -> None:
@@ -340,7 +412,7 @@ def apply_decisions(
     changed = set()
     updates: dict[str, tuple[Fact, Fact]] = {}
     job = db.get(RecognitionJob, document.id)
-    pages = {entry["page_no"] for entry in job.pages} if job else set()
+    pages = {entry["page_no"]: entry for entry in job.pages} if job else {}
     actor = service.actor_id(context)
     for decision in decisions:
         row = by_id.get(decision.item_id)
@@ -355,6 +427,18 @@ def apply_decisions(
             if decision.source is not None and decision.source.page_no not in pages:
                 raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
+            if (
+                updated.value is not None
+                and numeric_field(current.field)
+                and not current.dependencies
+            ):
+                machine_lines = numeric_source(current.field, updated.evidence[-1], pages)
+                if decision.action == "CORRECT" and decision.source is not None:
+                    context_lines = [*updated.context]
+                    context_lines.extend(
+                        line for line in machine_lines if line not in context_lines
+                    )
+                    updated = updated.model_copy(update={"context": context_lines})
         except ValueError as error:
             raise HTTPException(422, str(error), headers=service.NO_STORE) from None
         updates[row.field] = current, updated
