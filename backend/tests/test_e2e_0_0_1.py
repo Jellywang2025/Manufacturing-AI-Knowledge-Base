@@ -435,6 +435,7 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
     docker_cli = shutil.which("docker")
     assert docker_cli, "已启用 Compose 回归测试，请确保 Docker CLI 可用"
     postgres = os.environ.get("MAKB_TEST_COMPOSE_POSTGRES_IMAGE", "postgres:15-alpine")
+    startup_timeout_seconds = 30
     scripts = tmp_path / "deploy" / "scripts"
     shutil.copytree(DEPLOY_DIR / "scripts", scripts)
     env_file = tmp_path / "fixture.env"
@@ -479,8 +480,13 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
                 },
                 "volumes": ["pg_data:/var/lib/postgresql/data"],
                 "healthcheck": {
-                    "test": ["CMD", "pg_isready", "-U", "fixture", "-d", "restore_fixture"],
-                    "interval": "1s", "timeout": "2s", "retries": 15,
+                    # 初始化临时实例只监听 Unix 套接字，最终实例才接受 TCP 连接。
+                    "test": [
+                        "CMD", "pg_isready", "-h", "127.0.0.1",
+                        "-U", "fixture", "-d", "restore_fixture",
+                    ],
+                    # 每秒探测一次，允许数据库完成现有启动限时内的初始化。
+                    "interval": "1s", "timeout": "2s", "retries": startup_timeout_seconds,
                 },
             },
         },
@@ -523,7 +529,9 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
         return json.loads(docker("exec", "-T", service, "python", "-c", script))
 
     try:
-        docker("up", "-d", "--pull", "never", "--wait", "--wait-timeout", "30")
+        docker(
+            "up", "-d", "--pull", "never", "--wait", "--wait-timeout", str(startup_timeout_seconds),
+        )
         sql("CREATE TABLE version (value text); INSERT INTO version VALUES ('A')")
         write_volume("app", "duckdb/version", "A")
         write_volume("minio", "fde-archive/1/proof", "A")
