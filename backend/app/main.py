@@ -7,7 +7,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings
@@ -70,7 +70,7 @@ def create_app(
                 try:
                     if await run_in_threadpool(run_one, _application, engine, factory):
                         continue
-                except SQLAlchemyError as error:
+                except Exception as error:  # noqa: BLE001 - 后台任务失败不应结束资料库服务
                     getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
                 try:
                     await wait_for(shutdown.wait(), timeout=0.4)
