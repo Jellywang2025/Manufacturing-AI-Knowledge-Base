@@ -212,7 +212,14 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
     assert reference["replacement"] == current
 
 
-@pytest.mark.parametrize("actual", ["实际到货日期为2031年4月19日。", "乙方已于2031年4月19日到货。"])
+@pytest.mark.parametrize(
+    "actual",
+    [
+        "实际到货日期为2031年4月19日。",
+        "乙方已于2031年4月19日到货。",
+        "实际到货日期为2031年4月19日，是否可以付款？",
+    ],
+)
 def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual: str) -> None:
     case = review_case
     app = case.client.app
@@ -271,6 +278,9 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方定于2031年4月19日实际到货。",
         "乙方是否已于2031年4月19日到货？",
         "如乙方已于2031年4月19日到货，请安排卸货。",
+        "备注：如乙方已于2031年4月19日到货，请安排卸货。",
+        "乙方已于2031年4月19日到货吗。",
+        "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期为2031年4月19日或2031年4月20日。",
     ],
 )
@@ -307,13 +317,14 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     assert "actual_arrival_date" not in formal(case)
 
 
+@pytest.mark.parametrize("gap", ["，", "    "])
 def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
-    review_case: ReviewCase,
+    review_case: ReviewCase, gap: str
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    both = line("付款日期为2031年4月20日，实际到货日期为2031年4月19日。", 48, 660)
+    both = line(f"付款日期为2031年4月20日{gap}实际到货日期为2031年4月19日。", 48, 660)
 
     class WithTwoDates:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):

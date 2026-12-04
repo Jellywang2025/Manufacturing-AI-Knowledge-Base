@@ -481,13 +481,14 @@ def observed_date(token: re.Match[str]) -> str | None:
 
 def records_actual_arrival(before: str, after: str) -> bool:
     sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
-    if re.match(r"如(?!实)|假如|若|倘|一旦|只有|只要", sentence) or re.match(
-        r"[^.。;；!?！？]*[?？]", after
+    if re.search(r"(?:^|[:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要)", sentence) or re.match(
+        r"[^,.，。;；!?！？]*[?？]", after
     ):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
-    before = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", before)[-1])
-    after = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0])
+    boundary = r"[,.，。;；!?！？]|\s{2,}"
+    before = re.sub(r"\s+", "", re.split(boundary, before)[-1])
+    after = re.sub(r"\s+", "", re.split(boundary, after, maxsplit=1)[0])
     clause = before + after
     if DATE_SPAN.search(clause):
         return False
@@ -495,6 +496,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
         item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
     ) or re.search(
         r"待确认|待定|未确定|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
+        r"|待.{0,12}(?:确认|核实|核验|核对)|[吗么]$"
         r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
         r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
