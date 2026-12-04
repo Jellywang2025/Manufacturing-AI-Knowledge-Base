@@ -113,10 +113,11 @@ CONTRACT_REMEDY = re.compile(
 PAYMENT_TITLE = re.compile(r"(?:付款|支付|结算)[\u3400-\u9fff]{0,14}\s*:?$")
 CONTINUES_SENTENCE = re.compile(
     r"否则|但是|但|如|若|除非|且|并"
-    r"|(?:前述|上述|上列|以上|该|本)(?:交期|交货|交付|供货|到货|期限|义务|批次|条|款|项)"
+    r"|(?:前述|上述|上列|以上|该|本)(?:交期|交货|交付|供货|到货|期限|义务|批次|条|款|项(?!目))"
 )
 UNCERTAIN_TARGET = re.compile(
-    r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任[一选]|并将|另行|移交|机动采购|零散采购"
+    r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任[一选意]|并将|另行|移交|机动采购|零散采购"
+    r"|由.{1,12}(?:确定|指定|选择|挑选)"
 )
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
@@ -483,10 +484,16 @@ def delivery_section_heading(text: str) -> bool:
     )
 
 
-def preceding_clause_limits_delivery(line: CandidateLine, section: SourceLine | None) -> bool:
+def preceding_clause_limits_delivery(
+    line: CandidateLine, current: CandidateLine, section: SourceLine | None
+) -> bool:
     if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
         return True
     if line.sources[0] is section:
+        return False
+    prior_item = ITEM_START.match(line.text)
+    current_item = ITEM_START.match(current.text)
+    if prior_item and current_item and prior_item[0].strip() != current_item[0].strip():
         return False
     # 紧邻且未被标题隔开的前文只有在原行已能独立取值时才可放下。
     independent = commercial_fact(line) or delivery_fact(line, None)
@@ -735,7 +742,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                         CONDITION_LEAD.search(prior.text)
                         or (
                             index < paragraph_end
-                            and preceding_clause_limits_delivery(prior, section)
+                            and preceding_clause_limits_delivery(prior, line, section)
                         )
                     )
                 ):

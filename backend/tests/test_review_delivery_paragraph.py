@@ -254,6 +254,12 @@ def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> No
         ),
         ("同时，乙方实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
         (
+            "本项目叉车分批交货，第一批为10台。",
+            "delivery_batches",
+            "本项目叉车分批交货,第一批为10台。",
+            "READY",
+        ),
+        (
             "同时，叉车分批交货，第一批为10台。",
             "delivery_batches",
             "同时,叉车分批交货,第一批为10台。",
@@ -346,6 +352,7 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section(new_head
         ("subject", "前两批过滤装置"),
         ("subject", "待选定的过滤装置"),
         ("subject", "由买方任选一台过滤装置"),
+        ("subject", "由买方任意挑选的一台过滤装置"),
     ],
 )
 def test_ac05_specific_restrictions_prevent_unqualified_publication(
@@ -368,6 +375,16 @@ def test_ac05_specific_restrictions_prevent_unqualified_publication(
         "completion_deadline",
         "PENDING",
         None,
+    )
+
+
+def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -> None:
+    lines = source_lines("3、叉车保修期为三年。", "4、" + DEADLINE, RATE, LOCATION, REQUIREMENT)
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence) == (
+        "2041-12-07",
+        "READY",
+        lines[1:],
     )
 
 
