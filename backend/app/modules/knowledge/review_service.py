@@ -612,12 +612,16 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         ]
         return matches[0] if len(matches) == 1 else None
     clean = [date_classification_line(line) for line in sources]
+    other_status = re.search(
+        rf"(?:付款|支付|结算|发票|验收)[^,，;；。]{{0,12}}(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})",
+        text,
+    )
     matches = []
     for token in dates:
         if date_reference_requires_review(text, token):
             continue
         before, after = text[: token.start()], text[token.end() :]
-        if len(dates) > 1:
+        if len(dates) > 1 or other_status:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
             before = re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
             parts = re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)
