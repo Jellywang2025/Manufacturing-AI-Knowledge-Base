@@ -571,7 +571,14 @@ def delivery_paragraph(
         ):
             independent = delivery_fact(line, None)
             if restriction and named_delivery_goods(line.text):
-                break
+                accumulated = normalized("".join(source.text.strip() for source in sources))
+                current_opening = OBLIGATION_START.match(accumulated)
+                if current_opening:
+                    current_scope = DELIVERY_SCOPE.match(accumulated, current_opening.end())
+                    if current_scope and not limits_scoped_goods(
+                        line, current_scope["goods"].strip()
+                    ):
+                        break
             if (
                 independent
                 and independent.field in {"delivery_batches", "actual_arrival_date"}
