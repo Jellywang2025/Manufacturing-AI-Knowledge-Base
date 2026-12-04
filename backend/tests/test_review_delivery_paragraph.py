@@ -441,6 +441,7 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("after", "5、经双方书面确认，第4项交期顺延三十日。"),
         ("after", "5、第3项和第4项交期均顺延三十日。"),
         ("after", "5、第3项约定的首期款未到账时，第4项交期顺延三十日。"),
+        ("after", "5、第3项约定的首期款到账后第4项交期顺延三十日。"),
         ("after", "5、交货前提：甲方已付清首期款。"),
         ("after", "5、第4项交货须在甲方付清首期款后执行。"),
         ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
@@ -557,6 +558,9 @@ def test_ac05_borrowed_date_changes_the_named_goods_deadline(prefix: str) -> Non
         "5、第3项交期顺延三十日，第4项付款安排维持原约定。",
         "5、第3项叉车交期按第4项付款条款所列日期顺延三十日。",
         "5、叉车交货前提：甲方已付清叉车首期款。",
+        "5、叉车交货前提：甲方已付清过滤装置首期款。",
+        "5、甲乙双方同意将第3项交期顺延三十日。",
+        "第六章 交货期限变更",
     ],
 )
 def test_ac05_other_item_using_current_clause_as_reference_keeps_deadline(restriction: str) -> None:
@@ -593,15 +597,16 @@ def test_ac05_relative_next_limit_does_not_skip_the_intervening_item(intervening
     )
 
 
-def test_ac05_following_item_refers_forward_to_a_different_obligation() -> None:
-    lines = source_lines(
-        "4、" + DEADLINE,
-        RATE,
-        LOCATION,
-        REQUIREMENT,
-        "5、如遇不可抗力，下款期限顺延三十日。",
-        "6、叉车应交货。",
-    )
+@pytest.mark.parametrize(
+    "tail",
+    [
+        ("5、如遇不可抗力，下款期限顺延三十日。", "6、叉车应交货。"),
+        ("5、甲方未付清首期款，乙方不得开始下款交货。", "6、叉车应交货。"),
+        ("第五条 叉车的交货期限由双方另行约定。", "第六条 如遇不可抗力，上款期限顺延三十日。"),
+    ],
+)
+def test_ac05_relative_limit_respects_the_actual_adjacent_item(tail: tuple[str, str]) -> None:
+    lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, *tail)
     [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
     assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
         "2041-12-07",
@@ -632,6 +637,33 @@ def test_ac05_restriction_keeps_an_independent_quantity_box_available() -> None:
     assert (deadline.value, deadline.status, deadline.evidence) == (None, "PENDING", lines)
     assert deadline.context == [restriction]
     assert (count.value, count.status, count.evidence) == ("10", "READY", [quantity])
+
+
+@pytest.mark.parametrize("quantity_text", ["过滤装置数量：10台。", "过滤装置数量：10台以上。"])
+def test_ac05_quantity_box_is_the_condition_introduced_by_preceding_box(quantity_text: str) -> None:
+    lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT)
+    top = lines[-1].bbox[1] + 0.025
+    restriction = SourceLine(
+        page_no=2,
+        text="5、第4项交货前提：",
+        bbox=(0.1, top, 0.49, top + 0.018),
+        confidence=0.999,
+    )
+    quantity = SourceLine(
+        page_no=2,
+        text=quantity_text,
+        bbox=(0.5, top, 0.84, top + 0.018),
+        confidence=0.999,
+    )
+    [deadline] = extract(
+        [RecognitionPage(page_no=2, source="ELECTRONIC", lines=[*lines, restriction, quantity])]
+    )
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        None,
+        "PENDING",
+        lines,
+        [restriction, quantity],
+    )
 
 
 @pytest.mark.parametrize(

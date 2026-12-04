@@ -136,8 +136,12 @@ DIRECT_DELIVERY_LIMIT = (
 DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
 DELIVERY_ARTICLE_PREFIX = re.compile(r"^第[\d零一二三四五六七八九十百]{1,5}条\s*")
 DELIVERY_ITEM_SUBJECT = re.compile(
+    rf"(?:(?:甲乙)?双方(?:同意|确认|决定|约定|协商一致)\s*)?(?:将\s*)?"
     rf"(?:上述|前述)?{DELIVERY_ITEM_REFERENCE.pattern}"
     rf"(?:(?:、|和|与|及){DELIVERY_ITEM_REFERENCE.pattern})*"
+)
+DELIVERY_CLAUSE_BOUNDARY = re.compile(
+    r"[,，。;；]|(?<=[后时])(?=(?:上述|前述)?第[\d零一二三四五六七八九十]+[项款])"
 )
 PREVIOUS_ITEM_REFERENCE = re.compile(r"上(?:一)?[条项款]")
 NEXT_ITEM_REFERENCE = re.compile(r"下(?:一)?[条项款]")
@@ -555,7 +559,9 @@ def limits_scoped_goods(
     # 按限制所在的分句核对主语，借用另一项的日期并不改变本句约束的货物。
     text = DELIVERY_ARTICLE_PREFIX.sub("", heading_text(line.text), count=1)
     clauses = [
-        clause.strip() for clause in re.split(r"[,，。;；]", text) if restricts_delivery(clause)
+        clause.strip()
+        for clause in DELIVERY_CLAUSE_BOUNDARY.split(text)
+        if restricts_delivery(clause)
     ]
     return any(
         limits_delivery_subject(clause, current.text, goods, other_ref)
@@ -578,11 +584,14 @@ def limits_delivery_subject(
     subject = named_delivery_goods(text)
     if subject:
         return (
-            goods in text
+            goods in subject
             or subject in goods
             or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", text) is not None
         )
-    return other_ref.match(text) is None
+    return not (
+        other_ref.match(text)
+        or re.search(rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*{other_ref.pattern}", text)
+    )
 
 
 def preceding_clause_limits_delivery(
@@ -604,6 +613,9 @@ def preceding_clause_limits_delivery(
 
 def delivery_limit_sources(line: CandidateLine) -> list[SourceLine]:
     if len(line.sources) == 1:
+        return line.sources
+    tail = re.split(r"[。！？;；]", normalized(line.sources[0].text))[-1]
+    if EXPLICIT_PREREQUISITE.search(tail):
         return line.sources
     # 邻接框可能包含独立的量价字段，只引用组成当前限制的原框。
     return [
@@ -725,10 +737,22 @@ def delivery_paragraph(
         while following_index < len(lines):
             following = lines[following_index]
             following_index += 1
-            if not adjacent_clause_lines(previous, following.sources[0]) or (
-                delivery_section_heading(following.text) and not restricts_delivery(following.text)
-            ):
+            if not adjacent_clause_lines(previous, following.sources[0]):
                 break
+            article = DELIVERY_ARTICLE_PREFIX.match(following.text)
+            if delivery_section_heading(following.text):
+                if not article:
+                    break
+                text = following.text[article.end() :]
+                if not (
+                    restricts_delivery(text)
+                    and (
+                        named_delivery_goods(text)
+                        or DELIVERY_ITEM_REFERENCE.search(text)
+                        or OTHER_ITEM_REFERENCE.search(text)
+                    )
+                ):
+                    break
             if following_index < len(lines) and DELIVERY_LIMIT_LEAD.fullmatch(
                 heading_text(following.text)
             ):
@@ -746,7 +770,7 @@ def delivery_paragraph(
             if limits_scoped_goods(following, first, goods, other_ref):
                 reason = reason or "后续条款限制了本段的交货期限，需核对"
                 context.extend(delivery_limit_sources(following))
-                if ITEM_START.match(following.text):
+                if article or ITEM_START.match(following.text):
                     previous_is_other_item = False
             else:
                 independent = delivery_fact(following, None)
@@ -754,7 +778,7 @@ def delivery_paragraph(
                 if independent is None and not restriction and commercial_fact(following) is None:
                     break
                 previous_is_other_item = previous_is_other_item or bool(
-                    ITEM_START.match(following.text) and (independent or restriction)
+                    (article or ITEM_START.match(following.text)) and (independent or restriction)
                 )
             previous = following.sources[-1]
     return (
