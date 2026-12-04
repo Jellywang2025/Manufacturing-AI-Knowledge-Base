@@ -507,7 +507,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
     boundary = (
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
         r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
-        r"|(?:甲方|乙方|供方|需方|买方|卖方|收货方|供货方|承运方)?(?:已(?:经)?|实际)(?:于|在))"
+        r"|(?:(?:甲|乙|供|需|买|卖|收货|供货|承运)\s*方)?(?:已(?:经)?|实际)(?:于|在))"
     )
     before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
     if DATE_SPAN.search(before):
@@ -518,7 +518,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if len(parts) > 1 and (
         parts[1] in {"?", "？"}
         or re.match(
-            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
+            r"\s*(?:但|惟|然而)?\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
             rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern}))",
             parts[2],
         )
@@ -551,7 +551,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if not dates:
+    if not dates or re.search(r"作废|废止|取消|不再适用", text):
         return None
     if len(dates) > 1 and re.search(
         rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
@@ -663,11 +663,16 @@ def saved_date_source(
     x1, y1, x2, y2 = selection.bbox
     for line in page.lines:
         left, top, right, bottom = line.bbox
-        if 2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left) and 2 * (
-            min(y2, bottom) - max(y1, top)
-        ) > max(y2 - y1, bottom - top):
-            text = normalized(line.text)
-            if DATE_SPAN.search(text) or DATE_UNCERTAIN.search(text):
+        if 2 * (min(y2, bottom) - max(y1, top)) <= max(y2 - y1, bottom - top):
+            continue
+        text = normalized(line.text)
+        if DATE_UNCERTAIN.search(text) and 2 * (min(x2, right) - max(x1, left)) > min(
+            x2 - x1, right - left
+        ):
+            return []
+        for token in DATE_SPAN.finditer(text):
+            span = date_x_span(line, text, *token.span())
+            if span and 2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0]):
                 return []
     # 当前区域漏读时，复用已留存的同页机器原行。人工框及转录本身不构成证据。
     original = [
