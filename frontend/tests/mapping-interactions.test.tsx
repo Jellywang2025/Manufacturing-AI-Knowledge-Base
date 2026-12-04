@@ -211,3 +211,57 @@ test('另一个对象的缺列不屏蔽标准线实际来源已有的列', async
   expect(dialog.getByLabelText('适用路径')).toHaveValue('make_to_order');
   expect(dialog.getByRole('option', { name: '所有记录' })).toBeDisabled();
 });
+
+function sharedProductionTable(currentOrderColumn: string, saved: Join[] = []): Draft {
+  const work = initial.bindings[0];
+  return {
+    ...initial, joins: saved,
+    bindings: [
+      { ...work, source: { table_name: 'raw_work', batch_id: 2, sheet_name: '工单' },
+        fields: { sales_order_no: currentOrderColumn } },
+      ...initial.bindings.slice(1),
+      { object: 'production_allocations', kind: 'bridge',
+        source: { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' },
+        fields: { sales_order_no: 'sales_order_no' } },
+    ],
+  };
+}
+
+test('同一物理端点可以独立确认两个有效的标准范围', async () => {
+  const { user, checked } = open(async () => ['sales_order_no'], sharedProductionTable('sales_order_no'));
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  const drag = await screen.findByRole('button', { name: '拖工单线' });
+  for (const scope of ['merged', 'make_to_order']) {
+    await user.click(drag);
+    const dialog = within(screen.getByRole('dialog'));
+    await user.selectOptions(dialog.getByLabelText('适用路径'), scope);
+    await user.click(dialog.getByRole('button', { name: '添加对单键' }));
+  }
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  const merged = joins.getByText('仅合并生产').closest('li')!;
+  await user.click(within(merged).getByRole('button', { name: '修改' }));
+  expect(joins.getByLabelText('适用路径')).toHaveValue('merged');
+  await user.click(joins.getByRole('button', { name: '保存对单键' }));
+  await waitFor(() => expect(checked.at(-1)?.joins).toEqual(expect.arrayContaining([
+    { ...standard, path: 'merged' }, { ...standard, path: 'make_to_order' },
+  ])));
+});
+
+test('已保存标准线从其它范围的批次找不到它的原列时显示缺列并可修正', async () => {
+  const { user, checked } = open(async (params) =>
+    params.get('batch_id') === '1' ? ['sales_order_no'] : ['新版工单号'],
+  sharedProductionTable('新版工单号', [{ ...standard, path: 'make_to_order' }]));
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  expect(await joins.findByText('列已缺失')).toBeVisible();
+  await user.click(joins.getByRole('button', { name: '修改' }));
+  const origin = joins.getByLabelText('起点列');
+  expect(within(origin).getByRole('option', { name: 'sales_order_no（列已缺失）' })).toBeDisabled();
+  await user.selectOptions(origin, '新版工单号');
+  expect(joins.getByLabelText('适用路径')).toHaveValue('make_to_order');
+  await user.click(joins.getByRole('button', { name: '保存对单键' }));
+  expect(joins.queryByText('列已缺失')).toBeNull();
+  await waitFor(() => expect(checked.at(-1)?.joins).toEqual([
+    { ...standard, from_column: '新版工单号', path: 'make_to_order' },
+  ]));
+});

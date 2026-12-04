@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Button, Feedback, Field, Modal } from '../../../components/ui';
-import { batchLabel, bindingLabels, fileBatches, joinId, standardJoinPath, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
+import { batchLabel, bindingLabels, fileBatches, joinId,
+  type Binding, type BusinessObject, type Draft, type Join, type JoinPath, type Source } from './types';
 import type { ColumnLookup, JoinLookup, SourceColumns } from './use-source-columns';
 
 function ColumnOptions({ lookup, selected }: {
@@ -100,23 +101,21 @@ export function BindingEditor({ object, binding, siblings, source, sources, colu
 const blankJoin: Join = { from_table: '', from_column: '', to_table: '', to_column: '', path: null };
 const joinPathLabels = { framework: '框架合同', make_to_order: '按单生产', merged: '合并生产' };
 
-type JoinPath = NonNullable<Join['path']>;
-
-function JoinPathField({ suggested, path, allowAll, onChange }: {
-  suggested: JoinPath; path: Join['path']; allowAll: boolean; onChange: (path: JoinPath | null) => void;
+function JoinPathField({ choices, path, allowAll, onChange }: {
+  choices: JoinPath[]; path: Join['path']; allowAll: boolean; onChange: (path: JoinPath | null) => void;
 }) {
   return <Field label="适用路径" hint={allowAll ? undefined : '校验所有记录时，两端的列各自需要唯一来源。'}>
-    <select value={path ?? ''} onChange={(event) => onChange(event.target.value ? suggested : null)}>
+    <select value={path ?? ''} onChange={(event) => onChange(choices.find((choice) => choice === event.target.value) ?? null)}>
       <option value="" disabled={!allowAll}>所有记录</option>
-      <option value={suggested}>仅{joinPathLabels[suggested]}</option>
+      {choices.map((choice) => <option key={choice} value={choice}>仅{joinPathLabels[choice]}</option>)}
     </select>
   </Field>;
 }
 
-export function ConfirmJoin({ join, suggested, allowAll, onConfirm, onDismiss }: {
-  join: Join; suggested: JoinPath; allowAll: boolean; onConfirm: (join: Join) => void; onDismiss: () => void;
+export function ConfirmJoin({ join, choices, allowAll, onConfirm, onDismiss }: {
+  join: Join; choices: JoinPath[]; allowAll: boolean; onConfirm: (join: Join) => void; onDismiss: () => void;
 }) {
-  const [path, setPath] = useState<Join['path']>(suggested);
+  const [path, setPath] = useState<Join['path']>(choices[0]);
   return <Modal title="确认对单键适用路径" onDismiss={onDismiss}>
     <form className="mapping-confirm-join" onSubmit={(event) => {
       event.preventDefault();
@@ -124,7 +123,7 @@ export function ConfirmJoin({ join, suggested, allowAll, onConfirm, onDismiss }:
       onConfirm({ ...join, path });
     }}>
       <p>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</p>
-      <JoinPathField suggested={suggested} path={path} allowAll={allowAll} onChange={setPath} />
+      <JoinPathField choices={choices} path={path} allowAll={allowAll} onChange={setPath} />
       <div className="mapping-actions">
         <Button type="submit" variant="primary" disabled={!path && !allowAll}>添加对单键</Button>
         <Button onClick={onDismiss}>取消</Button>
@@ -145,10 +144,9 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
   const from = columnsFor(form.from_table);
   const to = columnsFor(form.to_table);
   const allowAll = from.manualColumns.includes(form.from_column) && to.manualColumns.includes(form.to_column);
-  const standard = standardJoinPath(form, draft.bindings, sourceColumns.hasColumn);
-  const canSubmit = form.path ? standard === form.path && from.columns.includes(form.from_column)
-    && to.columns.includes(form.to_column) : allowAll;
-  const sourcePath = form.path ?? standard;
+  const standards = sourceColumns.standardPaths(form);
+  const canSubmit = form.path ? standards.includes(form.path) : allowAll;
+  const choices = form.path && !standards.includes(form.path) ? [...standards, form.path] : standards;
 
   return <section className="mapping-editor" aria-label="对单键设置">
     <h2>对单键</h2>
@@ -162,7 +160,8 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
       {(['from', 'to'] as const).map((side) => {
         const tableKey = `${side}_table` as const;
         const columnKey = `${side}_column` as const;
-        const lookup = side === 'from' ? from : to;
+        const tableLookup = side === 'from' ? from : to;
+        const lookup = form.path ? sourceColumns.forScope(form, side) : tableLookup;
         const label = side === 'from' ? '起点' : '匹配';
         return <div className="mapping-join-side" key={side}>
           <Field label={`${label}表`}>
@@ -173,26 +172,27 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
             </select>
           </Field>
           <Field label={`${label}列`} hint={lookup.error ?? (lookup.pending ? '正在读取批次列…'
-            : lookup.ambiguousColumns.length ? '手工对单需要为每一端选用来源唯一的列。' : undefined)}>
+            : !form.path && tableLookup.ambiguousColumns.length ? '手工对单需要为每一端选用来源唯一的列。' : undefined)}>
             <select disabled={!form[tableKey] || !lookup.columns.length} value={form[columnKey]} onChange={(event) =>
-              setForm({ ...form, [columnKey]: event.target.value, path: null })} required>
+              setForm({ ...form, [columnKey]: event.target.value })} required>
               <option value="">选择列</option>
               <ColumnOptions lookup={lookup} selected={form[columnKey]} />
             </select>
           </Field>
         </div>;
       })}
-      {sourcePath && <JoinPathField suggested={sourcePath} path={form.path} allowAll={allowAll}
+      {choices.length > 0 && <JoinPathField choices={choices} path={form.path} allowAll
         onChange={(path) => setForm({ ...form, path })} />}
       <Button type="submit" disabled={!canSubmit}>{editing ? '保存对单键' : '添加对单键'}</Button>
       {editing && <Button onClick={() => { setEditing(''); setForm(blankJoin); }}>取消</Button>}
     </form>}
     <ul className="mapping-joins">
       {draft.joins.map((join) => {
-        const start = columnsFor(join.from_table);
-        const end = columnsFor(join.to_table);
+        const start = join.path ? sourceColumns.forScope(join, 'from') : columnsFor(join.from_table);
+        const end = join.path ? sourceColumns.forScope(join, 'to') : columnsFor(join.to_table);
         const ambiguous = !join.path
-          && (start.ambiguousColumns.includes(join.from_column) || end.ambiguousColumns.includes(join.to_column));
+          && (columnsFor(join.from_table).ambiguousColumns.includes(join.from_column)
+            || columnsFor(join.to_table).ambiguousColumns.includes(join.to_column));
         const missing = !start.pending && !end.pending && !start.error && !end.error
           && (!start.columns.includes(join.from_column) || !end.columns.includes(join.to_column));
         return <li key={joinId(join)}>

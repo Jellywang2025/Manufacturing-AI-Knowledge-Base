@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, type Api } from '../../../lib/api';
-import { endpoints, isStandardEndpoint, type Binding, type Source, type SourceRef } from './types';
+import {
+  endpoints, isStandardEndpoint, standardEndpoints, standardJoinPaths,
+  type Binding, type Join, type JoinPath, type Source, type SourceRef,
+} from './types';
 
 export type ColumnLookup = { columns: string[]; pending?: boolean; error?: string };
 export type JoinLookup = ColumnLookup & { manualColumns: string[]; ambiguousColumns: string[] };
@@ -8,7 +11,8 @@ export type JoinLookup = ColumnLookup & { manualColumns: string[]; ambiguousColu
 export type SourceColumns = {
   forBinding: (source: SourceRef) => ColumnLookup;
   forJoin: (table: string) => JoinLookup;
-  hasColumn: (source: SourceRef, column: string) => boolean;
+  forScope: (join: Join, side: 'from' | 'to') => ColumnLookup;
+  standardPaths: (join: Join) => JoinPath[];
 };
 
 function batchColumnsUrl(source: SourceRef) {
@@ -91,5 +95,17 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
     };
   }
 
-  return { forBinding, forJoin, hasColumn };
+  function forScope(join: Join, side: 'from' | 'to'): ColumnLookup {
+    const lookups = standardEndpoints(join, bindings)
+      .filter(({ path }) => path === join.path)
+      .map((relation) => ({ ...forBinding(relation[side].source), column: relation[side].column }));
+    return {
+      columns: [...new Set(lookups.filter((lookup) => lookup.columns.includes(lookup.column))
+        .map((lookup) => lookup.column))],
+      pending: lookups.some((lookup) => lookup.pending),
+      error: lookups.find((lookup) => lookup.error)?.error,
+    };
+  }
+
+  return { forBinding, forJoin, forScope, standardPaths: (join) => standardJoinPaths(join, bindings, hasColumn) };
 }

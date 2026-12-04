@@ -5,7 +5,7 @@ import {
 import { Box, Database, FileSpreadsheet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
-  batchLabel, bindingLabels, joinId, standardJoinPath,
+  batchLabel, bindingLabels, joinId,
   type BindingKind, type BusinessObject, type Draft, type Join, type Source,
 } from './types';
 import type { SourceColumns } from './use-source-columns';
@@ -170,8 +170,9 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
         })) : []),
     ];
   }) : draft.joins.filter((join) => openJoinTables.includes(join.from_table) && openJoinTables.includes(join.to_table)
-    && sourceColumns.forJoin(join.from_table).columns.includes(join.from_column)
-    && sourceColumns.forJoin(join.to_table).columns.includes(join.to_column))
+    && (join.path ? sourceColumns.standardPaths(join).includes(join.path)
+      : sourceColumns.forJoin(join.from_table).columns.includes(join.from_column)
+        && sourceColumns.forJoin(join.to_table).columns.includes(join.to_column)))
     .map((join) => ({
       id: joinId(join), source: sourceId(join.from_table), target: sourceId(join.to_table),
       sourceHandle: `column:${join.from_column}`, targetHandle: `column:${join.to_column}`,
@@ -186,7 +187,7 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
       const end = sourceColumns.forJoin(join.to_table);
       return (connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle)
         && start.columns.includes(join.from_column) && end.columns.includes(join.to_column)
-        && (Boolean(standardJoinPath(join, bindings, sourceColumns.hasColumn))
+        && (sourceColumns.standardPaths(join).length > 0
           || (start.manualColumns.includes(join.from_column) && end.manualColumns.includes(join.to_column)));
     }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';

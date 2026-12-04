@@ -180,6 +180,65 @@ def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(factories: Facto
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
 
 
+def test_identical_endpoints_require_each_enabled_standard_scope(factories: Factories) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    draft["enabled_paths"].append("make_to_order")
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [
+            ("WO-01", "merged", None, "P-01", 100, "2026-05-11"),
+            ("WO-02", "make_to_order", "0007", "P-01", 60, "2026-05-12"),
+        ],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    bridge = next(item for item in draft["bindings"] if item["kind"] == "bridge")
+    bridge_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        ["allocation_no", "分货工单号", "销售单号", "分配件数"],
+        [("AL-01", "WO-01", "0007", 60), ("AL-02", "WO-01", "0012", 30)],
+    )
+    bridge["source"].update(
+        table_name="raw_work_orders", batch_id=bridge_batch, sheet_name="work_orders"
+    )
+    bridge["fields"]["sales_order_no"] = "销售单号"
+    draft["joins"] = [
+        join for join in draft["joins"] if join["from_table"] != "raw_production_allocations"
+    ]
+    draft["joins"].append(
+        {
+            "from_table": "raw_work_orders",
+            "from_column": "分货工单号",
+            "to_table": "raw_work_orders",
+            "to_column": "work_order_no",
+            "path": "merged",
+        }
+    )
+    order_key = {
+        "from_table": "raw_work_orders",
+        "from_column": "销售单号",
+        "to_table": "raw_sales_orders",
+        "to_column": "sales_order_no",
+    }
+    draft["joins"].append({**order_key, "path": "make_to_order"})
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("请设置分配记录与订单的对单键" in issue["message"] for issue in checked["issues"])
+
+    draft["joins"].append({**order_key, "path": "merged"})
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert checked["coverage"]["mapped"] == checked["coverage"]["required"]
+    assert checked["allocation_preview"][0]["unallocated_quantity"] == 10
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)

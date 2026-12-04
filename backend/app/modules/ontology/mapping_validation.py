@@ -81,12 +81,14 @@ class Resolved:
         return value if value in self.columns else None
 
 
-def _requirements(paths: set[PathCode]) -> tuple[dict[str, tuple[str, ...]], list[Relation]]:
+def _requirements(
+    paths: set[PathCode],
+) -> tuple[dict[str, tuple[str, ...]], list[tuple[PathCode | None, Relation]]]:
     fields = BASE_FIELDS.copy()
     relations = [
-        ORDER_CONTRACT,
+        (None, ORDER_CONTRACT),
         *(
-            relation
+            (path, relation)
             for path, group in PATH_RELATIONS.items()
             if path in paths
             for relation in group
@@ -447,7 +449,7 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)
 
     joins: set[tuple[str, str, str, str]] = set()
-    manual_joins: set[tuple[str, str, str, str]] = set()
+    scoped_joins: dict[PathCode, set[tuple[str, str, str, str]]] = defaultdict(set)
     primary = {item.object: item for item in draft.bindings if item.kind != "detail"}
     passive_sources: list[Resolved] = []
     loaded: set[str] = set()
@@ -458,9 +460,8 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             if not _matches_declared_path(join, primary, main if active else None):
                 issues.append(Issue(message="对单键的业务路径与两端对象或已绑定字段不符"))
             elif active:
-                joins.add(key)
+                scoped_joins[join.path].add(key)
             continue
-        manual_joins.add(key)
         for table in (join.from_table, join.to_table):
             if table in loaded:
                 continue
@@ -481,7 +482,6 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         joins.add(key)
 
     mapped = 0
-    modeled: set[tuple[str, str, str, str]] = set()
     covered_by_details: set[str] = set()
     required = sum(map(len, fields.values())) + len(relations) + len(details)
     for detail in details:
@@ -489,15 +489,6 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         identity = obj.fields[0].code
         if _has_relation(detail, identity, main.get(obj.code), identity, joins):
             mapped += 1
-            parent = main[obj.code].binding
-            modeled.add(
-                (
-                    detail.binding.source.table_name,
-                    detail.binding.fields[identity],
-                    parent.source.table_name,
-                    parent.fields[identity],
-                )
-            )
             if obj.code == "sales_orders":
                 covered_by_details.update(key for key in ORDER_DETAIL_FIELDS if detail.column(key))
         else:
@@ -519,25 +510,15 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             obj = OBJECTS[code]
             labels = "、".join(field.name for field in obj.fields if field.code in missing)
             issues.append(Issue(message=f"{obj.name}需要绑定{labels}"))
-    for relation in relations:
+    for path, relation in relations:
         if _has_relation(
             main.get(relation.child),
             relation.foreign_key,
             main.get(relation.parent),
             relation.primary_key,
-            joins,
+            joins | scoped_joins[path] if path else joins,
         ):
             mapped += 1
-            child = main[relation.child].binding
-            parent = main[relation.parent].binding
-            modeled.add(
-                (
-                    child.source.table_name,
-                    child.fields[relation.foreign_key],
-                    parent.source.table_name,
-                    parent.fields[relation.primary_key],
-                )
-            )
         else:
             issues.append(Issue(message=f"请设置{relation.label}的对单键"))
     allocations: list[WorkAllocation] = []
@@ -549,7 +530,7 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         _manual_join_checks(
             warehouse,
             [*main.values(), *details, *passive_sources],
-            (joins - modeled) | manual_joins,
+            joins,
             issues,
         )
     return Validation(

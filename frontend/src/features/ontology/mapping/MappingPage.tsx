@@ -6,7 +6,7 @@ import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { BindingEditor, ConfirmJoin, JoinEditor } from './MappingEditors';
 import {
-  emptyDraft, endpoints, fileBatches, joinId, standardJoinPath, type Binding, type Draft, type Join, type PathCode,
+  emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type JoinPath, type PathCode,
   type Source, type Template, type Validation, type Version, type VersionSummary,
 } from './types';
 import { useSourceColumns } from './use-source-columns';
@@ -78,7 +78,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const [table, setTable] = useState('');
   const [addingDetail, setAddingDetail] = useState(false);
   const [versionId, setVersionId] = useState<number>();
-  const [confirmJoin, setConfirmJoin] = useState<{ join: Join; path: NonNullable<Join['path']> }>();
+  const [confirmJoin, setConfirmJoin] = useState<{ join: Join; paths: JoinPath[] }>();
   const record = useResource<Version>(api, drawer === 'history' && versionId ? `${endpoints}/versions/${versionId}` : null);
   const check = useValidation(api, draft);
   const sourceColumns = useSourceColumns(api, sources, draft.bindings);
@@ -153,8 +153,12 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
 
   function connectKeys(join: Join) {
     if (!editable) return;
-    const path = standardJoinPath(join, draft.bindings, sourceColumns.hasColumn);
-    if (path) setConfirmJoin({ join, path });
+    const exact = sourceColumns.standardPaths(join);
+    const paths = [
+      ...exact.filter((path) => draft.enabled_paths.includes(path)),
+      ...exact.filter((path) => !draft.enabled_paths.includes(path)),
+    ];
+    if (paths.length) setConfirmJoin({ join, paths });
     else if (canLinkAll(join)) linkKeys(join);
   }
 
@@ -288,7 +292,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         </div>
       </footer>
     </section>
-    {confirmJoin && <ConfirmJoin join={confirmJoin.join} suggested={confirmJoin.path}
+    {confirmJoin && <ConfirmJoin join={confirmJoin.join} choices={confirmJoin.paths}
       allowAll={canLinkAll(confirmJoin.join)}
       onConfirm={(join) => { linkKeys(join); setConfirmJoin(undefined); }}
       onDismiss={() => setConfirmJoin(undefined)} />}
