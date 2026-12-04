@@ -392,6 +392,32 @@ def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
 
 
+def test_a_box_also_covering_a_neighboring_payment_date_requires_a_smaller_selection(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    arrival = {**line("实际到货日期为2031年4月19日。", 60, 640), "bbox": [0.10, 0.80, 0.72, 0.85]}
+    payment = {**line("付款日期为2031年4月20日。", 60, 680), "bbox": [0.10, 0.85, 0.68, 0.87]}
+
+    class WithNeighboringDate:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, arrival, payment] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithNeighboringDate()
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19"}
+    source = {"page_no": 2, "bbox": arrival["bbox"], "text": "2031年4月19日"}
+    both = {**source, "bbox": [0.10, 0.80, 0.72, 0.87], "text": "2031年4月20日"}
+    assert_status(decide(case, [{**change, "value": "2031-04-20", "source": both}]), 422)
+    assert "actual_arrival_date" not in formal(case)
+    assert_status(decide(case, [{**change, "source": source}]), 204)
+    assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
+
+
 @pytest.mark.parametrize("heading, status", [("收货记录：", 204), ("待核实：", 422)])
 def test_actual_arrival_value_cell_retains_the_context_of_a_joined_label(
     review_case: ReviewCase, heading: str, status: int

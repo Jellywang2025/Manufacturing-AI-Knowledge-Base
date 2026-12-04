@@ -593,18 +593,26 @@ def date_source(
         end = token.end() - value_offset
         span = date_x_span(value_line, text, start, end)
         if span and covers_field_box(selection, line.sources, *span):
-            # 整行框同时圈入其他日期时，须缩小到能区分业务日期的原格。
-            other_date_selected = any(
-                other.span() != (start, end)
-                and (other_span := date_x_span(value_line, text, *other.span())) is not None
-                and covers_field_box(selection, line.sources, *other_span)
-                for other in DATE_SPAN.finditer(text)
-            )
-            if other_date_selected:
-                continue
             # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
             matches.setdefault((value_line.bbox, text, start, end), line.sources)
-    return next(iter(matches.values())) if len(matches) == 1 else []
+    if len(matches) != 1:
+        return []
+    chosen, sources = next(iter(matches.items()))
+    x1, y1, x2, y2 = selection.bbox
+    for original in page.lines:
+        _, top, _, bottom = original.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= bottom - top:
+            continue
+        text = normalized(original.text)
+        for other in DATE_SPAN.finditer(text):
+            if (original.bbox, text, *other.span()) == chosen:
+                continue
+            if other_span := date_x_span(original, text, *other.span()):
+                left, right = other_span
+                # 宽框或高框实质圈入另一日期时，经办人须缩到对应的原格。
+                if 3 * (min(x2, right) - max(x1, left)) >= right - left:
+                    return []
+    return sources
 
 
 def saved_date_source(current: Fact, selection: SourceAnchor, expected: str) -> list[SourceLine]:
