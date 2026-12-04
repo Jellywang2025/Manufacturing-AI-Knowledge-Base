@@ -153,9 +153,14 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
 
   function connectKeys(join: Join) {
     if (!editable) return;
-    const path = standardJoinPath(join, draft.bindings);
+    const path = standardJoinPath(join, draft.bindings, sourceColumns.hasColumn);
     if (path) setConfirmJoin({ join, path });
-    else linkKeys(join);
+    else if (canLinkAll(join)) linkKeys(join);
+  }
+
+  function canLinkAll(join: Join) {
+    return sourceColumns.forJoin(join.from_table).manualColumns.includes(join.from_column)
+      && sourceColumns.forJoin(join.to_table).manualColumns.includes(join.to_column);
   }
 
   function removeJoin(id: string) {
@@ -231,7 +236,8 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         }))}
         onJoin={connectKeys} onRemoveJoin={removeJoin}
       /></Suspense> : <p className="mapping-editor">当前工作空间还没有落仓表。前往<Link to="/data/sources">数据源与落仓</Link>导入台账。</p>}
-      {mode === 'binding' && selected && (selected.kind !== 'bridge' || draft.enabled_paths.includes('merged')) &&
+      {mode === 'binding' && selected &&
+        (selected.kind !== 'bridge' || draft.enabled_paths.includes('merged') || siblings.length > 0) &&
         <BindingEditor object={selected} binding={binding} siblings={siblings} source={boundSource}
           sources={sources} columns={binding && sourceColumns.forBinding(binding.source)}
           addingDetail={addingDetail} editable={editable}
@@ -261,7 +267,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
             setDraft((current) => withBindings(current, current.bindings.filter((item) => item !== binding)));
             setTable('');
           }} />}
-      {mode === 'join' && <JoinEditor draft={draft} sources={sources} columnsFor={sourceColumns.forJoin}
+      {mode === 'join' && <JoinEditor draft={draft} sources={sources} sourceColumns={sourceColumns}
         editable={editable} onSave={linkKeys} onRemove={removeJoin} />}
       <footer className="mapping-status">
         <div className="mapping-actions" role="status">
@@ -283,6 +289,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       </footer>
     </section>
     {confirmJoin && <ConfirmJoin join={confirmJoin.join} suggested={confirmJoin.path}
+      allowAll={canLinkAll(confirmJoin.join)}
       onConfirm={(join) => { linkKeys(join); setConfirmJoin(undefined); }}
       onDismiss={() => setConfirmJoin(undefined)} />}
     <Feedback {...save.result} />

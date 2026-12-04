@@ -61,15 +61,24 @@ const pathJoins = [
   ['merged', 'production_allocations', 'sales_order_no', 'sales_orders', 'sales_order_no'],
 ] as const;
 
-export function standardJoinPath(join: Join, bindings: Binding[]): Exclude<PathCode, 'direct'> | undefined {
+export function standardJoinPath(
+  join: Join, bindings: Binding[], hasColumn: (source: SourceRef, column: string) => boolean,
+): Exclude<PathCode, 'direct'> | undefined {
   for (const [path, child, foreignKey, parent, primaryKey] of pathJoins) {
     const from = bindings.find((binding) => binding.object === child && binding.kind !== 'detail');
     const to = bindings.find((binding) => binding.object === parent && binding.kind !== 'detail');
     if (from?.source.table_name === join.from_table && from.fields[foreignKey] === join.from_column
-      && to?.source.table_name === join.to_table && to.fields[primaryKey] === join.to_column) {
+      && to?.source.table_name === join.to_table && to.fields[primaryKey] === join.to_column
+      && hasColumn(from.source, join.from_column) && hasColumn(to.source, join.to_column)) {
       return path;
     }
   }
+}
+
+export function isStandardEndpoint(binding: Binding, column: string) {
+  return binding.kind !== 'detail' && pathJoins.some(([, child, foreignKey, parent, primaryKey]) =>
+    (binding.object === child && binding.fields[foreignKey] === column)
+    || (binding.object === parent && binding.fields[primaryKey] === column));
 }
 
 export function batchLabel(batch: Batch) {

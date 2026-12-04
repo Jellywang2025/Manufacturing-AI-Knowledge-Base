@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, type Api } from '../../../lib/api';
-import { endpoints, type Binding, type Source, type SourceRef } from './types';
+import { endpoints, isStandardEndpoint, type Binding, type Source, type SourceRef } from './types';
 
 export type ColumnLookup = { columns: string[]; pending?: boolean; error?: string };
+export type JoinLookup = ColumnLookup & { manualColumns: string[]; ambiguousColumns: string[] };
 
 export type SourceColumns = {
   forBinding: (source: SourceRef) => ColumnLookup;
-  forJoin: (table: string) => ColumnLookup;
+  forJoin: (table: string) => JoinLookup;
+  hasColumn: (source: SourceRef, column: string) => boolean;
 };
 
 function batchColumnsUrl(source: SourceRef) {
@@ -26,7 +28,14 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
     const controller = new AbortController();
     if (successful.current?.api !== api) successful.current = { api, paths: new Set() };
     const { paths } = successful.current;
-    const needed: string[] = JSON.parse(requests);
+    const needed = new Set<string>(JSON.parse(requests));
+    for (const url of paths) if (!needed.has(url)) paths.delete(url);
+    setResults((current) => {
+      if (current?.api !== api) return current;
+      const entries = Object.entries(current.byUrl);
+      const active = entries.filter(([url]) => needed.has(url));
+      return active.length === entries.length ? current : { api, byUrl: Object.fromEntries(active) };
+    });
     function finish(url: string, lookup: ColumnLookup) {
       if (controller.signal.aborted) return;
       if (!lookup.error) paths.add(url);
@@ -54,16 +63,33 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
     return { columns: sources.find((item) => item.table_name === source.table_name)?.columns ?? [] };
   }
 
-  function forJoin(table: string): ColumnLookup {
-    const lookups = bindings
-      .filter((item) => item.source.table_name === table)
-      .map((item) => forBinding(item.source));
+  function hasColumn(source: SourceRef, column: string) {
+    return forBinding(source).columns.includes(column);
+  }
+
+  function forJoin(table: string): JoinLookup {
+    const bound = bindings.filter((item) => item.source.table_name === table);
+    const lookups = new Map(bound.map(({ source }) => [batchColumnsUrl(source), forBinding(source)]));
+    const selected = [...lookups.values()];
+    const pending = selected.some((lookup) => lookup.pending);
+    const error = selected.find((lookup) => lookup.error)?.error;
+    const uses = new Map<string, number>();
+    for (const lookup of selected) {
+      for (const column of lookup.columns) uses.set(column, (uses.get(column) ?? 0) + 1);
+    }
+    // 源列若在已配置的批次内缺失，不能借另一绑定的同名列把线重新连上。
+    const missing = new Set(bound.flatMap(({ source, fields }) =>
+      Object.values(fields).filter((column) => !hasColumn(source, column))));
+    const manualColumns = [...uses].filter(([column, count]) =>
+      count === 1 && !missing.has(column) && !pending && !error).map(([column]) => column);
+    const columns = [...uses.keys()].filter((column) => !missing.has(column)
+      && (manualColumns.includes(column) || bound.some((binding) => isStandardEndpoint(binding, column))));
     return {
-      columns: [...new Set(lookups.flatMap((lookup) => lookup.columns))],
-      pending: lookups.some((lookup) => lookup.pending),
-      error: lookups.find((lookup) => lookup.error)?.error,
+      columns, manualColumns, pending, error,
+      ambiguousColumns: [...uses].filter(([column, count]) => count > 1 && !missing.has(column))
+        .map(([column]) => column),
     };
   }
 
-  return { forBinding, forJoin };
+  return { forBinding, forJoin, hasColumn };
 }

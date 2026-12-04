@@ -5,7 +5,8 @@ import {
 import { Box, Database, FileSpreadsheet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
-  batchLabel, bindingLabels, joinId, type BindingKind, type BusinessObject, type Draft, type Join, type Source,
+  batchLabel, bindingLabels, joinId, standardJoinPath,
+  type BindingKind, type BusinessObject, type Draft, type Join, type Source,
 } from './types';
 import type { SourceColumns } from './use-source-columns';
 import '@xyflow/react/dist/style.css';
@@ -57,6 +58,15 @@ function Card({ id, data }: NodeProps<CanvasCard>) {
 const nodeTypes = { mappingCard: Card };
 const objectId = (code: string) => `object:${code}`;
 const sourceId = (table: string) => `table:${table}`;
+
+function connectionJoin(connection: Connection | Edge): Join {
+  return {
+    from_table: connection.source.slice('table:'.length),
+    from_column: connection.sourceHandle?.slice('column:'.length) ?? '',
+    to_table: connection.target.slice('table:'.length),
+    to_column: connection.targetHandle?.slice('column:'.length) ?? '',
+  };
+}
 
 export default function MappingCanvas({ objects, sources, sourceColumns, draft, mode, editable, object, table, onObject,
   onTable, onBind, onField, onJoin, onRemoveJoin }: {
@@ -171,11 +181,13 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
   function isValid(connection: Connection | Edge) {
     if (!editable || !connection.sourceHandle || !connection.targetHandle) return false;
     if (mode === 'join') {
+      const join = connectionJoin(connection);
+      const start = sourceColumns.forJoin(join.from_table);
+      const end = sourceColumns.forJoin(join.to_table);
       return (connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle)
-        && sourceColumns.forJoin(connection.source.slice('table:'.length)).columns
-          .includes(connection.sourceHandle.slice('column:'.length))
-        && sourceColumns.forJoin(connection.target.slice('table:'.length)).columns
-          .includes(connection.targetHandle.slice('column:'.length));
+        && start.columns.includes(join.from_column) && end.columns.includes(join.to_column)
+        && (Boolean(standardJoinPath(join, bindings, sourceColumns.hasColumn))
+          || (start.manualColumns.includes(join.from_column) && end.manualColumns.includes(join.to_column)));
     }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';
     return Boolean(activeColumns && connection.source === objectId(object) && connection.target === sourceId(table)
@@ -187,8 +199,7 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
     if (!isValid(connection) || !sourceHandle || !targetHandle) return;
     const targetName = target.slice('table:'.length);
     if (mode === 'join') {
-      onJoin({ from_table: source.slice('table:'.length), from_column: sourceHandle.slice('column:'.length),
-        to_table: targetName, to_column: targetHandle.slice('column:'.length) });
+      onJoin(connectionJoin(connection));
     } else if (sourceHandle === 'table') {
       onBind(source.slice('object:'.length), targetName);
     } else {

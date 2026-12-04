@@ -107,19 +107,16 @@ def _binding_sources(
     bindings: list[Binding],
     paths: set[PathCode],
     issues: Findings,
-) -> tuple[dict[str, Resolved], list[Resolved], dict[str, list[Binding]]]:
+) -> tuple[dict[str, Resolved], list[Resolved], dict[str, list[Resolved]]]:
     main: dict[str, Resolved] = {}
     details: list[Resolved] = []
-    inactive: dict[str, list[Binding]] = defaultdict(list)
+    inactive: dict[str, list[Resolved]] = defaultdict(list)
     seen_sources: set[tuple[str, str, int | None]] = set()
     for binding in bindings:
         obj = OBJECTS.get(binding.object)
         table = binding.source.table_name
         if not obj:
             issues.append(Issue(message=f"业务对象 {binding.object} 不存在"))
-            continue
-        if obj.kind == "bridge" and "merged" not in paths:
-            inactive[table].append(binding)
             continue
         if binding.kind != obj.kind and not (binding.kind == "detail" and obj.supports_detail):
             issues.append(Issue(message=f"{obj.name}不支持此表关系"))
@@ -140,11 +137,14 @@ def _binding_sources(
         except ValueError as error:
             issues.append(Issue(message=f"{obj.name}的 {table} 无法使用，{error}"))
             columns = set()
-        if columns:
+        else:
             for column in sorted(set(binding.fields.values()) - columns):
                 issues.append(Issue(message=f"{obj.name}的 {table} 中找不到列 {column}"))
         resolved = Resolved(binding, columns)
-        if binding.kind == "detail":
+        if obj.kind == "bridge" and "merged" not in paths:
+            # 停用路径仍核实已配置的来源与列，跳过该路径的必填项和分配行校验。
+            inactive[table].append(resolved)
+        elif binding.kind == "detail":
             details.append(resolved)
         else:
             main[obj.code] = resolved
@@ -450,14 +450,9 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             if table in loaded:
                 continue
             loaded.add(table)
-            for binding in inactive.get(table, ()):
-                try:
-                    columns = warehouse.columns(binding.source)
-                except ValueError as error:
-                    issues.append(Issue(message=f"人工对单表 {table} 无法使用，{error}"))
-                    continue
-                visible_columns[table].update(columns)
-                passive_sources.append(Resolved(binding, columns))
+            for resolved in inactive.get(table, ()):
+                visible_columns[table].update(resolved.columns)
+                passive_sources.append(resolved)
         if join.from_column not in visible_columns.get(
             join.from_table, set()
         ) or join.to_column not in visible_columns.get(join.to_table, set()):

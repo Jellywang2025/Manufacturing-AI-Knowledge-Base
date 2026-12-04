@@ -116,6 +116,33 @@ def test_source_columns_follow_the_requested_batch_and_workspace(
     assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
 
 
+def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    batch = land_sheet(
+        client, auth, "production_allocations", ["allocation_no", "实际数量"], [("AL-01", 1000)]
+    )
+    bridge = {
+        "object": "production_allocations",
+        "kind": "bridge",
+        "source": {
+            "table_name": "raw_production_allocations",
+            "batch_id": batch,
+            "sheet_name": "production_allocations",
+        },
+        "fields": {"allocated_quantity": "已缺失的数量"},
+    }
+    draft["bindings"].append(bridge)
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("找不到列 已缺失的数量" in issue["message"] for issue in checked["issues"])
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
+
+    bridge["fields"]["allocated_quantity"] = "实际数量"
+    assert validate(client, auth, draft)["valid"]
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)

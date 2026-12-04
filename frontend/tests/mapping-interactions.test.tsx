@@ -39,10 +39,10 @@ vi.mock('../src/features/ontology/mapping/MappingCanvas', () => ({
   </>,
 }));
 
-function open(loadColumns?: (params: URLSearchParams) => Promise<string[]>) {
+function open(loadColumns?: (params: URLSearchParams) => Promise<string[]>, draft = initial) {
   const checked: Draft[] = [];
   const api: Api = async <T,>(path: string, options?: Parameters<Api>[1]) => {
-    const version = { id: 1, created_by: 1, created_at: '2026-12-04T01:00:00Z', draft: initial, yaml: '' };
+    const version = { id: 1, created_by: 1, created_at: '2026-12-04T01:00:00Z', draft, yaml: '' };
     if (path === `${endpoints}/templates`) return {
       paths: [{ code: 'make_to_order', name: '按单生产' }, { code: 'merged', name: '合并生产' }],
       objects: [{ code: 'work_orders', name: '生产工单', fields: [
@@ -99,11 +99,12 @@ test('拖标准线须先确认范围，取消无改动，同端点可保留两�
 
 test('批次列在下拉、同名匹配和对单键一致，迟到返回不会把旧列放回', async () => {
   let releaseOld!: (columns: string[]) => void;
+  let archiveMissing = false;
   const old = new Promise<string[]>((resolve) => { releaseOld = resolve; });
   const columns = vi.fn(async (params: URLSearchParams) => {
     expect(params.get('table_name')).toBe('raw_work');
     expect(params.get('sheet_name')).toBe('工单');
-    if (params.get('batch_id') === '1') return old;
+    if (params.get('batch_id') === '1' && !archiveMissing) return old;
     if (params.get('batch_id') === '2') return ['新版工单号'];
     throw new ApiError(422, '无法核实该批次的原始表头，请检查落仓归档');
   });
@@ -139,7 +140,50 @@ test('批次列在下拉、同名匹配和对单键一致，迟到返回不会�
   await user.selectOptions(reopenedSource, '3');
   expect(await screen.findByRole('alert')).toHaveTextContent('无法核实该批次的原始表头');
   expect(screen.queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  archiveMissing = true;
+  await user.selectOptions(reopenedSource, '1');
+  expect(await reopenedWork.findByRole('option', { name: '新版工单号（无法核实）' })).toBeDisabled();
+  expect(reopenedWork.queryByRole('option', { name: 'work_order_no' })).toBeNull();
   await user.selectOptions(reopenedSource, '');
   expect(reopenedWork.getByRole('option', { name: 'work_order_no' })).toBeEnabled();
   expect(reopenedWork.getByRole('option', { name: '新版工单号' })).toBeEnabled();
+});
+
+test('同表不同绑定不能借列，标准线可从实际绑定确认共享键的范围', async () => {
+  const draft: Draft = {
+    ...initial,
+    bindings: initial.bindings.map((binding) => {
+      if (binding.object === 'work_orders') {
+        return { ...binding, source: { table_name: 'raw_work', batch_id: 2, sheet_name: '工单' } };
+      }
+      if (binding.object === 'invoices') {
+        return { ...binding, source: { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' } };
+      }
+      return binding;
+    }),
+  };
+  const { user } = open(async (params) => params.get('batch_id') === '2'
+    ? ['新版工单号'] : ['sales_order_no', 'work_order_no'], draft);
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  let joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  await user.selectOptions(joins.getByLabelText('起点表'), 'raw_work');
+  let origin = within(joins.getByLabelText('起点列'));
+  expect(await origin.findByRole('option', { name: '新版工单号' })).toBeEnabled();
+  expect(origin.getByRole('option', { name: 'work_order_no' })).toBeEnabled();
+  expect(origin.queryByRole('option', { name: 'sales_order_no' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: '表与字段' }));
+  await user.click(await screen.findByRole('button', { name: '打开生产工单' }));
+  await user.selectOptions(screen.getByRole('combobox', { name: '落仓来源' }), '3');
+  await user.click(screen.getByRole('button', { name: '对单键' }));
+  joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  await user.selectOptions(joins.getByLabelText('起点表'), 'raw_work');
+  origin = within(joins.getByLabelText('起点列'));
+  expect(await origin.findByRole('option', { name: 'sales_order_no' })).toBeEnabled();
+  expect(origin.queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: '拖工单线' }));
+  const dialog = within(screen.getByRole('dialog'));
+  expect(dialog.getByLabelText('适用路径')).toHaveValue('make_to_order');
+  expect(dialog.getByRole('option', { name: '所有记录' })).toBeDisabled();
+  await user.click(dialog.getByRole('button', { name: '添加对单键' }));
+  expect(joins.getByRole('listitem')).toHaveTextContent('仅按单生产');
 });
