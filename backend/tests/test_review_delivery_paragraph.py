@@ -132,6 +132,8 @@ def test_ac05_wrap_in_date_with_clear_same_goods_and_use_requirements(
         (DEADLINE, RATE, LOCATION.replace("交付，", "移交并将叉车送至二号库房，"), REQUIREMENT),
         (DEADLINE, RATE, LOCATION.replace("交付，", "交付，并将叉车送至二号库房，"), REQUIREMENT),
         (DEADLINE, RATE, LOCATION, REQUIREMENT + "还须将该装置送达中转库。"),
+        (DEADLINE, RATE, LOCATION, REQUIREMENT + "否则交货期限由双方另行约定。"),
+        (DEADLINE, RATE, LOCATION, REQUIREMENT + "否则上列交货义务不生效。"),
         (DEADLINE, RATE, LOCATION, "待通过验收才具备使用条件。"),
         (DEADLINE.replace("完成价值", "完成机动采购价值"), RATE, LOCATION, REQUIREMENT),
         (DEADLINE.replace("应于", "实际于"), RATE, LOCATION, REQUIREMENT),

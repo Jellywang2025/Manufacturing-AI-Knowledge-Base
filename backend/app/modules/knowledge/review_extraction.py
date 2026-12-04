@@ -105,6 +105,11 @@ USAGE_REQUIREMENT = (
     rf"(?:满足|符合)(?:现场(?:使用|投用)要求|{BUYER}(?:\((?:甲方|买方)\))?(?:需求|要求))"
     r"\s*[,，]?\s*并(?:具备|满足)(?:使用|投用)条件\s*。"
 )
+REMEDY_ACTION = r"(?:要求)?(?:无条件)?(?:退货|拒收|(?:单方)?解除合同|追究违约责任|赔偿损失)"
+CONTRACT_REMEDY = re.compile(
+    rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
+    rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
+)
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
 UPPER_AMOUNT_GROUP = re.compile(
@@ -482,9 +487,9 @@ def delivery_paragraph(
         return None
 
     quote = "".join(source.text.strip() for source in sources)
-    # 「否则」后的责任另起一句。引文止于义务句，定位仍用识别出的整行框。
+    # 只截去明确的违约后果。期限另行约定等句子仍须参与核对。
     remedy = re.search(r"。\s*否则", quote)
-    if remedy:
+    if remedy and CONTRACT_REMEDY.fullmatch(normalized(quote[remedy.start() + 1 :])):
         quote = quote[: remedy.start() + 1]
         remaining = len(quote)
         quoted_sources = []
