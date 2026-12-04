@@ -196,7 +196,8 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
 
 
 @pytest.mark.parametrize(
-    "lead", ["本批电机调试合格后", "本批如需补发垫片", "本批电机质检合格的情况下"]
+    "lead",
+    ["本批电机调试合格后", "本批如需补发垫片", "本批电机质检合格的情况下", "如需供应商补发垫片，"],
 )
 def test_split_delivery_condition_stays_pending_with_both_original_boxes(lead: str) -> None:
     condition = SourceLine(page_no=1, text=lead, bbox=(0.05, 0.10, 0.5, 0.13), confidence=1)
