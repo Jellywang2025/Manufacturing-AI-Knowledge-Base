@@ -16,6 +16,7 @@ from app.modules.knowledge.review_types import (
     SourceLine,
     annex_begins_after,
     is_section_boundary,
+    is_section_heading,
     last_section_before,
 )
 
@@ -78,6 +79,37 @@ LABELS = {
 }
 AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
 DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
+
+ITEM_START = re.compile(r"(?:\d{1,3}\s*[、.]|\(\s*\d{1,3}\s*\))\s*")
+SELLER = r"(?:乙方|供方|卖方|供应商|供货方|承包方)"
+PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
+OBLIGATION_START = re.compile(
+    rf"{PARTY_START.pattern}\s*(?:应当?|必须|须)?(?:于|在)\s*{DATE.pattern}\s*之?前\s*完成"
+)
+DELIVERY_SCOPE = re.compile(
+    rf"(?:本合同约定|合同约定)?(?:实洋|价值|金额为)?\s*(?P<amount>{NUMBER})\s*(?P<unit>万元|元)"
+    r"\s*(?:\(大写\s*:\s*(?P<upper>[零壹贰叁肆伍陆柒捌玖拾佰仟万]+)元(?:整|正)?\))?\s*(?:的)?"
+    rf"(?P<goods>[\u3400-\u9fffA-Za-z0-9· -]{{0,32}}?(?:{GOODS_NOUN_END}|书))的?"
+    r"全部(?:交货|供货|交付)(?:工作|义务)?\s*[,，]\s*"
+    r"并(?:保证|确保)(?:甲方|买方|采购方|采购人|收货方)?指定清单(?:内|中的?)?"
+    rf"(?:(?P=goods)|货物)到货率\s*(?:≥|>=|不低于|不少于)\s*(?P<rate>{NUMBER})\s*%\s*。"
+)
+BUYER = r"(?:甲方|买方|采购方|采购人|收货方)"
+PLACE = (
+    rf"(?:{BUYER})?指定(?:地点|场所)|(?:{BUYER})?(?:指定)?"
+    r"(?:[\u3400-\u9fff]{1,6}(?:区|港|厂|号))?(?:\d{1,3}号)?"
+    r"(?:卸货月台|收货点|交接点|周转库|仓库|库房|车间|厂区)"
+)
+AFTER_PREPARATION = r"(?:(?:清点|包装)完毕(?:之)?后\s*[,，]?\s*)?"
+USAGE_REQUIREMENT = (
+    rf"(?:满足|符合)(?:现场(?:使用|投用)要求|{BUYER}(?:\((?:甲方|买方)\))?(?:需求|要求))"
+    r"\s*[,，]?\s*并(?:具备|满足)(?:使用|投用)条件\s*。"
+)
+UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
+UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
+UPPER_AMOUNT_GROUP = re.compile(
+    rf"({UPPER_DIGIT}仟)?零?({UPPER_DIGIT}佰)?零?({UPPER_DIGIT}拾)?零?({UPPER_DIGIT})?"
+)
 
 
 class Fact(BaseModel):
@@ -374,6 +406,127 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
     return None
 
 
+def adjacent_clause_lines(prior: SourceLine, current: SourceLine) -> bool:
+    left, top, right, bottom = prior.bbox
+    next_left, next_top, next_right, _ = current.bbox
+    overlap = min(right, next_right) - max(left, next_left)
+    return (
+        prior.page_no == current.page_no
+        and 0 <= next_top - bottom <= min(0.035, 1.25 * (bottom - top))
+        and abs(left - next_left) <= 0.08
+        and overlap >= 0.6 * min(right - left, next_right - next_left)
+    )
+
+
+def upper_yuan(text: str) -> int | None:
+    total = 0
+    for part in text.split("万"):
+        group = UPPER_AMOUNT_GROUP.fullmatch(part)
+        if group is None:
+            return None
+        total = total * 10000 + sum(
+            UPPER_DIGITS.index(digit[0]) * scale
+            for digit, scale in zip(group.groups(), (1000, 100, 10, 1), strict=True)
+            if digit
+        )
+    return total if text.count("万") <= 1 else None
+
+
+def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
+    goods = scope["goods"].strip()
+    if (
+        QUALIFIED_GOODS.search(goods)
+        or DELIVERY.search(goods)
+        or re.search(r"[与和及]|并将|另行|移交|机动采购|零散采购", goods)
+        or not 0 < Decimal(scope["rate"].replace(",", "")) <= 100
+    ):
+        return False
+    if scope["upper"]:
+        amount = monetary_value(scope["amount"] + scope["unit"])
+        if amount is None or upper_yuan(scope["upper"]) != Decimal(amount):
+            return False
+
+    same_goods = rf"(?:(?:上述|前述|该批)?货物|{re.escape(goods)})"
+    location = re.fullmatch(
+        rf"将{same_goods}(?:按{BUYER}要求)?{AFTER_PREPARATION}(?:在|送至|运至)"
+        rf"(?P<place>{PLACE}){AFTER_PREPARATION}(?:交货|交付|移交|供货|送达)"
+        rf"\s*[,，]\s*{USAGE_REQUIREMENT}",
+        tail,
+    )
+    return location is not None and not re.search(
+        r"交货|交付|供货|送达|移交|送至|运至|并将|再将|另外|[与和及或]", location["place"]
+    )
+
+
+def delivery_paragraph(
+    lines: list[CandidateLine], index: int, section: SourceLine | None
+) -> tuple[Fact, int] | None:
+    first = lines[index]
+    if len(first.sources) != 1 or not PARTY_START.match(first.text):
+        return None
+    sources = list(first.sources)
+    end = index + 1
+    for next_index in range(end, len(lines)):
+        line = lines[next_index]
+        if (
+            len(line.sources) != 1
+            or ITEM_START.match(line.text)
+            or is_section_heading(line.text)
+            or not adjacent_clause_lines(sources[-1], line.sources[0])
+            or commercial_fact(line) is not None
+        ):
+            break
+        sources.append(line.sources[0])
+        end += 1
+    if len(sources) < 2:
+        return None
+
+    quote = "".join(source.text.strip() for source in sources)
+    # 「否则」后的责任另起一句。引文止于义务句，定位仍用识别出的整行框。
+    remedy = re.search(r"。\s*否则", quote)
+    if remedy:
+        quote = quote[: remedy.start() + 1]
+        remaining = len(quote)
+        quoted_sources = []
+        for source in sources:
+            text = source.text.strip()
+            if len(text) >= remaining:
+                quoted_sources.append(
+                    source
+                    if len(text) == remaining
+                    else source.model_copy(update={"text": text[:remaining]})
+                )
+                break
+            quoted_sources.append(source)
+            remaining -= len(text)
+        sources = quoted_sources
+        end = index + len(sources)
+
+    text = normalized(quote)
+    opening = OBLIGATION_START.match(text)
+    if opening is None or not (END_ACTION.search(text) and "到货率" in text):
+        return None
+    scope = DELIVERY_SCOPE.match(text, opening.end())
+    reason = quality_issue(sources)
+    if reason is None and (
+        (section is not None and OTHER_DATE.search(section.text))
+        or scope is None
+        or not valid_delivery_scope(scope, text[scope.end() :])
+    ):
+        reason = "需按整段核对交货标的、期限和适用限制"
+    return (
+        fact(
+            "completion_deadline",
+            LABELS["completion_deadline"],
+            calendar_value(opening),
+            sources,
+            context=[section] if section and DELIVERY.search(section.text) else None,
+            reason=reason,
+        ),
+        end,
+    )
+
+
 def table_context(
     page: RecognitionPage, parameter: SourceLine, *, preceding: bool
 ) -> list[SourceLine]:
@@ -500,11 +653,23 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
     title = None
     for page in pages:
         lines = page_lines(page)
+        section = None
+        paragraph_end = 0
         for index, line in enumerate(lines):
+            if index < paragraph_end:
+                continue
+            if is_section_heading(line.text):
+                section = line.sources[0]
             if TITLE.fullmatch(line.text):
                 title = line.sources[0]
                 continue
-            result = commercial_fact(line) or delivery_fact(line, title)
+            result = commercial_fact(line)
+            if result is None:
+                paragraph = delivery_paragraph(lines, index, section)
+                if paragraph is None:
+                    result = delivery_fact(line, title)
+                else:
+                    result, paragraph_end = paragraph
             if result is None:
                 continue
             if (

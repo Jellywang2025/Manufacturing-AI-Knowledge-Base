@@ -1,0 +1,179 @@
+from dataclasses import replace
+from typing import Any, Literal
+
+import pytest
+from fastapi import FastAPI
+from test_document_review_contract import (
+    PageRecognition,
+    ReviewCase,
+    formal,
+    published_library,  # noqa: F401 - 复用已发布资料库夹具
+    recognize,
+    review_case,  # noqa: F401 - 复用冻结流程中的角色和上传入口
+    review_items,
+)
+
+from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+
+
+def source_lines(*texts: str, page_no: int = 2, top: float = 0.12) -> list[SourceLine]:
+    return [
+        SourceLine(
+            page_no=page_no,
+            text=text,
+            bbox=(
+                0.16 if index == 0 else 0.10,
+                top + index * 0.028,
+                0.83,
+                top + index * 0.028 + 0.018,
+            ),
+            confidence=0.999,
+        )
+        for index, text in enumerate(texts)
+    ]
+
+
+class WrappedDeliveryRecognition(PageRecognition):
+    def __init__(self, original: bytes, lines: list[SourceLine]) -> None:
+        super().__init__(original)
+        self.lines = lines
+
+    def recognize_page(self, original: bytes, page_no: int, *, engine: str) -> list[dict[str, Any]]:
+        assert original == self.original
+        assert engine == "LOCAL_CPU"
+        self.calls.append((page_no, engine))
+        return [line.model_dump(mode="json") for line in self.lines if line.page_no == page_no]
+
+
+def test_ac05_wrapped_delivery_publishes_only_the_scoped_obligation(
+    request: pytest.FixtureRequest,
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    recognize(initial)
+    lines = source_lines(
+        "4、供应商须在2038年5月19日之前完成本合同约定实洋42万元（大",
+        "写：肆拾贰万元整）专用充电机的全部交付，并确保甲方指定清单专用充电机到货率不低于86%。",
+        "将专用充电机按甲方要求在东区3号卸货月台移交，满足现场投用要求并具备使",
+        "用条件。否则甲方有权解除合同。",
+        "5、机动采购的维修工具在实际采购完成后交货。",
+    )
+    negatives = source_lines(
+        "乙方实际于2038年5月3日到货。",
+        "付款以前须完成验收。",
+        "签署日期：2037年12月20日",
+        page_no=3,
+    )
+    provider = WrappedDeliveryRecognition(initial.recognition.original, lines + negatives)
+    app = initial.client.app
+    assert isinstance(app, FastAPI)
+    app.state.ocr_provider = provider
+    case = replace(initial, recognition=provider)
+
+    pages = recognize(case, force=True)
+
+    assert pages[2]["lines"][3]["text"] == lines[3].text
+    assert set(formal(case)) == {"completion_deadline"}
+    deadline = formal(case)["completion_deadline"]
+    assert deadline["value"] == "2038-05-19"
+    assert [line["text"] for line in deadline["evidence"]] == [
+        *(line.text for line in lines[:3]),
+        "用条件。",
+    ]
+    assert [line["bbox"] for line in deadline["evidence"]] == [
+        list(line.bbox) for line in lines[:4]
+    ]
+    assert {line["page_no"] for line in deadline["evidence"]} == {2}
+    reference = case.get(f"formal-evidence/{deadline['id']}")
+    assert isinstance(reference, dict)
+    assert reference["evidence"] == deadline["evidence"]
+    response = case.client.get(case.url("preview?page=2"), headers=case.reviewer.auth)
+    assert response.status_code == 200
+    assert response.headers["X-Page-Count"] == "3"
+    assert review_items(case)["actual_arrival_date"]["status"] == "PENDING"
+
+
+DEADLINE = "卖方应于2041年12月7日前完成价值18.5万元过滤装置的全部供货，"
+RATE = "并保证买方指定清单过滤装置到货率≥92.5%。"
+LOCATION = "将上述货物在收货方指定卸货月台清点完毕之后交付，"
+REQUIREMENT = "符合现场使用要求，并具备使用条件。"
+
+
+@pytest.mark.parametrize("engine", ["ELECTRONIC", "LOCAL_CPU"])
+def test_ac05_wrap_in_date_with_clear_same_goods_and_use_requirements(
+    engine: Literal["ELECTRONIC", "LOCAL_CPU"],
+) -> None:
+    lines = source_lines(
+        "卖方应于2041年12月",
+        DEADLINE.removeprefix("卖方应于2041年12月") + RATE,
+        LOCATION + REQUIREMENT,
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source=engine, lines=lines)])
+    assert (deadline.field, deadline.status, deadline.value) == (
+        "completion_deadline",
+        "READY",
+        "2041-12-07",
+    )
+    assert deadline.evidence == lines
+
+
+@pytest.mark.parametrize(
+    ("amount_clause", "rate_clause", "location_clause", "requirement"),
+    [
+        (
+            DEADLINE.replace("价值18.5万元", "实洋18万元（大写：捌拾壹万元整）"),
+            RATE,
+            LOCATION,
+            REQUIREMENT,
+        ),
+        (DEADLINE, RATE.replace("过滤装置", "消毒设备"), LOCATION, REQUIREMENT),
+        (DEADLINE, RATE.replace("≥92.5%", "≥102%"), LOCATION, REQUIREMENT),
+        (DEADLINE, RATE, LOCATION.replace("上述货物", "消毒设备"), REQUIREMENT),
+        (DEADLINE, RATE, LOCATION.replace("交付，", "移交并将叉车送至二号库房，"), REQUIREMENT),
+        (DEADLINE, RATE, LOCATION.replace("交付，", "交付，并将叉车送至二号库房，"), REQUIREMENT),
+        (DEADLINE, RATE, LOCATION, REQUIREMENT + "还须将该装置送达中转库。"),
+        (DEADLINE, RATE, LOCATION, "待通过验收才具备使用条件。"),
+        (DEADLINE.replace("完成价值", "完成机动采购价值"), RATE, LOCATION, REQUIREMENT),
+        (DEADLINE.replace("应于", "实际于"), RATE, LOCATION, REQUIREMENT),
+        (DEADLINE.replace("卖方", "若买方付款，卖方"), RATE, LOCATION, REQUIREMENT),
+    ],
+)
+def test_ac05_mixed_actions_subjects_or_terms_stay_out_of_formal_evidence(
+    amount_clause: str, rate_clause: str, location_clause: str, requirement: str
+) -> None:
+    lines = source_lines(amount_clause, rate_clause, location_clause, requirement)
+    facts = extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)])
+    assert all(item.status == "PENDING" and item.value is None for item in facts)
+
+
+@pytest.mark.parametrize(
+    "quality", [{"confidence": 0.97999}, {"crossed_out": True}, {"red_ratio": 0.006}]
+)
+def test_ac05_any_compromised_line_keeps_the_complete_clause_pending(
+    quality: dict[str, Any],
+) -> None:
+    lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    lines[2] = lines[2].model_copy(update=quality)
+    [deadline] = extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)])
+    assert (deadline.status, deadline.value, deadline.evidence) == ("PENDING", None, lines)
+
+
+@pytest.mark.parametrize("boundary", ["numbered", "page", "column", "payment"])
+def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> None:
+    lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    if boundary == "numbered":
+        lines[2] = lines[2].model_copy(update={"text": "2、" + lines[2].text})
+    if boundary == "column":
+        lines[2] = lines[2].model_copy(update={"bbox": (0.86, 0.176, 0.99, 0.194)})
+    if boundary == "payment":
+        lines.insert(0, source_lines("九、付款与交货验收", top=0.08)[0])
+    pages = [RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)]
+    if boundary == "page":
+        pages = [
+            RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines[:2]),
+            RecognitionPage(
+                page_no=3, source="ELECTRONIC", lines=source_lines(LOCATION, REQUIREMENT, page_no=3)
+            ),
+        ]
+    facts = extract(pages)
+    assert all(item.status == "PENDING" and item.value is None for item in facts)
