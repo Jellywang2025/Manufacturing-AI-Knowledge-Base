@@ -221,6 +221,18 @@ def calendar_value(match: re.Match[str]) -> str | None:
         return None
 
 
+def explicit_due_date(text: str, token: re.Match[str], *, endpoint: bool) -> bool:
+    before = text[: token.start()].strip()
+    after = text[token.end() :].strip().rstrip("。.")
+    # 自动提取只采纳明确日期标签、直接义务以及写明的全部供货截止。
+    if re.fullmatch(r"(?:约定)?(?:交货|到货|交付|供货)(?:日期|时间|期限)\s*:", before):
+        return after == ""
+    action = r"(?:交货|交付|供货|到货|送达)(?:完毕|完成)?"
+    if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 \-]{0,26}(?:应当?|须|必须|约定)(?:在|于)", before):
+        return re.fullmatch(rf"(?:前\s*)?{action}", after) is not None
+    return endpoint and not before and re.fullmatch(rf"前\s*{action}", after) is not None
+
+
 def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
     text, sources = line.text, line.sources
     if DATE.search(text) and re.search(
@@ -246,7 +258,7 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
             len(dates) != 1
             or len(DELIVERY.findall(text)) > 1
             or re.search(
-                r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|视.{0,20}而定|或|除非|不少于|不低于"
+                r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|计划|拟于|视.{0,20}而定|或|除非|不少于|不低于"
                 r"|无须|无需|不须|不必|不用|不应|不得|不能|免于|免除|取消|不再|不承担|不作为|不作承诺"
                 r"|未.{0,5}(?:约定|确定|商定|承诺|确认|明确|决定)|不.{0,5}(?:约定|承诺|要求|适用)"
                 r"|最早|最晚|不早于|不晚于|起算|之日起|以后|之后|起至|截至)",
@@ -254,7 +266,7 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
             )
         ):
             reason = "交货条件或多项义务需按原文分别核对"
-        elif not re.search(r"(?:应|须|前|约定|交[货付][日期]|[到交]货时间|交[货付]期限)", text):
+        elif not explicit_due_date(text, dates[0], endpoint=endpoint):
             reason = "尚不能确定该日期为约定交货时间"
         elif re.search(r"(?:第[二三四五六七八九十\d]+批|分别|各批|另行)", text):
             reason = "需确认批次与日期的对应关系"

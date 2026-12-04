@@ -9,6 +9,7 @@ from test_document_review_contract import (
     correction,
     decide,
     formal,
+    line,
     published_library,  # noqa: F401 - 提供已发布资料库夹具
     recognize,
     review_case,  # noqa: F401 - 复用冻结流程建立普通用户、文件和识别结果
@@ -158,6 +159,8 @@ def test_title_only_correction_requires_a_separate_source_anchor(
     [
         "首批备件无须于2031年4月18日交货。",
         "双方未约定于2031年4月18日交货。",
+        "双方约定不于2031年4月18日交货。",
+        "双方约定于2031年4月18日前后交货。",
         "首批备件最早于2031年4月18日交货。",
     ],
 )
@@ -210,16 +213,20 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         source(1, "序号", 0.05, 0.12),
         source(1, "货物名称", 0.25, 0.12),
         source(1, "产品参数", 0.55, 0.12),
+        source(1, "备注", 0.80, 0.12),
         source(1, "1", 0.05, 0.19),
         source(1, "电机检修台", 0.25, 0.19),
         source(1, "11. 调试时应保持设备通电。", 0.55, 0.19),
+        source(1, "待现场核验", 0.80, 0.19),
     ]
     following = [
         source(2, "12. 连续通电后检查输出。", 0.55, 0.17),
+        source(2, "现场检测", 0.80, 0.17),
         source(2, "2", 0.05, 0.24),
         source(2, "专用备件", 0.25, 0.24),
     ]
     table = electronic_tables(first)
+    assert electronic_continuation([source(2, "96. 合同变更事项。", 0.55, 0.17)], table[0]) is None
     continued = electronic_continuation(following, table[0])
     assert continued is not None
     pages = [
@@ -239,6 +246,7 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     )
     current = document_tables(pages, [approved])[0]
     assert current["rows"][2][1] == "1 电机检修台"
+    assert current["rows"][2][3] == "现场检测"
     assert current["continuations"][0]["owner_cell"]["source"] == "HUMAN"
     assert continued.rows[0][1] == ""
     assert any(
@@ -246,9 +254,14 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     )
 
 
-def test_sparse_electronic_header_above_smaller_scan_still_runs_page_ocr() -> None:
+@pytest.mark.parametrize("header_lines", [1, 10])
+def test_electronic_header_above_smaller_scan_still_runs_page_ocr(header_lines: int) -> None:
     # 图块约占原页 15%，放在电子页眉下方。
-    drawing = b"BT /F1 13 Tf 35 755 Td (Electronic header) Tj ET q 400 0 0 180 35 120 cm /Scan Do Q"
+    layer = " ".join(
+        f"BT /F1 13 Tf 35 {755 - i * 32} Td (Electronic header row {i}) Tj ET"
+        for i in range(header_lines)
+    )
+    drawing = layer.encode() + b" q 400 0 0 180 35 120 cm /Scan Do Q"
     nodes = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -273,3 +286,55 @@ def test_sparse_electronic_header_above_smaller_scan_still_runs_page_ocr() -> No
     data.extend("".join(f"{offset:010} 00000 n \n" for offset in offsets).encode())
     data.extend(f"trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n{start}\n%%EOF\n".encode())
     assert inspect_pages(bytes(data), force=False) == {1: []}
+
+
+def test_reviewed_subtotal_retains_approval_when_only_an_input_source_changes(
+    request: pytest.FixtureRequest,
+) -> None:
+    case: ReviewCase = request.getfixturevalue("review_case")
+    recognize(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class ContradictingPrint:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            values = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*values, line("备件小计：18万元", 48, 688)] if page_no == 3 else values
+
+    app.state.ocr_provider = ContradictingPrint()
+    recognize(case, force=True)
+    items = review_items(case)
+    unit_price = items["spare_unit_price"]["id"]
+    assert_status(
+        decide(
+            case,
+            [
+                {"item_id": unit_price, "action": "CORRECT", "value": "60000"},
+                {"item_id": items["spare_subtotal"]["id"], "action": "CORRECT", "value": "120000"},
+            ],
+        ),
+        204,
+    )
+    before = formal(case)["spare_subtotal"]
+    evidence = {"page_no": 3, "text": "备件单价：6万元", "bbox": [0.09, 0.46, 0.32, 0.5]}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": unit_price,
+                    "action": "CORRECT",
+                    "value": "60000",
+                    "source": evidence,
+                }
+            ],
+        ),
+        204,
+    )
+    after = formal(case)["spare_subtotal"]
+    assert after["value"] == before["value"] == "120000.00"
+    assert any(
+        item["text"] == evidence["text"] and item["bbox"] == evidence["bbox"]
+        for item in after["evidence"]
+    )
+    assert review_items(case)["spare_subtotal"]["status"] == "CONFIRMED"

@@ -167,13 +167,26 @@ def recompute(
             for key in current.dependencies
         ]
         result = recalculated(current, inputs)
+        preserves_review = False
+        if row.manual and previous is not None and previous.value is not None:
+            approved = recalculated(current, inputs, reviewed_amount=True)
+            if approved.value is not None and Decimal(approved.value) == Decimal(previous.value):
+                # 改换输入的原文框仍沿用金额裁定，重建派生证据的坐标。
+                preserves_review = True
+                result = approved.model_copy(
+                    update={
+                        "value": previous.value,
+                        "status": previous.status,
+                        "reason": previous.reason,
+                    }
+                )
         old_evidence_id = row.current_evidence_id
         if (
             previous is None
             or previous.value != result.value
             or previous.evidence != result.evidence
         ):
-            row.manual = False
+            row.manual = preserves_review
         elif row.manual:
             continue
         set_fact(db, row, result)

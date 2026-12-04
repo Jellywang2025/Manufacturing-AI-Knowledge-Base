@@ -29,7 +29,7 @@ ALNUM = re.compile(r"[A-Za-z0-9\u3400-\u9fff]")
 TABLE_HEAD = re.compile(
     r"序号|(?:货物|设备|产品|物料)?(?:名称|参数)|货物|品名|型号|规格|数量|单位|单价|小计|金额|交货日期|备注"
 )
-NUMBERED_PARAMETER = re.compile(r"^\s*\d{1,3}\s*[.、．)）]\s*\D.+")
+NUMBERED_PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*\D.+")
 
 
 class RecognitionError(Exception):
@@ -160,7 +160,7 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
             if x2 > x1 and y2 > y1:
                 painted.rectangle((x1 * 128, y1 * 128, x2 * 128, y2 * 128), fill=255)
                 body_image |= x2 - x1 >= 0.18 and y2 - y1 >= 0.015 and y2 >= 0.24
-        if coverage.histogram()[255] >= 0.35 * 128**2:
+        if body_image or coverage.histogram()[255] >= 0.35 * 128**2:
             return []
         lines: list[SourceLine] = []
         chars: list[str] = []
@@ -205,13 +205,6 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
             chars.append(char)
             boxes.append(box)
         finish()
-        if body_image:
-            text_area = sum(
-                (line.bbox[2] - line.bbox[0]) * (line.bbox[3] - line.bbox[1]) for line in lines
-            )
-            text_bottom = max((line.bbox[3] for line in lines), default=0.0)
-            if text_area < 0.045 or text_bottom < 0.32:
-                return []
         return lines
 
 
@@ -323,11 +316,15 @@ def electronic_continuation(
     )
     if prior_parameter is None or prior_parameter.bbox is None or not previous.rows:
         return None
+    prior_number = NUMBERED_PARAMETER.match(prior_parameter.text)
+    assert prior_number is not None
+    expected = int(prior_number[1]) + 1
     target = next(
         (
             line
             for line in sorted(lines, key=lambda item: item.bbox[1])
-            if NUMBERED_PARAMETER.match(line.text)
+            if (number := NUMBERED_PARAMETER.match(line.text))
+            and int(number[1]) == expected
             and abs(line.bbox[0] - prior_parameter.bbox[0]) <= 0.08
         ),
         None,
@@ -356,6 +353,28 @@ def electronic_continuation(
             header=False,
         )
     ]
+    for line in lines:
+        if line is target:
+            continue
+        overlap = min(line.bbox[3], target.bbox[3]) - max(line.bbox[1], target.bbox[1])
+        height = min(line.bbox[3] - line.bbox[1], target.bbox[3] - target.bbox[1])
+        if overlap < height * 0.35:
+            continue
+        column = min(locations, key=lambda col: abs(locations[col] - line.bbox[0]))
+        if rows[0][column] or abs(locations[column] - line.bbox[0]) > 0.065:
+            continue
+        rows[0][column] = line.text
+        cells.append(
+            TableCell(
+                text=line.text,
+                row_start=0,
+                row_end=1,
+                column_start=column,
+                column_end=column + 1,
+                bbox=line.bbox,
+                header=False,
+            )
+        )
     following = sorted(
         (line for line in lines if target.bbox[3] < line.bbox[1] <= target.bbox[3] + 0.20),
         key=lambda line: (line.bbox[1], line.bbox[0]),
@@ -455,7 +474,7 @@ class OfflineOcr:
                     cwd=work,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=120 + 60 * len(numbers),
+                    timeout=240 + 90 * len(numbers),
                     check=False,
                 )
             except subprocess.TimeoutExpired:
