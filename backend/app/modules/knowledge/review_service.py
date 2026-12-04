@@ -64,6 +64,7 @@ DATE_UNCERTAIN = re.compile(
     r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
 )
 DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
+DATE_CLAUSE_BOUNDARY = r"[,，;；]"
 
 
 class DateSourceNeeded(Exception):
@@ -500,6 +501,17 @@ def observed_date(token: re.Match[str]) -> str | None:
         return None
 
 
+def states_date_status(field: str, text: str) -> bool:
+    label = re.escape(LABELS[field])
+    return (
+        re.search(
+            rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
+            re.sub(r"\s+", "", text),
+        )
+        is not None
+    )
+
+
 def records_actual_arrival(before: str, after: str) -> bool:
     sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
     if re.search(r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
@@ -510,11 +522,13 @@ def records_actual_arrival(before: str, after: str) -> bool:
     boundary = (
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
         r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
-        rf"|(?:付款|支付|验收|结算)(?:已经|已)?(?:{DATE_VOID.pattern})"
+        rf"|(?:付款|支付|验收|结算)\s*(?:已经|已)?\s*(?:{DATE_VOID.pattern})"
         r"|(?:(?:甲|乙|供|需|买|卖|收货|供货|承运)\s*方)?(?:已(?:经)?|实际)(?:于|在))"
     )
     before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
-    if DATE_SPAN.search(before):
+    if DATE_SPAN.search(before) or any(
+        marker[0] not in {"实际", "已于", "已到"} for marker in OTHER_DATE.finditer(before)
+    ):
         before = re.split(boundary, before)[-1]
     before = re.sub(r"\s+", "", before)
     parts = re.split(rf"({boundary})", after, maxsplit=1)
@@ -559,9 +573,13 @@ def date_classification_line(line: SourceLine) -> SourceLine:
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if not dates or re.search(
-        rf"(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期.{{0,12}}(?:{DATE_VOID.pattern})",
-        text,
+    if (
+        not dates
+        or states_date_status(field, text)
+        or re.search(
+            rf"(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期.{{0,12}}(?:{DATE_VOID.pattern})",
+            text,
+        )
     ):
         return None
     if len(dates) > 1 and re.search(
@@ -581,9 +599,8 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            separator = r"[,，;；]"
-            before = re.split(separator, before)[-1]
-            parts = re.split(separator, after, maxsplit=1)
+            before = re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
+            parts = re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)
             after = parts[0]
             if len(parts) > 1 and re.match(
                 rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})", parts[1]
@@ -608,10 +625,20 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     left, _, right, _ = selection.bbox
     classification = []
     for line in page.lines:
+        text = normalized(line.text)
+        if (
+            len(list(DATE_SPAN.finditer(text))) > 1
+            and covers_field_box(selection, [line], left, right)
+            and (token := date_in_field(field, text, [line]))
+        ):
+            # 同行的其他日期不影响此原格是否承接上一行的前提。
+            prefix = re.split(DATE_CLAUSE_BOUNDARY, text[: token.start()])[-1]
+            suffix = re.split(DATE_CLAUSE_BOUNDARY, text[token.end() :], maxsplit=1)[0]
+            text = prefix + token[0] + suffix
         # 即使 OCR 漏读个别数字，仍须从相邻行判断是否存在交货前提。
         text = DATE_SPAN.sub(
             lambda token: token[0] if token["year"] and observed_date(token) else "2000年1月2日",
-            normalized(line.text),
+            text,
         )
         classification.append(date_classification_line(line).model_copy(update={"text": text}))
     classification_page = page.model_copy(update={"lines": classification})
@@ -621,6 +648,19 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
         and any(covers_field_box(selection, [line], left, right) for line in item.evidence)
         for item in extract([classification_page])
     )
+
+
+def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    for original in page.lines:
+        left, top, right, bottom = original.bbox
+        if (
+            states_date_status(field, original.text)
+            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
+            and (0 <= x1 - right <= 0.04 or 0 <= left - x2 <= 0.04 or left < x2 and right > x1)
+        ):
+            return True
+    return False
 
 
 def date_source(
@@ -662,7 +702,7 @@ def date_source(
         if span and covers_field_box(selection, line.sources, *span):
             # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
             matches.setdefault((value_line.bbox, text, start, end), line.sources)
-    if len(matches) != 1:
+    if len(matches) != 1 or has_date_status(field, selection, page):
         return []
     chosen, sources = next(iter(matches.items()))
     # 沿用提取已经确认的相邻条件归属，不把原行单独提升为无条件的交货日期。
@@ -760,6 +800,8 @@ def apply_decisions(
                         original_page = RecognitionPage.model_validate(raw_page)
                         if has_delivery_condition(current.field, selection, original_page):
                             raise ValueError("所选日期仍有交货前提，请核对完整条款")
+                        if has_date_status(current.field, selection, original_page):
+                            raise ValueError("所选日期仍待核实或已作废，请核对原件")
                         machine_lines = date_source(
                             current.field,
                             selection,
