@@ -649,6 +649,15 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     if field == "actual_arrival_date":
         return False
     left, _, right, _ = selection.bbox
+    for original in page.lines:
+        text = normalized(original.text)
+        for token in DATE_SPAN.finditer(text):
+            sentence = re.split(r"[;；。]", text[: token.start()])[-1]
+            clauses = re.split(r"[,，]", sentence)
+            if any(CONDITION_LEAD.search(clause.strip()) for clause in clauses[:-1]):
+                span = date_x_span(original, text, *token.span())
+                if span and covers_field_box(selection, [original], *span):
+                    return True
     lines = page_lines(page)
     for prior, current in pairwise(lines):
         if not CONDITION_LEAD.search(prior.text) or not covers_field_box(
@@ -710,6 +719,24 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
     return False
 
 
+def selected_date_cells(
+    selection: SourceAnchor, page: RecognitionPage
+) -> set[tuple[tuple[float, float, float, float], str, int, int]]:
+    cells = set()
+    x1, y1, x2, y2 = selection.bbox
+    for original in page.lines:
+        _, top, _, bottom = original.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= bottom - top:
+            continue
+        text = normalized(original.text)
+        for token in DATE_SPAN.finditer(text):
+            if span := date_x_span(original, text, *token.span()):
+                left, right = span
+                if 3 * (min(x2, right) - max(x1, left)) >= right - left:
+                    cells.add((original.bbox, text, *token.span()))
+    return cells
+
+
 def date_source(
     field: str,
     selection: SourceAnchor,
@@ -755,21 +782,8 @@ def date_source(
     # 沿用提取已经确认的相邻条件归属，不把原行单独提升为无条件的交货日期。
     if has_delivery_condition(field, selection, page):
         return []
-    x1, y1, x2, y2 = selection.bbox
-    for original in page.lines:
-        _, top, _, bottom = original.bbox
-        if 2 * (min(y2, bottom) - max(y1, top)) <= bottom - top:
-            continue
-        text = normalized(original.text)
-        for other in DATE_SPAN.finditer(text):
-            if (original.bbox, text, *other.span()) == chosen:
-                continue
-            if other_span := date_x_span(original, text, *other.span()):
-                left, right = other_span
-                # 宽框或高框实质圈入另一日期时，经办人须缩到对应的原格。
-                if 3 * (min(x2, right) - max(x1, left)) >= right - left:
-                    return []
-    return sources
+    # 宽框或高框实质圈入另一日期时，经办人须缩到对应的原格。
+    return [] if selected_date_cells(selection, page) - {chosen} else sources
 
 
 def saved_date_source(
@@ -849,6 +863,8 @@ def apply_decisions(
                             raise ValueError("所选日期仍有交货前提，请核对完整条款")
                         if has_date_status(current.field, selection, original_page):
                             raise ValueError("所选日期仍待核实或已作废，请核对原件")
+                        if len(selected_date_cells(selection, original_page)) > 1:
+                            raise ValueError("所选区域包含多个日期，请重新框选对应日期")
                         machine_lines = date_source(
                             current.field,
                             selection,

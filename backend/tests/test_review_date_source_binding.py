@@ -370,8 +370,14 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     first = {"page_no": 2, "bbox": [x1, y1, x1 + width * 0.52, y2], "text": "2031年4月19日"}
     second = {**first, "bbox": [x1 + width * 0.55, y1, x2, y2]}
     good, wrong = (first, second) if arrival_first else (second, first)
-    for bbox in (wrong["bbox"], [x1, y1, x2, y2]):
-        assert_status(decide(case, [{**change, "source": {**wrong, "bbox": bbox}}]), 422)
+    assert_status(decide(case, [{**change, "source": wrong}]), 422)
+
+    class RereadWouldOmitPayment:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            pytest.fail("已选中两个日期原格，无需以补读结果缩小原框的实际覆盖")
+
+    app.state.ocr_provider = RereadWouldOmitPayment()
+    assert_status(decide(case, [{**change, "source": {**wrong, "bbox": [x1, y1, x2, y2]}}]), 422)
     assert "actual_arrival_date" not in formal(case)
     assert_status(decide(case, [{**change, "source": good}]), 204)
     assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == good["bbox"]
@@ -521,7 +527,11 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     if "前述日期作废" in raw:
         # 补读即使只读回日期原句，也不得推翻现行原页的作废说明。
         raw = "2031年5月7日前供货完毕。"
-    elif status == 422 and ("前述交货日期作废" in raw or "前述到货日期作废" in raw):
+    elif status == 422 and (
+        "前述交货日期作废" in raw
+        or "前述到货日期作废" in raw
+        or raw.startswith("本批电机调试合格后")
+    ):
         raw = "乙方应于2031年4月18日交货。"
     assert_status(
         decide(
