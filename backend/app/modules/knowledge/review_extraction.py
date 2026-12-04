@@ -110,13 +110,9 @@ CONTRACT_REMEDY = re.compile(
     rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
     rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
 )
-PAYMENT_TOPIC = r"(?:付款|支付|结算)"
-PAYMENT_TITLE = re.compile(
-    rf"(?:{ITEM_START.pattern})?{PAYMENT_TOPIC}(?:[及与和]{PAYMENT_TOPIC})*"
-    r"(?:方式|安排|条款|条件|说明|约定)\s*:?$"
-)
+PAYMENT_TITLE = re.compile(r"(?:付款|支付|结算)[\u3400-\u9fff]{0,14}\s*:?$")
 CONTINUES_SENTENCE = re.compile(
-    r"否则|但是|但|如|若|除非|且|并|同时"
+    r"否则|但是|但|如|若|除非|且|并"
     r"|(?:前述|上述|上列|以上|该|本)(?:交期|交货|交付|供货|到货|期限|义务|批次|条|款|项)"
 )
 UNCERTAIN_TARGET = re.compile(
@@ -481,7 +477,10 @@ def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
 
 
 def delivery_section_heading(text: str) -> bool:
-    return bool(TITLE.fullmatch(text) or PAYMENT_TITLE.fullmatch(text) or is_section_heading(text))
+    heading = ITEM_START.sub("", text, count=1)
+    return bool(
+        TITLE.fullmatch(heading) or PAYMENT_TITLE.fullmatch(heading) or is_section_heading(text)
+    )
 
 
 def preceding_clause_limits_delivery(line: CandidateLine, section: SourceLine | None) -> bool:
@@ -504,7 +503,7 @@ def delivery_paragraph(
     end = index + 1
     for next_index in range(end, len(lines)):
         line = lines[next_index]
-        continues = CONTINUES_SENTENCE.match(line.text)
+        continues = CONTINUES_SENTENCE.match(line.text.removeprefix("同时").lstrip(" ,，"))
         if (
             len(line.sources) != 1
             or ITEM_START.match(line.text)
@@ -706,7 +705,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
         for index, line in enumerate(lines):
             if index < paragraph_end:
                 continue
-            delivery_title = TITLE.fullmatch(line.text)
+            delivery_title = TITLE.fullmatch(ITEM_START.sub("", line.text, count=1))
             if delivery_section_heading(line.text):
                 section = line.sources[0]
             if delivery_title:

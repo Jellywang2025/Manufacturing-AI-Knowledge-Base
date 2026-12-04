@@ -252,6 +252,13 @@ def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> No
             "设备分批交货,第一批为10台。",
             "READY",
         ),
+        ("同时，乙方实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
+        (
+            "同时，叉车分批交货，第一批为10台。",
+            "delivery_batches",
+            "同时,叉车分批交货,第一批为10台。",
+            "READY",
+        ),
     ],
 )
 def test_ac05_independent_facts_keep_their_original_boxes(
@@ -302,9 +309,10 @@ def test_ac05_distinct_completion_deadlines_keep_both_sources_and_require_review
     )
 
 
-def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> None:
+@pytest.mark.parametrize("new_heading", ["交货条款", "10、交货条款"])
+def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section(new_heading: str) -> None:
     payment = source_lines("九、付款方式", page_no=1)
-    heading = source_lines("交货条款", top=0.08)
+    heading = source_lines(new_heading, top=0.08)
     clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
     [deadline] = extract(
         [
@@ -325,6 +333,7 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> Non
     [
         ("heading", "9、付款方式"),
         ("heading", "9. 付款方式"),
+        ("heading", "9、付款与交货验收"),
         ("heading", "付款及结算方式"),
         ("before", "交货前提：甲方已支付首期款。"),
         ("before", "以下交货期限以乙方收到甲方首期款为前提。"),
@@ -333,6 +342,7 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> Non
         ("after", "否则上述交期另议，备件数量：10台。"),
         ("after", "上述交货截止时间以双方确认的2042年1月8日为准。"),
         ("after", "上述交期另议，备件数量：10台。"),
+        ("after", "同时，上述交期另议，备件数量：10台。"),
         ("subject", "前两批过滤装置"),
         ("subject", "待选定的过滤装置"),
         ("subject", "由买方任选一台过滤装置"),
