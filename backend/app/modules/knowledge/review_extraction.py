@@ -10,7 +10,12 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, Field
 
-from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from app.modules.knowledge.review_types import (
+    PARAMETER,
+    SECTION_HEADING,
+    RecognitionPage,
+    SourceLine,
+)
 
 CONFIDENCE = 0.98
 STAMP_RATIO = 0.006
@@ -25,7 +30,6 @@ END_ACTION = re.compile(
 TITLE = re.compile(
     r"^(?:第[一二三四五六七八九十百\d]+条\s*)?(?:交货|供货|交付)(?:条款|时间|期限|安排)\s*[:：]?$"
 )
-PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
 GOODS_ROW = re.compile(r"^\s*(\d{1,3})\s+([^\d\s].+)")
 HEADER = re.compile(
     r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
@@ -152,6 +156,27 @@ def monetary_value(text: str, *, percent: bool = False) -> str | None:
     return str(amount * (10000 if suffix == "万元" else 1))
 
 
+def calculated_amount(
+    field: str,
+    label: str,
+    terms: str,
+    sources: list[SourceLine],
+    dependencies: list[str],
+    formula: str,
+) -> Fact:
+    segments = [segment.strip() for segment in terms.split("=")]
+    printed = next(
+        (value for segment in segments if (value := monetary_value(segment)) is not None), None
+    )
+    correct_formula = len(segments) <= 2 and any(
+        re.fullmatch(formula, segment) for segment in segments
+    )
+    result = fact(field, label, None, sources, dependencies=dependencies)
+    result.calculation_conflict = not correct_formula and (printed is None or len(segments) != 1)
+    result.printed_value = printed
+    return result
+
+
 def commercial_fact(line: CandidateLine) -> Fact | None:
     text, sources = line.text, line.sources
     for field, label, prefix in (
@@ -167,14 +192,19 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
         if match is None:
             continue
         tail = match[1].lstrip(":= ").strip()
-        value = monetary_value(tail, percent=field == "advance_rate")
-        dependencies = []
-        if field == "advance_payment" and re.fullmatch(
-            r"(?:合同总金额|合同总价|合同总额|合同金额)\s*[×xX*]\s*(?:预付款|预付)(?:比例|比率)",
-            tail,
+        if field == "advance_payment" and re.search(
+            r"(?:合同总金额|合同总价|合同总额|合同金额|预付款比例|预付比例|乘以|[×*])", tail
         ):
-            dependencies = ["contract_total", "advance_rate"]
-        return fact(field, label, value, sources, dependencies=dependencies)
+            return calculated_amount(
+                field,
+                label,
+                tail,
+                sources,
+                ["contract_total", "advance_rate"],
+                r"(?:合同总金额|合同总价|合同总额|合同金额)\s*(?:[×xX*]|乘以)\s*(?:预付款|预付)(?:比例|比率)",
+            )
+        value = monetary_value(tail, percent=field == "advance_rate")
+        return fact(field, label, value, sources)
 
     entry = re.fullmatch(
         r"(?P<goods>[^:=，。；;]{1,40}?)(?P<kind>数量|单价|小计)\s*(?P<delimiter>[:=【\[])?\s*(?P<tail>.*)",
@@ -199,19 +229,15 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
         return fact(quantity, f"{goods}数量", value, sources)
     if kind == "单价":
         return fact(unit_price, f"{goods}单价", monetary_value(tail), sources)
-    formula = re.fullmatch(r"(.+?)数量\s*[×xX*]\s*(.+?)单价", tail)
-    explicit = formula is not None and formula[1].strip() == goods and formula[2].strip() == goods
-    printed = monetary_value(tail)
-    # 印刷小计保留原读值，只在同项数量、单价均可信时校验，绝不反推输入原格。
-    row = fact(
+    quoted = re.escape(goods)
+    return calculated_amount(
         key_for_goods(goods, "subtotal"),
         f"{goods}小计",
-        printed,
+        tail,
         sources,
-        dependencies=[quantity, unit_price] if explicit or printed is not None else [],
+        [quantity, unit_price],
+        rf"{quoted}数量\s*(?:[×xX*]|乘以)\s*{quoted}单价",
     )
-    row.printed_value = printed
-    return row
 
 
 def calendar_value(match: re.Match[str]) -> str | None:
@@ -228,7 +254,9 @@ def explicit_due_date(text: str, token: re.Match[str], *, endpoint: bool) -> boo
     if re.fullmatch(r"(?:约定)?(?:交货|到货|交付|供货)(?:日期|时间|期限)\s*:", before):
         return after == ""
     action = r"(?:交货|交付|供货|到货|送达)(?:完毕|完成)?"
-    if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 \-]{0,26}(?:应当?|须|必须|约定)(?:在|于)", before):
+    party = r"(?:双方|甲方|乙方|买方|卖方|供方|承运人|供应商)"
+    goods = r"(?:(?:首批|本批|全部)?(?:专用)?(?:备件|货物|设备|产品|材料|物料))"
+    if re.fullmatch(rf"{party}?\s*{goods}?\s*(?:应当?|须|必须|约定)(?:在|于)", before):
         return re.fullmatch(rf"(?:前\s*)?{action}", after) is not None
     return endpoint and not before and re.fullmatch(rf"前\s*{action}", after) is not None
 
@@ -363,6 +391,9 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
         if (
             int(after_hit[1]) != int(before_hit[1]) + 1
             or abs(before.bbox[0] - after.bbox[0]) > 0.08
+            or any(
+                SECTION_HEADING.match(line.text) and line.bbox[1] < after.bbox[1] for line in right
+            )
         ):
             continue
         previous_item = next(

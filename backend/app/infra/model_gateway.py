@@ -106,7 +106,7 @@ class ModelGateway:
         image = "data:image/png;base64," + b64encode(png).decode("ascii")
         payload = {
             "model": self._visual_model,
-            "max_tokens": 600,
+            "max_tokens": 192,
             "temperature": 0,
             "messages": [
                 {
@@ -114,7 +114,7 @@ class ModelGateway:
                     "content": [
                         {
                             "type": "text",
-                            "text": "转录图中难以辨认的文字。指出不确定的地方，勿按上下文补造数字。",
+                            "text": "最多列出五处难辨文字，每处一行。不确定的字用问号，不推断数字。",
                         },
                         {"type": "image_url", "image_url": {"url": image}},
                     ],
@@ -123,7 +123,7 @@ class ModelGateway:
         }
         try:
             with (
-                httpx.Client(timeout=300, follow_redirects=False, trust_env=False) as client,
+                httpx.Client(timeout=420, follow_redirects=False, trust_env=False) as client,
                 client.stream(
                     "POST", self._visual_url.rstrip("/") + "/chat/completions", json=payload
                 ) as response,

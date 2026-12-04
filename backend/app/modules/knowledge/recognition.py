@@ -11,10 +11,12 @@ from tempfile import TemporaryDirectory
 from typing import Any, Protocol
 
 import pypdfium2 as pdfium
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from app.modules.knowledge.preview import IMAGE_FORMATS, PDF_LOCK
 from app.modules.knowledge.review_types import (
+    PARAMETER,
+    SECTION_HEADING,
     RecognitionPage,
     SourceLine,
     TableCell,
@@ -29,7 +31,6 @@ ALNUM = re.compile(r"[A-Za-z0-9\u3400-\u9fff]")
 TABLE_HEAD = re.compile(
     r"序号|(?:货物|设备|产品|物料)?(?:名称|参数)|货物|品名|型号|规格|数量|单位|单价|小计|金额|交货日期|备注"
 )
-NUMBERED_PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*\D.+")
 
 
 class RecognitionError(Exception):
@@ -151,16 +152,8 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
         text = layer.get_text_range()
         if "�" in text or not ALNUM.search(text):
             return []
-        # 大幅扫描图加少量电子页眉是混合页，应读取整张图上的正文。
-        coverage = Image.new("L", (128, 128))
-        painted = ImageDraw.Draw(coverage)
-        body_image = False
-        for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
-            x1, y1, x2, y2 = page_box(page, obj.get_bounds())
-            if x2 > x1 and y2 > y1:
-                painted.rectangle((x1 * 128, y1 * 128, x2 * 128, y2 * 128), fill=255)
-                body_image |= x2 - x1 >= 0.18 and y2 - y1 >= 0.015 and y2 >= 0.24
-        if body_image or coverage.histogram()[255] >= 0.35 * 128**2:
+        # 位图可能承载独立文字，或只是同一张扫描原页的一块。混合页统一走整页识别。
+        if any(page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])):
             return []
         lines: list[SourceLine] = []
         chars: list[str] = []
@@ -230,12 +223,7 @@ def inspect_pages(original: bytes, *, force: bool) -> dict[int, list[SourceLine]
 
 
 def electronic_tables(lines: list[SourceLine]) -> list[TableStructure]:
-    rows: list[list[SourceLine]] = []
-    for line in sorted(lines, key=lambda item: (item.bbox[1] + item.bbox[3]) / 2):
-        if rows and abs(line.bbox[1] - rows[-1][0].bbox[1]) < 0.009:
-            rows[-1].append(line)
-        else:
-            rows.append([line])
+    rows = grouped_rows(lines)
     tables = []
     index = 0
     while index < len(rows):
@@ -302,107 +290,94 @@ def electronic_tables(lines: list[SourceLine]) -> list[TableStructure]:
     return tables
 
 
+def same_row(line: SourceLine, anchor: SourceLine) -> bool:
+    overlap = min(line.bbox[3], anchor.bbox[3]) - max(line.bbox[1], anchor.bbox[1])
+    height = min(line.bbox[3] - line.bbox[1], anchor.bbox[3] - anchor.bbox[1])
+    return overlap >= height * 0.35
+
+
+def grouped_rows(lines: list[SourceLine]) -> list[list[SourceLine]]:
+    rows: list[list[SourceLine]] = []
+    for line in sorted(lines, key=lambda item: (item.bbox[1] + item.bbox[3]) / 2):
+        if rows and same_row(line, rows[-1][0]):
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    return rows
+
+
 def electronic_continuation(
     lines: list[SourceLine],
     previous: TableStructure,
 ) -> TableStructure | None:
     prior_parameter = next(
-        (
-            cell
-            for cell in reversed(previous.cells)
-            if cell.bbox and NUMBERED_PARAMETER.match(cell.text)
-        ),
+        (cell for cell in reversed(previous.cells) if cell.bbox and PARAMETER.match(cell.text)),
         None,
     )
     if prior_parameter is None or prior_parameter.bbox is None or not previous.rows:
         return None
-    prior_number = NUMBERED_PARAMETER.match(prior_parameter.text)
+    prior_number = PARAMETER.match(prior_parameter.text)
     assert prior_number is not None
-    expected = int(prior_number[1]) + 1
-    target = next(
-        (
-            line
-            for line in sorted(lines, key=lambda item: item.bbox[1])
-            if (number := NUMBERED_PARAMETER.match(line.text))
-            and int(number[1]) == expected
-            and abs(line.bbox[0] - prior_parameter.bbox[0]) <= 0.08
-        ),
-        None,
-    )
-    if target is None:
-        return None
     count = len(previous.rows[0])
-    if prior_parameter.column_start >= count:
+    parameter_column = prior_parameter.column_start
+    if parameter_column >= count:
         return None
-    # 只沿用上页列位置及已定位参数行。后续货物行按本页原有文字与框收录。
     locations = {
         cell.column_start: cell.bbox[0]
         for cell in previous.cells
         if cell.bbox and 0 <= cell.column_start < count
     }
-    rows = [[""] * count]
-    rows[0][prior_parameter.column_start] = target.text
-    cells = [
-        TableCell(
-            text=target.text,
-            row_start=0,
-            row_end=1,
-            column_start=prior_parameter.column_start,
-            column_end=prior_parameter.column_start + 1,
-            bbox=target.bbox,
-            header=False,
+    expected = int(prior_number[1]) + 1
+    rows: list[list[str]] = []
+    cells: list[TableCell] = []
+    last_bottom = 0.0
+    for row in grouped_rows(lines):
+        if any(SECTION_HEADING.match(line.text) for line in row):
+            break
+        pairs = [
+            (line, min(locations, key=lambda col: abs(locations[col] - line.bbox[0])))
+            for line in row
+        ]
+        aligned = [(line, col) for line, col in pairs if abs(locations[col] - line.bbox[0]) <= 0.08]
+        parameter_line = next(
+            (
+                line
+                for line, col in aligned
+                if col == parameter_column
+                and (number := PARAMETER.match(line.text))
+                and int(number[1]) == expected
+            ),
+            None,
         )
-    ]
-    for line in lines:
-        if line is target:
+        if not rows and parameter_line is None:
             continue
-        overlap = min(line.bbox[3], target.bbox[3]) - max(line.bbox[1], target.bbox[1])
-        height = min(line.bbox[3] - line.bbox[1], target.bbox[3] - target.bbox[1])
-        if overlap < height * 0.35:
-            continue
-        column = min(locations, key=lambda col: abs(locations[col] - line.bbox[0]))
-        if rows[0][column] or abs(locations[column] - line.bbox[0]) > 0.065:
-            continue
-        rows[0][column] = line.text
-        cells.append(
-            TableCell(
-                text=line.text,
-                row_start=0,
-                row_end=1,
-                column_start=column,
-                column_end=column + 1,
-                bbox=line.bbox,
-                header=False,
-            )
-        )
-    following = sorted(
-        (line for line in lines if target.bbox[3] < line.bbox[1] <= target.bbox[3] + 0.20),
-        key=lambda line: (line.bbox[1], line.bbox[0]),
-    )
-    row_y = target.bbox[1]
-    for line in following:
-        column = min(locations, key=lambda col: abs(locations[col] - line.bbox[0]))
-        if abs(locations[column] - line.bbox[0]) > 0.065 or line.bbox[1] - row_y > 0.11:
-            continue
-        if line.bbox[1] - row_y >= 0.012:
-            if column >= prior_parameter.column_start and not NUMBERED_PARAMETER.match(line.text):
+        if rows and (
+            min(line.bbox[1] for line in row) - last_bottom > 0.11
+            or (parameter_line is None and not any(col < parameter_column for _, col in aligned))
+        ):
+            break
+        if parameter_line is not None:
+            expected += 1
+        values = [""] * count
+        for line, column in aligned:
+            if values[column]:
                 continue
-            rows.append([""] * count)
-            row_y = line.bbox[1]
-        if rows[-1][column]:
-            continue
-        rows[-1][column] = line.text
-        cells.append(
-            TableCell(
-                text=line.text,
-                row_start=len(rows) - 1,
-                row_end=len(rows),
-                column_start=column,
-                column_end=column + 1,
-                bbox=line.bbox,
-                header=False,
+            values[column] = line.text
+            cells.append(
+                TableCell(
+                    text=line.text,
+                    row_start=len(rows),
+                    row_end=len(rows) + 1,
+                    column_start=column,
+                    column_end=column + 1,
+                    bbox=line.bbox,
+                    header=False,
+                )
             )
-        )
+        rows.append(values)
+        last_bottom = max(line.bbox[3] for line in row)
+    if not rows:
+        return None
     boxes = [cell.bbox for cell in cells if cell.bbox]
     view = [[""] * count, ["---"] * count, *rows]
     return TableStructure(

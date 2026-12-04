@@ -1,9 +1,13 @@
+import re
 from math import isfinite
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field
 
 from app.modules.system.schemas import Id
+
+PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
+SECTION_HEADING = re.compile(r"^\s*(?:第[一二三四五六七八九十百\d]+条|[一二三四五六七八九十]+、)")
 
 
 def validate_box(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:

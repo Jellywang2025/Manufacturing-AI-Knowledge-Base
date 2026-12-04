@@ -161,6 +161,9 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "双方未约定于2031年4月18日交货。",
         "双方约定不于2031年4月18日交货。",
         "双方约定于2031年4月18日前后交货。",
+        "双方尚未就本项目备件约定于2031年4月18日交货。",
+        "双方原则上约定于2031年4月18日交货。",
+        "经甲方书面确认后乙方须于2031年4月18日交货。",
         "首批备件最早于2031年4月18日交货。",
     ],
 )
@@ -224,11 +227,17 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         source(2, "现场检测", 0.80, 0.17),
         source(2, "2", 0.05, 0.24),
         source(2, "专用备件", 0.25, 0.24),
+        source(2, "13. 防潮保存。", 0.55, 0.24),
+        source(2, "现场复检", 0.80, 0.243),
     ]
     table = electronic_tables(first)
     assert electronic_continuation([source(2, "96. 合同变更事项。", 0.55, 0.17)], table[0]) is None
     continued = electronic_continuation(following, table[0])
     assert continued is not None
+    assert (
+        electronic_continuation([source(2, "第八条 违约责任", 0.05, 0.11), *following], table[0])
+        is None
+    )
     pages = [
         RecognitionPage(page_no=1, source="ELECTRONIC", lines=first, tables=table),
         RecognitionPage(page_no=2, source="ELECTRONIC", lines=following, tables=[continued]),
@@ -247,6 +256,7 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     current = document_tables(pages, [approved])[0]
     assert current["rows"][2][1] == "1 电机检修台"
     assert current["rows"][2][3] == "现场检测"
+    assert current["rows"][3][3] == "现场复检"
     assert current["continuations"][0]["owner_cell"]["source"] == "HUMAN"
     assert continued.rows[0][1] == ""
     assert any(
@@ -254,14 +264,20 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     )
 
 
-@pytest.mark.parametrize("header_lines", [1, 10])
-def test_electronic_header_above_smaller_scan_still_runs_page_ocr(header_lines: int) -> None:
+@pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])
+def test_electronic_header_above_smaller_scan_still_runs_page_ocr(
+    header_lines: int, pieces: int
+) -> None:
     # 图块约占原页 15%，放在电子页眉下方。
     layer = " ".join(
         f"BT /F1 13 Tf 35 {755 - i * 32} Td (Electronic header row {i}) Tj ET"
         for i in range(header_lines)
     )
-    drawing = layer.encode() + b" q 400 0 0 180 35 120 cm /Scan Do Q"
+    blocks = " ".join(
+        f"q {400 // pieces} 0 0 180 {35 + i * (400 // pieces)} 120 cm /Scan Do Q"
+        for i in range(pieces)
+    )
+    drawing = (layer + " " + blocks).encode()
     nodes = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -297,11 +313,21 @@ def test_reviewed_subtotal_retains_approval_when_only_an_input_source_changes(
     assert isinstance(app, FastAPI)
 
     class ContradictingPrint:
+        quantity_y = 584
+
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             values = case.recognition.recognize_page(original, page_no, engine=engine)
+            if page_no == 2:
+                return [
+                    line("备件数量：2台", 48, self.quantity_y)
+                    if value["text"] == "备件数量：2台"
+                    else value
+                    for value in values
+                ]
             return [*values, line("备件小计：18万元", 48, 688)] if page_no == 3 else values
 
-    app.state.ocr_provider = ContradictingPrint()
+    provider = ContradictingPrint()
+    app.state.ocr_provider = provider
     recognize(case, force=True)
     items = review_items(case)
     unit_price = items["spare_unit_price"]["id"]
@@ -338,3 +364,48 @@ def test_reviewed_subtotal_retains_approval_when_only_an_input_source_changes(
         for item in after["evidence"]
     )
     assert review_items(case)["spare_subtotal"]["status"] == "CONFIRMED"
+    provider.quantity_y = 603
+    recognize(case, force=True)
+    revised = formal(case)["spare_subtotal"]
+    assert revised["value"] == "120000.00"
+    assert any(
+        source["bbox"] == line("备件数量：2台", 48, 603)["bbox"] for source in revised["evidence"]
+    )
+    manual_source = {"page_no": 2, "text": "核准小计 12万元", "bbox": [0.12, 0.61, 0.5, 0.64]}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": items["spare_subtotal"]["id"],
+                    "action": "CORRECT",
+                    "value": "120000",
+                    "source": manual_source,
+                }
+            ],
+        ),
+        204,
+    )
+    assert any(
+        source["text"] == manual_source["text"] and source["page_no"] == 2
+        for source in formal(case)["spare_subtotal"]["evidence"]
+    )
+
+
+def test_advance_formula_with_printed_result_needs_the_underlying_amount() -> None:
+    texts = ["合同总金额：18万元", "预付款比例：20%", "预付款：合同总金额 × 预付款比例 = 12万元"]
+    sources = [
+        SourceLine(page_no=1, text=text, bbox=(0.1, i / 10, 0.9, i / 10 + 0.04), confidence=1)
+        for i, text in enumerate(texts)
+    ]
+    facts = {
+        item.field: item
+        for item in extract([RecognitionPage(page_no=1, source="ELECTRONIC", lines=sources)])
+    }
+    derived = facts["advance_payment"]
+    assert derived.dependencies == ["contract_total", "advance_rate"]
+    assert derived.printed_value == "120000"
+    assert recalculated(derived, [None, facts["advance_rate"]], reviewed_amount=True).value is None
+    assert (
+        recalculated(derived, [facts["contract_total"], facts["advance_rate"]]).status == "PENDING"
+    )

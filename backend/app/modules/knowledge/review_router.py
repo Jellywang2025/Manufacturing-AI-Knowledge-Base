@@ -77,6 +77,7 @@ def visual_review(
             document.media_type,
             form.page_no,
             None if document.allow_download else (viewer, name),
+            max_edge=1152,
         )
         try:
             suggestions = gateway.local_visual_hints(raster)

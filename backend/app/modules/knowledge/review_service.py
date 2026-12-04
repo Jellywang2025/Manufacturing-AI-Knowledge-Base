@@ -222,13 +222,16 @@ def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, resc
             formulas[item.field] = item
         else:
             set_fact(db, row, item)
-    changed_inputs = {
-        field
-        for field, row in rows.items()
-        if field not in formulas
-        and (previous[field].value if field in previous else None)
-        != (row.data.get("value") if row.active else None)
-    }
+    changed_inputs = set()
+    for field, row in rows.items():
+        if field in formulas:
+            continue
+        before = previous.get(field)
+        after = Fact.model_validate(row.data) if row.active else None
+        if ((before.value, before.evidence) if before else None) != (
+            (after.value, after.evidence) if after else None
+        ):
+            changed_inputs.add(field)
     recompute(db, rows, changed_inputs, operation, log=False, formulas=formulas)
     if rescan:
         for field, row in rows.items():
@@ -252,6 +255,11 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
                 manual=True,
             ),
         ]
+        if current.dependencies:
+            update["calculation_source"] = [
+                *update["evidence"],
+                *(line for line in current.calculation_source if not line.manual),
+            ]
     if current.field.startswith("parameter_continuation"):
         if "continuation_confirmed" in decision.model_fields_set:
             update["continuation_confirmed"] = decision.continuation_confirmed is True
@@ -315,7 +323,7 @@ def apply_decisions(
     for field, (current, updated) in updates.items():
         if current.dependencies and updated.value is not None:
             calculated = recalculated(
-                current,
+                updated,
                 [effective.get(key) for key in current.dependencies],
                 reviewed_amount=True,
             )

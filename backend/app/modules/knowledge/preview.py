@@ -98,12 +98,19 @@ def stamp(image: Image.Image, user_id: int, username: str | None) -> None:
 
 
 def render_page(
-    data: bytes, media_type: str, page_no: int, viewer: tuple[int, str | None] | None
+    data: bytes,
+    media_type: str,
+    page_no: int,
+    viewer: tuple[int, str | None] | None,
+    *,
+    max_edge: int | None = None,
 ) -> tuple[bytes, int, str]:
     try:
         raster, count = raster_page(data, media_type, page_no)
     except (pdfium.PdfiumError, OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(422, "此页暂时无法预览", headers=NO_STORE) from None
+    if max_edge is not None:
+        raster.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     # 输出新生成的像素，丢弃源文件中的附件、元数据和文档脚本。
     size = (max(400, raster.width), max(144, raster.height)) if viewer else raster.size
     image = Image.new("RGBA", size, "white")
