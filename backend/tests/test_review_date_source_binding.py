@@ -1,8 +1,13 @@
 """人工日期校准的出处须能从公开资料复核入口回读。"""
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
 from fastapi import FastAPI
 from test_document_review_contract import (
+    DEADLINE,
     DELIVERY_DATE,
     ReviewCase,
     decide,
@@ -20,7 +25,7 @@ from app.modules.knowledge.review_models import ReviewFact
 __all__ = ["published_library", "review_case"]
 
 
-def use_date_reread(case: ReviewCase) -> list[int]:
+def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = None) -> list[int]:
     app = case.client.app
     assert isinstance(app, FastAPI)
     calls: list[int] = []
@@ -29,6 +34,8 @@ def use_date_reread(case: ReviewCase) -> list[int]:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             assert original == case.recognition.original
             assert engine == "LOCAL_CPU"
+            if before_read is not None:
+                before_read()
             calls.append(page_no)
             if page_no != 3:
                 return case.recognition.recognize_page(original, page_no, engine=engine)
@@ -103,6 +110,58 @@ def test_wrong_date_source_rejects_the_entire_batch(
     assert formal(case) == old
     assert case.get("calibration-logs") == logs
     assert review_items(case) == fields
+
+
+def test_date_reread_cannot_overwrite_a_concurrent_calibration_without_client_revision(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    case.recognition.has_deadline_line = False
+    recognize(case)
+    fields = review_items(case)
+    started, release = Event(), Event()
+
+    def wait_on_original_page() -> None:
+        started.set()
+        assert release.wait(10), "补读原页期间未释放校准事务"
+
+    use_date_reread(case, wait_on_original_page)
+    batch = [
+        {"item_id": fields["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+        {
+            "item_id": fields["completion_deadline"]["id"],
+            "action": "CORRECT",
+            "value": "2031-05-07",
+            "source": {
+                "page_no": 3,
+                "bbox": [0.079, 0.117, 0.51, 0.15],
+                "text": "2031年5月7日前供货完毕。",
+            },
+        },
+    ]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(decide, case, batch)
+        try:
+            assert started.wait(10), "未进入日期原页补读"
+            assert_status(
+                decide(
+                    case,
+                    [
+                        {
+                            "item_id": fields["advance_rate"]["id"],
+                            "action": "CORRECT",
+                            "value": "0.25",
+                        }
+                    ],
+                ),
+                204,
+            )
+        finally:
+            release.set()
+        assert_status(pending.result(timeout=10), 409)
+    after = formal(case)
+    assert after["advance_rate"]["value"] == "0.25"
+    assert "completion_deadline" not in after
 
 
 def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
@@ -197,6 +256,80 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase) -> None
         204,
     )
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
+
+
+@pytest.mark.parametrize(
+    "actual_text",
+    ["实际到货时间待确认，付款日期为2031年4月19日。", "截至2031年4月19日尚未实际到货。"],
+)
+def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
+    review_case: ReviewCase, actual_text: str
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MergedArrival:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, line(actual_text, 48, 660)] if page_no == 2 else lines
+
+    app.state.ocr_provider = MergedArrival()
+    recognize(case)
+    arrival = review_items(case)["actual_arrival_date"]
+    assert arrival["status"] == "PENDING"
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": arrival["id"],
+                    "action": "CORRECT",
+                    "value": "2031-04-19",
+                    "source": {**arrival["evidence"][0], "text": "2031年4月19日"},
+                }
+            ],
+        ),
+        422,
+    )
+    assert "actual_arrival_date" not in formal(case)
+
+
+def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class DamagedDeadline:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            return [
+                {**raw, "text": "2031年5月?日前供货完毕。"} if raw["text"] == DEADLINE else raw
+                for raw in case.recognition.recognize_page(original, page_no, engine=engine)
+            ]
+
+    app.state.ocr_provider = DamagedDeadline()
+    recognize(case)
+    deadline = review_items(case)["completion_deadline"]
+    assert deadline["status"] == "PENDING"
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": deadline["id"],
+                    "action": "CORRECT",
+                    "value": "2031-05-07",
+                    "source": {**deadline["evidence"][0], "text": "2031年5月7日前供货完毕。"},
+                }
+            ],
+        ),
+        204,
+    )
+    approved = formal(case)["completion_deadline"]
+    assert approved["value"] == "2031-05-07"
+    assert deadline["evidence"][0] in approved["context"]
 
 
 def test_missing_date_requires_readback_from_the_selected_original_page(

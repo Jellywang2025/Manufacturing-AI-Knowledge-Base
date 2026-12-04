@@ -171,27 +171,58 @@ def item(document_id: Id, item_id: Id, context: Read, db: Database) -> dict[str,
     return review_service.item_view(row, document, can_review=can_review)
 
 
-@router.post("/documents/{document_id}/review-decisions", status_code=204)
-def decisions(
-    document_id: Id, form: BatchDecision, request: Request, context: Read, db: Database
-) -> None:
+def prepare_decisions(
+    db: Session,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    document_id: int,
+    form: BatchDecision,
+) -> tuple[PermissionContext, review_service.DateSourceNeeded, Engine] | None:
+    context = require_visual_read(get_web_context(get_permission_context(request, db, credentials)))
     try:
         review_service.apply_decisions(db, context, document_id, form.items)
-        return
     except review_service.DateSourceNeeded as needed:
-        document, page_numbers = needed.document, sorted(needed.pages)
         engine = cast(Engine, db.get_bind())
-        db.expunge(document)
-        # 局部重读发生在写入前，等待离线识别期间释放资料锁和事务。
-        db.rollback()
+        db.expunge(needed.document)
+        return context, needed, engine
+    return None
+
+
+@router.post("/documents/{document_id}/review-decisions", status_code=204)
+async def decisions(
+    document_id: Id,
+    form: BatchDecision,
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> None:
+    async with db_session(request) as db:
+        pending = await run_in_threadpool(
+            prepare_decisions, db, request, credentials, document_id, form
+        )
+    if pending is None:
+        return
+    context, needed, engine = pending
+    # 补读期间不占用数据库会话、资料锁或 SQLite 的请求锁。
+    failure = None
     try:
-        pages = read_date_pages(request, context, document, page_numbers, engine)
-    except HTTPException:
-        review_service.writable_document(db, context, document_id, lock=False)
-        raise
-    review_service.apply_decisions(
-        db, context, document_id, form.items, checked_pages={page.page_no: page for page in pages}
-    )
+        pages = await to_thread(
+            read_date_pages, request, context, needed.document, sorted(needed.pages), engine
+        )
+    except HTTPException as error:
+        pages = []
+        failure = error
+    async with db_session(request) as db:
+        context, _ = await run_in_threadpool(visual_document, db, request, credentials, document_id)
+        if failure is not None:
+            raise failure
+        await run_in_threadpool(
+            review_service.apply_decisions,
+            db,
+            context,
+            document_id,
+            needed.decisions,
+            checked_pages={page.page_no: page for page in pages},
+        )
 
 
 def read_date_pages(

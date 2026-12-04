@@ -24,6 +24,7 @@ from app.modules.knowledge.review_extraction import (
     DATE,
     DATE_FIELDS,
     NUMBER,
+    OTHER_DATE,
     CandidateLine,
     Fact,
     calendar_value,
@@ -50,13 +51,21 @@ from app.modules.knowledge.review_types import (
 )
 from app.modules.system.models import User, as_utc
 
-DATE_SPAN = re.compile(rf"{DATE.pattern}|(?<!\d)\d{{4}}-\d{{2}}-\d{{2}}(?!\d)")
+MASKED_DIGIT = r"[\d?█■□�]"
+DATE_SPAN = re.compile(
+    rf"{DATE.pattern}|(?<!\d)\d{{4}}-\d{{2}}-\d{{2}}(?!\d)"
+    rf"|{MASKED_DIGIT}{{4}}\s*年\s*{MASKED_DIGIT}{{1,2}}\s*月\s*"
+    rf"{MASKED_DIGIT}{{1,2}}\s*[日号]"
+)
 
 
 class DateSourceNeeded(Exception):
-    def __init__(self, document: Document, pages: set[int]) -> None:
+    def __init__(
+        self, document: Document, pages: set[int], decisions: list[ReviewDecision]
+    ) -> None:
         self.document = document
         self.pages = pages
+        self.decisions = decisions
 
 
 def writable_document(
@@ -475,8 +484,21 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
     if len(dates) != 1:
         return None
     token = dates[0]
+    before, after = text[: token.start()], text[token.end() :]
+    if field == "actual_arrival_date":
+        # 同行的到货说明可能与付款、验收等日期并排。实际日期须由自己的分句说明。
+        before = re.split(r"[,.，。;；!?！？]", before)[-1]
+        after = re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0]
+        clause = before + after
+        if any(
+            item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
+        ) or re.search(
+            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|未实际|未到货|未送达|不晚于|不早于",
+            clause,
+        ):
+            return None
     # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
-    original_text = text[: token.start()] + "2000年1月2日" + text[token.end() :]
+    original_text = before + "2000年1月2日" + after
     clean = [
         line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
         for line in sources
@@ -584,7 +606,12 @@ def apply_decisions(
             raise HTTPException(422, str(error), headers=service.NO_STORE) from None
         updates[row.field] = current, updated
     if needed_pages:
-        raise DateSourceNeeded(document, needed_pages)
+        # 补读期间会释放写锁，即使旧客户端省略版本，也须防止覆盖同批字段的新更正。
+        pinned = [
+            decision.model_copy(update={"revision": by_id[decision.item_id].revision})
+            for decision in decisions
+        ]
+        raise DateSourceNeeded(document, needed_pages, pinned)
 
     effective = {
         field: updates[field][1] if field in updates else Fact.model_validate(row.data)
