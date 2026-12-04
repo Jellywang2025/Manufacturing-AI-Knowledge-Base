@@ -281,6 +281,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "如乙方已于2031年4月19日到货，请安排卸货。",
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
         "乙方已于2031年4月19日到货吗。",
+        "乙方已于2031年4月19日到货的话，请安排卸货。",
         "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期为2031年4月19日或2031年4月20日。",
     ],
@@ -344,6 +345,31 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     right = {**wrong, "bbox": [x1 + width * 0.61, y1, x2, y2]}
     assert_status(decide(case, [{**change, "source": right}]), 204)
     assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == right["bbox"]
+
+
+def test_actual_arrival_value_cell_is_not_counted_twice_when_joined_with_a_label(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    label = {**line("收货记录：", 60, 660), "bbox": [0.10, 0.82, 0.25, 0.86]}
+    value = {**line("乙方已于2031年4月19日到货。", 162, 660), "bbox": [0.27, 0.82, 0.90, 0.86]}
+
+    class WithSeparateLabel:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, label, value] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithSeparateLabel()
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    source = {"page_no": 2, "bbox": [0.43, 0.82, 0.81, 0.86], "text": "2031年4月19日"}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19", "source": source}
+    assert_status(decide(case, [change]), 204)
+    approved = formal(case)["actual_arrival_date"]
+    assert approved["evidence"][0]["bbox"] == source["bbox"]
+    assert any(line["text"] == label["text"] for line in approved["context"])
 
 
 def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(

@@ -497,7 +497,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
     ) or re.search(
         r"待确认|待定|未确定|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
         r"|待.{0,12}(?:确认|核实|核验|核对)|[吗么]$"
-        r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若"
+        r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
         r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
         clause,
@@ -545,7 +545,7 @@ def date_source(
     *,
     expected: str | None = None,
 ) -> list[SourceLine]:
-    matches = []
+    matches: dict[tuple[tuple[float, float, float, float], str, int, int], list[SourceLine]] = {}
     for line in page_lines(page):
         token = date_in_field(field, line.text, line.sources)
         if token is None or (expected is not None and observed_date(token) != expected):
@@ -555,14 +555,17 @@ def date_source(
         value_offset = len(line.text) - len(text)
         if token.start() < value_offset:
             continue
+        start = token.start() - value_offset
+        end = token.end() - value_offset
         if covers_field_box(
             selection,
             line.sources,
-            line_x_at(value_line, text, token.start() - value_offset),
-            line_x_at(value_line, text, token.end() - value_offset),
+            line_x_at(value_line, text, start),
+            line_x_at(value_line, text, end),
         ):
-            matches.append(line.sources)
-    return matches[0] if len(matches) == 1 else []
+            # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
+            matches.setdefault((value_line.bbox, text, start, end), line.sources)
+    return next(iter(matches.values())) if len(matches) == 1 else []
 
 
 def saved_date_source(current: Fact, selection: SourceAnchor, expected: str) -> list[SourceLine]:
