@@ -117,7 +117,7 @@ def test_date_reread_cannot_overwrite_a_concurrent_calibration_without_client_re
 ) -> None:
     case = review_case
     case.recognition.has_deadline_line = False
-    recognize(case)
+    recognize(case, force=True)
     fields = review_items(case)
     started, release = Event(), Event()
 
@@ -181,7 +181,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
             ]
 
     app.state.ocr_provider = MisreadDelivery()
-    recognize(case)
+    recognize(case, force=True)
     date = review_items(case)["delivery_date"]
     old = formal(case)["delivery_date"]
     machine = old["evidence"][0]
@@ -224,7 +224,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase) -> None
             return [*lines, line(actual, 48, 660)] if page_no == 2 else lines
 
     app.state.ocr_provider = WithActualArrival()
-    recognize(case)
+    recognize(case, force=True)
     fields = review_items(case)
     source = fields["actual_arrival_date"]["evidence"][0]
     assert_status(
@@ -275,7 +275,7 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
             return [*lines, line(actual_text, 48, 660)] if page_no == 2 else lines
 
     app.state.ocr_provider = MergedArrival()
-    recognize(case)
+    recognize(case, force=True)
     arrival = review_items(case)["actual_arrival_date"]
     assert arrival["status"] == "PENDING"
     assert_status(
@@ -310,7 +310,7 @@ def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(
             ]
 
     app.state.ocr_provider = DamagedDeadline()
-    recognize(case)
+    recognize(case, force=True)
     deadline = review_items(case)["completion_deadline"]
     assert deadline["status"] == "PENDING"
     assert_status(
@@ -337,7 +337,7 @@ def test_missing_date_requires_readback_from_the_selected_original_page(
 ) -> None:
     case = review_case
     case.recognition.has_deadline_line = False
-    recognize(case)
+    recognize(case, force=True)
     fields = review_items(case)
     deadline = fields["completion_deadline"]
     before = formal(case)

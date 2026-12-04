@@ -138,7 +138,7 @@ def test_title_only_correction_requires_a_separate_source_anchor(
 ) -> None:
     case: ReviewCase = request.getfixturevalue("review_case")
     case.recognition.has_deadline_line = False
-    recognize(case)
+    recognize(case, force=True)
     use_date_reread(case)
     row = review_items(case)["completion_deadline"]
     change = {"item_id": row["id"], "action": "CORRECT", "value": "2031-05-07"}
