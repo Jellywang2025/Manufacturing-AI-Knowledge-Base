@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import Decimal
 from typing import Any
-from unicodedata import east_asian_width
+from unicodedata import east_asian_width, normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -407,6 +407,20 @@ def line_x_at(line: SourceLine, text: str, index: int) -> float:
     return left + (right - left) * value_fraction
 
 
+def date_x_span(line: SourceLine, text: str, start: int, end: int) -> tuple[float, float] | None:
+    # 文本识别用归一化数字，坐标仍按原机读字符宽度分配。
+    widths = []
+    for char in line.text.strip():
+        length = len(normalize("NFKC", char))
+        width = 2 if east_asian_width(char) in ("W", "F") else 1
+        widths.extend([width / length] * length)
+    if len(widths) != len(text) or not widths:
+        return None
+    left, _, right, _ = line.bbox
+    scale = (right - left) / sum(widths)
+    return left + scale * sum(widths[:start]), left + scale * sum(widths[:end])
+
+
 def inline_value_left(field: str, line: SourceLine) -> float | None:
     text = normalized(line.text)
     delimiter = re.search(r"[:=]\s*", text)
@@ -481,14 +495,23 @@ def observed_date(token: re.Match[str]) -> str | None:
 
 def records_actual_arrival(before: str, after: str) -> bool:
     sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
-    if re.search(r"(?:^|[:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要)", sentence) or re.match(
-        r"[^,.，。;；!?！？]*[?？]", after
-    ):
+    if re.search(r"(?:^|[:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
-    boundary = rf"[,.，。;；!?！？]|\s{{2,}}(?={OTHER_DATE.pattern})"
+    label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际|实付|付款|支付|签订|签署|验收|结算|发票)"
+    boundary = rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时))"
     before = re.sub(r"\s+", "", re.split(boundary, before.rstrip())[-1])
-    after = re.sub(r"\s+", "", re.split(boundary, after.lstrip(), maxsplit=1)[0])
+    parts = re.split(rf"({boundary})", after.lstrip(), maxsplit=1)
+    after = re.sub(r"\s+", "", parts[0])
+    if len(parts) > 1 and (
+        parts[1] in {"?", "？"}
+        or re.match(
+            rf"\s*(?:否则|(?:尚|仍|有)?待[^,.，。;；!?！？]{{0,12}}(?:确认|核实|核验|核对)"
+            rf"|或\s*(?:为|是|于)?\s*(?={DATE_SPAN.pattern}))",
+            parts[2],
+        )
+    ):
+        return False
     clause = before + after
     if DATE_SPAN.search(clause):
         return False
@@ -557,12 +580,8 @@ def date_source(
             continue
         start = token.start() - value_offset
         end = token.end() - value_offset
-        if covers_field_box(
-            selection,
-            line.sources,
-            line_x_at(value_line, text, start),
-            line_x_at(value_line, text, end),
-        ):
+        span = date_x_span(value_line, text, start, end)
+        if span and covers_field_box(selection, line.sources, *span):
             # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
             matches.setdefault((value_line.bbox, text, start, end), line.sources)
     return next(iter(matches.values())) if len(matches) == 1 else []

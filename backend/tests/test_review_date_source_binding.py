@@ -219,6 +219,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
         "实际到货日期为  2031年4月19日。",
         "乙方已于2031年4月19日到货。",
         "实际到货日期为2031年4月19日，是否可以付款？",
+        "乙方已于2031年4月19日到货 付款日期是2031年4月20日吗？",
     ],
 )
 def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual: str) -> None:
@@ -279,11 +280,14 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方定于2031年4月19日实际到货。",
         "乙方是否已于2031年4月19日到货？",
         "如乙方已于2031年4月19日到货，请安排卸货。",
+        "除非乙方已于2031年4月19日到货，否则不得卸货。",
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
         "乙方已于2031年4月19日到货吗。",
         "乙方已于2031年4月19日到货的话，请安排卸货。",
         "实际到货日期：2031年4月19日待甲方核实。",
+        "实际到货日期：2031年4月19日，待甲方核实。",
         "实际到货日期为2031年4月19日或2031年4月20日。",
+        "实际到货日期为2031年4月19日，或2031年4月20日。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
@@ -319,7 +323,7 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     assert "actual_arrival_date" not in formal(case)
 
 
-@pytest.mark.parametrize("gap", ["，", "    "])
+@pytest.mark.parametrize("gap", ["，", " ", "    "])
 def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     review_case: ReviewCase, gap: str
 ) -> None:
@@ -345,6 +349,37 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     right = {**wrong, "bbox": [x1 + width * 0.61, y1, x2, y2]}
     assert_status(decide(case, [{**change, "source": right}]), 204)
     assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == right["bbox"]
+
+
+def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    paid, received = "２０３１年４月２０日", "２０３１年４月１９日"
+    text = (
+        "批号：" + "Ａ" * 39 + f"，付款日期为{paid}，实际到货日期为{received}，"
+        "仓库收到货物后将逐一登记设备型号及包装箱号并把完整的装箱清单交仓库经办人复核。"
+    )
+
+    class WithFullWidthDates:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            raw = {**line(text, 30, 660), "bbox": [0.05, 0.82, 0.95, 0.86]}
+            return [*lines, raw] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithFullWidthDates()
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19"}
+    for printed_date, expected_status in [(paid, 422), (received, 204)]:
+        start = text.index(printed_date)
+        left = 0.05 + 0.90 * start / len(text)
+        right = 0.05 + 0.90 * (start + len(printed_date)) / len(text)
+        source = {"page_no": 2, "bbox": [left, 0.82, right, 0.86], "text": "2031年4月19日"}
+        assert_status(decide(case, [{**change, "source": source}]), expected_status)
+    assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
 
 
 def test_actual_arrival_value_cell_is_not_counted_twice_when_joined_with_a_label(
