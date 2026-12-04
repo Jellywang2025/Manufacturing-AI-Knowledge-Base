@@ -42,17 +42,27 @@ from app.modules.knowledge.schemas import (
     DocumentView,
     MembershipView,
     PermissionLogView,
+    PersonalAccess,
     SpaceInput,
     UploadInput,
     UserGrantInput,
 )
-from app.modules.system.models import Department, User, as_utc, utc_now
+from app.modules.system.models import (
+    Department,
+    Role,
+    RolePermission,
+    User,
+    UserRole,
+    as_utc,
+    utc_now,
+)
 from app.modules.system.service import audit
 
 NAMESPACE = "enterprise-docs"
 NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 logger = getLogger(__name__)
 STORAGE_FAILURES = (OSError, MinioException, HTTPError)
+PERSONAL_LOG_PREFIX = "personal:"
 
 
 def unavailable() -> HTTPException:
@@ -115,7 +125,7 @@ def save_space(
     if actual != members:
         raise HTTPException(422, "空间成员必须是本企业的账号")
     action = "knowledge.space.update" if space else "knowledge.space.create"
-    changed_members: set[int] = set()
+    changed_readers: set[int] = set()
     before: dict[tuple[int, int], str] = {}
     if space is None:
         space = Space(workspace_id=workspace_id, name=form.name)
@@ -125,16 +135,18 @@ def save_space(
         snapshot = space_membership(db, space)
         if form.revision is not None and form.revision != snapshot.revision:
             raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
-        changed_members = members.symmetric_difference(snapshot.member_ids)
-        before = member_access(db, space.id, user_ids=changed_members)
+        changed_readers = read_eligible_user_ids(
+            db, workspace_id, members.symmetric_difference(snapshot.member_ids)
+        )
+        before = member_access(db, space.id, user_ids=changed_readers)
         space.name = form.name
         db.execute(delete(SpaceMember).where(SpaceMember.space_id == space.id))
     db.add_all(SpaceMember(space_id=space.id, user_id=user_id) for user_id in sorted(members))
-    if changed_members:
+    if changed_readers:
         db.flush()
         db.add_all(
             access_logs(
-                actor_id(context), before, member_access(db, space.id, user_ids=changed_members)
+                actor_id(context), before, member_access(db, space.id, user_ids=changed_readers)
             )
         )
     audit(db, context.user_id, workspace_id, action, space.id)
@@ -362,14 +374,32 @@ def read_acl(db: Session, document: Document) -> AccessInput:
     return acl.model_copy(update={"revision": sha256(acl.model_dump_json().encode()).hexdigest()})
 
 
+def read_eligible_user_ids(
+    db: Session, workspace_id: int, candidates: set[int] | Select[tuple[int]]
+) -> set[int]:
+    # 保存前固定岗位资格，避免把其他事务的岗位变更归入本次授权日志。
+    return set(
+        db.scalars(
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .join(RolePermission, RolePermission.role_id == Role.id)
+            .where(
+                UserRole.user_id.in_(candidates),
+                Role.workspace_id == workspace_id,
+                RolePermission.permission_code == READ,
+            )
+        )
+    )
+
+
 def member_access(
     db: Session,
     space_id: int,
     *,
     document_id: int | None = None,
-    user_ids: set[int] | None = None,
+    user_ids: set[int],
 ) -> dict[tuple[int, int], str]:
-    if user_ids is not None and not user_ids:
+    if not user_ids:
         return {}
     access = document_access(User.id, User.dept_id)
     query = (
@@ -378,30 +408,36 @@ def member_access(
         .join(Space, Space.id == Document.space_id)
         .join(SpaceMember, SpaceMember.space_id == Space.id)
         .join(User, (User.id == SpaceMember.user_id) & (User.workspace_id == Space.workspace_id))
-        .where(Space.id == space_id)
+        .where(Space.id == space_id, User.id.in_(user_ids))
     )
     if document_id is not None:
         query = query.where(Document.id == document_id)
-    if user_ids is not None:
-        query = query.where(User.id.in_(user_ids))
     return {(doc_id, user_id): value for doc_id, user_id, value in db.execute(query)}
 
 
 def access_logs(
-    actor: int, before: dict[tuple[int, int], str], after: dict[tuple[int, int], str]
+    actor: int,
+    before: dict[tuple[int, int], str],
+    after: dict[tuple[int, int], str],
+    *,
+    personal_changes: dict[tuple[int, int], tuple[PersonalAccess, PersonalAccess]] | None = None,
 ) -> list[PermissionLog]:
+    personal_changes = personal_changes or {}
     changes = []
-    for key in sorted(before.keys() | after.keys()):
+    for key in sorted(before.keys() | after.keys() | personal_changes.keys()):
         old, new = before.get(key, Access.DENY), after.get(key, Access.DENY)
-        if old != new:
+        personal = personal_changes.get(key)
+        if old != new or personal is not None:
+            # 同一个人的配置与实际权限共用一条记录。旧值和新值两列保留实际权限语义。
+            field = PERSONAL_LOG_PREFIX + ":".join(personal) if personal else "access"
             changes.append(
                 PermissionLog(
                     document_id=key[0],
                     actor_id=actor,
                     subject_user_id=key[1],
-                    field="access",
-                    old_access=old,
-                    new_access=new,
+                    field=field,
+                    old_access=old if old != new else None,
+                    new_access=new if old != new else None,
                 )
             )
     return changes
@@ -434,12 +470,14 @@ def update_acl(
     old = read_acl(db, document)
     if form.revision is not None and form.revision != old.revision:
         raise HTTPException(409, "文件授权已更新，请关闭后重新打开授权设置", headers=NO_STORE)
-    before = member_access(db, document.space_id, document_id=document.id)
+    space_members = select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id)
+    readers = read_eligible_user_ids(db, context.selected_workspace(), space_members)
+    before = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
     db.execute(delete(UserGrant).where(UserGrant.document_id == document.id))
     db.execute(delete(DepartmentGrant).where(DepartmentGrant.document_id == document.id))
     save_grants(db, document, form)
     db.flush()
-    after = member_access(db, document.space_id, document_id=document.id)
+    after = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
     # FDE 的原件权限同样来自明确个人授权，但 FDE 账号不在企业空间成员表。
     old_personal = {grant.user_id: grant.access for grant in old.user_grants}
     new_personal = {grant.user_id: grant.access for grant in form.user_grants}
@@ -452,7 +490,15 @@ def update_acl(
         before[document.id, user_id] = old_personal.get(user_id, Access.DENY)
         after[document.id, user_id] = new_personal.get(user_id, Access.DENY)
     actor = actor_id(context)
-    changes = access_logs(actor, before, after)
+    personal_changes: dict[tuple[int, int], tuple[PersonalAccess, PersonalAccess]] = {
+        (document.id, user_id): (
+            old_personal.get(user_id, "UNSET"),
+            new_personal.get(user_id, "UNSET"),
+        )
+        for user_id in old_personal.keys() | new_personal.keys()
+        if old_personal.get(user_id) != new_personal.get(user_id)
+    }
+    changes = access_logs(actor, before, after, personal_changes=personal_changes)
     changes.extend(department_grant_logs(actor, document.id, old, form))
     if old.scope_type != document.scope_type:
         changes.append(
@@ -497,22 +543,33 @@ def permission_logs(
         query = query.where(
             PermissionLog.document_id.in_(readable_document_ids(context, document.space_id))
         )
-    records = db.execute(query)
-    return [
-        PermissionLogView(
-            id=log.id,
-            actor_id=log.actor_id,
-            actor_name=name,
-            subject_user_id=log.subject_user_id,
-            subject_dept_id=log.subject_dept_id,
-            subject_name=department_name if log.subject_dept_id is not None else subject_name,
-            field=log.field,
-            old_access=log.old_access,
-            new_access=log.new_access,
-            created_at=as_utc(log.created_at),
+    views = []
+    for log, name, subject_name, department_name in db.execute(query):
+        field = log.field
+        old_personal: PersonalAccess | None = None
+        new_personal: PersonalAccess | None = None
+        if field.startswith(PERSONAL_LOG_PREFIX):
+            previous, current = field.removeprefix(PERSONAL_LOG_PREFIX).split(":")
+            old_personal = "UNSET" if previous == "UNSET" else Access(previous)
+            new_personal = "UNSET" if current == "UNSET" else Access(current)
+            field = "personal" if log.old_access is None else "access"
+        views.append(
+            PermissionLogView(
+                id=log.id,
+                actor_id=log.actor_id,
+                actor_name=name,
+                subject_user_id=log.subject_user_id,
+                subject_dept_id=log.subject_dept_id,
+                subject_name=department_name if log.subject_dept_id is not None else subject_name,
+                field=field,
+                old_access=log.old_access,
+                new_access=log.new_access,
+                old_personal_access=old_personal,
+                new_personal_access=new_personal,
+                created_at=as_utc(log.created_at),
+            )
         )
-        for log, name, subject_name, department_name in records
-    ]
+    return views
 
 
 def readable_document(
