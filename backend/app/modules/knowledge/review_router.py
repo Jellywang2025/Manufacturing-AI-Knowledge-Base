@@ -67,6 +67,25 @@ def visual_source(
     return context, document, watermark
 
 
+def visual_hints(
+    request: Request,
+    context: PermissionContext,
+    document: Document,
+    watermark: tuple[int, str | None] | None,
+    provider: OfflineOcr | OcrProvider,
+    page_no: int,
+) -> list[dict[str, Any]]:
+    data = original(request, context, document)
+    if not isinstance(provider, OfflineOcr):
+        return provider.recognize_page(data, page_no, engine="LOCAL_VISION")
+    gateway: ModelGateway = request.app.state.model_gateway
+    raster, _, _ = preview.render_page(data, document.media_type, page_no, watermark, max_edge=1152)
+    try:
+        return gateway.local_visual_hints(raster)
+    except ValueError as error:
+        raise HTTPException(503, str(error), headers=service.NO_STORE) from None
+
+
 @router.get("/documents/{document_id}/recognition")
 def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
@@ -116,27 +135,19 @@ async def visual_review(
         )
 
     # 原件读取、渲染与模型等待期间均不持有数据库会话。
-    data = await to_thread(original, request, context, document)
     failure = None
-    if isinstance(provider, OfflineOcr):
-        gateway: ModelGateway = request.app.state.model_gateway
-        raster, _, _ = await to_thread(
-            preview.render_page, data, document.media_type, form.page_no, watermark, max_edge=1152
-        )
-        try:
-            suggestions = await to_thread(gateway.local_visual_hints, raster)
-        except ValueError as error:
-            suggestions = []
-            failure = str(error)
-    else:
+    try:
         suggestions = await to_thread(
-            provider.recognize_page, data, form.page_no, engine="LOCAL_VISION"
+            visual_hints, request, context, document, watermark, provider, form.page_no
         )
+    except HTTPException as error:
+        suggestions = []
+        failure = error
     # 已撤权的会话不应收到本次视觉调用的结果或错误。
     async with db_session(request) as db:
         await run_in_threadpool(visual_document, db, request, credentials, document_id)
     if failure is not None:
-        raise HTTPException(503, failure, headers=service.NO_STORE)
+        raise failure
     return {"page_no": form.page_no, "suggestions": suggestions}
 
 

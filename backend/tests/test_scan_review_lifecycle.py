@@ -61,7 +61,11 @@ def revoke_manage(case: ReviewCase) -> None:
     ("stage", "change", "expected"),
     [
         ("original", None, 200),
+        ("original", "source_error", 503),
+        ("original", "source_error_revoked", 401),
         ("raster", None, 200),
+        ("raster", "source_error", 404),
+        ("raster", "source_error_revoked", 401),
         ("model", None, 200),
         ("model", "read", 404),
         ("model", "manage", 404),
@@ -97,6 +101,8 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
 
         def slow_get(namespace: str, workspace_id: str | int, key: str) -> bytes:
             hold()
+            if change in ("source_error", "source_error_revoked"):
+                raise OSError("合成对象存储暂不可用")
             return stored_object(namespace, workspace_id, key)
 
         monkeypatch.setattr(storage, "get", slow_get)
@@ -125,12 +131,13 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
         return [{"text": HINT}]
 
     monkeypatch.setattr(app.state.model_gateway, "local_visual_hints", local_hints)
+    page_no = 4 if stage == "raster" and change in ("source_error", "source_error_revoked") else 3
     with ThreadPoolExecutor(max_workers=2) as tasks:
         visual = tasks.submit(
             case.client.post,
             case.url("recognition/visual-review"),
             headers=case.reviewer.auth,
-            json={"page_no": 3, "engine": "LOCAL"},
+            json={"page_no": page_no, "engine": "LOCAL"},
         )
         try:
             assert entered.wait(10), f"{stage} 未进入等待"
@@ -158,7 +165,7 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
                 assert_status(updated, 204)
             elif change == "manage":
                 revoke_manage(case)
-            elif change == "session":
+            elif change in ("session", "source_error_revoked"):
                 assert_status(
                     case.client.post(
                         "/api/v1/auth/change-password",
