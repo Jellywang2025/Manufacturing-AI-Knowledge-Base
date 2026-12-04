@@ -23,6 +23,8 @@ from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSI
 from app.modules.ingestion.router_quality import router as quality_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
+from app.modules.ontology.router_mapping import router as mapping_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -46,6 +48,7 @@ def create_app(
         | INGESTION_PERMISSIONS
         | QUALITY_PERMISSIONS
         | KNOWLEDGE_PERMISSIONS
+        | MAPPING_PERMISSIONS
     )
 
     def prepare_database() -> None:
@@ -89,6 +92,7 @@ def create_app(
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(knowledge_router, prefix="/api/v1")
+    app.include_router(mapping_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
 

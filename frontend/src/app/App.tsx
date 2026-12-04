@@ -8,6 +8,8 @@ import { ChecklistPage } from '../features/fde-checklist/ChecklistPage';
 import { ExtractAndLoad } from '../features/ingestion/extract-and-load/ExtractAndLoad';
 import { QualityAndGap } from '../features/ingestion/quality-and-gap/QualityAndGap';
 import { Library } from '../features/knowledge/library/Library';
+import { MappingPage } from '../features/ontology/mapping/MappingPage';
+import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
 import { Organization } from '../features/system/Organization';
 import { SystemSettings } from '../features/system/SystemSettings';
 import type { Profile, Workspace } from '../features/system/types';
@@ -92,6 +94,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
       <Route path={paths.dataQuality} element={<QualityAndGap key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={`${paths.library}/:documentId?`} element={<Library key={workspaceId}
         api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
+      <Route path={paths.dataMapping} element={canReadMapping(user)
+        ? <MappingPage key={workspaceId} api={scopedApi} hasWorkspace={workspaceId !== null}
+          canEdit={user.is_fde_admin || user.permissions.includes(activatePermission)} />
+        : <Navigate to={target} replace />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>
