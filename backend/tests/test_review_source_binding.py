@@ -19,7 +19,14 @@ __all__ = ["published_library", "review_case"]
 
 @pytest.mark.parametrize(
     "wrong_field",
-    ["delivery_date", "spare_quantity", "spare_unit_price", "same_box_other_page", "whole_page"],
+    [
+        "delivery_date",
+        "spare_quantity",
+        "spare_unit_price",
+        "same_box_other_page",
+        "whole_page",
+        "label_only",
+    ],
 )
 def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
     review_case: ReviewCase, wrong_field: str
@@ -34,6 +41,10 @@ def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
         wrong_box = {**total["evidence"][0], "bbox": [0, 0, 1, 1]}
     elif wrong_field == "same_box_other_page":
         wrong_box = {**total["evidence"][0], "page_no": 3}
+    elif wrong_field == "label_only":
+        original = total["evidence"][0]
+        x1, y1, x2, y2 = original["bbox"]
+        wrong_box = {**original, "bbox": [x1, y1, x1 + (x2 - x1) / 3, y2]}
     else:
         wrong_box = items[wrong_field]["evidence"][0]
 
@@ -155,6 +166,53 @@ def test_label_and_separate_value_must_belong_to_the_same_field(
     )
     assert_status(
         decide(case, [{**correction, "source": {**value_cell, "page_no": 2, "text": "18万元"}}]),
+        expected,
+    )
+    if expected == 204:
+        assert formal(case)["contract_total"]["value"] == "180000"
+    else:
+        assert "contract_total" not in formal(case)
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [("2031-04-18", 422), ("2台", 422), ("78万元      交货日期：2031-04-18", 422), ("██万元", 204)],
+)
+def test_single_scan_line_must_have_a_value_region_for_the_amount(
+    review_case: ReviewCase, tail: str, expected: int
+) -> None:
+    case = review_case
+    recognize(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MixedLineRecognition:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [
+                line("合同总金额：" + tail, 48, 478)
+                if item["text"] == "合同总金额：78万元"
+                else item
+                for item in lines
+            ]
+
+    app.state.ocr_provider = MixedLineRecognition()
+    recognize(case, force=True)
+    total = review_items(case)["contract_total"]
+    x1, y1, x2, y2 = total["evidence"][0]["bbox"]
+    source = {"page_no": 2, "bbox": [(x1 + x2) / 2, y1, x2, y2], "text": "18万元"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": total["id"],
+                    "action": "CORRECT",
+                    "value": "180000",
+                    "source": source,
+                }
+            ],
+        ),
         expected,
     )
     if expected == 204:

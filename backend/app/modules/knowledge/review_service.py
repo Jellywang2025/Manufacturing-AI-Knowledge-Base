@@ -1,6 +1,8 @@
+import re
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
+from unicodedata import east_asian_width
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -18,7 +20,6 @@ from app.modules.knowledge.permissions import (
 )
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
-    DATE,
     DATE_FIELDS,
     CandidateLine,
     Fact,
@@ -340,11 +341,11 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 
-def covers_field_box(selection: SourceAnchor, lines: list[SourceLine]) -> bool:
+def covers_field_box(selection: SourceAnchor, lines: list[SourceLine], value_left: float) -> bool:
     x1, y1, x2, y2 = selection.bbox
     left = min(line.bbox[0] for line in lines)
     right = max(line.bbox[2] for line in lines)
-    value_left, top, value_right, bottom = lines[-1].bbox
+    _, top, value_right, bottom = lines[-1].bbox
     # 框选可只包住金额，也可带少量边距。标签和数值分框时，须选中数值格。
     return (
         2 * (min(x2, right) - max(x1, left)) > x2 - x1
@@ -355,11 +356,28 @@ def covers_field_box(selection: SourceAnchor, lines: list[SourceLine]) -> bool:
 
 
 def is_value_cell(field: str, line: SourceLine) -> bool:
-    # 分框后的内容必须像该字段的数值格。机器数值可以与人工核准值不同。
+    # 数值格要保留对应字段的值形态，允许机器误读数值或用占位符标记个别字符。
+    text = normalized(line.text).rstrip("。,.，;；!！?？").rstrip()
+    tokens = re.sub(r"[█■□?�]", "0", text)
     return (
-        commercial_fact(CandidateLine(normalized(line.text), [line])) is None
-        and selected_source_value(field, line) is not None
+        commercial_fact(CandidateLine(text, [line])) is None
+        and selected_source_value(field, line.model_copy(update={"text": tokens})) is not None
     )
+
+
+def inline_value_left(field: str, line: SourceLine) -> float | None:
+    text = normalized(line.text)
+    delimiter = re.search(r"[:=]\s*", text)
+    value = delimiter or re.search(r"(?=[\d¥￥█■□?�])", text)
+    if value is None or not is_value_cell(
+        field, line.model_copy(update={"text": text[value.end() :]})
+    ):
+        return None
+    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度定位数值起点，给拖框留少量余量。
+    widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
+    value_fraction = sum(widths[: value.end()]) / sum(widths)
+    left, _, right, _ = line.bbox
+    return left + (right - left) * max(0, value_fraction - 0.08)
 
 
 def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
@@ -390,18 +408,24 @@ def numeric_source(
         original = RecognitionPage.model_validate(page)
         for line in page_lines(original):
             fact = commercial_fact(line)
-            if fact is None or fact.field != field or fact.dependencies or DATE.search(line.text):
+            if fact is None or fact.field != field or fact.dependencies:
                 continue
             sources = line.sources
             if len(sources) > 1:
                 if not is_value_cell(field, sources[-1]):
                     continue
+                value_left = sources[-1].bbox[0]
             elif line.text == fact.label or line.text.endswith((":", "=")):
                 value_line = separated_value(field, sources[0], original.lines)
                 if value_line is None:
                     continue
                 sources = [*sources, value_line]
-            if covers_field_box(selection, sources):
+                value_left = value_line.bbox[0]
+            else:
+                value_left = inline_value_left(field, sources[0])
+                if value_left is None:
+                    continue
+            if covers_field_box(selection, sources, value_left):
                 matches.append(sources)
     if len(matches) != 1:
         raise ValueError("所选区域无法对应此字段，请核对原件后重新框选")
