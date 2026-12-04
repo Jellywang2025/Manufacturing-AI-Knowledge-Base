@@ -442,10 +442,18 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("after", "5、第3项和第4项交期均顺延三十日。"),
         ("after", "5、第3项约定的首期款未到账时，第4项交期顺延三十日。"),
         ("after", "5、第3项约定的首期款到账后第4项交期顺延三十日。"),
+        ("after", "5、第3项约定的首期款到账后 第4项交期顺延三十日。"),
         ("after", "5、交货前提：甲方已付清首期款。"),
         ("after", "5、第4项交货须在甲方付清首期款后执行。"),
         ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
         ("after", "第五条 第4项的交货期限由双方另行约定。"),
+        ("after", "第 五 条 第4项的交货期限由双方另行约定。"),
+        ("after", "第五条 交货前提：甲方已付清首期款。"),
+        ("after", "第六章 第4项交期顺延三十日。"),
+        ("after", "5、上款交期顺延三十日并不得开始下款交货。"),
+        ("after", "5、不得开始下款交货并上款交期顺延三十日。"),
+        ("after", "5、叉车交货期限由甲方另行指定且过滤装置交货期限由双方另行约定。"),
+        ("after", "5、叉车交货前提：甲方已付清首期款. 过滤装置交货期限由双方另行约定。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -561,6 +569,7 @@ def test_ac05_borrowed_date_changes_the_named_goods_deadline(prefix: str) -> Non
         "5、叉车交货前提：甲方已付清过滤装置首期款。",
         "5、甲乙双方同意将第3项交期顺延三十日。",
         "第六章 交货期限变更",
+        "5、第3项交期以首期款到账后第4项交期为准。",
     ],
 )
 def test_ac05_other_item_using_current_clause_as_reference_keeps_deadline(restriction: str) -> None:
@@ -616,12 +625,21 @@ def test_ac05_relative_limit_respects_the_actual_adjacent_item(tail: tuple[str, 
     )
 
 
-def test_ac05_restriction_keeps_an_independent_quantity_box_available() -> None:
+@pytest.mark.parametrize(
+    "restriction_text",
+    [
+        "5、第4项交货以甲方付清首期款为条件。另，叉车规格如下：",
+        "5、第4项交货前提：甲方已付清首期款，另外，叉车规格如下：",
+    ],
+)
+def test_ac05_restriction_keeps_an_independent_quantity_box_available(
+    restriction_text: str,
+) -> None:
     lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT)
     top = lines[-1].bbox[1] + 0.025
     restriction = SourceLine(
         page_no=2,
-        text="5、第4项交货以甲方付清首期款为条件。另，叉车规格如下：",
+        text=restriction_text,
         bbox=(0.1, top, 0.49, top + 0.018),
         confidence=0.999,
     )

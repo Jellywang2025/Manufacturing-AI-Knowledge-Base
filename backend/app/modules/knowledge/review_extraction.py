@@ -88,6 +88,7 @@ OBLIGATION_START = re.compile(
     rf"{PARTY_START.pattern}\s*(?:应当?|必须|须)?(?:于|在)\s*{DATE.pattern}\s*之?前\s*完成"
 )
 DELIVERY_GOODS = rf"[\u3400-\u9fffA-Za-z0-9· -]{{0,32}}?(?:{GOODS_NOUN_END}|书)"
+DELIVERY_LIMIT_LABEL = rf"(?:交期|(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务|前提|条件))"
 DELIVERY_SCOPE = re.compile(
     rf"(?:本合同约定|合同约定)?(?:实洋|价值|金额为)?\s*(?P<amount>{NUMBER})\s*(?P<unit>万元|元)"
     r"\s*(?:\(大写\s*:\s*(?P<upper>[零壹贰叁肆伍陆柒捌玖拾佰仟万]+)元(?:整|正)?\))?\s*(?:的)?"
@@ -134,14 +135,18 @@ DIRECT_DELIVERY_LIMIT = (
     rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:向{BUYER})?(?:{DELIVERY.pattern})"
 )
 DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
-DELIVERY_ARTICLE_PREFIX = re.compile(r"^第[\d零一二三四五六七八九十百]{1,5}条\s*")
+DELIVERY_ARTICLE_PREFIX = re.compile(r"^第\s*[\d零〇一二三四五六七八九十百千]+\s*[篇编章节条款]\s*")
 DELIVERY_ITEM_SUBJECT = re.compile(
     rf"(?:(?:甲乙)?双方(?:同意|确认|决定|约定|协商一致)\s*)?(?:将\s*)?"
     rf"(?:上述|前述)?{DELIVERY_ITEM_REFERENCE.pattern}"
     rf"(?:(?:、|和|与|及){DELIVERY_ITEM_REFERENCE.pattern})*"
 )
 DELIVERY_CLAUSE_BOUNDARY = re.compile(
-    r"[,，。;；]|(?<=[后时])(?=(?:上述|前述)?第[\d零一二三四五六七八九十]+[项款])"
+    r"[,，。;；]|(?<!\d)\.|\.(?!\d)"
+    rf"|[且并但]\s*(?=(?:不得|不能|方可|才可|上(?:一)?[条项款]|下(?:一)?[条项款]"
+    rf"|{DELIVERY_GOODS}的?{DELIVERY_LIMIT_LABEL}))"
+    rf"|(?<=[后时])\s*(?=(?:上述|前述)?第[\d零一二三四五六七八九十]+[项款]"
+    rf"的?{DELIVERY_LIMIT_LABEL}\s*(?:顺延|延期|暂停|推迟|延后|另行|改为|取消|终止|不得|方可|才可))"
 )
 PREVIOUS_ITEM_REFERENCE = re.compile(r"上(?:一)?[条项款]")
 NEXT_ITEM_REFERENCE = re.compile(r"下(?:一)?[条项款]")
@@ -531,8 +536,7 @@ def named_delivery_goods(text: str) -> str | None:
     subject = re.match(
         rf"(?:(?:同时|且|并|但)\s*[,，]?\s*)?(?:本项目|本合同)?"
         rf"(?P<goods>{DELIVERY_GOODS})"
-        rf"(?:分批|分期|实际|实到|的?交期"
-        rf"|的?(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务|前提|条件)"
+        rf"(?:分批|分期|实际|实到|的?{DELIVERY_LIMIT_LABEL}"
         rf"|{DIRECT_DELIVERY_LIMIT})",
         heading_text(text),
     ) or re.search(rf"{DIRECT_DELIVERY_LIMIT}(?P<goods>{DELIVERY_GOODS})\s*(?:[,.，。;；]|$)", text)
@@ -614,8 +618,8 @@ def preceding_clause_limits_delivery(
 def delivery_limit_sources(line: CandidateLine) -> list[SourceLine]:
     if len(line.sources) == 1:
         return line.sources
-    tail = re.split(r"[。！？;；]", normalized(line.sources[0].text))[-1]
-    if EXPLICIT_PREREQUISITE.search(tail):
+    ending = normalized(line.sources[0].text)
+    if re.search(rf"{EXPLICIT_PREREQUISITE.pattern}$", ending):
         return line.sources
     # 邻接框可能包含独立的量价字段，只引用组成当前限制的原框。
     return [
@@ -750,6 +754,7 @@ def delivery_paragraph(
                         named_delivery_goods(text)
                         or DELIVERY_ITEM_REFERENCE.search(text)
                         or OTHER_ITEM_REFERENCE.search(text)
+                        or EXPLICIT_PREREQUISITE.search(text)
                     )
                 ):
                     break
