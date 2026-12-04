@@ -217,6 +217,51 @@ def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
+def test_disabled_standard_join_keeps_explicit_manual_key_validation(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    columns = [*sales["fields"].values(), "人工商机号"]
+    batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        columns,
+        [
+            ("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12", "CRM-01"),
+            ("0012", "HT-01", "CRM-01", "C-01", "P-01", 40, 400, "2026-05-18", None),
+        ],
+    )
+    sales["source"].update(batch_id=batch, sheet_name="sales_orders")
+    draft["joins"].extend(
+        [
+            {
+                "from_table": "raw_sales_orders",
+                "from_column": "已停用的历史列",
+                "to_table": "raw_opportunities",
+                "to_column": "opportunity_no",
+                "path": "framework",
+            },
+            {
+                "from_table": "raw_sales_orders",
+                "from_column": "人工商机号",
+                "to_table": "raw_opportunities",
+                "to_column": "opportunity_no",
+            },
+        ]
+    )
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("raw_sales_orders.人工商机号" in issue["message"] for issue in checked["issues"])
+    assert all("已停用的历史列" not in issue["message"] for issue in checked["issues"])
+    draft["joins"].pop()
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
 def test_conflicting_contract_types_block_the_referenced_contract(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)
@@ -358,6 +403,29 @@ def test_a_minimum_fraction_above_a_large_completed_quantity_blocks_activation(
     checked = validate(client, auth, draft)
     assert not checked["valid"]
     assert any("分配数量超过完工数量" in issue["message"] for issue in checked["issues"])
+    assert not checked["allocation_preview"]
+
+
+def test_allocation_rejects_a_work_key_shared_with_an_inactive_production_path(
+    factories: Factories,
+) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [
+            ("WO-01", "merged", None, "P-01", 100, "2026-05-11"),
+            ("WO-01", "make_to_order", "0007", "P-01", 10, "2026-05-11"),
+        ],
+    )
+    work["source"].update(batch_id=batch, sheet_name="work_orders")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("工单号 WO-01 重复" in issue["message"] for issue in checked["issues"])
     assert not checked["allocation_preview"]
 
 

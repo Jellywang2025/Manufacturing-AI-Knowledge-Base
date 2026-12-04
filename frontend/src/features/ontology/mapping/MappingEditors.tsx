@@ -110,14 +110,14 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
         return <div className="mapping-join-side" key={side}>
           <Field label={`${label}表`}>
             <select value={form[tableKey]} onChange={(event) =>
-              setForm({ ...form, [tableKey]: event.target.value, [columnKey]: '' })} required>
+              setForm({ ...form, [tableKey]: event.target.value, [columnKey]: '', path: undefined })} required>
               <option value="">选择表</option>
               {tables.map((item) => <option key={item.table_name}>{item.table_name}</option>)}
             </select>
           </Field>
           <Field label={`${label}列`}>
             <select disabled={!table} value={form[columnKey]} onChange={(event) =>
-              setForm({ ...form, [columnKey]: event.target.value })} required>
+              setForm({ ...form, [columnKey]: event.target.value, path: undefined })} required>
               <option value="">选择列</option>
               {table?.columns.map((column) => <option key={column}>{column}</option>)}
             </select>

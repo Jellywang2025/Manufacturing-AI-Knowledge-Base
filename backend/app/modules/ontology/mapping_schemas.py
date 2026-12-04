@@ -30,6 +30,7 @@ class Join(MappingInput):
     from_column: Name
     to_table: Name
     to_column: Name
+    path: Literal["framework", "make_to_order", "merged"] | None = None
 
 
 class Draft(MappingInput):

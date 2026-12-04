@@ -177,25 +177,26 @@ def _path_fields(
         fields[obj] += (discriminator,)
 
 
-def _inactive_join_pairs(draft: Draft, paths: set[PathCode]) -> set[tuple[str, str]]:
-    main = {item.object: item for item in draft.bindings if item.kind != "detail"}
-    active = {
-        (item.source.table_name, main[item.object].source.table_name)
-        for item in draft.bindings
-        if item.kind == "detail" and item.object in main
-    }
-    inactive: set[tuple[str, str]] = set()
-    for selected, relations in [
-        (True, (ORDER_CONTRACT,)),
-        *((path in paths, group) for path, group in PATH_RELATIONS.items()),
-    ]:
-        keys = active if selected else inactive
+def _join_paths(join: Join, primary: dict[str, Binding]) -> set[PathCode]:
+    matches: set[PathCode] = set()
+    for path, relations in PATH_RELATIONS.items():
         for relation in relations:
-            child, parent = main.get(relation.child), main.get(relation.parent)
-            if child and parent:
-                # 路径由已绑定的业务对象确定。撤下停用路径的字段后，旧连线仍属于该路径。
-                keys.add((child.source.table_name, parent.source.table_name))
-    return inactive - active
+            child, parent = primary.get(relation.child), primary.get(relation.parent)
+            if (
+                child is None
+                or parent is None
+                or join.from_table != child.source.table_name
+                or join.to_table != parent.source.table_name
+            ):
+                continue
+            # 显式归属独立于字段改动。旧草稿仅在两端确实使用标准键时识别路径。
+            if join.path == path or (
+                join.path is None
+                and join.from_column == child.fields.get(relation.foreign_key, relation.foreign_key)
+                and join.to_column == parent.fields.get(relation.primary_key, relation.primary_key)
+            ):
+                matches.add(path)
+    return matches
 
 
 def _has_relation(
@@ -345,15 +346,12 @@ def _check_sales(
 
 
 def _check_work_identities(
-    works: list[tuple[str, tuple[object, ...]]], issues: Findings
+    works: list[tuple[str, tuple[object, ...]]], duplicate_keys: set[str], issues: Findings
 ) -> set[str]:
-    seen: set[str] = set()
     blocked: set[str] = set()
     for _, (raw_work, *_) in works:
         work = text_value(raw_work)
-        if work and work not in seen:
-            seen.add(work)
-        elif work not in blocked:
+        if (not work or work in duplicate_keys) and work not in blocked:
             blocked.add(work)
             issues.append(
                 Issue(message=f"工单号 {work} 重复，请选定有效批次" if work else "生产工单号为空")
@@ -377,7 +375,8 @@ def _data_checks(
     if "make_to_order" in paths:
         requested += ("sales_order_no",)
     works = production_rows(warehouse, work, requested, paths & PRODUCTION_PATHS, overrides, issues)
-    blocked_work_orders = _check_work_identities(works, issues)
+    _, duplicate_work_keys = _key_set(warehouse, work, "work_order_no")
+    blocked_work_orders = _check_work_identities(works, duplicate_work_keys, issues)
     if "make_to_order" in paths:
         direct = [text_value(row[3]) for mode, row in works if mode == "make_to_order"]
         _check_reference(
@@ -427,10 +426,14 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)
 
     joins: set[tuple[str, str, str, str]] = set()
-    inactive_joins = _inactive_join_pairs(draft, paths)
+    primary = {item.object: item for item in draft.bindings if item.kind != "detail"}
     for join in draft.joins:
         key = _join_key(join)
-        if (join.from_table, join.to_table) in inactive_joins:
+        assigned_paths = _join_paths(join, primary)
+        if join.path and not assigned_paths:
+            issues.append(Issue(message="对单键的业务路径与两端对象不符"))
+            continue
+        if assigned_paths and assigned_paths.isdisjoint(paths):
             continue
         if (join.from_table in inactive and join.from_table not in visible_columns) or (
             join.to_table in inactive and join.to_table not in visible_columns

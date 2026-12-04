@@ -6,7 +6,7 @@ import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { BindingEditor, JoinEditor } from './MappingEditors';
 import {
-  emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type PathCode,
+  emptyDraft, endpoints, fileBatches, joinId, markJoinPath, type Binding, type Draft, type Join, type PathCode,
   type Source, type Template, type Validation, type Version, type VersionSummary,
 } from './types';
 import './mapping.css';
@@ -134,6 +134,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
     if (!editable) return;
     setDraft((current) => ({
       ...current,
+      joins: current.joins.map((join) => markJoinPath(join, current.bindings)),
       bindings: current.bindings.map((item) => item.object === code && item.source.table_name === name ? update(item) : item),
     }));
   }
@@ -141,7 +142,10 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   function linkKeys(join: Join, replace?: string) {
     if (!editable) return;
     setDraft((current) => ({
-      ...current, joins: [...current.joins.filter((item) => ![replace, joinId(join)].includes(joinId(item))), join],
+      ...current, joins: [
+        ...current.joins.filter((item) => ![replace, joinId(join)].includes(joinId(item))),
+        markJoinPath(join, current.bindings),
+      ],
     }));
   }
 
