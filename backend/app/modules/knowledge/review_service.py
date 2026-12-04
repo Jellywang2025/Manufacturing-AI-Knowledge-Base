@@ -65,7 +65,11 @@ DATE_UNCERTAIN = re.compile(
     r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
 )
 DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
-DATE_CLAUSE_BOUNDARY = r"[,，;；。]"
+DATE_CLAUSE_SEPARATOR = ",，;；。"
+DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
+MISSING_DELIVERY_DATE = re.compile(
+    r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
+)
 
 
 class DateSourceNeeded(Exception):
@@ -629,28 +633,40 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             selection, current.sources, left, right
         ):
             continue
-        text = current.text
-        token = date_in_field(field, text, current.sources)
-        if token is None:
-            continue
-        if len(list(DATE_SPAN.finditer(text))) > 1:
-            # 同行的其他日期不影响此原格是否承接上一行的前提。
-            prefix = re.split(DATE_CLAUSE_BOUNDARY, text[: token.start()])[-1]
-            suffix = re.split(DATE_CLAUSE_BOUNDARY, text[token.end() :], maxsplit=1)[0]
-            text = prefix + token[0] + suffix
-        # 即使 OCR 漏读个别数字，仍须从相邻行判断是否存在交货前提。
-        text = DATE_SPAN.sub(
-            lambda token: token[0] if token["year"] and observed_date(token) else "2000年1月2日",
-            text,
-        )
-        # 单独复用原有相邻行判定，避免同页其他交货日期合并后继承错误前提。
-        prior_source = prior.sources[0].model_copy(update={"text": prior.text})
-        selected_source = date_classification_line(current.sources[0]).model_copy(
-            update={"text": text}
-        )
-        pair = page.model_copy(update={"lines": [prior_source, selected_source], "tables": []})
-        if any(item.field == field and prior_source in item.context for item in extract([pair])):
-            return True
+        value_line = current.sources[-1]
+        raw = normalized(value_line.text)
+        offset = len(current.text) - len(raw)
+        for clause in re.finditer(rf"[^{DATE_CLAUSE_SEPARATOR}]+", current.text):
+            if clause.end() <= offset:
+                continue
+            span = date_x_span(
+                value_line, raw, max(0, clause.start() - offset), clause.end() - offset
+            )
+            if span is None or span[0] >= right or span[1] <= left:
+                continue
+            text = clause[0]
+            if not DATE_SPAN.search(text):
+                # 预读漏掉整个日期时，只用占位日期核验前提与原行的关系。
+                text = MISSING_DELIVERY_DATE.sub(r"\g<1>2000年1月2日", text)
+            else:
+                text = DATE_SPAN.sub(
+                    lambda token: (
+                        token[0] if token["year"] and observed_date(token) else "2000年1月2日"
+                    ),
+                    text,
+                )
+            top, bottom = value_line.bbox[1], value_line.bbox[3]
+            clause_left = span[0] if clause.start() > offset else current.sources[0].bbox[0]
+            # 单独复用原有相邻行判定，并保留同行各分句的实际横向位置。
+            prior_source = prior.sources[0].model_copy(update={"text": prior.text})
+            selected_source = date_classification_line(value_line).model_copy(
+                update={"text": text, "bbox": (clause_left, top, span[1], bottom)}
+            )
+            pair = page.model_copy(update={"lines": [prior_source, selected_source], "tables": []})
+            if any(
+                item.field == field and prior_source in item.context for item in extract([pair])
+            ):
+                return True
     return False
 
 

@@ -493,6 +493,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         (0.999, "?", ""),
         (0.999, "?", "；付款日期为2031年4月20日。"),
         (0.999, "?", "。付款日期为2031年4月20日。"),
+        (0.999, "", "。付款日期为2031年4月20日。"),
     ],
 )
 def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
@@ -501,11 +502,12 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    if day == "?":
+    if day in {"", "?"}:
         recognize(case)
         existing = review_items(case)["delivery_date"]
         assert_status(decide(case, [{"item_id": existing["id"], "action": "KEEP_PENDING"}]), 204)
-    due = f"乙方应于2031年4月{day}日交货{tail or '。'}"
+    date_text = f"2031年4月{day}日" if day else ""
+    due = f"乙方应于{date_text}交货{tail or '。'}"
     transcript = "乙方应于2031年4月18日交货。"
     preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
     value = {**line(due, 30, 352, confidence=confidence), "bbox": [0.05, 0.44, 0.70, 0.47]}
@@ -535,6 +537,41 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
     assert_status(decide(case, [change]), 422)
     assert "delivery_date" not in formal(case)
+
+
+@pytest.mark.parametrize("condition_left, status", [(0.05, 204), (0.48, 422)])
+def test_condition_alignment_uses_selected_clause_not_the_whole_ocr_line(
+    review_case: ReviewCase, condition_left: float, status: int
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    recognize(case)
+    item = review_items(case)["delivery_date"]
+    assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+    previous = {**line("本批电机调试合格后", 30, 320), "bbox": [condition_left, 0.40, 0.86, 0.43]}
+    mixed = {
+        **line("付款日期为2031年4月20日。乙方应于2031年4月?日交货。", 30, 352),
+        "bbox": [0.05, 0.44, 0.92, 0.47],
+    }
+
+    class WithSeparateFields:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            originals = case.recognition.recognize_page(original, page_no, engine=engine)
+            if page_no != 2:
+                return originals
+            return [previous, mixed, *(line for line in originals if line["text"] != DELIVERY_DATE)]
+
+    app.state.ocr_provider = WithSeparateFields()
+    recognize(case, force=True)
+    source = {"page_no": 2, "bbox": [0.62, 0.44, 0.81, 0.47], "text": "2031年4月18日"}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
+    assert_status(decide(case, [change]), status)
+    result = formal(case)
+    if status == 204:
+        assert result["delivery_date"]["value"] == "2031-04-18"
+    else:
+        assert "delivery_date" not in result
 
 
 def test_an_independent_delivery_date_does_not_inherit_another_origins_condition(
