@@ -278,11 +278,14 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方须于2031年4月19日实际到货。",
         "乙方将于2031年4月19日实际到货。",
         "乙方定于2031年4月19日实际到货。",
+        "双方约定  实际到货日期为2031年4月19日。",
         "乙方是否已于2031年4月19日到货？",
         "如乙方已于2031年4月19日到货，请安排卸货。",
         "除非乙方已于2031年4月19日到货，否则不得卸货。",
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
         "乙方已于2031年4月19日到货吗。",
+        "乙方已于2031年4月19日到货了没有。",
+        "乙方已于2031年4月19日到货的说法不实。",
         "乙方已于2031年4月19日到货的话，请安排卸货。",
         "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期：2031年4月19日，待甲方核实。",
@@ -389,13 +392,14 @@ def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
 
 
-def test_actual_arrival_value_cell_is_not_counted_twice_when_joined_with_a_label(
-    review_case: ReviewCase,
+@pytest.mark.parametrize("heading, status", [("收货记录：", 204), ("待核实：", 422)])
+def test_actual_arrival_value_cell_retains_the_context_of_a_joined_label(
+    review_case: ReviewCase, heading: str, status: int
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    label = {**line("收货记录：", 60, 660), "bbox": [0.10, 0.82, 0.25, 0.86]}
+    label = {**line(heading, 60, 660), "bbox": [0.10, 0.82, 0.25, 0.86]}
     value = {**line("乙方已于2031年4月19日到货。", 162, 660), "bbox": [0.27, 0.82, 0.90, 0.86]}
 
     class WithSeparateLabel:
@@ -408,10 +412,14 @@ def test_actual_arrival_value_cell_is_not_counted_twice_when_joined_with_a_label
     item = review_items(case)["actual_arrival_date"]
     source = {"page_no": 2, "bbox": [0.43, 0.82, 0.81, 0.86], "text": "2031年4月19日"}
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19", "source": source}
-    assert_status(decide(case, [change]), 204)
-    approved = formal(case)["actual_arrival_date"]
-    assert approved["evidence"][0]["bbox"] == source["bbox"]
-    assert any(line["text"] == label["text"] for line in approved["context"])
+    assert_status(decide(case, [change]), status)
+    result = formal(case)
+    if status == 204:
+        approved = result["actual_arrival_date"]
+        assert approved["evidence"][0]["bbox"] == source["bbox"]
+        assert any(line["text"] == label["text"] for line in approved["context"])
+    else:
+        assert "actual_arrival_date" not in result
 
 
 def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(

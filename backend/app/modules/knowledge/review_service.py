@@ -503,7 +503,10 @@ def records_actual_arrival(before: str, after: str) -> bool:
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
         r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算))"
     )
-    before = re.sub(r"\s+", "", re.split(boundary, before.rstrip())[-1])
+    before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
+    if DATE_SPAN.search(before):
+        before = re.split(boundary, before)[-1]
+    before = re.sub(r"\s+", "", before)
     parts = re.split(rf"({boundary})", after, maxsplit=1)
     after = re.sub(r"\s+", "", parts[0])
     if len(parts) > 1 and (
@@ -522,7 +525,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
         item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
     ) or re.search(
         r"待确认|待定|未确定|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
-        r"|待.{0,12}(?:确认|核实|核验|核对)|[吗么]$|或"
+        r"|待.{0,12}(?:确认|核实|核验|核对)|(?:[吗么]|没有)$|或|不实|不属实|失实"
         r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
         r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
@@ -572,11 +575,16 @@ def date_source(
     expected: str | None = None,
 ) -> list[SourceLine]:
     matches: dict[tuple[tuple[float, float, float, float], str, int, int], list[SourceLine]] = {}
-    for line in page_lines(page):
+    candidates = page_lines(page)
+    joined = {id(line.sources[-1]) for line in candidates if len(line.sources) > 1}
+    for line in candidates:
+        value_line = line.sources[-1]
+        # 实际到货声明须连同紧邻的机读标签判断，避免独立值格跳过待核标记。
+        if field == "actual_arrival_date" and len(line.sources) == 1 and id(value_line) in joined:
+            continue
         token = date_in_field(field, line.text, line.sources)
         if token is None or (expected is not None and observed_date(token) != expected):
             continue
-        value_line = line.sources[-1]
         text = normalized(value_line.text)
         value_offset = len(line.text) - len(text)
         if token.start() < value_offset:
