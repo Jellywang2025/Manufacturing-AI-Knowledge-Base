@@ -5,7 +5,7 @@ import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { EditAccessForm } from './AccessForm';
 import {
-  accessNames, documentPath, libraryPath, scopeNames, statusNames,
+  accessNames, documentPath, scopeNames, statusNames,
   type Access, type LibraryDocument, type LibraryTransfer, type PermissionLog, type Scope,
 } from './api';
 
@@ -73,8 +73,8 @@ function Logs({ api, id, revision }: { api: Api; id: number; revision: number })
   </section>;
 }
 
-export function DocumentDetail({ api, item, transfer, revision, onChanged }: {
-  api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; onChanged: () => void;
+export function DocumentDetail({ api, item, transfer, revision, backTo, onChanged }: {
+  api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; backTo: string; onChanged: () => void;
 }) {
   const [showPreview, setShowPreview] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
@@ -92,9 +92,9 @@ export function DocumentDetail({ api, item, transfer, revision, onChanged }: {
   return <>
     <div className="library-detail-heading">
       <h2>{item.filename}</h2>
-      <Link to={libraryPath} className="text-button" aria-label="关闭资料详情">关闭</Link>
+      <Link to={backTo} className="text-button" aria-label="关闭资料详情">关闭</Link>
     </div>
-    {(item.can_read || item.can_manage) && <dl className="library-document-meta">
+    {item.can_read && <dl className="library-document-meta">
       <div><dt>文件版本</dt><dd>{item.version ?? '版本不明'}</dd></div>
       <div><dt>有效状态</dt><dd>{item.status ? statusNames[item.status] : '状态不明'}</dd></div>
     </dl>}

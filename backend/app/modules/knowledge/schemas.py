@@ -6,15 +6,24 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 from app.modules.knowledge.models import Access, Scope, Status
 from app.modules.system.schemas import Id, Input, Label
 
+Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
 
 class SpaceInput(Input):
     name: Label
     member_ids: list[Id] = Field(default_factory=list, max_length=5000)
+    revision: Revision | None = None
 
 
 class SpaceView(BaseModel):
     id: int
     name: str
+
+
+class MembershipView(BaseModel):
+    name: str
+    member_ids: list[int]
+    revision: str
 
 
 class UserGrantInput(Input):
@@ -32,6 +41,7 @@ class AccessInput(Input):
     user_grants: list[UserGrantInput] = Field(default_factory=list, max_length=5000)
     department_grants: list[DepartmentGrantInput] = Field(default_factory=list, max_length=1000)
     allow_download: bool | None = None
+    revision: Revision | None = None
 
     @model_validator(mode="after")
     def validate_scope(self) -> Self:

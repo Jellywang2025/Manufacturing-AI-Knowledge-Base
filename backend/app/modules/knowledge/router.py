@@ -20,6 +20,7 @@ from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, sp
 from app.modules.knowledge.schemas import (
     AccessInput,
     DocumentView,
+    MembershipView,
     PermissionLogView,
     SpaceInput,
     SpaceView,
@@ -74,10 +75,10 @@ def member_options(context: Manage, db: Database) -> list[dict[str, int | str]]:
     ]
 
 
-@router.get("/spaces/{space_id}/members", response_model=list[int])
-def space_members(space_id: Id, context: Manage, db: Database) -> list[int]:
-    service.space_for(db, context, space_id)
-    return list(db.scalars(select(SpaceMember.user_id).where(SpaceMember.space_id == space_id)))
+@router.get("/spaces/{space_id}/members", response_model=MembershipView)
+def space_members(space_id: Id, context: Manage, db: Database) -> MembershipView:
+    space = service.space_for(db, context, space_id, lock=True)
+    return service.space_membership(db, space)
 
 
 @router.put("/spaces/{space_id}", response_model=SpaceView)
@@ -268,21 +269,27 @@ def download(document_id: Id, request: Request, context: Download, db: Database)
 
 @router.get("/documents/{document_id}/acl", response_model=AccessInput)
 def acl(document_id: Id, context: Manage, db: Database) -> AccessInput:
-    doc, _ = service.find_document(db, context, document_id)
-    return service.read_acl(db, doc)
+    doc = service.editable_document(db, context, document_id, lock=True)
+    form = service.read_acl(db, doc)
+    service.editable_document(db, context, document_id)
+    return form
 
 
 @router.put("/documents/{document_id}/acl", status_code=204)
 def change_acl(document_id: Id, form: AccessInput, context: Manage, db: Database) -> None:
-    doc, _ = service.find_document(db, context, document_id)
+    doc = service.editable_document(db, context, document_id)
     service.space_for(db, context, doc.space_id, lock=True)
-    doc, _ = service.find_document(db, context, document_id, lock=True)
+    doc = service.editable_document(db, context, document_id, lock=True)
     service.update_acl(db, context, doc, form)
 
 
 @router.get("/documents/{document_id}/permission-logs", response_model=list[PermissionLogView])
 def logs(document_id: Id, context: Catalog, db: Database) -> list[PermissionLogView]:
     doc, access = service.find_document(db, context, document_id)
-    if access != Access.READ and not context.allows(MANAGE):
+    if access != Access.READ and not context.is_fde_admin:
         raise service.unavailable()
-    return list(service.permission_logs(db, doc))
+    entries = service.permission_logs(db, context, doc)
+    _, access = service.find_document(db, context, document_id)
+    if access != Access.READ and not context.is_fde_admin:
+        raise service.unavailable()
+    return list(entries)

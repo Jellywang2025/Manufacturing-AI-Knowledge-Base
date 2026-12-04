@@ -75,13 +75,21 @@ def stamp(image: Image.Image, user_id: int, username: str | None) -> None:
     if username and username.isascii() and username.isprintable():
         label = f"{username[:24]} · {label}"
     timestamp = utc_now().strftime("%Y-%m-%d %H:%M UTC")
-    font = ImageFont.load_default(size=max(12, min(24, image.width // 40)))
-    tile = Image.new("RGBA", (330, 90))
+    font_size = max(20, min(64, image.width // 36))
+    font = ImageFont.load_default(size=font_size)
+    width = int(max(font.getlength(label), font.getlength(timestamp))) + 4 * font_size
+    tile = Image.new("RGBA", (width, 4 * font_size))
     ink = ImageDraw.Draw(tile)
-    ink.text((165, 25), label, font=font, anchor="mt", fill=(31, 41, 55, 85))
-    ink.text((165, 52), timestamp, font=font, anchor="mt", fill=(31, 41, 55, 85))
+    ink.text((width // 2, font_size), label, font=font, anchor="mt", fill=(31, 41, 55, 116))
+    ink.text(
+        (width // 2, 2 * font_size + 4),
+        timestamp,
+        font=font,
+        anchor="mt",
+        fill=(31, 41, 55, 95),
+    )
     tile = tile.rotate(24, expand=True, resample=Image.Resampling.BICUBIC)
-    step_x, step_y = 300, 160
+    step_x, step_y = width, max(4 * font_size, tile.height // 2)
     start_x = ((image.width - tile.width) // 2) % step_x - step_x
     start_y = ((image.height - tile.height) // 2) % step_y - step_y
     for y in range(start_y, image.height, step_y):
@@ -97,8 +105,11 @@ def render_page(
     except (pdfium.PdfiumError, OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(422, "此页暂时无法预览", headers=NO_STORE) from None
     # 输出新生成的像素，丢弃源文件中的附件、元数据和文档脚本。
-    image = Image.new("RGBA", raster.size, "white")
-    image.alpha_composite(raster)
+    size = (max(400, raster.width), max(144, raster.height)) if viewer else raster.size
+    image = Image.new("RGBA", size, "white")
+    image.alpha_composite(
+        raster, ((image.width - raster.width) // 2, (image.height - raster.height) // 2)
+    )
     if viewer:
         stamp(image, *viewer)
     rendered = BytesIO()

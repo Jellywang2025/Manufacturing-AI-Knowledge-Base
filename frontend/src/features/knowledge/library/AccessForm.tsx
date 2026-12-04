@@ -123,8 +123,9 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
     if (!(file instanceof File)) return;
     const grants = activeAcl(acl);
     if (grants.scope_type !== 'UNSET') {
+      const restrictedAccess = selfDiscover ? 'DISCOVER' : 'DENY';
       grants.user_grants = [...grants.user_grants, {
-        user_id: profile.user_id, access: selfRead ? 'READ' : selfDiscover ? 'DISCOVER' : 'DENY',
+        user_id: profile.user_id, access: selfRead ? 'READ' : restrictedAccess,
       }];
     }
     const controller = new AbortController();

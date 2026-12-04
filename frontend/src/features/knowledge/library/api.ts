@@ -22,6 +22,7 @@ export type Acl = {
   user_grants: { user_id: number; access: Access }[];
   department_grants: { dept_id: number; include_children: boolean }[];
   allow_download: boolean;
+  revision?: string;
 };
 
 export type UploadMetadata = Acl & { version: string | null; status: FileStatus };

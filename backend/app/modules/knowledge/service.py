@@ -1,9 +1,14 @@
 from collections.abc import Sequence
+from hashlib import sha256
+from logging import getLogger
 from uuid import uuid4
 
 from fastapi import HTTPException
+from minio.error import MinioException
 from sqlalchemy import Select, delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
+from urllib3.exceptions import HTTPError
 
 from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
@@ -23,12 +28,14 @@ from app.modules.knowledge.permissions import (
     MANAGE,
     READ,
     document_access,
+    readable_document_ids,
     space_condition,
 )
 from app.modules.knowledge.schemas import (
     AccessInput,
     DepartmentGrantInput,
     DocumentView,
+    MembershipView,
     PermissionLogView,
     SpaceInput,
     UploadInput,
@@ -39,6 +46,7 @@ from app.modules.system.service import audit
 
 NAMESPACE = "enterprise-docs"
 NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+logger = getLogger(__name__)
 
 
 def unavailable() -> HTTPException:
@@ -48,7 +56,11 @@ def unavailable() -> HTTPException:
 def space_for(
     db: Session, context: PermissionContext, space_id: int, *, lock: bool = False
 ) -> Space:
-    query = select(Space).where(space_condition(context), Space.id == space_id)
+    query = (
+        select(Space)
+        .where(space_condition(context), Space.id == space_id)
+        .execution_options(populate_existing=True)
+    )
     space = db.scalar(query.with_for_update() if lock else query)
     if space is None or (lock and db.scalar(query) is None):
         raise HTTPException(404, "资料空间不存在或无权访问", headers=NO_STORE)
@@ -59,6 +71,22 @@ def actor_id(context: PermissionContext) -> int:
     if context.user_id is None:
         raise HTTPException(403, "此操作需要使用工作台账号登录", headers=NO_STORE)
     return context.user_id
+
+
+def space_membership(db: Session, space: Space) -> MembershipView:
+    members = list(
+        db.scalars(
+            select(SpaceMember.user_id)
+            .where(SpaceMember.space_id == space.id)
+            .order_by(SpaceMember.user_id)
+        )
+    )
+    selection = SpaceInput(name=space.name, member_ids=members)
+    return MembershipView(
+        name=space.name,
+        member_ids=members,
+        revision=sha256(selection.model_dump_json().encode()).hexdigest(),
+    )
 
 
 def save_space(
@@ -74,14 +102,28 @@ def save_space(
     if actual != members:
         raise HTTPException(422, "空间成员必须是本企业的账号")
     action = "knowledge.space.update" if space else "knowledge.space.create"
+    changed_members: set[int] = set()
+    before: dict[tuple[int, int], str] = {}
     if space is None:
         space = Space(workspace_id=workspace_id, name=form.name)
         db.add(space)
         db.flush()
     else:
+        snapshot = space_membership(db, space)
+        if form.revision != snapshot.revision:
+            raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
+        changed_members = members.symmetric_difference(snapshot.member_ids)
+        before = member_access(db, space.id, user_ids=changed_members)
         space.name = form.name
         db.execute(delete(SpaceMember).where(SpaceMember.space_id == space.id))
     db.add_all(SpaceMember(space_id=space.id, user_id=user_id) for user_id in sorted(members))
+    if changed_members:
+        db.flush()
+        db.add_all(
+            access_logs(
+                actor_id(context), before, member_access(db, space.id, user_ids=changed_members)
+            )
+        )
     audit(db, context.user_id, workspace_id, action, space.id)
     db.commit()
     return space
@@ -97,7 +139,7 @@ def document_query(context: PermissionContext) -> Select[tuple[Document, str]]:
         .where(space_condition(context))
         .execution_options(populate_existing=True)
     )
-    if not context.allows(MANAGE):
+    if not context.is_fde_admin:
         query = query.where(access.in_((Access.READ, Access.DISCOVER)))
     return query
 
@@ -115,9 +157,18 @@ def find_document(
     return document, access
 
 
+def editable_document(
+    db: Session, context: PermissionContext, document_id: int, *, lock: bool = False
+) -> Document:
+    document, access = find_document(db, context, document_id, lock=lock)
+    if not context.is_fde_admin and (access != Access.READ or not context.allows(READ)):
+        raise unavailable()
+    return document
+
+
 def document_view(document: Document, access: str, context: PermissionContext) -> DocumentView:
     can_read = context.allows(READ) and access == Access.READ
-    can_manage = context.allows(MANAGE)
+    can_manage = context.is_fde_admin or (can_read and context.allows(MANAGE))
     view = DocumentView(
         id=document.id,
         filename=document.filename,
@@ -127,6 +178,7 @@ def document_view(document: Document, access: str, context: PermissionContext) -
     if can_read or can_manage:
         view.can_manage = can_manage
         view.space_id = document.space_id
+    if can_read:
         view.status = Status(document.status)
         view.version = document.version
         view.allow_download = document.allow_download
@@ -202,8 +254,19 @@ def upload_document(
     audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
     # 先提交数据库写入准备，再写独立对象键。存储失败会使整条记录回滚。
     db.flush()
-    storage.put(NAMESPACE, space.workspace_id, document.object_key, data, content_type=media_type)
-    db.commit()
+    workspace_id, object_key = space.workspace_id, document.object_key
+    try:
+        storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
+        db.commit()
+    except (SQLAlchemyError, OSError, MinioException, HTTPError):
+        try:
+            db.rollback()
+            persisted = db.scalar(select(Document.id).where(Document.object_key == object_key))
+            if persisted is None:
+                storage.delete(NAMESPACE, workspace_id, object_key)
+        except (SQLAlchemyError, OSError, MinioException, HTTPError):
+            logger.error("资料上传失败，无法确认原件存储回收结果")
+        raise
     return document.id
 
 
@@ -216,7 +279,7 @@ def read_acl(db: Session, document: Document) -> AccessInput:
         .where(DepartmentGrant.document_id == document.id)
         .order_by(DepartmentGrant.dept_id)
     )
-    return AccessInput(
+    acl = AccessInput(
         scope_type=Scope(document.scope_type),
         user_grants=[
             UserGrantInput(user_id=row.user_id, access=Access(row.access)) for row in user_grants
@@ -227,19 +290,52 @@ def read_acl(db: Session, document: Document) -> AccessInput:
         ],
         allow_download=document.allow_download,
     )
+    return acl.model_copy(update={"revision": sha256(acl.model_dump_json().encode()).hexdigest()})
 
 
-def member_access(db: Session, document: Document) -> dict[int, str]:
+def member_access(
+    db: Session,
+    space_id: int,
+    *,
+    document_id: int | None = None,
+    user_ids: set[int] | None = None,
+) -> dict[tuple[int, int], str]:
+    if user_ids is not None and not user_ids:
+        return {}
     access = document_access(User.id, User.dept_id)
-    members = db.execute(
-        select(User.id, access)
+    query = (
+        select(Document.id, User.id, access)
         .select_from(Document)
         .join(Space, Space.id == Document.space_id)
         .join(SpaceMember, SpaceMember.space_id == Space.id)
         .join(User, (User.id == SpaceMember.user_id) & (User.workspace_id == Space.workspace_id))
-        .where(Document.id == document.id)
+        .where(Space.id == space_id)
     )
-    return {user_id: value for user_id, value in members}
+    if document_id is not None:
+        query = query.where(Document.id == document_id)
+    if user_ids is not None:
+        query = query.where(User.id.in_(user_ids))
+    return {(doc_id, user_id): value for doc_id, user_id, value in db.execute(query)}
+
+
+def access_logs(
+    actor: int, before: dict[tuple[int, int], str], after: dict[tuple[int, int], str]
+) -> list[PermissionLog]:
+    changes = []
+    for key in sorted(before.keys() | after.keys()):
+        old, new = before.get(key, Access.DENY), after.get(key, Access.DENY)
+        if old != new:
+            changes.append(
+                PermissionLog(
+                    document_id=key[0],
+                    actor_id=actor,
+                    subject_user_id=key[1],
+                    field="access",
+                    old_access=old,
+                    new_access=new,
+                )
+            )
+    return changes
 
 
 def update_acl(
@@ -247,24 +343,26 @@ def update_acl(
 ) -> None:
     verify_targets(db, context, form)
     old = read_acl(db, document)
-    before = member_access(db, document)
+    if form.revision is not None and form.revision != old.revision:
+        raise HTTPException(409, "文件授权已更新，请关闭后重新打开授权设置", headers=NO_STORE)
+    before = member_access(db, document.space_id, document_id=document.id)
     db.execute(delete(UserGrant).where(UserGrant.document_id == document.id))
     db.execute(delete(DepartmentGrant).where(DepartmentGrant.document_id == document.id))
     save_grants(db, document, form)
     db.flush()
-    after = member_access(db, document)
-    changes = [
-        PermissionLog(
-            document_id=document.id,
-            actor_id=actor_id(context),
-            subject_user_id=user_id,
-            field="access",
-            old_access=before[user_id],
-            new_access=value,
+    after = member_access(db, document.space_id, document_id=document.id)
+    # FDE 的原件权限同样来自明确个人授权，但 FDE 账号不在企业空间成员表。
+    old_personal = {grant.user_id: grant.access for grant in old.user_grants}
+    new_personal = {grant.user_id: grant.access for grant in form.user_grants}
+    fde_ids = db.scalars(
+        select(User.id).where(
+            User.is_fde_admin, User.id.in_(old_personal.keys() | new_personal.keys())
         )
-        for user_id, value in sorted(after.items())
-        if before[user_id] != value
-    ]
+    )
+    for user_id in fde_ids:
+        before[document.id, user_id] = old_personal.get(user_id, Access.DENY)
+        after[document.id, user_id] = new_personal.get(user_id, Access.DENY)
+    changes = access_logs(actor_id(context), before, after)
     if old.scope_type != document.scope_type:
         changes.append(
             PermissionLog(
@@ -290,15 +388,22 @@ def update_acl(
     db.commit()
 
 
-def permission_logs(db: Session, document: Document) -> Sequence[PermissionLogView]:
+def permission_logs(
+    db: Session, context: PermissionContext, document: Document
+) -> Sequence[PermissionLogView]:
     actor, subject = aliased(User), aliased(User)
-    records = db.execute(
+    query = (
         select(PermissionLog, actor.username, subject.username)
         .join(actor, actor.id == PermissionLog.actor_id)
         .outerjoin(subject, subject.id == PermissionLog.subject_user_id)
         .where(PermissionLog.document_id == document.id)
         .order_by(PermissionLog.id.desc())
     )
+    if not context.is_fde_admin:
+        query = query.where(
+            PermissionLog.document_id.in_(readable_document_ids(context, document.space_id))
+        )
+    records = db.execute(query)
     return [
         PermissionLogView(
             id=log.id,

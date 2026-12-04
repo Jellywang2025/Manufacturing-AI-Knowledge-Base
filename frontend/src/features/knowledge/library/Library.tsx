@@ -1,6 +1,6 @@
 import { FileText } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Button, Feedback, Field, ResourceState } from '../../../components/ui';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
@@ -19,7 +19,7 @@ export function Library({ api, profile, workspace, token, logout }: {
 }) {
   const { documentId } = useParams();
   const navigate = useNavigate();
-  const [preferred, setPreferred] = useState<number>();
+  const [search] = useSearchParams();
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<string>();
   const [dialog, setDialog] = useState<'upload' | 'create' | 'edit'>();
@@ -29,7 +29,9 @@ export function Library({ api, profile, workspace, token, logout }: {
   const spaces = useResource<Space[]>(api, workspace && (canRead || canManage || canUpload) ? spacesPath : null, revision);
   const detail = useResource<LibraryDocument>(api, workspace && documentId && (canRead || canManage)
     ? documentPath(documentId) : null, revision);
-  const active = spaces.value?.find((space) => space.id === (detail.value?.space_id ?? preferred)) ?? spaces.value?.[0];
+  const selectedId = detail.value?.space_id ?? Number(search.get('space'));
+  const active = spaces.value?.find((space) => space.id === selectedId) ?? spaces.value?.[0];
+  const spaceQuery = active ? `?space=${active.id}` : '';
   const documents = useResource<LibraryDocument[]>(api, active && (canRead || canManage)
     ? `${spacesPath}/${active.id}/documents` : null, revision);
   const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout), [token, workspace?.id, logout]);
@@ -48,14 +50,17 @@ export function Library({ api, profile, workspace, token, logout }: {
       <section className="panel library-toolbar" aria-label="资料空间">
         <ResourceState state={spaces}>{(items) => items.length ? <Field label="资料空间">
           <select value={active?.id} onChange={(event) => {
-            setPreferred(Number(event.target.value));
             setNotice(undefined);
-            navigate(libraryPath);
+            navigate(`${libraryPath}?space=${event.target.value}`);
           }}>
             {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
           </select>
         </Field> : <p className="muted">暂无可访问的资料空间。</p>}</ResourceState>
         <div className="library-actions">
+          {active && <Button onClick={() => {
+            setNotice(undefined);
+            setRevision((value) => value + 1);
+          }}>刷新资料</Button>}
           {canManage && active && <Button onClick={() => setDialog('edit')}>编辑空间</Button>}
           {canManage && <Button onClick={() => setDialog('create')}>新建资料空间</Button>}
           {canUpload && active && <Button variant="primary" onClick={() => setDialog('upload')}>上传文件</Button>}
@@ -66,7 +71,7 @@ export function Library({ api, profile, workspace, token, logout }: {
         {active && (canRead || canManage) && <section className="panel library-list" aria-label="资料列表">
           <ResourceState state={documents}>{(items) => items.length ? <ul>
             {items.map((item) => <li key={item.id}>
-              <Link to={`${libraryPath}/${item.id}`} aria-current={documentId === String(item.id) ? 'page' : undefined}>
+              <Link to={`${libraryPath}/${item.id}${spaceQuery}`} aria-current={documentId === String(item.id) ? 'page' : undefined}>
                 <FileText size={17} aria-hidden="true" />
                 <span className="library-file-name">{item.filename}</span>
                 {item.excluded_from_formal_qa && <span className="library-warning">未作为正式问答依据</span>}
@@ -78,10 +83,10 @@ export function Library({ api, profile, workspace, token, logout }: {
         </section>}
         {documentId && (canRead || canManage) && <aside className="panel library-detail" aria-label="资料详情">
           {detail.error && <div className="library-detail-heading">
-            <Feedback error={detail.error} /><Link to={libraryPath} className="text-button">返回资料库</Link>
+            <Feedback error={detail.error} /><Link to={`${libraryPath}${spaceQuery}`} className="text-button">返回资料库</Link>
           </div>}
           {!detail.error && <ResourceState state={detail}>{(item) =>
-            <DocumentDetail key={item.id} api={api} item={item} transfer={transfer} revision={revision}
+            <DocumentDetail key={item.id} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
               onChanged={() => refresh('文件授权已保存')} />
           }</ResourceState>}
         </aside>}
@@ -90,8 +95,7 @@ export function Library({ api, profile, workspace, token, logout }: {
         onClose={() => setDialog(undefined)} onSaved={() => refresh('文件已上传')} />}
       {(dialog === 'create' || dialog === 'edit') && <SpaceForm api={api} space={dialog === 'edit' ? active : undefined}
         onClose={() => setDialog(undefined)} onSaved={(space) => {
-          setPreferred(space.id);
-          navigate(libraryPath);
+          navigate(`${libraryPath}?space=${space.id}`);
           refresh('资料空间已保存');
         }} />}
     </>}
