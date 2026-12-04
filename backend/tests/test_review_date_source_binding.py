@@ -308,6 +308,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "实际到货日期为2031年4月19日，付款日期为2031年4月20日；上述两个日期均待双方确认。",
         "实际到货日期为2031年4月19日，实际到货日期已作废。",
         "实际到货日期为2031年4月19日，实际到货 日期已作废。",
+        "乙方已于2031年4月19日到货；前述到货日期作废。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
@@ -444,6 +445,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             "completion_deadline",
             "2031-05-07",
             204,
+        ),
+        (
+            "乙方应于2031年4月18日交货；2031年5月7日前供货完毕；前述供货截止日作废。",
+            "completion_deadline",
+            "2031-05-07",
+            422,
         ),
     ],
 )

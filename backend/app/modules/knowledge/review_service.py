@@ -510,6 +510,10 @@ def states_date_status(field: str, text: str) -> bool:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     if field == "delivery_date":
         label = r"(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
+    elif field == "actual_arrival_date":
+        label = r"(?:实际)?(?:到货|送达)(?:日(?:期)?|时间)"
+    elif field == "completion_deadline":
+        label = r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日(?:期)?|时间|期限)"
     return (
         re.search(
             rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
@@ -519,12 +523,12 @@ def states_date_status(field: str, text: str) -> bool:
     )
 
 
-def date_reference_is_void(text: str, token: re.Match[str]) -> bool:
+def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
     next_date = DATE_SPAN.search(text, token.end())
     until = next_date.start() if next_date else len(text)
     return (
         re.search(
-            rf"(?:前述|上述|该|此|原(?:定)?)日期.{{0,12}}(?:{DATE_VOID.pattern})",
+            rf"(?:前述|上述|该|此|原(?:定)?)日期.{{0,12}}(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
             text[token.end() : until],
         )
         is not None
@@ -603,14 +607,14 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         matches = [
             token
             for token in dates
-            if not date_reference_is_void(text, token)
+            if not date_reference_requires_review(text, token)
             and records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
     clean = [date_classification_line(line) for line in sources]
     matches = []
     for token in dates:
-        if date_reference_is_void(text, token):
+        if date_reference_requires_review(text, token):
             continue
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1:
@@ -691,7 +695,7 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                 return True
             text = normalized(original.text)
             for token in DATE_SPAN.finditer(text):
-                if date_reference_is_void(text, token):
+                if date_reference_requires_review(text, token):
                     span = date_x_span(original, text, *token.span())
                     if span and covers_field_box(selection, [original], *span):
                         return True
