@@ -4,14 +4,20 @@ from datetime import datetime
 from typing import Annotated
 
 from duckdb import Error as DuckDBError
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select
 
 from app.core.policy import PermissionContext, require_web_permission
 from app.infra.db import Database
 from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Draft, Template, Validation, WarehouseSource
+from app.modules.ontology.mapping_schemas import (
+    Draft,
+    SourceRef,
+    Template,
+    Validation,
+    WarehouseSource,
+)
 from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
 from app.modules.ontology.mapping_templates import TEMPLATE
 from app.modules.ontology.mapping_validation import validate_mapping
@@ -82,6 +88,25 @@ def templates(_context: Read) -> Template:
 def sources(request: Request, db: Database, context: Read) -> list[WarehouseSource]:
     with _warehouse(request, db, context) as warehouse:
         return [table.public_source(name) for name, table in warehouse.tables.items()]
+
+
+@router.get("/sources/columns")
+def source_columns(
+    source: Annotated[SourceRef, Query()],
+    request: Request,
+    response: Response,
+    db: Database,
+    context: Read,
+) -> list[str]:
+    with _warehouse(request, db, context) as warehouse:
+        try:
+            available = warehouse.columns(source)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        response.headers["Cache-Control"] = "no-store"
+        return [
+            column for column in warehouse.tables[source.table_name].columns if column in available
+        ]
 
 
 @router.post("/validate")

@@ -19,6 +19,7 @@ export type Join = {
   from_table: string; from_column: string; to_table: string; to_column: string;
   path?: Exclude<PathCode, 'direct'> | null;
 };
+export type JoinPath = NonNullable<Join['path']>;
 export type Draft = {
   enabled_paths: PathCode[];
   bindings: Binding[];
@@ -53,6 +54,8 @@ export const bindingLabels = { main: '主表', detail: '从表', bridge: '桥表
 export const joinId = (join: Join) => JSON.stringify([
   join.from_table, join.from_column, join.to_table, join.to_column, join.path ?? null,
 ]);
+export const sameJoinPort = (join: Join) =>
+  join.from_table === join.to_table && join.from_column === join.to_column;
 
 const pathJoins = [
   ['framework', 'sales_orders', 'opportunity_no', 'opportunities', 'opportunity_no'],
@@ -61,15 +64,30 @@ const pathJoins = [
   ['merged', 'production_allocations', 'sales_order_no', 'sales_orders', 'sales_order_no'],
 ] as const;
 
-export function standardJoinPath(join: Join, bindings: Binding[]): Exclude<PathCode, 'direct'> | undefined {
-  for (const [path, child, foreignKey, parent, primaryKey] of pathJoins) {
+export function standardEndpoints(join: Join, bindings: Binding[]) {
+  return pathJoins.flatMap(([path, child, foreignKey, parent, primaryKey]) => {
     const from = bindings.find((binding) => binding.object === child && binding.kind !== 'detail');
     const to = bindings.find((binding) => binding.object === parent && binding.kind !== 'detail');
-    if (from?.source.table_name === join.from_table && from.fields[foreignKey] === join.from_column
-      && to?.source.table_name === join.to_table && to.fields[primaryKey] === join.to_column) {
-      return path;
-    }
-  }
+    if (from?.source.table_name !== join.from_table || to?.source.table_name !== join.to_table) return [];
+    return [{ path,
+      from: { source: from.source, column: from.fields[foreignKey] },
+      to: { source: to.source, column: to.fields[primaryKey] },
+    }];
+  });
+}
+
+export function standardJoinPaths(
+  join: Join, bindings: Binding[], hasColumn: (source: SourceRef, column: string) => boolean,
+): JoinPath[] {
+  return [...new Set(standardEndpoints(join, bindings).filter(({ from, to }) =>
+    from.column === join.from_column && to.column === join.to_column
+    && hasColumn(from.source, from.column) && hasColumn(to.source, to.column)).map(({ path }) => path))];
+}
+
+export function isStandardEndpoint(binding: Binding, column: string) {
+  return binding.kind !== 'detail' && pathJoins.some(([, child, foreignKey, parent, primaryKey]) =>
+    (binding.object === child && binding.fields[foreignKey] === column)
+    || (binding.object === parent && binding.fields[primaryKey] === column));
 }
 
 export function batchLabel(batch: Batch) {

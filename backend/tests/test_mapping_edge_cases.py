@@ -2,6 +2,7 @@ import shutil
 from decimal import Decimal
 from pathlib import Path
 
+from app.infra.minio_client import LocalFsStorageProvider
 from tests import test_ontology_mapping_contract as mapping_contract
 from tests.test_ingestion_raw_contract import (
     DATASOURCES,
@@ -67,6 +68,217 @@ def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Fac
     checked = validate(client, auth, draft)
     assert not checked["valid"]
     assert any("contract_amount" in issue["message"] for issue in checked["issues"])
+
+
+def test_source_columns_follow_the_requested_batch_and_workspace(
+    factories: Factories, isolated_env: dict[str, str]
+) -> None:
+    client, auth, other_auth = factories
+    table = "raw_contracts"
+    first = land_sheet(client, auth, "contracts", ["contract_no", "旧版金额"], [("0001", 100)])
+    second = land_sheet(client, auth, "contracts", ["contract_no", "新版金额"], [("0002", 150)])
+    endpoint = f"{MAPPINGS}/sources/columns"
+    selected = {"table_name": table, "batch_id": second, "sheet_name": "contracts"}
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert_status(reply, 200)
+    assert reply.headers["Cache-Control"] == "no-store"
+    assert reply.json() == ["contract_no", "新版金额"]
+    assert client.get(endpoint, headers=auth, params={**selected, "batch_id": first}).json() == [
+        "contract_no",
+        "旧版金额",
+    ]
+    assert client.get(endpoint, headers=auth, params={"table_name": table}).json() == [
+        "contract_no",
+        "旧版金额",
+        "新版金额",
+    ]
+    reply = client.get(endpoint, headers=auth, params={**selected, "sheet_name": "另一工作表"})
+    assert_status(reply, 422)
+    assert "工作表" in reply.json()["detail"]
+
+    land_sheet(client, other_auth, "contracts", ["contract_no", "另一厂列"], [("0001", 70)])
+    reply = client.get(endpoint, headers=other_auth, params=selected)
+    assert_status(reply, 422)
+    assert "新版金额" not in reply.text
+
+    dept = create_department(client, auth, "仓库")
+    role = create_role(client, auth, role_payload("ALL"))
+    create_employee(client, auth, employee_payload("source-reviewer", dept["id"], role["id"]))
+    employee = login(client, "source-reviewer", EMPLOYEE_PASSWORD)
+    denied = headers(employee["access_token"], auth["X-Workspace-Id"])
+    assert_status(client.get(endpoint, headers=denied, params=selected), 403)
+
+    storage = LocalFsStorageProvider(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage.delete("raw-uploads", auth["X-Workspace-Id"], f"{second}/original.xlsx")
+    assert_status(client.get(f"{MAPPINGS}/sources", headers=auth), 200)
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert_status(reply, 422)
+    assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
+
+
+def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    batch = land_sheet(
+        client, auth, "production_allocations", ["allocation_no", "实际数量"], [("AL-01", 1000)]
+    )
+    bridge = {
+        "object": "production_allocations",
+        "kind": "bridge",
+        "source": {
+            "table_name": "raw_production_allocations",
+            "batch_id": batch,
+            "sheet_name": "production_allocations",
+        },
+        "fields": {"allocated_quantity": "已缺失的数量"},
+    }
+    draft["bindings"].append(bridge)
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("找不到列 已缺失的数量" in issue["message"] for issue in checked["issues"])
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
+
+    bridge["fields"]["allocated_quantity"] = "实际数量"
+    assert validate(client, auth, draft)["valid"]
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
+def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [("WO-01", "make_to_order", "0007", "P-01", 60, "2026-05-11")],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    invoice = next(item for item in draft["bindings"] if item["object"] == "invoices")
+    invoice_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        [*invoice["fields"].values(), "人工订单键"],
+        [("INV-01", "HT-01", "0007", "2026-05-12", 300, "0007")],
+    )
+    invoice["source"].update(
+        table_name="raw_work_orders", batch_id=invoice_batch, sheet_name="work_orders"
+    )
+    standard = next(join for join in draft["joins"] if join["from_table"] == "raw_work_orders")
+    standard["path"] = "make_to_order"
+    alternate = {**standard, "from_column": "人工订单键", "path": None}
+    draft["joins"].append(alternate)
+    assert validate(client, auth, draft)["valid"]
+    alternate["path"] = "make_to_order"
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "业务路径与两端对象或已绑定字段不符" in issue["message"] for issue in checked["issues"]
+    )
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
+
+
+def test_identical_endpoints_require_each_enabled_standard_scope(factories: Factories) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    draft["enabled_paths"].append("make_to_order")
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [
+            ("WO-01", "merged", None, "P-01", 100, "2026-05-11"),
+            ("WO-02", "make_to_order", "0007", "P-01", 60, "2026-05-12"),
+        ],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    bridge = next(item for item in draft["bindings"] if item["kind"] == "bridge")
+    bridge_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        ["allocation_no", "分货工单号", "销售单号", "分配件数"],
+        [("AL-01", "WO-01", "0007", 60), ("AL-02", "WO-01", "0012", 30)],
+    )
+    bridge["source"].update(
+        table_name="raw_work_orders", batch_id=bridge_batch, sheet_name="work_orders"
+    )
+    bridge["fields"]["sales_order_no"] = "销售单号"
+    draft["joins"] = [
+        join for join in draft["joins"] if join["from_table"] != "raw_production_allocations"
+    ]
+    draft["joins"].append(
+        {
+            "from_table": "raw_work_orders",
+            "from_column": "分货工单号",
+            "to_table": "raw_work_orders",
+            "to_column": "work_order_no",
+            "path": "merged",
+        }
+    )
+    order_key = {
+        "from_table": "raw_work_orders",
+        "from_column": "销售单号",
+        "to_table": "raw_sales_orders",
+        "to_column": "sales_order_no",
+    }
+    draft["joins"].append({**order_key, "path": "make_to_order"})
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("请设置分配记录与订单的对单键" in issue["message"] for issue in checked["issues"])
+
+    draft["joins"].append({**order_key, "path": "merged"})
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert checked["coverage"]["mapped"] == checked["coverage"]["required"]
+    assert checked["allocation_preview"][0]["unallocated_quantity"] == 10
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
+def test_verified_default_and_named_sheet_are_one_manual_source(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    invoice = next(item for item in draft["bindings"] if item["object"] == "invoices")
+    batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        [*work["fields"].values(), *invoice["fields"].values()],
+        [
+            (
+                "WO-01",
+                "make_to_order",
+                "0007",
+                "P-01",
+                60,
+                "2026-05-11",
+                "INV-01",
+                "HT-01",
+                "0007",
+                "2026-05-12",
+                300,
+            )
+        ],
+    )
+    work["source"]["batch_id"] = batch
+    invoice["source"].update(table_name="raw_work_orders", batch_id=batch, sheet_name="work_orders")
+    alternate = {
+        "from_table": "raw_work_orders",
+        "from_column": "sales_order_no",
+        "to_table": "raw_sales_orders",
+        "to_column": "sales_order_no",
+        "path": None,
+    }
+    draft["joins"].append(alternate)
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    invoice["source"]["sheet_name"] = "其它工作表"
+    assert not validate(client, auth, draft)["valid"]
 
 
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:

@@ -5,12 +5,14 @@ import {
 import { Box, Database, FileSpreadsheet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
-  bindingLabels, joinId, type BindingKind, type BusinessObject, type Draft, type Join, type Source,
+  batchLabel, bindingLabels, joinId,
+  type Binding, type BindingKind, type BusinessObject, type Draft, type Join, type Source,
 } from './types';
+import type { SourceColumns } from './use-source-columns';
 import '@xyflow/react/dist/style.css';
 
 type CanvasMode = 'binding' | 'join';
-type Row = { code: string; label: string };
+type Row = { code: string; label: string; missing?: boolean };
 type CanvasCard = Node<{
   type: 'object' | 'source'; label: string; subtitle?: string; kind?: BindingKind;
   rows: Row[]; onSelect: () => void; selected: boolean; mode: CanvasMode;
@@ -22,7 +24,8 @@ const colors = { main: '#3d66bf', detail: '#548294', bridge: '#7450a4' };
 function Card({ id, data }: NodeProps<CanvasCard>) {
   const { rows, type, mode, selected, editable } = data;
   const updateNode = useUpdateNodeInternals();
-  useEffect(() => { updateNode(id); }, [id, rows.length, mode, updateNode]);
+  const portIds = JSON.stringify(rows.map((row) => row.code));
+  useEffect(() => { updateNode(id); }, [id, portIds, mode, updateNode]);
   const isObject = type === 'object';
   const Icon = isObject ? Box : data.subtitle ? FileSpreadsheet : Database;
   return <article className="mapping-card" data-selected={selected}>
@@ -39,7 +42,7 @@ function Card({ id, data }: NodeProps<CanvasCard>) {
       aria-label={`${data.label}绑定表连接点`} style={{ top: 24 }} />}
     {rows.length > 0 && <ul className="mapping-port-list">
       {rows.map((row) => <li key={row.code} className="mapping-port">
-        <span title={row.label}>{row.label}</span>
+        <span title={row.label} className={row.missing ? 'mapping-pending' : undefined}>{row.label}</span>
         <Handle id={`column:${row.code}`} type={isObject ? 'source' : 'target'}
           isConnectable={editable && data.canBind}
           position={isObject || mode === 'join' ? Position.Right : Position.Left}
@@ -56,12 +59,23 @@ const nodeTypes = { mappingCard: Card };
 const objectId = (code: string) => `object:${code}`;
 const sourceId = (table: string) => `table:${table}`;
 
-export default function MappingCanvas({ objects, sources, draft, mode, editable, object, table, onObject,
+function connectionJoin(connection: Connection | Edge): Join {
+  return {
+    from_table: connection.source.slice('table:'.length),
+    from_column: connection.sourceHandle?.slice('column:'.length) ?? '',
+    to_table: connection.target.slice('table:'.length),
+    to_column: connection.targetHandle?.slice('column:'.length) ?? '',
+  };
+}
+
+export default function MappingCanvas({ objects, sources, sourceColumns, draft, mode, editable, object, table, activeBinding, onObject,
   onTable, onBind, onField, onJoin, onRemoveJoin }: {
-  objects: BusinessObject[]; sources: Source[]; draft: Draft; mode: CanvasMode; editable: boolean;
-  object: string; table: string; onObject: (code: string) => void; onTable: (name: string) => void;
+  objects: BusinessObject[]; sources: Source[]; sourceColumns: SourceColumns;
+  draft: Draft; mode: CanvasMode; editable: boolean;
+  object: string; table: string; activeBinding?: Binding;
+  onObject: (code: string) => void; onTable: (name: string) => void;
   onBind: (code: string, name: string) => void;
-  onField: (code: string, name: string, field: string, column: string) => void;
+  onField: (binding: Binding, field: string, column: string) => void;
   onJoin: (join: Join) => void; onRemoveJoin: (id: string) => void;
 }) {
   const [openJoinTables, setOpenJoinTables] = useState<string[]>([]);
@@ -86,13 +100,18 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
   const nodes: CanvasCard[] = [];
   const bindings = draft.bindings;
   const boundTables = new Set(bindings.map((binding) => binding.source.table_name));
-  const boundHere = bindings.some((binding) => binding.object === object && binding.source.table_name === table);
+  const activeColumns = activeBinding && sourceColumns.forBinding(activeBinding.source);
   const shownSources = mode === 'binding' ? sources : sources.filter((source) => boundTables.has(source.table_name));
   let y = 18;
   if (mode === 'binding') for (const item of objects) {
     const selected = item.code === object;
     const kind = item.kind === 'bridge' ? 'bridge' : undefined;
-    const rows = selected ? (item.fields ?? []).map((field) => ({ code: field.code, label: field.name })) : [];
+    const rows = selected ? (item.fields ?? []).map((field) => {
+      const column = activeBinding?.fields[field.code];
+      const missing = Boolean(column && activeColumns && !activeColumns.pending && !activeColumns.error
+        && !activeColumns.columns.includes(column));
+      return { code: field.code, label: missing ? `${field.name} · 列已缺失` : field.name, missing };
+    }) : [];
     nodes.push({
       id: objectId(item.code), type: 'mappingCard', position: { x: compact ? 13 : 24, y },
       initialWidth: objectWidth, initialHeight: 46 + rows.length * 26,
@@ -108,9 +127,13 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
   y = 18;
   for (const source of shownSources) {
     const selected = mode === 'join' ? openJoinTables.includes(source.table_name) : table === source.table_name;
-    const rows = selected ? source.columns.map((column) => ({ code: column, label: column })) : [];
+    const lookup = mode === 'join' ? sourceColumns.forJoin(source.table_name)
+      : selected && activeColumns ? activeColumns : { columns: source.columns };
+    const rows = selected ? lookup.columns.map((column) => ({ code: column, label: column })) : [];
     const batches = source.batches ?? source.excel_sources;
-    const subtitle = batches[0]?.filename ?? batches[0]?.source_system;
+    const batch = selected && mode === 'binding' && activeBinding?.source.batch_id != null
+      ? batches.find((entry) => entry.batch_id === activeBinding.source.batch_id) : undefined;
+    const subtitle = batch ? batchLabel(batch) : batches[0]?.filename ?? batches[0]?.source_system;
     nodes.push({
       id: sourceId(source.table_name), type: 'mappingCard',
       position: { x: mode === 'binding' ? sourceX : Math.max(30, (width - sourceWidth) / 2), y },
@@ -129,23 +152,28 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
     y += 68 + rows.length * 26;
   }
 
-  const edges: Edge[] = mode === 'binding' ? bindings.flatMap((binding) => {
+  const edges: Edge[] = mode === 'binding' ? bindings.flatMap((binding, index) => {
     const target = sourceId(binding.source.table_name);
     const source = objectId(binding.object);
-    const marked = binding.object === object && binding.source.table_name === table;
+    const marked = binding === activeBinding;
+    const id = `${source}-${target}-${index}`;
     const style = {
       stroke: colors[binding.kind], strokeWidth: marked ? 2.5 : 1.7,
       strokeDasharray: binding.kind === 'detail' ? '6 4' : undefined,
     };
     return [
-      { id: `${source}-${target}`, source, target, sourceHandle: 'table', targetHandle: 'table', style,
+      { id, source, target, sourceHandle: 'table', targetHandle: 'table', style,
         label: bindingLabels[binding.kind], type: 'smoothstep' },
-      ...(marked ? Object.entries(binding.fields).map(([field, column]) => ({
-        id: `${source}-${target}-${field}`, source, target,
-        sourceHandle: `column:${field}`, targetHandle: `column:${column}`, style, type: 'smoothstep',
-      })) : []),
+      ...(marked ? Object.entries(binding.fields).filter(([, column]) => activeColumns?.columns.includes(column))
+        .map(([field, column]) => ({
+          id: `${id}-${field}`, source, target,
+          sourceHandle: `column:${field}`, targetHandle: `column:${column}`, style, type: 'smoothstep',
+        })) : []),
     ];
-  }) : draft.joins.filter((join) => openJoinTables.includes(join.from_table) && openJoinTables.includes(join.to_table))
+  }) : draft.joins.filter((join) => openJoinTables.includes(join.from_table) && openJoinTables.includes(join.to_table)
+    && (join.path ? sourceColumns.standardPaths(join).includes(join.path)
+      : sourceColumns.forJoin(join.from_table).columns.includes(join.from_column)
+        && sourceColumns.forJoin(join.to_table).columns.includes(join.to_column)))
     .map((join) => ({
       id: joinId(join), source: sourceId(join.from_table), target: sourceId(join.to_table),
       sourceHandle: `column:${join.from_column}`, targetHandle: `column:${join.to_column}`,
@@ -155,11 +183,12 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
   function isValid(connection: Connection | Edge) {
     if (!editable || !connection.sourceHandle || !connection.targetHandle) return false;
     if (mode === 'join') {
-      return connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle;
+      const join = connectionJoin(connection);
+      return sourceColumns.standardPaths(join).length > 0 || sourceColumns.canJoinAll(join);
     }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';
-    return boundHere && connection.source === objectId(object) && connection.target === sourceId(table)
-      && connection.targetHandle !== 'table';
+    return Boolean(activeColumns && connection.source === objectId(object) && connection.target === sourceId(table)
+      && activeColumns.columns.includes(connection.targetHandle.slice('column:'.length)));
   }
 
   function connect(connection: Connection) {
@@ -167,12 +196,11 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
     if (!isValid(connection) || !sourceHandle || !targetHandle) return;
     const targetName = target.slice('table:'.length);
     if (mode === 'join') {
-      onJoin({ from_table: source.slice('table:'.length), from_column: sourceHandle.slice('column:'.length),
-        to_table: targetName, to_column: targetHandle.slice('column:'.length) });
+      onJoin(connectionJoin(connection));
     } else if (sourceHandle === 'table') {
       onBind(source.slice('object:'.length), targetName);
-    } else {
-      onField(object, table, sourceHandle.slice('column:'.length), targetHandle.slice('column:'.length));
+    } else if (activeBinding) {
+      onField(activeBinding, sourceHandle.slice('column:'.length), targetHandle.slice('column:'.length));
     }
   }
 
