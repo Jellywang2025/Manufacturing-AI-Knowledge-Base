@@ -18,6 +18,7 @@ from app.modules.knowledge.permissions import (
 )
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
+    DATE_FIELDS,
     Fact,
     correction_value,
     numeric_field,
@@ -321,15 +322,7 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
             )
             if not matches:
                 raise ValueError("原文取值与核准值不一致，请核对原框")
-        elif conflict and (
-            numeric_field(current.field)
-            or current.field
-            in {
-                "delivery_date",
-                "completion_deadline",
-                "actual_arrival_date",
-            }
-        ):
+        elif numeric_field(current.field) or current.field in DATE_FIELDS:
             raise ValueError("请在框内原文中填写可核对的金额、数量或日期")
     if conflict and "evidence" in update:
         update["context"] = [*current.context, *current.evidence]

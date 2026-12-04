@@ -53,6 +53,10 @@ CONDITION_LEAD = re.compile(
     r"(?:(?:若|如需|如果|除非)[^。！？;；]{1,32}|"
     r"(?:质检|检验|调试|检测|审批|确认|安装|验收).{0,24}(?:之后|后|时))\s*[,，]?$"
 )
+CONDITION_CONTEXT = re.compile(
+    r"(?:情况下|情形下|条件下|条件成立|前提下|前提是|以.{1,24}为(?:前提|条件)"
+    r"|(?:具备|满足).{0,16}条件(?:时|后)|无(?:其他|任何|特殊|异常)(?:情况|情形))"
+)
 CONFLICTING_VALUES = "同类字段存在多处取值，需核对货物、动作和适用条件"
 HEADER = re.compile(
     r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
@@ -70,6 +74,7 @@ LABELS = {
     "parameter_continuation": "产品参数续行",
 }
 AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
+DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
 
 
 class Fact(BaseModel):
@@ -322,6 +327,7 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
         if (
             len(dates) != 1
             or len(DELIVERY.findall(text)) > 1
+            or CONDITION_CONTEXT.search(text)
             or re.search(
                 r"(?:否则|若|如(?:果|遇|需|有|经|因|能|未|不)|仅当|只有|一旦|倘|假如|必要时|按需"
                 r"|是否|以前提|为前提|方可|才可|以.{1,30}为准|预计|暂定|计划|拟于|视.{0,20}而定"
@@ -509,7 +515,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 if (
                     0 <= current_box[1] - previous_box[3] <= 0.035
                     and abs(current_box[0] - previous_box[0]) <= 0.08
-                    and CONDITION_LEAD.search(prior.text)
+                    and (CONDITION_LEAD.search(prior.text) or CONDITION_CONTEXT.search(prior.text))
                 ):
                     result = result.model_copy(
                         update={
@@ -567,7 +573,7 @@ def numeric_field(field: str) -> bool:
 
 def correction_value(field: str, value: str) -> str:
     value = normalized(value).strip()
-    if field in {"delivery_date", "completion_deadline", "actual_arrival_date"}:
+    if field in DATE_FIELDS:
         return date.fromisoformat(value).isoformat()
     if not numeric_field(field):
         return value
@@ -580,13 +586,13 @@ def correction_value(field: str, value: str) -> str:
 
 
 def selected_source_value(field: str, source: SourceLine) -> str | None:
-    text = normalized(source.text)
+    text = normalized(source.text).rstrip("。,.，;；!！?？").rstrip()
     clean = source.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
     line = CandidateLine(text, [clean])
     observed = commercial_fact(line) or delivery_fact(line, None)
     if observed and observed.field == field and observed.value is not None:
         return observed.value
-    if field in {"delivery_date", "completion_deadline", "actual_arrival_date"}:
+    if field in DATE_FIELDS:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
             return date.fromisoformat(text).isoformat()
         hit = DATE.fullmatch(text)

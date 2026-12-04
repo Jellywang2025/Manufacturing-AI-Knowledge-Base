@@ -176,6 +176,7 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机质检合格后乙方应于2031年4月18日交货。",
         "本批电机调试合格后其配件应于2031年4月18日交货。",
         "本批电机质检结束后备件应于2031年4月18日交货。",
+        "本批电机质检合格的情况下其配件应于2031年4月18日交货。",
         "本批如需补发垫片应于2031年4月18日交货。",
         "本批只有发生故障时才须补发垫片并于2031年4月18日交货。",
     ],
@@ -193,7 +194,9 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
     ]
 
 
-@pytest.mark.parametrize("lead", ["本批电机调试合格后", "本批如需补发垫片"])
+@pytest.mark.parametrize(
+    "lead", ["本批电机调试合格后", "本批如需补发垫片", "本批电机质检合格的情况下"]
+)
 def test_split_delivery_condition_stays_pending_with_both_original_boxes(lead: str) -> None:
     condition = SourceLine(page_no=1, text=lead, bbox=(0.05, 0.10, 0.5, 0.13), confidence=1)
     due = SourceLine(
@@ -240,6 +243,48 @@ def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
     assert confirmed["value"] == "180000"
     assert [anchor["page_no"] for anchor in confirmed["evidence"]] == [source["page_no"]]
     assert any("78万元" in anchor["text"] for anchor in confirmed["context"])
+
+
+def test_selected_scalar_evidence_must_be_legible_and_match_correction(
+    request: pytest.FixtureRequest,
+) -> None:
+    case: ReviewCase = request.getfixturevalue("review_case")
+    recognize(case)
+    items = review_items(case)
+    delivery = items["delivery_date"]
+    date_anchor = {**delivery["evidence"][0], "text": "2031年4月18日。"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": delivery["id"],
+                    "action": "CORRECT",
+                    "value": "2031-04-19",
+                    "source": date_anchor,
+                }
+            ],
+        ),
+        422,
+    )
+    price = items["spare_unit_price"]
+    illegible_anchor = {**price["evidence"][0], "text": "备件单价：██万元"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": price["id"],
+                    "action": "CORRECT",
+                    "value": "60000",
+                    "source": illegible_anchor,
+                }
+            ],
+        ),
+        422,
+    )
+    assert "spare_unit_price" not in formal(case)
+    assert "spare_subtotal" not in formal(case)
 
 
 @pytest.mark.parametrize(
