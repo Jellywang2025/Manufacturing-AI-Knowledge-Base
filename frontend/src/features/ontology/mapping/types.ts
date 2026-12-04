@@ -17,7 +17,7 @@ export type Binding = {
 };
 export type Join = {
   from_table: string; from_column: string; to_table: string; to_column: string;
-  path?: Exclude<PathCode, 'direct'>;
+  path?: Exclude<PathCode, 'direct'> | null;
 };
 export type Draft = {
   enabled_paths: PathCode[];
@@ -61,8 +61,8 @@ const pathJoins = [
   ['merged', 'production_allocations', 'sales_order_no', 'sales_orders', 'sales_order_no'],
 ] as const;
 
-export function markJoinPath(join: Join, bindings: Binding[]): Join {
-  if (join.path) return join;
+export function markJoinPath(join: Join, bindings: Binding[], explicit = false): Join {
+  if (join.path !== undefined) return join;
   for (const [path, child, foreignKey, parent, primaryKey] of pathJoins) {
     const from = bindings.find((binding) => binding.object === child && binding.kind !== 'detail');
     const to = bindings.find((binding) => binding.object === parent && binding.kind !== 'detail');
@@ -71,7 +71,7 @@ export function markJoinPath(join: Join, bindings: Binding[]): Join {
       return { ...join, path };
     }
   }
-  return join;
+  return explicit ? { ...join, path: null } : join;
 }
 
 export function batchLabel(batch: Batch) {

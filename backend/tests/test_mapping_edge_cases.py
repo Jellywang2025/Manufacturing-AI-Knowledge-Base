@@ -286,6 +286,61 @@ def test_conflicting_contract_types_block_the_referenced_contract(factories: Fac
     )
 
 
+def test_manual_join_using_the_standard_column_name_is_not_hidden(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    columns = list(sales["fields"].values())
+    del sales["fields"]["opportunity_no"]
+    batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        columns,
+        [
+            ("0007", "HT-01", None, "C-01", "P-01", 60, 600, "2026-05-12"),
+        ],
+    )
+    sales["source"].update(batch_id=batch, sheet_name="sales_orders")
+    standard = {
+        "from_table": "raw_sales_orders",
+        "from_column": "历史商机号",
+        "to_table": "raw_opportunities",
+        "to_column": "opportunity_no",
+        "path": "framework",
+    }
+    manual = {**standard, "from_column": "opportunity_no", "path": None}
+    draft["joins"].extend([standard, manual])
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "raw_sales_orders.opportunity_no" in issue["message"] and "对单键为空" in issue["message"]
+        for issue in checked["issues"]
+    )
+    manual.pop("path")
+    assert not validate(client, auth, draft)["valid"]
+    manual["path"] = None
+
+    corrected = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        columns,
+        [
+            ("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12"),
+        ],
+    )
+    sales["source"]["batch_id"] = corrected
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert "path: null" in checked["yaml"]
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
 def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)

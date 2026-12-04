@@ -144,7 +144,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
     setDraft((current) => ({
       ...current, joins: [
         ...current.joins.filter((item) => ![replace, joinId(join)].includes(joinId(item))),
-        markJoinPath(join, current.bindings),
+        markJoinPath(join, current.bindings, true),
       ],
     }));
   }

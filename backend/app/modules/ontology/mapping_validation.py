@@ -177,7 +177,17 @@ def _path_fields(
         fields[obj] += (discriminator,)
 
 
-def _join_paths(join: Join, primary: dict[str, Binding]) -> set[PathCode]:
+def _legacy_key(
+    binding: Binding, field: str, column: str, visible_columns: dict[str, set[str]]
+) -> bool:
+    if configured := binding.fields.get(field):
+        return configured == column
+    return column == field and column not in visible_columns.get(binding.source.table_name, set())
+
+
+def _join_paths(
+    join: Join, primary: dict[str, Binding], visible_columns: dict[str, set[str]]
+) -> set[PathCode]:
     matches: set[PathCode] = set()
     for path, relations in PATH_RELATIONS.items():
         for relation in relations:
@@ -191,9 +201,9 @@ def _join_paths(join: Join, primary: dict[str, Binding]) -> set[PathCode]:
                 continue
             # 显式归属独立于字段改动。旧草稿仅在两端确实使用标准键时识别路径。
             if join.path == path or (
-                join.path is None
-                and join.from_column == child.fields.get(relation.foreign_key, relation.foreign_key)
-                and join.to_column == parent.fields.get(relation.primary_key, relation.primary_key)
+                "path" not in join.model_fields_set
+                and _legacy_key(child, relation.foreign_key, join.from_column, visible_columns)
+                and _legacy_key(parent, relation.primary_key, join.to_column, visible_columns)
             ):
                 matches.add(path)
     return matches
@@ -446,7 +456,7 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
     loaded: set[str] = set()
     for join in draft.joins:
         key = _join_key(join)
-        assigned_paths = _join_paths(join, primary)
+        assigned_paths = _join_paths(join, primary, visible_columns)
         if join.path and not assigned_paths:
             issues.append(Issue(message="对单键的业务路径与两端对象不符"))
             continue
