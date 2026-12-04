@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Button, Feedback, Field, Modal } from '../../../components/ui';
-import { batchLabel, bindingLabels, fileBatches, joinId,
+import { batchLabel, bindingLabels, fileBatches, joinId, sameJoinPort,
   type Binding, type BusinessObject, type Draft, type Join, type JoinPath, type Source } from './types';
 import type { ColumnLookup, JoinLookup, SourceColumns } from './use-source-columns';
 
@@ -23,7 +23,7 @@ export function BindingEditor({ object, binding, siblings, source, sources, colu
   object: BusinessObject; binding?: Binding; siblings: Binding[]; source?: Source; sources: Source[]; columns?: ColumnLookup;
   addingDetail: boolean; editable: boolean; onBind: (table: string) => void;
   singlePathLabel?: string; declared: boolean; onDeclaration: (checked: boolean) => void;
-  onChoose: (table: string) => void; onDetail: () => void; onSource: (batchId?: number) => void;
+  onChoose: (binding: Binding) => void; onDetail: () => void; onSource: (batchId?: number) => void;
   onCancelDetail: () => void;
   onFields: (fields: Record<string, string>) => void; onRemove: () => void;
 }) {
@@ -35,16 +35,18 @@ export function BindingEditor({ object, binding, siblings, source, sources, colu
         && <Button onClick={onDetail}>添加从表</Button>}
     </div>
     {siblings.length > 0 && <div className="mapping-actions">
-      {siblings.map((item) => <Button key={item.source.table_name}
-        aria-pressed={!addingDetail && binding === item} onClick={() => onChoose(item.source.table_name)}>
+      {siblings.map((item, index) => <Button key={index}
+        aria-pressed={!addingDetail && binding === item} onClick={() => onChoose(item)}>
         <span className={`mapping-tag mapping-tag-${item.kind}`}>{bindingLabels[item.kind]}</span>
         {item.source.table_name}
+        {siblings.some((other) => other !== item && other.source.table_name === item.source.table_name)
+          && <small className="muted">{item.source.batch_id == null ? '整张落仓表' : `批次 ${item.source.batch_id}`}</small>}
       </Button>)}
     </div>}
     {((!binding && editable) || addingDetail) && <Field label={addingDetail ? '绑定从表' : '绑定落仓表'}>
       <select value="" onChange={(event) => { if (event.target.value) onBind(event.target.value); }}>
         <option value="">选择已落仓的表</option>
-        {sources.filter((item) => !siblings.some((sibling) => sibling.source.table_name === item.table_name))
+        {sources.filter((item) => addingDetail || !siblings.some((sibling) => sibling.source.table_name === item.table_name))
           .map((item) => <option key={item.table_name}>{item.table_name}</option>)}
       </select>
     </Field>}
@@ -100,13 +102,14 @@ export function BindingEditor({ object, binding, siblings, source, sources, colu
 
 const blankJoin: Join = { from_table: '', from_column: '', to_table: '', to_column: '', path: null };
 const joinPathLabels = { framework: '框架合同', make_to_order: '按单生产', merged: '合并生产' };
+const distinctJoinHint = '手工对单需选择不同的起点和匹配列。';
 
-function JoinPathField({ choices, path, allowAll, onChange }: {
-  choices: JoinPath[]; path: Join['path']; allowAll: boolean; onChange: (path: JoinPath | null) => void;
+function JoinPathField({ choices, path, restriction, onChange }: {
+  choices: JoinPath[]; path: Join['path']; restriction?: string; onChange: (path: JoinPath | null) => void;
 }) {
-  return <Field label="适用路径" hint={allowAll ? undefined : '校验所有记录时，两端的列各自需要唯一来源。'}>
+  return <Field label="适用路径" hint={restriction}>
     <select value={path ?? ''} onChange={(event) => onChange(choices.find((choice) => choice === event.target.value) ?? null)}>
-      <option value="" disabled={!allowAll}>所有记录</option>
+      <option value="" disabled={Boolean(restriction)}>所有记录</option>
       {choices.map((choice) => <option key={choice} value={choice}>仅{joinPathLabels[choice]}</option>)}
     </select>
   </Field>;
@@ -116,6 +119,8 @@ export function ConfirmJoin({ join, choices, allowAll, onConfirm, onDismiss }: {
   join: Join; choices: JoinPath[]; allowAll: boolean; onConfirm: (join: Join) => void; onDismiss: () => void;
 }) {
   const [path, setPath] = useState<Join['path']>(choices[0]);
+  const restriction = allowAll ? undefined : sameJoinPort(join) ? distinctJoinHint
+    : '校验所有记录时，两端的列各自需要唯一来源。';
   return <Modal title="确认对单键适用路径" onDismiss={onDismiss}>
     <form className="mapping-confirm-join" onSubmit={(event) => {
       event.preventDefault();
@@ -123,7 +128,7 @@ export function ConfirmJoin({ join, choices, allowAll, onConfirm, onDismiss }: {
       onConfirm({ ...join, path });
     }}>
       <p>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</p>
-      <JoinPathField choices={choices} path={path} allowAll={allowAll} onChange={setPath} />
+      <JoinPathField choices={choices} path={path} restriction={restriction} onChange={setPath} />
       <div className="mapping-actions">
         <Button type="submit" variant="primary" disabled={!path && !allowAll}>添加对单键</Button>
         <Button onClick={onDismiss}>取消</Button>
@@ -143,9 +148,8 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
     draft.bindings.some((binding) => binding.source.table_name === source.table_name));
   const from = columnsFor(form.from_table);
   const to = columnsFor(form.to_table);
-  const allowAll = from.manualColumns.includes(form.from_column) && to.manualColumns.includes(form.to_column);
   const standards = sourceColumns.standardPaths(form);
-  const canSubmit = form.path ? standards.includes(form.path) : allowAll;
+  const canSubmit = form.path ? standards.includes(form.path) : sourceColumns.canJoinAll(form);
   const choices = form.path && !standards.includes(form.path) ? [...standards, form.path] : standards;
 
   return <section className="mapping-editor" aria-label="对单键设置">
@@ -181,7 +185,8 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
           </Field>
         </div>;
       })}
-      {choices.length > 0 && <JoinPathField choices={choices} path={form.path} allowAll
+      {choices.length > 0 && <JoinPathField choices={choices} path={form.path}
+        restriction={sameJoinPort(form) ? distinctJoinHint : undefined}
         onChange={(path) => setForm({ ...form, path })} />}
       <Button type="submit" disabled={!canSubmit}>{editing ? '保存对单键' : '添加对单键'}</Button>
       {editing && <Button onClick={() => { setEditing(''); setForm(blankJoin); }}>取消</Button>}

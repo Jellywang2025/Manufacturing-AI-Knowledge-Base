@@ -54,6 +54,8 @@ export const bindingLabels = { main: '主表', detail: '从表', bridge: '桥表
 export const joinId = (join: Join) => JSON.stringify([
   join.from_table, join.from_column, join.to_table, join.to_column, join.path ?? null,
 ]);
+export const sameJoinPort = (join: Join) =>
+  join.from_table === join.to_table && join.from_column === join.to_column;
 
 const pathJoins = [
   ['framework', 'sales_orders', 'opportunity_no', 'opportunities', 'opportunity_no'],

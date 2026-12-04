@@ -11,6 +11,7 @@ const standard = {
   to_table: 'raw_sales', to_column: 'sales_order_no',
 };
 const manual = { ...standard, from_table: 'raw_notes' };
+const self = { ...standard, to_table: 'raw_work' };
 const book = (batch_id: number) => ({ batch_id, filename: 'orders.xlsx', sheet_name: '工单' });
 const sources: Source[] = [
   { table_name: 'raw_work', columns: ['sales_order_no', 'work_order_no', '新版工单号'],
@@ -35,7 +36,9 @@ vi.mock('../src/features/ontology/mapping/MappingCanvas', () => ({
   default: ({ onJoin, onObject }: { onJoin: (join: Join) => void; onObject: (id: string) => void }) => <>
     <button onClick={() => onJoin(standard)}>拖工单线</button>
     <button onClick={() => onJoin(manual)}>拖同名手工线</button>
+    <button onClick={() => onJoin(self)}>拖同表同列</button>
     <button onClick={() => onObject('work_orders')}>打开生产工单</button>
+    <button onClick={() => onObject('sales_orders')}>打开销售订单</button>
   </>,
 }));
 
@@ -47,7 +50,8 @@ function open(loadColumns?: (params: URLSearchParams) => Promise<string[]>, draf
       paths: [{ code: 'make_to_order', name: '按单生产' }, { code: 'merged', name: '合并生产' }],
       objects: [{ code: 'work_orders', name: '生产工单', fields: [
         { code: 'sales_order_no', name: '销售订单号' }, { code: 'work_order_no', name: '工单号' },
-      ] }],
+      ] }, { code: 'sales_orders', name: '销售订单', supports_detail: true,
+        fields: [{ code: 'sales_order_no', name: '销售单据号' }] }],
     } as T;
     if (path === `${endpoints}/sources`) return sources as T;
     if (path === `${endpoints}/versions`) return [version] as T;
@@ -61,8 +65,8 @@ function open(loadColumns?: (params: URLSearchParams) => Promise<string[]>, draf
     }
     throw new Error(path);
   };
-  render(<MemoryRouter><MappingPage api={api} hasWorkspace canEdit /></MemoryRouter>);
-  return { user: userEvent.setup(), checked };
+  const view = render(<MemoryRouter><MappingPage api={api} hasWorkspace canEdit /></MemoryRouter>);
+  return { user: userEvent.setup(), checked, view };
 }
 
 test('拖标准线须先确认范围，取消无改动，同端点可保留两种范围和独立修改', async () => {
@@ -295,4 +299,72 @@ test('合产线按工单或订单实际对应的另一端核对列，不能混�
   await user.selectOptions(target, '新编号');
   await user.click(joins.getByRole('button', { name: '保存对单键' }));
   await waitFor(() => expect(checked.at(-1)?.joins).toEqual([{ ...stale, to_column: '新编号' }]));
+});
+
+test('同对象同表的主从绑定按各自批次选择并独立改列', async () => {
+  const draft: Draft = {
+    ...initial,
+    bindings: [
+      { object: 'sales_orders', kind: 'main', source: { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' },
+        fields: { sales_order_no: '主订单号' } },
+      { object: 'sales_orders', kind: 'detail', source: { table_name: 'raw_work', batch_id: 2, sheet_name: '工单' },
+        fields: { sales_order_no: '旧明细订单号' } },
+    ],
+  };
+  const { user, checked } = open(async (params) =>
+    params.get('batch_id') === '1' ? ['主订单号'] : ['明细订单号'], draft);
+  await user.click(await screen.findByRole('button', { name: '打开销售订单' }));
+  const editor = within(screen.getByRole('region', { name: '字段绑定' }));
+  expect(editor.getByLabelText('落仓来源')).toHaveValue('1');
+  await user.click(editor.getByRole('button', { name: /从表.*批次 2/ }));
+  expect(editor.getByLabelText('落仓来源')).toHaveValue('2');
+  const field = editor.getByLabelText('销售单据号');
+  expect(await within(field).findByRole('option', { name: '旧明细订单号（列已缺失）' })).toBeDisabled();
+  expect(within(field).queryByRole('option', { name: '主订单号' })).toBeNull();
+  await user.selectOptions(field, '明细订单号');
+  await user.click(editor.getByRole('button', { name: /主表.*批次 1/ }));
+  expect(field).toHaveValue('主订单号');
+  await waitFor(() => expect(checked.at(-1)?.bindings).toEqual([
+    draft.bindings[0], { ...draft.bindings[1], fields: { sales_order_no: '明细订单号' } },
+  ]));
+});
+
+test('同一批次的默认工作表与明确工作表可手工对单，同表同列只允许标准范围', async () => {
+  const aliased: Draft = {
+    ...initial,
+    bindings: initial.bindings.map((binding) => {
+      if (binding.object === 'work_orders') {
+        return { ...binding, source: { table_name: 'raw_work', batch_id: 1 } };
+      }
+      if (binding.object === 'invoices') {
+        return { ...binding, source: { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' } };
+      }
+      return binding;
+    }),
+  };
+  const first = open(async () => ['sales_order_no'], aliased);
+  await first.user.click(await screen.findByRole('button', { name: '对单键' }));
+  await first.user.click(await screen.findByRole('button', { name: '拖工单线' }));
+  const modal = within(screen.getByRole('dialog'));
+  expect(modal.getByRole('option', { name: '所有记录' })).toBeEnabled();
+  await first.user.click(modal.getByRole('button', { name: '取消' }));
+
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  await first.user.selectOptions(joins.getByLabelText('起点表'), 'raw_work');
+  await first.user.selectOptions(joins.getByLabelText('起点列'), 'sales_order_no');
+  await first.user.selectOptions(joins.getByLabelText('匹配表'), 'raw_work');
+  await first.user.selectOptions(joins.getByLabelText('匹配列'), 'sales_order_no');
+  expect(joins.getByRole('button', { name: '添加对单键' })).toBeDisabled();
+  first.view.unmount();
+
+  const shared = { ...aliased, bindings: aliased.bindings.map((binding) => binding.object === 'sales_orders'
+    ? { ...binding, source: { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' } } : binding) };
+  const second = open(async () => ['sales_order_no'], shared);
+  await second.user.click(await screen.findByRole('button', { name: '对单键' }));
+  await second.user.click(await screen.findByRole('button', { name: '拖同表同列' }));
+  const scoped = within(screen.getByRole('dialog'));
+  expect(scoped.getByLabelText('适用路径')).toHaveValue('make_to_order');
+  expect(scoped.getByRole('option', { name: '所有记录' })).toBeDisabled();
+  await second.user.click(scoped.getByRole('button', { name: '添加对单键' }));
+  await waitFor(() => expect(second.checked.at(-1)?.joins).toEqual([{ ...self, path: 'make_to_order' }]));
 });

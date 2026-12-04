@@ -76,6 +76,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const [mode, setMode] = useState<'binding' | 'join'>('binding');
   const [object, setObject] = useState('');
   const [table, setTable] = useState('');
+  const [bindingIndex, setBindingIndex] = useState(-1);
   const [addingDetail, setAddingDetail] = useState(false);
   const [versionId, setVersionId] = useState<number>();
   const [confirmJoin, setConfirmJoin] = useState<{ join: Join; paths: JoinPath[] }>();
@@ -86,7 +87,10 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const editable = canEdit && !save.pending;
   const selected = template.objects.find((item) => item.code === object);
   const siblings = draft.bindings.filter((item) => item.object === object);
-  const binding = siblings.find((item) => item.source.table_name === table)
+  const focused = draft.bindings[bindingIndex];
+  const activeBinding = focused && focused.object === object && focused.source.table_name === table ? focused
+    : siblings.find((item) => item.source.table_name === table);
+  const binding = activeBinding
     ?? siblings.find((item) => item.kind !== 'detail');
   const boundSource = sources.find((item) => item.table_name === binding?.source.table_name);
   const discriminator = object === 'contracts' ? 'contract_type' : object === 'work_orders' ? 'production_mode' : undefined;
@@ -99,14 +103,24 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
     : check.value ? '待修正' : '待校验';
 
   function chooseObject(code: string) {
+    const index = draft.bindings.findIndex((item) => item.object === code && item.kind !== 'detail');
     setObject(code);
     setAddingDetail(false);
-    setTable(draft.bindings.find((item) => item.object === code && item.kind !== 'detail')?.source.table_name ?? '');
+    setBindingIndex(index);
+    setTable(draft.bindings[index]?.source.table_name ?? '');
   }
 
   function chooseTable(name: string) {
-    setAddingDetail(false);
     setTable(name);
+    if (name !== table) {
+      setBindingIndex(draft.bindings.findIndex((item) => item.object === object && item.source.table_name === name));
+    }
+  }
+
+  function chooseBinding(item: Binding) {
+    setBindingIndex(draft.bindings.indexOf(item));
+    setTable(item.source.table_name);
+    setAddingDetail(false);
   }
 
   function withBindings(current: Draft, bindings: Binding[]) {
@@ -121,23 +135,27 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   function bindTable(code: string, name: string) {
     const item = template.objects.find((entry) => entry.code === code);
     if (!editable || !item || (item.kind === 'bridge' && !draft.enabled_paths.includes('merged'))) return;
-    setObject(code);
-    chooseTable(name);
     const kind = addingDetail && code === object && item.supports_detail ? 'detail' : item.kind ?? 'main';
-    setDraft((current) => {
-      if (current.bindings.some((entry) => entry.object === code && entry.source.table_name === name)) return current;
-      return withBindings(current, [
-        ...current.bindings.filter((entry) => kind === 'detail' || entry.object !== code || entry.kind !== kind),
-        { object: code, source: { table_name: name }, kind, fields: {} },
-      ]);
-    });
+    const existing = kind !== 'detail'
+      && draft.bindings.find((entry) => entry.object === code && entry.source.table_name === name);
+    setObject(code);
+    if (existing) {
+      chooseBinding(existing);
+      return;
+    }
+    const next = draft.bindings.filter((entry) => kind === 'detail' || entry.object !== code || entry.kind !== kind);
+    next.push({ object: code, source: { table_name: name }, kind, fields: {} });
+    setDraft((current) => withBindings(current, next));
+    setTable(name);
+    setBindingIndex(next.length - 1);
+    setAddingDetail(false);
   }
 
-  function updateBinding(code: string, name: string, update: (item: Binding) => Binding) {
+  function updateBinding(target: Binding, update: (item: Binding) => Binding) {
     if (!editable) return;
     setDraft((current) => ({
       ...current,
-      bindings: current.bindings.map((item) => item.object === code && item.source.table_name === name ? update(item) : item),
+      bindings: current.bindings.map((item) => item === target ? update(item) : item),
     }));
   }
 
@@ -159,12 +177,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       ...exact.filter((path) => !draft.enabled_paths.includes(path)),
     ];
     if (paths.length) setConfirmJoin({ join, paths });
-    else if (canLinkAll(join)) linkKeys(join);
-  }
-
-  function canLinkAll(join: Join) {
-    return sourceColumns.forJoin(join.from_table).manualColumns.includes(join.from_column)
-      && sourceColumns.forJoin(join.to_table).manualColumns.includes(join.to_column);
+    else if (sourceColumns.canJoinAll(join)) linkKeys(join);
   }
 
   function removeJoin(id: string) {
@@ -233,8 +246,9 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       </div>}
       {sources.length ? <Suspense fallback={<p className="mapping-editor" role="status">正在打开画布…</p>}><MappingCanvas
         objects={template.objects} sources={sources} sourceColumns={sourceColumns} draft={draft} mode={mode} editable={editable}
-        object={object} table={table} onObject={chooseObject} onTable={setTable} onBind={bindTable}
-        onField={(code, name, field, column) => updateBinding(code, name, (item) => ({
+        object={object} table={table} activeBinding={addingDetail ? undefined : activeBinding}
+        onObject={chooseObject} onTable={chooseTable} onBind={bindTable}
+        onField={(target, field, column) => updateBinding(target, (item) => ({
           ...item, fields: { ...item.fields, [field]: column },
           declared_path: field === discriminator ? undefined : item.declared_path,
         }))}
@@ -247,29 +261,30 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
           addingDetail={addingDetail} editable={editable}
           singlePathLabel={singlePath?.name} declared={!!singlePath && binding?.declared_path === singlePath.code}
           onDeclaration={(checked) => {
-            if (binding && singlePath) updateBinding(binding.object, binding.source.table_name, (item) => ({
+            if (binding && singlePath) updateBinding(binding, (item) => ({
               ...item, declared_path: checked ? singlePath.code : undefined,
             }));
           }}
-          onBind={(name) => bindTable(selected.code, name)} onChoose={chooseTable}
-          onDetail={() => { setAddingDetail(true); setTable(''); }}
+          onBind={(name) => bindTable(selected.code, name)} onChoose={chooseBinding}
+          onDetail={() => { setAddingDetail(true); setTable(''); setBindingIndex(-1); }}
           onCancelDetail={() => chooseObject(object)}
           onSource={(batchId) => {
             if (!binding) return;
             const batch = boundSource && fileBatches(boundSource).find((item) => item.batch_id === batchId);
-            updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, declared_path: undefined, source: {
+            updateBinding(binding, (item) => ({ ...item, declared_path: undefined, source: {
               table_name: item.source.table_name,
               ...(batch ? { batch_id: batch.batch_id, ...(batch.sheet_name ? { sheet_name: batch.sheet_name } : {}) } : {}),
             } }));
           }}
           onFields={(fields) => {
-            if (binding) updateBinding(binding.object, binding.source.table_name, (item) => ({
+            if (binding) updateBinding(binding, (item) => ({
               ...item, fields, declared_path: discriminator && fields[discriminator] ? undefined : item.declared_path,
             }));
           }}
           onRemove={() => {
             setDraft((current) => withBindings(current, current.bindings.filter((item) => item !== binding)));
             setTable('');
+            setBindingIndex(-1);
           }} />}
       {mode === 'join' && <JoinEditor draft={draft} sources={sources} sourceColumns={sourceColumns}
         editable={editable} onSave={linkKeys} onRemove={removeJoin} />}
@@ -293,7 +308,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       </footer>
     </section>
     {confirmJoin && <ConfirmJoin join={confirmJoin.join} choices={confirmJoin.paths}
-      allowAll={canLinkAll(confirmJoin.join)}
+      allowAll={sourceColumns.canJoinAll(confirmJoin.join)}
       onConfirm={(join) => { linkKeys(join); setConfirmJoin(undefined); }}
       onDismiss={() => setConfirmJoin(undefined)} />}
     <Feedback {...save.result} />

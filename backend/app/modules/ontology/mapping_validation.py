@@ -271,7 +271,8 @@ def _manual_join_checks(
             if item.binding.source.table_name == to_table and to_column in item.columns
         ]
         label = f"对单键 {from_table}.{from_column} → {to_table}.{to_column}"
-        if any(ref != left[0] for ref in left) or any(ref != right[0] for ref in right):
+        # 这里的来源已核实，省略工作表名与填写该批次登记名读取同一批记录。
+        if len({ref.batch_id for ref in left}) > 1 or len({ref.batch_id for ref in right}) > 1:
             issues.append(Issue(message=f"{label}匹配到多个来源，请明确唯一批次"))
             continue
         keys: set[str] = set()

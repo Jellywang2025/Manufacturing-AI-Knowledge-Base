@@ -239,6 +239,48 @@ def test_identical_endpoints_require_each_enabled_standard_scope(factories: Fact
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
+def test_verified_default_and_named_sheet_are_one_manual_source(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    invoice = next(item for item in draft["bindings"] if item["object"] == "invoices")
+    batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        [*work["fields"].values(), *invoice["fields"].values()],
+        [
+            (
+                "WO-01",
+                "make_to_order",
+                "0007",
+                "P-01",
+                60,
+                "2026-05-11",
+                "INV-01",
+                "HT-01",
+                "0007",
+                "2026-05-12",
+                300,
+            )
+        ],
+    )
+    work["source"]["batch_id"] = batch
+    invoice["source"].update(table_name="raw_work_orders", batch_id=batch, sheet_name="work_orders")
+    alternate = {
+        "from_table": "raw_work_orders",
+        "from_column": "sales_order_no",
+        "to_table": "raw_sales_orders",
+        "to_column": "sales_order_no",
+        "path": None,
+    }
+    draft["joins"].append(alternate)
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    invoice["source"]["sheet_name"] = "其它工作表"
+    assert not validate(client, auth, draft)["valid"]
+
+
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)

@@ -6,7 +6,7 @@ import { Box, Database, FileSpreadsheet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   batchLabel, bindingLabels, joinId,
-  type BindingKind, type BusinessObject, type Draft, type Join, type Source,
+  type Binding, type BindingKind, type BusinessObject, type Draft, type Join, type Source,
 } from './types';
 import type { SourceColumns } from './use-source-columns';
 import '@xyflow/react/dist/style.css';
@@ -68,13 +68,14 @@ function connectionJoin(connection: Connection | Edge): Join {
   };
 }
 
-export default function MappingCanvas({ objects, sources, sourceColumns, draft, mode, editable, object, table, onObject,
+export default function MappingCanvas({ objects, sources, sourceColumns, draft, mode, editable, object, table, activeBinding, onObject,
   onTable, onBind, onField, onJoin, onRemoveJoin }: {
   objects: BusinessObject[]; sources: Source[]; sourceColumns: SourceColumns;
   draft: Draft; mode: CanvasMode; editable: boolean;
-  object: string; table: string; onObject: (code: string) => void; onTable: (name: string) => void;
+  object: string; table: string; activeBinding?: Binding;
+  onObject: (code: string) => void; onTable: (name: string) => void;
   onBind: (code: string, name: string) => void;
-  onField: (code: string, name: string, field: string, column: string) => void;
+  onField: (binding: Binding, field: string, column: string) => void;
   onJoin: (join: Join) => void; onRemoveJoin: (id: string) => void;
 }) {
   const [openJoinTables, setOpenJoinTables] = useState<string[]>([]);
@@ -99,7 +100,6 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
   const nodes: CanvasCard[] = [];
   const bindings = draft.bindings;
   const boundTables = new Set(bindings.map((binding) => binding.source.table_name));
-  const activeBinding = bindings.find((binding) => binding.object === object && binding.source.table_name === table);
   const activeColumns = activeBinding && sourceColumns.forBinding(activeBinding.source);
   const shownSources = mode === 'binding' ? sources : sources.filter((source) => boundTables.has(source.table_name));
   let y = 18;
@@ -152,20 +152,21 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
     y += 68 + rows.length * 26;
   }
 
-  const edges: Edge[] = mode === 'binding' ? bindings.flatMap((binding) => {
+  const edges: Edge[] = mode === 'binding' ? bindings.flatMap((binding, index) => {
     const target = sourceId(binding.source.table_name);
     const source = objectId(binding.object);
-    const marked = binding.object === object && binding.source.table_name === table;
+    const marked = binding === activeBinding;
+    const id = `${source}-${target}-${index}`;
     const style = {
       stroke: colors[binding.kind], strokeWidth: marked ? 2.5 : 1.7,
       strokeDasharray: binding.kind === 'detail' ? '6 4' : undefined,
     };
     return [
-      { id: `${source}-${target}`, source, target, sourceHandle: 'table', targetHandle: 'table', style,
+      { id, source, target, sourceHandle: 'table', targetHandle: 'table', style,
         label: bindingLabels[binding.kind], type: 'smoothstep' },
       ...(marked ? Object.entries(binding.fields).filter(([, column]) => activeColumns?.columns.includes(column))
         .map(([field, column]) => ({
-          id: `${source}-${target}-${field}`, source, target,
+          id: `${id}-${field}`, source, target,
           sourceHandle: `column:${field}`, targetHandle: `column:${column}`, style, type: 'smoothstep',
         })) : []),
     ];
@@ -183,12 +184,7 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
     if (!editable || !connection.sourceHandle || !connection.targetHandle) return false;
     if (mode === 'join') {
       const join = connectionJoin(connection);
-      const start = sourceColumns.forJoin(join.from_table);
-      const end = sourceColumns.forJoin(join.to_table);
-      const distinct = connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle;
-      return start.columns.includes(join.from_column) && end.columns.includes(join.to_column)
-        && (sourceColumns.standardPaths(join).length > 0
-          || (distinct && start.manualColumns.includes(join.from_column) && end.manualColumns.includes(join.to_column)));
+      return sourceColumns.standardPaths(join).length > 0 || sourceColumns.canJoinAll(join);
     }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';
     return Boolean(activeColumns && connection.source === objectId(object) && connection.target === sourceId(table)
@@ -203,8 +199,8 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
       onJoin(connectionJoin(connection));
     } else if (sourceHandle === 'table') {
       onBind(source.slice('object:'.length), targetName);
-    } else {
-      onField(object, table, sourceHandle.slice('column:'.length), targetHandle.slice('column:'.length));
+    } else if (activeBinding) {
+      onField(activeBinding, sourceHandle.slice('column:'.length), targetHandle.slice('column:'.length));
     }
   }
 

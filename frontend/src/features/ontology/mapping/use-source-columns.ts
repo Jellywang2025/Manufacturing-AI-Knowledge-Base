@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, type Api } from '../../../lib/api';
 import {
-  endpoints, isStandardEndpoint, standardEndpoints, standardJoinPaths,
+  endpoints, isStandardEndpoint, sameJoinPort, standardEndpoints, standardJoinPaths,
   type Binding, type Join, type JoinPath, type Source, type SourceRef,
 } from './types';
 
@@ -13,6 +13,7 @@ export type SourceColumns = {
   forJoin: (table: string) => JoinLookup;
   forScope: (join: Join, side: 'from' | 'to') => ColumnLookup;
   standardPaths: (join: Join) => JoinPath[];
+  canJoinAll: (join: Join) => boolean;
 };
 
 function batchColumnsUrl(source: SourceRef) {
@@ -73,24 +74,27 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
 
   function forJoin(table: string): JoinLookup {
     const bound = bindings.filter((item) => item.source.table_name === table);
-    const lookups = new Map(bound.map(({ source }) => [batchColumnsUrl(source), forBinding(source)]));
-    const selected = [...lookups.values()];
-    const pending = selected.some((lookup) => lookup.pending);
-    const error = selected.find((lookup) => lookup.error)?.error;
-    const uses = new Map<string, number>();
-    for (const lookup of selected) {
-      for (const column of lookup.columns) uses.set(column, (uses.get(column) ?? 0) + 1);
+    const selected = bound.map(({ source }) => ({ source, lookup: forBinding(source) }));
+    const pending = selected.some(({ lookup }) => lookup.pending);
+    const error = selected.find(({ lookup }) => lookup.error)?.lookup.error;
+    const uses = new Map<string, Set<number | undefined>>();
+    for (const { source, lookup } of selected) {
+      for (const column of lookup.columns) {
+        const batches = uses.get(column) ?? new Set<number | undefined>();
+        batches.add(source.batch_id ?? undefined);
+        uses.set(column, batches);
+      }
     }
     // 源列若在已配置的批次内缺失，不能借另一绑定的同名列把线重新连上。
     const missing = new Set(bound.flatMap(({ source, fields }) =>
       Object.values(fields).filter((column) => !hasColumn(source, column))));
-    const manualColumns = [...uses].filter(([column, count]) =>
-      count === 1 && !missing.has(column) && !pending && !error).map(([column]) => column);
+    const manualColumns = [...uses].filter(([column, batches]) =>
+      batches.size === 1 && !missing.has(column) && !pending && !error).map(([column]) => column);
     const columns = [...uses.keys()].filter((column) => manualColumns.includes(column)
       || bound.some((binding) => isStandardEndpoint(binding, column) && hasColumn(binding.source, column)));
     return {
       columns, manualColumns, pending, error,
-      ambiguousColumns: [...uses].filter(([column, count]) => count > 1 && !missing.has(column))
+      ambiguousColumns: [...uses].filter(([column, batches]) => batches.size > 1 && !missing.has(column))
         .map(([column]) => column),
     };
   }
@@ -111,5 +115,12 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
     };
   }
 
-  return { forBinding, forJoin, forScope, standardPaths: (join) => standardJoinPaths(join, bindings, hasColumn) };
+  function canJoinAll(join: Join) {
+    return !sameJoinPort(join)
+      && forJoin(join.from_table).manualColumns.includes(join.from_column)
+      && forJoin(join.to_table).manualColumns.includes(join.to_column);
+  }
+
+  return { forBinding, forJoin, forScope, standardPaths: (join) => standardJoinPaths(join, bindings, hasColumn),
+    canJoinAll };
 }
