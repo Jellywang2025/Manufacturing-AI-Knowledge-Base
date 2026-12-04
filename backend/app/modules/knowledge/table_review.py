@@ -121,12 +121,8 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
             if groups:
                 group = groups[-1]
                 prior = group.parts[-1]
-                if (
-                    prior.page_no + 1 == page.page_no
-                    and not any(bounds[1] < table.bbox[1] for bounds in headings[page.page_no])
-                    and not any(
-                        bounds[1] >= prior.table.bbox[3] for bounds in headings[prior.page_no]
-                    )
+                if prior.page_no + 1 == page.page_no and not any(
+                    bounds[1] < table.bbox[1] for bounds in headings[page.page_no]
                 ):
                     link = next(
                         (
@@ -137,7 +133,10 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
                         ),
                         None,
                     )
-                    if link is not None or same_header(group.parts[0].table, table):
+                    header_continues = same_header(group.parts[0].table, table) and not any(
+                        bounds[1] >= prior.table.bbox[3] for bounds in headings[prior.page_no]
+                    )
+                    if link is not None or header_continues:
                         target_row = (
                             next(
                                 (

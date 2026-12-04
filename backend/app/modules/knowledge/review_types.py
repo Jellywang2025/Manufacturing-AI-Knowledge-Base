@@ -8,10 +8,11 @@ from pydantic import AfterValidator, BaseModel, Field
 from app.modules.system.schemas import Id
 
 PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
+ANNEX_NUMBER = r"(?:[零〇一二三四五六七八九十百千\d]+|(?:[IVXLCDM]{1,6}|[A-Za-z])(?![A-Za-z]))"
 SECTION_HEADING = re.compile(
     r"^\s*(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*[篇编章节条款]"
     r"|[一二三四五六七八九十]+、"
-    r"|(?:附件|附录|附表)\s*(?:[零〇一二三四五六七八九十百\d]+|[A-Za-z](?![A-Za-z])|:))"
+    rf"|(?:附件|附录|附表)\s*(?:{ANNEX_NUMBER}|\(\s*{ANNEX_NUMBER}\s*\)|:|$))"
 )
 
 

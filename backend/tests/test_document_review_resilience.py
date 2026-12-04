@@ -190,7 +190,15 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
 
 @pytest.mark.parametrize(
     "goods",
-    ["本批电机", "首批数控折弯机", "本批 X3 型变压器", "本批和面机", "本批高低温环境条件试验箱"],
+    [
+        "本批电机",
+        "首批数控折弯机",
+        "本批 X3 型变压器",
+        "本批和面机",
+        "本批高低温环境条件试验箱",
+        "本批螺栓",
+        "本批轴承",
+    ],
 )
 def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
     source = SourceLine(
@@ -269,6 +277,9 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         "附件一：验收清单",
         "附件A验收清单",
         "附件Ａ验收清单",
+        "附件（Ａ）验收清单",
+        "附件（２）验收清单",
+        "附件Ⅱ验收清单",
     ):
         new_section = [source(2, heading, 0.05, 0.11), *following]
         assert electronic_continuation(new_section, table[0]) is None
@@ -302,6 +313,10 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     assert any(
         cell["text"] == following[0].text and cell["page_no"] == 2 for cell in current["cells"]
     )
+    with_other_clause = pages[0].model_copy(
+        update={"lines": [*first, source(1, "第八条 交货条款", 0.05, 0.72)]}
+    )
+    assert document_tables([with_other_clause, pages[1]], [approved])[0]["pages"] == [1, 2]
     # 新附件即使复用原表头，也不能拼入上一张表。
     repeated_table_lines = [
         item.model_copy(update={"page_no": 2, "bbox": (x1, y1 + 0.04, x2, y2 + 0.04)})
