@@ -10,7 +10,7 @@ export function History({ api, path, versions, canCreate }: {
   const results = useResource<Snapshot[]>(api, `${path}/snapshots`, mutation.revision);
   const confirmedMethods = [...new Set(versions.map((item) => item.method))];
 
-  return <div className="page-stack">
+  return <div className="ruling-history">
     <Panel title="历史结果">
       {canCreate && versions.length > 0
         ? <form className="form-stack" onSubmit={(event) => {

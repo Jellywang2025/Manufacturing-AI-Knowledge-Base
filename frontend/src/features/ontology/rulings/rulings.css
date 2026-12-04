@@ -30,6 +30,12 @@
   min-width: 0;
 }
 
+.ruling-history {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+
 .ruling-provenance {
   margin: 0 0 16px;
   font-size: 13px;
