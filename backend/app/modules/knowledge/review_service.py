@@ -62,6 +62,7 @@ DATE_SPAN = re.compile(
 DATE_UNCERTAIN = re.compile(
     r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
 )
+DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
 
 
 class DateSourceNeeded(Exception):
@@ -549,9 +550,14 @@ def records_actual_arrival(before: str, after: str) -> bool:
     )
 
 
+def date_classification_line(line: SourceLine) -> SourceLine:
+    # 人工应能核对低置信度原图，此处只使用机读行判断文字和位置是否对应字段。
+    return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+
+
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if not dates or re.search(r"作废|废止|取消|不再适用", text):
+    if not dates or DATE_VOID.search(text):
         return None
     if len(dates) > 1 and re.search(
         rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
@@ -564,10 +570,7 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             if records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
-    clean = [
-        line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
-        for line in sources
-    ]
+    clean = [date_classification_line(line) for line in sources]
     matches = []
     for token in dates:
         before, after = text[: token.start()], text[token.end() :]
@@ -596,11 +599,14 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     ):
         return False
     left, _, right, _ = selection.bbox
+    classification_page = page.model_copy(
+        update={"lines": [date_classification_line(line) for line in page.lines]}
+    )
     return any(
         item.field == field
         and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
         and any(covers_field_box(selection, [line], left, right) for line in item.evidence)
-        for item in extract([page])
+        for item in extract([classification_page])
     )
 
 
@@ -676,9 +682,9 @@ def saved_date_source(
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
-        if DATE_UNCERTAIN.search(text) and 2 * (min(x2, right) - max(x1, left)) > min(
-            x2 - x1, right - left
-        ):
+        if (DATE_UNCERTAIN.search(text) or DATE_VOID.search(text)) and 2 * (
+            min(x2, right) - max(x1, left)
+        ) > min(x2 - x1, right - left):
             return []
         for token in DATE_SPAN.finditer(text):
             span = date_x_span(line, text, *token.span())

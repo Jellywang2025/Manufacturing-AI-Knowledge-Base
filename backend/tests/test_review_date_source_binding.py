@@ -453,9 +453,14 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     x1, y1, x2, y2 = original["bbox"]
     width = x2 - x1
     split = 0.42 if status == 422 else 0.51
+    box = (
+        [x1, y1, x1 + width * 0.44, y2]
+        if raw.startswith("2031")
+        else [x1 + width * split, y1, x2, y2]
+    )
     source = {
         "page_no": original["page_no"],
-        "bbox": [x1 + width * split, y1, x2, y2],
+        "bbox": box,
         "text": value,
     }
     assert_status(
@@ -471,15 +476,16 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         assert field not in result
 
 
+@pytest.mark.parametrize("confidence", [0.999, 0.95])
 def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
-    review_case: ReviewCase,
+    review_case: ReviewCase, confidence: float
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
     due = "乙方应于2031年4月18日交货。"
     preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
-    value = {**line(due, 30, 352), "bbox": [0.05, 0.44, 0.70, 0.47]}
+    value = {**line(due, 30, 352, confidence=confidence), "bbox": [0.05, 0.44, 0.70, 0.47]}
 
     class WithCondition:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
@@ -758,6 +764,7 @@ def test_deadline_reread_can_recover_a_date_missing_from_the_known_line(
         ("实际到货日期为2031年4月19日，付款日期为2031年4月20日。", (0.10, 0.82, 0.90, 0.86)),
         ("付款日期为2031年4月20日。", (0.36, 0.832, 0.49, 0.848)),
         ("实际到货日期待定。", (0.10, 0.82, 0.51, 0.86)),
+        ("实际到货日期作废。", (0.10, 0.82, 0.51, 0.86)),
     ],
 )
 def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
