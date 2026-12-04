@@ -16,9 +16,15 @@ from test_document_review_contract import (
 )
 from test_system_contract import assert_status
 
-from app.modules.knowledge.recognition import RecognitionError
-from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.recognition import (
+    RecognitionError,
+    electronic_continuation,
+    electronic_tables,
+    inspect_pages,
+)
+from app.modules.knowledge.review_extraction import extract, recalculated
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from app.modules.knowledge.table_review import document_tables
 
 
 def test_retry_preserves_manual_value_and_evidence_history(
@@ -147,10 +153,18 @@ def test_title_only_correction_requires_a_separate_source_anchor(
     assert evidence["context"][0]["page_no"] == 2
 
 
-def test_negative_delivery_clause_does_not_publish_a_due_date() -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        "首批备件无须于2031年4月18日交货。",
+        "双方未约定于2031年4月18日交货。",
+        "首批备件最早于2031年4月18日交货。",
+    ],
+)
+def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
     source = SourceLine(
         page_no=1,
-        text="首批备件无须于2031年4月18日交货。",
+        text=text,
         bbox=(0.05, 0.1, 0.9, 0.15),
         confidence=1,
     )
@@ -158,3 +172,104 @@ def test_negative_delivery_clause_does_not_publish_a_due_date() -> None:
     assert [(item.field, item.status, item.value) for item in result] == [
         ("delivery_date", "PENDING", None),
     ]
+
+
+def test_conflicting_subtotal_preserves_dependencies_and_can_be_human_calibrated() -> None:
+    texts = [
+        "备件数量：2台",
+        "备件单价：6万元",
+        "备件小计：18万元",
+        "备件小计 = 备件数量 × 备件单价",
+    ]
+    page = RecognitionPage(
+        page_no=1,
+        source="ELECTRONIC",
+        lines=[
+            SourceLine(page_no=1, text=text, bbox=(0.1, i / 10, 0.9, i / 10 + 0.04), confidence=1)
+            for i, text in enumerate(texts)
+        ],
+    )
+    facts = {item.field: item for item in extract([page])}
+    subtotal = facts["spare_subtotal"]
+    assert subtotal.dependencies == ["spare_quantity", "spare_unit_price"]
+    assert (
+        recalculated(subtotal, [facts["spare_quantity"], None], reviewed_amount=True).value is None
+    )
+    inputs = [facts[key] for key in subtotal.dependencies]
+    assert recalculated(subtotal, inputs).status == "PENDING"
+    reviewed = recalculated(subtotal, inputs, reviewed_amount=True)
+    assert reviewed.value == "120000.00"
+    assert texts[2] in [line.text for line in reviewed.evidence]
+
+
+def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed_goods() -> None:
+    def source(page: int, text: str, x: float, y: float) -> SourceLine:
+        return SourceLine(page_no=page, text=text, bbox=(x, y, x + 0.12, y + 0.025), confidence=1)
+
+    first = [
+        source(1, "序号", 0.05, 0.12),
+        source(1, "货物名称", 0.25, 0.12),
+        source(1, "产品参数", 0.55, 0.12),
+        source(1, "1", 0.05, 0.19),
+        source(1, "电机检修台", 0.25, 0.19),
+        source(1, "11. 调试时应保持设备通电。", 0.55, 0.19),
+    ]
+    following = [
+        source(2, "12. 连续通电后检查输出。", 0.55, 0.17),
+        source(2, "2", 0.05, 0.24),
+        source(2, "专用备件", 0.25, 0.24),
+    ]
+    table = electronic_tables(first)
+    continued = electronic_continuation(following, table[0])
+    assert continued is not None
+    pages = [
+        RecognitionPage(page_no=1, source="ELECTRONIC", lines=first, tables=table),
+        RecognitionPage(page_no=2, source="ELECTRONIC", lines=following, tables=[continued]),
+    ]
+    [item] = extract(pages)
+    pending = document_tables(pages, [item])[0]
+    assert pending["pages"] == [1, 2]
+    assert pending["rows"][2][1] == ""
+    approved = item.model_copy(
+        update={
+            "continuation_confirmed": True,
+            "goods_owner": "1 电机检修台",
+            "status": "CONFIRMED",
+        }
+    )
+    current = document_tables(pages, [approved])[0]
+    assert current["rows"][2][1] == "1 电机检修台"
+    assert current["continuations"][0]["owner_cell"]["source"] == "HUMAN"
+    assert continued.rows[0][1] == ""
+    assert any(
+        cell["text"] == following[0].text and cell["page_no"] == 2 for cell in current["cells"]
+    )
+
+
+def test_sparse_electronic_header_above_smaller_scan_still_runs_page_ocr() -> None:
+    # 图块约占原页 15%，放在电子页眉下方。
+    drawing = b"BT /F1 13 Tf 35 755 Td (Electronic header) Tj ET q 400 0 0 180 35 120 cm /Scan Do Q"
+    nodes = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> /XObject << /Scan 5 0 R >> >> /Contents 6 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+            b"/BitsPerComponent 8 /Length 1 >>\nstream\n\x88\nendstream"
+        ),
+        f"<< /Length {len(drawing)} >>\nstream\n".encode() + drawing + b"\nendstream",
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, node in enumerate(nodes, 1):
+        offsets.append(len(data))
+        data.extend(f"{number} 0 obj\n".encode() + node + b"\nendobj\n")
+    start = len(data)
+    data.extend(b"xref\n0 7\n0000000000 65535 f \n")
+    data.extend("".join(f"{offset:010} 00000 n \n" for offset in offsets).encode())
+    data.extend(f"trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n{start}\n%%EOF\n".encode())
+    assert inspect_pages(bytes(data), force=False) == {1: []}

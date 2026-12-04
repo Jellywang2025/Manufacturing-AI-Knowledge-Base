@@ -1,5 +1,6 @@
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -54,6 +55,7 @@ class Fact(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
     printed_value: str | None = None
     calculation_source: list[SourceLine] = Field(default_factory=list)
+    calculation_conflict: bool = False
     status: str = "PENDING"
     continuation_confirmed: bool = False
     goods_owner: str | None = None
@@ -245,7 +247,9 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
             or len(DELIVERY.findall(text)) > 1
             or re.search(
                 r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|视.{0,20}而定|或|除非|不少于|不低于"
-                r"|无须|无需|不须|不必|不用|不应|不得|不能|免于|免除|取消|不再|不承担|不作为|不作承诺)",
+                r"|无须|无需|不须|不必|不用|不应|不得|不能|免于|免除|取消|不再|不承担|不作为|不作承诺"
+                r"|未.{0,5}(?:约定|确定|商定|承诺|确认|明确|决定)|不.{0,5}(?:约定|承诺|要求|适用)"
+                r"|最早|最晚|不早于|不晚于|起算|之日起|以后|之后|起至|截至)",
                 text,
             )
         ):
@@ -423,16 +427,20 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
             or [line.text for line in other.evidence] != [line.text for line in first.evidence]
             for other in others
         ):
-            facts.append(
-                fact(
-                    field,
-                    first.label,
-                    None,
-                    [line for item in matches for line in item.evidence],
-                    context=[line for item in matches for line in item.context],
-                    reason="同类字段存在多处取值，需核对货物、动作和适用条件",
-                )
+            dependencies = list(dict.fromkeys(key for item in matches for key in item.dependencies))
+            conflict = fact(
+                field,
+                first.label,
+                None,
+                [line for item in matches for line in item.evidence],
+                context=[line for item in matches for line in item.context],
+                reason="同类字段存在多处取值，需核对货物、动作和适用条件",
             )
+            conflict.dependencies = dependencies
+            if dependencies:
+                conflict.calculation_conflict = True
+                conflict.calculation_source = conflict.evidence
+            facts.append(conflict)
         else:
             facts.append(first)
     return facts
@@ -456,7 +464,9 @@ def correction_value(field: str, value: str) -> str:
     return str(amount)
 
 
-def recalculated(item: Fact, inputs: list[Fact | None]) -> Fact:
+def recalculated(
+    item: Fact, inputs: Sequence[Fact | None], *, reviewed_amount: bool = False
+) -> Fact:
     item = item.model_copy(update={"evidence": item.calculation_source})
     if len(inputs) != 2 or any(source is None or source.value is None for source in inputs):
         return item.model_copy(
@@ -470,13 +480,22 @@ def recalculated(item: Fact, inputs: list[Fact | None]) -> Fact:
         return item.model_copy(
             update={"value": None, "status": "PENDING", "reason": "量价或比例无法核对"}
         )
-    if item.printed_value is not None and (
-        quality_issue(item.evidence) or abs(amount - Decimal(item.printed_value)) > MONEY_TOLERANCE
+    if item.calculation_conflict and not reviewed_amount:
+        return item.model_copy(
+            update={"value": None, "status": "PENDING", "reason": "同项算式或印刷金额存在冲突"}
+        )
+    if (
+        not reviewed_amount
+        and item.printed_value is not None
+        and (
+            quality_issue(item.evidence)
+            or abs(amount - Decimal(item.printed_value)) > MONEY_TOLERANCE
+        )
     ):
         return item.model_copy(
             update={"value": None, "status": "PENDING", "reason": "原印刷金额与量价需核对"}
         )
-    if quality_issue(item.evidence):
+    if (not reviewed_amount or not item.evidence) and quality_issue(item.evidence):
         return item.model_copy(
             update={"value": None, "status": "PENDING", "reason": quality_issue(item.evidence)}
         )

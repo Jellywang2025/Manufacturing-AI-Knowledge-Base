@@ -68,10 +68,10 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
             onChange={(event) => setConnected(event.target.checked)} />确认文字续接</label>
           <Field label="所属货物"><input value={owner} onChange={(event) => setOwner(event.target.value)}
             placeholder="填写原表序号与货物名称" maxLength={120} /></Field>
-        </> : derived ? <p className="muted">请核对计算所用字段，系统会更新这个金额。</p>
-          : <Field label="核准值"><input value={value} maxLength={1024}
+        </> : <Field label="核准值"><input value={value} maxLength={1024}
           onChange={(event) => setValue(event.target.value)}
           placeholder={['delivery_date', 'completion_deadline', 'actual_arrival_date'].includes(item.field) ? '年-月-日' : undefined} /></Field>}
+        {derived && <p className="muted">请先核对计算所用字段。更正金额须与核准输入的计算结果一致。</p>}
         {needsAnchor && <>
           <div><Button onClick={() => setAnchoring(!anchoring)}>
             {anchoring ? '取消框选' : '框选字段原文'}
@@ -83,9 +83,9 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
         <div className="library-actions">
           <Button variant="primary" disabled={busy || !decisionAllowed || (!continuation && item.value !== value)}
             onClick={() => onSave(makeDecision('CONFIRM'))}>确认{continuation ? '续接及归属' : '当前值'}</Button>
-          {!continuation && !derived && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
             onClick={() => onSave(makeDecision('CORRECT'))}>保存更正</Button>}
-          {!continuation && !derived && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
             onClick={() => onStage(makeDecision('CORRECT'))}>加入本次更正</Button>}
           <Button disabled={busy} onClick={() => onSave(makeDecision('KEEP_PENDING'))}>保留待核对</Button>
         </div>
@@ -166,7 +166,7 @@ export function ReviewWorkspace({ api, spaceId, transfer, documentId, revision, 
     </section>}
     <Feedback {...saved.result} />
     {path && <ResourceState state={detail}>{(value) => <ReviewPanel key={value.id}
-      api={api} item={value} transfer={transfer} writable={canReview} busy={saved.pending}
+      api={api} item={value} transfer={transfer} writable={canReview && value.can_review !== false} busy={saved.pending}
       onSave={(decision) => save(value.document_id, [decision])}
       onStage={(decision) => setStaged((items) => [
         ...items.filter((entry) => entry.item.document_id === value.document_id && entry.item.id !== value.id),

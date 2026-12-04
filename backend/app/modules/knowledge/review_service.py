@@ -48,7 +48,7 @@ def facts_query(document_id: int) -> Select[tuple[ReviewFact]]:
     return select(ReviewFact).where(ReviewFact.document_id == document_id).order_by(ReviewFact.id)
 
 
-def item_view(item: ReviewFact, document: Document) -> dict[str, Any]:
+def item_view(item: ReviewFact, document: Document, *, can_review: bool) -> dict[str, Any]:
     value = item.data
     return {
         **value,
@@ -56,12 +56,14 @@ def item_view(item: ReviewFact, document: Document) -> dict[str, Any]:
         "document_id": document.id,
         "filename": document.filename,
         "revision": item.revision,
+        "can_review": can_review,
         "kind": "PENDING" if value["status"] == "PENDING" else "SAMPLE",
     }
 
 
 def review_queue(db: Session, context: PermissionContext, space_id: int) -> list[dict[str, Any]]:
     service.space_for(db, context, space_id)
+    can_review = bool(db.scalar(select(current_operation_condition(context, MANAGE))))
     readable = readable_documents(context).where(Document.space_id == space_id).subquery()
     pairs = db.execute(
         select(ReviewFact, Document)
@@ -70,7 +72,7 @@ def review_queue(db: Session, context: PermissionContext, space_id: int) -> list
         .where(ReviewFact.active)
         .order_by(ReviewFact.id.desc())
     )
-    return [item_view(item, document) for item, document in pairs]
+    return [item_view(item, document, can_review=can_review) for item, document in pairs]
 
 
 def indexed_row(db: Session, row: ReviewFact, value: Fact) -> None:
@@ -147,9 +149,10 @@ def recompute(
     *,
     log: bool,
     formulas: dict[str, Fact] | None = None,
+    reviewed: set[str] | None = None,
 ) -> None:
     for row in rows.values():
-        if not row.active:
+        if not row.active or (reviewed and row.field in reviewed):
             continue
         previous = Fact.model_validate(row.data) if row.data else None
         current = (formulas or {}).get(row.field) or previous
@@ -298,7 +301,11 @@ def apply_decisions(
     }
     for field, (current, updated) in updates.items():
         if current.dependencies and updated.value is not None:
-            calculated = recalculated(current, [effective.get(key) for key in current.dependencies])
+            calculated = recalculated(
+                current,
+                [effective.get(key) for key in current.dependencies],
+                reviewed_amount=True,
+            )
             if calculated.value is None or Decimal(calculated.value) != Decimal(updated.value):
                 raise HTTPException(
                     422,
@@ -319,7 +326,7 @@ def apply_decisions(
         if current.value != updated.value or current.evidence != updated.evidence:
             changed.add(row.field)
     db.flush()
-    recompute(db, rows, changed, operation, log=True)
+    recompute(db, rows, changed, operation, log=True, reviewed=set(updates))
     writable_document(db, context, document_id)
     db.commit()
 

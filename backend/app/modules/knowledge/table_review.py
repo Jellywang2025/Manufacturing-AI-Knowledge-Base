@@ -38,10 +38,39 @@ def same_header(prior: TableStructure, following: TableStructure) -> bool:
 def table_view(group: ContinuedTable) -> dict[str, Any]:
     rows: list[list[str]] = []
     cells = []
+    owner_column = next(
+        (
+            cell.column_start
+            for cell in group.parts[0].table.cells
+            if cell.header
+            and normalized(cell.text)
+            in ("货物", "货物名称", "设备", "设备名称", "产品", "产品名称", "名称", "品名")
+        ),
+        None,
+    )
     for part in group.parts:
         skip = 1 if rows and same_header(group.parts[0].table, part.table) else 0
         offset = len(rows) - skip
-        rows.extend(part.table.rows[skip:])
+        rows.extend(list(row) for row in part.table.rows[skip:])
+        for link in group.links:
+            if link["to_page"] != part.page_no or link["status"] != "CONFIRMED":
+                continue
+            row = link["table_row"]
+            owner = link["goods_owner"]
+            if (
+                row is not None
+                and owner
+                and owner_column is not None
+                and 0 <= offset + row < len(rows)
+            ):
+                values = rows[offset + row]
+                if owner_column < len(values):
+                    values[owner_column] = owner
+                    link["owner_cell"] = {
+                        "row": offset + row,
+                        "column": owner_column,
+                        "source": "HUMAN",
+                    }
         cells.extend(
             {
                 **cell.model_dump(mode="json"),
@@ -94,6 +123,21 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
                         None,
                     )
                     if link is not None or same_header(group.parts[0].table, table):
+                        target_row = (
+                            next(
+                                (
+                                    cell.row_start
+                                    for line in link.evidence
+                                    for cell in table.cells
+                                    if cell.bbox
+                                    and normalized(cell.text) == normalized(line.text)
+                                    and abs(cell.bbox[1] - line.bbox[1]) <= 0.012
+                                ),
+                                None,
+                            )
+                            if link
+                            else None
+                        )
                         group.parts.append(part)
                         group.links.append(
                             {
@@ -104,6 +148,7 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
                                 if link
                                 else None,
                                 "goods_owner": link.goods_owner if link else None,
+                                "table_row": target_row,
                                 "status": link.status if link else "HEADER_REPEATED",
                             }
                         )

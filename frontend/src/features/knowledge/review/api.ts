@@ -21,6 +21,7 @@ export type ReviewItem = {
   continuation_confirmed?: boolean;
   goods_owner?: string | null;
   revision?: number;
+  can_review?: boolean;
 };
 
 export type Decision = {

@@ -6,6 +6,7 @@ from sqlalchemy import select
 from app.infra.db import Database
 from app.infra.model_gateway import ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
+from app.modules.knowledge.permissions import MANAGE, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
@@ -98,8 +99,9 @@ def item(document_id: Id, item_id: Id, context: Read, db: Database) -> dict[str,
     )
     if row is None:
         raise service.unavailable()
+    can_review = bool(db.scalar(select(current_operation_condition(context, MANAGE))))
     document = service.readable_document(db, context, document_id)
-    return review_service.item_view(row, document)
+    return review_service.item_view(row, document, can_review=can_review)
 
 
 @router.post("/documents/{document_id}/review-decisions", status_code=204)

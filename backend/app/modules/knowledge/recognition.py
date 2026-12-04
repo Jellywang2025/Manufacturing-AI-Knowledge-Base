@@ -4,6 +4,7 @@ import subprocess
 from collections.abc import Iterable
 from contextlib import closing
 from io import BytesIO
+from itertools import pairwise
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +26,10 @@ THREADS = 3
 MAX_PAGES = 250
 MAX_SCAN_PIXELS = 24_000_000
 ALNUM = re.compile(r"[A-Za-z0-9\u3400-\u9fff]")
-TABLE_HEAD = re.compile(r"序号|名称|参数|型号|规格|数量|单位|单价|小计|金额|交货日期|备注")
+TABLE_HEAD = re.compile(
+    r"序号|(?:货物|设备|产品|物料)?(?:名称|参数)|货物|品名|型号|规格|数量|单位|单价|小计|金额|交货日期|备注"
+)
+NUMBERED_PARAMETER = re.compile(r"^\s*\d{1,3}\s*[.、．)）]\s*\D.+")
 
 
 class RecognitionError(Exception):
@@ -150,10 +154,12 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
         # 大幅扫描图加少量电子页眉是混合页，应读取整张图上的正文。
         coverage = Image.new("L", (128, 128))
         painted = ImageDraw.Draw(coverage)
+        body_image = False
         for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
             x1, y1, x2, y2 = page_box(page, obj.get_bounds())
             if x2 > x1 and y2 > y1:
                 painted.rectangle((x1 * 128, y1 * 128, x2 * 128, y2 * 128), fill=255)
+                body_image |= x2 - x1 >= 0.18 and y2 - y1 >= 0.015 and y2 >= 0.24
         if coverage.histogram()[255] >= 0.35 * 128**2:
             return []
         lines: list[SourceLine] = []
@@ -199,6 +205,13 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
             chars.append(char)
             boxes.append(box)
         finish()
+        if body_image:
+            text_area = sum(
+                (line.bbox[2] - line.bbox[0]) * (line.bbox[3] - line.bbox[1]) for line in lines
+            )
+            text_bottom = max((line.bbox[3] for line in lines), default=0.0)
+            if text_area < 0.045 or text_bottom < 0.32:
+                return []
         return lines
 
 
@@ -294,6 +307,98 @@ def electronic_tables(lines: list[SourceLine]) -> list[TableStructure]:
                 )
             )
     return tables
+
+
+def electronic_continuation(
+    lines: list[SourceLine],
+    previous: TableStructure,
+) -> TableStructure | None:
+    prior_parameter = next(
+        (
+            cell
+            for cell in reversed(previous.cells)
+            if cell.bbox and NUMBERED_PARAMETER.match(cell.text)
+        ),
+        None,
+    )
+    if prior_parameter is None or prior_parameter.bbox is None or not previous.rows:
+        return None
+    target = next(
+        (
+            line
+            for line in sorted(lines, key=lambda item: item.bbox[1])
+            if NUMBERED_PARAMETER.match(line.text)
+            and abs(line.bbox[0] - prior_parameter.bbox[0]) <= 0.08
+        ),
+        None,
+    )
+    if target is None:
+        return None
+    count = len(previous.rows[0])
+    if prior_parameter.column_start >= count:
+        return None
+    # 只沿用上页列位置及已定位参数行。后续货物行按本页原有文字与框收录。
+    locations = {
+        cell.column_start: cell.bbox[0]
+        for cell in previous.cells
+        if cell.bbox and 0 <= cell.column_start < count
+    }
+    rows = [[""] * count]
+    rows[0][prior_parameter.column_start] = target.text
+    cells = [
+        TableCell(
+            text=target.text,
+            row_start=0,
+            row_end=1,
+            column_start=prior_parameter.column_start,
+            column_end=prior_parameter.column_start + 1,
+            bbox=target.bbox,
+            header=False,
+        )
+    ]
+    following = sorted(
+        (line for line in lines if target.bbox[3] < line.bbox[1] <= target.bbox[3] + 0.20),
+        key=lambda line: (line.bbox[1], line.bbox[0]),
+    )
+    row_y = target.bbox[1]
+    for line in following:
+        column = min(locations, key=lambda col: abs(locations[col] - line.bbox[0]))
+        if abs(locations[column] - line.bbox[0]) > 0.065 or line.bbox[1] - row_y > 0.11:
+            continue
+        if line.bbox[1] - row_y >= 0.012:
+            if column >= prior_parameter.column_start and not NUMBERED_PARAMETER.match(line.text):
+                continue
+            rows.append([""] * count)
+            row_y = line.bbox[1]
+        if rows[-1][column]:
+            continue
+        rows[-1][column] = line.text
+        cells.append(
+            TableCell(
+                text=line.text,
+                row_start=len(rows) - 1,
+                row_end=len(rows),
+                column_start=column,
+                column_end=column + 1,
+                bbox=line.bbox,
+                header=False,
+            )
+        )
+    boxes = [cell.bbox for cell in cells if cell.bbox]
+    view = [[""] * count, ["---"] * count, *rows]
+    return TableStructure(
+        markdown="\n".join(
+            "| " + " | ".join(value.replace("|", r"\|") for value in row) + " |" for row in view
+        ),
+        bbox=(
+            min(b[0] for b in boxes),
+            min(b[1] for b in boxes),
+            max(b[2] for b in boxes),
+            max(b[3] for b in boxes),
+        ),
+        rows=rows,
+        cells=cells,
+    )
 
 
 class OfflineOcr:
@@ -401,4 +506,10 @@ def recognize(
                     lines=with_stamp_flags(lines, raster(original, number)),
                 )
             )
-    return sorted(pages, key=lambda page: page.page_no)
+    pages.sort(key=lambda page: page.page_no)
+    for prior, page in pairwise(pages):
+        if page.source == "ELECTRONIC" and prior.tables and not page.tables:
+            continuation = electronic_continuation(page.lines, prior.tables[-1])
+            if continuation:
+                page.tables.append(continuation)
+    return pages
