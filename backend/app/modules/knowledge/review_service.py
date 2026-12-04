@@ -18,14 +18,11 @@ from app.modules.knowledge.permissions import (
 )
 from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
-    CandidateLine,
     Fact,
-    commercial_fact,
     correction_value,
-    delivery_fact,
-    normalized,
     numeric_field,
     recalculated,
+    selected_source_value,
 )
 from app.modules.knowledge.review_models import (
     CalibrationLog,
@@ -313,20 +310,28 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
         raise ValueError("待核字段请先填写核准值")
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
+    if "evidence" in update and not current.dependencies:
+        observed = selected_source_value(current.field, update["evidence"][0])
+        if observed is not None:
+            approved = update.get("value", current.value)
+            matches = (
+                Decimal(observed) == Decimal(approved)
+                if numeric_field(current.field)
+                else observed == approved
+            )
+            if not matches:
+                raise ValueError("原文取值与核准值不一致，请核对原框")
+        elif conflict and (
+            numeric_field(current.field)
+            or current.field
+            in {
+                "delivery_date",
+                "completion_deadline",
+                "actual_arrival_date",
+            }
+        ):
+            raise ValueError("请在框内原文中填写可核对的金额、数量或日期")
     if conflict and "evidence" in update:
-        if not current.dependencies:
-            chosen = update["evidence"][0].model_copy(update={"confidence": 1})
-            line = CandidateLine(normalized(chosen.text), [chosen])
-            observed = commercial_fact(line) or delivery_fact(line, None)
-            if observed and observed.field == current.field and observed.value is not None:
-                approved = update.get("value", current.value)
-                matches = (
-                    Decimal(observed.value) == Decimal(approved)
-                    if numeric_field(current.field)
-                    else observed.value == approved
-                )
-                if not matches:
-                    raise ValueError("原文取值与核准值不一致，请核对原框")
         update["context"] = [*current.context, *current.evidence]
         update["conflicting_evidence"] = False
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})

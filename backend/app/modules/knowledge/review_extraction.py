@@ -579,6 +579,29 @@ def correction_value(field: str, value: str) -> str:
     return str(amount)
 
 
+def selected_source_value(field: str, source: SourceLine) -> str | None:
+    text = normalized(source.text)
+    clean = source.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+    line = CandidateLine(text, [clean])
+    observed = commercial_fact(line) or delivery_fact(line, None)
+    if observed and observed.field == field and observed.value is not None:
+        return observed.value
+    if field in {"delivery_date", "completion_deadline", "actual_arrival_date"}:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text).isoformat()
+        hit = DATE.fullmatch(text)
+        return calendar_value(hit) if hit else None
+    if not numeric_field(field):
+        return None
+    if re.fullmatch(NUMBER, text):
+        return correction_value(field, text)
+    if field.endswith("_quantity"):
+        quantity = re.fullmatch(rf"({NUMBER})\s*(?:台|件|套|只|个|箱|支|组|批|吨|千克|米)", text)
+        return correction_value(field, quantity[1]) if quantity else None
+    text = re.sub(r"\s*\((?:含税|不含税)\)\s*[。.;；]?$", "", text)
+    return monetary_value(text.removeprefix("人民币"), percent=field == "advance_rate")
+
+
 def recalculated(
     item: Fact, inputs: Sequence[Fact | None], *, reviewed_amount: bool = False
 ) -> Fact:

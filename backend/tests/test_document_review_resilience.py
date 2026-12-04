@@ -233,8 +233,9 @@ def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
     assert_status(decide(case, [decision]), 422)
     wrong_source = next(anchor for anchor in field["evidence"] if "78万元" in anchor["text"])
     assert_status(decide(case, [{**decision, "source": wrong_source}]), 422)
+    assert_status(decide(case, [{**decision, "source": {**wrong_source, "text": "78万元"}}]), 422)
     source = next(anchor for anchor in field["evidence"] if "18万元" in anchor["text"])
-    assert_status(decide(case, [{**decision, "source": source}]), 204)
+    assert_status(decide(case, [{**decision, "source": {**source, "text": "18万元"}}]), 204)
     confirmed = formal(case)["contract_total"]
     assert confirmed["value"] == "180000"
     assert [anchor["page_no"] for anchor in confirmed["evidence"]] == [source["page_no"]]
