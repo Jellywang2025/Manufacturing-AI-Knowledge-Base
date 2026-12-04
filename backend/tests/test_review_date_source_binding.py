@@ -417,6 +417,10 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
+    if field == "delivery_date":
+        recognize(case)
+        existing = review_items(case)[field]
+        assert_status(decide(case, [{"item_id": existing["id"], "action": "KEEP_PENDING"}]), 204)
 
     class WithTwoClauses:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
@@ -468,8 +472,8 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     app = case.client.app
     assert isinstance(app, FastAPI)
     due = "乙方应于2031年4月18日交货。"
-    preceding = {**line("本批电机调试合格后", 30, 80), "bbox": [0.05, 0.10, 0.50, 0.13]}
-    value = {**line(due, 30, 112), "bbox": [0.05, 0.14, 0.70, 0.17]}
+    preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
+    value = {**line(due, 30, 352), "bbox": [0.05, 0.44, 0.70, 0.47]}
 
     class WithCondition:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
