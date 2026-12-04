@@ -487,16 +487,29 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
     before, after = text[: token.start()], text[token.end() :]
     if field == "actual_arrival_date":
         # 同行的到货说明可能与付款、验收等日期并排。实际日期须由自己的分句说明。
-        before = re.split(r"[,.，。;；!?！？]", before)[-1]
-        after = re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0]
+        before = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", before)[-1])
+        after = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0])
         clause = before + after
         if any(
             item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
         ) or re.search(
-            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|不晚于|不早于"
-            r"|约定|要求|必须|承诺|拟于|如果|若|(?:应当?|须)(?:于|在|实际)"
-            r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|到货|送达)",
+            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
+            r"|约定|要求|必须|承诺|拟于|将于|将在|将会|将要|如果|若"
+            r"|(?:应当?|须|需)(?:于|在|实际)"
+            r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
             clause,
+        ):
+            return None
+        label = re.search(
+            r"(?:实际(?:到货|送达)|(?:到货|送达)实际)(?:日期|时间)?(?:为|是|:|于|在)?$", before
+        )
+        arrived = re.match(r"(?P<done>已(?:经)?实际|已(?:经)?|实际)?(?:到货|送达)(?!率)", after)
+        if not label and not (
+            arrived
+            and (
+                before.endswith(("已于", "已在", "实际于", "实际在"))
+                or (arrived["done"] and (not before or before.endswith(("于", "在"))))
+            )
         ):
             return None
     # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
