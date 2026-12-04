@@ -328,10 +328,14 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> Non
         ("heading", "付款及结算方式"),
         ("before", "交货前提：甲方已支付首期款。"),
         ("before", "以下交货期限以乙方收到甲方首期款为前提。"),
+        ("before", "以下交货义务仅在卖方收到首期款后生效。"),
         ("after", "否则备件数量：10台。"),
         ("after", "否则上述交期另议，备件数量：10台。"),
+        ("after", "上述交货截止时间以双方确认的2042年1月8日为准。"),
+        ("after", "上述交期另议，备件数量：10台。"),
         ("subject", "前两批过滤装置"),
         ("subject", "待选定的过滤装置"),
+        ("subject", "由买方任选一台过滤装置"),
     ],
 )
 def test_ac05_specific_restrictions_prevent_unqualified_publication(

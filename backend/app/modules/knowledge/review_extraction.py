@@ -115,9 +115,12 @@ PAYMENT_TITLE = re.compile(
     rf"(?:{ITEM_START.pattern})?{PAYMENT_TOPIC}(?:[及与和]{PAYMENT_TOPIC})*"
     r"(?:方式|安排|条款|条件|说明|约定)\s*:?$"
 )
-CONTINUES_SENTENCE = re.compile(r"否则|但是|但|如|若|除非|且|并|同时")
+CONTINUES_SENTENCE = re.compile(
+    r"否则|但是|但|如|若|除非|且|并|同时"
+    r"|(?:前述|上述|上列|以上|该|本)(?:交期|交货|交付|供货|到货|期限|义务|批次|条|款|项)"
+)
 UNCERTAIN_TARGET = re.compile(
-    r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任一|并将|另行|移交|机动采购|零散采购"
+    r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任[一选]|并将|另行|移交|机动采购|零散采购"
 )
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
@@ -484,13 +487,10 @@ def delivery_section_heading(text: str) -> bool:
 def preceding_clause_limits_delivery(line: CandidateLine, section: SourceLine | None) -> bool:
     if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
         return True
-    if (
-        line.text.endswith(("。", ".", "!", "?"))
-        or line.sources[0] is section
-        or commercial_fact(line) is not None
-    ):
+    if line.sources[0] is section:
         return False
-    independent = delivery_fact(line, None)
+    # 紧邻且未被标题隔开的前文只有在原行已能独立取值时才可放下。
+    independent = commercial_fact(line) or delivery_fact(line, None)
     return independent is None or independent.status != "READY"
 
 
