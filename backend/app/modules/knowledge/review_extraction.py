@@ -414,7 +414,8 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
     last_header = None
     linked_section = None
     for prior, following in pairwise(pages):
-        left, right = prior.lines, following.lines
+        left = sorted(prior.lines, key=lambda line: (line.bbox[1], line.bbox[0]))
+        right = sorted(following.lines, key=lambda line: (line.bbox[1], line.bbox[0]))
         last_header = next(
             (line for line in reversed(left) if HEADER.search(line.text)), last_header
         )

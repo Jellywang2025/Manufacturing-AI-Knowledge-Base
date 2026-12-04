@@ -17,6 +17,7 @@ from test_document_review_contract import (
 )
 from test_system_contract import assert_status
 
+from app.modules.knowledge import recognition as scan_recognition
 from app.modules.knowledge.recognition import (
     RecognitionError,
     electronic_continuation,
@@ -230,6 +231,8 @@ def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
     field = review_items(case)["contract_total"]
     assert field["requires_source"] is True
     assert_status(decide(case, [decision]), 422)
+    wrong_source = next(anchor for anchor in field["evidence"] if "78万元" in anchor["text"])
+    assert_status(decide(case, [{**decision, "source": wrong_source}]), 422)
     source = next(anchor for anchor in field["evidence"] if "18万元" in anchor["text"])
     assert_status(decide(case, [{**decision, "source": source}]), 204)
     confirmed = formal(case)["contract_total"]
@@ -297,7 +300,9 @@ def test_conflicting_subtotal_preserves_dependencies_and_can_be_human_calibrated
     assert texts[2] in [line.text for line in reviewed.evidence]
 
 
-def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed_goods() -> None:
+def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed_goods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def source(page: int, text: str, x: float, y: float) -> SourceLine:
         return SourceLine(page_no=page, text=text, bbox=(x, y, x + 0.12, y + 0.025), confidence=1)
 
@@ -419,6 +424,31 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     links = extract(chain)
     assert [item.evidence[0].page_no for item in links] == [2, 3]
     assert document_tables(chain, links)[0]["pages"] == [1, 2, 3]
+    middle = [
+        source(2, "序号", 0.05, 0.09),
+        source(2, "货物名称", 0.25, 0.09),
+        source(2, "产品参数", 0.55, 0.09),
+        source(2, "备注", 0.80, 0.09),
+        source(2, "2", 0.05, 0.20),
+        source(2, "液压备件", 0.25, 0.20),
+        source(2, "12. 连续通电后检查输出。", 0.55, 0.20),
+    ]
+    final_lines = [third_lines[0], source(3, "13. 再次检查输出。", 0.55, 0.16)]
+    monkeypatch.setattr(
+        scan_recognition,
+        "inspect_pages",
+        lambda *_args, **_kwargs: {1: annex_start.lines, 2: middle, 3: final_lines},
+    )
+    monkeypatch.setattr(scan_recognition, "raster", lambda _data, _page: None)
+    monkeypatch.setattr(scan_recognition, "with_stamp_flags", lambda lines, _image: lines)
+
+    class NoScanProvider:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            pytest.fail("纯电子页不得调用扫描识别")
+
+    repeated = scan_recognition.recognize(b"", force=False, provider=NoScanProvider())
+    assert [len(page.tables) for page in repeated] == [1, 1, 1]
+    assert document_tables(repeated, extract(repeated))[0]["pages"] == [1, 2, 3]
 
 
 @pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])

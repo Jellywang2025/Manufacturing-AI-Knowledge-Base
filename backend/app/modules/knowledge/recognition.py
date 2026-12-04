@@ -24,6 +24,7 @@ from app.modules.knowledge.review_types import (
     is_section_boundary,
     last_section_before,
 )
+from app.modules.knowledge.table_review import same_header
 
 DPI = 144
 THREADS = 3
@@ -510,16 +511,32 @@ def recognize(
     pages.sort(key=lambda page: page.page_no)
     inherited_section = None
     for prior, page in pairwise(pages):
-        if page.source == "ELECTRONIC" and prior.tables and not page.tables:
-            previous_table = prior.tables[-1]
+        if not prior.tables or page.page_no != prior.page_no + 1:
+            inherited_section = None
+            continue
+        previous_table = prior.tables[-1]
+        previous_section = (
+            last_section_before(prior.lines, previous_table.bbox[1]) or inherited_section
+        )
+        if page.source == "ELECTRONIC" and not page.tables:
             continuation = electronic_continuation(
-                page.lines, previous_table, prior.lines, inherited_section
+                page.lines, previous_table, prior.lines, previous_section
             )
             if continuation:
                 page.tables.append(continuation)
-                inherited_section = (
-                    last_section_before(prior.lines, previous_table.bbox[1]) or inherited_section
-                )
+                inherited_section = previous_section
                 continue
+        if (
+            page.tables
+            and same_header(previous_table, page.tables[0])
+            and not annex_begins_after(prior.lines, previous_table.bbox[3])
+            and not any(
+                line.bbox[1] < page.tables[0].bbox[1]
+                and is_section_boundary(line.text, previous_section)
+                for line in page.lines
+            )
+        ):
+            inherited_section = previous_section
+            continue
         inherited_section = None
     return pages
