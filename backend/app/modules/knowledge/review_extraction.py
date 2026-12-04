@@ -80,7 +80,7 @@ LABELS = {
 AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
 DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
 
-ITEM_START = re.compile(r"(?:\d{1,3}\s*[、.]|\(\s*\d{1,3}\s*\))\s*")
+ITEM_START = re.compile(r"(?:\d{1,3}\s*[、.]|\(\s*[\d一二三四五六七八九十]{1,3}\s*\))\s*")
 SELLER = r"(?:乙方|供方|卖方|供应商|供货方|承包方)"
 PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
 OBLIGATION_START = re.compile(
@@ -109,6 +109,9 @@ REMEDY_ACTION = r"(?:要求)?(?:无条件)?(?:退货|拒收|(?:单方)?解除合
 CONTRACT_REMEDY = re.compile(
     rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
     rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
+)
+PAYMENT_OR_SIGNING_LEAD = re.compile(
+    r"(?:付款|付清|支付|结算|签订|签署|生效).{0,18}(?:之后|后|时)\s*[,，]?$"
 )
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
@@ -424,8 +427,11 @@ def adjacent_clause_lines(prior: SourceLine, current: SourceLine) -> bool:
 
 
 def upper_yuan(text: str) -> int | None:
+    parts = text.split("万")
+    if len(parts) > 2 or not parts[0]:
+        return None
     total = 0
-    for part in text.split("万"):
+    for part in parts:
         group = UPPER_AMOUNT_GROUP.fullmatch(part)
         if group is None:
             return None
@@ -434,22 +440,23 @@ def upper_yuan(text: str) -> int | None:
             for digit, scale in zip(group.groups(), (1000, 100, 10, 1), strict=True)
             if digit
         )
-    return total if text.count("万") <= 1 else None
+    return total
 
 
 def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
     goods = scope["goods"].strip()
+    amount = monetary_value(scope["amount"] + scope["unit"])
     if (
-        QUALIFIED_GOODS.search(goods)
+        amount is None
+        or Decimal(amount) <= 0
+        or QUALIFIED_GOODS.search(goods)
         or DELIVERY.search(goods)
-        or re.search(r"[与和及]|并将|另行|移交|机动采购|零散采购", goods)
+        or re.search(r"[与和及]|并将|另行|移交|机动采购|零散采购|分批|首批|最后一批|各批", goods)
         or not 0 < Decimal(scope["rate"].replace(",", "")) <= 100
     ):
         return False
-    if scope["upper"]:
-        amount = monetary_value(scope["amount"] + scope["unit"])
-        if amount is None or upper_yuan(scope["upper"]) != Decimal(amount):
-            return False
+    if scope["upper"] and upper_yuan(scope["upper"]) != Decimal(amount):
+        return False
 
     same_goods = rf"(?:(?:上述|前述|该批)?货物|{re.escape(goods)})"
     location = re.fullmatch(
@@ -481,6 +488,17 @@ def delivery_paragraph(
             or commercial_fact(line) is not None
         ):
             break
+        prior = sources[-1]
+        if normalized(prior.text).endswith(("。", ".")):
+            if line.sources[0].bbox[0] - prior.bbox[0] > 0.025:
+                break
+            independent = delivery_fact(line, None)
+            if independent and independent.field in {
+                "delivery_date",
+                "delivery_place",
+                "actual_arrival_date",
+            }:
+                break
         sources.append(line.sources[0])
         end += 1
     if len(sources) < 2:
@@ -656,9 +674,9 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
 def extract(pages: list[RecognitionPage]) -> list[Fact]:
     occurrences: dict[str, list[Fact]] = defaultdict(list)
     title = None
+    section = None
     for page in pages:
         lines = page_lines(page)
-        section = None
         paragraph_end = 0
         for index, line in enumerate(lines):
             if index < paragraph_end:
@@ -688,7 +706,17 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 if (
                     0 <= current_box[1] - previous_box[3] <= 0.035
                     and abs(current_box[0] - previous_box[0]) <= 0.08
-                    and CONDITION_LEAD.search(prior.text)
+                    and (
+                        CONDITION_LEAD.search(prior.text)
+                        or (
+                            index < paragraph_end
+                            and not prior.text.endswith(("。", ".", "!", "?"))
+                            and (
+                                CONDITION_CONTEXT.search(prior.text)
+                                or PAYMENT_OR_SIGNING_LEAD.search(prior.text)
+                            )
+                        )
+                    )
                 ):
                     result = result.model_copy(
                         update={
