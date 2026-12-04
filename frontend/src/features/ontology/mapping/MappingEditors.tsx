@@ -92,12 +92,13 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
   const [editing, setEditing] = useState('');
   const tables = sources.filter((source) =>
     draft.bindings.some((binding) => binding.source.table_name === source.table_name));
+  const canSubmit = Boolean(form.from_table && form.from_column && form.to_table && form.to_column);
 
   return <section className="mapping-editor" aria-label="对单键设置">
     <h2>对单键</h2>
     {editable && <form className="mapping-join-form" onSubmit={(event) => {
       event.preventDefault();
-      if (!Object.values(form).every(Boolean)) return;
+      if (!canSubmit) return;
       onSave(form, editing);
       setEditing('');
       setForm(blankJoin);
@@ -124,7 +125,7 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
           </Field>
         </div>;
       })}
-      <Button type="submit" disabled={!Object.values(form).every(Boolean)}>{editing ? '保存对单键' : '添加对单键'}</Button>
+      <Button type="submit" disabled={!canSubmit}>{editing ? '保存对单键' : '添加对单键'}</Button>
       {editing && <Button onClick={() => { setEditing(''); setForm(blankJoin); }}>取消</Button>}
     </form>}
     <ul className="mapping-joins">
