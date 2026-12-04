@@ -1,5 +1,7 @@
+import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
 from threading import Barrier
@@ -10,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.ontology import router_ruling
 from app.modules.system.models import AuditLog
+from tests.test_knowledge_audit_migration import isolated_postgres_url
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
     DISPATCH_FIELDS,
@@ -37,10 +40,19 @@ def case(
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[RulingCase]:
+    postgres_url = os.environ.get("MAKB_RULING_TEST_POSTGRES_URL")
     if request.param == "sqlite-memory":
         monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
-    with open_client() as client:
-        yield provision_ruling_case(client, isolated_env)
+    isolated = (
+        isolated_postgres_url(postgres_url)
+        if (request.param == "configured" and postgres_url)
+        else nullcontext()
+    )
+    with isolated as database_url:
+        if database_url is not None:
+            monkeypatch.setenv("DATABASE_URL", database_url.get_secret_value())
+        with open_client() as client:
+            yield provision_ruling_case(client, isolated_env)
 
 
 def test_concurrent_ruling_confirmation_retries_and_the_same_date_cannot_be_replaced(
@@ -118,7 +130,10 @@ def test_snapshot_preserves_landed_trace_key_and_decimal_precision(case: RulingC
         case.admin,
         DISPATCH_SHEET,
         ["来源单号", *DISPATCH_FIELDS.values()],
-        [("ERP-R019", "WH-019", "0007", exact, "2026-05-12", "2026-05-13", exact)],
+        [
+            (" ERP-R019 ", "WH-019", "0007", exact, "2026-05-12", "2026-05-13", exact),
+            ("ERP-R019", "WH-020", "0007", 0, "2026-05-12", "2026-05-13", 0),
+        ],
     )
     mapping_id = case.card_input["mapping_version_id"]
     draft = read(case.client, case.admin, f"{MAPPINGS}/versions/{mapping_id}").json()["draft"]
@@ -135,7 +150,7 @@ def test_snapshot_preserves_landed_trace_key_and_decimal_precision(case: RulingC
     )
     card = create_card(precision_case)
     details = read(case.client, case.clerk, card).json()
-    assert details["provenance"]["raw_doc_nos"] == ["ERP-R019"]
+    assert details["provenance"]["raw_doc_nos"] == [" ERP-R019 ", "ERP-R019"]
     assert {Decimal(item["value"]) for item in details["comparison"]} == {Decimal(exact)}
     confirm(case, card, SHIP, FIRST_DAY)
     assert Decimal(snapshot(case, card, BEFORE_SWITCH)["value"]) == Decimal(exact)

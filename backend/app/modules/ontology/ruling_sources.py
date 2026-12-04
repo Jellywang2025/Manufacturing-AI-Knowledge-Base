@@ -152,10 +152,10 @@ def calculate_delivery(warehouse: Warehouse, source: DeliverySource) -> Delivery
             raw_no,
         ) in warehouse.rows(source.ref, (*source.columns, "raw_doc_no")):
             row_count += 1
-            document = text_value(raw_no)
+            document = str(raw_no) if raw_no is not None else ""
             shipped_quantity = decimal_value(shipped_count)
             if (
-                not document
+                not document.strip()
                 or not text_value(shipment_no)
                 or date_value(shipped_on) is None
                 or shipped_quantity is None
