@@ -482,7 +482,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     original = item["evidence"][0]
     x1, y1, x2, y2 = original["bbox"]
     width = x2 - x1
-    split = 0.42 if status == 422 else 0.51
+    split = 0.42 if status == 422 or "前述交货日期作废" in raw else 0.51
     box = (
         [x1, y1, x1 + width * 0.44, y2]
         if status == 422 and raw.startswith(("2031", "乙方"))
