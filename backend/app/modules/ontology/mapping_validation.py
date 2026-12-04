@@ -177,7 +177,9 @@ def _path_fields(
         fields[obj] += (discriminator,)
 
 
-def _matches_declared_path(join: Join, primary: dict[str, Binding]) -> bool:
+def _matches_declared_path(
+    join: Join, primary: dict[str, Binding], active: dict[str, Resolved] | None
+) -> bool:
     assert join.path is not None
     for relation in PATH_RELATIONS[join.path]:
         child, parent = primary.get(relation.child), primary.get(relation.parent)
@@ -187,7 +189,20 @@ def _matches_declared_path(join: Join, primary: dict[str, Binding]) -> bool:
             and join.from_table == child.source.table_name
             and join.to_table == parent.source.table_name
         ):
-            return True
+            if active is None:
+                # 停用关系的历史端点可保留，重新启用时核对两端当前选择的来源。
+                return True
+            resolved_child, resolved_parent = (
+                active.get(relation.child),
+                active.get(relation.parent),
+            )
+            if (
+                resolved_child
+                and resolved_parent
+                and resolved_child.column(relation.foreign_key) == join.from_column
+                and resolved_parent.column(relation.primary_key) == join.to_column
+            ):
+                return True
     return False
 
 
@@ -439,13 +454,13 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
     for join in draft.joins:
         key = _join_key(join)
         if join.path is not None:
-            if not _matches_declared_path(join, primary):
-                issues.append(Issue(message="对单键的业务路径与两端对象不符"))
-                continue
-            if join.path not in paths:
-                continue
-        else:
-            manual_joins.add(key)
+            active = join.path in paths
+            if not _matches_declared_path(join, primary, main if active else None):
+                issues.append(Issue(message="对单键的业务路径与两端对象或已绑定字段不符"))
+            elif active:
+                joins.add(key)
+            continue
+        manual_joins.add(key)
         for table in (join.from_table, join.to_table):
             if table in loaded:
                 continue

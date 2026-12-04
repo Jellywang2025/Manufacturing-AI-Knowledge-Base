@@ -143,6 +143,43 @@ def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
+def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [("WO-01", "make_to_order", "0007", "P-01", 60, "2026-05-11")],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    invoice = next(item for item in draft["bindings"] if item["object"] == "invoices")
+    invoice_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        [*invoice["fields"].values(), "人工订单键"],
+        [("INV-01", "HT-01", "0007", "2026-05-12", 300, "0007")],
+    )
+    invoice["source"].update(
+        table_name="raw_work_orders", batch_id=invoice_batch, sheet_name="work_orders"
+    )
+    standard = next(join for join in draft["joins"] if join["from_table"] == "raw_work_orders")
+    standard["path"] = "make_to_order"
+    alternate = {**standard, "from_column": "人工订单键", "path": None}
+    draft["joins"].append(alternate)
+    assert validate(client, auth, draft)["valid"]
+    alternate["path"] = "make_to_order"
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "业务路径与两端对象或已绑定字段不符" in issue["message"] for issue in checked["issues"]
+    )
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
+
+
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)

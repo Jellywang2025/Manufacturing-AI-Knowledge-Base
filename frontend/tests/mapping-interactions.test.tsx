@@ -187,3 +187,27 @@ test('同表不同绑定不能借列，标准线可从实际绑定确认共享�
   await user.click(dialog.getByRole('button', { name: '添加对单键' }));
   expect(joins.getByRole('listitem')).toHaveTextContent('仅按单生产');
 });
+
+test('另一个对象的缺列不屏蔽标准线实际来源已有的列', async () => {
+  const draft: Draft = {
+    ...initial,
+    bindings: initial.bindings.map((binding) => {
+      if (binding.object !== 'work_orders' && binding.object !== 'invoices') return binding;
+      return {
+        ...binding, fields: { sales_order_no: 'sales_order_no' },
+        source: { table_name: 'raw_work', batch_id: binding.object === 'work_orders' ? 1 : 2, sheet_name: '工单' },
+      };
+    }),
+  };
+  const { user } = open(async (params) =>
+    params.get('batch_id') === '1' ? ['sales_order_no'] : ['新版工单号'], draft);
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  await user.selectOptions(joins.getByLabelText('起点表'), 'raw_work');
+  const origin = within(joins.getByLabelText('起点列'));
+  expect(await origin.findByRole('option', { name: 'sales_order_no' })).toBeEnabled();
+  await user.click(screen.getByRole('button', { name: '拖工单线' }));
+  const dialog = within(screen.getByRole('dialog'));
+  expect(dialog.getByLabelText('适用路径')).toHaveValue('make_to_order');
+  expect(dialog.getByRole('option', { name: '所有记录' })).toBeDisabled();
+});

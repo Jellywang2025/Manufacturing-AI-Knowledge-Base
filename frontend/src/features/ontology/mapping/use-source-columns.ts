@@ -82,8 +82,8 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
       Object.values(fields).filter((column) => !hasColumn(source, column))));
     const manualColumns = [...uses].filter(([column, count]) =>
       count === 1 && !missing.has(column) && !pending && !error).map(([column]) => column);
-    const columns = [...uses.keys()].filter((column) => !missing.has(column)
-      && (manualColumns.includes(column) || bound.some((binding) => isStandardEndpoint(binding, column))));
+    const columns = [...uses.keys()].filter((column) => manualColumns.includes(column)
+      || bound.some((binding) => isStandardEndpoint(binding, column) && hasColumn(binding.source, column)));
     return {
       columns, manualColumns, pending, error,
       ambiguousColumns: [...uses].filter(([column, count]) => count > 1 && !missing.has(column))
