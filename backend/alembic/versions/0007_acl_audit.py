@@ -1,6 +1,7 @@
 """为文件权限日志增加部门授权对象。"""
 
 import sqlalchemy as sa
+from sqlalchemy.engine import Connection
 
 from alembic import op
 
@@ -10,17 +11,129 @@ branch_labels = None
 depends_on = None
 
 DEPARTMENT_FK = "fk_kb_permission_log_subject_dept_id"
+LOG_NAME = "kb_permission_log"
+ARCHIVE_NAME = "kb_department_log_archive"
+LOG_COLUMNS = (
+    "id",
+    "document_id",
+    "actor_id",
+    "subject_user_id",
+    "field",
+    "old_access",
+    "new_access",
+    "created_at",
+    "subject_dept_id",
+)
+LOG = sa.table(LOG_NAME, *(sa.column(name) for name in LOG_COLUMNS))
+ARCHIVE = sa.table(ARCHIVE_NAME, *(sa.column(name) for name in (*LOG_COLUMNS, "workspace_id")))
+DOCUMENT = sa.table("kb_document", sa.column("id"), sa.column("space_id"))
+SPACE = sa.table("kb_space", sa.column("id"), sa.column("workspace_id"))
+DEPARTMENT = sa.table("sys_dept", sa.column("id"), sa.column("workspace_id"))
+
+
+def lock_log() -> Connection:
+    if op.get_context().as_sql:
+        raise RuntimeError("部门权限日志迁移需要连接数据库，才能核对并保留历史记录。")
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.exec_driver_sql("LOCK TABLE kb_permission_log IN ACCESS EXCLUSIVE MODE")
+    return bind
+
+
+def archive_department_logs(bind: Connection) -> None:
+    op.create_table(
+        ARCHIVE_NAME,
+        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=False),
+        sa.Column("document_id", sa.Integer(), sa.ForeignKey("kb_document.id"), nullable=False),
+        sa.Column("actor_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("subject_user_id", sa.Integer(), sa.ForeignKey("sys_user.id")),
+        sa.Column("field", sa.String(32), nullable=False),
+        sa.Column("old_access", sa.String(16)),
+        sa.Column("new_access", sa.String(16)),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("subject_dept_id", sa.Integer(), sa.ForeignKey("sys_dept.id"), nullable=False),
+        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
+        sa.CheckConstraint("field = 'department'", name="ck_kb_department_archive_field"),
+    )
+    source = (
+        sa.select(*LOG.c, SPACE.c.workspace_id)
+        .select_from(
+            LOG.join(DOCUMENT, LOG.c.document_id == DOCUMENT.c.id).join(
+                SPACE, DOCUMENT.c.space_id == SPACE.c.id
+            )
+        )
+        .where(LOG.c.field == "department")
+    )
+    bind.execute(ARCHIVE.insert().from_select((*LOG_COLUMNS, "workspace_id"), source))
+    original_count = bind.scalar(
+        sa.select(sa.func.count()).select_from(LOG).where(LOG.c.field == "department")
+    )
+    archived_count = bind.scalar(sa.select(sa.func.count()).select_from(ARCHIVE))
+    if original_count != archived_count or bind.scalar(
+        sa.select(source.except_(sa.select(ARCHIVE)).exists())
+    ):
+        raise RuntimeError("部门权限日志留存核对失败，原日志保持原样。")
+
+
+def validate_archive(bind: Connection) -> None:
+    if bind.dialect.name == "postgresql":
+        bind.exec_driver_sql("LOCK TABLE kb_department_log_archive IN ACCESS EXCLUSIVE MODE")
+    occupied = sa.select(ARCHIVE.c.id).select_from(ARCHIVE.join(LOG, ARCHIVE.c.id == LOG.c.id))
+    if (log_id := bind.scalar(occupied.limit(1))) is not None:
+        raise RuntimeError(
+            f"部门权限日志编号 {log_id} 已被占用，原日志与留存记录均保留。请核对冲突编号后重试。"
+        )
+    ownership = (
+        sa.select(ARCHIVE.c.id)
+        .select_from(
+            ARCHIVE.outerjoin(DOCUMENT, ARCHIVE.c.document_id == DOCUMENT.c.id)
+            .outerjoin(SPACE, DOCUMENT.c.space_id == SPACE.c.id)
+            .outerjoin(DEPARTMENT, ARCHIVE.c.subject_dept_id == DEPARTMENT.c.id)
+        )
+        .where(
+            sa.or_(
+                SPACE.c.id.is_(None),
+                DEPARTMENT.c.id.is_(None),
+                SPACE.c.workspace_id != ARCHIVE.c.workspace_id,
+                DEPARTMENT.c.workspace_id != ARCHIVE.c.workspace_id,
+            )
+        )
+    )
+    if bind.scalar(ownership.limit(1)) is not None:
+        raise RuntimeError("部门权限日志的工作空间归属已变化，请核对文件与部门归属后重试。")
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("kb_permission_log") as batch:
+    bind = lock_log()
+    archived = sa.inspect(bind).has_table(ARCHIVE_NAME)
+    if archived:
+        validate_archive(bind)
+    with op.batch_alter_table(LOG_NAME) as batch:
         batch.add_column(sa.Column("subject_dept_id", sa.Integer(), nullable=True))
         batch.create_foreign_key(DEPARTMENT_FK, "sys_dept", ["subject_dept_id"], ["id"])
+    if archived:
+        source = sa.select(*(ARCHIVE.c[name] for name in LOG_COLUMNS))
+        bind.execute(LOG.insert().from_select(LOG_COLUMNS, source))
+        restored = sa.select(LOG).where(LOG.c.id.in_(sa.select(ARCHIVE.c.id)))
+        if bind.scalar(sa.select(source.except_(restored).exists())):
+            raise RuntimeError("部门权限日志恢复核对失败，留存记录仍可用于重试。")
+        op.drop_table(ARCHIVE_NAME)
 
 
 def downgrade() -> None:
-    # 旧版日志界面无法解释部门配置事件，只移除本次新增的事件类型。
-    op.execute(sa.text("DELETE FROM kb_permission_log WHERE field = 'department'"))
-    with op.batch_alter_table("kb_permission_log") as batch:
+    bind = lock_log()
+    if sa.inspect(bind).has_table(ARCHIVE_NAME):
+        raise RuntimeError("发现尚未恢复的部门权限日志留存表，请核对留存记录后重试。")
+    departments = LOG.c.field == "department"
+    has_history = bind.scalar(sa.select(LOG.c.id).where(departments).limit(1)) is not None
+    if has_history:
+        archive_department_logs(bind)
+    # SQLite 先把完整日志复制入自增表，再移走部门事件，旧版写入会沿用较高的编号。
+    table_options = (
+        {"sqlite_autoincrement": True} if has_history and bind.dialect.name == "sqlite" else {}
+    )
+    with op.batch_alter_table(LOG_NAME, table_kwargs=table_options) as batch:
         batch.drop_constraint(DEPARTMENT_FK, type_="foreignkey")
         batch.drop_column("subject_dept_id")
+    if has_history:
+        bind.execute(LOG.delete().where(departments))

@@ -1,0 +1,217 @@
+"""AC-09 权限日志跨 0006 与汇合修订的迁移回归。"""
+
+import os
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from alembic.config import Config
+from pydantic import SecretStr
+from sqlalchemy.engine import Connection, Engine
+
+from alembic import command
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine
+
+BACKEND = Path(__file__).resolve().parents[1]
+TIME = datetime(2026, 12, 4, 12, tzinfo=UTC)
+ARCHIVE = "kb_department_log_archive"
+
+
+@pytest.fixture
+def history_db(tmp_path: Path) -> Iterator[Engine]:
+    url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL") or (
+        f"sqlite+pysqlite:///{(tmp_path / 'audit-history.sqlite').as_posix()}"
+    )
+    engine = make_engine(DatabaseSettings(database_url=SecretStr(url)))
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def migrate(db: Connection, target: str, *, downgrade: bool = False) -> None:
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND / "alembic"))
+    config.attributes["connection"] = db
+    operation = command.downgrade if downgrade else command.upgrade
+    operation(config, target)
+
+
+def revisions(db: Connection) -> set[str]:
+    return set(db.scalars(sa.text("SELECT version_num FROM alembic_version")))
+
+
+def seed_document(db: Connection) -> None:
+    db.execute(
+        sa.text("INSERT INTO sys_workspace (id, code, name) VALUES (1, 'audit', '资料工厂')")
+    )
+    db.execute(
+        sa.text("""
+        INSERT INTO sys_dept (id, workspace_id, name, ancestors)
+        VALUES (1, 1, '生产部', '0'), (2, 1, '筹备组', '0')
+    """)
+    )
+    db.execute(
+        sa.text("""
+        INSERT INTO sys_user
+        (id, workspace_id, username, password_hash, is_fde_admin, must_change_password, auth_version)
+        VALUES (1, 1, 'actor', 'fixture-hash', FALSE, FALSE, 0),
+               (2, 1, 'subject', 'fixture-hash', FALSE, FALSE, 0)
+    """)
+    )
+    db.execute(sa.text("INSERT INTO kb_space (id, workspace_id, name) VALUES (1, 1, '资料空间')"))
+    db.execute(
+        sa.text("""
+        INSERT INTO kb_document
+        (id, space_id, filename, object_key, media_type, uploaded_by, created_at,
+         status, scope_type, allow_download)
+        VALUES (1, 1, '验收.pdf', 'fixture-object', 'application/pdf', 1, :time,
+                'ACTIVE', 'COMBINED', TRUE)
+    """),
+        {"time": TIME},
+    )
+
+
+def add_legacy_events(db: Connection, time: datetime) -> set[int]:
+    return set(
+        db.scalars(
+            sa.text("""
+        INSERT INTO kb_permission_log
+        (document_id, actor_id, subject_user_id, field, old_access, new_access, created_at)
+        VALUES (1, 1, 2, 'access', 'READ', 'DISCOVER', :time),
+               (1, 1, NULL, 'download', 'ALLOW', 'BLOCK', :time)
+        RETURNING id
+    """),
+            {"time": time},
+        )
+    )
+
+
+def add_department_events(db: Connection) -> set[int]:
+    # 两次变化共用同一时刻，身份与时序依靠各自原始编号保留。
+    return set(
+        db.scalars(
+            sa.text("""
+        INSERT INTO kb_permission_log
+        (document_id, actor_id, subject_dept_id, field, old_access, new_access, created_at)
+        VALUES (1, 1, 1, 'department', 'UNGRANTED', 'DEPT_AND_CHILD', :time),
+               (1, 1, 2, 'department', 'DEPT_ONLY', 'DEPT_AND_CHILD', :time)
+        RETURNING id
+    """),
+            {"time": TIME},
+        )
+    )
+
+
+def history(db: Connection) -> list[dict[str, Any]]:
+    log = sa.Table("kb_permission_log", sa.MetaData(), autoload_with=db)
+    return [dict(row) for row in db.execute(sa.select(log).order_by(log.c.id.desc())).mappings()]
+
+
+@pytest.mark.parametrize("with_departments", [True, False], ids=["有部门事件", "只有旧版事件"])
+def test_ac09_department_history_roundtrips_without_reusing_ids(
+    history_db: Engine, with_departments: bool
+) -> None:
+    with history_db.begin() as db:
+        migrate(db, "head")
+        seed_document(db)
+        add_legacy_events(db, TIME)
+        departments = add_department_events(db) if with_departments else set()
+        db.execute(
+            sa.text("""
+            INSERT INTO ontology_mapping_version (workspace_id, created_by, created_at, draft, yaml)
+            VALUES (1, 1, :time, '{}', 'enabled_paths: []')
+        """),
+            {"time": TIME},
+        )
+        mappings = db.execute(sa.text("SELECT * FROM ontology_mapping_version")).all()
+        assert len(mappings) == 1
+        expected = history(db)
+
+    for turn in (1, 2):
+        with history_db.begin() as db:
+            migrate(db, "0006", downgrade=True)
+            # 汇合点解开后，映射支线的版本和数据仍然在库中。
+            assert revisions(db) == {"0005", "0006"}
+            assert db.execute(sa.text("SELECT * FROM ontology_mapping_version")).all() == mappings
+            visible = history(db)
+            assert visible == [
+                {name: value for name, value in row.items() if name != "subject_dept_id"}
+                for row in expected
+                if row["id"] not in departments
+            ]
+            newer = add_legacy_events(db, TIME + timedelta(minutes=turn))
+            written = [
+                {**row, "subject_dept_id": None} for row in history(db) if row["id"] in newer
+            ]
+        with history_db.begin() as db:
+            migrate(db, "head")
+            assert revisions(db) == {"0008"}
+            assert db.execute(sa.text("SELECT * FROM ontology_mapping_version")).all() == mappings
+            before = expected
+            expected = written + expected
+            assert history(db) == expected
+            assert min(newer) > max(row["id"] for row in before)
+            assert not sa.inspect(db).has_table(ARCHIVE)
+
+
+def test_ac09_fresh_database_roundtrip_keeps_empty_history(history_db: Engine) -> None:
+    with history_db.begin() as db:
+        migrate(db, "head")
+        assert history(db) == []
+        migrate(db, "0006", downgrade=True)
+        assert revisions(db) == {"0005", "0006"}
+        assert history(db) == []
+        assert not sa.inspect(db).has_table(ARCHIVE)
+        migrate(db, "head")
+        assert history(db) == []
+        assert revisions(db) == {"0008"}
+
+
+@pytest.mark.parametrize("problem", ["编号", "工作空间"])
+def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, problem: str) -> None:
+    with history_db.begin() as db:
+        migrate(db, "head")
+        seed_document(db)
+        add_legacy_events(db, TIME)
+        departments = add_department_events(db)
+        original = history(db)
+        migrate(db, "0006", downgrade=True)
+        if problem == "编号":
+            # 模拟外部导入显式占用了已留存的编号。
+            db.execute(
+                sa.text("""
+                    INSERT INTO kb_permission_log
+                    (id, document_id, actor_id, field, old_access, new_access, created_at)
+                    VALUES (:id, 1, 1, 'download', 'BLOCK', 'ALLOW', :time)
+                """),
+                {"id": min(departments), "time": TIME + timedelta(minutes=1)},
+            )
+        else:
+            db.execute(
+                sa.text(
+                    "INSERT INTO sys_workspace (id, code, name) VALUES (2, 'other', '其他工厂')"
+                )
+            )
+            db.execute(sa.text("UPDATE sys_dept SET workspace_id = 2 WHERE id = 1"))
+        visible = history(db)
+
+    with pytest.raises(RuntimeError, match=problem), history_db.begin() as db:
+        migrate(db, "head")
+    with history_db.begin() as db:
+        assert revisions(db) == {"0005", "0006"}
+        assert history(db) == visible
+        archived = db.execute(sa.text(f"SELECT id FROM {ARCHIVE} ORDER BY id")).scalars().all()
+        assert archived == sorted(departments)
+        if problem == "编号":
+            db.execute(
+                sa.text("DELETE FROM kb_permission_log WHERE id = :id"), {"id": min(departments)}
+            )
+        else:
+            db.execute(sa.text("UPDATE sys_dept SET workspace_id = 1 WHERE id = 1"))
+        migrate(db, "head")
+        assert history(db) == original
