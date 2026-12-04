@@ -13,7 +13,8 @@ ANNEX_NUMBER = r"(?:[零〇一二三四五六七八九十百千\d]+|(?:(?i:[IVXL
 ANNEX_HEADING = re.compile(
     rf"^\s*(?P<kind>附件|附录|附表)\s*(?P<number>{ANNEX_NUMBER}|\(\s*{ANNEX_NUMBER}\s*\))"
 )
-ANNEX_CONTINUES = re.compile(r"\s*(?:\(\s*(?:续|续表|接上页)\s*\)|(?:续|续表|接上页))\s*$")
+UNNUMBERED_ANNEX = re.compile(r"^\s*(?:附件|附录|附表)\s*(?::|$)")
+ANNEX_CONTINUES = re.compile(r"\s*(?:\(\s*(?:续|续表|接上页)\s*\)|(?:^|\s)(?:续|续表|接上页))\s*$")
 SECTION_HEADING = re.compile(
     r"^\s*(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*[篇编章节条款]"
     r"|[一二三四五六七八九十]+、"
@@ -28,12 +29,20 @@ def is_section_heading(text: str) -> bool:
 def is_section_boundary(text: str, previous_section: str | None) -> bool:
     normalized = normalize("NFKC", text)
     annex = ANNEX_HEADING.match(normalized)
-    if annex and previous_section and ANNEX_CONTINUES.fullmatch(normalized[annex.end() :]):
-        previous = ANNEX_HEADING.match(normalize("NFKC", previous_section))
-        if previous and annex["kind"] == previous["kind"]:
+    if annex and previous_section:
+        tail = normalized[annex.end() :]
+        marker = ANNEX_CONTINUES.search(tail)
+        normalized_previous = normalize("NFKC", previous_section)
+        previous = ANNEX_HEADING.match(normalized_previous)
+        if marker and previous and annex["kind"] == previous["kind"]:
             number = annex["number"].strip("() ").strip().upper()
             if number == previous["number"].strip("() ").strip().upper():
-                return False
+                title = tail[: marker.start()].strip(" :")
+                prior_title = ANNEX_CONTINUES.sub("", normalized_previous[previous.end() :]).strip(
+                    " :"
+                )
+                if not title or not prior_title or title == prior_title:
+                    return False
     return is_section_heading(text)
 
 
@@ -68,7 +77,9 @@ def last_section_before(lines: Iterable[SourceLine], y: float) -> str | None:
 
 def annex_begins_after(lines: Iterable[SourceLine], y: float) -> bool:
     return any(
-        line.bbox[1] >= y and ANNEX_HEADING.match(normalize("NFKC", line.text)) for line in lines
+        line.bbox[1] >= y and (ANNEX_HEADING.match(text) or UNNUMBERED_ANNEX.match(text))
+        for line in lines
+        if (text := normalize("NFKC", line.text))
     )
 
 

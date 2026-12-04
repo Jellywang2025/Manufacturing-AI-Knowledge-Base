@@ -47,8 +47,13 @@ QUALIFIED_GOODS = re.compile(
     rf"{GOODS_NOUN_END}\s*(?:[和与及]|并非|并不|不是|不一定|没有义务|无义务|没必要|"
     r"有权不|免于|经|待|通过|原则上|通常|一般|大约|约莫|据称|可能)"
     r"|(?:调试|质检|检验|检测|测试|审批|确认|验收|核准|签收|安装|装配|完成).{0,12}"
-    r"(?:合格后|通过后|完成后|之后|后(?:其|由|再|才)|时(?:其|由|再|才))"
+    r"(?:合格后|通过后|完成后|结束后|之后|后(?:其|由|再|才)|时(?:其|由|再|才))"
 )
+CONDITION_LEAD = re.compile(
+    r"(?:(?:若|如需|如果|除非)[^。！？;；]{1,32}|"
+    r"(?:质检|检验|调试|检测|审批|确认|安装|验收).{0,24}(?:之后|后|时))\s*[,，]?$"
+)
+CONFLICTING_VALUES = "同类字段存在多处取值，需核对货物、动作和适用条件"
 HEADER = re.compile(
     r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
 )
@@ -406,22 +411,25 @@ def table_context(
 def continuation(pages: list[RecognitionPage]) -> list[Fact]:
     rows = []
     last_header = None
+    linked_section = None
     for prior, following in pairwise(pages):
         left, right = prior.lines, following.lines
         last_header = next(
             (line for line in reversed(left) if HEADER.search(line.text)), last_header
         )
         if not last_header:
+            linked_section = None
             continue
         prior_parameters = [(line, PARAMETER.match(line.text)) for line in left]
         next_parameters = [(line, PARAMETER.match(line.text)) for line in right]
         prior_row = next(((line, hit) for line, hit in reversed(prior_parameters) if hit), None)
         next_row = next(((line, hit) for line, hit in next_parameters if hit), None)
         if prior_row is None or next_row is None:
+            linked_section = None
             continue
         before, before_hit = prior_row
         after, after_hit = next_row
-        previous_section = last_section_before(left, before.bbox[1])
+        previous_section = last_section_before(left, before.bbox[1]) or linked_section
         if (
             int(after_hit[1]) != int(before_hit[1]) + 1
             or abs(before.bbox[0] - after.bbox[0]) > 0.08
@@ -431,7 +439,9 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
                 for line in right
             )
         ):
+            linked_section = None
             continue
+        linked_section = last_section_before(right, after.bbox[1]) or previous_section
         previous_item = next(
             (
                 line
@@ -478,13 +488,36 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
     occurrences: dict[str, list[Fact]] = defaultdict(list)
     title = None
     for page in pages:
-        for line in page_lines(page):
+        lines = page_lines(page)
+        for index, line in enumerate(lines):
             if TITLE.fullmatch(line.text):
                 title = line.sources[0]
                 continue
             result = commercial_fact(line) or delivery_fact(line, title)
-            if result:
-                occurrences[result.field].append(result)
+            if result is None:
+                continue
+            if (
+                index
+                and result.status == "READY"
+                and result.field in {"delivery_date", "completion_deadline"}
+            ):
+                prior = lines[index - 1]
+                previous_box = prior.sources[0].bbox
+                current_box = line.sources[0].bbox
+                if (
+                    0 <= current_box[1] - previous_box[3] <= 0.035
+                    and abs(current_box[0] - previous_box[0]) <= 0.08
+                    and CONDITION_LEAD.search(prior.text)
+                ):
+                    result = result.model_copy(
+                        update={
+                            "value": None,
+                            "status": "PENDING",
+                            "reason": "相邻原文包含交货前提，需核对完整条款",
+                            "context": [*result.context, *prior.sources],
+                        }
+                    )
+            occurrences[result.field].append(result)
 
     if title and "completion_deadline" not in occurrences:
         occurrences["completion_deadline"].append(
@@ -513,7 +546,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 None,
                 [line for item in matches for line in item.evidence],
                 context=[line for item in matches for line in item.context],
-                reason="同类字段存在多处取值，需核对货物、动作和适用条件",
+                reason=CONFLICTING_VALUES,
             )
             conflict.dependencies = dependencies
             if dependencies:

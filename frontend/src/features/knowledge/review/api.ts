@@ -22,6 +22,7 @@ export type ReviewItem = {
   goods_owner?: string | null;
   revision?: number;
   can_review?: boolean;
+  requires_source?: boolean;
 };
 
 export type Decision = {

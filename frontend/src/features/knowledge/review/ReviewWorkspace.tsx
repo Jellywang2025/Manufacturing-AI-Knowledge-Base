@@ -31,7 +31,7 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
   const visual = useMutation();
   const continuation = item.field.startsWith('parameter_continuation');
   const derived = (item.dependencies?.length ?? 0) > 0;
-  const needsAnchor = !item.evidence.length;
+  const needsAnchor = item.requires_source ?? !item.evidence.length;
   const newSource = anchor && sourceText.trim() ? { ...anchor, text: sourceText.trim() } : undefined;
   const decisionAllowed = continuation ? connected && owner.trim() !== ''
     : value.trim() !== '' && (!needsAnchor || newSource !== undefined);
@@ -72,7 +72,7 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
           onChange={(event) => setValue(event.target.value)}
           placeholder={['delivery_date', 'completion_deadline', 'actual_arrival_date'].includes(item.field) ? '年-月-日' : undefined} /></Field>}
         {derived && <p className="muted">请先核对计算所用字段。更正金额须与核准输入的计算结果一致。</p>}
-        {needsAnchor && <>
+        {!continuation && <>
           <div><Button onClick={() => setAnchoring(!anchoring)}>
             {anchoring ? '取消框选' : '框选字段原文'}
           </Button>{anchor && <span> 第 {anchor.page_no} 页已定位</span>}</div>
@@ -83,9 +83,9 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
         <div className="library-actions">
           <Button variant="primary" disabled={busy || !decisionAllowed || (!continuation && item.value !== value)}
             onClick={() => onSave(makeDecision('CONFIRM'))}>确认{continuation ? '续接及归属' : '当前值'}</Button>
-          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && <Button disabled={busy || !decisionAllowed || (item.value === value.trim() && !newSource)}
             onClick={() => onSave(makeDecision('CORRECT'))}>保存更正</Button>}
-          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && <Button disabled={busy || !decisionAllowed || (item.value === value.trim() && !newSource)}
             onClick={() => onStage(makeDecision('CORRECT'))}>加入本次更正</Button>}
           <Button disabled={busy} onClick={() => onSave(makeDecision('KEEP_PENDING'))}>保留待核对</Button>
         </div>

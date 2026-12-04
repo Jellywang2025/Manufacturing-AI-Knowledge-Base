@@ -174,6 +174,7 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机通过出厂检验后才须于2031年4月18日交货。",
         "本批电机质检合格后乙方应于2031年4月18日交货。",
         "本批电机调试合格后其配件应于2031年4月18日交货。",
+        "本批电机质检结束后备件应于2031年4月18日交货。",
         "本批如需补发垫片应于2031年4月18日交货。",
         "本批只有发生故障时才须补发垫片并于2031年4月18日交货。",
     ],
@@ -189,6 +190,48 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
     assert [(item.field, item.status, item.value) for item in result] == [
         ("delivery_date", "PENDING", None),
     ]
+
+
+@pytest.mark.parametrize("lead", ["本批电机调试合格后", "本批如需补发垫片"])
+def test_split_delivery_condition_stays_pending_with_both_original_boxes(lead: str) -> None:
+    condition = SourceLine(page_no=1, text=lead, bbox=(0.05, 0.10, 0.5, 0.13), confidence=1)
+    due = SourceLine(
+        page_no=1, text="乙方应于2031年4月18日交货。", bbox=(0.05, 0.14, 0.7, 0.17), confidence=1
+    )
+    [result] = extract([RecognitionPage(page_no=1, source="ELECTRONIC", lines=[condition, due])])
+    assert (result.status, result.value, result.evidence, result.context) == (
+        "PENDING",
+        None,
+        [due],
+        [condition],
+    )
+
+
+def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
+    request: pytest.FixtureRequest,
+) -> None:
+    case: ReviewCase = request.getfixturevalue("review_case")
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class DuplicateTotal:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            records = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*records, line("合同总金额：18万元", 48, 702)] if page_no == 3 else records
+
+    app.state.ocr_provider = DuplicateTotal()
+    recognize(case, force=True)
+    field = review_items(case)["contract_total"]
+    assert field["requires_source"] is True
+    assert "contract_total" not in formal(case)
+    decision = {"item_id": field["id"], "action": "CORRECT", "value": "180000"}
+    assert_status(decide(case, [decision]), 422)
+    source = next(anchor for anchor in field["evidence"] if "18万元" in anchor["text"])
+    assert_status(decide(case, [{**decision, "source": source}]), 204)
+    confirmed = formal(case)["contract_total"]
+    assert confirmed["value"] == "180000"
+    assert [anchor["page_no"] for anchor in confirmed["evidence"]] == [source["page_no"]]
+    assert any("78万元" in anchor["text"] for anchor in confirmed["context"])
 
 
 @pytest.mark.parametrize(
@@ -325,12 +368,13 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         update={"lines": [*first, source(1, "第八条 交货条款", 0.05, 0.72)]}
     )
     assert document_tables([with_other_clause, pages[1]], [approved])[0]["pages"] == [1, 2]
-    with_new_annex = pages[0].model_copy(
-        update={"lines": [*first, source(1, "附件二：验收清单", 0.05, 0.72)]}
-    )
-    assert not extract([with_new_annex, pages[1]])
-    assert electronic_continuation(following, table[0], with_new_annex.lines) is None
-    assert document_tables([with_new_annex, pages[1]], [approved])[0]["pages"] == [1]
+    for title in ("附件二：验收清单", "附件：验收清单"):
+        with_new_annex = pages[0].model_copy(
+            update={"lines": [*first, source(1, title, 0.05, 0.72)]}
+        )
+        assert not extract([with_new_annex, pages[1]])
+        assert electronic_continuation(following, table[0], with_new_annex.lines) is None
+        assert document_tables([with_new_annex, pages[1]], [approved])[0]["pages"] == [1]
     # 新附件即使复用原表头，也不能拼入上一张表。
     repeated_table_lines = [
         item.model_copy(update={"page_no": 2, "bbox": (x1, y1 + 0.04, x2, y2 + 0.04)})
@@ -347,7 +391,12 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     annex_start = pages[0].model_copy(
         update={"lines": [source(1, "附表一 验收记录", 0.05, 0.05), *first]}
     )
-    for heading, same_annex in (("附表一（续）", True), ("附表二（续）", False)):
+    for heading, same_annex in (
+        ("附表一（续）", True),
+        ("附表一：验收记录（续）", True),
+        ("附表一：采购清单（续）", False),
+        ("附表二（续）", False),
+    ):
         annex_lines = [source(2, heading, 0.05, 0.05), *following]
         detail = pages[1].model_copy(update={"lines": annex_lines})
         assert bool(extract([annex_start, detail])) is same_annex
@@ -355,6 +404,17 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         assert document_tables([annex_start, detail], extract([annex_start, detail]))[0][
             "pages"
         ] == ([1, 2] if same_annex else [1])
+    third_lines = [
+        source(3, "附表一：验收记录（续）", 0.05, 0.05),
+        source(3, "14. 再次检查输出。", 0.55, 0.16),
+    ]
+    third_table = electronic_continuation(third_lines, continued, following, "附表一 验收记录")
+    assert third_table is not None
+    third = RecognitionPage(page_no=3, source="ELECTRONIC", lines=third_lines, tables=[third_table])
+    chain = [annex_start, pages[1], third]
+    links = extract(chain)
+    assert [item.evidence[0].page_no for item in links] == [2, 3]
+    assert document_tables(chain, links)[0]["pages"] == [1, 2, 3]
 
 
 @pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])

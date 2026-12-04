@@ -16,7 +16,12 @@ from app.modules.knowledge.permissions import (
     formal_document_condition,
     readable_documents,
 )
-from app.modules.knowledge.review_extraction import Fact, correction_value, recalculated
+from app.modules.knowledge.review_extraction import (
+    CONFLICTING_VALUES,
+    Fact,
+    correction_value,
+    recalculated,
+)
 from app.modules.knowledge.review_models import (
     CalibrationLog,
     FormalEvidence,
@@ -57,6 +62,8 @@ def item_view(item: ReviewFact, document: Document, *, can_review: bool) -> dict
         "filename": document.filename,
         "revision": item.revision,
         "can_review": can_review,
+        "requires_source": not value.get("evidence")
+        or (value["reason"] == CONFLICTING_VALUES and not value.get("dependencies")),
         "kind": "PENDING" if value["status"] == "PENDING" else "SAMPLE",
     }
 
@@ -243,6 +250,13 @@ def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, resc
 
 def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     update: dict[str, Any] = {}
+    if (
+        decision.action != "KEEP_PENDING"
+        and current.reason == CONFLICTING_VALUES
+        and not current.dependencies
+        and decision.source is None
+    ):
+        raise ValueError("请框选与核准值对应的原文")
     if decision.source is not None and decision.action == "CORRECT":
         if not decision.source.text.strip():
             raise ValueError("请填写框选区域的原文")
@@ -284,6 +298,8 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
         raise ValueError("待核字段请先填写核准值")
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
+    if current.reason == CONFLICTING_VALUES and "evidence" in update:
+        update["context"] = [*current.context, *current.evidence]
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 

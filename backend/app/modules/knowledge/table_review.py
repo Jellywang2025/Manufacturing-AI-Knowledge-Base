@@ -124,7 +124,18 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
             if groups:
                 group = groups[-1]
                 prior = group.parts[-1]
-                previous_section = last_section_before(headings[prior.page_no], prior.table.bbox[1])
+                previous_section = next(
+                    (
+                        heading
+                        for entry in reversed(group.parts)
+                        if (
+                            heading := last_section_before(
+                                headings[entry.page_no], entry.table.bbox[1]
+                            )
+                        )
+                    ),
+                    None,
+                )
                 if (
                     prior.page_no + 1 == page.page_no
                     and not annex_begins_after(headings[prior.page_no], prior.table.bbox[3])

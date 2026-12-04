@@ -312,6 +312,7 @@ def electronic_continuation(
     lines: list[SourceLine],
     previous: TableStructure,
     previous_lines: Sequence[SourceLine] = (),
+    inherited_section: str | None = None,
 ) -> TableStructure | None:
     if annex_begins_after(previous_lines, previous.bbox[3]):
         return None
@@ -336,7 +337,7 @@ def electronic_continuation(
     rows: list[list[str]] = []
     cells: list[TableCell] = []
     last_bottom = 0.0
-    previous_section = last_section_before(previous_lines, previous.bbox[1])
+    previous_section = last_section_before(previous_lines, previous.bbox[1]) or inherited_section
     for row in grouped_rows(lines):
         if any(is_section_boundary(line.text, previous_section) for line in row):
             break
@@ -507,9 +508,18 @@ def recognize(
                 )
             )
     pages.sort(key=lambda page: page.page_no)
+    inherited_section = None
     for prior, page in pairwise(pages):
         if page.source == "ELECTRONIC" and prior.tables and not page.tables:
-            continuation = electronic_continuation(page.lines, prior.tables[-1], prior.lines)
+            previous_table = prior.tables[-1]
+            continuation = electronic_continuation(
+                page.lines, previous_table, prior.lines, inherited_section
+            )
             if continuation:
                 page.tables.append(continuation)
+                inherited_section = (
+                    last_section_before(prior.lines, previous_table.bbox[1]) or inherited_section
+                )
+                continue
+        inherited_section = None
     return pages
