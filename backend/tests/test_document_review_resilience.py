@@ -226,6 +226,10 @@ def test_conflicting_amount_requires_one_confirmed_box_for_formal_evidence(
     assert "contract_total" not in formal(case)
     decision = {"item_id": field["id"], "action": "CORRECT", "value": "180000"}
     assert_status(decide(case, [decision]), 422)
+    assert_status(decide(case, [{"item_id": field["id"], "action": "KEEP_PENDING"}]), 204)
+    field = review_items(case)["contract_total"]
+    assert field["requires_source"] is True
+    assert_status(decide(case, [decision]), 422)
     source = next(anchor for anchor in field["evidence"] if "18万元" in anchor["text"])
     assert_status(decide(case, [{**decision, "source": source}]), 204)
     confirmed = formal(case)["contract_total"]

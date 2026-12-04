@@ -63,7 +63,10 @@ def item_view(item: ReviewFact, document: Document, *, can_review: bool) -> dict
         "revision": item.revision,
         "can_review": can_review,
         "requires_source": not value.get("evidence")
-        or (value["reason"] == CONFLICTING_VALUES and not value.get("dependencies")),
+        or (
+            (value.get("conflicting_evidence") or value["reason"] == CONFLICTING_VALUES)
+            and not value.get("dependencies")
+        ),
         "kind": "PENDING" if value["status"] == "PENDING" else "SAMPLE",
     }
 
@@ -250,9 +253,10 @@ def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, resc
 
 def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     update: dict[str, Any] = {}
+    conflict = current.conflicting_evidence or current.reason == CONFLICTING_VALUES
     if (
         decision.action != "KEEP_PENDING"
-        and current.reason == CONFLICTING_VALUES
+        and conflict
         and not current.dependencies
         and decision.source is None
     ):
@@ -292,14 +296,21 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
 
     if decision.action == "KEEP_PENDING":
         return current.model_copy(
-            update={**update, "value": None, "status": "PENDING", "reason": "人工保留待核对"}
+            update={
+                **update,
+                "value": None,
+                "status": "PENDING",
+                "reason": "人工保留待核对",
+                "conflicting_evidence": conflict,
+            }
         )
     if update.get("value", current.value) is None:
         raise ValueError("待核字段请先填写核准值")
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
-    if current.reason == CONFLICTING_VALUES and "evidence" in update:
+    if conflict and "evidence" in update:
         update["context"] = [*current.context, *current.evidence]
+        update["conflicting_evidence"] = False
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 

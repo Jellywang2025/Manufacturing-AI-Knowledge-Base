@@ -83,6 +83,7 @@ class Fact(BaseModel):
     printed_value: str | None = None
     calculation_source: list[SourceLine] = Field(default_factory=list)
     calculation_conflict: bool = False
+    conflicting_evidence: bool = False
     status: str = "PENDING"
     continuation_confirmed: bool = False
     goods_owner: str | None = None
@@ -549,6 +550,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 reason=CONFLICTING_VALUES,
             )
             conflict.dependencies = dependencies
+            conflict.conflicting_evidence = True
             if dependencies:
                 conflict.calculation_conflict = True
                 conflict.calculation_source = conflict.evidence
