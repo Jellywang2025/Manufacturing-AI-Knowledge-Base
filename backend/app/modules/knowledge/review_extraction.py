@@ -14,7 +14,8 @@ from app.modules.knowledge.review_types import (
     PARAMETER,
     RecognitionPage,
     SourceLine,
-    is_section_heading,
+    is_section_boundary,
+    last_section_before,
 )
 
 CONFIDENCE = 0.98
@@ -44,6 +45,8 @@ SCOPED_GOODS = re.compile(
 QUALIFIED_GOODS = re.compile(
     rf"{GOODS_NOUN_END}\s*(?:[和与及]|并非|并不|不是|不一定|没有义务|无义务|没必要|"
     r"有权不|免于|经|待|通过|原则上|通常|一般|大约|约莫|据称|可能)"
+    r"|(?:调试|质检|检验|检测|测试|审批|确认|验收|核准|签收|安装|装配|完成).{0,12}"
+    r"(?:合格后|通过后|完成后|之后|后(?:其|由|再|才)|时(?:其|由|再|才))"
 )
 HEADER = re.compile(
     r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
@@ -415,10 +418,14 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
             continue
         before, before_hit = prior_row
         after, after_hit = next_row
+        previous_section = last_section_before(left, before.bbox[1])
         if (
             int(after_hit[1]) != int(before_hit[1]) + 1
             or abs(before.bbox[0] - after.bbox[0]) > 0.08
-            or any(is_section_heading(line.text) and line.bbox[1] < after.bbox[1] for line in right)
+            or any(
+                line.bbox[1] < after.bbox[1] and is_section_boundary(line.text, previous_section)
+                for line in right
+            )
         ):
             continue
         previous_item = next(

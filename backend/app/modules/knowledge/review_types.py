@@ -1,4 +1,5 @@
 import re
+from collections.abc import Iterable
 from math import isfinite
 from typing import Annotated, Literal
 from unicodedata import normalize
@@ -9,6 +10,10 @@ from app.modules.system.schemas import Id
 
 PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
 ANNEX_NUMBER = r"(?:[零〇一二三四五六七八九十百千\d]+|(?:[IVXLCDM]{1,6}|[A-Za-z])(?![A-Za-z]))"
+ANNEX_HEADING = re.compile(
+    rf"^\s*(?P<kind>附件|附录|附表)\s*(?P<number>{ANNEX_NUMBER}|\(\s*{ANNEX_NUMBER}\s*\))"
+)
+ANNEX_CONTINUES = re.compile(r"\s*(?:\(\s*(?:续|续表|接上页)\s*\)|(?:续|续表|接上页))\s*$")
 SECTION_HEADING = re.compile(
     r"^\s*(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*[篇编章节条款]"
     r"|[一二三四五六七八九十]+、"
@@ -18,6 +23,18 @@ SECTION_HEADING = re.compile(
 
 def is_section_heading(text: str) -> bool:
     return SECTION_HEADING.match(normalize("NFKC", text)) is not None
+
+
+def is_section_boundary(text: str, previous_section: str | None) -> bool:
+    normalized = normalize("NFKC", text)
+    annex = ANNEX_HEADING.match(normalized)
+    if annex and previous_section and ANNEX_CONTINUES.fullmatch(normalized[annex.end() :]):
+        previous = ANNEX_HEADING.match(normalize("NFKC", previous_section))
+        if previous and annex["kind"] == previous["kind"]:
+            number = annex["number"].strip("() ").strip().upper()
+            if number == previous["number"].strip("() ").strip().upper():
+                return False
+    return is_section_heading(text)
 
 
 def validate_box(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -38,6 +55,15 @@ class SourceLine(SourceAnchor):
     red_ratio: float = Field(default=0, ge=0, le=1)
     crossed_out: bool = False
     manual: bool = False
+
+
+def last_section_before(lines: Iterable[SourceLine], y: float) -> str | None:
+    heading = max(
+        (line for line in lines if line.bbox[1] < y and is_section_heading(line.text)),
+        key=lambda line: line.bbox[1],
+        default=None,
+    )
+    return heading.text if heading else None
 
 
 class TableCell(BaseModel):

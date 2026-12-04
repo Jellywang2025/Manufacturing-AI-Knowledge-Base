@@ -173,6 +173,7 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机不是必须于2031年4月18日交货。",
         "本批电机通过出厂检验后才须于2031年4月18日交货。",
         "本批电机质检合格后乙方应于2031年4月18日交货。",
+        "本批电机调试合格后其配件应于2031年4月18日交货。",
     ],
 )
 def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
@@ -330,6 +331,17 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         tables=electronic_tables(repeated_table_lines),
     )
     assert [table["pages"] for table in document_tables([pages[0], appended], [])] == [[1], [2]]
+    annex_start = pages[0].model_copy(
+        update={"lines": [source(1, "附表一 验收记录", 0.05, 0.05), *first]}
+    )
+    for heading, same_annex in (("附表一（续）", True), ("附表二（续）", False)):
+        annex_lines = [source(2, heading, 0.05, 0.05), *following]
+        detail = pages[1].model_copy(update={"lines": annex_lines})
+        assert bool(extract([annex_start, detail])) is same_annex
+        assert bool(electronic_continuation(annex_lines, table[0], annex_start.lines)) is same_annex
+        assert document_tables([annex_start, detail], extract([annex_start, detail]))[0][
+            "pages"
+        ] == ([1, 2] if same_annex else [1])
 
 
 @pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])

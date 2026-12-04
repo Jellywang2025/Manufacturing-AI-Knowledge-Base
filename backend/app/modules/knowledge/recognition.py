@@ -20,7 +20,8 @@ from app.modules.knowledge.review_types import (
     SourceLine,
     TableCell,
     TableStructure,
-    is_section_heading,
+    is_section_boundary,
+    last_section_before,
 )
 
 DPI = 144
@@ -309,6 +310,7 @@ def grouped_rows(lines: list[SourceLine]) -> list[list[SourceLine]]:
 def electronic_continuation(
     lines: list[SourceLine],
     previous: TableStructure,
+    previous_lines: Iterable[SourceLine] = (),
 ) -> TableStructure | None:
     prior_parameter = next(
         (cell for cell in reversed(previous.cells) if cell.bbox and PARAMETER.match(cell.text)),
@@ -331,8 +333,9 @@ def electronic_continuation(
     rows: list[list[str]] = []
     cells: list[TableCell] = []
     last_bottom = 0.0
+    previous_section = last_section_before(previous_lines, previous.bbox[1])
     for row in grouped_rows(lines):
-        if any(is_section_heading(line.text) for line in row):
+        if any(is_section_boundary(line.text, previous_section) for line in row):
             break
         pairs = [
             (line, min(locations, key=lambda col: abs(locations[col] - line.bbox[0])))
@@ -503,7 +506,7 @@ def recognize(
     pages.sort(key=lambda page: page.page_no)
     for prior, page in pairwise(pages):
         if page.source == "ELECTRONIC" and prior.tables and not page.tables:
-            continuation = electronic_continuation(page.lines, prior.tables[-1])
+            continuation = electronic_continuation(page.lines, prior.tables[-1], prior.lines)
             if continuation:
                 page.tables.append(continuation)
     return pages

@@ -6,7 +6,9 @@ from app.modules.knowledge.review_types import (
     RecognitionPage,
     SourceLine,
     TableStructure,
+    is_section_boundary,
     is_section_heading,
+    last_section_before,
 )
 
 
@@ -112,7 +114,7 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
     groups: list[ContinuedTable] = []
     anchors = [item for item in facts if item.field.startswith("parameter_continuation")]
     headings = {
-        page.page_no: [line.bbox for line in page.lines if is_section_heading(line.text)]
+        page.page_no: [line for line in page.lines if is_section_heading(line.text)]
         for page in pages
     }
     for page in pages:
@@ -121,8 +123,11 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
             if groups:
                 group = groups[-1]
                 prior = group.parts[-1]
+                previous_section = last_section_before(headings[prior.page_no], prior.table.bbox[1])
                 if prior.page_no + 1 == page.page_no and not any(
-                    bounds[1] < table.bbox[1] for bounds in headings[page.page_no]
+                    line.bbox[1] < table.bbox[1]
+                    and is_section_boundary(line.text, previous_section)
+                    for line in headings[page.page_no]
                 ):
                     link = next(
                         (
@@ -134,7 +139,7 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
                         None,
                     )
                     header_continues = same_header(group.parts[0].table, table) and not any(
-                        bounds[1] >= prior.table.bbox[3] for bounds in headings[prior.page_no]
+                        line.bbox[1] >= prior.table.bbox[3] for line in headings[prior.page_no]
                     )
                     if link is not None or header_continues:
                         target_row = (
