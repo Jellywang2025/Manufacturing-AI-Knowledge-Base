@@ -444,6 +444,7 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("after", "5、交货前提：甲方已付清首期款。"),
         ("after", "5、第4项交货须在甲方付清首期款后执行。"),
         ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
+        ("after", "第五条 第4项的交货期限由双方另行约定。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -520,6 +521,7 @@ def test_ac05_adjacent_reference_uses_corresponding_item_number(
     "restrictions",
     [
         ("5、第4项交货", "以甲方付清首期款为条件。"),
+        ("5、第4项交货", "须在甲方付清首期款后执行。"),
         ("5、第4项交货以甲方付清首期款为条件。", "该过滤装置的交货期限另议且备件数量：10台。"),
     ],
 )
@@ -589,6 +591,47 @@ def test_ac05_relative_next_limit_does_not_skip_the_intervening_item(intervening
         lines[:4],
         [],
     )
+
+
+def test_ac05_following_item_refers_forward_to_a_different_obligation() -> None:
+    lines = source_lines(
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        "5、如遇不可抗力，下款期限顺延三十日。",
+        "6、叉车应交货。",
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[:4],
+        [],
+    )
+
+
+def test_ac05_restriction_keeps_an_independent_quantity_box_available() -> None:
+    lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT)
+    top = lines[-1].bbox[1] + 0.025
+    restriction = SourceLine(
+        page_no=2,
+        text="5、第4项交货以甲方付清首期款为条件。另，叉车规格如下：",
+        bbox=(0.1, top, 0.49, top + 0.018),
+        confidence=0.999,
+    )
+    quantity = SourceLine(
+        page_no=2,
+        text="叉车数量：10台。",
+        bbox=(0.5, top, 0.84, top + 0.018),
+        confidence=0.999,
+    )
+    deadline, count = extract(
+        [RecognitionPage(page_no=2, source="ELECTRONIC", lines=[*lines, restriction, quantity])]
+    )
+    assert (deadline.value, deadline.status, deadline.evidence) == (None, "PENDING", lines)
+    assert deadline.context == [restriction]
+    assert (count.value, count.status, count.evidence) == ("10", "READY", [quantity])
 
 
 @pytest.mark.parametrize(

@@ -134,11 +134,14 @@ DIRECT_DELIVERY_LIMIT = (
     rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:向{BUYER})?(?:{DELIVERY.pattern})"
 )
 DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
+DELIVERY_ARTICLE_PREFIX = re.compile(r"^第[\d零一二三四五六七八九十百]{1,5}条\s*")
 DELIVERY_ITEM_SUBJECT = re.compile(
     rf"(?:上述|前述)?{DELIVERY_ITEM_REFERENCE.pattern}"
     rf"(?:(?:、|和|与|及){DELIVERY_ITEM_REFERENCE.pattern})*"
 )
 PREVIOUS_ITEM_REFERENCE = re.compile(r"上(?:一)?[条项款]")
+NEXT_ITEM_REFERENCE = re.compile(r"下(?:一)?[条项款]")
+OTHER_ITEM_REFERENCE = re.compile(r"[上下](?:一)?[条项款]")
 DELIVERY_LIMIT_LEAD = re.compile(
     rf"{DELIVERY_ITEM_REFERENCE.pattern}的?(?:{DELIVERY.pattern})(?:日期|时间|期限|义务)?[,，]?"
 )
@@ -544,22 +547,25 @@ def item_number(text: str) -> int | None:
     return digits.index(text) if len(text) == 1 and text in digits else None
 
 
-def limits_scoped_goods(line: CandidateLine, current: CandidateLine, goods: str) -> bool:
+def limits_scoped_goods(
+    line: CandidateLine, current: CandidateLine, goods: str, other_ref: re.Pattern[str]
+) -> bool:
     if not restricts_delivery(line.text):
         return False
     # 按限制所在的分句核对主语，借用另一项的日期并不改变本句约束的货物。
+    text = DELIVERY_ARTICLE_PREFIX.sub("", heading_text(line.text), count=1)
     clauses = [
-        clause.strip()
-        for clause in re.split(r"[,，。;；]", heading_text(line.text))
-        if restricts_delivery(clause)
+        clause.strip() for clause in re.split(r"[,，。;；]", text) if restricts_delivery(clause)
     ]
     return any(
-        limits_delivery_subject(clause, current.text, goods)
-        for clause in (clauses or [heading_text(line.text)])
+        limits_delivery_subject(clause, current.text, goods, other_ref)
+        for clause in (clauses or [text])
     )
 
 
-def limits_delivery_subject(text: str, current: str, goods: str) -> bool:
+def limits_delivery_subject(
+    text: str, current: str, goods: str, other_ref: re.Pattern[str]
+) -> bool:
     item = ITEM_START.match(current)
     subject_ref = DELIVERY_ITEM_SUBJECT.match(text)
     if item and subject_ref:
@@ -576,14 +582,14 @@ def limits_delivery_subject(text: str, current: str, goods: str) -> bool:
             or subject in goods
             or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", text) is not None
         )
-    return True
+    return other_ref.match(text) is None
 
 
 def preceding_clause_limits_delivery(
     line: CandidateLine, current: CandidateLine, section: SourceLine | None, goods: str
 ) -> bool:
     if restricts_delivery(line.text):
-        return limits_scoped_goods(line, current, goods)
+        return limits_scoped_goods(line, current, goods, PREVIOUS_ITEM_REFERENCE)
     if CONDITION_CONTEXT.search(line.text):
         return True
     if line.sources[0] is section:
@@ -594,6 +600,18 @@ def preceding_clause_limits_delivery(
         return False
     # 独立字段的质量只决定该字段是否送核。
     return commercial_fact(line) is None and delivery_fact(line, None) is None
+
+
+def delivery_limit_sources(line: CandidateLine) -> list[SourceLine]:
+    if len(line.sources) == 1:
+        return line.sources
+    # 邻接框可能包含独立的量价字段，只引用组成当前限制的原框。
+    return [
+        source
+        for source in line.sources
+        if restricts_delivery(normalized(source.text))
+        or commercial_fact(CandidateLine(normalized(source.text), [source])) is None
+    ]
 
 
 def delivery_paragraph(
@@ -622,14 +640,16 @@ def delivery_paragraph(
         ):
             independent = delivery_fact(line, None)
             if restriction and (
-                named_delivery_goods(line.text) or DELIVERY_ITEM_REFERENCE.search(line.text)
+                named_delivery_goods(line.text)
+                or DELIVERY_ITEM_REFERENCE.search(line.text)
+                or NEXT_ITEM_REFERENCE.search(line.text)
             ):
                 accumulated = normalized("".join(source.text.strip() for source in sources))
                 current_opening = OBLIGATION_START.match(accumulated)
                 if current_opening:
                     current_scope = DELIVERY_SCOPE.match(accumulated, current_opening.end())
                     if current_scope and not limits_scoped_goods(
-                        line, first, current_scope["goods"].strip()
+                        line, first, current_scope["goods"].strip(), NEXT_ITEM_REFERENCE
                     ):
                         break
             if (
@@ -698,15 +718,15 @@ def delivery_paragraph(
                 prior.sources[0], sources[0]
             ) and preceding_clause_limits_delivery(prior, first, section, goods):
                 reason = "相邻原文包含交货前提，需核对完整条款"
-                context.extend(prior.sources)
+                context.extend(delivery_limit_sources(prior))
         previous = last_clause_source
         following_index = end
         previous_is_other_item = False
         while following_index < len(lines):
             following = lines[following_index]
             following_index += 1
-            if delivery_section_heading(following.text) or not adjacent_clause_lines(
-                previous, following.sources[0]
+            if not adjacent_clause_lines(previous, following.sources[0]) or (
+                delivery_section_heading(following.text) and not restricts_delivery(following.text)
             ):
                 break
             if following_index < len(lines) and DELIVERY_LIMIT_LEAD.fullmatch(
@@ -714,7 +734,7 @@ def delivery_paragraph(
             ):
                 tail = lines[following_index]
                 if (
-                    CONDITION_CONTEXT.search(tail.text)
+                    restricts_delivery(following.text + tail.text)
                     and not ITEM_START.match(tail.text)
                     and adjacent_clause_lines(following.sources[-1], tail.sources[0])
                 ):
@@ -722,11 +742,10 @@ def delivery_paragraph(
                         following.text + tail.text, following.sources + tail.sources
                     )
                     following_index += 1
-            if previous_is_other_item and PREVIOUS_ITEM_REFERENCE.search(following.text):
-                break
-            if limits_scoped_goods(following, first, goods):
+            other_ref = OTHER_ITEM_REFERENCE if previous_is_other_item else NEXT_ITEM_REFERENCE
+            if limits_scoped_goods(following, first, goods, other_ref):
                 reason = reason or "后续条款限制了本段的交货期限，需核对"
-                context.extend(following.sources)
+                context.extend(delivery_limit_sources(following))
                 if ITEM_START.match(following.text):
                     previous_is_other_item = False
             else:
