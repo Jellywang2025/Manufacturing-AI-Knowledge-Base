@@ -17,7 +17,9 @@ def verify() -> None:
     png, _, content_box = render_page(data, PDF, 1, None)
     left, top, width, height = map(float, content_box.split(","))
     with Image.open(BytesIO(png)) as page:
-        ink = page.convert("L").point(lambda value: 255 if value < 128 else 0)
+        ink = page.convert("L").point(
+            [255 if value < 128 else 0 for value in range(256)]
+        )
         for line in lines:
             x1, y1, x2, y2 = line.bbox
             crop = ink.crop(
