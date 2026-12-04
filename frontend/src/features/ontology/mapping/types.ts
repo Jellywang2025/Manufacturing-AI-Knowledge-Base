@@ -61,17 +61,15 @@ const pathJoins = [
   ['merged', 'production_allocations', 'sales_order_no', 'sales_orders', 'sales_order_no'],
 ] as const;
 
-export function markJoinPath(join: Join, bindings: Binding[], explicit = false): Join {
-  if (join.path !== undefined) return join;
+export function standardJoinPath(join: Join, bindings: Binding[]): Exclude<PathCode, 'direct'> | undefined {
   for (const [path, child, foreignKey, parent, primaryKey] of pathJoins) {
     const from = bindings.find((binding) => binding.object === child && binding.kind !== 'detail');
     const to = bindings.find((binding) => binding.object === parent && binding.kind !== 'detail');
     if (from?.source.table_name === join.from_table && from.fields[foreignKey] === join.from_column
       && to?.source.table_name === join.to_table && to.fields[primaryKey] === join.to_column) {
-      return { ...join, path };
+      return path;
     }
   }
-  return explicit ? { ...join, path: null } : join;
 }
 
 export function batchLabel(batch: Batch) {

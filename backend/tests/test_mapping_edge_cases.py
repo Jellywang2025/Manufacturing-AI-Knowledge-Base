@@ -190,6 +190,7 @@ def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
             "from_column": "opportunity_no",
             "to_table": "raw_opportunities",
             "to_column": "opportunity_no",
+            "path": "framework",
         }
     )
     checked = validate(client, auth, draft)
@@ -339,6 +340,57 @@ def test_manual_join_using_the_standard_column_name_is_not_hidden(factories: Fac
     assert checked["valid"], checked["issues"]
     assert "path: null" in checked["yaml"]
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
+def test_explicit_manual_join_keeps_all_rows_when_it_also_matches_a_standard_relation(
+    factories: Factories,
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    contracts_batch = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [
+            ("HT-01", "C-01", "direct", "2026-05-01", 600),
+            ("HT-02", "C-01", "framework", "2026-05-02", 400),
+        ],
+    )
+    contracts["source"].update(batch_id=contracts_batch, sheet_name="contracts")
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    sales_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(sales["fields"].values()),
+        [
+            ("0007", "HT-01", None, "C-01", "P-01", 60, 600, "2026-05-12"),
+            ("0012", "HT-02", "CRM-01", "C-01", "P-01", 40, 400, "2026-05-18"),
+        ],
+    )
+    sales["source"].update(batch_id=sales_batch, sheet_name="sales_orders")
+    edge = {
+        "from_table": "raw_sales_orders",
+        "from_column": "opportunity_no",
+        "to_table": "raw_opportunities",
+        "to_column": "opportunity_no",
+        "path": None,
+    }
+    draft["enabled_paths"].append("framework")
+    draft["joins"].append(edge)
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("raw_sales_orders.opportunity_no" in issue["message"] for issue in checked["issues"])
+    del edge["path"]
+    assert not validate(client, auth, draft)["valid"]
+    edge["path"] = "framework"
+    assert validate(client, auth, draft)["valid"]
 
 
 def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(factories: Factories) -> None:

@@ -177,36 +177,18 @@ def _path_fields(
         fields[obj] += (discriminator,)
 
 
-def _legacy_key(
-    binding: Binding, field: str, column: str, visible_columns: dict[str, set[str]]
-) -> bool:
-    if configured := binding.fields.get(field):
-        return configured == column
-    return column == field and column not in visible_columns.get(binding.source.table_name, set())
-
-
-def _join_paths(
-    join: Join, primary: dict[str, Binding], visible_columns: dict[str, set[str]]
-) -> set[PathCode]:
-    matches: set[PathCode] = set()
-    for path, relations in PATH_RELATIONS.items():
-        for relation in relations:
-            child, parent = primary.get(relation.child), primary.get(relation.parent)
-            if (
-                child is None
-                or parent is None
-                or join.from_table != child.source.table_name
-                or join.to_table != parent.source.table_name
-            ):
-                continue
-            # 显式归属独立于字段改动。旧草稿仅在两端确实使用标准键时识别路径。
-            if join.path == path or (
-                "path" not in join.model_fields_set
-                and _legacy_key(child, relation.foreign_key, join.from_column, visible_columns)
-                and _legacy_key(parent, relation.primary_key, join.to_column, visible_columns)
-            ):
-                matches.add(path)
-    return matches
+def _matches_declared_path(join: Join, primary: dict[str, Binding]) -> bool:
+    assert join.path is not None
+    for relation in PATH_RELATIONS[join.path]:
+        child, parent = primary.get(relation.child), primary.get(relation.parent)
+        if (
+            child
+            and parent
+            and join.from_table == child.source.table_name
+            and join.to_table == parent.source.table_name
+        ):
+            return True
+    return False
 
 
 def _has_relation(
@@ -258,10 +240,9 @@ def _manual_join_checks(
     warehouse: Warehouse,
     sources: list[Resolved],
     joins: set[tuple[str, str, str, str]],
-    modeled: set[tuple[str, str, str, str]],
     issues: Findings,
 ) -> None:
-    for from_table, from_column, to_table, to_column in sorted(joins - modeled):
+    for from_table, from_column, to_table, to_column in sorted(joins):
         left = [
             item.binding.source
             for item in sources
@@ -451,17 +432,20 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)
 
     joins: set[tuple[str, str, str, str]] = set()
+    manual_joins: set[tuple[str, str, str, str]] = set()
     primary = {item.object: item for item in draft.bindings if item.kind != "detail"}
     passive_sources: list[Resolved] = []
     loaded: set[str] = set()
     for join in draft.joins:
         key = _join_key(join)
-        assigned_paths = _join_paths(join, primary, visible_columns)
-        if join.path and not assigned_paths:
-            issues.append(Issue(message="对单键的业务路径与两端对象不符"))
-            continue
-        if assigned_paths and assigned_paths.isdisjoint(paths):
-            continue
+        if join.path is not None:
+            if not _matches_declared_path(join, primary):
+                issues.append(Issue(message="对单键的业务路径与两端对象不符"))
+                continue
+            if join.path not in paths:
+                continue
+        else:
+            manual_joins.add(key)
         for table in (join.from_table, join.to_table):
             if table in loaded:
                 continue
@@ -546,17 +530,18 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             )
         else:
             issues.append(Issue(message=f"请设置{relation.label}的对单键"))
+    allocations: list[WorkAllocation] = []
+    count = 0
     if not issues:
-        _manual_join_checks(
-            warehouse, [*main.values(), *details, *passive_sources], joins, modeled, issues
-        )
-    allocations, count = (
-        ([], 0)
-        if issues
-        else _data_checks(
+        allocations, count = _data_checks(
             warehouse, main, details, paths, draft.path_values, allocation_page, issues
         )
-    )
+        _manual_join_checks(
+            warehouse,
+            [*main.values(), *details, *passive_sources],
+            (joins - modeled) | manual_joins,
+            issues,
+        )
     return Validation(
         valid=not issues,
         coverage=Coverage(mapped=mapped, required=required),

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Button, Field } from '../../../components/ui';
-import { batchLabel, bindingLabels, fileBatches, joinId, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
+import { batchLabel, bindingLabels, fileBatches, joinId, standardJoinPath, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
 
 export function BindingEditor({ object, binding, siblings, source, sources, addingDetail, editable,
   singlePathLabel, declared, onDeclaration, onBind, onChoose, onDetail, onCancelDetail, onSource,
@@ -82,7 +82,8 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
   </section>;
 }
 
-const blankJoin: Join = { from_table: '', from_column: '', to_table: '', to_column: '' };
+const blankJoin: Join = { from_table: '', from_column: '', to_table: '', to_column: '', path: null };
+const joinPathLabels = { framework: '框架合同', make_to_order: '按单生产', merged: '合并生产' };
 
 export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
   draft: Draft; sources: Source[]; editable: boolean;
@@ -93,6 +94,7 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
   const tables = sources.filter((source) =>
     draft.bindings.some((binding) => binding.source.table_name === source.table_name));
   const canSubmit = Boolean(form.from_table && form.from_column && form.to_table && form.to_column);
+  const sourcePath = form.path ?? standardJoinPath(form, draft.bindings);
 
   return <section className="mapping-editor" aria-label="对单键设置">
     <h2>对单键</h2>
@@ -111,20 +113,27 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
         return <div className="mapping-join-side" key={side}>
           <Field label={`${label}表`}>
             <select value={form[tableKey]} onChange={(event) =>
-              setForm({ ...form, [tableKey]: event.target.value, [columnKey]: '', path: undefined })} required>
+              setForm({ ...form, [tableKey]: event.target.value, [columnKey]: '', path: null })} required>
               <option value="">选择表</option>
               {tables.map((item) => <option key={item.table_name}>{item.table_name}</option>)}
             </select>
           </Field>
           <Field label={`${label}列`}>
             <select disabled={!table} value={form[columnKey]} onChange={(event) =>
-              setForm({ ...form, [columnKey]: event.target.value, path: undefined })} required>
+              setForm({ ...form, [columnKey]: event.target.value, path: null })} required>
               <option value="">选择列</option>
               {table?.columns.map((column) => <option key={column}>{column}</option>)}
             </select>
           </Field>
         </div>;
       })}
+      {sourcePath && <Field label="适用路径">
+        <select value={form.path ?? ''} onChange={(event) =>
+          setForm({ ...form, path: event.target.value ? sourcePath : null })}>
+          <option value="">所有记录</option>
+          <option value={sourcePath}>仅{joinPathLabels[sourcePath]}</option>
+        </select>
+      </Field>}
       <Button type="submit" disabled={!canSubmit}>{editing ? '保存对单键' : '添加对单键'}</Button>
       {editing && <Button onClick={() => { setEditing(''); setForm(blankJoin); }}>取消</Button>}
     </form>}
