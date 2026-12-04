@@ -1,3 +1,4 @@
+from asyncio import Lock
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 
@@ -6,7 +7,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import StaticPool
 from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
@@ -25,8 +28,24 @@ from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIO
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
+from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
+from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+
+
+class SerializeMemorySQLite:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.lock = Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            # 共享单个内存连接的请求须等待上一请求完成提交或回滚以及会话关闭。
+            async with self.lock:
+                await self.app(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
 
 
 def create_app(
@@ -49,6 +68,7 @@ def create_app(
         | QUALITY_PERMISSIONS
         | KNOWLEDGE_PERMISSIONS
         | MAPPING_PERMISSIONS
+        | RULING_PERMISSIONS
     )
 
     def prepare_database() -> None:
@@ -65,6 +85,8 @@ def create_app(
             await run_in_threadpool(engine.dispose)
 
     app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
+    if engine.dialect.name == "sqlite" and isinstance(engine.pool, StaticPool):
+        app.add_middleware(SerializeMemorySQLite)
     app.state.settings = settings
     app.state.session_factory = factory
     app.state.credential_cipher = cipher
@@ -93,6 +115,7 @@ def create_app(
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(knowledge_router, prefix="/api/v1")
     app.include_router(mapping_router, prefix="/api/v1")
+    app.include_router(ruling_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
 

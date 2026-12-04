@@ -10,6 +10,8 @@ import { QualityAndGap } from '../features/ingestion/quality-and-gap/QualityAndG
 import { Library } from '../features/knowledge/library/Library';
 import { MappingPage } from '../features/ontology/mapping/MappingPage';
 import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
+import { RulingPage } from '../features/ontology/rulings/RulingPage';
+import { canReadRulings } from '../features/ontology/rulings/types';
 import { Organization } from '../features/system/Organization';
 import { SystemSettings } from '../features/system/SystemSettings';
 import type { Profile, Workspace } from '../features/system/types';
@@ -97,6 +99,9 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
       <Route path={paths.dataMapping} element={canReadMapping(user)
         ? <MappingPage key={workspaceId} api={scopedApi} hasWorkspace={workspaceId !== null}
           canEdit={user.is_fde_admin || user.permissions.includes(activatePermission)} />
+        : <Navigate to={target} replace />} />
+      <Route path={paths.dataMetrics} element={canReadRulings(user)
+        ? <RulingPage key={workspaceId} api={scopedApi} profile={user} hasWorkspace={workspaceId !== null} />
         : <Navigate to={target} replace />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
