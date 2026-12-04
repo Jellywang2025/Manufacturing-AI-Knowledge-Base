@@ -220,6 +220,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
         "乙方已于2031年4月19日到货。",
         "实际到货日期为2031年4月19日，是否可以付款？",
         "实际到货日期为2031年4月19日，付款已取消。",
+        "实际到货日期为2031年4月19日　　付款已取消。",
         "实际到货日期为2031年4月19日    是否可以付款？",
     ],
 )
@@ -303,6 +304,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "实际到货日期为2031年4月19日或4月20日。",
         "实际到货日期为2031年4月19日，或2031年4月20日。",
         "实际到货日期为2031年4月19日，付款日期为2031年4月20日；上述两个日期均待双方确认。",
+        "实际到货日期为2031年4月19日，实际到货日期已作废。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
@@ -477,14 +479,19 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         assert field not in result
 
 
-@pytest.mark.parametrize("confidence", [0.999, 0.95])
+@pytest.mark.parametrize("confidence, day", [(0.999, "18"), (0.95, "18"), (0.999, "?")])
 def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
-    review_case: ReviewCase, confidence: float
+    review_case: ReviewCase, confidence: float, day: str
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    due = "乙方应于2031年4月18日交货。"
+    if day == "?":
+        recognize(case)
+        existing = review_items(case)["delivery_date"]
+        assert_status(decide(case, [{"item_id": existing["id"], "action": "KEEP_PENDING"}]), 204)
+    due = f"乙方应于2031年4月{day}日交货。"
+    transcript = "乙方应于2031年4月18日交货。"
     preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
     value = {**line(due, 30, 352, confidence=confidence), "bbox": [0.05, 0.44, 0.70, 0.47]}
 
@@ -502,10 +509,10 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
 
     class RereadOmitsCondition:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
-            return [value]
+            return [{**value, "text": transcript}]
 
     app.state.ocr_provider = RereadOmitsCondition()
-    source = {"page_no": 2, "bbox": value["bbox"], "text": due}
+    source = {"page_no": 2, "bbox": value["bbox"], "text": transcript}
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
     assert_status(decide(case, [change]), 422)
     assert "delivery_date" not in formal(case)
@@ -766,6 +773,7 @@ def test_deadline_reread_can_recover_a_date_missing_from_the_known_line(
         ("付款日期为2031年4月20日。", (0.36, 0.832, 0.49, 0.848)),
         ("实际到货日期待定。", (0.10, 0.82, 0.51, 0.86)),
         ("实际到货日期作废。", (0.10, 0.82, 0.51, 0.86)),
+        ("实际到货日期作废。", (0.10, 0.82, 0.30, 0.86)),
     ],
 )
 def test_a_saved_date_cannot_override_a_contradictory_current_recognition(

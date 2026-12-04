@@ -24,6 +24,7 @@ from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
     DATE,
     DATE_FIELDS,
+    LABELS,
     NUMBER,
     OTHER_DATE,
     CandidateLine,
@@ -504,10 +505,12 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if re.search(r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
-    label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际|实付|付款|支付|签订|签署|验收|结算|发票)"
+    arrival_label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际)"
+    label = rf"(?:{arrival_label}|实付|付款|支付|签订|签署|验收|结算|发票)"
     boundary = (
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
         r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
+        rf"|(?:付款|支付|验收|结算)(?:已经|已)?(?:{DATE_VOID.pattern})"
         r"|(?:(?:甲|乙|供|需|买|卖|收货|供货|承运)\s*方)?(?:已(?:经)?|实际)(?:于|在))"
     )
     before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
@@ -520,7 +523,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
         parts[1] in {"?", "？"}
         or re.match(
             r"\s*(?:但|惟|然而)?\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
-            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern})|{DATE_VOID.pattern})",
+            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern})"
+            rf"|(?:{arrival_label}(?:日期|时间)?\s*(?:已经|已)?)?(?:{DATE_VOID.pattern}))",
             parts[2],
         )
     ):
@@ -539,9 +543,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
         clause,
     ):
         return False
-    if re.search(
-        r"(?:实际(?:到货|送达)|(?:到货|送达)实际)(?:日期|时间)?(?:为|是|:|于|在)?$", before
-    ):
+    if re.search(rf"{arrival_label}(?:日期|时间)?(?:为|是|:|于|在)?$", before):
         return True
     arrived = re.match(r"(?P<done>已(?:经)?实际|已(?:经)?|实际)?(?:到货|送达)(?!率)", after)
     return arrived is not None and (
@@ -604,9 +606,15 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     ):
         return False
     left, _, right, _ = selection.bbox
-    classification_page = page.model_copy(
-        update={"lines": [date_classification_line(line) for line in page.lines]}
-    )
+    classification = []
+    for line in page.lines:
+        # 即使 OCR 漏读个别数字，仍须从相邻行判断是否存在交货前提。
+        text = DATE_SPAN.sub(
+            lambda token: token[0] if token["year"] and observed_date(token) else "2000年1月2日",
+            normalized(line.text),
+        )
+        classification.append(date_classification_line(line).model_copy(update={"text": text}))
+    classification_page = page.model_copy(update={"lines": classification})
     return any(
         item.field == field
         and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
@@ -687,9 +695,9 @@ def saved_date_source(
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
-        if (DATE_UNCERTAIN.search(text) or DATE_VOID.search(text)) and 2 * (
-            min(x2, right) - max(x1, left)
-        ) > min(x2 - x1, right - left):
+        overlaps = 2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left)
+        adjacent_label = 0 <= x1 - right <= 0.04 and LABELS[current.field] in text
+        if (DATE_UNCERTAIN.search(text) or DATE_VOID.search(text)) and (overlaps or adjacent_label):
             return []
         for token in DATE_SPAN.finditer(text):
             span = date_x_span(line, text, *token.span())
