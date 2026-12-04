@@ -1,0 +1,118 @@
+import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { errorMessage, type Api } from '../../../lib/api';
+import { useMutation, useResource } from '../../../lib/use-resource';
+import { EditAccessForm } from './AccessForm';
+import {
+  accessNames, documentPath, libraryPath, scopeNames, statusNames,
+  type Access, type LibraryDocument, type LibraryTransfer, type PermissionLog, type Scope,
+} from './api';
+
+function Preview({ item, transfer }: { item: LibraryDocument; transfer: LibraryTransfer }) {
+  const [page, setPage] = useState(1);
+  const [retry, setRetry] = useState(0);
+  const [state, setState] = useState<{ page: number; retry: number; url?: string; pages?: number; error?: string }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let url: string | undefined;
+    transfer.preview(item.id, page, controller.signal).then(
+      (preview) => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(preview.blob);
+        setState({ page, retry, url, pages: preview.pages });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) setState({ page, retry, error: errorMessage(error) });
+      },
+    );
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [item.id, page, retry, transfer]);
+  const displayed = state?.page === page && state.retry === retry ? state : undefined;
+  return <div className="library-preview">
+    {displayed?.error && <div><Feedback error={displayed.error} />
+      <Button onClick={() => setRetry((value) => value + 1)}>重新加载</Button></div>}
+    {!displayed && <p role="status" className="muted">正在加载第 {page} 页…</p>}
+    {displayed?.url && <img src={displayed.url} alt={`${item.filename}，第 ${page} 页`}
+      draggable={false} />}
+    {!!state?.pages && state.pages > 1 && <div className="library-pagination">
+      <Button onClick={() => setPage(page - 1)} disabled={page <= 1 || !displayed}>上一页</Button>
+      <span>第 {page} / {state.pages} 页</span>
+      <Button onClick={() => setPage(page + 1)} disabled={page >= state.pages || !displayed}>下一页</Button>
+    </div>}
+  </div>;
+}
+
+function logChange(log: PermissionLog) {
+  switch (log.field) {
+    case 'access':
+      return [log.subject_name ?? '人员', accessNames[log.old_access as Access], accessNames[log.new_access as Access]];
+    case 'scope':
+      return ['授权范围', scopeNames[log.old_access as Scope], scopeNames[log.new_access as Scope]];
+    case 'download':
+      return ['下载原件', log.old_access === 'ALLOW' ? '允许' : '禁止', log.new_access === 'ALLOW' ? '允许' : '禁止'];
+  }
+}
+
+function Logs({ api, id, revision }: { api: Api; id: number; revision: number }) {
+  const resource = useResource<PermissionLog[]>(api, `${documentPath(id)}/permission-logs`, revision);
+  return <section className="library-logs" aria-label="权限日志">
+    <h3>权限日志</h3>
+    <ResourceState state={resource}>{(logs) => logs.length ? <ol>
+      {logs.map((log) => {
+        const [label, before, after] = logChange(log);
+        return <li key={log.id}>
+          <p>{log.actor_name}将「{label}」由{before}调整为{after}</p>
+          <time dateTime={log.created_at}>{new Date(log.created_at).toLocaleString('zh-CN', { hour12: false })}</time>
+        </li>;
+      })}
+    </ol> : <p className="muted">暂无权限变更。</p>}</ResourceState>
+  </section>;
+}
+
+export function DocumentDetail({ api, item, transfer, revision, onChanged }: {
+  api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; onChanged: () => void;
+}) {
+  const [showPreview, setShowPreview] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const currentDownload = useRef<AbortController | null>(null);
+  const mutation = useMutation();
+  useEffect(() => () => currentDownload.current?.abort(), []);
+
+  function download() {
+    const controller = new AbortController();
+    currentDownload.current = controller;
+    void mutation.run(() => transfer.download(item, controller.signal), '原件已保存');
+  }
+
+  return <>
+    <div className="library-detail-heading">
+      <h2>{item.filename}</h2>
+      <Link to={libraryPath} className="text-button" aria-label="关闭资料详情">关闭</Link>
+    </div>
+    {(item.can_read || item.can_manage) && <dl className="library-document-meta">
+      <div><dt>文件版本</dt><dd>{item.version ?? '版本不明'}</dd></div>
+      <div><dt>有效状态</dt><dd>{item.status ? statusNames[item.status] : '状态不明'}</dd></div>
+    </dl>}
+    {item.excluded_from_formal_qa && <p className="library-warning">未作为正式问答依据</p>}
+    {!item.can_read && <p className="muted">{item.can_manage ? '当前账号无正文阅读权限。' : '仅能看到文件名'}</p>}
+    {item.can_read && item.allow_download === false && <p className="muted">仅在线带水印预览</p>}
+    {(item.can_read || item.can_manage) && <div className="library-actions">
+      {item.can_read && <Button variant="primary" onClick={() => setShowPreview(!showPreview)}>
+        {showPreview ? '关闭预览' : '在线预览'}
+      </Button>}
+      {item.can_download && <Button onClick={download} disabled={mutation.pending}>下载原件</Button>}
+      {item.can_manage && item.space_id != null && <Button onClick={() => setEditing(true)}>编辑授权</Button>}
+      <Button onClick={() => setShowLogs(!showLogs)} aria-expanded={showLogs}>权限日志</Button>
+    </div>}
+    <Feedback {...mutation.result} />
+    {item.can_read && showPreview && <Preview item={item} transfer={transfer} />}
+    {(item.can_read || item.can_manage) && showLogs && <Logs api={api} id={item.id} revision={revision} />}
+    {editing && item.can_manage && <EditAccessForm api={api} item={item} onClose={() => setEditing(false)}
+      onSaved={() => { setEditing(false); onChanged(); }} />}
+  </>;
+}

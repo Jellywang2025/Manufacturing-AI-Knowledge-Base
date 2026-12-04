@@ -7,7 +7,7 @@ export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
-  dataMetrics: '/data/metrics', mcpServices: '/services/mcp',
+  dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
 };
 
 const navigation: NavigationGroup[] = [
@@ -18,7 +18,7 @@ const navigation: NavigationGroup[] = [
   ] },
   { title: '文档知识', icon: BookOpen, links: [
     { to: '/knowledge/chat', label: '知识空间问答', empty: '在有权访问的知识空间中查阅依据并提问。' },
-    { to: '/knowledge/library', label: '企业资料库', empty: '在所属知识空间内查阅已授权的企业资料。' },
+    { to: paths.library, label: '企业资料库' },
   ] },
   { title: '数据与本体', icon: Database, links: [
     { to: paths.sources, label: '数据源与落仓' },
