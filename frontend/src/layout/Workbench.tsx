@@ -2,6 +2,7 @@ import { LogOut, Search, Shield } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link, NavLink, Outlet } from 'react-router-dom';
 import { Brand, Button, Field, Modal } from '../components/ui';
+import { canReadMapping } from '../features/ontology/mapping/types';
 import type { Profile, Workspace } from '../features/system/types';
 import { visibleNavigation } from './navigation';
 
@@ -11,7 +12,7 @@ export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLog
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const groups = visibleNavigation(profile.is_fde_admin);
+  const groups = visibleNavigation(profile.is_fde_admin, canReadMapping(profile));
   const matches = groups.flatMap((group) => group.links).filter((link) =>
     link.label.toLowerCase().includes(keyword.trim().toLowerCase()));
 

@@ -1,0 +1,363 @@
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import yaml
+
+from app.modules.ingestion.quality_values import text_value
+from app.modules.ontology.mapping_allocations import (
+    classifications,
+    preview_allocations,
+    production_rows,
+    source_values,
+)
+from app.modules.ontology.mapping_schemas import (
+    Binding,
+    Coverage,
+    Draft,
+    Issue,
+    Join,
+    PathCode,
+    Validation,
+    WorkAllocation,
+)
+from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.mapping_templates import BASE_FIELDS, OBJECTS
+
+CONTRACT_PATHS: set[PathCode] = {"direct", "framework"}
+PRODUCTION_PATHS: set[PathCode] = {"make_to_order", "merged"}
+
+
+class Relation(NamedTuple):
+    child: str
+    foreign_key: str
+    parent: str
+    primary_key: str
+    label: str
+
+
+ORDER_CONTRACT = Relation("sales_orders", "contract_no", "contracts", "contract_no", "订单与合同")
+ORDER_OPPORTUNITY = Relation(
+    "sales_orders", "opportunity_no", "opportunities", "opportunity_no", "框架订单与商机"
+)
+WORK_ORDER = Relation(
+    "work_orders", "sales_order_no", "sales_orders", "sales_order_no", "按单生产工单与销售订单"
+)
+ALLOCATION_WORK = Relation(
+    "production_allocations", "work_order_no", "work_orders", "work_order_no", "分配记录与工单"
+)
+ALLOCATION_SALE = Relation(
+    "production_allocations", "sales_order_no", "sales_orders", "sales_order_no", "分配记录与订单"
+)
+
+
+class Findings(list[Issue]):
+    def append(self, issue: Issue) -> None:
+        if len(self) < 100:
+            super().append(issue)
+        elif len(self) == 100:
+            super().append(Issue(message="仍有更多问题，请修正上述记录后重新校验"))
+
+
+@dataclass
+class Resolved:
+    binding: Binding
+    columns: set[str]
+
+    def column(self, key: str) -> str | None:
+        value = self.binding.fields.get(key)
+        return value if value in self.columns else None
+
+
+def _requirements(paths: set[PathCode]) -> tuple[dict[str, tuple[str, ...]], list[Relation]]:
+    fields = BASE_FIELDS.copy()
+    relations = [ORDER_CONTRACT]
+    if "framework" in paths:
+        fields["opportunities"] = ("opportunity_no",)
+        fields["sales_orders"] += ("opportunity_no",)
+        relations.append(ORDER_OPPORTUNITY)
+    if "make_to_order" in paths:
+        fields["work_orders"] += ("sales_order_no",)
+        relations.append(WORK_ORDER)
+    if "merged" in paths:
+        fields["production_allocations"] = ("work_order_no", "sales_order_no", "allocated_quantity")
+        relations.extend((ALLOCATION_WORK, ALLOCATION_SALE))
+    if CONTRACT_PATHS <= paths:
+        fields["contracts"] += ("contract_type",)
+    if PRODUCTION_PATHS <= paths:
+        fields["work_orders"] += ("production_mode",)
+    return fields, relations
+
+
+def _binding_sources(
+    warehouse: Warehouse,
+    bindings: list[Binding],
+    paths: set[PathCode],
+    issues: Findings,
+) -> tuple[dict[str, Resolved], list[Resolved], set[str]]:
+    main: dict[str, Resolved] = {}
+    details: list[Resolved] = []
+    inactive: set[str] = set()
+    seen_sources: set[tuple[str, str, int | None]] = set()
+    for binding in bindings:
+        obj = OBJECTS.get(binding.object)
+        table = binding.source.table_name
+        if not obj:
+            issues.append(Issue(message=f"业务对象 {binding.object} 不存在"))
+            continue
+        if obj.kind == "bridge" and "merged" not in paths:
+            inactive.add(table)
+            continue
+        if binding.kind != obj.kind and not (binding.kind == "detail" and obj.supports_detail):
+            issues.append(Issue(message=f"{obj.name}不支持此表关系"))
+            continue
+        key = (obj.code, table, binding.source.batch_id)
+        if key in seen_sources or (binding.kind != "detail" and obj.code in main):
+            issues.append(Issue(message=f"{obj.name}重复绑定了 {table} 或存在多个主来源"))
+            continue
+        seen_sources.add(key)
+        try:
+            columns = warehouse.columns(binding.source)
+        except ValueError as error:
+            issues.append(Issue(message=f"{obj.name}的 {table} 无法使用，{error}"))
+            columns = set()
+        if columns:
+            for column in sorted(set(binding.fields.values()) - columns):
+                issues.append(Issue(message=f"{obj.name}的 {table} 中找不到列 {column}"))
+        resolved = Resolved(binding, columns)
+        if binding.kind == "detail":
+            details.append(resolved)
+        else:
+            main[obj.code] = resolved
+    return main, details, inactive
+
+
+def _join_key(join: Join) -> tuple[str, str, str, str]:
+    return join.from_table, join.from_column, join.to_table, join.to_column
+
+
+def _has_relation(
+    child: Resolved | None,
+    key: str,
+    parent: Resolved | None,
+    identity: str,
+    joins: set[tuple[str, str, str, str]],
+) -> bool:
+    if child is None or parent is None:
+        return False
+    from_column, to_column = child.column(key), parent.column(identity)
+    return bool(
+        from_column
+        and to_column
+        and (
+            child.binding.source.table_name,
+            from_column,
+            parent.binding.source.table_name,
+            to_column,
+        )
+        in joins
+    )
+
+
+def _check_reference(
+    values: list[str], keys: set[str], duplicates: set[str], label: str, issues: Findings
+) -> None:
+    missing = sum(not value or value not in keys for value in values)
+    ambiguous = sum(value in duplicates for value in values)
+    if missing:
+        issues.append(Issue(message=f"{label}有 {missing} 行对单键为空或找不到对应记录"))
+    if ambiguous:
+        issues.append(Issue(message=f"{label}有 {ambiguous} 行匹配到多个记录，请核对主键或批次"))
+
+
+def _key_set(warehouse: Warehouse, binding: Binding, key: str) -> tuple[set[str], set[str]]:
+    keys: set[str] = set()
+    duplicates: set[str] = set()
+    for (value,) in warehouse.rows(binding.source, [binding.fields[key]]):
+        identity = text_value(value)
+        if identity in keys:
+            duplicates.add(identity)
+        keys.add(identity)
+    return keys, duplicates
+
+
+def _check_sales(
+    warehouse: Warehouse,
+    main: dict[str, Resolved],
+    paths: set[PathCode],
+    overrides: dict[PathCode, str],
+    issues: Findings,
+) -> None:
+    sales = main["sales_orders"].binding
+    contracts = main["contracts"].binding
+    contract_types: dict[str, str] = {}
+    duplicate_contracts: set[str] = set()
+    contract_fields = [contracts.fields["contract_no"]]
+    if mode := main["contracts"].column("contract_type"):
+        contract_fields.append(mode)
+    fallback = next(iter(paths & CONTRACT_PATHS), "")
+    types = classifications(CONTRACT_PATHS, overrides)
+    for raw_key, *raw_mode in warehouse.rows(contracts.source, contract_fields):
+        key = text_value(raw_key)
+        if key in contract_types:
+            duplicate_contracts.add(key)
+        contract_types[key] = types.get(text_value(raw_mode[0]), "") if raw_mode else fallback
+
+    sales_fields = [sales.fields["contract_no"]]
+    if "framework" in paths:
+        sales_fields.append(sales.fields["opportunity_no"])
+    joined_contracts: list[str] = []
+    framework_opportunities: list[str] = []
+    unknown_contract = 0
+    for raw_contract, *raw_opportunity in warehouse.rows(sales.source, sales_fields):
+        contract = text_value(raw_contract)
+        if contract in contract_types:
+            kind = contract_types[contract]
+            if not kind:
+                unknown_contract += 1
+            if kind and kind not in paths:
+                continue
+            if kind == "framework" and raw_opportunity:
+                framework_opportunities.append(text_value(raw_opportunity[0]))
+        joined_contracts.append(contract)
+    if unknown_contract:
+        issues.append(
+            Issue(message=f"有 {unknown_contract} 条销售订单的合同类型无法识别，请核对来源值")
+        )
+    _check_reference(
+        joined_contracts, set(contract_types), duplicate_contracts, ORDER_CONTRACT.label, issues
+    )
+    if "framework" in paths:
+        keys, duplicates = _key_set(warehouse, main["opportunities"].binding, "opportunity_no")
+        _check_reference(framework_opportunities, keys, duplicates, ORDER_OPPORTUNITY.label, issues)
+
+
+def _data_checks(
+    warehouse: Warehouse,
+    main: dict[str, Resolved],
+    details: list[Resolved],
+    paths: set[PathCode],
+    overrides: dict[PathCode, str],
+    issues: Findings,
+) -> tuple[list[WorkAllocation], int]:
+    _check_sales(warehouse, main, paths, overrides, issues)
+    sales = main["sales_orders"].binding
+    work = main["work_orders"].binding
+    requested = ("work_order_no", "completed_quantity", "product_code")
+    if "make_to_order" in paths:
+        requested += ("sales_order_no",)
+    works = production_rows(warehouse, work, requested, paths & PRODUCTION_PATHS, overrides, issues)
+    if "make_to_order" in paths:
+        keys, duplicates = _key_set(warehouse, sales, "sales_order_no")
+        direct = [text_value(row[3]) for mode, row in works if mode == "make_to_order"]
+        _check_reference(direct, keys, duplicates, WORK_ORDER.label, issues)
+    for detail in details:
+        obj = OBJECTS[detail.binding.object]
+        identity = obj.fields[0].code
+        keys, duplicates = _key_set(warehouse, main[obj.code].binding, identity)
+        foreign = [
+            text_value(value)
+            for (value,) in warehouse.rows(detail.binding.source, [detail.binding.fields[identity]])
+        ]
+        _check_reference(foreign, keys, duplicates, f"{obj.name}的主从表", issues)
+    if "merged" in paths:
+        return preview_allocations(
+            warehouse, main["production_allocations"].binding, works, sales, issues
+        )
+    return [], 0
+
+
+def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
+    issues = Findings()
+    paths = set(draft.enabled_paths)
+    if len(paths) != len(draft.enabled_paths):
+        issues.append(Issue(message="业务路径重复，请只选择一次"))
+    if not paths & CONTRACT_PATHS or not paths & PRODUCTION_PATHS:
+        issues.append(Issue(message="请至少启用一种合同路径和一种生产路径"))
+    for group in (CONTRACT_PATHS, PRODUCTION_PATHS):
+        first, second = [source_values(path, draft.path_values) for path in group]
+        if "" in (first | second) or first & second:
+            issues.append(Issue(message="同一组业务路径的来源值应非空且互不重复"))
+
+    fields, relations = _requirements(paths)
+    if (
+        CONTRACT_PATHS & paths & draft.path_values.keys()
+        and "contract_type" not in fields["contracts"]
+    ):
+        fields["contracts"] += ("contract_type",)
+    if (
+        PRODUCTION_PATHS & paths & draft.path_values.keys()
+        and "production_mode" not in fields["work_orders"]
+    ):
+        fields["work_orders"] += ("production_mode",)
+    main, details, inactive = _binding_sources(warehouse, draft.bindings, paths, issues)
+    visible_columns: dict[str, set[str]] = defaultdict(set)
+    for resolved in (*main.values(), *details):
+        visible_columns[resolved.binding.source.table_name].update(resolved.columns)
+
+    joins: set[tuple[str, str, str, str]] = set()
+    for join in draft.joins:
+        if (join.from_table in inactive and join.from_table not in visible_columns) or (
+            join.to_table in inactive and join.to_table not in visible_columns
+        ):
+            continue
+        if join.from_column not in visible_columns.get(
+            join.from_table, set()
+        ) or join.to_column not in visible_columns.get(join.to_table, set()):
+            issues.append(
+                Issue(
+                    message=f"对单键 {join.from_table}.{join.from_column} → "
+                    f"{join.to_table}.{join.to_column} 未指向已绑定的落仓列"
+                )
+            )
+            continue
+        joins.add(_join_key(join))
+
+    mapped = 0
+    required = sum(map(len, fields.values())) + len(relations) + len(details)
+    for code, mandatory in fields.items():
+        resolved = main.get(code)
+        missing = [key for key in mandatory if not resolved or not resolved.column(key)]
+        mapped += len(mandatory) - len(missing)
+        if missing:
+            obj = OBJECTS[code]
+            labels = "、".join(field.name for field in obj.fields if field.code in missing)
+            issues.append(Issue(message=f"{obj.name}需要绑定{labels}"))
+    for relation in relations:
+        if _has_relation(
+            main.get(relation.child),
+            relation.foreign_key,
+            main.get(relation.parent),
+            relation.primary_key,
+            joins,
+        ):
+            mapped += 1
+        else:
+            issues.append(Issue(message=f"请设置{relation.label}的对单键"))
+    for detail in details:
+        obj = OBJECTS[detail.binding.object]
+        identity = obj.fields[0].code
+        if _has_relation(detail, identity, main.get(obj.code), identity, joins):
+            mapped += 1
+        else:
+            issues.append(
+                Issue(
+                    message=f"{obj.name}从表 {detail.binding.source.table_name} 需要设置主从对单键"
+                )
+            )
+
+    allocations, count = (
+        ([], 0)
+        if issues
+        else _data_checks(warehouse, main, details, paths, draft.path_values, issues)
+    )
+    return Validation(
+        valid=not issues,
+        coverage=Coverage(mapped=mapped, required=required),
+        issues=issues,
+        allocation_preview=allocations,
+        allocation_count=count,
+        yaml=yaml.safe_dump(
+            draft.model_dump(mode="json", exclude_unset=True), allow_unicode=True, sort_keys=False
+        ),
+    )

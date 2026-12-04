@@ -1,0 +1,179 @@
+from collections import defaultdict
+from decimal import Decimal, localcontext
+
+from app.modules.ingestion.quality_values import decimal_value, text_value
+from app.modules.ontology.mapping_schemas import (
+    Allocation,
+    Binding,
+    Issue,
+    PathCode,
+    WorkAllocation,
+)
+from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.mapping_templates import PATH_LABELS
+
+PREVIEW_LIMIT = 100
+
+
+def quantity(value: object) -> Decimal | None:
+    number = decimal_value(value)
+    if number is None or number < 0:
+        return None
+    scale = number.as_tuple().exponent
+    if not isinstance(scale, int) or scale < -28:
+        return None
+    return number
+
+
+def number_for_display(value: Decimal) -> int | str:
+    # 小数及超出浏览器整数安全范围的值以精确文本返回。
+    if value == value.to_integral_value() and value <= 2**53 - 1:
+        return int(value)
+    return format(value, "f")
+
+
+def source_values(path: PathCode, overrides: dict[PathCode, str]) -> set[str]:
+    if path in overrides:
+        return {overrides[path].strip()}
+    values = {path, PATH_LABELS[path]}
+    if path == "merged":
+        values.add("合产")
+    return values
+
+
+def classifications(paths: set[PathCode], overrides: dict[PathCode, str]) -> dict[str, PathCode]:
+    return {label: path for path in paths for label in source_values(path, overrides)}
+
+
+def production_rows(
+    warehouse: Warehouse,
+    binding: Binding,
+    requested: tuple[str, ...],
+    enabled: set[PathCode],
+    overrides: dict[PathCode, str],
+    issues: list[Issue],
+) -> list[tuple[str, tuple[object, ...]]]:
+    modes = classifications({"make_to_order", "merged"}, overrides)
+    default = next(iter(enabled)) if len(enabled) == 1 else ""
+    columns = [binding.fields[key] for key in requested]
+    mode_column = binding.fields.get("production_mode")
+    if not mode_column:
+        return [(default, row) for row in warehouse.rows(binding.source, columns)]
+    rows: list[tuple[str, tuple[object, ...]]] = []
+    unknown = 0
+    for *values, mode in warehouse.rows(binding.source, [*columns, mode_column]):
+        path = modes.get(text_value(mode))
+        if not path:
+            unknown += 1
+        elif path in enabled:
+            rows.append((path, tuple(values)))
+    if unknown:
+        issues.append(Issue(message=f"生产工单中有 {unknown} 行无法识别生产方式，请核对来源值"))
+    return rows
+
+
+def preview_allocations(
+    warehouse: Warehouse,
+    bridge: Binding,
+    works: list[tuple[str, tuple[object, ...]]],
+    sales: Binding,
+    issues: list[Issue],
+) -> tuple[list[WorkAllocation], int]:
+    """按明确的记录逐笔汇总。超额或不可信工单不生成余额。"""
+    orders: dict[str, str] = {}
+    duplicate_orders: set[str] = set()
+    for raw_order, raw_product in warehouse.rows(
+        sales.source, [sales.fields["sales_order_no"], sales.fields["product_code"]]
+    ):
+        order, product = text_value(raw_order), text_value(raw_product)
+        if order in orders:
+            duplicate_orders.add(order)
+        orders[order] = product
+
+    completed: dict[str, tuple[Decimal, str]] = {}
+    blocked: set[str] = set()
+    seen: set[str] = set()
+    for mode, (raw_work, raw_total, raw_product, *_) in works:
+        work, product = text_value(raw_work), text_value(raw_product)
+        if work in seen:
+            issues.append(Issue(message=f"分配检查发现工单号 {work} 重复，请选定有效批次"))
+            blocked.add(work)
+        seen.add(work)
+        if mode != "merged":
+            continue
+        total = quantity(raw_total)
+        if not work or not product or total is None:
+            issues.append(Issue(message="合产工单缺少有效工单号、产品编码或完工数量，无法核对分配"))
+            blocked.add(work)
+            continue
+        completed[work] = (total, product)
+
+    bridge_columns = [
+        bridge.fields[key] for key in ("work_order_no", "sales_order_no", "allocated_quantity")
+    ]
+    if allocation_id := bridge.fields.get("allocation_no"):
+        bridge_columns.append(allocation_id)
+
+    allocations: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    allocation_keys: dict[str, str] = {}
+    with localcontext() as arithmetic:
+        arithmetic.prec = 80
+        for raw_work, raw_order, raw_quantity, *record in warehouse.rows(
+            bridge.source, bridge_columns
+        ):
+            work, order = text_value(raw_work), text_value(raw_order)
+            amount = quantity(raw_quantity)
+            key = text_value(record[0]) if record else None
+            if key is not None and (not key or key in allocation_keys):
+                issues.append(Issue(message=f"工单 {work or '（空）'} 的分配记录号为空或重复"))
+                blocked.add(work)
+                if key in allocation_keys:
+                    blocked.add(allocation_keys[key])
+                continue
+            if key is not None:
+                allocation_keys[key] = work
+            if (
+                work not in completed
+                or not order
+                or order not in orders
+                or order in duplicate_orders
+                or not orders[order]
+                or completed[work][1] != orders[order]
+                or amount is None
+            ):
+                issues.append(
+                    Issue(
+                        message=f"工单 {work or '（空）'} 的分配记录无法核对"
+                        "工单、销售订单、产品编码或分配数量"
+                    )
+                )
+                blocked.add(work)
+                continue
+            allocations[work][order] += amount
+
+        result: list[WorkAllocation] = []
+        count = 0
+        for work, (total, _) in sorted(completed.items()):
+            if work in blocked:
+                continue
+            assigned = allocations.get(work, {})
+            unallocated = total - sum(assigned.values(), Decimal(0))
+            if unallocated < 0:
+                issues.append(Issue(message=f"工单 {work} 的分配数量超过完工数量"))
+                continue
+            count += 1
+            if len(result) < PREVIEW_LIMIT:
+                result.append(
+                    WorkAllocation(
+                        work_order_no=work,
+                        completed_quantity=number_for_display(total),
+                        allocations=[
+                            Allocation(
+                                sales_order_no=order, allocated_quantity=number_for_display(amount)
+                            )
+                            for order, amount in sorted(assigned.items())
+                        ],
+                        unallocated_quantity=number_for_display(unallocated),
+                    )
+                )
+    return result, count

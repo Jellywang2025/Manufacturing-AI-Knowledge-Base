@@ -23,7 +23,7 @@ const navigation: NavigationGroup[] = [
   { title: '数据与本体', icon: Database, links: [
     { to: paths.sources, label: '数据源与落仓' },
     { to: paths.dataQuality, label: '体检与 Data Gap' },
-    { to: paths.dataMapping, label: '对象与表映射', empty: '按业务对象核对与落仓表的对应关系。' },
+    { to: paths.dataMapping, label: '对象与表映射' },
     { to: paths.dataMetrics, label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
@@ -37,8 +37,9 @@ const navigation: NavigationGroup[] = [
   ] },
 ];
 
-export function visibleNavigation(isAdmin: boolean): NavigationGroup[] {
+export function visibleNavigation(isAdmin: boolean, showMapping = isAdmin): NavigationGroup[] {
   return navigation.filter((group) => !group.adminOnly || isAdmin).map((group) => ({
-    ...group, links: group.links.filter((link) => !link.adminOnly || isAdmin),
+    ...group, links: group.links.filter((link) =>
+      (!link.adminOnly || isAdmin) && (link.to !== paths.dataMapping || showMapping)),
   }));
 }

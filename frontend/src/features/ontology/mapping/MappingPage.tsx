@@ -1,0 +1,317 @@
+import { CheckCircle2, FileCode2, History, Link2, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Button, Feedback, Field } from '../../../components/ui';
+import { errorMessage, type Api } from '../../../lib/api';
+import { useMutation, useResource } from '../../../lib/use-resource';
+import { BindingEditor, JoinEditor } from './MappingEditors';
+import {
+  emptyDraft, endpoints, joinId, type Binding, type Draft, type Join, type PathCode,
+  type Source, type Template, type Validation, type Version, type VersionSummary,
+} from './types';
+import './mapping.css';
+
+const MappingCanvas = lazy(() => import('./MappingCanvas'));
+
+export function MappingPage({ api, hasWorkspace, canEdit }: {
+  api: Api; hasWorkspace: boolean; canEdit: boolean;
+}) {
+  const [retry, setRetry] = useState(0);
+  const templates = useResource<Template>(api, hasWorkspace ? `${endpoints}/templates` : null, retry);
+  const sources = useResource<Source[]>(api, hasWorkspace ? `${endpoints}/sources` : null, retry);
+  const history = useResource<VersionSummary[]>(api, hasWorkspace ? `${endpoints}/versions` : null, retry);
+  const latest = history.value?.[0];
+  const active = useResource<Version>(api, latest ? `${endpoints}/versions/${latest.id}` : null, retry);
+  const error = templates.error ?? sources.error ?? history.error ?? active.error;
+
+  return <div className="page-stack mapping-page">
+    <div className="page-heading"><h1>对象与表映射</h1></div>
+    {!hasWorkspace ? <section className="panel empty-panel">请先选择企业工作空间。</section>
+      : error ? <section className="panel mapping-editor"><Feedback error={error} />
+        <Button onClick={() => setRetry(retry + 1)}>重新加载</Button></section>
+        : templates.value && sources.value && history.value && (!latest || active.value)
+          ? <MappingWorkbench api={api} template={templates.value} sources={sources.value}
+            initial={active.value} history={history.value} canEdit={canEdit} />
+          : <p className="muted" role="status">正在加载映射与落仓来源…</p>}
+  </div>;
+}
+
+function useValidation(api: Api, draft: Draft) {
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{ draft: Draft; revision: number; value?: Validation; error?: string }>();
+  const requested = draft !== emptyDraft || revision > 0;
+  useEffect(() => {
+    if (!requested) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      api<Validation>(`${endpoints}/validate`, { method: 'POST', body: draft, signal: controller.signal }).then(
+        (value) => { if (!controller.signal.aborted) setResult({ draft, revision, value }); },
+        (error: unknown) => {
+          if (!controller.signal.aborted) setResult({ draft, revision, error: errorMessage(error) });
+        },
+      );
+    }, 320);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [api, draft, requested, revision]);
+  const current = result?.draft === draft && result.revision === revision ? result : undefined;
+  return { ...current, pending: requested && !current, check: () => setRevision((value) => value + 1) };
+}
+
+type Drawer = 'yaml' | 'history' | 'validation';
+
+function MappingWorkbench({ api, template, sources, initial, history, canEdit }: {
+  api: Api; template: Template; sources: Source[]; initial?: Version; history: VersionSummary[]; canEdit: boolean;
+}) {
+  const [draft, setDraft] = useState(initial?.draft ?? emptyDraft);
+  const [published, setPublished] = useState(initial?.draft ?? emptyDraft);
+  const [versions, setVersions] = useState(history);
+  const [drawer, setDrawer] = useState<Drawer>();
+  const [mode, setMode] = useState<'binding' | 'join'>('binding');
+  const [object, setObject] = useState('');
+  const [table, setTable] = useState('');
+  const [addingDetail, setAddingDetail] = useState(false);
+  const [versionId, setVersionId] = useState<number>();
+  const record = useResource<Version>(api, drawer === 'history' && versionId ? `${endpoints}/versions/${versionId}` : null);
+  const check = useValidation(api, draft);
+  const save = useMutation();
+  const editable = canEdit && !save.pending;
+  const selected = template.objects.find((item) => item.code === object);
+  const siblings = draft.bindings.filter((item) => item.object === object);
+  const binding = siblings.find((item) => item.source.table_name === table)
+    ?? siblings.find((item) => item.kind !== 'detail');
+  const boundSource = sources.find((item) => item.table_name === binding?.source.table_name);
+  const status = check.pending ? '校验中' : check.error ? '校验暂不可用' : check.value?.valid ? '校验通过'
+    : check.value ? '待修正' : '待校验';
+
+  function chooseObject(code: string) {
+    setObject(code);
+    setAddingDetail(false);
+    setTable(draft.bindings.find((item) => item.object === code && item.kind !== 'detail')?.source.table_name ?? '');
+  }
+
+  function chooseTable(name: string) {
+    setAddingDetail(false);
+    setTable(name);
+  }
+
+  function withBindings(current: Draft, bindings: Binding[]) {
+    const used = new Set(bindings.map((item) => item.source.table_name));
+    return {
+      ...current,
+      bindings,
+      joins: current.joins.filter((join) => used.has(join.from_table) && used.has(join.to_table)),
+    };
+  }
+
+  function bindTable(code: string, name: string) {
+    const item = template.objects.find((entry) => entry.code === code);
+    if (!editable || !item || (item.kind === 'bridge' && !draft.enabled_paths.includes('merged'))) return;
+    setObject(code);
+    chooseTable(name);
+    const kind = addingDetail && code === object && item.supports_detail ? 'detail' : item.kind ?? 'main';
+    setDraft((current) => {
+      if (current.bindings.some((entry) => entry.object === code && entry.source.table_name === name)) return current;
+      return withBindings(current, [
+        ...current.bindings.filter((entry) => kind === 'detail' || entry.object !== code || entry.kind !== kind),
+        { object: code, source: { table_name: name }, kind, fields: {} },
+      ]);
+    });
+  }
+
+  function updateBinding(code: string, name: string, update: (item: Binding) => Binding) {
+    if (!editable) return;
+    setDraft((current) => ({
+      ...current,
+      bindings: current.bindings.map((item) => item.object === code && item.source.table_name === name ? update(item) : item),
+    }));
+  }
+
+  function linkKeys(join: Join, replace?: string) {
+    if (!editable) return;
+    setDraft((current) => ({
+      ...current, joins: [...current.joins.filter((item) => ![replace, joinId(join)].includes(joinId(item))), join],
+    }));
+  }
+
+  function removeJoin(id: string) {
+    if (!editable) return;
+    setDraft((current) => ({ ...current, joins: current.joins.filter((join) => joinId(join) !== id) }));
+  }
+
+  function togglePath(path: PathCode) {
+    setDraft((current) => ({
+      ...current, enabled_paths: current.enabled_paths.includes(path)
+        ? current.enabled_paths.filter((item) => item !== path) : [...current.enabled_paths, path],
+    }));
+  }
+
+  function publish() {
+    void save.run(async () => {
+      const version = await api<Version>(`${endpoints}/versions`, { method: 'POST', body: draft });
+      setVersions((current) => [version, ...current]);
+      setPublished(draft);
+      setVersionId(version.id);
+    }, '映射已保存并生效');
+  }
+
+  return <>
+    <div className="panel mapping-paths">
+      <fieldset>
+        <legend>业务路径</legend>
+        <div className="mapping-actions">{template.paths.map((path) => <label key={path.code}>
+          <input type="checkbox" checked={draft.enabled_paths.includes(path.code)} disabled={!editable}
+            onChange={() => togglePath(path.code)} /><span>{path.name}</span>
+        </label>)}</div>
+      </fieldset>
+      {draft.enabled_paths.length > 0 && <details>
+        <summary>台账路径取值</summary>
+        <div className="mapping-field-grid">{template.paths.filter((path) => draft.enabled_paths.includes(path.code))
+          .map((path) => <Field key={path.code} label={`${path.name}的台账值`}>
+            <input disabled={!editable} maxLength={128} value={draft.path_values?.[path.code] ?? ''}
+              placeholder={path.code} onChange={(event) => {
+                const value = event.target.value;
+                setDraft((current) => {
+                  const pathValues = { ...current.path_values };
+                  if (value) pathValues[path.code] = value;
+                  else delete pathValues[path.code];
+                  return { ...current, path_values: pathValues };
+                });
+              }} />
+          </Field>)}</div>
+      </details>}
+    </div>
+    <section className="panel mapping-surface" aria-label="映射配置">
+      <div className="mapping-toolbar">
+        <div className="mapping-actions" aria-label="画布工具">
+          <Button aria-pressed={mode === 'binding'} onClick={() => setMode('binding')}>表与字段</Button>
+          <Button aria-pressed={mode === 'join'} onClick={() => setMode('join')}><Link2 size={15} aria-hidden="true" />对单键</Button>
+        </div>
+        <div className="mapping-actions">
+          <Button onClick={() => {
+            setVersionId(versions[0]?.id);
+            setDrawer('history');
+          }}><History size={15} aria-hidden="true" />生效记录</Button>
+          <Button onClick={() => setDrawer('yaml')}><FileCode2 size={15} aria-hidden="true" />YAML 预览</Button>
+        </div>
+      </div>
+      {mode === 'binding' && <div className="mapping-column-headings">
+        <h2>业务对象</h2><h2>落仓表 / Excel</h2>
+      </div>}
+      {sources.length ? <Suspense fallback={<p className="mapping-editor" role="status">正在打开画布…</p>}><MappingCanvas
+        objects={template.objects} sources={sources} draft={draft} mode={mode} editable={editable}
+        object={object} table={table} onObject={chooseObject} onTable={chooseTable} onBind={bindTable}
+        onField={(code, name, field, column) => updateBinding(code, name, (item) => ({
+          ...item, fields: { ...item.fields, [field]: column },
+        }))}
+        onJoin={linkKeys} onRemoveJoin={removeJoin}
+      /></Suspense> : <p className="mapping-editor">当前工作空间还没有落仓表。前往<Link to="/data/sources">数据源与落仓</Link>导入台账。</p>}
+      {mode === 'binding' && selected && (selected.kind !== 'bridge' || draft.enabled_paths.includes('merged')) &&
+        <BindingEditor object={selected} binding={binding} siblings={siblings} source={boundSource}
+          sources={sources} addingDetail={addingDetail} editable={editable}
+          onBind={(name) => bindTable(selected.code, name)} onChoose={chooseTable}
+          onDetail={() => { setAddingDetail(true); setTable(''); }}
+          onSource={(batchId) => {
+            if (!binding) return;
+            const batch = (boundSource?.batches ?? boundSource?.excel_sources)?.find((item) => item.batch_id === batchId);
+            updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, source: {
+              table_name: item.source.table_name,
+              ...(batch ? { batch_id: batch.batch_id, ...(batch.sheet_name ? { sheet_name: batch.sheet_name } : {}) } : {}),
+            } }));
+          }}
+          onFields={(fields) => {
+            if (binding) updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, fields }));
+          }}
+          onRemove={() => {
+            setDraft((current) => withBindings(current, current.bindings.filter((item) => item !== binding)));
+            setTable('');
+          }} />}
+      {mode === 'join' && <JoinEditor draft={draft} sources={sources} editable={editable} onSave={linkKeys} onRemove={removeJoin} />}
+      <footer className="mapping-status">
+        <div className="mapping-actions" role="status">
+          <span>覆盖率 <strong>{check.value
+            ? `${check.value.coverage.mapped} / ${check.value.coverage.required}` : '—'}</strong></span>
+          <span className={`mapping-check ${check.value?.valid ? 'mapping-check-ok' : ''}`}>
+            {check.value?.valid && <CheckCircle2 size={15} aria-hidden="true" />}{status}
+          </span>
+          {draft !== published && <span className="muted">有未保存的改动</span>}
+        </div>
+        <div className="mapping-actions">
+          <Button onClick={() => {
+            setDrawer('validation');
+            if (!check.value && !check.pending) check.check();
+          }}>校验详情</Button>
+          {canEdit && <Button variant="primary" disabled={!editable || !check.value?.valid || draft === published}
+            onClick={publish}>{save.pending ? '正在保存…' : '保存并生效'}</Button>}
+        </div>
+      </footer>
+    </section>
+    <Feedback {...save.result} />
+    {drawer && <MappingDrawer mode={drawer} check={check} versions={versions} versionId={versionId}
+      onVersion={setVersionId} record={record} onClose={() => setDrawer(undefined)} />}
+  </>;
+}
+
+function MappingDrawer({ mode, check, versions, versionId, onVersion, record, onClose }: {
+  mode: Drawer; check: ReturnType<typeof useValidation>; versions: VersionSummary[];
+  versionId?: number; onVersion: (id: number) => void; record: { value?: Version; error?: string };
+  onClose: () => void;
+}) {
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => { close.current?.focus(); }, []);
+  const heading = { yaml: 'YAML 预览', history: '生效记录', validation: '校验详情' }[mode];
+  const value = check.value;
+  return <aside className="mapping-sheet" aria-label={heading} onKeyDown={(event) => {
+    if (event.key === 'Escape') onClose();
+  }}>
+    <div className="mapping-toolbar">
+      <h2>{heading}</h2>
+      <Button ref={close} onClick={onClose} aria-label={`关闭${heading}`}><X size={17} aria-hidden="true" /></Button>
+    </div>
+    <div className="mapping-sheet-body">
+      {mode === 'history' && (versions.length ? <>
+        <Field label="选择生效记录"><select value={versionId} onChange={(event) => onVersion(Number(event.target.value))}>
+          {versions.map((version, index) => <option key={version.id} value={version.id}>
+            {new Date(version.created_at).toLocaleString('zh-CN')} · 记录 {version.id}{index === 0 ? ' · 当前生效' : ''}
+          </option>)}
+        </select></Field>
+        <Feedback error={record.error} />
+        {record.value ? <pre tabIndex={0}>{record.value.yaml}</pre>
+          : !record.error && <p role="status" className="muted">正在读取生效记录…</p>}
+      </> : <p className="muted">尚未保存生效记录。</p>)}
+      {mode !== 'history' && <>
+        <Feedback error={check.error} />
+        {check.pending && <p role="status">正在校验落仓表与对单键…</p>}
+        {!check.pending && !value && (!check.error && mode === 'yaml'
+          ? <p className="muted">选择业务路径或绑定落仓表后生成预览。</p>
+          : <Button onClick={check.check}>重新校验</Button>)}
+      </>}
+      {mode === 'yaml' && value && <pre tabIndex={0}>{value.yaml}</pre>}
+      {mode === 'validation' && value && <>
+        {value.issues.length ? <ul className="mapping-issues">
+          {value.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}
+        </ul> : <p className="mapping-check-ok">校验通过</p>}
+        {value.allocation_preview.length > 0 && <AllocationTable value={value} />}
+        <Button onClick={check.check}>重新校验</Button>
+      </>}
+    </div>
+  </aside>;
+}
+
+function AllocationTable({ value }: { value: Validation }) {
+  return <div className="mapping-allocations">
+    <h3>合产分配</h3>
+    {value.allocation_count > value.allocation_preview.length && <p className="muted">
+      显示前 {value.allocation_preview.length} 张工单，共 {value.allocation_count} 张。
+    </p>}
+    <table>
+      <thead><tr><th>工单</th><th>完工数量</th><th>已分配订单</th><th>待分配</th></tr></thead>
+      <tbody>{value.allocation_preview.map((work) => <tr key={work.work_order_no}>
+        <th scope="row">{work.work_order_no}</th><td>{work.completed_quantity}</td>
+        <td>{work.allocations.length ? <ul>{work.allocations.map((allocation) => <li key={allocation.sales_order_no}>
+          {allocation.sales_order_no} · {allocation.allocated_quantity}
+        </li>)}</ul> : '—'}</td>
+        <td><span className={Number(work.unallocated_quantity) > 0 ? 'mapping-pending' : ''}>{work.unallocated_quantity}</span></td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
