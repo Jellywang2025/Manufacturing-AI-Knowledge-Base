@@ -21,6 +21,7 @@ from app.modules.knowledge.permissions import (
     readable_documents,
 )
 from app.modules.knowledge.review_extraction import (
+    CONDITION_CONTEXT,
     CONDITION_LEAD,
     CONFLICTING_VALUES,
     DATE,
@@ -67,6 +68,8 @@ DATE_UNCERTAIN = re.compile(
 DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
 DATE_CLAUSE_SEPARATOR = ",，;；。"
 DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
+DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|\s{{2,}}"
+ARRIVAL_NEGATION = r"(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
 )
@@ -576,7 +579,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
         r"|(?:[吗么]|没有)$|或|不实|不属实|失实"
         r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
-        r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
+        rf"|{ARRIVAL_NEGATION}",
         clause,
     ):
         return False
@@ -623,7 +626,7 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1 or other_status:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            separator = DATE_CLAUSE_BOUNDARY if len(dates) > 1 else r"[;；。]"
+            separator = DATE_COLUMN_BOUNDARY if len(dates) > 1 else r"[;；。]"
             previous = re.split(separator, before)
             if len(previous) > 1 and CONDITION_LEAD.search(previous[-2]):
                 continue
@@ -651,17 +654,30 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     left, _, right, _ = selection.bbox
     for original in page.lines:
         text = normalized(original.text)
-        for missing in MISSING_DELIVERY_DATE.finditer(text):
-            sentence = re.split(r"[;；。]", text[: missing.start()])[-1]
-            if any(
-                CONDITION_LEAD.search(clause.strip()) for clause in re.split(r"[,，]", sentence)
-            ) and covers_field_box(selection, [original], left, right):
-                return True
-        for token in DATE_SPAN.finditer(text):
-            sentence = re.split(r"[;；。]", text[: token.start()])[-1]
-            clauses = re.split(r"[,，]", sentence)
-            if any(CONDITION_LEAD.search(clause.strip()) for clause in clauses[:-1]):
-                span = date_x_span(original, text, *token.span())
+        for segment in re.finditer(r"[^;；。]+", text):
+            sentence = segment[0]
+            for missing in MISSING_DELIVERY_DATE.finditer(sentence):
+                before = re.split(r"[,，]", sentence[: missing.start()])
+                if any(CONDITION_LEAD.search(clause.strip()) for clause in before):
+                    span = date_x_span(original, text, *segment.span())
+                    if span and (
+                        2 * (min(right, span[1]) - max(left, span[0])) > right - left
+                        and covers_field_box(selection, [original], left, right)
+                    ):
+                        return True
+            for token in DATE_SPAN.finditer(sentence):
+                before = re.split(r"[,，]", sentence[: token.start()])
+                after = sentence[token.end() :]
+                next_date = DATE_SPAN.search(after)
+                if next_date is not None:
+                    after = after[: next_date.start()]
+                if not (
+                    any(CONDITION_LEAD.search(clause.strip()) for clause in before[:-1])
+                    or CONDITION_CONTEXT.search(after)
+                ):
+                    continue
+                start, end = (segment.start() + index for index in token.span())
+                span = date_x_span(original, text, start, end)
                 if span and covers_field_box(selection, [original], *span):
                     return True
     lines = page_lines(page)
@@ -723,8 +739,11 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                     re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
                     + re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)[0]
                 )
-                no_arrival = field == "actual_arrival_date" and re.search(
-                    r"(?:未|没(?:有)?|并非)(?:于|在|完成|实际|曾)*\s*(?:到货|送达)", clause
+                compact = re.sub(r"\s+", "", clause)
+                no_arrival = (
+                    field == "actual_arrival_date"
+                    and re.search(ARRIVAL_NEGATION, compact)
+                    and re.search(r"到货|送达", compact)
                 )
                 if date_reference_requires_review(text, token) or no_arrival:
                     span = date_x_span(original, text, *token.span())
@@ -754,13 +773,19 @@ def selected_date_cells(
 
 
 def reread_preserves_date_location(
-    selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
+    field: str, selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
 ) -> bool:
     known = selected_date_cells(selection, original)
     if not known:
         return True
     reread = selected_date_cells(selection, checked)
     if len(known) != 1 or len(reread) != 1:
+        return False
+    _, text, start, end = next(iter(known))
+    # 初读已有日期和上下文时，补读只能补清数值，不能改写已选日期所在条款的归属。
+    if any(char.isalnum() for char in text[:start] + text[end:]) and not date_source(
+        field, selection, original
+    ):
         return False
     x1, y1, x2, y2 = next(iter(known.values()))
     left, top, right, bottom = next(iter(reread.values()))
@@ -916,7 +941,9 @@ def apply_decisions(
                             deferred = True
                         elif (checked := checked_pages.get(selection.page_no)) is not None and (
                             original_page is None
-                            or reread_preserves_date_location(selection, original_page, checked)
+                            or reread_preserves_date_location(
+                                current.field, selection, original_page, checked
+                            )
                         ):
                             machine_lines = date_source(
                                 current.field, selection, checked, expected=updated.value

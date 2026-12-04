@@ -327,7 +327,7 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     recognize(case, force=True)
     arrival = review_items(case)["actual_arrival_date"]
     assert arrival["status"] == "PENDING"
-    if actual_text.startswith("截至"):
+    if actual_text.startswith(("截至", "乙方未 于")):
         # 补读漏掉了原件中已识别出的否定文字。
         actual_text = "乙方已于2031年4月19日到货。"
     assert_status(
@@ -408,6 +408,18 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "约定交货日期：2031年4月18日　　2031年5月7日前供货完毕。",
+            "completion_deadline",
+            "2031-05-07",
+            204,
+        ),
+        (
+            "首批电机调试合格后，乙方应于交货；2031年5月7日前供货完毕。",
+            "completion_deadline",
+            "2031-05-07",
+            204,
+        ),
+        (
             "付款日期为2031年4月20日，约定交货日期：2031年4月18日。",
             "delivery_date",
             "2031-04-18",
@@ -433,6 +445,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
         ),
         (
             "本批电机调试合格后，乙方应于交货；前述付款日期作废。",
+            "delivery_date",
+            "2031-04-18",
+            422,
+        ),
+        (
+            "乙方应于2031年4月18日交货，以质检通过为前提。",
             "delivery_date",
             "2031-04-18",
             422,
@@ -539,6 +557,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     elif status == 422 and (
         "前述交货日期作废" in raw
         or "前述到货日期作废" in raw
+        or "以质检通过为前提" in raw
         or raw.startswith("本批电机调试合格后")
     ):
         raw = "乙方应于2031年4月18日交货。"
@@ -553,6 +572,38 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         assert result[field]["value"] == value
     else:
         assert field not in result
+
+
+def test_a_date_reread_cannot_reassign_the_selected_payment_cell(review_case: ReviewCase) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    supplied = line("约定付款日期为2031年4月20日，实际到货日期为2031年4月19日。", 48, 660)
+    x1, y1, x2, y2 = supplied["bbox"]
+    first_cell = [x1, y1, (x1 + x2) / 2, y2]
+
+    class PaymentAndArrival:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, supplied] if page_no == 2 else lines
+
+    class RereadMislabelsPayment:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            assert page_no == 2
+            return [{**supplied, "bbox": first_cell, "text": "实际到货日期为2031年4月20日。"}]
+
+    app.state.ocr_provider = PaymentAndArrival()
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    app.state.ocr_provider = RereadMislabelsPayment()
+    change = {
+        "item_id": item["id"],
+        "action": "CORRECT",
+        "value": "2031-04-20",
+        "source": {"page_no": 2, "bbox": first_cell, "text": "2031年4月20日"},
+    }
+    assert_status(decide(case, [change]), 422)
+    assert "actual_arrival_date" not in formal(case)
 
 
 @pytest.mark.parametrize(
