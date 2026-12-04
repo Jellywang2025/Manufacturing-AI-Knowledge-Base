@@ -68,7 +68,20 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("kb_calibration_log")
-    op.drop_table("kb_review_fact")
-    op.drop_table("kb_formal_evidence")
-    op.drop_table("kb_recognition_job")
+    tables = ("kb_calibration_log", "kb_review_fact", "kb_formal_evidence", "kb_recognition_job")
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        # 此前已取得旧快照的事务即使成功锁表，也看不到其间提交的扫描记录。
+        if bind.exec_driver_sql("SHOW transaction_isolation").scalar_one() != "read committed":
+            raise RuntimeError("扫描复核降级必须使用 PostgreSQL 读已提交事务。")
+        bind.exec_driver_sql(f"LOCK TABLE {', '.join(tables)} IN ACCESS EXCLUSIVE MODE")
+    elif bind.dialect.name == "sqlite":
+        # 在检查前取得同一迁移事务的写锁，不改任何业务行。
+        bind.exec_driver_sql("UPDATE kb_recognition_job SET status = status WHERE 0")
+    if any(
+        bind.scalar(sa.select(1).select_from(sa.table(name)).limit(1)) is not None
+        for name in tables
+    ):
+        raise RuntimeError("数据库中已有扫描复核历史，降级会丢失业务记录。")
+    for name in tables:
+        op.drop_table(name)

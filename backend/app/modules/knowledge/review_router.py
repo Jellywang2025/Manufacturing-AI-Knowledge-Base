@@ -1,12 +1,22 @@
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.policy import (
+    PermissionContext,
+    bearer,
+    get_permission_context,
+    get_web_context,
+    require_web_permission,
+)
 from app.infra.db import Database
 from app.infra.model_gateway import ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
-from app.modules.knowledge.permissions import MANAGE, current_operation_condition
+from app.modules.knowledge.models import Document
+from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
@@ -22,6 +32,17 @@ from app.modules.system.models import User
 from app.modules.system.schemas import Id
 
 router = APIRouter(prefix="/knowledge", tags=["资料复核"], dependencies=[Depends(no_store)])
+require_visual_read = require_web_permission(READ)
+
+
+def visual_document(
+    db: Session,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    document_id: int,
+) -> tuple[PermissionContext, Document]:
+    context = require_visual_read(get_web_context(get_permission_context(request, db, credentials)))
+    return context, review_service.writable_document(db, context, document_id, lock=False)
 
 
 @router.get("/documents/{document_id}/recognition")
@@ -57,33 +78,40 @@ def request_recognition(
 def visual_review(
     document_id: Id,
     form: VisualInput,
-    context: Read,
-    db: Database,
     request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> dict[str, Any]:
-    document = review_service.writable_document(db, context, document_id, lock=False)
-    if form.engine == "CLOUD":
-        raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
-    data = original(request, context, document)
+    factory: sessionmaker[Session] = request.app.state.session_factory
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
-    if not isinstance(provider, OfflineOcr):
-        suggestions = provider.recognize_page(data, form.page_no, engine="LOCAL_VISION")
-    else:
+    watermark = None
+    with factory() as db:
+        context, document = visual_document(db, request, credentials, document_id)
+        if form.engine == "CLOUD":
+            raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
+        if isinstance(provider, OfflineOcr) and not document.allow_download:
+            viewer = service.actor_id(context)
+            name = db.scalar(select(User.username).where(User.id == viewer))
+            watermark = (viewer, name)
+        db.expunge(document)
+
+    # 原件读取、渲染与模型等待期间均不持有数据库会话。
+    data = original(request, context, document)
+    if isinstance(provider, OfflineOcr):
         gateway: ModelGateway = request.app.state.model_gateway
-        viewer = service.actor_id(context)
-        name = db.scalar(select(User.username).where(User.id == viewer))
         raster, _, _ = preview.render_page(
-            data,
-            document.media_type,
-            form.page_no,
-            None if document.allow_download else (viewer, name),
-            max_edge=1152,
+            data, document.media_type, form.page_no, watermark, max_edge=1152
         )
         try:
             suggestions = gateway.local_visual_hints(raster)
         except ValueError as error:
+            # 已撤权的会话不应收到本次视觉调用的结果或错误。
+            with factory() as db:
+                visual_document(db, request, credentials, document_id)
             raise HTTPException(503, str(error), headers=service.NO_STORE) from None
-    review_service.writable_document(db, context, document_id, lock=False)
+    else:
+        suggestions = provider.recognize_page(data, form.page_no, engine="LOCAL_VISION")
+    with factory() as db:
+        visual_document(db, request, credentials, document_id)
     return {"page_no": form.page_no, "suggestions": suggestions}
 
 
