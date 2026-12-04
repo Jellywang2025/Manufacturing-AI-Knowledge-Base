@@ -1,16 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { Button, Feedback } from '../../../components/ui';
 import { errorMessage } from '../../../lib/api';
 import type { LibraryTransfer } from '../library/api';
 import type { SourceLine } from './api';
 
-export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage }: {
+export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor }: {
   documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
   evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
+  onAnchor?: (page: number, box: SourceLine['bbox']) => void;
 }) {
   const [page, setPage] = useState(initialPage);
   const [zoom, setZoom] = useState(100);
   const [retry, setRetry] = useState(0);
+  const start = useRef<[number, number] | null>(null);
   const [image, setImage] = useState<{
     page: number; retry: number; url?: string; pages?: number; error?: string;
     bounds?: [number, number, number, number];
@@ -39,6 +41,14 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
     setPage(value);
     onPage?.(value);
   }
+  function point(event: PointerEvent<HTMLDivElement>): [number, number] {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const [left, top, width, height] = visible?.bounds ?? [0, 0, 1, 1];
+    return [
+      Math.min(1, Math.max(0, ((event.clientX - rect.x) / rect.width - left) / width)),
+      Math.min(1, Math.max(0, ((event.clientY - rect.y) / rect.height - top) / height)),
+    ];
+  }
 
   return <section className="review-original" aria-label="整页原件">
     <div className="review-page-tools">
@@ -54,7 +64,22 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
       {visible?.error && <div><Feedback error={visible.error} />
         <Button onClick={() => setRetry((value) => value + 1)}>重新加载原页</Button></div>}
       {!visible && <p role="status" className="muted">正在加载第 {page} 页…</p>}
-      {visible?.url && <div className="review-page-image" style={{ width: `${zoom}%` }}>
+      {visible?.url && <div className={onAnchor ? 'review-page-image selecting' : 'review-page-image'}
+        style={{ width: `${zoom}%` }}
+        onPointerDown={onAnchor ? (event) => {
+          start.current = point(event);
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } : undefined}
+        onPointerCancel={() => { start.current = null; }}
+        onPointerUp={onAnchor ? (event) => {
+          if (!start.current) return;
+          const [x1, y1] = start.current;
+          const [x2, y2] = point(event);
+          start.current = null;
+          if (Math.abs(x2 - x1) > .005 && Math.abs(y2 - y1) > .005) {
+            onAnchor(page, [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
+          }
+        } : undefined}>
         <img src={visible.url} alt={`${filename}，第 ${page} 页`} draggable={false} />
         {boxes.map(({ line, context: nearby }, index) => {
           const [x1, y1, x2, y2] = line.bbox;

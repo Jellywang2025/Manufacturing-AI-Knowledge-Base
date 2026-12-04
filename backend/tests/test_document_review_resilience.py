@@ -17,6 +17,8 @@ from test_document_review_contract import (
 from test_system_contract import assert_status
 
 from app.modules.knowledge.recognition import RecognitionError
+from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 
 
 def test_retry_preserves_manual_value_and_evidence_history(
@@ -71,6 +73,31 @@ def test_stale_batch_rejects_all_changes_and_keeps_unrelated_revisions(
     recognize(case)
     initial = review_items(case)
     before = formal(case)
+    subtotal = initial["spare_subtotal"]
+    assert_status(
+        decide(case, [{"item_id": subtotal["id"], "action": "CORRECT", "value": "120000"}]),
+        422,
+    )
+    assert "spare_subtotal" not in formal(case)
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": initial["contract_total"]["id"],
+                    "action": "CORRECT",
+                    "value": "180000",
+                },
+                {
+                    "item_id": initial["advance_payment"]["id"],
+                    "action": "CORRECT",
+                    "value": "55000",
+                },
+            ],
+        ),
+        422,
+    )
+    assert formal(case) == before
     rate = initial["advance_rate"]
     assert_status(
         decide(
@@ -95,3 +122,39 @@ def test_stale_batch_rejects_all_changes_and_keeps_unrelated_revisions(
     assert_status(decide(case, stale), 409)
     assert formal(case) == approved
     assert case.get("calibration-logs") == events
+
+
+def test_title_only_correction_requires_a_separate_source_anchor(
+    request: pytest.FixtureRequest,
+) -> None:
+    case: ReviewCase = request.getfixturevalue("review_case")
+    case.recognition.has_deadline_line = False
+    recognize(case)
+    row = review_items(case)["completion_deadline"]
+    change = {"item_id": row["id"], "action": "CORRECT", "value": "2031-05-07"}
+    assert_status(decide(case, [change]), 422)
+    assert "completion_deadline" not in formal(case)
+    source = {
+        "page_no": 3,
+        "text": "2031年5月7日前供货完毕。",
+        "bbox": [0.079, 0.117, 0.51, 0.15],
+    }
+    assert_status(decide(case, [{**change, "source": {**source, "page_no": 4}}]), 422)
+    assert_status(decide(case, [{**change, "source": source}]), 204)
+    evidence = formal(case)["completion_deadline"]
+    assert evidence["evidence"][0]["page_no"] == 3
+    assert evidence["evidence"][0]["text"] == source["text"]
+    assert evidence["context"][0]["page_no"] == 2
+
+
+def test_negative_delivery_clause_does_not_publish_a_due_date() -> None:
+    source = SourceLine(
+        page_no=1,
+        text="首批备件无须于2031年4月18日交货。",
+        bbox=(0.05, 0.1, 0.9, 0.15),
+        confidence=1,
+    )
+    result = extract([RecognitionPage(page_no=1, source="ELECTRONIC", lines=[source])])
+    assert [(item.field, item.status, item.value) for item in result] == [
+        ("delivery_date", "PENDING", None),
+    ]

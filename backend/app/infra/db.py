@@ -8,7 +8,7 @@ from fastapi import Depends, Request
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from alembic import command
 from app.core.config import DatabaseSettings
@@ -22,11 +22,14 @@ def make_engine(settings: DatabaseSettings) -> Engine:
     url = make_url(settings.database_url.get_secret_value())
     if url.drivername in {"postgresql", "postgres"}:
         url = url.set(drivername="postgresql+psycopg")
-    if url.get_backend_name() == "sqlite" and url.database in {None, "", ":memory:"}:
+    if url.get_backend_name() == "sqlite":
+        # 本地 SQLite 的请求与识别队列共用一个连接，避免读事务同时升级为写事务。
         engine = create_engine(
             url,
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
             hide_parameters=True,
         )
     else:

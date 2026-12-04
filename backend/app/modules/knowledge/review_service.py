@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -16,8 +17,13 @@ from app.modules.knowledge.permissions import (
     readable_documents,
 )
 from app.modules.knowledge.review_extraction import Fact, correction_value, recalculated
-from app.modules.knowledge.review_models import CalibrationLog, FormalEvidence, ReviewFact
-from app.modules.knowledge.review_types import ReviewDecision
+from app.modules.knowledge.review_models import (
+    CalibrationLog,
+    FormalEvidence,
+    RecognitionJob,
+    ReviewFact,
+)
+from app.modules.knowledge.review_types import ReviewDecision, SourceLine
 from app.modules.system.models import User, as_utc
 
 
@@ -149,7 +155,7 @@ def recompute(
         current = (formulas or {}).get(row.field) or previous
         if current is None:
             continue
-        if not changed.intersection(current.dependencies):
+        if row.field not in (formulas or {}) and not changed.intersection(current.dependencies):
             continue
         if row.manual and current.status == "PENDING":
             continue
@@ -200,7 +206,14 @@ def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, resc
             formulas[item.field] = item
         else:
             set_fact(db, row, item)
-    recompute(db, rows, set(rows), operation, log=False, formulas=formulas)
+    changed_inputs = {
+        field
+        for field, row in rows.items()
+        if field not in formulas
+        and (previous[field].value if field in previous else None)
+        != (row.data.get("value") if row.active else None)
+    }
+    recompute(db, rows, changed_inputs, operation, log=False, formulas=formulas)
     if rescan:
         for field, row in rows.items():
             old = previous.get(field)
@@ -211,6 +224,18 @@ def publish_scan(db: Session, document: Document, facts: Sequence[Fact], *, resc
 
 def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     update: dict[str, Any] = {}
+    if decision.source is not None and decision.action == "CORRECT":
+        if not decision.source.text.strip():
+            raise ValueError("请填写框选区域的原文")
+        update["evidence"] = [
+            SourceLine(
+                page_no=decision.source.page_no,
+                text=decision.source.text.strip(),
+                bbox=decision.source.bbox,
+                confidence=0,
+                manual=True,
+            ),
+        ]
     if current.field.startswith("parameter_continuation"):
         if "continuation_confirmed" in decision.model_fields_set:
             update["continuation_confirmed"] = decision.continuation_confirmed is True
@@ -233,6 +258,8 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
         )
     if update.get("value", current.value) is None:
         raise ValueError("待核字段请先填写核准值")
+    if not update.get("evidence", current.evidence):
+        raise ValueError("请先定位字段原文")
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 
@@ -244,22 +271,46 @@ def apply_decisions(
     by_id = {row.id: row for row in rows.values()}
     operation = str(uuid4())
     changed = set()
-    seen = set()
+    updates: dict[str, tuple[Fact, Fact]] = {}
+    job = db.get(RecognitionJob, document.id)
+    pages = {entry["page_no"] for entry in job.pages} if job else set()
     actor = service.actor_id(context)
     for decision in decisions:
         row = by_id.get(decision.item_id)
         if row is None:
             raise service.unavailable()
-        if decision.item_id in seen:
+        if row.field in updates:
             raise HTTPException(422, "同一字段在一次操作中只能提交一次", headers=service.NO_STORE)
-        seen.add(decision.item_id)
         if decision.revision is not None and decision.revision != row.revision:
             raise HTTPException(409, "字段已更新，请重新打开后核对", headers=service.NO_STORE)
         current = Fact.model_validate(row.data)
         try:
+            if decision.source is not None and decision.source.page_no not in pages:
+                raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
         except ValueError as error:
             raise HTTPException(422, str(error), headers=service.NO_STORE) from None
+        updates[row.field] = current, updated
+
+    effective = {
+        field: updates[field][1] if field in updates else Fact.model_validate(row.data)
+        for field, row in rows.items()
+    }
+    for field, (current, updated) in updates.items():
+        if current.dependencies and updated.value is not None:
+            calculated = recalculated(current, [effective.get(key) for key in current.dependencies])
+            if calculated.value is None or Decimal(calculated.value) != Decimal(updated.value):
+                raise HTTPException(
+                    422,
+                    "派生金额须由核准的依赖值计算，请先核对相关输入",
+                    headers=service.NO_STORE,
+                )
+            updated = calculated.model_copy(
+                update={"status": updated.status, "reason": updated.reason}
+            )
+            updates[field] = current, updated
+    for field, (current, updated) in updates.items():
+        row = rows[field]
         if not row.manual or current != updated:
             old_evidence_id = row.current_evidence_id
             row.manual = True
@@ -314,17 +365,23 @@ def reference(
     if record is None:
         raise service.unavailable()
     replacement = db.scalar(
-        formal_evidence_query(context).where(
+        select(FormalEvidence)
+        .join(ReviewFact, ReviewFact.current_evidence_id == FormalEvidence.id)
+        .where(
             FormalEvidence.document_id == document_id,
             FormalEvidence.field == record.field,
+            ReviewFact.active,
         )
     )
-    service.readable_document(db, context, document_id)
+    document = service.readable_document(db, context, document_id)
     is_replaced = not replacement or replacement.id != record.id
     return {
         **evidence_view(record),
         "corrected": is_replaced,
         "replacement": evidence_view(replacement) if is_replaced and replacement else None,
+        "eligible_for_formal": not is_replaced
+        and document.version is not None
+        and document.status == "ACTIVE",
     }
 
 

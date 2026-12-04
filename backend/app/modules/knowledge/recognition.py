@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Protocol
 
 import pypdfium2 as pdfium
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 from app.modules.knowledge.preview import IMAGE_FORMATS, PDF_LOCK
 from app.modules.knowledge.review_types import (
@@ -79,13 +79,49 @@ def stamp_mask(image: Image.Image) -> Image.Image:
     return ImageChops.multiply(red_green, red_blue)
 
 
+def has_overprint_stroke(image: Image.Image) -> bool:
+    width, height = image.size
+    if width < 96 or height < 16:
+        return False
+    pixels = image.convert("L").tobytes()
+    # 查找贯穿多个字符的斜向连续笔迹。常规印刷横画与表格边线不触发。
+    span = int(width * 0.32)
+    for slope in (direction * tilt / 100 for direction in (-1, 1) for tilt in range(16, 33, 2)):
+        rises = [(offset, round(slope * offset)) for offset in range(0, span, 2)]
+        for start in range(0, width - span + 1, 8):
+            for top in range(3, height - 2, 2):
+                columns = [
+                    (start + offset, top + delta)
+                    for offset, delta in rises
+                    if 1 <= top + delta < height - 1
+                ]
+                if len(columns) < len(rises) * 0.93:
+                    continue
+                hits = sum(
+                    1
+                    for x, y in columns
+                    if min(
+                        pixels[(y - 1) * width + x],
+                        pixels[y * width + x],
+                        pixels[(y + 1) * width + x],
+                    )
+                    < 160
+                )
+                if hits >= len(columns) * 0.92:
+                    return True
+    return False
+
+
 def with_stamp_flags(lines: list[SourceLine], image: Image.Image) -> list[SourceLine]:
     mask = stamp_mask(image)
     width, height = mask.size
     for line in lines:
         x1, y1, x2, y2 = line.bbox
-        box = mask.crop((int(x1 * width), int(y1 * height), ceil(x2 * width), ceil(y2 * height)))
+        region = (int(x1 * width), int(y1 * height), ceil(x2 * width), ceil(y2 * height))
+        box = mask.crop(region)
         line.red_ratio = box.histogram()[255] / (box.width * box.height)
+        if re.search(r"\d{2,4}\s*年.{1,15}(?:月|日)", line.text):
+            line.crossed_out = has_overprint_stroke(image.crop(region))
     return lines
 
 
@@ -112,15 +148,13 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
         if "�" in text or not ALNUM.search(text):
             return []
         # 大幅扫描图加少量电子页眉是混合页，应读取整张图上的正文。
-        largest_bitmap = max(
-            (
-                (x2 - x1) * (y2 - y1)
-                for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])
-                for x1, y1, x2, y2 in [page_box(page, obj.get_bounds())]
-            ),
-            default=0.0,
-        )
-        if largest_bitmap >= 0.35:
+        coverage = Image.new("L", (128, 128))
+        painted = ImageDraw.Draw(coverage)
+        for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+            x1, y1, x2, y2 = page_box(page, obj.get_bounds())
+            if x2 > x1 and y2 > y1:
+                painted.rectangle((x1 * 128, y1 * 128, x2 * 128, y2 * 128), fill=255)
+        if coverage.histogram()[255] >= 0.35 * 128**2:
             return []
         lines: list[SourceLine] = []
         chars: list[str] = []
@@ -316,7 +350,7 @@ class OfflineOcr:
                     cwd=work,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=max(120, 35 * len(numbers) + 90),
+                    timeout=120 + 60 * len(numbers),
                     check=False,
                 )
             except subprocess.TimeoutExpired:

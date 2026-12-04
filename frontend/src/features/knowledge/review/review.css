@@ -15,6 +15,7 @@
 .review-spacer { flex: 1; }
 .review-page-scroll { overflow: auto; max-height: 72vh; background: var(--bg-canvas); padding: 6px; }
 .review-page-image { position: relative; margin-inline: auto; }
+.review-page-image.selecting { cursor: crosshair; touch-action: none; user-select: none; }
 .review-page-image img { display: block; width: 100%; height: auto; }
 .review-box { position: absolute; border: 2px solid #a65d00; background: rgb(249 175 18 / 18%); pointer-events: none; }
 .review-box.nearby { border-color: #37649b; background: rgb(62 111 164 / 12%); }

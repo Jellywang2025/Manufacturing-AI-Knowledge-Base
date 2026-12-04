@@ -70,6 +70,8 @@ def quality_issue(sources: list[SourceLine]) -> str | None:
         return "未定位到字段原文"
     if any(line.red_ratio >= STAMP_RATIO for line in sources):
         return "原文区域疑似章印盖字"
+    if any(line.crossed_out for line in sources):
+        return "原文疑似有划线或手写标记覆盖"
     if any(line.confidence < CONFIDENCE for line in sources):
         return "原文识别置信度不足"
     return None
@@ -173,11 +175,17 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
         return fact(field, label, value, sources, dependencies=dependencies)
 
     entry = re.fullmatch(
-        r"(?P<goods>[^:=，。；;]{1,40}?)(?P<kind>数量|单价|小计)\s*[:=]\s*(?P<tail>.+)", text
+        r"(?P<goods>[^:=，。；;]{1,40}?)(?P<kind>数量|单价|小计)\s*(?P<delimiter>[:=【\[])?\s*(?P<tail>.*)",
+        text,
     )
     if entry is None:
         return None
     goods, kind, tail = (entry[name].strip() for name in ("goods", "kind", "tail"))
+    if entry["delimiter"] not in {":", "="}:
+        if kind == "小计" or (tail and not re.match(r"^[\d¥￥(【]", tail)):
+            return None
+        attribute = "quantity" if kind == "数量" else "unit_price"
+        return fact(key_for_goods(goods, attribute), f"{goods}{kind}", None, sources)
     if goods in {"本期", "合计", "其他", "其中"} or re.search(r"\d|[与和及、]", goods):
         return None
     quantity, unit_price = key_for_goods(goods, "quantity"), key_for_goods(goods, "unit_price")
@@ -213,15 +221,16 @@ def calendar_value(match: re.Match[str]) -> str | None:
 
 def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
     text, sources = line.text, line.sources
-    if re.search(r"(?:实际|实到|已于).{0,18}(?:到货|送达)|(?:到货|送达).{0,12}实际", text):
-        if DATE.search(text):
-            return fact(
-                "actual_arrival_date",
-                LABELS["actual_arrival_date"],
-                None,
-                sources,
-                reason="实际到货记录，需核对收货原文",
-            )
+    if DATE.search(text) and re.search(
+        r"(?:实际|实到|已于).{0,18}(?:到货|送达)|(?:到货|送达).{0,12}实际", text
+    ):
+        return fact(
+            "actual_arrival_date",
+            LABELS["actual_arrival_date"],
+            None,
+            sources,
+            reason="实际到货记录，需核对收货原文",
+        )
     if not DELIVERY.search(text) or OTHER_DATE.search(text):
         return None
     context = [title] if title and title.page_no >= sources[0].page_no - 1 else []
@@ -235,7 +244,8 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
             len(dates) != 1
             or len(DELIVERY.findall(text)) > 1
             or re.search(
-                r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|视.{0,20}而定|或|除非|不少于|不低于)",
+                r"(?:否则|若|如遇|以.{1,30}为准|预计|暂定|视.{0,20}而定|或|除非|不少于|不低于"
+                r"|无须|无需|不须|不必|不用|不应|不得|不能|免于|免除|取消|不再|不承担|不作为|不作承诺)",
                 text,
             )
         ):
@@ -270,6 +280,50 @@ def delivery_fact(line: CandidateLine, title: SourceLine | None) -> Fact | None:
             reason=None if unambiguous else "交货地点或所对应货物需按原文核对",
         )
     return None
+
+
+def table_context(
+    page: RecognitionPage, parameter: SourceLine, *, preceding: bool
+) -> list[SourceLine]:
+    for table in page.tables:
+        matched = next(
+            (
+                cell
+                for cell in table.cells
+                if normalized(cell.text) == normalized(parameter.text)
+                and cell.bbox
+                and abs(cell.bbox[1] - parameter.bbox[1]) < 0.012
+            ),
+            None,
+        )
+        if matched is None:
+            continue
+        relevant = [
+            cell
+            for cell in table.cells
+            if cell.bbox
+            and (
+                cell.header
+                or (
+                    cell.column_start < matched.column_start
+                    and (
+                        cell.row_start <= matched.row_start < cell.row_end
+                        if preceding
+                        else cell.row_start == matched.row_end
+                    )
+                )
+            )
+        ]
+        return [
+            line
+            for line in page.lines
+            for cell in relevant
+            if cell.bbox
+            and normalized(cell.text) == normalized(line.text)
+            and abs(cell.bbox[1] - line.bbox[1]) < 0.012
+            and abs(cell.bbox[0] - line.bbox[0]) < 0.012
+        ]
+    return []
 
 
 def continuation(pages: list[RecognitionPage]) -> list[Fact]:
@@ -317,6 +371,8 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
                     last_header,
                     previous_item,
                     next_item,
+                    *table_context(prior, before, preceding=True),
+                    *table_context(following, after, preceding=False),
                 )
                 if line is not None
             )

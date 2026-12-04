@@ -24,22 +24,32 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
   const [value, setValue] = useState(item.value ?? '');
   const [connected, setConnected] = useState(item.continuation_confirmed === true);
   const [owner, setOwner] = useState(item.goods_owner ?? '');
+  const [anchoring, setAnchoring] = useState(false);
+  const [anchor, setAnchor] = useState<{ page_no: number; bbox: SourceLine['bbox'] }>();
+  const [sourceText, setSourceText] = useState('');
   const [suggestions, setSuggestions] = useState<{ page: number; lines: string[] }>();
   const visual = useMutation();
   const continuation = item.field.startsWith('parameter_continuation');
-  const decisionAllowed = continuation ? connected && owner.trim() !== '' : value.trim() !== '';
+  const derived = (item.dependencies?.length ?? 0) > 0;
+  const needsAnchor = !item.evidence.length;
+  const newSource = anchor && sourceText.trim() ? { ...anchor, text: sourceText.trim() } : undefined;
+  const decisionAllowed = continuation ? connected && owner.trim() !== ''
+    : value.trim() !== '' && (!needsAnchor || newSource !== undefined);
 
   function makeDecision(action: Decision['action']): Decision {
     return {
       item_id: item.id, action, revision: item.revision,
       ...(action === 'CORRECT' && !continuation ? { value: value.trim() } : {}),
+      ...(action === 'CORRECT' && newSource ? { source: newSource } : {}),
       ...(continuation ? { continuation_confirmed: connected, goods_owner: owner.trim() || null } : {}),
     };
   }
 
   return <div className="review-split">
     <OriginalPage documentId={item.document_id} filename={item.filename} initialPage={page} transfer={transfer}
-      evidence={item.evidence} context={item.context} onPage={setCurrentPage} />
+      evidence={anchor ? [{ ...anchor, text: sourceText }] : item.evidence}
+      context={item.context} onPage={setCurrentPage}
+      onAnchor={anchoring ? (page_no, bbox) => { setAnchor({ page_no, bbox }); setAnchoring(false); } : undefined} />
     <section aria-label="字段核对" className="review-form">
       <div className="review-field-heading"><h3>{item.label}</h3>
         <span className={item.status === 'PENDING' ? 'library-warning' : 'muted'}>{{
@@ -58,15 +68,24 @@ function ReviewPanel({ item, api, transfer, writable, busy, onSave, onStage }: {
             onChange={(event) => setConnected(event.target.checked)} />确认文字续接</label>
           <Field label="所属货物"><input value={owner} onChange={(event) => setOwner(event.target.value)}
             placeholder="填写原表序号与货物名称" maxLength={120} /></Field>
-        </> : <Field label="核准值"><input value={value} maxLength={1024}
+        </> : derived ? <p className="muted">请核对计算所用字段，系统会更新这个金额。</p>
+          : <Field label="核准值"><input value={value} maxLength={1024}
           onChange={(event) => setValue(event.target.value)}
           placeholder={['delivery_date', 'completion_deadline', 'actual_arrival_date'].includes(item.field) ? '年-月-日' : undefined} /></Field>}
+        {needsAnchor && <>
+          <div><Button onClick={() => setAnchoring(!anchoring)}>
+            {anchoring ? '取消框选' : '框选字段原文'}
+          </Button>{anchor && <span> 第 {anchor.page_no} 页已定位</span>}</div>
+          {anchoring && <p className="muted">在原页拖动，框出字段所在区域。</p>}
+          {anchor && <Field label="框内原文"><textarea value={sourceText} maxLength={8000}
+            onChange={(event) => setSourceText(event.target.value)} /></Field>}
+        </>}
         <div className="library-actions">
           <Button variant="primary" disabled={busy || !decisionAllowed || (!continuation && item.value !== value)}
             onClick={() => onSave(makeDecision('CONFIRM'))}>确认{continuation ? '续接及归属' : '当前值'}</Button>
-          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && !derived && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
             onClick={() => onSave(makeDecision('CORRECT'))}>保存更正</Button>}
-          {!continuation && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
+          {!continuation && !derived && <Button disabled={busy || !decisionAllowed || item.value === value.trim()}
             onClick={() => onStage(makeDecision('CORRECT'))}>加入本次更正</Button>}
           <Button disabled={busy} onClick={() => onSave(makeDecision('KEEP_PENDING'))}>保留待核对</Button>
         </div>
@@ -93,11 +112,13 @@ export function ReviewWorkspace({ api, spaceId, transfer, documentId, revision, 
 }) {
   const [selected, setSelected] = useState<ReviewItem>();
   const [staged, setStaged] = useState<{ item: ReviewItem; decision: Decision }[]>([]);
+  const [reload, setReload] = useState(0);
   const saved = useMutation();
-  const list = useResource<ReviewItem[]>(api, `${spacesPath}/${spaceId}/review-items`, revision + saved.revision, true);
+  const refresh = revision + saved.revision + reload;
+  const list = useResource<ReviewItem[]>(api, `${spacesPath}/${spaceId}/review-items`, refresh, true);
   const selectedLive = list.value?.find((row) => row.id === selected?.id);
   const path = selectedLive ? `${documentPath(selectedLive.document_id)}/review-items/${selectedLive.id}` : null;
-  const detail = useResource<ReviewItem>(api, path, revision + saved.revision, true);
+  const detail = useResource<ReviewItem>(api, path, refresh, true);
   const rows = list.value?.filter((row) => documentId === undefined || row.document_id === documentId);
   const stagedDocument = staged[0]?.item.document_id;
   const item = detail.value;
@@ -110,6 +131,10 @@ export function ReviewWorkspace({ api, spaceId, transfer, documentId, revision, 
         if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
           setSelected(undefined);
           setStaged([]);
+        }
+        if (error instanceof ApiError && error.status === 409) {
+          setReload((value) => value + 1);
+          setStaged((entries) => entries.filter((entry) => entry.item.document_id !== id));
         }
         throw error;
       }

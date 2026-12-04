@@ -30,6 +30,7 @@ export type Decision = {
   continuation_confirmed?: boolean;
   goods_owner?: string | null;
   revision?: number;
+  source?: SourceLine;
 };
 
 export type CalibrationEntry = {
@@ -42,6 +43,12 @@ export type CalibrationEntry = {
   actor_name: string | null;
   old_value: string | null;
   new_value: string | null;
+  old_status?: ReviewItem['status'] | null;
+  new_status?: ReviewItem['status'] | null;
+  old_continuation_confirmed?: boolean | null;
+  new_continuation_confirmed?: boolean | null;
+  old_goods_owner?: string | null;
+  new_goods_owner?: string | null;
   old_evidence_id?: number | null;
   new_evidence_id?: number | null;
   created_at: string;
@@ -54,4 +61,4 @@ export type Evidence = {
   evidence: SourceLine[];
 };
 
-export type EvidenceReference = Evidence & { corrected: boolean; replacement: Evidence | null };
+export type EvidenceReference = Evidence & { corrected: boolean; replacement: Evidence | null; eligible_for_formal?: boolean };

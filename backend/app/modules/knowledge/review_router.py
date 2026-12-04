@@ -7,9 +7,16 @@ from app.infra.db import Database
 from app.infra.model_gateway import ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr
+from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
-from app.modules.knowledge.review_types import BatchDecision, RecognitionInput, VisualInput
+from app.modules.knowledge.review_types import (
+    BatchDecision,
+    RecognitionInput,
+    RecognitionPage,
+    VisualInput,
+)
 from app.modules.knowledge.router import Read, no_store, original
+from app.modules.knowledge.table_review import document_tables
 from app.modules.system.models import User
 from app.modules.system.schemas import Id
 
@@ -20,10 +27,16 @@ router = APIRouter(prefix="/knowledge", tags=["资料复核"], dependencies=[Dep
 def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
     job = db.get(RecognitionJob, document_id)
-    service.readable_document(db, context, document_id)
     if job is None:
-        return {"status": "UNPROCESSED", "pages": []}
-    return {"status": job.status, "pages": job.pages, "error": job.error}
+        return {"status": "UNPROCESSED", "pages": [], "tables": []}
+    pages = [RecognitionPage.model_validate(page) for page in job.pages]
+    facts = [
+        Fact.model_validate(row.data)
+        for row in db.scalars(review_service.facts_query(document_id).where(ReviewFact.active))
+    ]
+    tables = document_tables(pages, facts)
+    service.readable_document(db, context, document_id)
+    return {"status": job.status, "pages": job.pages, "tables": tables, "error": job.error}
 
 
 @router.post("/documents/{document_id}/recognition", status_code=202)

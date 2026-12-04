@@ -7,6 +7,7 @@ import { OriginalPage } from './OriginalPage';
 import type { CalibrationEntry, Evidence, EvidenceReference } from './api';
 
 type Recognition = { status: 'QUEUED' | 'PROCESSING' | 'FAILED' | 'READY' | 'UNPROCESSED'; error?: string };
+const reviewStatus = { PENDING: '待核对', READY: '识别完成', CONFIRMED: '已核准' };
 
 export function RecognitionStatus({ api, id, writable }: { api: Api; id: number; writable: boolean }) {
   const path = `${documentPath(id)}/recognition`;
@@ -48,6 +49,12 @@ export function Calibration({ api, item, transfer, revision }: {
       {entries.map((entry) => <li key={entry.id}>
         <strong>{entry.label}</strong>
         <span>{entry.old_value ?? '待核对'} → {entry.new_value ?? '待核对'}</span>
+        {entry.old_status !== entry.new_status && <span>状态 {entry.old_status ? reviewStatus[entry.old_status] : '未登记'}
+          {' → '}{entry.new_status ? reviewStatus[entry.new_status] : '已撤回'}</span>}
+        {entry.old_continuation_confirmed !== entry.new_continuation_confirmed &&
+          <span>文字续接 {entry.old_continuation_confirmed ? '已确认' : '待核对'} → {entry.new_continuation_confirmed ? '已确认' : '待核对'}</span>}
+        {entry.old_goods_owner !== entry.new_goods_owner &&
+          <span>货物归属 {entry.old_goods_owner ?? '待核对'} → {entry.new_goods_owner ?? '待核对'}</span>}
         <span>{entry.actor_kind === 'SYSTEM' ? '系统重算' : entry.actor_name ?? `经办人 ${entry.actor_id}`}</span>
         <time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString('zh-CN', { hour12: false })}</time>
         {entry.old_evidence_id && <Button onClick={() => setSelected(entry.old_evidence_id ?? undefined)}>查看原引用</Button>}
@@ -56,6 +63,7 @@ export function Calibration({ api, item, transfer, revision }: {
     </ol> : <p className="muted">暂无校准记录。</p>}</ResourceState>
     {selected !== undefined && <ResourceState state={reference}>{(record) => <>
       <p>{record.label} <strong>{record.value}</strong>{record.corrected && ' · 已更正'}</p>
+      {!record.corrected && record.eligible_for_formal === false && <p className="muted">该资料当前不供正式取材。</p>}
       {record.corrected && !record.replacement && <p className="library-warning">当前无有效取材值。</p>}
       {record.replacement && <Button onClick={() => setSelected(record.replacement?.id)}>
         查看当前依据 {record.replacement.value}
