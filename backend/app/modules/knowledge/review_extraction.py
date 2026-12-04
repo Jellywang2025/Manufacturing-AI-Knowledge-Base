@@ -81,6 +81,7 @@ AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
 DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
 
 ITEM_START = re.compile(r"(?:\d{1,3}\s*(?:、|\.(?!\d))|\(\s*[\d一二三四五六七八九十]{1,3}\s*\))\s*")
+SUBSECTION_START = re.compile(r"\d{1,3}(?:\.\d{1,3})+\s+")
 SELLER = r"(?:乙方|供方|卖方|供应商|供货方|承包方)"
 PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
 OBLIGATION_START = re.compile(
@@ -110,16 +111,20 @@ CONTRACT_REMEDY = re.compile(
     rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
     rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
 )
-PAYMENT_TITLE = re.compile(r"(?:付款|支付|结算)[\u3400-\u9fff]{0,14}\s*:?$")
+PAYMENT_TITLE = re.compile(r"[\u3400-\u9fff]{0,10}(?:付款|支付|结算)[\u3400-\u9fff]{0,14}\s*:?$")
 CONTINUES_SENTENCE = re.compile(
     r"否则|但是|但|如|若|除非|且|并"
     r"|(?:前述|上述|上列|以上|该|本)(?:交期|交货|交付|供货|到货|期限|义务|批次|条|款|项(?!目))"
 )
 UNCERTAIN_TARGET = re.compile(
     r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任[一选意]|并将|另行|移交|机动采购|零散采购"
-    r"|由.{1,12}(?:确定|指定|选择|挑选)"
+    r"|由.{1,12}(?:确定|指定|选择|选定|挑选)"
 )
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
+DELIVERY_LIMIT_SUBJECT = re.compile(r"交期|(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务)")
+DELIVERY_LIMIT = re.compile(
+    r"另议|另行|仅|只适用|为准|前提|生效|方可|才可|取消|终止|调整|变更|改为|延后|延期|暂停|不再适用"
+)
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
 UPPER_AMOUNT_GROUP = re.compile(
@@ -477,17 +482,30 @@ def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
     )
 
 
+def heading_text(text: str) -> str:
+    prefix = SUBSECTION_START.match(text) or ITEM_START.match(text)
+    return text[prefix.end() :] if prefix else text
+
+
 def delivery_section_heading(text: str) -> bool:
-    heading = ITEM_START.sub("", text, count=1)
+    heading = heading_text(text)
     return bool(
         TITLE.fullmatch(heading) or PAYMENT_TITLE.fullmatch(heading) or is_section_heading(text)
     )
 
 
+def restricts_delivery(text: str) -> bool:
+    return bool(DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
+
+
 def preceding_clause_limits_delivery(
     line: CandidateLine, current: CandidateLine, section: SourceLine | None
 ) -> bool:
-    if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
+    if (
+        CONDITION_CONTEXT.search(line.text)
+        or EXPLICIT_PREREQUISITE.search(line.text)
+        or restricts_delivery(line.text)
+    ):
         return True
     if line.sources[0] is section:
         return False
@@ -511,24 +529,36 @@ def delivery_paragraph(
     for next_index in range(end, len(lines)):
         line = lines[next_index]
         continues = CONTINUES_SENTENCE.match(line.text.removeprefix("同时").lstrip(" ,，"))
+        restriction = restricts_delivery(line.text)
         if (
             len(line.sources) != 1
             or ITEM_START.match(line.text)
             or delivery_section_heading(line.text)
             or not adjacent_clause_lines(sources[-1], line.sources[0])
-            or (continues is None and commercial_fact(line) is not None)
+            or (continues is None and not restriction and commercial_fact(line) is not None)
         ):
             break
         prior = sources[-1]
-        if normalized(prior.text).endswith(("。", ".")) and continues is None:
+        if normalized(prior.text).endswith(("。", ".")) and not restriction:
             current = line.sources[0]
             # 句号后的重新缩进或明显加宽的行距是段落边界。
-            if current.bbox[0] - prior.bbox[0] > 0.025 or (
-                len(sources) > 1
-                and current.bbox[1] - prior.bbox[1] > 1.6 * (prior.bbox[1] - sources[-2].bbox[1])
+            if continues is None and (
+                current.bbox[0] - prior.bbox[0] > 0.025
+                or (
+                    len(sources) > 1
+                    and current.bbox[1] - prior.bbox[1]
+                    > 1.6 * (prior.bbox[1] - sources[-2].bbox[1])
+                )
             ):
                 break
-            if delivery_fact(line, None) is not None:
+            independent = delivery_fact(line, None)
+            if independent and (
+                continues is None
+                or (
+                    independent.field in {"delivery_batches", "actual_arrival_date"}
+                    and not line.text.startswith("否则")
+                )
+            ):
                 break
         sources.append(line.sources[0])
         end += 1
@@ -560,6 +590,7 @@ def delivery_paragraph(
     opening = OBLIGATION_START.match(text)
     if opening is None or not (END_ACTION.search(text) and "到货率" in text):
         return None
+    context = [section] if section and DELIVERY.search(section.text) else []
     scope = DELIVERY_SCOPE.match(text, opening.end())
     reason = quality_issue(sources)
     if reason is None and (
@@ -568,13 +599,20 @@ def delivery_paragraph(
         or not valid_delivery_scope(scope, text[scope.end() :])
     ):
         reason = "需按整段核对交货标的、期限和适用限制"
+    if reason is None and end < len(lines):
+        following = lines[end]
+        if restricts_delivery(following.text) and adjacent_clause_lines(
+            sources[-1], following.sources[0]
+        ):
+            reason = "后续条款限制了本段的交货期限，需核对"
+            context.extend(following.sources)
     return (
         fact(
             "completion_deadline",
             LABELS["completion_deadline"],
             calendar_value(opening),
             sources,
-            context=[section] if section and DELIVERY.search(section.text) else None,
+            context=context,
             reason=reason,
         ),
         end,
@@ -712,7 +750,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
         for index, line in enumerate(lines):
             if index < paragraph_end:
                 continue
-            delivery_title = TITLE.fullmatch(ITEM_START.sub("", line.text, count=1))
+            delivery_title = TITLE.fullmatch(heading_text(line.text))
             if delivery_section_heading(line.text):
                 section = line.sources[0]
             if delivery_title:
