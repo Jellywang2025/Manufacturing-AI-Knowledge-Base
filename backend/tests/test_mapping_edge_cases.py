@@ -35,6 +35,21 @@ def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Fac
     assert any("contract_amount" in issue["message"] for issue in checked["issues"])
 
 
+def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    manual = next(join for join in draft["joins"] if join["from_table"] == "raw_opportunities")
+    manual["from_column"] = "opportunity_no"
+    checked = validate(client, auth, draft)
+
+    assert not checked["valid"]
+    assert any(
+        "raw_opportunities.opportunity_no" in issue["message"]
+        and "找不到对应记录" in issue["message"]
+        for issue in checked["issues"]
+    )
+
+
 def test_fractional_allocations_conserve_the_exact_completed_quantity(factories: Factories) -> None:
     client, _, auth = factories
     draft = landed_mapping(client, auth, merged=True)
@@ -58,6 +73,51 @@ def test_fractional_allocations_conserve_the_exact_completed_quantity(factories:
         + Decimal(work["unallocated_quantity"])
         == 100
     )
+
+
+def test_allocation_can_use_product_from_explicit_sales_order_lines(factories: Factories) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    details = next(item for item in draft["bindings"] if item["kind"] == "detail")
+    sales_columns = ["sales_order_no", "contract_no", "opportunity_no"]
+    land_sheet(
+        client,
+        auth,
+        "order_headers",
+        sales_columns,
+        [
+            ("0007", "HT-01", "CRM-01"),
+            ("0012", "HT-01", "CRM-01"),
+        ],
+    )
+    detail_batch = land_sheet(
+        client,
+        auth,
+        "sales_order_lines",
+        ["line_no", "归属订单号", "product_code", "order_quantity"],
+        [
+            ("LINE-02", "0007", "P-01", 60),
+            ("LINE-03", "0012", "P-01", 40),
+        ],
+    )
+    sales["fields"] = {column: column for column in sales_columns}
+    sales["source"] = {"table_name": "raw_order_headers"}
+    details["source"].update(batch_id=detail_batch, sheet_name="sales_order_lines")
+    for join in draft["joins"]:
+        for key in ("from_table", "to_table"):
+            if join[key] == "raw_sales_orders":
+                join[key] = "raw_order_headers"
+
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert checked["coverage"]["mapped"] == checked["coverage"]["required"]
+    work = next(item for item in checked["allocation_preview"] if item["work_order_no"] == "WO-01")
+    assert work["unallocated_quantity"] == 10
 
 
 def test_mapping_role_requires_company_data_scope_and_separate_activation(

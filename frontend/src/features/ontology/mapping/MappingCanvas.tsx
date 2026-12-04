@@ -177,7 +177,7 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
   return <div ref={graph} className="mapping-graph" aria-label={mode === 'binding' ? '对象与表映射画布' : '对单键画布'}>
     <ReactFlow
       nodes={nodes} nodeTypes={nodeTypes} edges={edges} nodesDraggable={false} nodesConnectable={editable}
-      elementsSelectable={mode === 'join'} edgesReconnectable={false} onConnect={connect} isValidConnection={isValid}
+      edgesReconnectable={false} onConnect={connect} isValidConnection={isValid}
       deleteKeyCode={null} onEdgeClick={(_, edge) => { if (mode === 'join') setSelectedJoin(edge.id); }}
       panOnScroll zoomOnScroll={false} minZoom={0.3} maxZoom={1.5}
       ariaLabelConfig={{

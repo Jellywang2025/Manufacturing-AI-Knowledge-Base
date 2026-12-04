@@ -37,6 +37,7 @@ class Relation(NamedTuple):
 
 
 ORDER_CONTRACT = Relation("sales_orders", "contract_no", "contracts", "contract_no", "订单与合同")
+ORDER_DETAIL_FIELDS = {"product_code", "order_quantity"}
 ORDER_OPPORTUNITY = Relation(
     "sales_orders", "opportunity_no", "opportunities", "opportunity_no", "框架订单与商机"
 )
@@ -181,6 +182,43 @@ def _key_set(warehouse: Warehouse, binding: Binding, key: str) -> tuple[set[str]
     return keys, duplicates
 
 
+def _manual_join_checks(
+    warehouse: Warehouse,
+    sources: list[Resolved],
+    joins: set[tuple[str, str, str, str]],
+    modeled: set[tuple[str, str, str, str]],
+    issues: Findings,
+) -> None:
+    for from_table, from_column, to_table, to_column in sorted(joins - modeled):
+        left = [
+            item.binding.source
+            for item in sources
+            if item.binding.source.table_name == from_table and from_column in item.columns
+        ]
+        right = [
+            item.binding.source
+            for item in sources
+            if item.binding.source.table_name == to_table and to_column in item.columns
+        ]
+        label = f"对单键 {from_table}.{from_column} → {to_table}.{to_column}"
+        if any(ref != left[0] for ref in left) or any(ref != right[0] for ref in right):
+            issues.append(Issue(message=f"{label}匹配到多个来源，请明确唯一批次"))
+            continue
+        keys: set[str] = set()
+        duplicates: set[str] = set()
+        for (raw_key,) in warehouse.rows(right[0], [to_column]):
+            if key := text_value(raw_key):
+                if key in keys:
+                    duplicates.add(key)
+                keys.add(key)
+        values = [
+            key
+            for (raw_key,) in warehouse.rows(left[0], [from_column])
+            if (key := text_value(raw_key))
+        ]
+        _check_reference(values, keys, duplicates, label, issues)
+
+
 def _check_sales(
     warehouse: Warehouse,
     main: dict[str, Resolved],
@@ -262,7 +300,12 @@ def _data_checks(
         _check_reference(foreign, keys, duplicates, f"{obj.name}的主从表", issues)
     if "merged" in paths:
         return preview_allocations(
-            warehouse, main["production_allocations"].binding, works, sales, issues
+            warehouse,
+            main["production_allocations"].binding,
+            works,
+            sales,
+            [detail.binding for detail in details if detail.binding.object == "sales_orders"],
+            issues,
         )
     return [], 0
 
@@ -314,10 +357,39 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
         joins.add(_join_key(join))
 
     mapped = 0
+    modeled: set[tuple[str, str, str, str]] = set()
+    covered_by_details: set[str] = set()
     required = sum(map(len, fields.values())) + len(relations) + len(details)
+    for detail in details:
+        obj = OBJECTS[detail.binding.object]
+        identity = obj.fields[0].code
+        if _has_relation(detail, identity, main.get(obj.code), identity, joins):
+            mapped += 1
+            parent = main[obj.code].binding
+            modeled.add(
+                (
+                    detail.binding.source.table_name,
+                    detail.binding.fields[identity],
+                    parent.source.table_name,
+                    parent.fields[identity],
+                )
+            )
+            if obj.code == "sales_orders":
+                covered_by_details.update(key for key in ORDER_DETAIL_FIELDS if detail.column(key))
+        else:
+            issues.append(
+                Issue(
+                    message=f"{obj.name}从表 {detail.binding.source.table_name} 需要设置主从对单键"
+                )
+            )
     for code, mandatory in fields.items():
         resolved = main.get(code)
-        missing = [key for key in mandatory if not resolved or not resolved.column(key)]
+        missing = [
+            key
+            for key in mandatory
+            if not (resolved and resolved.column(key))
+            and not (code == "sales_orders" and key in covered_by_details)
+        ]
         mapped += len(mandatory) - len(missing)
         if missing:
             obj = OBJECTS[code]
@@ -332,20 +404,20 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
             joins,
         ):
             mapped += 1
-        else:
-            issues.append(Issue(message=f"请设置{relation.label}的对单键"))
-    for detail in details:
-        obj = OBJECTS[detail.binding.object]
-        identity = obj.fields[0].code
-        if _has_relation(detail, identity, main.get(obj.code), identity, joins):
-            mapped += 1
-        else:
-            issues.append(
-                Issue(
-                    message=f"{obj.name}从表 {detail.binding.source.table_name} 需要设置主从对单键"
+            child = main[relation.child].binding
+            parent = main[relation.parent].binding
+            modeled.add(
+                (
+                    child.source.table_name,
+                    child.fields[relation.foreign_key],
+                    parent.source.table_name,
+                    parent.fields[relation.primary_key],
                 )
             )
-
+        else:
+            issues.append(Issue(message=f"请设置{relation.label}的对单键"))
+    if not issues:
+        _manual_join_checks(warehouse, [*main.values(), *details], joins, modeled, issues)
     allocations, count = (
         ([], 0)
         if issues

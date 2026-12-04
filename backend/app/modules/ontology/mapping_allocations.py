@@ -77,18 +77,29 @@ def preview_allocations(
     bridge: Binding,
     works: list[tuple[str, tuple[object, ...]]],
     sales: Binding,
+    sales_details: list[Binding],
     issues: list[Issue],
 ) -> tuple[list[WorkAllocation], int]:
     """按明确的记录逐笔汇总。超额或不可信工单不生成余额。"""
-    orders: dict[str, str] = {}
+    orders: dict[str, set[str]] = {}
     duplicate_orders: set[str] = set()
-    for raw_order, raw_product in warehouse.rows(
-        sales.source, [sales.fields["sales_order_no"], sales.fields["product_code"]]
-    ):
-        order, product = text_value(raw_order), text_value(raw_product)
+    main_columns = [sales.fields["sales_order_no"]]
+    if product_column := sales.fields.get("product_code"):
+        main_columns.append(product_column)
+    for raw_order, *raw_products in warehouse.rows(sales.source, main_columns):
+        order = text_value(raw_order)
         if order in orders:
             duplicate_orders.add(order)
-        orders[order] = product
+        orders[order] = {product for value in raw_products if (product := text_value(value))}
+    if not product_column:
+        for detail in sales_details:
+            if column := detail.fields.get("product_code"):
+                for raw_order, raw_product in warehouse.rows(
+                    detail.source, [detail.fields["sales_order_no"], column]
+                ):
+                    order, product = text_value(raw_order), text_value(raw_product)
+                    if order in orders and product:
+                        orders[order].add(product)
 
     completed: dict[str, tuple[Decimal, str]] = {}
     blocked: set[str] = set()
@@ -137,8 +148,7 @@ def preview_allocations(
                 or not order
                 or order not in orders
                 or order in duplicate_orders
-                or not orders[order]
-                or completed[work][1] != orders[order]
+                or completed[work][1] not in orders[order]
                 or amount is None
             ):
                 issues.append(
