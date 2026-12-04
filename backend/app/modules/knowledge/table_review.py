@@ -2,7 +2,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.modules.knowledge.review_extraction import Fact, normalized
-from app.modules.knowledge.review_types import RecognitionPage, SourceLine, TableStructure
+from app.modules.knowledge.review_types import (
+    RecognitionPage,
+    SourceLine,
+    TableStructure,
+    is_section_heading,
+)
 
 
 @dataclass(frozen=True)
@@ -106,13 +111,23 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
     """按相邻整页组织表格，原表行边界与人工归属结论独立保留。"""
     groups: list[ContinuedTable] = []
     anchors = [item for item in facts if item.field.startswith("parameter_continuation")]
+    headings = {
+        page.page_no: [line.bbox for line in page.lines if is_section_heading(line.text)]
+        for page in pages
+    }
     for page in pages:
         for table in page.tables:
             part = TablePart(page.page_no, table)
             if groups:
                 group = groups[-1]
                 prior = group.parts[-1]
-                if prior.page_no + 1 == page.page_no:
+                if (
+                    prior.page_no + 1 == page.page_no
+                    and not any(bounds[1] < table.bbox[1] for bounds in headings[page.page_no])
+                    and not any(
+                        bounds[1] >= prior.table.bbox[3] for bounds in headings[prior.page_no]
+                    )
+                ):
                     link = next(
                         (
                             item

@@ -12,9 +12,9 @@ from pydantic import BaseModel, Field
 
 from app.modules.knowledge.review_types import (
     PARAMETER,
-    SECTION_HEADING,
     RecognitionPage,
     SourceLine,
+    is_section_heading,
 )
 
 CONFIDENCE = 0.98
@@ -31,6 +31,18 @@ TITLE = re.compile(
     r"^(?:第[一二三四五六七八九十百\d]+条\s*)?(?:交货|供货|交付)(?:条款|时间|期限|安排)\s*[:：]?$"
 )
 GOODS_ROW = re.compile(r"^\s*(\d{1,3})\s+([^\d\s].+)")
+GOODS_NOUN_END = (
+    r"(?:备件|货物|设备|产品|材料|物料|装置|组件|总成|配件|工具|法兰|口罩|电池|轮胎|"
+    r"[机箱台器泵阀柜管线缆床车模炉釜槽罐盘筒板座轮门灯表仪秤料油煤水液气钢铝铜铁布衣鞋胶砖粉剂纸笔])"
+)
+SCOPED_GOODS = re.compile(
+    rf"(?:首批|本批|全部)\s*(?P<name>[\u3400-\u9fffA-Za-z0-9· -]{{0,32}}?"
+    rf"{GOODS_NOUN_END})(?:\s+[A-Za-z0-9][A-Za-z0-9.\-]{{0,14}})?"
+)
+QUALIFIED_GOODS = re.compile(
+    rf"{GOODS_NOUN_END}\s*(?:[和与及]|并非|并不|不是|不一定|没有义务|无义务|没必要|"
+    r"有权不|免于|经|待|通过|原则上|通常|一般|大约|约莫|据称|可能)"
+)
 HEADER = re.compile(
     r"(?:序号.*(?:货物|设备|产品|名称)|(?:货物|设备|产品)名称.*(?:参数|数量)|产品参数)"
 )
@@ -268,14 +280,9 @@ def explicit_due_date(text: str, token: re.Match[str], *, endpoint: bool) -> boo
         subject = re.sub(rf"^{party}\s*", "", obligation[1])
         if not subject or re.fullmatch(r"\s*(?:专用)?(?:备件|货物|设备|产品|材料|物料)", subject):
             return True
-        named = re.fullmatch(r"(?:首批|本批|全部)\s*([\u3400-\u9fffA-Za-z0-9· -]{1,32})", subject)
-        if named:
-            return re.search(r"[\u3400-\u9fff]", named[1]) is not None and not re.search(
-                r"并非|并不|没有义务|无义务|没必要|有权不|免于"
-                r"|经|待|方可|确认|同意|审批|具备|满足|达到|符合|条件|前提|情况下"
-                r"|原则|通常|一般|大约|约莫|[前后时]\s*$|\S\s*[和与及]",
-                named[1],
-            )
+        # 具名主语应当以可识别的货物名词结尾，带条件的小句留给人工核对。
+        named = SCOPED_GOODS.fullmatch(subject)
+        return named is not None and QUALIFIED_GOODS.search(named["name"]) is None
     return endpoint and not before and re.fullmatch(rf"前\s*{action}", after) is not None
 
 
@@ -409,9 +416,7 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
         if (
             int(after_hit[1]) != int(before_hit[1]) + 1
             or abs(before.bbox[0] - after.bbox[0]) > 0.08
-            or any(
-                SECTION_HEADING.match(line.text) and line.bbox[1] < after.bbox[1] for line in right
-            )
+            or any(is_section_heading(line.text) and line.bbox[1] < after.bbox[1] for line in right)
         ):
             continue
         previous_item = next(

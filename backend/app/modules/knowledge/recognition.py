@@ -16,11 +16,11 @@ from PIL import Image, ImageChops, ImageOps
 from app.modules.knowledge.preview import IMAGE_FORMATS, PDF_LOCK
 from app.modules.knowledge.review_types import (
     PARAMETER,
-    SECTION_HEADING,
     RecognitionPage,
     SourceLine,
     TableCell,
     TableStructure,
+    is_section_heading,
 )
 
 DPI = 144
@@ -332,7 +332,7 @@ def electronic_continuation(
     cells: list[TableCell] = []
     last_bottom = 0.0
     for row in grouped_rows(lines):
-        if any(SECTION_HEADING.match(line.text) for line in row):
+        if any(is_section_heading(line.text) for line in row):
             break
         pairs = [
             (line, min(locations, key=lambda col: abs(locations[col] - line.bbox[0])))

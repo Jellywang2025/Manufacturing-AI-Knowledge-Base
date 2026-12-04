@@ -170,6 +170,9 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机和变压器应于2031年4月18日交货。",
         "本批电机并非必须于2031年4月18日交货。",
         "本批电机具备安装条件时应于2031年4月18日交货。",
+        "本批电机不是必须于2031年4月18日交货。",
+        "本批电机通过出厂检验后才须于2031年4月18日交货。",
+        "本批电机质检合格后乙方应于2031年4月18日交货。",
     ],
 )
 def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
@@ -185,7 +188,10 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
     ]
 
 
-@pytest.mark.parametrize("goods", ["本批电机", "首批数控折弯机", "本批 X3 型变压器", "本批和面机"])
+@pytest.mark.parametrize(
+    "goods",
+    ["本批电机", "首批数控折弯机", "本批 X3 型变压器", "本批和面机", "本批高低温环境条件试验箱"],
+)
 def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
     source = SourceLine(
         page_no=1,
@@ -262,6 +268,7 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         "第八节 验收要求",
         "附件一：验收清单",
         "附件A验收清单",
+        "附件Ａ验收清单",
     ):
         new_section = [source(2, heading, 0.05, 0.11), *following]
         assert electronic_continuation(new_section, table[0]) is None
@@ -295,6 +302,19 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     assert any(
         cell["text"] == following[0].text and cell["page_no"] == 2 for cell in current["cells"]
     )
+    # 新附件即使复用原表头，也不能拼入上一张表。
+    repeated_table_lines = [
+        item.model_copy(update={"page_no": 2, "bbox": (x1, y1 + 0.04, x2, y2 + 0.04)})
+        for item in first
+        for x1, y1, x2, y2 in [item.bbox]
+    ]
+    appended = RecognitionPage(
+        page_no=2,
+        source="ELECTRONIC",
+        lines=[source(2, "附件Ａ验收清单", 0.05, 0.11), *repeated_table_lines],
+        tables=electronic_tables(repeated_table_lines),
+    )
+    assert [table["pages"] for table in document_tables([pages[0], appended], [])] == [[1], [2]]
 
 
 @pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])

@@ -1,6 +1,7 @@
 import re
 from math import isfinite
 from typing import Annotated, Literal
+from unicodedata import normalize
 
 from pydantic import AfterValidator, BaseModel, Field
 
@@ -10,8 +11,12 @@ PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
 SECTION_HEADING = re.compile(
     r"^\s*(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*[篇编章节条款]"
     r"|[一二三四五六七八九十]+、"
-    r"|(?:附件|附录)\s*(?:[零〇一二三四五六七八九十百\d]+|[A-Za-z](?![A-Za-z])|[:：]))"
+    r"|(?:附件|附录|附表)\s*(?:[零〇一二三四五六七八九十百\d]+|[A-Za-z](?![A-Za-z])|:))"
 )
+
+
+def is_section_heading(text: str) -> bool:
+    return SECTION_HEADING.match(normalize("NFKC", text)) is not None
 
 
 def validate_box(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
