@@ -42,6 +42,7 @@ from app.modules.knowledge.schemas import (
     DocumentView,
     MembershipView,
     PermissionLogView,
+    PersonalAccess,
     SpaceInput,
     UploadInput,
     UserGrantInput,
@@ -53,6 +54,7 @@ NAMESPACE = "enterprise-docs"
 NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 logger = getLogger(__name__)
 STORAGE_FAILURES = (OSError, MinioException, HTTPError)
+PERSONAL_LOG_PREFIX = "personal:"
 
 
 def unavailable() -> HTTPException:
@@ -388,20 +390,28 @@ def member_access(
 
 
 def access_logs(
-    actor: int, before: dict[tuple[int, int], str], after: dict[tuple[int, int], str]
+    actor: int,
+    before: dict[tuple[int, int], str],
+    after: dict[tuple[int, int], str],
+    *,
+    personal_changes: dict[tuple[int, int], tuple[PersonalAccess, PersonalAccess]] | None = None,
 ) -> list[PermissionLog]:
+    personal_changes = personal_changes or {}
     changes = []
-    for key in sorted(before.keys() | after.keys()):
+    for key in sorted(before.keys() | after.keys() | personal_changes.keys()):
         old, new = before.get(key, Access.DENY), after.get(key, Access.DENY)
-        if old != new:
+        personal = personal_changes.get(key)
+        if old != new or personal is not None:
+            # 同一个人的配置与实际权限共用一条记录。旧值和新值两列保留实际权限语义。
+            field = PERSONAL_LOG_PREFIX + ":".join(personal) if personal else "access"
             changes.append(
                 PermissionLog(
                     document_id=key[0],
                     actor_id=actor,
                     subject_user_id=key[1],
-                    field="access",
-                    old_access=old,
-                    new_access=new,
+                    field=field,
+                    old_access=old if old != new else None,
+                    new_access=new if old != new else None,
                 )
             )
     return changes
@@ -452,7 +462,15 @@ def update_acl(
         before[document.id, user_id] = old_personal.get(user_id, Access.DENY)
         after[document.id, user_id] = new_personal.get(user_id, Access.DENY)
     actor = actor_id(context)
-    changes = access_logs(actor, before, after)
+    personal_changes: dict[tuple[int, int], tuple[PersonalAccess, PersonalAccess]] = {
+        (document.id, user_id): (
+            old_personal.get(user_id, "UNSET"),
+            new_personal.get(user_id, "UNSET"),
+        )
+        for user_id in old_personal.keys() | new_personal.keys()
+        if old_personal.get(user_id) != new_personal.get(user_id)
+    }
+    changes = access_logs(actor, before, after, personal_changes=personal_changes)
     changes.extend(department_grant_logs(actor, document.id, old, form))
     if old.scope_type != document.scope_type:
         changes.append(
@@ -497,22 +515,33 @@ def permission_logs(
         query = query.where(
             PermissionLog.document_id.in_(readable_document_ids(context, document.space_id))
         )
-    records = db.execute(query)
-    return [
-        PermissionLogView(
-            id=log.id,
-            actor_id=log.actor_id,
-            actor_name=name,
-            subject_user_id=log.subject_user_id,
-            subject_dept_id=log.subject_dept_id,
-            subject_name=department_name if log.subject_dept_id is not None else subject_name,
-            field=log.field,
-            old_access=log.old_access,
-            new_access=log.new_access,
-            created_at=as_utc(log.created_at),
+    views = []
+    for log, name, subject_name, department_name in db.execute(query):
+        field = log.field
+        old_personal: PersonalAccess | None = None
+        new_personal: PersonalAccess | None = None
+        if field.startswith(PERSONAL_LOG_PREFIX):
+            previous, current = field.removeprefix(PERSONAL_LOG_PREFIX).split(":")
+            old_personal = "UNSET" if previous == "UNSET" else Access(previous)
+            new_personal = "UNSET" if current == "UNSET" else Access(current)
+            field = "personal" if log.old_access is None else "access"
+        views.append(
+            PermissionLogView(
+                id=log.id,
+                actor_id=log.actor_id,
+                actor_name=name,
+                subject_user_id=log.subject_user_id,
+                subject_dept_id=log.subject_dept_id,
+                subject_name=department_name if log.subject_dept_id is not None else subject_name,
+                field=field,
+                old_access=log.old_access,
+                new_access=log.new_access,
+                old_personal_access=old_personal,
+                new_personal_access=new_personal,
+                created_at=as_utc(log.created_at),
+            )
         )
-        for log, name, subject_name, department_name in records
-    ]
+    return views
 
 
 def readable_document(

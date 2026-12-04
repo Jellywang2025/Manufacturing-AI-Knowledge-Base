@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
@@ -7,6 +7,7 @@ from app.modules.knowledge.models import Access, Scope, Status
 from app.modules.system.schemas import Id, Input, Label
 
 Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+PersonalAccess = Access | Literal["UNSET"]
 
 
 class SpaceInput(Input):
@@ -90,4 +91,6 @@ class PermissionLogView(BaseModel):
     field: str
     old_access: str | None
     new_access: str | None
+    old_personal_access: PersonalAccess | None = None
+    new_personal_access: PersonalAccess | None = None
     created_at: datetime

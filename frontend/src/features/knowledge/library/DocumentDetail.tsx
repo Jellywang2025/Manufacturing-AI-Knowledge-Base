@@ -52,10 +52,12 @@ const departmentAccessNames = {
   DEPT_AND_CHILD: '本部门及下级',
 };
 
+const personalAccessNames = { ...accessNames, UNSET: '未单独设置', DENY: '明确禁止' };
+
 function logChange(log: PermissionLog) {
   switch (log.field) {
     case 'access':
-      return [log.subject_name ?? '人员', accessNames[log.old_access as Access], accessNames[log.new_access as Access]];
+      return [`${log.subject_name ?? '人员'}的实际权限`, accessNames[log.old_access as Access], accessNames[log.new_access as Access]];
     case 'scope':
       return ['授权范围', scopeNames[log.old_access as Scope], scopeNames[log.new_access as Scope]];
     case 'download':
@@ -75,9 +77,12 @@ function Logs({ api, id, revision }: { api: Api; id: number; revision: number })
     <h3>权限日志</h3>
     <ResourceState state={resource}>{(logs) => logs.length ? <ol>
       {logs.map((log) => {
-        const [label, before, after] = logChange(log);
+        const effective = logChange(log);
+        const before = log.old_personal_access;
+        const after = log.new_personal_access;
         return <li key={log.id}>
-          <p>{log.actor_name}将「{label}」由{before}调整为{after}</p>
+          {before && after && <p>{log.actor_name}将「{log.subject_name ?? '人员'}的个人授权」由{personalAccessNames[before]}调整为{personalAccessNames[after]}</p>}
+          {effective && <p>{log.actor_name}将「{effective[0]}」由{effective[1]}调整为{effective[2]}</p>}
           <time dateTime={log.created_at}>{new Date(log.created_at).toLocaleString('zh-CN', { hour12: false })}</time>
         </li>;
       })}

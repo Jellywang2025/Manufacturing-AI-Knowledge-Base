@@ -127,20 +127,41 @@ def add_department_events(db: Connection) -> set[int]:
     )
 
 
+def add_personal_events(db: Connection) -> set[int]:
+    return set(
+        db.scalars(
+            sa.text("""
+        INSERT INTO kb_permission_log
+        (document_id, actor_id, subject_user_id, field, old_access, new_access, created_at)
+        VALUES (1, 1, 2, 'personal:UNSET:READ', NULL, NULL, :time),
+               (1, 1, 2, 'personal:READ:DISCOVER', 'READ', 'DISCOVER', :time)
+        RETURNING id
+    """),
+            {"time": TIME},
+        )
+    )
+
+
 def history(db: Connection) -> list[dict[str, Any]]:
     log = sa.Table("kb_permission_log", sa.MetaData(), autoload_with=db)
     return [dict(row) for row in db.execute(sa.select(log).order_by(log.c.id.desc())).mappings()]
 
 
-@pytest.mark.parametrize("with_departments", [True, False], ids=["有部门事件", "只有旧版事件"])
-def test_ac09_department_history_roundtrips_without_reusing_ids(
-    history_db: Engine, with_departments: bool
+@pytest.mark.parametrize(
+    "with_departments,with_personal",
+    [(True, False), (False, False), (False, True), (True, True)],
+    ids=["部门事件", "只有旧版事件", "个人配置事件", "部门和个人配置事件"],
+)
+def test_ac09_history_roundtrips_without_reusing_ids(
+    history_db: Engine, with_departments: bool, with_personal: bool
 ) -> None:
     with history_db.begin() as db:
         migrate(db, "head")
         seed_document(db)
         add_legacy_events(db, TIME)
-        departments = add_department_events(db) if with_departments else set()
+        archived = add_department_events(db) if with_departments else set()
+        if with_personal:
+            archived.update(add_personal_events(db))
         db.execute(
             sa.text("""
             INSERT INTO ontology_mapping_version (workspace_id, created_by, created_at, draft, yaml)
@@ -162,7 +183,7 @@ def test_ac09_department_history_roundtrips_without_reusing_ids(
             assert visible == [
                 {name: value for name, value in row.items() if name != "subject_dept_id"}
                 for row in expected
-                if row["id"] not in departments
+                if row["id"] not in archived
             ]
             newer = add_legacy_events(db, TIME + timedelta(minutes=turn))
             written = [
@@ -192,13 +213,15 @@ def test_ac09_fresh_database_roundtrip_keeps_empty_history(history_db: Engine) -
         assert revisions(db) == {"0008"}
 
 
-@pytest.mark.parametrize("problem", ["编号", "工作空间"])
+@pytest.mark.parametrize("problem", ["编号", "部门工作空间", "个人工作空间"])
 def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, problem: str) -> None:
     with history_db.begin() as db:
         migrate(db, "head")
         seed_document(db)
         add_legacy_events(db, TIME)
-        departments = add_department_events(db)
+        archived = (
+            add_personal_events(db) if problem == "个人工作空间" else add_department_events(db)
+        )
         original = history(db)
         migrate(db, "0006", downgrade=True)
         if problem == "编号":
@@ -209,7 +232,7 @@ def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, proble
                     (id, document_id, actor_id, field, old_access, new_access, created_at)
                     VALUES (:id, 1, 1, 'download', 'BLOCK', 'ALLOW', :time)
                 """),
-                {"id": min(departments), "time": TIME + timedelta(minutes=1)},
+                {"id": min(archived), "time": TIME + timedelta(minutes=1)},
             )
         else:
             db.execute(
@@ -217,20 +240,28 @@ def test_ac09_invalid_restore_preserves_both_log_sets(history_db: Engine, proble
                     "INSERT INTO sys_workspace (id, code, name) VALUES (2, 'other', '其他工厂')"
                 )
             )
-            db.execute(sa.text("UPDATE sys_dept SET workspace_id = 2 WHERE id = 1"))
+            if problem == "个人工作空间":
+                db.execute(sa.text("UPDATE sys_user SET workspace_id = 2 WHERE id = 2"))
+            else:
+                db.execute(sa.text("UPDATE sys_dept SET workspace_id = 2 WHERE id = 1"))
         visible = history(db)
 
-    with pytest.raises(RuntimeError, match=problem), history_db.begin() as db:
+    with (
+        pytest.raises(RuntimeError, match="编号" if problem == "编号" else "工作空间"),
+        history_db.begin() as db,
+    ):
         migrate(db, "head")
     with history_db.begin() as db:
         assert revisions(db) == {"0005", "0006"}
         assert history(db) == visible
-        archived = db.execute(sa.text(f"SELECT id FROM {ARCHIVE} ORDER BY id")).scalars().all()
-        assert archived == sorted(departments)
+        retained = db.execute(sa.text(f"SELECT id FROM {ARCHIVE} ORDER BY id")).scalars().all()
+        assert retained == sorted(archived)
         if problem == "编号":
             db.execute(
-                sa.text("DELETE FROM kb_permission_log WHERE id = :id"), {"id": min(departments)}
+                sa.text("DELETE FROM kb_permission_log WHERE id = :id"), {"id": min(archived)}
             )
+        elif problem == "个人工作空间":
+            db.execute(sa.text("UPDATE sys_user SET workspace_id = 1 WHERE id = 2"))
         else:
             db.execute(sa.text("UPDATE sys_dept SET workspace_id = 1 WHERE id = 1"))
         migrate(db, "head")

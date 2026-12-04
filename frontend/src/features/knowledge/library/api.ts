@@ -49,9 +49,11 @@ export type PermissionLog = {
   actor_name: string;
   subject_dept_id: number | null;
   subject_name: string | null;
-  field: 'access' | 'scope' | 'download' | 'department';
+  field: 'access' | 'scope' | 'download' | 'department' | 'personal';
   old_access: string | null;
   new_access: string | null;
+  old_personal_access?: Access | 'UNSET' | null;
+  new_personal_access?: Access | 'UNSET' | null;
   created_at: string;
 };
 
