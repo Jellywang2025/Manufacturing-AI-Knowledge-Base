@@ -51,6 +51,11 @@ ALLOCATION_WORK = Relation(
 ALLOCATION_SALE = Relation(
     "production_allocations", "sales_order_no", "sales_orders", "sales_order_no", "分配记录与订单"
 )
+PATH_RELATIONS: dict[PathCode, tuple[Relation, ...]] = {
+    "framework": (ORDER_OPPORTUNITY,),
+    "make_to_order": (WORK_ORDER,),
+    "merged": (ALLOCATION_WORK, ALLOCATION_SALE),
+}
 
 
 class Findings(list[Issue]):
@@ -73,17 +78,22 @@ class Resolved:
 
 def _requirements(paths: set[PathCode]) -> tuple[dict[str, tuple[str, ...]], list[Relation]]:
     fields = BASE_FIELDS.copy()
-    relations = [ORDER_CONTRACT]
+    relations = [
+        ORDER_CONTRACT,
+        *(
+            relation
+            for path, group in PATH_RELATIONS.items()
+            if path in paths
+            for relation in group
+        ),
+    ]
     if "framework" in paths:
         fields["opportunities"] = ("opportunity_no",)
         fields["sales_orders"] += ("opportunity_no",)
-        relations.append(ORDER_OPPORTUNITY)
     if "make_to_order" in paths:
         fields["work_orders"] += ("sales_order_no",)
-        relations.append(WORK_ORDER)
     if "merged" in paths:
         fields["production_allocations"] = ("work_order_no", "sales_order_no", "allocated_quantity")
-        relations.extend((ALLOCATION_WORK, ALLOCATION_SALE))
     if CONTRACT_PATHS <= paths:
         fields["contracts"] += ("contract_type",)
     if PRODUCTION_PATHS <= paths:
@@ -136,6 +146,27 @@ def _binding_sources(
 
 def _join_key(join: Join) -> tuple[str, str, str, str]:
     return join.from_table, join.from_column, join.to_table, join.to_column
+
+
+def _inactive_join_keys(draft: Draft, paths: set[PathCode]) -> set[tuple[str, str, str, str]]:
+    main = {item.object: item for item in draft.bindings if item.kind != "detail"}
+    active: set[tuple[str, str, str, str]] = set()
+    inactive: set[tuple[str, str, str, str]] = set()
+    for selected, relations in [
+        (True, (ORDER_CONTRACT,)),
+        *((path in paths, group) for path, group in PATH_RELATIONS.items()),
+    ]:
+        keys = active if selected else inactive
+        for relation in relations:
+            child, parent = main.get(relation.child), main.get(relation.parent)
+            if (
+                child
+                and parent
+                and (left := child.fields.get(relation.foreign_key))
+                and (right := parent.fields.get(relation.primary_key))
+            ):
+                keys.add((child.source.table_name, left, parent.source.table_name, right))
+    return inactive - active
 
 
 def _has_relation(
@@ -212,11 +243,7 @@ def _manual_join_checks(
                 if key in keys:
                     duplicates.add(key)
                 keys.add(key)
-        values = [
-            key
-            for (raw_key,) in warehouse.rows(left[0], [from_column])
-            if (key := text_value(raw_key))
-        ]
+        values = [text_value(raw_key) for (raw_key,) in warehouse.rows(left[0], [from_column])]
         _check_reference(values, keys, duplicates, label, issues)
 
 
@@ -231,6 +258,7 @@ def _check_sales(
     contracts = main["contracts"].binding
     contract_types: dict[str, str] = {}
     duplicate_contracts: set[str] = set()
+    relevant_contracts: set[str] = set()
     contract_fields = [contracts.fields["contract_no"]]
     if mode := main["contracts"].column("contract_type"):
         contract_fields.append(mode)
@@ -240,7 +268,10 @@ def _check_sales(
         key = text_value(raw_key)
         if key in contract_types:
             duplicate_contracts.add(key)
-        contract_types[key] = types.get(text_value(raw_mode[0]), "") if raw_mode else fallback
+        kind = types.get(text_value(raw_mode[0]), "") if raw_mode else fallback
+        if not kind or kind in paths:
+            relevant_contracts.add(key)
+        contract_types[key] = kind
 
     sales_fields = [sales.fields["sales_order_no"], sales.fields["contract_no"]]
     if "framework" in paths:
@@ -256,6 +287,9 @@ def _check_sales(
         if order in seen:
             sales_orders.duplicates.add(order)
         seen.add(order)
+        if contract in duplicate_contracts and contract in relevant_contracts:
+            joined_contracts.append(contract)
+            continue
         if contract in contract_types:
             kind = contract_types[contract]
             if not kind:
@@ -281,6 +315,23 @@ def _check_sales(
     return sales_orders
 
 
+def _check_work_identities(
+    works: list[tuple[str, tuple[object, ...]]], issues: Findings
+) -> set[str]:
+    seen: set[str] = set()
+    blocked: set[str] = set()
+    for _, (raw_work, *_) in works:
+        work = text_value(raw_work)
+        if work and work not in seen:
+            seen.add(work)
+        elif work not in blocked:
+            blocked.add(work)
+            issues.append(
+                Issue(message=f"工单号 {work} 重复，请选定有效批次" if work else "生产工单号为空")
+            )
+    return blocked
+
+
 def _data_checks(
     warehouse: Warehouse,
     main: dict[str, Resolved],
@@ -296,6 +347,7 @@ def _data_checks(
     if "make_to_order" in paths:
         requested += ("sales_order_no",)
     works = production_rows(warehouse, work, requested, paths & PRODUCTION_PATHS, overrides, issues)
+    blocked_work_orders = _check_work_identities(works, issues)
     if "make_to_order" in paths:
         direct = [text_value(row[3]) for mode, row in works if mode == "make_to_order"]
         _check_reference(
@@ -318,6 +370,7 @@ def _data_checks(
             sales,
             [detail.binding for detail in details if detail.binding.object == "sales_orders"],
             sales_orders,
+            blocked_work_orders,
             issues,
         )
     return [], 0
@@ -352,7 +405,11 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)
 
     joins: set[tuple[str, str, str, str]] = set()
+    inactive_joins = _inactive_join_keys(draft, paths)
     for join in draft.joins:
+        key = _join_key(join)
+        if key in inactive_joins:
+            continue
         if (join.from_table in inactive and join.from_table not in visible_columns) or (
             join.to_table in inactive and join.to_table not in visible_columns
         ):
@@ -367,7 +424,7 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
                 )
             )
             continue
-        joins.add(_join_key(join))
+        joins.add(key)
 
     mapped = 0
     modeled: set[tuple[str, str, str, str]] = set()

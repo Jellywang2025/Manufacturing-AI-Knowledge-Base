@@ -84,6 +84,147 @@ def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories
     )
 
 
+def test_configured_hand_link_reports_unassigned_rows(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    shipments = next(item for item in draft["bindings"] if item["object"] == "shipments")
+    batch = land_sheet(
+        client,
+        auth,
+        "shipments",
+        list(shipments["fields"].values()),
+        [
+            ("SN-02", "0007", 10, "2026-05-11", "2026-05-12"),
+            ("SN-03", None, 20, "2026-05-12", None),
+        ],
+    )
+    shipments["source"].update(batch_id=batch, sheet_name="shipments")
+    draft["joins"].append(
+        {
+            "from_table": "raw_shipments",
+            "from_column": "sales_order_no",
+            "to_table": "raw_sales_orders",
+            "to_column": "sales_order_no",
+        }
+    )
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "raw_shipments.sales_order_no" in issue["message"] and "1 行" in issue["message"]
+        for issue in checked["issues"]
+    )
+
+
+def test_make_to_order_detects_one_work_order_with_two_sales_orders(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    sales_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(sales["fields"].values()),
+        [
+            ("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12"),
+            ("0012", "HT-01", "CRM-01", "C-01", "P-01", 40, 400, "2026-05-18"),
+        ],
+    )
+    sales["source"].update(batch_id=sales_batch, sheet_name="sales_orders")
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [
+            ("WO-01", "make_to_order", "0007", "P-01", 60, "2026-05-11"),
+            ("WO-01", "make_to_order", "0012", "P-01", 40, "2026-05-12"),
+        ],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("工单号 WO-01 重复" in issue["message"] for issue in checked["issues"])
+
+
+def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
+    factories: Factories,
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    sales_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(sales["fields"].values()),
+        [
+            ("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12"),
+            ("0012", "HT-02", "CRM-UNKNOWN", "C-01", "P-01", 40, 400, "2026-05-18"),
+        ],
+    )
+    sales["source"].update(batch_id=sales_batch, sheet_name="sales_orders")
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    batch = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [
+            ("HT-01", "C-01", "direct", "2026-05-01", 600),
+            ("HT-02", "C-01", "framework", "2026-05-01", 400),
+        ],
+    )
+    contracts["source"].update(batch_id=batch, sheet_name="contracts")
+    draft["joins"].append(
+        {
+            "from_table": "raw_sales_orders",
+            "from_column": "opportunity_no",
+            "to_table": "raw_opportunities",
+            "to_column": "opportunity_no",
+        }
+    )
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert "to_table: raw_opportunities" in checked["yaml"]
+
+    draft["enabled_paths"].append("framework")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("框架订单与商机" in issue["message"] for issue in checked["issues"])
+
+
+def test_conflicting_contract_types_block_the_referenced_contract(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    same_no = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [
+            ("HT-01", "C-01", "direct", "2026-05-01", 600),
+            ("HT-01", "C-01", "framework", "2026-05-01", 400),
+        ],
+    )
+    contracts["source"].update(batch_id=same_no, sheet_name="contracts")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "订单与合同" in issue["message"] and "多个记录" in issue["message"]
+        for issue in checked["issues"]
+    )
+
+
 def test_fractional_allocations_conserve_the_exact_completed_quantity(factories: Factories) -> None:
     client, _, auth = factories
     draft = landed_mapping(client, auth, merged=True)

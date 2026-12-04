@@ -87,6 +87,7 @@ def preview_allocations(
     sales: Binding,
     sales_details: list[Binding],
     sales_orders: SalesOrders,
+    blocked_work_orders: set[str],
     issues: list[Issue],
 ) -> tuple[list[WorkAllocation], int]:
     """按明确的记录逐笔汇总。超额或不可信工单不生成余额。"""
@@ -108,14 +109,9 @@ def preview_allocations(
                     orders[order].add(product)
 
     completed: dict[str, tuple[Decimal, str]] = {}
-    blocked: set[str] = set()
-    seen: set[str] = set()
+    blocked = blocked_work_orders.copy()
     for mode, (raw_work, raw_total, raw_product, *_) in works:
         work, product = text_value(raw_work), text_value(raw_product)
-        if work in seen:
-            issues.append(Issue(message=f"分配检查发现工单号 {work} 重复，请选定有效批次"))
-            blocked.add(work)
-        seen.add(work)
         if mode != "merged":
             continue
         total = quantity(raw_total)
