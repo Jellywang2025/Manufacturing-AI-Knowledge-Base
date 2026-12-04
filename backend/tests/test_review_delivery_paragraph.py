@@ -253,6 +253,18 @@ def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> No
             "READY",
         ),
         ("同时，乙方实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
+        (
+            "同时，叉车实际于2041年10月7日到货，原叉车交期不再适用。",
+            "actual_arrival_date",
+            None,
+            "PENDING",
+        ),
+        (
+            "同时，叉车分批交货，叉车交货期限以采购订单为准。",
+            "delivery_batches",
+            "同时,叉车分批交货,叉车交货期限以采购订单为准。",
+            "READY",
+        ),
         ("但叉车实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
         (
             "且叉车分批交货，第一批为10台。",
@@ -349,6 +361,7 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section(new_head
         ("heading", "9、付款与交货验收"),
         ("heading", "9、合同价款及支付"),
         ("heading", "9.1 付款方式"),
+        ("heading", "9.1付款方式"),
         ("heading", "付款及结算方式"),
         ("before", "交货前提：甲方已支付首期款。"),
         ("before", "以下交货期限以乙方收到甲方首期款为前提。"),
@@ -383,12 +396,20 @@ def test_ac05_specific_restrictions_prevent_unqualified_publication(
         pages.insert(
             0, RecognitionPage(page_no=1, source="ELECTRONIC", lines=source_lines(text, page_no=1))
         )
-    [deadline] = extract(pages)
+    facts = {fact.field: fact for fact in extract(pages)}
+    deadline = facts.pop("completion_deadline")
     assert (deadline.field, deadline.status, deadline.value) == (
         "completion_deadline",
         "PENDING",
         None,
     )
+    if position == "after" and "分批" in text:
+        assert facts["delivery_batches"].evidence == pages[-1].lines[-1:]
+    elif position == "after" and "实际于" in text:
+        assert facts["actual_arrival_date"].evidence == pages[-1].lines[-1:]
+        assert facts["actual_arrival_date"].status == "PENDING"
+    else:
+        assert facts == {}
 
 
 def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -> None:
@@ -401,13 +422,23 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
     )
 
 
-@pytest.mark.parametrize("position", ["before", "after"])
-def test_ac05_numbered_term_referring_to_the_obligation_requires_review(position: str) -> None:
+@pytest.mark.parametrize(
+    ("position", "restriction"),
+    [
+        ("before", "3、甲方付清首期款后，下款交货义务方可生效。"),
+        ("before", "3、甲方付清首期款后，乙方方可开始下款交货。"),
+        ("after", "5、上述第4项的交货期限由双方另行约定。"),
+        ("after", "5、上述第4项约定的日期仅适用于第一批过滤装置。"),
+    ],
+)
+def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
+    position: str, restriction: str
+) -> None:
     texts = ["4、" + DEADLINE, RATE, LOCATION, REQUIREMENT]
     if position == "before":
-        texts.insert(0, "3、甲方付清首期款后，下款交货义务方可生效。")
+        texts.insert(0, restriction)
     else:
-        texts.append("5、上述第4项的交货期限由双方另行约定。")
+        texts.append(restriction)
     lines = source_lines(*texts)
     [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
     limits = lines[:1] if position == "before" else lines[-1:]

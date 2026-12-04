@@ -81,7 +81,7 @@ AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
 DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
 
 ITEM_START = re.compile(r"(?:\d{1,3}\s*(?:、|\.(?!\d))|\(\s*[\d一二三四五六七八九十]{1,3}\s*\))\s*")
-SUBSECTION_START = re.compile(r"\d{1,3}(?:\.\d{1,3})+\s+")
+SUBSECTION_START = re.compile(r"\d{1,3}(?:\.\d{1,3})+\s*(?=[\u3400-\u9fff])")
 SELLER = r"(?:乙方|供方|卖方|供应商|供货方|承包方)"
 PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
 OBLIGATION_START = re.compile(
@@ -121,7 +121,10 @@ UNCERTAIN_TARGET = re.compile(
     r"|由.{1,12}(?:确定|指定|选择|选定|挑选)"
 )
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
-DELIVERY_LIMIT_SUBJECT = re.compile(r"交期|(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务)")
+DELIVERY_LIMIT_SUBJECT = re.compile(
+    r"交期|约定的?日期|(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务)"
+    r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货)"
+)
 DELIVERY_LIMIT = re.compile(
     r"另议|另行|仅|只适用|为准|前提|生效|方可|才可|取消|终止|调整|变更|改为|延后|延期|暂停|不再适用"
 )
@@ -498,6 +501,26 @@ def restricts_delivery(text: str) -> bool:
     return bool(DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
 
 
+def limits_scoped_goods(line: CandidateLine, goods: str) -> bool:
+    if not restricts_delivery(line.text):
+        return False
+    other = delivery_fact(line, None)
+    if other and other.field in {"delivery_batches", "actual_arrival_date"}:
+        # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
+        subject = re.match(
+            rf"(?:(?:同时|且|并|但)\s*[,，]?\s*)?(?:本项目|本合同)?"
+            rf"(?P<goods>[\u3400-\u9fffA-Za-z0-9-]{{0,32}}?{GOODS_NOUN_END})(?:分批|分期|实际|实到)",
+            line.text,
+        )
+        if subject and not re.search(r"货物|上述|前述|[与和及或]", subject["goods"]):
+            return (
+                goods in line.text
+                or subject["goods"] in goods
+                or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", line.text) is not None
+            )
+    return True
+
+
 def preceding_clause_limits_delivery(
     line: CandidateLine, current: CandidateLine, section: SourceLine | None
 ) -> bool:
@@ -539,27 +562,27 @@ def delivery_paragraph(
         ):
             break
         prior = sources[-1]
-        if normalized(prior.text).endswith(("。", ".")) and not restriction:
-            current = line.sources[0]
-            # 句号后的重新缩进或明显加宽的行距是段落边界。
-            if continues is None and (
-                current.bbox[0] - prior.bbox[0] > 0.025
-                or (
-                    len(sources) > 1
-                    and current.bbox[1] - prior.bbox[1]
-                    > 1.6 * (prior.bbox[1] - sources[-2].bbox[1])
-                )
-            ):
-                break
+        if normalized(prior.text).endswith(("。", ".")):
             independent = delivery_fact(line, None)
-            if independent and (
-                continues is None
-                or (
-                    independent.field in {"delivery_batches", "actual_arrival_date"}
-                    and not line.text.startswith("否则")
-                )
+            if (
+                independent
+                and independent.field in {"delivery_batches", "actual_arrival_date"}
+                and not line.text.startswith("否则")
             ):
                 break
+            if not restriction and continues is None:
+                current = line.sources[0]
+                # 句号后的重新缩进或明显加宽的行距是段落边界。
+                if (
+                    independent
+                    or current.bbox[0] - prior.bbox[0] > 0.025
+                    or (
+                        len(sources) > 1
+                        and current.bbox[1] - prior.bbox[1]
+                        > 1.6 * (prior.bbox[1] - sources[-2].bbox[1])
+                    )
+                ):
+                    break
         sources.append(line.sources[0])
         end += 1
     if len(sources) < 2:
@@ -599,9 +622,9 @@ def delivery_paragraph(
         or not valid_delivery_scope(scope, text[scope.end() :])
     ):
         reason = "需按整段核对交货标的、期限和适用限制"
-    if reason is None and end < len(lines):
+    if reason is None and scope is not None and end < len(lines):
         following = lines[end]
-        if restricts_delivery(following.text) and adjacent_clause_lines(
+        if limits_scoped_goods(following, scope["goods"].strip()) and adjacent_clause_lines(
             sources[-1], following.sources[0]
         ):
             reason = "后续条款限制了本段的交货期限，需核对"
