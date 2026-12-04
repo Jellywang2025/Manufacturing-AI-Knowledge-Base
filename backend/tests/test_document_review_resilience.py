@@ -168,6 +168,8 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机经甲方确认后应于2031年4月18日交货。",
         "本批电机原则上应于2031年4月18日交货。",
         "本批电机和变压器应于2031年4月18日交货。",
+        "本批电机并非必须于2031年4月18日交货。",
+        "本批电机具备安装条件时应于2031年4月18日交货。",
     ],
 )
 def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
@@ -183,7 +185,7 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
     ]
 
 
-@pytest.mark.parametrize("goods", ["本批电机", "首批数控折弯机", "本批 X3 型变压器"])
+@pytest.mark.parametrize("goods", ["本批电机", "首批数控折弯机", "本批 X3 型变压器", "本批和面机"])
 def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
     source = SourceLine(
         page_no=1,
@@ -254,7 +256,13 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     assert electronic_continuation([source(2, "96. 合同变更事项。", 0.55, 0.17)], table[0]) is None
     continued = electronic_continuation(following, table[0])
     assert continued is not None
-    for heading in ("第八条 违约责任", "第八章 验收条件", "第八节 验收要求", "附件一：验收清单"):
+    for heading in (
+        "第八条 违约责任",
+        "第八章 验收条件",
+        "第八节 验收要求",
+        "附件一：验收清单",
+        "附件A验收清单",
+    ):
         new_section = [source(2, heading, 0.05, 0.11), *following]
         assert electronic_continuation(new_section, table[0]) is None
         assert not extract(

@@ -271,7 +271,10 @@ def explicit_due_date(text: str, token: re.Match[str], *, endpoint: bool) -> boo
         named = re.fullmatch(r"(?:首批|本批|全部)\s*([\u3400-\u9fffA-Za-z0-9· -]{1,32})", subject)
         if named:
             return re.search(r"[\u3400-\u9fff]", named[1]) is not None and not re.search(
-                r"经|待|方可|后|确认|同意|审批|原则|通常|一般|大约|[和与及]", named[1]
+                r"并非|并不|没有义务|无义务|没必要|有权不|免于"
+                r"|经|待|方可|确认|同意|审批|具备|满足|达到|符合|条件|前提|情况下"
+                r"|原则|通常|一般|大约|约莫|[前后时]\s*$|\S\s*[和与及]",
+                named[1],
             )
     return endpoint and not before and re.fullmatch(rf"前\s*{action}", after) is not None
 
