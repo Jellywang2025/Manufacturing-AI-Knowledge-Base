@@ -268,6 +268,9 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方于2031年4月19日未完成实际到货。",
         "乙方须于2031年4月19日实际到货。",
         "乙方将于2031年4月19日实际到货。",
+        "乙方是否已于2031年4月19日到货？",
+        "如乙方已于2031年4月19日到货，请安排卸货。",
+        "实际到货日期为2031年4月19日或2031年4月20日。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
@@ -301,6 +304,33 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
         422,
     )
     assert "actual_arrival_date" not in formal(case)
+
+
+def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    both = line("付款日期为2031年4月20日，实际到货日期为2031年4月19日。", 48, 660)
+
+    class WithTwoDates:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, both] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithTwoDates()
+    recognize(case, force=True)
+    item = review_items(case)["actual_arrival_date"]
+    x1, y1, x2, y2 = item["evidence"][0]["bbox"]
+    width = x2 - x1
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19"}
+    wrong = {"page_no": 2, "bbox": [x1, y1, x1 + width * 0.52, y2], "text": "2031年4月19日"}
+    assert_status(decide(case, [{**change, "source": wrong}]), 422)
+    assert "actual_arrival_date" not in formal(case)
+    right = {**wrong, "bbox": [x1 + width * 0.61, y1, x2, y2]}
+    assert_status(decide(case, [{**change, "source": right}]), 204)
+    assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == right["bbox"]
 
 
 def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(

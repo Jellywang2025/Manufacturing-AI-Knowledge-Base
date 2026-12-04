@@ -479,51 +479,59 @@ def observed_date(token: re.Match[str]) -> str | None:
         return None
 
 
+def records_actual_arrival(before: str, after: str) -> bool:
+    sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
+    if re.match(r"如(?!实)|假如|若|倘|一旦|只有|只要", sentence) or re.match(
+        r"[^.。;；!?！？]*[?？]", after
+    ):
+        return False
+    # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
+    before = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", before)[-1])
+    after = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0])
+    clause = before + after
+    if DATE_SPAN.search(clause):
+        return False
+    if any(
+        item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
+    ) or re.search(
+        r"待确认|待定|未确定|是否|能否|预计|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
+        r"|约定|要求|必须|承诺|拟于|将于|将在|将会|将要|如果|若"
+        r"|(?:应当?|须|需)(?:于|在|实际)"
+        r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
+        clause,
+    ):
+        return False
+    if re.search(
+        r"(?:实际(?:到货|送达)|(?:到货|送达)实际)(?:日期|时间)?(?:为|是|:|于|在)?$", before
+    ):
+        return True
+    arrived = re.match(r"(?P<done>已(?:经)?实际|已(?:经)?|实际)?(?:到货|送达)(?!率)", after)
+    return arrived is not None and (
+        before.endswith(("已于", "已在", "实际于", "实际在"))
+        or (arrived["done"] is not None and (not before or before.endswith(("于", "在"))))
+    )
+
+
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
+    if field == "actual_arrival_date":
+        matches = [
+            token
+            for token in dates
+            if records_actual_arrival(text[: token.start()], text[token.end() :])
+        ]
+        return matches[0] if len(matches) == 1 else None
     if len(dates) != 1:
         return None
     token = dates[0]
-    before, after = text[: token.start()], text[token.end() :]
-    if field == "actual_arrival_date":
-        # 同行的到货说明可能与付款、验收等日期并排。实际日期须由自己的分句说明。
-        before = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", before)[-1])
-        after = re.sub(r"\s+", "", re.split(r"[,.，。;；!?！？]", after, maxsplit=1)[0])
-        clause = before + after
-        if any(
-            item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
-        ) or re.search(
-            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
-            r"|约定|要求|必须|承诺|拟于|将于|将在|将会|将要|如果|若"
-            r"|(?:应当?|须|需)(?:于|在|实际)"
-            r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
-            clause,
-        ):
-            return None
-        label = re.search(
-            r"(?:实际(?:到货|送达)|(?:到货|送达)实际)(?:日期|时间)?(?:为|是|:|于|在)?$", before
-        )
-        arrived = re.match(r"(?P<done>已(?:经)?实际|已(?:经)?|实际)?(?:到货|送达)(?!率)", after)
-        if not label and not (
-            arrived
-            and (
-                before.endswith(("已于", "已在", "实际于", "实际在"))
-                or (arrived["done"] and (not before or before.endswith(("于", "在"))))
-            )
-        ):
-            return None
     # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
-    original_text = before + "2000年1月2日" + after
+    original_text = text[: token.start()] + "2000年1月2日" + text[token.end() :]
     clean = [
         line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
         for line in sources
     ]
     match = delivery_fact(CandidateLine(original_text, clean), None)
-    if (
-        match
-        and match.field == field
-        and (match.status == "READY" or field == "actual_arrival_date")
-    ):
+    if match and match.field == field and match.status == "READY":
         return token
     return None
 
@@ -537,18 +545,19 @@ def date_source(
 ) -> list[SourceLine]:
     matches = []
     for line in page_lines(page):
-        if not date_in_field(field, line.text, line.sources):
+        token = date_in_field(field, line.text, line.sources)
+        if token is None or (expected is not None and observed_date(token) != expected):
             continue
         value_line = line.sources[-1]
         text = normalized(value_line.text)
-        token = DATE_SPAN.search(text)
-        if token is None or (expected is not None and observed_date(token) != expected):
+        value_offset = len(line.text) - len(text)
+        if token.start() < value_offset:
             continue
         if covers_field_box(
             selection,
             line.sources,
-            line_x_at(value_line, text, token.start()),
-            line_x_at(value_line, text, token.end()),
+            line_x_at(value_line, text, token.start() - value_offset),
+            line_x_at(value_line, text, token.end() - value_offset),
         ):
             matches.append(line.sources)
     return matches[0] if len(matches) == 1 else []
