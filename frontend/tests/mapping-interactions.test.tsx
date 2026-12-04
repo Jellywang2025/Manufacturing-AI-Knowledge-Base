@@ -33,12 +33,15 @@ const initial: Draft = {
 
 // 真鼠标与 React Flow 画布连接另在 Chrome 验收。这里从同一个画布回调覆盖草稿转换。
 vi.mock('../src/features/ontology/mapping/MappingCanvas', () => ({
-  default: ({ onJoin, onObject }: { onJoin: (join: Join) => void; onObject: (id: string) => void }) => <>
+  default: ({ onJoin, onObject, onBind }: {
+    onJoin: (join: Join) => void; onObject: (id: string) => void; onBind: (id: string, table: string) => void;
+  }) => <>
     <button onClick={() => onJoin(standard)}>拖工单线</button>
     <button onClick={() => onJoin(manual)}>拖同名手工线</button>
     <button onClick={() => onJoin(self)}>拖同表同列</button>
     <button onClick={() => onObject('work_orders')}>打开生产工单</button>
     <button onClick={() => onObject('sales_orders')}>打开销售订单</button>
+    <button onClick={() => onBind('sales_orders', 'raw_notes')}>拖销售订单到另一张表</button>
   </>,
 }));
 
@@ -326,6 +329,13 @@ test('同对象同表的主从绑定按各自批次选择并独立改列', async
   expect(field).toHaveValue('主订单号');
   await waitFor(() => expect(checked.at(-1)?.bindings).toEqual([
     draft.bindings[0], { ...draft.bindings[1], fields: { sales_order_no: '明细订单号' } },
+  ]));
+  await user.click(editor.getByRole('button', { name: /从表.*批次 2/ }));
+  await user.click(screen.getByRole('button', { name: '拖销售订单到另一张表' }));
+  expect(editor.getByRole('button', { name: /主表.*raw_work/ })).toBeVisible();
+  expect(editor.getByRole('button', { name: /从表.*raw_notes/ })).toHaveAttribute('aria-pressed', 'true');
+  await waitFor(() => expect(checked.at(-1)?.bindings).toEqual([
+    draft.bindings[0], { ...draft.bindings[1], source: { table_name: 'raw_notes' }, fields: {} },
   ]));
 });
 

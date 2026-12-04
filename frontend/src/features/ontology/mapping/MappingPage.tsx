@@ -88,10 +88,10 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const selected = template.objects.find((item) => item.code === object);
   const siblings = draft.bindings.filter((item) => item.object === object);
   const focused = draft.bindings[bindingIndex];
-  const activeBinding = focused && focused.object === object && focused.source.table_name === table ? focused
-    : siblings.find((item) => item.source.table_name === table);
-  const binding = activeBinding
+  const binding = (focused?.object === object ? focused : undefined)
+    ?? siblings.find((item) => item.source.table_name === table)
     ?? siblings.find((item) => item.kind !== 'detail');
+  const activeBinding = binding?.source.table_name === table ? binding : undefined;
   const boundSource = sources.find((item) => item.table_name === binding?.source.table_name);
   const discriminator = object === 'contracts' ? 'contract_type' : object === 'work_orders' ? 'production_mode' : undefined;
   const currentPaths = template.paths.filter((path) => draft.enabled_paths.includes(path.code)
@@ -113,7 +113,8 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   function chooseTable(name: string) {
     setTable(name);
     if (name !== table) {
-      setBindingIndex(draft.bindings.findIndex((item) => item.object === object && item.source.table_name === name));
+      const index = draft.bindings.findIndex((item) => item.object === object && item.source.table_name === name);
+      if (index !== -1) setBindingIndex(index);
     }
   }
 
@@ -135,19 +136,22 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   function bindTable(code: string, name: string) {
     const item = template.objects.find((entry) => entry.code === code);
     if (!editable || !item || (item.kind === 'bridge' && !draft.enabled_paths.includes('merged'))) return;
-    const kind = addingDetail && code === object && item.supports_detail ? 'detail' : item.kind ?? 'main';
-    const existing = kind !== 'detail'
-      && draft.bindings.find((entry) => entry.object === code && entry.source.table_name === name);
+    const adding = addingDetail && code === object && item.supports_detail;
+    const currentBinding = code === object ? binding
+      : draft.bindings.find((entry) => entry.object === code && entry.kind !== 'detail');
+    const target = adding ? undefined : currentBinding;
     setObject(code);
-    if (existing) {
-      chooseBinding(existing);
+    if (target?.source.table_name === name) {
+      chooseBinding(target);
       return;
     }
-    const next = draft.bindings.filter((entry) => kind === 'detail' || entry.object !== code || entry.kind !== kind);
-    next.push({ object: code, source: { table_name: name }, kind, fields: {} });
-    setDraft((current) => withBindings(current, next));
+    const kind = target?.kind ?? (adding ? 'detail' : item.kind ?? 'main');
+    const next: Binding = { object: code, source: { table_name: name }, kind, fields: {} };
+    setDraft((current) => withBindings(current, target
+      ? current.bindings.map((entry) => entry === target ? next : entry)
+      : [...current.bindings, next]));
     setTable(name);
-    setBindingIndex(next.length - 1);
+    setBindingIndex(target ? draft.bindings.indexOf(target) : draft.bindings.length);
     setAddingDetail(false);
   }
 
