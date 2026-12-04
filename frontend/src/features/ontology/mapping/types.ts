@@ -51,3 +51,7 @@ export function batchLabel(batch: Batch) {
   return [batch.filename ?? batch.source_system, batch.sheet_name, `批次 ${batch.batch_id}`]
     .filter(Boolean).join(' / ');
 }
+
+export function fileBatches(source: Source) {
+  return (source.batches ?? source.excel_sources).filter((batch) => /\.(xlsx|csv)$/i.test(batch.filename ?? ''));
+}

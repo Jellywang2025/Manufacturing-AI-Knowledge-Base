@@ -1,8 +1,9 @@
+import csv
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import PurePath
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
@@ -61,7 +62,7 @@ class Warehouse:
     raw: DuckDBPyConnection | None
     tables: dict[str, LandedTable]
     storage: StorageProvider
-    sheet_columns: dict[int, set[str]] = field(default_factory=dict)
+    batch_columns: dict[int, set[str]] = field(default_factory=dict)
 
     def columns(self, source: SourceRef) -> set[str]:
         table = self.tables.get(source.table_name)
@@ -76,19 +77,24 @@ class Warehouse:
             raise ValueError("所选批次不属于当前空间或当前表")
         if source.sheet_name is not None and batch.sheet_name != source.sheet_name:
             raise ValueError("所选工作表与该批次登记的工作表不一致")
-        if PurePath(batch.filename or "").suffix.lower() == ".xlsx":
-            if batch.id not in self.sheet_columns:
-                self.sheet_columns[batch.id] = self._read_excel_columns(batch)
-            # 原始表合并了历次导入的列，指定 Excel 时仍须核实该文件的表头。
-            available = self.sheet_columns[batch.id]
-            return {column for column in table.columns if column.casefold() in available}
-        return set(table.columns)
+        extension = PurePath(batch.filename or "").suffix.lower()
+        if extension not in {".xlsx", ".csv"}:
+            raise ValueError("该同步批次没有独立列记录，请选择整张落仓表")
+        if batch.id not in self.batch_columns:
+            self.batch_columns[batch.id] = self._read_file_columns(batch, extension)
+        # 落仓表合并了历次导入的列，选择文件批次时须核对该批次的原始表头。
+        available = self.batch_columns[batch.id]
+        return {column for column in table.columns if column.casefold() in available}
 
-    def _read_excel_columns(self, batch: IngestionBatch) -> set[str]:
+    def _read_file_columns(self, batch: IngestionBatch, extension: str) -> set[str]:
         try:
             content = self.storage.get(
-                "raw-uploads", self.workspace_id, f"{batch.id}/original.xlsx"
+                "raw-uploads", self.workspace_id, f"{batch.id}/original{extension}"
             )
+            if extension == ".csv":
+                rows = csv.reader(StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
+                first = next((row for row in rows if any(row)), [])
+                return {cell.strip().casefold() for cell in first if cell}
             book = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
             try:
                 sheets = [book[batch.sheet_name]] if batch.sheet_name else book.worksheets
@@ -111,8 +117,9 @@ class Warehouse:
             InvalidFileException,
             S3Error,
             HTTPError,
+            csv.Error,
         ):
-            raise ValueError("无法核实该批次的 Excel 原始表头，请检查落仓归档") from None
+            raise ValueError("无法核实该批次的原始表头，请检查落仓归档") from None
 
     def rows(self, source: SourceRef, columns: Sequence[str]) -> Iterator[tuple[object, ...]]:
         assert self.raw is not None

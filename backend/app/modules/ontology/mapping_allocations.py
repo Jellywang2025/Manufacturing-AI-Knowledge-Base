@@ -1,4 +1,5 @@
 from collections import defaultdict
+from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 
 from app.modules.ingestion.quality_values import decimal_value, text_value
@@ -13,6 +14,13 @@ from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_templates import PATH_LABELS
 
 PREVIEW_LIMIT = 100
+
+
+@dataclass
+class SalesOrders:
+    active: set[str] = field(default_factory=set)
+    inactive: set[str] = field(default_factory=set)
+    duplicates: set[str] = field(default_factory=set)
 
 
 def quantity(value: object) -> Decimal | None:
@@ -78,28 +86,26 @@ def preview_allocations(
     works: list[tuple[str, tuple[object, ...]]],
     sales: Binding,
     sales_details: list[Binding],
+    sales_orders: SalesOrders,
     issues: list[Issue],
 ) -> tuple[list[WorkAllocation], int]:
     """按明确的记录逐笔汇总。超额或不可信工单不生成余额。"""
     orders: dict[str, set[str]] = {}
-    duplicate_orders: set[str] = set()
     main_columns = [sales.fields["sales_order_no"]]
     if product_column := sales.fields.get("product_code"):
         main_columns.append(product_column)
     for raw_order, *raw_products in warehouse.rows(sales.source, main_columns):
         order = text_value(raw_order)
-        if order in orders:
-            duplicate_orders.add(order)
-        orders[order] = {product for value in raw_products if (product := text_value(value))}
-    if not product_column:
-        for detail in sales_details:
-            if column := detail.fields.get("product_code"):
-                for raw_order, raw_product in warehouse.rows(
-                    detail.source, [detail.fields["sales_order_no"], column]
-                ):
-                    order, product = text_value(raw_order), text_value(raw_product)
-                    if order in orders and product:
-                        orders[order].add(product)
+        if order in sales_orders.active:
+            orders[order] = {product for value in raw_products if (product := text_value(value))}
+    for detail in sales_details:
+        if column := detail.fields.get("product_code"):
+            for raw_order, raw_product in warehouse.rows(
+                detail.source, [detail.fields["sales_order_no"], column]
+            ):
+                order, product = text_value(raw_order), text_value(raw_product)
+                if order in orders and product:
+                    orders[order].add(product)
 
     completed: dict[str, tuple[Decimal, str]] = {}
     blocked: set[str] = set()
@@ -126,9 +132,12 @@ def preview_allocations(
         bridge_columns.append(allocation_id)
 
     allocations: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    balance: dict[str, Decimal] = {work: total for work, (total, _) in completed.items()}
     allocation_keys: dict[str, str] = {}
     with localcontext() as arithmetic:
-        arithmetic.prec = 80
+        # 仓库数量有效指数为 -28 至 28，小数最多 28 位。每次从完工余额扣减，
+        # 不累计超量值，60 位足够容纳任意一步减法的所有有效位。
+        arithmetic.prec = 60
         for raw_work, raw_order, raw_quantity, *record in warehouse.rows(
             bridge.source, bridge_columns
         ):
@@ -143,11 +152,21 @@ def preview_allocations(
                 continue
             if key is not None:
                 allocation_keys[key] = work
+            if work in blocked:
+                continue
+            if order in sales_orders.inactive and order not in sales_orders.active:
+                issues.append(
+                    Issue(
+                        message=f"工单 {work or '（空）'} 的分配记录指向未启用合同路径的订单 {order}"
+                    )
+                )
+                blocked.add(work)
+                continue
             if (
                 work not in completed
                 or not order
                 or order not in orders
-                or order in duplicate_orders
+                or order in sales_orders.duplicates
                 or completed[work][1] not in orders[order]
                 or amount is None
             ):
@@ -159,6 +178,11 @@ def preview_allocations(
                 )
                 blocked.add(work)
                 continue
+            balance[work] -= amount
+            if balance[work] < 0:
+                issues.append(Issue(message=f"工单 {work} 的分配数量超过完工数量"))
+                blocked.add(work)
+                continue
             allocations[work][order] += amount
 
         result: list[WorkAllocation] = []
@@ -167,10 +191,6 @@ def preview_allocations(
             if work in blocked:
                 continue
             assigned = allocations.get(work, {})
-            unallocated = total - sum(assigned.values(), Decimal(0))
-            if unallocated < 0:
-                issues.append(Issue(message=f"工单 {work} 的分配数量超过完工数量"))
-                continue
             count += 1
             if len(result) < PREVIEW_LIMIT:
                 result.append(
@@ -183,7 +203,7 @@ def preview_allocations(
                             )
                             for order, amount in sorted(assigned.items())
                         ],
-                        unallocated_quantity=number_for_display(unallocated),
+                        unallocated_quantity=number_for_display(balance[work]),
                     )
                 )
     return result, count

@@ -1,6 +1,14 @@
+import shutil
 from decimal import Decimal
+from pathlib import Path
 
 from tests import test_ontology_mapping_contract as mapping_contract
+from tests.test_ingestion_raw_contract import (
+    DATASOURCES,
+    FIXTURE_DIR,
+    create_datasource,
+    datasource_payload,
+)
 from tests.test_ontology_mapping_contract import (
     MAPPINGS,
     Factories,
@@ -21,6 +29,32 @@ from tests.test_system_contract import (
 )
 
 factories = mapping_contract.factories
+
+
+def test_sql_batch_cannot_claim_the_columns_of_another_batch(
+    factories: Factories, tmp_path: Path
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    db = tmp_path / "otc-source.sqlite3"
+    shutil.copyfile(FIXTURE_DIR / db.name, db)
+    identifier = create_datasource(client, auth, datasource_payload(db)).json()["datasource_id"]
+    reply = client.post(
+        f"{DATASOURCES}/{identifier}/sync",
+        headers=auth,
+        json={
+            "query": "SELECT customer_no FROM sales_orders",
+            "target_table": "raw_customers",
+            "doc_no_column": "customer_no",
+        },
+    )
+    assert_status(reply, 201)
+    binding = next(item for item in draft["bindings"] if item["object"] == "customers")
+    binding["source"]["batch_id"] = reply.json()["batch_id"]
+
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("没有独立列记录" in issue["message"] for issue in checked["issues"])
 
 
 def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Factories) -> None:
@@ -75,6 +109,87 @@ def test_fractional_allocations_conserve_the_exact_completed_quantity(factories:
     )
 
 
+def test_a_minimum_fraction_above_a_large_completed_quantity_blocks_activation(
+    factories: Factories,
+) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    largest = "10000000000000000000000000000"
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [
+            ("WO-01", "merged", None, "P-01", largest, "2026-05-11"),
+        ],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    bridge = next(item for item in draft["bindings"] if item["kind"] == "bridge")
+    bridge_batch = land_sheet(
+        client,
+        auth,
+        "production_allocations",
+        list(bridge["fields"].values()),
+        [
+            ("AL-03", "WO-01", "0007", largest),
+            ("AL-04", "WO-01", "0012", "0.0000000000000000000000000001"),
+        ],
+    )
+    bridge["source"]["batch_id"] = bridge_batch
+
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("分配数量超过完工数量" in issue["message"] for issue in checked["issues"])
+    assert not checked["allocation_preview"]
+
+
+def test_merged_allocation_to_an_inactive_contract_path_blocks_activation(
+    factories: Factories,
+) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    contracts_batch = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [
+            ("HT-01", "C-01", "framework", "2026-05-01", 400),
+            ("HT-02", "C-01", "direct", "2026-05-01", 600),
+        ],
+    )
+    contracts["source"].update(batch_id=contracts_batch, sheet_name="contracts")
+    orders = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    orders_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(orders["fields"].values()),
+        [
+            ("0007", "HT-02", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12"),
+            ("0012", "HT-01", "CRM-01", "C-01", "P-01", 40, 400, "2026-05-18"),
+        ],
+    )
+    orders["source"].update(batch_id=orders_batch, sheet_name="sales_orders")
+    draft["enabled_paths"] = ["direct", "merged"]
+
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("未启用合同路径的订单 0012" in issue["message"] for issue in checked["issues"])
+    assert [row["work_order_no"] for row in checked["allocation_preview"]] == ["WO-02"]
+    draft["enabled_paths"].append("framework")
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert checked["allocation_preview"][0]["unallocated_quantity"] == 10
+
+
 def test_allocation_can_use_product_from_explicit_sales_order_lines(factories: Factories) -> None:
     client, _, auth = factories
     draft = landed_mapping(client, auth, merged=True)
@@ -118,6 +233,33 @@ def test_allocation_can_use_product_from_explicit_sales_order_lines(factories: F
     assert checked["coverage"]["mapped"] == checked["coverage"]["required"]
     work = next(item for item in checked["allocation_preview"] if item["work_order_no"] == "WO-01")
     assert work["unallocated_quantity"] == 10
+
+    mixed_columns = [*sales_columns, "product_code"]
+    mixed_batch = land_sheet(
+        client,
+        auth,
+        "order_headers",
+        mixed_columns,
+        [
+            ("0007", "HT-01", "CRM-01", None),
+            ("0012", "HT-01", "CRM-01", "P-01"),
+        ],
+    )
+    first_detail = land_sheet(
+        client,
+        auth,
+        "sales_order_lines",
+        ["line_no", "归属订单号", "product_code", "order_quantity"],
+        [
+            ("LINE-02", "0007", "P-01", 60),
+        ],
+    )
+    sales["fields"]["product_code"] = "product_code"
+    sales["source"].update(batch_id=mixed_batch, sheet_name="order_headers")
+    details["source"]["batch_id"] = first_detail
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert checked["allocation_preview"][0]["unallocated_quantity"] == 10
 
 
 def test_mapping_role_requires_company_data_scope_and_separate_activation(

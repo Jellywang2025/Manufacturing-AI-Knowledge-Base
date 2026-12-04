@@ -6,7 +6,7 @@ import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { BindingEditor, JoinEditor } from './MappingEditors';
 import {
-  emptyDraft, endpoints, joinId, type Binding, type Draft, type Join, type PathCode,
+  emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type PathCode,
   type Source, type Template, type Validation, type Version, type VersionSummary,
 } from './types';
 import './mapping.css';
@@ -199,7 +199,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       </div>}
       {sources.length ? <Suspense fallback={<p className="mapping-editor" role="status">正在打开画布…</p>}><MappingCanvas
         objects={template.objects} sources={sources} draft={draft} mode={mode} editable={editable}
-        object={object} table={table} onObject={chooseObject} onTable={chooseTable} onBind={bindTable}
+        object={object} table={table} onObject={chooseObject} onTable={setTable} onBind={bindTable}
         onField={(code, name, field, column) => updateBinding(code, name, (item) => ({
           ...item, fields: { ...item.fields, [field]: column },
         }))}
@@ -210,9 +210,10 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
           sources={sources} addingDetail={addingDetail} editable={editable}
           onBind={(name) => bindTable(selected.code, name)} onChoose={chooseTable}
           onDetail={() => { setAddingDetail(true); setTable(''); }}
+          onCancelDetail={() => chooseObject(object)}
           onSource={(batchId) => {
             if (!binding) return;
-            const batch = (boundSource?.batches ?? boundSource?.excel_sources)?.find((item) => item.batch_id === batchId);
+            const batch = boundSource && fileBatches(boundSource).find((item) => item.batch_id === batchId);
             updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, source: {
               table_name: item.source.table_name,
               ...(batch ? { batch_id: batch.batch_id, ...(batch.sheet_name ? { sheet_name: batch.sheet_name } : {}) } : {}),

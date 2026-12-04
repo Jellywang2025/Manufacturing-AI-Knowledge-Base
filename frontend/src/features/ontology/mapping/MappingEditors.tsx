@@ -1,18 +1,20 @@
 import { useState } from 'react';
 import { Button, Field } from '../../../components/ui';
-import { batchLabel, bindingLabels, joinId, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
+import { batchLabel, bindingLabels, fileBatches, joinId, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
 
 export function BindingEditor({ object, binding, siblings, source, sources, addingDetail, editable,
-  onBind, onChoose, onDetail, onSource, onFields, onRemove }: {
+  onBind, onChoose, onDetail, onCancelDetail, onSource, onFields, onRemove }: {
   object: BusinessObject; binding?: Binding; siblings: Binding[]; source?: Source; sources: Source[];
   addingDetail: boolean; editable: boolean; onBind: (table: string) => void;
   onChoose: (table: string) => void; onDetail: () => void; onSource: (batchId?: number) => void;
+  onCancelDetail: () => void;
   onFields: (fields: Record<string, string>) => void; onRemove: () => void;
 }) {
   return <section className="mapping-editor" aria-label="字段绑定">
     <div className="mapping-editor-heading">
       <h2>{object.name}</h2>
-      {editable && object.supports_detail && siblings.some((item) => item.kind === 'main')
+      {addingDetail ? <Button onClick={onCancelDetail}>取消添加从表</Button> :
+        editable && object.supports_detail && siblings.some((item) => item.kind === 'main')
         && <Button onClick={onDetail}>添加从表</Button>}
     </div>
     {siblings.length > 0 && <div className="mapping-actions">
@@ -37,9 +39,9 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
             <select disabled={!editable} value={binding.source.batch_id ?? ''}
               onChange={(event) => onSource(event.target.value ? Number(event.target.value) : undefined)}>
               <option value="">整张落仓表</option>
-              {(source.batches ?? source.excel_sources).map((batch) => <option key={batch.batch_id}
+              {fileBatches(source).map((batch) => <option key={batch.batch_id}
                 value={batch.batch_id}>{batchLabel(batch)}</option>)}
-              {binding.source.batch_id && !(source.batches ?? source.excel_sources)
+              {binding.source.batch_id && !fileBatches(source)
                 .some((batch) => batch.batch_id === binding.source.batch_id)
                 && <option value={binding.source.batch_id}>已失效批次 {binding.source.batch_id}</option>}
             </select>

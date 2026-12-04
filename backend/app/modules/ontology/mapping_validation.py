@@ -6,6 +6,7 @@ import yaml
 
 from app.modules.ingestion.quality_values import text_value
 from app.modules.ontology.mapping_allocations import (
+    SalesOrders,
     classifications,
     preview_allocations,
     production_rows,
@@ -225,7 +226,7 @@ def _check_sales(
     paths: set[PathCode],
     overrides: dict[PathCode, str],
     issues: Findings,
-) -> None:
+) -> SalesOrders:
     sales = main["sales_orders"].binding
     contracts = main["contracts"].binding
     contract_types: dict[str, str] = {}
@@ -241,20 +242,29 @@ def _check_sales(
             duplicate_contracts.add(key)
         contract_types[key] = types.get(text_value(raw_mode[0]), "") if raw_mode else fallback
 
-    sales_fields = [sales.fields["contract_no"]]
+    sales_fields = [sales.fields["sales_order_no"], sales.fields["contract_no"]]
     if "framework" in paths:
         sales_fields.append(sales.fields["opportunity_no"])
     joined_contracts: list[str] = []
     framework_opportunities: list[str] = []
     unknown_contract = 0
-    for raw_contract, *raw_opportunity in warehouse.rows(sales.source, sales_fields):
+    seen: set[str] = set()
+    sales_orders = SalesOrders()
+    for raw_order, raw_contract, *raw_opportunity in warehouse.rows(sales.source, sales_fields):
+        order = text_value(raw_order)
         contract = text_value(raw_contract)
+        if order in seen:
+            sales_orders.duplicates.add(order)
+        seen.add(order)
         if contract in contract_types:
             kind = contract_types[contract]
             if not kind:
                 unknown_contract += 1
             if kind and kind not in paths:
+                sales_orders.inactive.add(order)
                 continue
+            if kind:
+                sales_orders.active.add(order)
             if kind == "framework" and raw_opportunity:
                 framework_opportunities.append(text_value(raw_opportunity[0]))
         joined_contracts.append(contract)
@@ -268,6 +278,7 @@ def _check_sales(
     if "framework" in paths:
         keys, duplicates = _key_set(warehouse, main["opportunities"].binding, "opportunity_no")
         _check_reference(framework_opportunities, keys, duplicates, ORDER_OPPORTUNITY.label, issues)
+    return sales_orders
 
 
 def _data_checks(
@@ -278,7 +289,7 @@ def _data_checks(
     overrides: dict[PathCode, str],
     issues: Findings,
 ) -> tuple[list[WorkAllocation], int]:
-    _check_sales(warehouse, main, paths, overrides, issues)
+    sales_orders = _check_sales(warehouse, main, paths, overrides, issues)
     sales = main["sales_orders"].binding
     work = main["work_orders"].binding
     requested = ("work_order_no", "completed_quantity", "product_code")
@@ -286,9 +297,10 @@ def _data_checks(
         requested += ("sales_order_no",)
     works = production_rows(warehouse, work, requested, paths & PRODUCTION_PATHS, overrides, issues)
     if "make_to_order" in paths:
-        keys, duplicates = _key_set(warehouse, sales, "sales_order_no")
         direct = [text_value(row[3]) for mode, row in works if mode == "make_to_order"]
-        _check_reference(direct, keys, duplicates, WORK_ORDER.label, issues)
+        _check_reference(
+            direct, sales_orders.active, sales_orders.duplicates, WORK_ORDER.label, issues
+        )
     for detail in details:
         obj = OBJECTS[detail.binding.object]
         identity = obj.fields[0].code
@@ -305,6 +317,7 @@ def _data_checks(
             works,
             sales,
             [detail.binding for detail in details if detail.binding.object == "sales_orders"],
+            sales_orders,
             issues,
         )
     return [], 0
