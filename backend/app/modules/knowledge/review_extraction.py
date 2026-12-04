@@ -80,7 +80,7 @@ LABELS = {
 AMOUNT_FIELDS = {"contract_total", "advance_payment", "advance_rate"}
 DATE_FIELDS = {"delivery_date", "completion_deadline", "actual_arrival_date"}
 
-ITEM_START = re.compile(r"(?:\d{1,3}\s*[、.]|\(\s*[\d一二三四五六七八九十]{1,3}\s*\))\s*")
+ITEM_START = re.compile(r"(?:\d{1,3}\s*(?:、|\.(?!\d))|\(\s*[\d一二三四五六七八九十]{1,3}\s*\))\s*")
 SELLER = r"(?:乙方|供方|卖方|供应商|供货方|承包方)"
 PARTY_START = re.compile(rf"(?:{ITEM_START.pattern})?{SELLER}")
 OBLIGATION_START = re.compile(
@@ -110,8 +110,10 @@ CONTRACT_REMEDY = re.compile(
     rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
     rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
 )
-PAYMENT_OR_SIGNING_LEAD = re.compile(
-    r"(?:付款|付清|支付|结算|签订|签署|生效).{0,18}(?:之后|后|时)\s*[,，]?$"
+PAYMENT_TITLE = re.compile(r"(?:付款|支付|结算)(?:方式|安排|条款|条件|说明|约定)\s*:?$")
+CONTINUES_SENTENCE = re.compile(r"否则|但是|但|如|若|除非|且|并|同时")
+BATCH_SCOPE = re.compile(
+    r"(?:第[\d零一二两三四五六七八九十百]+|[单首末各本该某分每]|最后一|部分)\s*批|分期"
 )
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
@@ -451,7 +453,8 @@ def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
         or Decimal(amount) <= 0
         or QUALIFIED_GOODS.search(goods)
         or DELIVERY.search(goods)
-        or re.search(r"[与和及]|并将|另行|移交|机动采购|零散采购|分批|首批|最后一批|各批", goods)
+        or re.search(r"[与和及或]|并将|另行|移交|机动采购|零散采购", goods)
+        or BATCH_SCOPE.search(goods)
         or not 0 < Decimal(scope["rate"].replace(",", "")) <= 100
     ):
         return False
@@ -489,15 +492,15 @@ def delivery_paragraph(
         ):
             break
         prior = sources[-1]
-        if normalized(prior.text).endswith(("。", ".")):
-            if line.sources[0].bbox[0] - prior.bbox[0] > 0.025:
+        if normalized(prior.text).endswith(("。", ".")) and not CONTINUES_SENTENCE.match(line.text):
+            current = line.sources[0]
+            # 句号后的重新缩进或明显加宽的行距是段落边界。
+            if current.bbox[0] - prior.bbox[0] > 0.025 or (
+                len(sources) > 1
+                and current.bbox[1] - prior.bbox[1] > 1.6 * (prior.bbox[1] - sources[-2].bbox[1])
+            ):
                 break
-            independent = delivery_fact(line, None)
-            if independent and independent.field in {
-                "delivery_date",
-                "delivery_place",
-                "actual_arrival_date",
-            }:
+            if delivery_fact(line, None) is not None:
                 break
         sources.append(line.sources[0])
         end += 1
@@ -681,9 +684,14 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
         for index, line in enumerate(lines):
             if index < paragraph_end:
                 continue
-            if is_section_heading(line.text):
+            delivery_title = TITLE.fullmatch(line.text)
+            if (
+                delivery_title
+                or PAYMENT_TITLE.fullmatch(line.text)
+                or is_section_heading(line.text)
+            ):
                 section = line.sources[0]
-            if TITLE.fullmatch(line.text):
+            if delivery_title:
                 title = line.sources[0]
                 continue
             result = commercial_fact(line)
@@ -711,10 +719,8 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                         or (
                             index < paragraph_end
                             and not prior.text.endswith(("。", ".", "!", "?"))
-                            and (
-                                CONDITION_CONTEXT.search(prior.text)
-                                or PAYMENT_OR_SIGNING_LEAD.search(prior.text)
-                            )
+                            and prior.sources[0] is not section
+                            and commercial_fact(prior) is None
                         )
                     )
                 ):

@@ -117,6 +117,12 @@ def test_ac05_wrap_in_date_with_clear_same_goods_and_use_requirements(
     assert deadline.evidence == lines
 
 
+def test_ac05_decimal_arrival_rate_can_begin_the_next_line() -> None:
+    lines = source_lines(DEADLINE, RATE.removesuffix("92.5%。"), "92.5%。", LOCATION, REQUIREMENT)
+    [deadline] = extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)])
+    assert (deadline.status, deadline.value, deadline.evidence) == ("READY", "2041-12-07", lines)
+
+
 @pytest.mark.parametrize(
     ("amount_clause", "rate_clause", "location_clause", "requirement"),
     [
@@ -133,6 +139,12 @@ def test_ac05_wrap_in_date_with_clear_same_goods_and_use_requirements(
             REQUIREMENT,
         ),
         (DEADLINE, RATE.replace("过滤装置", "消毒设备"), LOCATION, REQUIREMENT),
+        (
+            DEADLINE.replace("过滤装置", "过滤装置或消毒设备"),
+            RATE.replace("过滤装置", "过滤装置或消毒设备"),
+            LOCATION,
+            REQUIREMENT,
+        ),
         (DEADLINE, RATE.replace("≥92.5%", "≥102%"), LOCATION, REQUIREMENT),
         (DEADLINE, RATE, LOCATION.replace("上述货物", "消毒设备"), REQUIREMENT),
         (DEADLINE, RATE, LOCATION.replace("交付，", "移交并将叉车送至二号库房，"), REQUIREMENT),
@@ -142,8 +154,12 @@ def test_ac05_wrap_in_date_with_clear_same_goods_and_use_requirements(
         (DEADLINE, RATE, LOCATION, REQUIREMENT + "否则上列交货义务不生效。"),
         (DEADLINE, RATE, LOCATION, "待通过验收才具备使用条件。"),
         (DEADLINE.replace("完成价值", "完成机动采购价值"), RATE, LOCATION, REQUIREMENT),
-        (DEADLINE.replace("应于", "实际于"), RATE, LOCATION, REQUIREMENT),
-        (DEADLINE.replace("卖方", "若买方付款，卖方"), RATE, LOCATION, REQUIREMENT),
+        (
+            DEADLINE.replace("过滤装置", "第二批过滤装置"),
+            RATE.replace("过滤装置", "第二批过滤装置"),
+            LOCATION,
+            REQUIREMENT,
+        ),
     ],
 )
 def test_ac05_mixed_actions_subjects_or_terms_stay_out_of_formal_evidence(
@@ -151,7 +167,19 @@ def test_ac05_mixed_actions_subjects_or_terms_stay_out_of_formal_evidence(
 ) -> None:
     lines = source_lines(amount_clause, rate_clause, location_clause, requirement)
     facts = extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)])
+    assert any(item.field == "completion_deadline" for item in facts)
     assert all(item.status == "PENDING" and item.value is None for item in facts)
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [DEADLINE.replace("应于", "实际于"), DEADLINE.replace("卖方", "若买方付款，卖方")],
+)
+def test_ac05_a_date_in_an_actual_or_conditional_statement_is_not_a_commitment(
+    opening: str,
+) -> None:
+    lines = source_lines(opening, RATE, LOCATION, REQUIREMENT)
+    assert extract([RecognitionPage(page_no=2, source="LOCAL_CPU", lines=lines)]) == []
 
 
 @pytest.mark.parametrize(
@@ -167,7 +195,17 @@ def test_ac05_any_compromised_line_keeps_the_complete_clause_pending(
 
 
 @pytest.mark.parametrize(
-    "boundary", ["numbered", "indent", "page", "column", "payment", "payment_prior_page"]
+    "boundary",
+    [
+        "numbered",
+        "indent",
+        "blank_line",
+        "page",
+        "column",
+        "payment",
+        "payment_prior_page",
+        "plain_payment_title",
+    ],
 )
 def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> None:
     lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
@@ -177,15 +215,19 @@ def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> No
         lines[2] = lines[2].model_copy(update={"bbox": (0.86, 0.176, 0.99, 0.194)})
     if boundary == "indent":
         lines[2] = lines[2].model_copy(update={"bbox": (0.16, 0.176, 0.83, 0.194)})
+    if boundary == "blank_line":
+        lines = [
+            line.model_copy(update={"bbox": (line.bbox[0], y, 0.83, y + 0.025)})
+            for line, y in zip(lines, (0.120, 0.147, 0.201, 0.228), strict=True)
+        ]
     if boundary == "payment":
         lines.insert(0, source_lines("九、付款与交货验收", top=0.08)[0])
     pages = [RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)]
-    if boundary == "payment_prior_page":
+    if boundary in {"payment_prior_page", "plain_payment_title"}:
+        heading = "九、付款方式" if boundary == "payment_prior_page" else "付款方式"
         pages.insert(
             0,
-            RecognitionPage(
-                page_no=1, source="ELECTRONIC", lines=source_lines("九、付款方式", page_no=1)
-            ),
+            RecognitionPage(page_no=1, source="ELECTRONIC", lines=source_lines(heading, page_no=1)),
         )
     if boundary == "page":
         pages = [
@@ -204,6 +246,12 @@ def test_ac05_nearby_lines_do_not_lend_missing_restrictions(boundary: str) -> No
         ("乙方应于2041年10月7日交货。", "delivery_date", "2041-10-07", "READY"),
         ("交货地点：湖州南区仓库", "delivery_place", "湖州南区仓库", "READY"),
         ("乙方实际于2041年10月7日到货。", "actual_arrival_date", None, "PENDING"),
+        (
+            "设备分批交货，第一批为10台。",
+            "delivery_batches",
+            "设备分批交货,第一批为10台。",
+            "READY",
+        ),
     ],
 )
 def test_ac05_independent_facts_keep_their_original_boxes(
@@ -224,7 +272,49 @@ def test_ac05_independent_facts_keep_their_original_boxes(
     )
 
 
-def test_ac05_wrapped_clause_preserves_preceding_payment_prerequisite() -> None:
-    lines = source_lines("以甲方付清预付款为前提，", DEADLINE, RATE, LOCATION, REQUIREMENT)
+@pytest.mark.parametrize("condition", ["以甲方付清预付款为前提，", "乙方收到第二期款项后，"])
+def test_ac05_wrapped_clause_preserves_preceding_prerequisite(condition: str) -> None:
+    lines = source_lines(condition, DEADLINE, RATE, LOCATION, REQUIREMENT)
     [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
     assert (deadline.status, deadline.value, deadline.context) == ("PENDING", None, lines[:1])
+
+
+@pytest.mark.parametrize(
+    "alternative", ["否则交货期限由双方另行约定。", "否则乙方应于2042年1月8日前交货。"]
+)
+def test_ac05_indented_otherwise_still_qualifies_the_previous_delivery_clause(
+    alternative: str,
+) -> None:
+    lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT, alternative)
+    lines[4] = lines[4].model_copy(update={"bbox": (0.16, 0.232, 0.83, 0.25)})
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.status, deadline.value, deadline.evidence) == ("PENDING", None, lines)
+
+
+def test_ac05_distinct_completion_deadlines_keep_both_sources_and_require_review() -> None:
+    lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT, "乙方应于2041年10月7日交货完毕。")
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.status, deadline.value, deadline.evidence, deadline.conflicting_evidence) == (
+        "PENDING",
+        None,
+        lines,
+        True,
+    )
+
+
+def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> None:
+    payment = source_lines("九、付款方式", page_no=1)
+    heading = source_lines("交货条款", top=0.08)
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    [deadline] = extract(
+        [
+            RecognitionPage(page_no=1, source="ELECTRONIC", lines=payment),
+            RecognitionPage(page_no=2, source="ELECTRONIC", lines=heading + clause),
+        ]
+    )
+    assert (deadline.status, deadline.value, deadline.evidence, deadline.context) == (
+        "READY",
+        "2041-12-07",
+        clause,
+        heading,
+    )
