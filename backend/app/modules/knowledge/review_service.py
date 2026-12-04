@@ -2,6 +2,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import Decimal
+from itertools import pairwise
 from typing import Any
 from unicodedata import east_asian_width, normalize
 from uuid import uuid4
@@ -64,7 +65,7 @@ DATE_UNCERTAIN = re.compile(
     r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
 )
 DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
-DATE_CLAUSE_BOUNDARY = r"[,，;；]"
+DATE_CLAUSE_BOUNDARY = r"[,，;；。]"
 
 
 class DateSourceNeeded(Exception):
@@ -502,10 +503,11 @@ def observed_date(token: re.Match[str]) -> str | None:
 
 
 def states_date_status(field: str, text: str) -> bool:
-    label = re.escape(LABELS[field])
+    label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     return (
         re.search(
-            rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
+            rf"(?:{label}|(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期)"
+            rf"[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
             re.sub(r"\s+", "", text),
         )
         is not None
@@ -618,19 +620,20 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
 
 
 def has_delivery_condition(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
-    if field == "actual_arrival_date" or not any(
-        CONDITION_LEAD.search(normalized(line.text)) for line in page.lines
-    ):
+    if field == "actual_arrival_date":
         return False
     left, _, right, _ = selection.bbox
-    classification = []
-    for line in page.lines:
-        text = normalized(line.text)
-        if (
-            len(list(DATE_SPAN.finditer(text))) > 1
-            and covers_field_box(selection, [line], left, right)
-            and (token := date_in_field(field, text, [line]))
+    lines = page_lines(page)
+    for prior, current in pairwise(lines):
+        if not CONDITION_LEAD.search(prior.text) or not covers_field_box(
+            selection, current.sources, left, right
         ):
+            continue
+        text = current.text
+        token = date_in_field(field, text, current.sources)
+        if token is None:
+            continue
+        if len(list(DATE_SPAN.finditer(text))) > 1:
             # 同行的其他日期不影响此原格是否承接上一行的前提。
             prefix = re.split(DATE_CLAUSE_BOUNDARY, text[: token.start()])[-1]
             suffix = re.split(DATE_CLAUSE_BOUNDARY, text[token.end() :], maxsplit=1)[0]
@@ -640,14 +643,15 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             lambda token: token[0] if token["year"] and observed_date(token) else "2000年1月2日",
             text,
         )
-        classification.append(date_classification_line(line).model_copy(update={"text": text}))
-    classification_page = page.model_copy(update={"lines": classification})
-    return any(
-        item.field == field
-        and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
-        and any(covers_field_box(selection, [line], left, right) for line in item.evidence)
-        for item in extract([classification_page])
-    )
+        # 单独复用原有相邻行判定，避免同页其他交货日期合并后继承错误前提。
+        prior_source = prior.sources[0].model_copy(update={"text": prior.text})
+        selected_source = date_classification_line(current.sources[0]).model_copy(
+            update={"text": text}
+        )
+        pair = page.model_copy(update={"lines": [prior_source, selected_source], "tables": []})
+        if any(item.field == field and prior_source in item.context for item in extract([pair])):
+            return True
+    return False
 
 
 def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:

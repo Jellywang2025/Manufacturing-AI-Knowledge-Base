@@ -469,6 +469,9 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         "bbox": box,
         "text": value,
     }
+    if "前述日期作废" in raw:
+        # 补读即使只读回日期原句，也不得推翻现行原页的作废说明。
+        raw = "2031年5月7日前供货完毕。"
     assert_status(
         decide(
             case, [{"item_id": item["id"], "action": "CORRECT", "value": value, "source": source}]
@@ -489,6 +492,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         (0.95, "18", ""),
         (0.999, "?", ""),
         (0.999, "?", "；付款日期为2031年4月20日。"),
+        (0.999, "?", "。付款日期为2031年4月20日。"),
     ],
 )
 def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
@@ -531,6 +535,31 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
     assert_status(decide(case, [change]), 422)
     assert "delivery_date" not in formal(case)
+
+
+def test_an_independent_delivery_date_does_not_inherit_another_origins_condition(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
+    conditional = {**line(DELIVERY_DATE, 30, 352), "bbox": [0.05, 0.44, 0.70, 0.47]}
+    independent = line("乙方应于2031年4月20日交货。", 30, 650)
+
+    class WithIndependentDate:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [*lines, preceding, conditional, independent] if page_no == 2 else lines
+
+    app.state.ocr_provider = WithIndependentDate()
+    recognize(case, force=True)
+    item = review_items(case)["delivery_date"]
+    assert item["status"] == "PENDING"
+    source = {"page_no": 2, "bbox": independent["bbox"], "text": independent["text"]}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-20", "source": source}
+    assert_status(decide(case, [change]), 204)
+    assert formal(case)["delivery_date"]["value"] == "2031-04-20"
 
 
 def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
