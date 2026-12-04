@@ -148,7 +148,7 @@ DELIVERY_CLAUSE_BOUNDARY = re.compile(
     rf"|(?:{SELLER})?{DELIVERY_MODAL}(?:[上下](?:一)?[条项款]"
     rf"|第(?:{ITEM_REFERENCE_NUMBER})[项款](?:{DELIVERY.pattern})"
     rf"|(?:向{BUYER})?(?:{DELIVERY.pattern})"
-    rf"(?![\u3400-\u9fffA-Za-z0-9· -]{{0,32}}货物(?=\s*[,.，。;；]|$))"
+    rf"(?!(?:上述|前述|所述|该批?|本批?|这些|相关|同批)?货物(?=\s*[,.，。;；]|$))"
     rf"{DELIVERY_GOODS}(?=[,.，。;；]|$))"
     rf"|{DELIVERY_GOODS}的?{DELIVERY_LIMIT_LABEL}))"
 )
