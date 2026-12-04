@@ -174,6 +174,8 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "本批电机通过出厂检验后才须于2031年4月18日交货。",
         "本批电机质检合格后乙方应于2031年4月18日交货。",
         "本批电机调试合格后其配件应于2031年4月18日交货。",
+        "本批如需补发垫片应于2031年4月18日交货。",
+        "本批只有发生故障时才须补发垫片并于2031年4月18日交货。",
     ],
 )
 def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
@@ -199,6 +201,7 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
         "本批高低温环境条件试验箱",
         "本批螺栓",
         "本批轴承",
+        "本批垫片",
     ],
 )
 def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
