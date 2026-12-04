@@ -407,6 +407,26 @@ def access_logs(
     return changes
 
 
+def department_grant_logs(
+    actor: int, document_id: int, old: AccessInput, new: AccessInput
+) -> list[PermissionLog]:
+    before = {grant.dept_id: grant.include_children for grant in old.department_grants}
+    after = {grant.dept_id: grant.include_children for grant in new.department_grants}
+    states = {None: "UNGRANTED", False: "DEPT_ONLY", True: "DEPT_AND_CHILD"}
+    return [
+        PermissionLog(
+            document_id=document_id,
+            actor_id=actor,
+            subject_dept_id=dept_id,
+            field="department",
+            old_access=states[before.get(dept_id)],
+            new_access=states[after.get(dept_id)],
+        )
+        for dept_id in sorted(before.keys() | after.keys())
+        if before.get(dept_id) != after.get(dept_id)
+    ]
+
+
 def update_acl(
     db: Session, context: PermissionContext, document: Document, form: AccessInput
 ) -> None:
@@ -431,12 +451,14 @@ def update_acl(
     for user_id in fde_ids:
         before[document.id, user_id] = old_personal.get(user_id, Access.DENY)
         after[document.id, user_id] = new_personal.get(user_id, Access.DENY)
-    changes = access_logs(actor_id(context), before, after)
+    actor = actor_id(context)
+    changes = access_logs(actor, before, after)
+    changes.extend(department_grant_logs(actor, document.id, old, form))
     if old.scope_type != document.scope_type:
         changes.append(
             PermissionLog(
                 document_id=document.id,
-                actor_id=actor_id(context),
+                actor_id=actor,
                 field="scope",
                 old_access=old.scope_type,
                 new_access=document.scope_type,
@@ -446,7 +468,7 @@ def update_acl(
         changes.append(
             PermissionLog(
                 document_id=document.id,
-                actor_id=actor_id(context),
+                actor_id=actor,
                 field="download",
                 old_access="ALLOW" if old.allow_download else "BLOCK",
                 new_access="ALLOW" if document.allow_download else "BLOCK",
@@ -460,11 +482,12 @@ def update_acl(
 def permission_logs(
     db: Session, context: PermissionContext, document: Document
 ) -> Sequence[PermissionLogView]:
-    actor, subject = aliased(User), aliased(User)
+    actor, subject, department = aliased(User), aliased(User), aliased(Department)
     query = (
-        select(PermissionLog, actor.username, subject.username)
+        select(PermissionLog, actor.username, subject.username, department.name)
         .join(actor, actor.id == PermissionLog.actor_id)
         .outerjoin(subject, subject.id == PermissionLog.subject_user_id)
+        .outerjoin(department, department.id == PermissionLog.subject_dept_id)
         .where(PermissionLog.document_id == document.id)
         .order_by(PermissionLog.id.desc())
     )
@@ -481,13 +504,14 @@ def permission_logs(
             actor_id=log.actor_id,
             actor_name=name,
             subject_user_id=log.subject_user_id,
-            subject_name=subject_name,
+            subject_dept_id=log.subject_dept_id,
+            subject_name=department_name if log.subject_dept_id is not None else subject_name,
             field=log.field,
             old_access=log.old_access,
             new_access=log.new_access,
             created_at=as_utc(log.created_at),
         )
-        for log, name, subject_name in records
+        for log, name, subject_name, department_name in records
     ]
 
 

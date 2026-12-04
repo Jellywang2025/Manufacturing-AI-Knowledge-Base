@@ -85,6 +85,7 @@ class PermissionLogView(BaseModel):
     actor_id: int
     actor_name: str
     subject_user_id: int | None
+    subject_dept_id: int | None
     subject_name: str | None
     field: str
     old_access: str | None

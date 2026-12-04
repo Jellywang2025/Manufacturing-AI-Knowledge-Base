@@ -47,8 +47,9 @@ export type GrantOptions = {
 export type PermissionLog = {
   id: number;
   actor_name: string;
+  subject_dept_id: number | null;
   subject_name: string | null;
-  field: 'access' | 'scope' | 'download';
+  field: 'access' | 'scope' | 'download' | 'department';
   old_access: string | null;
   new_access: string | null;
   created_at: string;

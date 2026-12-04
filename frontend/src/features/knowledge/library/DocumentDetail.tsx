@@ -46,6 +46,12 @@ function Preview({ item, transfer }: { item: LibraryDocument; transfer: LibraryT
   </div>;
 }
 
+const departmentAccessNames = {
+  UNGRANTED: '未授权',
+  DEPT_ONLY: '仅本部门',
+  DEPT_AND_CHILD: '本部门及下级',
+};
+
 function logChange(log: PermissionLog) {
   switch (log.field) {
     case 'access':
@@ -54,6 +60,12 @@ function logChange(log: PermissionLog) {
       return ['授权范围', scopeNames[log.old_access as Scope], scopeNames[log.new_access as Scope]];
     case 'download':
       return ['下载原件', log.old_access === 'ALLOW' ? '允许' : '禁止', log.new_access === 'ALLOW' ? '允许' : '禁止'];
+    case 'department':
+      return [
+        `部门 ${log.subject_name}（编号 ${log.subject_dept_id}）`,
+        departmentAccessNames[log.old_access as keyof typeof departmentAccessNames],
+        departmentAccessNames[log.new_access as keyof typeof departmentAccessNames],
+      ];
   }
 }
 
