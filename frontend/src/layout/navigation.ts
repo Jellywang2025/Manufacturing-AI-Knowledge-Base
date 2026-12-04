@@ -24,7 +24,7 @@ const navigation: NavigationGroup[] = [
     { to: paths.sources, label: '数据源与落仓' },
     { to: paths.dataQuality, label: '体检与 Data Gap' },
     { to: paths.dataMapping, label: '对象与表映射' },
-    { to: paths.dataMetrics, label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },
+    { to: paths.dataMetrics, label: '指标口径裁决' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
     { to: paths.mcpServices, label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
@@ -37,9 +37,10 @@ const navigation: NavigationGroup[] = [
   ] },
 ];
 
-export function visibleNavigation(isAdmin: boolean, showMapping = isAdmin): NavigationGroup[] {
+export function visibleNavigation(isAdmin: boolean, showMapping = isAdmin, showRulings = isAdmin): NavigationGroup[] {
   return navigation.filter((group) => !group.adminOnly || isAdmin).map((group) => ({
     ...group, links: group.links.filter((link) =>
-      (!link.adminOnly || isAdmin) && (link.to !== paths.dataMapping || showMapping)),
+      (!link.adminOnly || isAdmin) && (link.to !== paths.dataMapping || showMapping)
+      && (link.to !== paths.dataMetrics || showRulings)),
   }));
 }
