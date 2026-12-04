@@ -97,4 +97,6 @@ class Validation(BaseModel):
     issues: list[Issue]
     allocation_preview: list[WorkAllocation]
     allocation_count: int
+    allocation_page: int
+    allocation_page_size: int
     yaml: str

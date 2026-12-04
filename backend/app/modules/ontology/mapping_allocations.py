@@ -27,10 +27,15 @@ def quantity(value: object) -> Decimal | None:
     number = decimal_value(value)
     if number is None or number < 0:
         return None
-    scale = number.as_tuple().exponent
-    if not isinstance(scale, int) or scale < -28:
+    parts = number.as_tuple()
+    if not isinstance(parts.exponent, int):
         return None
-    return number
+    excess = -28 - parts.exponent
+    if excess <= 0:
+        return number
+    if any(parts.digits[-excess:]):
+        return None
+    return Decimal((parts.sign, parts.digits[:-excess] or (0,), -28))
 
 
 def number_for_display(value: Decimal) -> int | str:
@@ -88,6 +93,7 @@ def preview_allocations(
     sales_details: list[Binding],
     sales_orders: SalesOrders,
     blocked_work_orders: set[str],
+    page: int,
     issues: list[Issue],
 ) -> tuple[list[WorkAllocation], int]:
     """按明确的记录逐笔汇总。超额或不可信工单不生成余额。"""
@@ -182,13 +188,14 @@ def preview_allocations(
             allocations[work][order] += amount
 
         result: list[WorkAllocation] = []
+        first = (page - 1) * PREVIEW_LIMIT
         count = 0
         for work, (total, _) in sorted(completed.items()):
             if work in blocked:
                 continue
             assigned = allocations.get(work, {})
             count += 1
-            if len(result) < PREVIEW_LIMIT:
+            if first < count <= first + PREVIEW_LIMIT:
                 result.append(
                     WorkAllocation(
                         work_order_no=work,

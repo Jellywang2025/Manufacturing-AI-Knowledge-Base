@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated
 
 from duckdb import Error as DuckDBError
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import select
 
@@ -85,9 +85,15 @@ def sources(request: Request, db: Database, context: Read) -> list[WarehouseSour
 
 
 @router.post("/validate")
-def validate(draft: Draft, request: Request, db: Database, context: Read) -> Validation:
+def validate(
+    draft: Draft,
+    request: Request,
+    db: Database,
+    context: Read,
+    allocation_page: Annotated[int, Query(ge=1, le=100_000_000)] = 1,
+) -> Validation:
     with _warehouse(request, db, context) as warehouse:
-        return validate_mapping(warehouse, draft)
+        return validate_mapping(warehouse, draft, allocation_page)
 
 
 @router.get("/versions", response_model=list[VersionSummary])

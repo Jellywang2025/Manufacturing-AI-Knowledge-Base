@@ -6,6 +6,7 @@ import yaml
 
 from app.modules.ingestion.quality_values import text_value
 from app.modules.ontology.mapping_allocations import (
+    PREVIEW_LIMIT,
     SalesOrders,
     classifications,
     preview_allocations,
@@ -338,6 +339,7 @@ def _data_checks(
     details: list[Resolved],
     paths: set[PathCode],
     overrides: dict[PathCode, str],
+    allocation_page: int,
     issues: Findings,
 ) -> tuple[list[WorkAllocation], int]:
     sales_orders = _check_sales(warehouse, main, paths, overrides, issues)
@@ -371,12 +373,13 @@ def _data_checks(
             [detail.binding for detail in details if detail.binding.object == "sales_orders"],
             sales_orders,
             blocked_work_orders,
+            allocation_page,
             issues,
         )
     return [], 0
 
 
-def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
+def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 1) -> Validation:
     issues = Findings()
     paths = set(draft.enabled_paths)
     if len(paths) != len(draft.enabled_paths):
@@ -491,7 +494,9 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
     allocations, count = (
         ([], 0)
         if issues
-        else _data_checks(warehouse, main, details, paths, draft.path_values, issues)
+        else _data_checks(
+            warehouse, main, details, paths, draft.path_values, allocation_page, issues
+        )
     )
     return Validation(
         valid=not issues,
@@ -499,6 +504,8 @@ def validate_mapping(warehouse: Warehouse, draft: Draft) -> Validation:
         issues=issues,
         allocation_preview=allocations,
         allocation_count=count,
+        allocation_page=allocation_page,
+        allocation_page_size=PREVIEW_LIMIT,
         yaml=yaml.safe_dump(
             draft.model_dump(mode="json", exclude_unset=True), allow_unicode=True, sort_keys=False
         ),

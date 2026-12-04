@@ -251,6 +251,42 @@ def test_fractional_allocations_conserve_the_exact_completed_quantity(factories:
     )
 
 
+def test_later_allocation_pages_keep_explicit_totals_and_accept_decimal_padding(
+    factories: Factories,
+) -> None:
+    client, _, auth = factories
+    draft = landed_mapping(client, auth, merged=True)
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    work_rows = [(f"H-{index:03}", "merged", None, "P-01", 1, "2026-05-11") for index in range(100)]
+    work_rows.append(("WO-01", "merged", None, "P-01", 100, "2026-05-11"))
+    work_batch = land_sheet(client, auth, "work_orders", list(work["fields"].values()), work_rows)
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    bridge = next(item for item in draft["bindings"] if item["kind"] == "bridge")
+    bridge_batch = land_sheet(
+        client,
+        auth,
+        "production_allocations",
+        list(bridge["fields"].values()),
+        [("AL-03", "WO-01", "0007", "60." + "0" * 29), ("AL-04", "WO-01", "0012", 30)],
+    )
+    bridge["source"]["batch_id"] = bridge_batch
+
+    first = validate(client, auth, draft)
+    assert first["valid"], first["issues"]
+    assert len(first["allocation_preview"]) == 100 and first["allocation_count"] == 101
+    next_page = client.post(
+        f"{MAPPINGS}/validate", headers=auth, json=draft, params={"allocation_page": 2}
+    )
+    assert_status(next_page, 200)
+    second = next_page.json()
+    assert second["valid"] and second["coverage"] == first["coverage"]
+    preview = second["allocation_preview"]
+    assert len(preview) == 1 and preview[0]["work_order_no"] == "WO-01"
+    assert preview[0]["unallocated_quantity"] == 10
+    assert preview[0]["allocations"][0]["allocated_quantity"] == 60
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
+
 def test_a_minimum_fraction_above_a_large_completed_quantity_blocks_activation(
     factories: Factories,
 ) -> None:

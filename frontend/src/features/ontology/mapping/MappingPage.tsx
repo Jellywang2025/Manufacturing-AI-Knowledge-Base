@@ -38,23 +38,29 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
 
 function useValidation(api: Api, draft: Draft) {
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState<{ draft: Draft; revision: number; value?: Validation; error?: string }>();
+  const [paging, setPaging] = useState<{ draft: Draft; page: number }>();
+  const [result, setResult] = useState<{ draft: Draft; revision: number; page: number; value?: Validation; error?: string }>();
+  const page = paging?.draft === draft ? paging.page : 1;
   const requested = draft !== emptyDraft || revision > 0;
   useEffect(() => {
     if (!requested) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      api<Validation>(`${endpoints}/validate`, { method: 'POST', body: draft, signal: controller.signal }).then(
-        (value) => { if (!controller.signal.aborted) setResult({ draft, revision, value }); },
+      const path = page === 1 ? `${endpoints}/validate` : `${endpoints}/validate?allocation_page=${page}`;
+      api<Validation>(path, { method: 'POST', body: draft, signal: controller.signal }).then(
+        (value) => { if (!controller.signal.aborted) setResult({ draft, revision, page, value }); },
         (error: unknown) => {
-          if (!controller.signal.aborted) setResult({ draft, revision, error: errorMessage(error) });
+          if (!controller.signal.aborted) setResult({ draft, revision, page, error: errorMessage(error) });
         },
       );
     }, 320);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [api, draft, requested, revision]);
-  const current = result?.draft === draft && result.revision === revision ? result : undefined;
-  return { ...current, pending: requested && !current, check: () => setRevision((value) => value + 1) };
+  }, [api, draft, requested, revision, page]);
+  const current = result?.draft === draft && result.revision === revision && result.page === page ? result : undefined;
+  return {
+    ...current, pending: requested && !current, check: () => setRevision((value) => value + 1),
+    allocationPage: (next: number) => setPaging({ draft, page: next }),
+  };
 }
 
 type Drawer = 'yaml' | 'history' | 'validation';
@@ -291,20 +297,20 @@ function MappingDrawer({ mode, check, versions, versionId, onVersion, record, on
         {value.issues.length ? <ul className="mapping-issues">
           {value.issues.map((issue, index) => <li key={index}>{issue.message}</li>)}
         </ul> : <p className="mapping-check-ok">校验通过</p>}
-        {value.allocation_preview.length > 0 && <AllocationTable value={value} />}
+        {(value.allocation_count > 0 || value.allocation_page > 1) &&
+          <AllocationTable value={value} onPage={check.allocationPage} />}
         <Button onClick={check.check}>重新校验</Button>
       </>}
     </div>
   </aside>;
 }
 
-function AllocationTable({ value }: { value: Validation }) {
+function AllocationTable({ value, onPage }: { value: Validation; onPage: (page: number) => void }) {
+  const { allocation_page: page, allocation_page_size: size, allocation_count: count } = value;
+  const pages = Math.max(1, Math.ceil(count / size));
   return <div className="mapping-allocations">
     <h3>合产分配</h3>
-    {value.allocation_count > value.allocation_preview.length && <p className="muted">
-      显示前 {value.allocation_preview.length} 张工单，共 {value.allocation_count} 张。
-    </p>}
-    <table>
+    {value.allocation_preview.length ? <table>
       <thead><tr><th>工单</th><th>完工数量</th><th>已分配订单</th><th>待分配</th></tr></thead>
       <tbody>{value.allocation_preview.map((work) => <tr key={work.work_order_no}>
         <th scope="row">{work.work_order_no}</th><td>{work.completed_quantity}</td>
@@ -313,6 +319,11 @@ function AllocationTable({ value }: { value: Validation }) {
         </li>)}</ul> : '—'}</td>
         <td><span className={Number(work.unallocated_quantity) > 0 ? 'mapping-pending' : ''}>{work.unallocated_quantity}</span></td>
       </tr>)}</tbody>
-    </table>
+    </table> : <p className="muted">本页暂无工单。</p>}
+    {(pages > 1 || page > 1) && <div className="mapping-actions">
+      <Button disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</Button>
+      <span className="muted">第 {page} 页 · 共 {count} 张工单</span>
+      <Button disabled={page >= pages} onClick={() => onPage(page + 1)}>下一页</Button>
+    </div>}
   </div>;
 }

@@ -28,6 +28,8 @@ export type Validation = {
   issues: { message: string }[];
   yaml: string;
   allocation_count: number;
+  allocation_page: number;
+  allocation_page_size: number;
   allocation_preview: {
     work_order_no: string; completed_quantity: number | string; unallocated_quantity: number | string;
     unallocated_label: string;
