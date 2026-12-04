@@ -444,6 +444,8 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("after", "5、第3项约定的首期款到账后第4项交期顺延三十日。"),
         ("after", "5、第3项约定的首期款到账后 第4项交期顺延三十日。"),
         ("after", "5、第3项约定的首期款到账后第4项交期由双方另行约定。"),
+        ("after", "5、第3项交期顺延三十日且不得交付过滤装置。"),
+        ("after", "5、第3项交期顺延三十日且不得开始第4项交货。"),
         ("after", "5、交货前提：甲方已付清首期款。"),
         ("after", "5、第4项交货须在甲方付清首期款后执行。"),
         ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
@@ -635,6 +637,7 @@ def test_ac05_relative_limit_respects_the_actual_adjacent_item(tail: tuple[str, 
     [
         "5、第4项交货以甲方付清首期款为条件。另，叉车规格如下：",
         "5、第4项交货前提：甲方已付清首期款，另外，叉车规格如下：",
+        "5、第4项交货前提：甲方已付清首期款，另列叉车规格如下：",
     ],
 )
 def test_ac05_restriction_keeps_an_independent_quantity_box_available(

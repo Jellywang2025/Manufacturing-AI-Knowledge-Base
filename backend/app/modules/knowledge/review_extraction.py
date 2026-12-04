@@ -131,20 +131,23 @@ DELIVERY_LIMIT = re.compile(
     r"另议|另行|仅|只适用|为(?:准|条件)|前提|生效|方可|才可|须待|不得"
     r"|取消|终止|调整|变更|改为|延后|延期|顺延|推迟|暂停|不(?:再)?适用|须在[^。]{1,30}后"
 )
-DIRECT_DELIVERY_LIMIT = (
-    rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:向{BUYER})?(?:{DELIVERY.pattern})"
-)
-DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
+DELIVERY_MODAL = r"(?:不得|不能|方可|才可|才能)(?:开始)?\s*"
+DIRECT_DELIVERY_LIMIT = rf"{DELIVERY_MODAL}(?:向{BUYER})?(?:{DELIVERY.pattern})"
+ITEM_REFERENCE_NUMBER = r"\d{1,3}|[零一二三四五六七八九十]{1,3}"
+DELIVERY_ITEM_REFERENCE = re.compile(rf"第({ITEM_REFERENCE_NUMBER})[项款]")
 DELIVERY_ARTICLE_PREFIX = re.compile(r"^第\s*[\d零〇一二三四五六七八九十百千]+\s*[篇编章节条款]\s*")
 DELIVERY_ITEM_SUBJECT = re.compile(
     rf"(?:(?:甲乙)?双方(?:同意|确认|决定|约定|协商一致)\s*)?(?:将\s*)?"
+    rf"(?:{SELLER})?(?:{DELIVERY_MODAL})?"
     rf"(?:上述|前述)?{DELIVERY_ITEM_REFERENCE.pattern}"
     rf"(?:(?:、|和|与|及){DELIVERY_ITEM_REFERENCE.pattern})*"
 )
 DELIVERY_CLAUSE_BOUNDARY = re.compile(
     r"[,，。;；]|(?<!\d)\.|\.(?!\d)"
     rf"|[且并但]\s*(?=(?:[上下](?:一)?[条项款]"
-    rf"|(?:不得|不能|方可|才可)(?:开始)?\s*[上下](?:一)?[条项款]"
+    rf"|(?:{SELLER})?{DELIVERY_MODAL}(?:[上下](?:一)?[条项款]"
+    rf"|第(?:{ITEM_REFERENCE_NUMBER})[项款](?:{DELIVERY.pattern})"
+    rf"|(?:向{BUYER})?(?:{DELIVERY.pattern}){DELIVERY_GOODS}(?=[,.，。;；]|$))"
     rf"|{DELIVERY_GOODS}的?{DELIVERY_LIMIT_LABEL}))"
 )
 DELIVERY_CONDITION_BOUNDARY = re.compile(
@@ -611,10 +614,7 @@ def limits_delivery_subject(
             or subject in goods
             or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", text) is not None
         )
-    return not (
-        other_ref.match(text)
-        or re.search(rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*{other_ref.pattern}", text)
-    )
+    return not (other_ref.match(text) or re.search(rf"{DELIVERY_MODAL}{other_ref.pattern}", text))
 
 
 def preceding_clause_limits_delivery(
@@ -639,7 +639,8 @@ def delivery_limit_sources(line: CandidateLine) -> list[SourceLine]:
         return line.sources
     ending = re.split(r"[。！？;；]|(?<!\d)\.|\.(?!\d)", normalized(line.sources[0].text))[-1]
     independent_intro = re.search(
-        r",\s*(?:另外|另|此外)\s*,[^:]{1,32}(?:规格|参数|清单)如下\s*:$", ending
+        r",\s*(?:(?:另外|另|此外)\s*,|另列|另行列出)\s*[^:]{1,32}(?:规格|参数|清单)如下\s*:$",
+        ending,
     )
     if EXPLICIT_PREREQUISITE.search(ending) and independent_intro is None:
         return line.sources
