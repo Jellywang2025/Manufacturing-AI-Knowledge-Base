@@ -575,7 +575,12 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             # 同行的业务日期可独立成句，仍须各自有明确原文。
             separator = r"[,，;；]"
             before = re.split(separator, before)[-1]
-            after = re.split(separator, after, maxsplit=1)[0]
+            parts = re.split(separator, after, maxsplit=1)
+            after = parts[0]
+            if len(parts) > 1 and re.match(
+                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern})", parts[1]
+            ):
+                continue
             if DATE_SPAN.search(before + after):
                 continue
         # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
@@ -583,6 +588,20 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         if match and match.field == field and match.status == "READY":
             matches.append(token)
     return matches[0] if len(matches) == 1 else None
+
+
+def has_delivery_condition(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    if field == "actual_arrival_date" or not any(
+        CONDITION_LEAD.search(normalized(line.text)) for line in page.lines
+    ):
+        return False
+    left, _, right, _ = selection.bbox
+    return any(
+        item.field == field
+        and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
+        and any(covers_field_box(selection, [line], left, right) for line in item.evidence)
+        for item in extract([page])
+    )
 
 
 def date_source(
@@ -628,16 +647,7 @@ def date_source(
         return []
     chosen, sources = next(iter(matches.items()))
     # 沿用提取已经确认的相邻条件归属，不把原行单独提升为无条件的交货日期。
-    if (
-        field != "actual_arrival_date"
-        and any(CONDITION_LEAD.search(normalized(line.text)) for line in page.lines)
-        and any(
-            item.field == field
-            and any(line in item.evidence for line in sources)
-            and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
-            for item in extract([page])
-        )
-    ):
+    if has_delivery_condition(field, selection, page):
         return []
     x1, y1, x2, y2 = selection.bbox
     for original in page.lines:
@@ -663,7 +673,7 @@ def saved_date_source(
     x1, y1, x2, y2 = selection.bbox
     for line in page.lines:
         left, top, right, bottom = line.bbox
-        if 2 * (min(y2, bottom) - max(y1, top)) <= max(y2 - y1, bottom - top):
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
         if DATE_UNCERTAIN.search(text) and 2 * (min(x2, right) - max(x1, left)) > min(
@@ -729,6 +739,8 @@ def apply_decisions(
                     raw_page = pages.get(selection.page_no)
                     if raw_page is not None:
                         original_page = RecognitionPage.model_validate(raw_page)
+                        if has_delivery_condition(current.field, selection, original_page):
+                            raise ValueError("所选日期仍有交货前提，请核对完整条款")
                         machine_lines = date_source(
                             current.field,
                             selection,
