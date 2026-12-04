@@ -3,9 +3,11 @@ import { Button, Field } from '../../../components/ui';
 import { batchLabel, bindingLabels, fileBatches, joinId, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
 
 export function BindingEditor({ object, binding, siblings, source, sources, addingDetail, editable,
-  onBind, onChoose, onDetail, onCancelDetail, onSource, onFields, onRemove }: {
+  singlePathLabel, declared, onDeclaration, onBind, onChoose, onDetail, onCancelDetail, onSource,
+  onFields, onRemove }: {
   object: BusinessObject; binding?: Binding; siblings: Binding[]; source?: Source; sources: Source[];
   addingDetail: boolean; editable: boolean; onBind: (table: string) => void;
+  singlePathLabel?: string; declared: boolean; onDeclaration: (checked: boolean) => void;
   onChoose: (table: string) => void; onDetail: () => void; onSource: (batchId?: number) => void;
   onCancelDetail: () => void;
   onFields: (fields: Record<string, string>) => void; onRemove: () => void;
@@ -52,6 +54,11 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
             onFields({ ...binding.fields, ...Object.fromEntries(matching.map((field) => [field.code, field.code])) });
           }}>匹配同名列</Button>}
         </div>
+        {singlePathLabel && <label>
+          <input type="checkbox" disabled={!editable} checked={declared}
+            onChange={(event) => onDeclaration(event.target.checked)} />
+          该来源的记录均为{singlePathLabel}
+        </label>}
         <div className="mapping-field-grid">
           {(object.fields ?? []).map((field) => {
             const selected = binding.fields[field.code] ?? '';

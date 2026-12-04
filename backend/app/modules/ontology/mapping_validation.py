@@ -28,6 +28,10 @@ from app.modules.ontology.mapping_templates import BASE_FIELDS, OBJECTS
 
 CONTRACT_PATHS: set[PathCode] = {"direct", "framework"}
 PRODUCTION_PATHS: set[PathCode] = {"make_to_order", "merged"}
+PATH_DISCRIMINATORS: dict[str, tuple[str, str, set[PathCode]]] = {
+    "contracts": ("contract_type", "合同类型", CONTRACT_PATHS),
+    "work_orders": ("production_mode", "生产方式", PRODUCTION_PATHS),
+}
 
 
 class Relation(NamedTuple):
@@ -95,10 +99,6 @@ def _requirements(paths: set[PathCode]) -> tuple[dict[str, tuple[str, ...]], lis
         fields["work_orders"] += ("sales_order_no",)
     if "merged" in paths:
         fields["production_allocations"] = ("work_order_no", "sales_order_no", "allocated_quantity")
-    if CONTRACT_PATHS <= paths:
-        fields["contracts"] += ("contract_type",)
-    if PRODUCTION_PATHS <= paths:
-        fields["work_orders"] += ("production_mode",)
     return fields, relations
 
 
@@ -124,6 +124,12 @@ def _binding_sources(
         if binding.kind != obj.kind and not (binding.kind == "detail" and obj.supports_detail):
             issues.append(Issue(message=f"{obj.name}不支持此表关系"))
             continue
+        if binding.declared_path and (
+            binding.kind != "main"
+            or obj.code not in PATH_DISCRIMINATORS
+            or binding.declared_path not in PATH_DISCRIMINATORS[obj.code][2]
+        ):
+            issues.append(Issue(message=f"{obj.name}的来源路径声明不适用"))
         key = (obj.code, table, binding.source.batch_id)
         if key in seen_sources or (binding.kind != "detail" and obj.code in main):
             issues.append(Issue(message=f"{obj.name}重复绑定了 {table} 或存在多个主来源"))
@@ -147,6 +153,28 @@ def _binding_sources(
 
 def _join_key(join: Join) -> tuple[str, str, str, str]:
     return join.from_table, join.from_column, join.to_table, join.to_column
+
+
+def _path_fields(
+    fields: dict[str, tuple[str, ...]],
+    main: dict[str, Resolved],
+    paths: set[PathCode],
+    overrides: dict[PathCode, str],
+) -> None:
+    for obj, (discriminator, label, group) in PATH_DISCRIMINATORS.items():
+        selected = paths & group
+        resolved = main.get(obj)
+        if resolved is not None:
+            columns = {column.casefold() for column in resolved.columns}
+            if (
+                len(selected) == 1
+                and resolved.binding.declared_path in selected
+                and not selected.intersection(overrides)
+                and not resolved.column(discriminator)
+                and not columns.intersection({discriminator, label})
+            ):
+                continue
+        fields[obj] += (discriminator,)
 
 
 def _inactive_join_keys(draft: Draft, paths: set[PathCode]) -> set[tuple[str, str, str, str]]:
@@ -392,17 +420,8 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             issues.append(Issue(message="同一组业务路径的来源值应非空且互不重复"))
 
     fields, relations = _requirements(paths)
-    if (
-        CONTRACT_PATHS & paths & draft.path_values.keys()
-        and "contract_type" not in fields["contracts"]
-    ):
-        fields["contracts"] += ("contract_type",)
-    if (
-        PRODUCTION_PATHS & paths & draft.path_values.keys()
-        and "production_mode" not in fields["work_orders"]
-    ):
-        fields["work_orders"] += ("production_mode",)
     main, details, inactive = _binding_sources(warehouse, draft.bindings, paths, issues)
+    _path_fields(fields, main, paths, draft.path_values)
     visible_columns: dict[str, set[str]] = defaultdict(set)
     for resolved in (*main.values(), *details):
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)

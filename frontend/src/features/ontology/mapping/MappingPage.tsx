@@ -86,6 +86,12 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const binding = siblings.find((item) => item.source.table_name === table)
     ?? siblings.find((item) => item.kind !== 'detail');
   const boundSource = sources.find((item) => item.table_name === binding?.source.table_name);
+  const discriminator = object === 'contracts' ? 'contract_type' : object === 'work_orders' ? 'production_mode' : undefined;
+  const currentPaths = template.paths.filter((path) => draft.enabled_paths.includes(path.code)
+    && (object === 'contracts' ? path.code === 'direct' || path.code === 'framework'
+      : path.code === 'make_to_order' || path.code === 'merged'));
+  const singlePath = discriminator && binding?.kind === 'main' && !binding.fields[discriminator]
+    && currentPaths.length === 1 && !draft.path_values?.[currentPaths[0].code] ? currentPaths[0] : undefined;
   const status = check.pending ? '校验中' : check.error ? '校验暂不可用' : check.value?.valid ? '校验通过'
     : check.value ? '待修正' : '待校验';
 
@@ -208,25 +214,34 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         object={object} table={table} onObject={chooseObject} onTable={setTable} onBind={bindTable}
         onField={(code, name, field, column) => updateBinding(code, name, (item) => ({
           ...item, fields: { ...item.fields, [field]: column },
+          declared_path: field === discriminator ? undefined : item.declared_path,
         }))}
         onJoin={linkKeys} onRemoveJoin={removeJoin}
       /></Suspense> : <p className="mapping-editor">当前工作空间还没有落仓表。前往<Link to="/data/sources">数据源与落仓</Link>导入台账。</p>}
       {mode === 'binding' && selected && (selected.kind !== 'bridge' || draft.enabled_paths.includes('merged')) &&
         <BindingEditor object={selected} binding={binding} siblings={siblings} source={boundSource}
           sources={sources} addingDetail={addingDetail} editable={editable}
+          singlePathLabel={singlePath?.name} declared={!!singlePath && binding?.declared_path === singlePath.code}
+          onDeclaration={(checked) => {
+            if (binding && singlePath) updateBinding(binding.object, binding.source.table_name, (item) => ({
+              ...item, declared_path: checked ? singlePath.code : undefined,
+            }));
+          }}
           onBind={(name) => bindTable(selected.code, name)} onChoose={chooseTable}
           onDetail={() => { setAddingDetail(true); setTable(''); }}
           onCancelDetail={() => chooseObject(object)}
           onSource={(batchId) => {
             if (!binding) return;
             const batch = boundSource && fileBatches(boundSource).find((item) => item.batch_id === batchId);
-            updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, source: {
+            updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, declared_path: undefined, source: {
               table_name: item.source.table_name,
               ...(batch ? { batch_id: batch.batch_id, ...(batch.sheet_name ? { sheet_name: batch.sheet_name } : {}) } : {}),
             } }));
           }}
           onFields={(fields) => {
-            if (binding) updateBinding(binding.object, binding.source.table_name, (item) => ({ ...item, fields }));
+            if (binding) updateBinding(binding.object, binding.source.table_name, (item) => ({
+              ...item, fields, declared_path: discriminator && fields[discriminator] ? undefined : item.declared_path,
+            }));
           }}
           onRemove={() => {
             setDraft((current) => withBindings(current, current.bindings.filter((item) => item !== binding)));

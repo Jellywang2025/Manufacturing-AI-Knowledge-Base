@@ -362,10 +362,54 @@ def test_merged_allocation_to_an_inactive_contract_path_blocks_activation(
     assert not checked["valid"]
     assert any("未启用合同路径的订单 0012" in issue["message"] for issue in checked["issues"])
     assert [row["work_order_no"] for row in checked["allocation_preview"]] == ["WO-02"]
+    classifier = contracts["fields"].pop("contract_type")
+    contracts["declared_path"] = "direct"
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("合同类型" in issue["message"] for issue in checked["issues"])
+    contracts["fields"]["contract_type"] = classifier
+    del contracts["declared_path"]
     draft["enabled_paths"].append("framework")
     checked = validate(client, auth, draft)
     assert checked["valid"], checked["issues"]
     assert checked["allocation_preview"][0]["unallocated_quantity"] == 10
+
+
+def test_single_path_ledgers_can_be_declared_when_they_have_no_classifier(
+    factories: Factories,
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    del contracts["fields"]["contract_type"]
+    contract_batch = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [("HT-01", "C-01", "2026-05-01", 600)],
+    )
+    contracts["source"].update(batch_id=contract_batch, sheet_name="contracts")
+    work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
+    del work["fields"]["production_mode"]
+    work_batch = land_sheet(
+        client,
+        auth,
+        "work_orders",
+        list(work["fields"].values()),
+        [("WO-01", "0007", "P-01", 60, "2026-05-11")],
+    )
+    work["source"].update(batch_id=work_batch, sheet_name="work_orders")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any("合同类型" in issue["message"] for issue in checked["issues"])
+    assert any("生产方式" in issue["message"] for issue in checked["issues"])
+
+    contracts["declared_path"] = "direct"
+    work["declared_path"] = "make_to_order"
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
 def test_allocation_can_use_product_from_explicit_sales_order_lines(factories: Factories) -> None:

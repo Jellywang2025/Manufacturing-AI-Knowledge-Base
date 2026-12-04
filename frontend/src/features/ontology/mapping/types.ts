@@ -12,7 +12,9 @@ export type Batch = {
 };
 export type Source = { table_name: string; columns: string[]; batches?: Batch[]; excel_sources: Batch[] };
 export type SourceRef = { table_name: string; batch_id?: number; sheet_name?: string };
-export type Binding = { object: string; kind: BindingKind; source: SourceRef; fields: Record<string, string> };
+export type Binding = {
+  object: string; kind: BindingKind; source: SourceRef; fields: Record<string, string>; declared_path?: PathCode;
+};
 export type Join = { from_table: string; from_column: string; to_table: string; to_column: string };
 export type Draft = {
   enabled_paths: PathCode[];

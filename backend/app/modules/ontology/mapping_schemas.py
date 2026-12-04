@@ -22,6 +22,7 @@ class Binding(MappingInput):
     source: SourceRef
     kind: BindingKind
     fields: dict[Name, Name] = Field(max_length=64)
+    declared_path: PathCode | None = None
 
 
 class Join(MappingInput):
