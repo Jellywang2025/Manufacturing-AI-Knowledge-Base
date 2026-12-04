@@ -1,4 +1,4 @@
-from asyncio import Event, create_task, wait_for
+from asyncio import Event, Lock, create_task, wait_for
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from logging import getLogger
@@ -94,6 +94,7 @@ def create_app(
     app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
     app.state.settings = settings
     app.state.session_factory = factory
+    app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
     app.state.model_gateway = gateway

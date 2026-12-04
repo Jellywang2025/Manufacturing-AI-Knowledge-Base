@@ -1,9 +1,11 @@
+from asyncio import to_thread
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
@@ -12,7 +14,7 @@ from app.core.policy import (
     get_web_context,
     require_web_permission,
 )
-from app.infra.db import Database
+from app.infra.db import Database, db_session
 from app.infra.model_gateway import ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
@@ -45,6 +47,26 @@ def visual_document(
     return context, review_service.writable_document(db, context, document_id, lock=False)
 
 
+def visual_source(
+    db: Session,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    document_id: int,
+    form: VisualInput,
+    render_locally: bool,
+) -> tuple[PermissionContext, Document, tuple[int, str | None] | None]:
+    context, document = visual_document(db, request, credentials, document_id)
+    if form.engine == "CLOUD":
+        raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
+    watermark = None
+    if render_locally and not document.allow_download:
+        viewer = service.actor_id(context)
+        name = db.scalar(select(User.username).where(User.id == viewer))
+        watermark = (viewer, name)
+    db.expunge(document)
+    return context, document, watermark
+
+
 @router.get("/documents/{document_id}/recognition")
 def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
@@ -75,43 +97,46 @@ def request_recognition(
 
 
 @router.post("/documents/{document_id}/recognition/visual-review")
-def visual_review(
+async def visual_review(
     document_id: Id,
     form: VisualInput,
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> dict[str, Any]:
-    factory: sessionmaker[Session] = request.app.state.session_factory
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
-    watermark = None
-    with factory() as db:
-        context, document = visual_document(db, request, credentials, document_id)
-        if form.engine == "CLOUD":
-            raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
-        if isinstance(provider, OfflineOcr) and not document.allow_download:
-            viewer = service.actor_id(context)
-            name = db.scalar(select(User.username).where(User.id == viewer))
-            watermark = (viewer, name)
-        db.expunge(document)
+    async with db_session(request) as db:
+        context, document, watermark = await run_in_threadpool(
+            visual_source,
+            db,
+            request,
+            credentials,
+            document_id,
+            form,
+            isinstance(provider, OfflineOcr),
+        )
 
     # 原件读取、渲染与模型等待期间均不持有数据库会话。
-    data = original(request, context, document)
+    data = await to_thread(original, request, context, document)
+    failure = None
     if isinstance(provider, OfflineOcr):
         gateway: ModelGateway = request.app.state.model_gateway
-        raster, _, _ = preview.render_page(
-            data, document.media_type, form.page_no, watermark, max_edge=1152
+        raster, _, _ = await to_thread(
+            preview.render_page, data, document.media_type, form.page_no, watermark, max_edge=1152
         )
         try:
-            suggestions = gateway.local_visual_hints(raster)
+            suggestions = await to_thread(gateway.local_visual_hints, raster)
         except ValueError as error:
-            # 已撤权的会话不应收到本次视觉调用的结果或错误。
-            with factory() as db:
-                visual_document(db, request, credentials, document_id)
-            raise HTTPException(503, str(error), headers=service.NO_STORE) from None
+            suggestions = []
+            failure = str(error)
     else:
-        suggestions = provider.recognize_page(data, form.page_no, engine="LOCAL_VISION")
-    with factory() as db:
-        visual_document(db, request, credentials, document_id)
+        suggestions = await to_thread(
+            provider.recognize_page, data, form.page_no, engine="LOCAL_VISION"
+        )
+    # 已撤权的会话不应收到本次视觉调用的结果或错误。
+    async with db_session(request) as db:
+        await run_in_threadpool(visual_document, db, request, credentials, document_id)
+    if failure is not None:
+        raise HTTPException(503, failure, headers=service.NO_STORE)
     return {"page_no": form.page_no, "suggestions": suggestions}
 
 

@@ -1,11 +1,18 @@
 """视觉等待期间的裁决并发、权限复核及正式证据隔离。"""
 
+from asyncio import Event as AsyncEvent
+from asyncio import create_task, gather, sleep, wait_for
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic
+from typing import Annotated
 
 import pytest
-from fastapi import FastAPI
+from anyio.to_thread import current_default_thread_limiter
+from fastapi import APIRouter, Depends, FastAPI
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
 from test_document_review_contract import (
     ReviewCase,
     published_library,  # noqa: F401 - 注册真实应用的合成资料夹具
@@ -15,6 +22,8 @@ from test_document_review_contract import (
 from test_knowledge_library_contract import user_access
 from test_system_contract import EMPLOYEE_PASSWORD, assert_status
 
+from app.infra.db import Database
+from app.main import create_app
 from app.modules.knowledge import preview
 from app.modules.knowledge.recognition import OfflineOcr
 
@@ -58,6 +67,7 @@ def revoke_manage(case: ReviewCase) -> None:
         ("model", "manage", 404),
         ("model", "session", 401),
         ("model", "error", 503),
+        ("model", "error_revoked", 404),
     ],
 )
 def test_visual_wait_allows_ruling_and_checks_current_permissions(
@@ -110,7 +120,7 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
         assert raster.startswith(b"\x89PNG")
         if stage == "model":
             hold()
-        if change == "error":
+        if change in ("error", "error_revoked"):
             raise ValueError("合成模型暂不可用")
         return [{"text": HINT}]
 
@@ -132,7 +142,7 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
             print(
                 f"{sqlite_mode}/{stage}/{change}: 裁决 HTTP 200 用时 {elapsed:.3f}s，视觉仍在等待"
             )
-            if change == "read":
+            if change in ("read", "error_revoked"):
                 updated = case.client.put(
                     case.url("acl"),
                     headers=case.admin,
@@ -172,3 +182,59 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
         assert HINT not in result.text
     assert case.get("formal-evidence", case.reader) == original_evidence
     assert case.get("calibration-logs", case.reader) == original_logs
+
+
+def test_sqlite_session_waiters_leave_threads_for_the_active_request() -> None:
+    router = APIRouter()
+    holder_ready, release_holder, peers_arrived = AsyncEvent(), AsyncEvent(), AsyncEvent()
+    peer_count = 0
+
+    async def enter_peer() -> None:
+        nonlocal peer_count
+        peer_count += 1
+        if peer_count == 4:
+            peers_arrived.set()
+
+    def read(db: Database) -> int:
+        return int(db.scalar(text("SELECT 1")) or 0)
+
+    async def hold(value: Annotated[int, Depends(read)]) -> int:
+        holder_ready.set()
+        await release_holder.wait()
+        return value
+
+    # 同步路由模拟正常权限依赖取到连接后，业务处理还需要线程的请求。
+    @router.get("/test-hold")
+    def holder(value: Annotated[int, Depends(hold)]) -> int:
+        return value
+
+    @router.get("/test-read", dependencies=[Depends(enter_peer)])
+    def peer(value: Annotated[int, Depends(read)]) -> int:
+        return value
+
+    app = create_app(module_routers=(router,))
+
+    async def verify() -> None:
+        limiter = current_default_thread_limiter()
+        original_tokens = limiter.total_tokens
+        limiter.total_tokens = 4
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://app"
+            ) as client:
+                first = create_task(client.get("/api/v1/test-hold"))
+                await wait_for(holder_ready.wait(), timeout=4)
+                peers = [create_task(client.get("/api/v1/test-read")) for _ in range(4)]
+                await wait_for(peers_arrived.wait(), timeout=4)
+                # 让已抵达的请求进入权限查询或等待数据库会话，再放开持有连接的请求。
+                await sleep(0.15)
+                release_holder.set()
+                responses = await wait_for(gather(first, *peers), timeout=4)
+                assert [response.json() for response in responses] == [1] * 5
+        finally:
+            release_holder.set()
+            limiter.total_tokens = original_tokens
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        client.portal.call(verify)
