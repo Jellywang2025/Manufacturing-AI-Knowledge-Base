@@ -520,13 +520,13 @@ def records_actual_arrival(before: str, after: str) -> bool:
         parts[1] in {"?", "？"}
         or re.match(
             r"\s*(?:但|惟|然而)?\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
-            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern}))",
+            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern})|{DATE_VOID.pattern})",
             parts[2],
         )
     ):
         return False
     clause = before + after
-    if DATE_SPAN.search(clause):
+    if DATE_SPAN.search(clause) or DATE_VOID.search(clause):
         return False
     if any(
         item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
@@ -557,7 +557,10 @@ def date_classification_line(line: SourceLine) -> SourceLine:
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if not dates or DATE_VOID.search(text):
+    if not dates or re.search(
+        rf"(?:前述|上述|该|此|原(?:定)?)(?:交货|供货|到货)?日期.{{0,12}}(?:{DATE_VOID.pattern})",
+        text,
+    ):
         return None
     if len(dates) > 1 and re.search(
         rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
@@ -581,11 +584,13 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             parts = re.split(separator, after, maxsplit=1)
             after = parts[0]
             if len(parts) > 1 and re.match(
-                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern})", parts[1]
+                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})", parts[1]
             ):
                 continue
             if DATE_SPAN.search(before + after):
                 continue
+        if DATE_VOID.search(before + after):
+            continue
         # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
         match = delivery_fact(CandidateLine(before + "2000年1月2日" + after, clean), None)
         if match and match.field == field and match.status == "READY":
