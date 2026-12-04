@@ -107,10 +107,10 @@ def _binding_sources(
     bindings: list[Binding],
     paths: set[PathCode],
     issues: Findings,
-) -> tuple[dict[str, Resolved], list[Resolved], set[str]]:
+) -> tuple[dict[str, Resolved], list[Resolved], dict[str, list[Binding]]]:
     main: dict[str, Resolved] = {}
     details: list[Resolved] = []
-    inactive: set[str] = set()
+    inactive: dict[str, list[Binding]] = defaultdict(list)
     seen_sources: set[tuple[str, str, int | None]] = set()
     for binding in bindings:
         obj = OBJECTS.get(binding.object)
@@ -119,7 +119,7 @@ def _binding_sources(
             issues.append(Issue(message=f"业务对象 {binding.object} 不存在"))
             continue
         if obj.kind == "bridge" and "merged" not in paths:
-            inactive.add(table)
+            inactive[table].append(binding)
             continue
         if binding.kind != obj.kind and not (binding.kind == "detail" and obj.supports_detail):
             issues.append(Issue(message=f"{obj.name}不支持此表关系"))
@@ -296,6 +296,8 @@ def _check_sales(
     types = classifications(CONTRACT_PATHS, overrides)
     for raw_key, *raw_mode in warehouse.rows(contracts.source, contract_fields):
         key = text_value(raw_key)
+        if not key:
+            continue
         if key in contract_types:
             duplicate_contracts.add(key)
         kind = types.get(text_value(raw_mode[0]), "") if raw_mode else fallback
@@ -309,6 +311,7 @@ def _check_sales(
     joined_contracts: list[str] = []
     framework_opportunities: list[str] = []
     unknown_contract = 0
+    missing_orders = 0
     seen: set[str] = set()
     sales_orders = SalesOrders()
     for raw_order, raw_contract, *raw_opportunity in warehouse.rows(sales.source, sales_fields):
@@ -317,6 +320,9 @@ def _check_sales(
         if order in seen:
             sales_orders.duplicates.add(order)
         seen.add(order)
+        if not contract:
+            joined_contracts.append(contract)
+            continue
         if contract in duplicate_contracts and contract in relevant_contracts:
             joined_contracts.append(contract)
             continue
@@ -328,13 +334,22 @@ def _check_sales(
                 sales_orders.inactive.add(order)
                 continue
             if kind:
-                sales_orders.active.add(order)
+                if order:
+                    sales_orders.active.add(order)
+                else:
+                    missing_orders += 1
             if kind == "framework" and raw_opportunity:
                 framework_opportunities.append(text_value(raw_opportunity[0]))
         joined_contracts.append(contract)
     if unknown_contract:
         issues.append(
             Issue(message=f"有 {unknown_contract} 条销售订单的合同类型无法识别，请核对来源值")
+        )
+    if missing_orders:
+        issues.append(Issue(message=f"启用路径下有 {missing_orders} 行销售订单号为空"))
+    if duplicates := sales_orders.active & sales_orders.duplicates:
+        issues.append(
+            Issue(message=f"启用路径下有 {len(duplicates)} 个销售订单号重复，请选定有效批次")
         )
     _check_reference(
         joined_contracts, set(contract_types), duplicate_contracts, ORDER_CONTRACT.label, issues
@@ -427,6 +442,8 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
 
     joins: set[tuple[str, str, str, str]] = set()
     primary = {item.object: item for item in draft.bindings if item.kind != "detail"}
+    passive_sources: list[Resolved] = []
+    loaded: set[str] = set()
     for join in draft.joins:
         key = _join_key(join)
         assigned_paths = _join_paths(join, primary)
@@ -435,10 +452,18 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
             continue
         if assigned_paths and assigned_paths.isdisjoint(paths):
             continue
-        if (join.from_table in inactive and join.from_table not in visible_columns) or (
-            join.to_table in inactive and join.to_table not in visible_columns
-        ):
-            continue
+        for table in (join.from_table, join.to_table):
+            if table in loaded:
+                continue
+            loaded.add(table)
+            for binding in inactive.get(table, ()):
+                try:
+                    columns = warehouse.columns(binding.source)
+                except ValueError as error:
+                    issues.append(Issue(message=f"人工对单表 {table} 无法使用，{error}"))
+                    continue
+                visible_columns[table].update(columns)
+                passive_sources.append(Resolved(binding, columns))
         if join.from_column not in visible_columns.get(
             join.from_table, set()
         ) or join.to_column not in visible_columns.get(join.to_table, set()):
@@ -512,7 +537,9 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         else:
             issues.append(Issue(message=f"请设置{relation.label}的对单键"))
     if not issues:
-        _manual_join_checks(warehouse, [*main.values(), *details], joins, modeled, issues)
+        _manual_join_checks(
+            warehouse, [*main.values(), *details, *passive_sources], joins, modeled, issues
+        )
     allocations, count = (
         ([], 0)
         if issues

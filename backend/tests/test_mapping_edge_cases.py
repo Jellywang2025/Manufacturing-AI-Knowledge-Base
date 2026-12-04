@@ -286,6 +286,97 @@ def test_conflicting_contract_types_block_the_referenced_contract(factories: Fac
     )
 
 
+def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(factories: Factories) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
+    batch = land_sheet(
+        client,
+        auth,
+        "contracts",
+        list(contracts["fields"].values()),
+        [
+            ("HT-01", "C-01", "direct", "2026-05-01", 600),
+            (None, "C-01", "framework", "2026-05-02", 400),
+        ],
+    )
+    contracts["source"].update(batch_id=batch, sheet_name="contracts")
+    sales = next(
+        item
+        for item in draft["bindings"]
+        if item["object"] == "sales_orders" and item["kind"] == "main"
+    )
+    sales_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(sales["fields"].values()),
+        [
+            ("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12"),
+            ("0012", None, "CRM-01", "C-01", "P-01", 40, 400, "2026-05-18"),
+        ],
+    )
+    sales["source"].update(batch_id=sales_batch, sheet_name="sales_orders")
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "订单与合同" in issue["message"] and "对单键为空" in issue["message"]
+        for issue in checked["issues"]
+    )
+
+
+def test_explicit_manual_join_from_an_inactive_bridge_still_checks_its_source(
+    factories: Factories,
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    batch = land_sheet(
+        client,
+        auth,
+        "production_allocations",
+        [
+            "allocation_no",
+            "分货工单号",
+            "分货订单号",
+            "分配件数",
+            "人工核对工单号",
+        ],
+        [("AL-01", "WO-01", "0007", 60, "WO-404")],
+    )
+    draft["bindings"].append(
+        {
+            "object": "production_allocations",
+            "kind": "bridge",
+            "source": {
+                "table_name": "raw_production_allocations",
+                "batch_id": batch,
+                "sheet_name": "production_allocations",
+            },
+            "fields": {
+                "allocation_no": "allocation_no",
+                "work_order_no": "分货工单号",
+                "sales_order_no": "分货订单号",
+                "allocated_quantity": "分配件数",
+            },
+        }
+    )
+    standard = {
+        "from_table": "raw_production_allocations",
+        "from_column": "分货工单号",
+        "to_table": "raw_work_orders",
+        "to_column": "work_order_no",
+    }
+    draft["joins"].append({**standard, "path": "merged"})
+    assert validate(client, auth, draft)["valid"]
+    draft["joins"].append({**standard, "from_column": "人工核对工单号"})
+    checked = validate(client, auth, draft)
+    assert not checked["valid"]
+    assert any(
+        "人工核对工单号" in issue["message"] and "找不到对应记录" in issue["message"]
+        for issue in checked["issues"]
+    )
+
+
 def test_fractional_allocations_conserve_the_exact_completed_quantity(factories: Factories) -> None:
     client, _, auth = factories
     draft = landed_mapping(client, auth, merged=True)

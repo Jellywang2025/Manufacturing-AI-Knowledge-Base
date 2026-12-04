@@ -154,7 +154,9 @@ export default function MappingCanvas({ objects, sources, draft, mode, editable,
 
   function isValid(connection: Connection | Edge) {
     if (!editable || !connection.sourceHandle || !connection.targetHandle) return false;
-    if (mode === 'join') return connection.source !== connection.target;
+    if (mode === 'join') {
+      return connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle;
+    }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';
     return boundHere && connection.source === objectId(object) && connection.target === sourceId(table)
       && connection.targetHandle !== 'table';
