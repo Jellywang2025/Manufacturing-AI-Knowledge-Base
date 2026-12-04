@@ -57,6 +57,9 @@ DATE_SPAN = re.compile(
     rf"|{MASKED_DIGIT}{{4}}\s*年\s*{MASKED_DIGIT}{{1,2}}\s*月\s*"
     rf"{MASKED_DIGIT}{{1,2}}\s*[日号]"
 )
+DATE_UNCERTAIN = re.compile(
+    r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
+)
 
 
 class DateSourceNeeded(Exception):
@@ -495,7 +498,7 @@ def observed_date(token: re.Match[str]) -> str | None:
 
 def records_actual_arrival(before: str, after: str) -> bool:
     sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
-    if re.search(r"(?:^|[:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
+    if re.search(r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
     label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际|实付|付款|支付|签订|签署|验收|结算|发票)"
@@ -513,9 +516,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if len(parts) > 1 and (
         parts[1] in {"?", "？"}
         or re.match(
-            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:尚|仍|有)?待定|是否(?:属实|正确|准确)"
-            r"|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)|(?:尚|仍|有)?待[^,.，。;；!?！？]{0,12}"
-            r"(?:确认|核实|核验|核对))",
+            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
+            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern}))",
             parts[2],
         )
     ):
@@ -526,8 +528,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if any(
         item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
     ) or re.search(
-        r"待确认|待定|未确定|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
-        r"|待.{0,12}(?:确认|核实|核验|核对)|(?:[吗么]|没有)$|或|不实|不属实|失实"
+        rf"{DATE_UNCERTAIN.pattern}|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
+        r"|(?:[吗么]|没有)$|或|不实|不属实|失实"
         r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
         r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
         r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)",
@@ -556,6 +558,10 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             if records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
+    if len(dates) > 1 and re.search(
+        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
+    ):
+        return None
     clean = [
         line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
         for line in sources
@@ -639,12 +645,15 @@ def saved_date_source(
     current: Fact, selection: SourceAnchor, expected: str, page: RecognitionPage
 ) -> list[SourceLine]:
     # 现有机读行在选区确有日期时，留存的旧机读行不能推翻本次归属判定。
-    left, _, right, _ = selection.bbox
-    if any(
-        DATE_SPAN.search(normalized(line.text)) and covers_field_box(selection, [line], left, right)
-        for line in page.lines
-    ):
-        return []
+    x1, y1, x2, y2 = selection.bbox
+    for line in page.lines:
+        left, top, right, bottom = line.bbox
+        if 2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left) and 2 * (
+            min(y2, bottom) - max(y1, top)
+        ) > max(y2 - y1, bottom - top):
+            text = normalized(line.text)
+            if DATE_SPAN.search(text) or DATE_UNCERTAIN.search(text):
+                return []
     # 当前区域漏读时，复用已留存的同页机器原行。人工框及转录本身不构成证据。
     original = [
         line for line in current.context if line.page_no == selection.page_no and not line.manual

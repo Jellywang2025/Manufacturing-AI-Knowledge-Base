@@ -283,6 +283,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "如乙方已于2031年4月19日到货，请安排卸货。",
         "除非乙方已于2031年4月19日到货，否则不得卸货。",
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
+        "付款日期为2031年4月20日，如乙方已于2031年4月19日到货，请安排卸货。",
         "乙方已于2031年4月19日到货吗。",
         "乙方已于2031年4月19日到货了没有。",
         "乙方已于2031年4月19日到货的说法不实。",
@@ -291,6 +292,8 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "实际到货日期：2031年4月19日，待甲方核实。",
         "实际到货日期：2031年4月19日，该日期尚待甲方核实。",
         "实际到货日期：2031年4月19日，该日期仍待定。",
+        "实际到货日期：2031年4月19日，该日期仍未确定。",
+        "实际到货日期：2031年4月19日，该日期仍需核实。",
         "实际到货日期：2031年4月19日，待定。",
         "实际到货日期：2031年4月19日，是否属实？",
         "实际到货日期：2031年4月19日，对吗？",
@@ -366,22 +369,30 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
 
 
 @pytest.mark.parametrize(
-    "raw, field, value",
+    "raw, field, value, status",
     [
         (
             "付款日期为2031年4月20日 供方已于2031年4月19日到货。",
             "actual_arrival_date",
             "2031-04-19",
+            204,
         ),
         (
             "约定交货日期：2031年4月18日；2031年5月7日前供货完毕。",
             "completion_deadline",
             "2031-05-07",
+            204,
+        ),
+        (
+            "约定交货日期：2031年4月18日；2031年5月7日前供货完毕；上述两个日期均待双方确认。",
+            "completion_deadline",
+            "2031-05-07",
+            422,
         ),
     ],
 )
 def test_a_specific_date_between_two_business_clauses_can_be_corrected(
-    review_case: ReviewCase, raw: str, field: str, value: str
+    review_case: ReviewCase, raw: str, field: str, value: str, status: int
 ) -> None:
     case = review_case
     app = case.client.app
@@ -406,18 +417,23 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     original = item["evidence"][0]
     x1, y1, x2, y2 = original["bbox"]
     width = x2 - x1
+    split = 0.42 if status == 422 else 0.51
     source = {
         "page_no": original["page_no"],
-        "bbox": [x1 + width * 0.51, y1, x2, y2],
+        "bbox": [x1 + width * split, y1, x2, y2],
         "text": value,
     }
     assert_status(
         decide(
             case, [{"item_id": item["id"], "action": "CORRECT", "value": value, "source": source}]
         ),
-        204,
+        status,
     )
-    assert formal(case)[field]["value"] == value
+    result = formal(case)
+    if status == 204:
+        assert result[field]["value"] == value
+    else:
+        assert field not in result
 
 
 def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
@@ -668,22 +684,30 @@ def test_deadline_reread_can_recover_a_date_missing_from_the_known_line(
     assert formal(case)["completion_deadline"]["value"] == "2031-05-07"
 
 
+@pytest.mark.parametrize(
+    "fresh, left, right",
+    [
+        ("实际到货日期为2031年4月19日，付款日期为2031年4月20日。", 0.10, 0.90),
+        ("付款日期为2031年4月20日。", 0.36, 0.49),
+        ("实际到货日期待定。", 0.10, 0.51),
+    ],
+)
 def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
-    review_case: ReviewCase,
+    review_case: ReviewCase, fresh: str, left: float, right: float
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
 
     class ArrivalPage:
-        def __init__(self, text: str, right: float) -> None:
-            self.arrival = {**line(text, 60, 660), "bbox": [0.10, 0.82, right, 0.86]}
+        def __init__(self, text: str, left: float, right: float) -> None:
+            self.arrival = {**line(text, 60, 660), "bbox": [left, 0.82, right, 0.86]}
 
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
             return [*lines, self.arrival] if page_no == 2 else lines
 
-    app.state.ocr_provider = ArrivalPage("实际到货日期为2031年4月20日。", 0.51)
+    app.state.ocr_provider = ArrivalPage("实际到货日期为2031年4月20日。", 0.10, 0.51)
     recognize(case, force=True)
     item = review_items(case)["actual_arrival_date"]
     source = {"page_no": 2, "bbox": [0.31, 0.82, 0.50, 0.86], "text": "2031年4月20日"}
@@ -691,9 +715,7 @@ def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
     assert_status(decide(case, [{**change, "source": source}]), 204)
     old = formal(case)["actual_arrival_date"]
 
-    app.state.ocr_provider = ArrivalPage(
-        "实际到货日期为2031年4月19日，付款日期为2031年4月20日。", 0.90
-    )
+    app.state.ocr_provider = ArrivalPage(fresh, left, right)
     recognize(case, force=True)
     assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
     logs = case.get("calibration-logs")
