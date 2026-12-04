@@ -365,6 +365,61 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
     assert formal(case)["actual_arrival_date"]["evidence"][0]["bbox"] == good["bbox"]
 
 
+@pytest.mark.parametrize(
+    "raw, field, value",
+    [
+        (
+            "付款日期为2031年4月20日 供方已于2031年4月19日到货。",
+            "actual_arrival_date",
+            "2031-04-19",
+        ),
+        (
+            "约定交货日期：2031年4月18日；2031年5月7日前供货完毕。",
+            "completion_deadline",
+            "2031-05-07",
+        ),
+    ],
+)
+def test_a_specific_date_between_two_business_clauses_can_be_corrected(
+    review_case: ReviewCase, raw: str, field: str, value: str
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class WithTwoClauses:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            if field == "completion_deadline" and page_no == 3:
+                return [
+                    {**item, "text": raw} if item["text"] == DEADLINE else item for item in lines
+                ]
+            return (
+                [*lines, line(raw, 48, 660)]
+                if field == "actual_arrival_date" and page_no == 2
+                else lines
+            )
+
+    app.state.ocr_provider = WithTwoClauses()
+    recognize(case, force=True)
+    item = review_items(case)[field]
+    original = item["evidence"][0]
+    x1, y1, x2, y2 = original["bbox"]
+    width = x2 - x1
+    source = {
+        "page_no": original["page_no"],
+        "bbox": [x1 + width * 0.51, y1, x2, y2],
+        "text": value,
+    }
+    assert_status(
+        decide(
+            case, [{"item_id": item["id"], "action": "CORRECT", "value": value, "source": source}]
+        ),
+        204,
+    )
+    assert formal(case)[field]["value"] == value
+
+
 def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
     review_case: ReviewCase,
 ) -> None:

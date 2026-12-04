@@ -502,7 +502,7 @@ def records_actual_arrival(before: str, after: str) -> bool:
     boundary = (
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
         r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
-        r"|(?:甲方|乙方)?(?:已(?:经)?|实际)(?:于|在))"
+        r"|(?:甲方|乙方|供方|需方|买方|卖方|收货方|供货方|承运方)?(?:已(?:经)?|实际)(?:于|在))"
     )
     before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
     if DATE_SPAN.search(before):
@@ -547,6 +547,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
+    if not dates:
+        return None
     if field == "actual_arrival_date":
         matches = [
             token
@@ -554,19 +556,24 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             if records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
-    if len(dates) != 1:
-        return None
-    token = dates[0]
-    # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
-    original_text = text[: token.start()] + "2000年1月2日" + text[token.end() :]
     clean = [
         line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
         for line in sources
     ]
-    match = delivery_fact(CandidateLine(original_text, clean), None)
-    if match and match.field == field and match.status == "READY":
-        return token
-    return None
+    matches = []
+    for token in dates:
+        before, after = text[: token.start()], text[token.end() :]
+        if len(dates) > 1:
+            # 同行的约定交货日和完成截止日可用分号独立成句，仍须各自有明确原文。
+            before = re.split(r"[;；]", before)[-1]
+            after = re.split(r"[;；]", after, maxsplit=1)[0]
+            if DATE_SPAN.search(before + after):
+                continue
+        # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
+        match = delivery_fact(CandidateLine(before + "2000年1月2日" + after, clean), None)
+        if match and match.field == field and match.status == "READY":
+            matches.append(token)
+    return matches[0] if len(matches) == 1 else None
 
 
 def date_source(
