@@ -1,5 +1,6 @@
 """AC-09 个人授权配置和实际权限分别留痕。"""
 
+import os
 from datetime import UTC, datetime
 
 import pytest
@@ -18,7 +19,11 @@ from test_knowledge_library_contract import (
     upload,
     user_access,
 )
-from test_system_contract import assert_status
+from test_system_contract import API, assert_status
+
+from app.modules.knowledge import service
+from app.modules.knowledge.models import Document
+from app.modules.knowledge.schemas import AccessInput
 
 library = contract.library
 
@@ -163,3 +168,38 @@ def test_ac09_without_read_operation_only_personal_configuration_changes(library
     assert (entry["field"], entry["subject_user_id"]) == ("personal", users.no_operation.id)
     assert (entry["old_personal_access"], entry["new_personal_access"]) == ("READ", "DISCOVER")
     assert (entry["old_access"], entry["new_access"]) == (None, None)
+
+
+def test_ac09_concurrent_role_change_is_not_attributed_to_file_save(
+    library: Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not os.environ.get("MAKB_ACL_TEST_POSTGRES_URL"):
+        pytest.skip("需 PostgreSQL 上两个可并发写入的事务")
+    users = library_users(library)
+    document_id = upload(users, "USER", user_grants=[user_access(users.parent)])
+    assert_readable(users, users.parent, document_id)
+    people = users.client.get(f"{API}/system/users", headers=users.admin)
+    assert_status(people, 200)
+    role_id = next(row["role_ids"][0] for row in people.json() if row["id"] == users.parent.id)
+    roles = users.client.get(f"{API}/system/roles", headers=users.admin)
+    assert_status(roles, 200)
+    role = next(row for row in roles.json() if row["id"] == role_id)
+    role_form = {name: role[name] for name in ("code", "name", "data_scope")}
+    role_form["permissions"] = ["knowledge:upload", "knowledge:download"]
+    save = service.save_grants
+
+    def revoke_read_between_snapshots(db: Session, document: Document, form: AccessInput) -> None:
+        # 岗位 HTTP 请求在独立事务中提交，文件保存随后继续使用其原来的前后对比口径。
+        updated = users.client.put(
+            f"{API}/system/roles/{role_id}", headers=users.admin, json=role_form
+        )
+        assert_status(updated, 200)
+        save(db, document, form)
+
+    monkeypatch.setattr(service, "save_grants", revoke_read_between_snapshots)
+    acl_url = document_url(document_id, "acl")
+    old = users.client.get(acl_url, headers=users.admin)
+    assert_status(old, 200)
+    assert_status(users.client.put(acl_url, headers=users.admin, json=old.json()), 204)
+    assert_unavailable(users, users.parent, document_id)
+    assert permission_logs(users, document_id) == []

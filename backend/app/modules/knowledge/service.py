@@ -125,7 +125,7 @@ def save_space(
     if actual != members:
         raise HTTPException(422, "空间成员必须是本企业的账号")
     action = "knowledge.space.update" if space else "knowledge.space.create"
-    changed_members: set[int] = set()
+    changed_readers: set[int] = set()
     before: dict[tuple[int, int], str] = {}
     if space is None:
         space = Space(workspace_id=workspace_id, name=form.name)
@@ -135,16 +135,18 @@ def save_space(
         snapshot = space_membership(db, space)
         if form.revision is not None and form.revision != snapshot.revision:
             raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
-        changed_members = members.symmetric_difference(snapshot.member_ids)
-        before = member_access(db, space.id, user_ids=changed_members)
+        changed_readers = read_eligible_user_ids(
+            db, workspace_id, members.symmetric_difference(snapshot.member_ids)
+        )
+        before = member_access(db, space.id, user_ids=changed_readers)
         space.name = form.name
         db.execute(delete(SpaceMember).where(SpaceMember.space_id == space.id))
     db.add_all(SpaceMember(space_id=space.id, user_id=user_id) for user_id in sorted(members))
-    if changed_members:
+    if changed_readers:
         db.flush()
         db.add_all(
             access_logs(
-                actor_id(context), before, member_access(db, space.id, user_ids=changed_members)
+                actor_id(context), before, member_access(db, space.id, user_ids=changed_readers)
             )
         )
     audit(db, context.user_id, workspace_id, action, space.id)
@@ -372,39 +374,44 @@ def read_acl(db: Session, document: Document) -> AccessInput:
     return acl.model_copy(update={"revision": sha256(acl.model_dump_json().encode()).hexdigest()})
 
 
+def read_eligible_user_ids(
+    db: Session, workspace_id: int, candidates: set[int] | Select[tuple[int]]
+) -> set[int]:
+    # 保存前固定岗位资格，避免把其他事务的岗位变更归入本次授权日志。
+    return set(
+        db.scalars(
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .join(RolePermission, RolePermission.role_id == Role.id)
+            .where(
+                UserRole.user_id.in_(candidates),
+                Role.workspace_id == workspace_id,
+                RolePermission.permission_code == READ,
+            )
+        )
+    )
+
+
 def member_access(
     db: Session,
     space_id: int,
     *,
     document_id: int | None = None,
-    user_ids: set[int] | None = None,
+    user_ids: set[int],
 ) -> dict[tuple[int, int], str]:
-    if user_ids is not None and not user_ids:
+    if not user_ids:
         return {}
     access = document_access(User.id, User.dept_id)
-    can_read = (
-        select(RolePermission.role_id)
-        .join(Role, Role.id == RolePermission.role_id)
-        .join(UserRole, UserRole.role_id == Role.id)
-        .where(
-            Role.workspace_id == Space.workspace_id,
-            UserRole.user_id == User.id,
-            RolePermission.permission_code == READ,
-        )
-        .exists()
-    )
     query = (
         select(Document.id, User.id, access)
         .select_from(Document)
         .join(Space, Space.id == Document.space_id)
         .join(SpaceMember, SpaceMember.space_id == Space.id)
         .join(User, (User.id == SpaceMember.user_id) & (User.workspace_id == Space.workspace_id))
-        .where(Space.id == space_id, can_read)
+        .where(Space.id == space_id, User.id.in_(user_ids))
     )
     if document_id is not None:
         query = query.where(Document.id == document_id)
-    if user_ids is not None:
-        query = query.where(User.id.in_(user_ids))
     return {(doc_id, user_id): value for doc_id, user_id, value in db.execute(query)}
 
 
@@ -463,12 +470,14 @@ def update_acl(
     old = read_acl(db, document)
     if form.revision is not None and form.revision != old.revision:
         raise HTTPException(409, "文件授权已更新，请关闭后重新打开授权设置", headers=NO_STORE)
-    before = member_access(db, document.space_id, document_id=document.id)
+    space_members = select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id)
+    readers = read_eligible_user_ids(db, context.selected_workspace(), space_members)
+    before = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
     db.execute(delete(UserGrant).where(UserGrant.document_id == document.id))
     db.execute(delete(DepartmentGrant).where(DepartmentGrant.document_id == document.id))
     save_grants(db, document, form)
     db.flush()
-    after = member_access(db, document.space_id, document_id=document.id)
+    after = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
     # FDE 的原件权限同样来自明确个人授权，但 FDE 账号不在企业空间成员表。
     old_personal = {grant.user_id: grant.access for grant in old.user_grants}
     new_personal = {grant.user_id: grant.access for grant in form.user_grants}
