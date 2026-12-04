@@ -264,6 +264,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase) -> None
         "实际到货时间待确认，付款日期为2031年4月19日。",
         "截至2031年4月19日尚未实际到货。",
         "乙方未于2031年4月19日实际到货。",
+        "乙方须于2031年4月19日实际到货。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(

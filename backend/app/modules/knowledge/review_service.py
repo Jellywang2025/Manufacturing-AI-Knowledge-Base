@@ -494,6 +494,7 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
         ) or re.search(
             r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|不晚于|不早于"
+            r"|约定|要求|必须|承诺|拟于|如果|若|(?:应当?|须)(?:于|在|实际)"
             r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|到货|送达)",
             clause,
         ):
