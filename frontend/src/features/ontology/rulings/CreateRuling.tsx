@@ -47,7 +47,7 @@ export function CreateRuling({ api, onCancel, onCreated }: {
             <select name="source" required defaultValue="">
               <option value="" disabled>请选择落仓来源</option>
               {sources.map((source) => <option key={source.batch_id} value={source.batch_id}>
-                {[source.filename, source.sheet_name, source.source_system,
+                {[`批次 ${source.batch_id}`, source.filename, source.sheet_name, source.source_system,
                   timeLabel(source.created_at)].filter(Boolean).join(' · ')}
               </option>)}
             </select>

@@ -1,5 +1,7 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from decimal import Decimal
 from threading import Barrier
 
 import pytest
@@ -10,6 +12,8 @@ from app.modules.ontology import router_ruling
 from app.modules.system.models import AuditLog
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
+    DISPATCH_FIELDS,
+    DISPATCH_SHEET,
     FIRST_DAY,
     RULINGS,
     SHIP,
@@ -22,11 +26,19 @@ from tests.test_metric_ruling_contract import (
     read,
     snapshot,
 )
+from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet
 from tests.test_system_contract import OpenClient, assert_status
 
 
-@pytest.fixture
-def case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[RulingCase]:
+@pytest.fixture(params=["configured", "sqlite-memory"])
+def case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[RulingCase]:
+    if request.param == "sqlite-memory":
+        monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
     with open_client() as client:
         yield provision_ruling_case(client, isolated_env)
 
@@ -97,3 +109,35 @@ def test_failed_commit_does_not_leave_partial_ruling_history(
     assert read(case.client, case.clerk, f"{card}/versions").json() == []
     assert read(case.client, case.clerk, f"{card}/audit-logs").json() == []
     assert confirm(case, card, SHIP, FIRST_DAY)["version"] == 1
+
+
+def test_snapshot_preserves_landed_trace_key_and_decimal_precision(case: RulingCase) -> None:
+    exact = "1." + "0" * 62 + "1"
+    batch = land_sheet(
+        case.client,
+        case.admin,
+        DISPATCH_SHEET,
+        ["来源单号", *DISPATCH_FIELDS.values()],
+        [("ERP-R019", "WH-019", "0007", exact, "2026-05-12", "2026-05-13", exact)],
+    )
+    mapping_id = case.card_input["mapping_version_id"]
+    draft = read(case.client, case.admin, f"{MAPPINGS}/versions/{mapping_id}").json()["draft"]
+    shipment = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
+    shipment["source"]["batch_id"] = batch
+    mapping = activate(case.client, case.admin, draft)
+    precision_case = replace(
+        case,
+        card_input={
+            **case.card_input,
+            "mapping_version_id": mapping["id"],
+            "batch_id": batch,
+        },
+    )
+    card = create_card(precision_case)
+    details = read(case.client, case.clerk, card).json()
+    assert details["provenance"]["raw_doc_nos"] == ["ERP-R019"]
+    assert {Decimal(item["value"]) for item in details["comparison"]} == {Decimal(exact)}
+    confirm(case, card, SHIP, FIRST_DAY)
+    assert Decimal(snapshot(case, card, BEFORE_SWITCH)["value"]) == Decimal(exact)
+    confirm(case, card, SIGN, SWITCH_DAY)
+    assert Decimal(snapshot(case, card, BEFORE_SWITCH, method=SIGN)["value"]) == Decimal(exact)

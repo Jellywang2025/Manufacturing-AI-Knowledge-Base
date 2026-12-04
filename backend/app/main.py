@@ -1,3 +1,4 @@
+from asyncio import Lock
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 
@@ -6,7 +7,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import StaticPool
 from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
@@ -29,6 +32,20 @@ from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+
+
+class SerializeMemorySQLite:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.lock = Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            # 共享单个内存连接的请求须等待上一请求完成提交或回滚以及会话关闭。
+            async with self.lock:
+                await self.app(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
 
 
 def create_app(
@@ -68,6 +85,8 @@ def create_app(
             await run_in_threadpool(engine.dispose)
 
     app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
+    if engine.dialect.name == "sqlite" and isinstance(engine.pool, StaticPool):
+        app.add_middleware(SerializeMemorySQLite)
     app.state.settings = settings
     app.state.session_factory = factory
     app.state.credential_cipher = cipher

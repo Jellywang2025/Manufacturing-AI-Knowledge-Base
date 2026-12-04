@@ -58,7 +58,7 @@ def upgrade() -> None:
         sa.Column("result_key", sa.String(32), nullable=False),
         sa.Column("method", sa.String(24), nullable=False),
         sa.Column("definition", sa.String(120), nullable=False),
-        sa.Column("value", sa.String(64), nullable=False),
+        sa.Column("value", sa.Text(), nullable=False),
         sa.ForeignKeyConstraint(
             ("card_id", "version_id"),
             ("ontology_ruling_version.card_id", "ontology_ruling_version.id"),

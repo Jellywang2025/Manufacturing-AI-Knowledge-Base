@@ -64,7 +64,7 @@ def ruling_warehouse(request: Request, db: Session, workspace_id: int) -> Iterat
             db, request.app.state.duckdb_manager, request.app.state.storage_provider, workspace_id
         ) as warehouse:
             yield warehouse
-    except (DuckDBError, OSError):
+    except (DuckDBError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
 
 
@@ -143,13 +143,23 @@ def calculate_delivery(warehouse: Warehouse, source: DeliverySource) -> Delivery
     row_count = 0
     with localcontext() as decimal_context:
         decimal_context.prec = 64
-        for raw_no, shipped_on, shipped_count, signed_on, signed_count in warehouse.rows(
-            source.ref, source.columns
-        ):
+        for (
+            shipment_no,
+            shipped_on,
+            shipped_count,
+            signed_on,
+            signed_count,
+            raw_no,
+        ) in warehouse.rows(source.ref, (*source.columns, "raw_doc_no")):
             row_count += 1
             document = text_value(raw_no)
             shipped_quantity = decimal_value(shipped_count)
-            if not document or date_value(shipped_on) is None or shipped_quantity is None:
+            if (
+                not document
+                or not text_value(shipment_no)
+                or date_value(shipped_on) is None
+                or shipped_quantity is None
+            ):
                 raise HTTPException(422, "本批发货单号、发货日期或发货件数待核对")
             documents.add(document)
             shipped += shipped_quantity

@@ -1,6 +1,14 @@
 from datetime import date, datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -63,4 +71,4 @@ class RulingSnapshot(Base):
     result_key: Mapped[str] = mapped_column(String(32))
     method: Mapped[Method] = mapped_column(String(24))
     definition: Mapped[str] = mapped_column(String(120))
-    value: Mapped[str] = mapped_column(String(64))
+    value: Mapped[str] = mapped_column(Text)
