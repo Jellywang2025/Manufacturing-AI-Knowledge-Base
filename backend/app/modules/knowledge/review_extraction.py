@@ -135,7 +135,7 @@ DELIVERY_MODAL = r"(?:不得|不能|方可|才可|才能)(?:开始)?\s*"
 DIRECT_DELIVERY_LIMIT = rf"{DELIVERY_MODAL}(?:向{BUYER})?(?:{DELIVERY.pattern})"
 ITEM_REFERENCE_NUMBER = r"\d{1,3}|[零一二三四五六七八九十]{1,3}"
 DELIVERY_ITEM_REFERENCE = re.compile(rf"第({ITEM_REFERENCE_NUMBER})[项款]")
-DELIVERY_ARTICLE_PREFIX = re.compile(r"^第\s*[\d零〇一二三四五六七八九十百千]+\s*[篇编章节条款]\s*")
+DELIVERY_ARTICLE_PREFIX = re.compile(r"^第\s*[\d零〇一二三四五六七八九十百千]+\s*[篇编章节条]\s*")
 DELIVERY_ITEM_SUBJECT = re.compile(
     rf"(?:(?:甲乙)?双方(?:同意|确认|决定|约定|协商一致)\s*)?(?:将\s*)?"
     rf"(?:{SELLER})?(?:{DELIVERY_MODAL})?"
@@ -569,7 +569,7 @@ def limits_scoped_goods(
     if not restricts_delivery(line.text):
         return False
     # 按限制所在的分句核对主语，借用另一项的日期并不改变本句约束的货物。
-    text = heading_text(DELIVERY_ARTICLE_PREFIX.sub("", line.text, count=1))
+    text = DELIVERY_ARTICLE_PREFIX.sub("", heading_text(line.text), count=1)
     clauses = [
         clause.strip()
         for sentence in DELIVERY_CLAUSE_BOUNDARY.split(text)
@@ -766,11 +766,12 @@ def delivery_paragraph(
             following_index += 1
             if not adjacent_clause_lines(previous, following.sources[0]):
                 break
-            article = DELIVERY_ARTICLE_PREFIX.match(following.text)
+            following_text = heading_text(following.text)
+            article = DELIVERY_ARTICLE_PREFIX.match(following_text)
             if delivery_section_heading(following.text):
                 if not article:
                     break
-                text = following.text[article.end() :]
+                text = following_text[article.end() :]
                 if not (
                     restricts_delivery(text)
                     and (
