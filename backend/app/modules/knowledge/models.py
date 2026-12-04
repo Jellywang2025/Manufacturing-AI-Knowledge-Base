@@ -94,6 +94,9 @@ class PermissionLog(Base):
     document_id: Mapped[int] = mapped_column(ForeignKey("kb_document.id"))
     actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     subject_user_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
+    subject_dept_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sys_dept.id", name="fk_kb_permission_log_subject_dept_id")
+    )
     field: Mapped[str] = mapped_column(String(32))
     old_access: Mapped[str | None] = mapped_column(String(16))
     new_access: Mapped[str | None] = mapped_column(String(16))
