@@ -123,10 +123,10 @@ UNCERTAIN_TARGET = re.compile(
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
 DELIVERY_LIMIT_SUBJECT = re.compile(
     r"交期|约定的?日期|(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务)"
-    r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货)"
+    r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货)|第[\d零一二三四五六七八九十]+[条项款]"
 )
 DELIVERY_LIMIT = re.compile(
-    r"另议|另行|仅|只适用|为准|前提|生效|方可|才可|须待|取消|终止|调整|变更|改为|延后|延期|暂停|不(?:再)?适用"
+    r"另议|另行|仅|只适用|为准|前提|生效|方可|才可|须待|不得|取消|终止|调整|变更|改为|延后|延期|暂停|不(?:再)?适用"
 )
 USAGE_END = re.compile(r"(?:具备|满足)(?:使用|投用)条件\s*[。.;；]?$")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
@@ -502,20 +502,27 @@ def restricts_delivery(text: str) -> bool:
     return bool(DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
 
 
-def limits_scoped_goods(line: CandidateLine, goods: str) -> bool:
-    if not restricts_delivery(line.text):
-        return False
-    # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
+def named_delivery_goods(text: str) -> str | None:
     subject = re.match(
         rf"(?:(?:同时|且|并|但)\s*[,，]?\s*)?(?:本项目|本合同)?"
         rf"(?P<goods>[\u3400-\u9fffA-Za-z0-9-]{{0,32}}?{GOODS_NOUN_END})"
         r"(?:分批|分期|实际|实到|的?(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务))",
-        line.text,
+        heading_text(text),
     )
     if subject and not re.search(r"货物|上述|前述|[与和及或]", subject["goods"]):
+        return subject["goods"]
+    return None
+
+
+def limits_scoped_goods(line: CandidateLine, goods: str) -> bool:
+    if not restricts_delivery(line.text):
+        return False
+    # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
+    subject = named_delivery_goods(line.text)
+    if subject:
         return (
             goods in line.text
-            or subject["goods"] in goods
+            or subject in goods
             or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", line.text) is not None
         )
     return True
@@ -563,6 +570,8 @@ def delivery_paragraph(
             normalized(sources[-2].text + prior.text if len(sources) > 1 else prior.text)
         ):
             independent = delivery_fact(line, None)
+            if restriction and named_delivery_goods(line.text):
+                break
             if (
                 independent
                 and independent.field in {"delivery_batches", "actual_arrival_date"}

@@ -428,9 +428,11 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("before", "3、甲方付清首期款后，下款交货义务方可生效。"),
         ("before", "3、甲方付清首期款后，乙方方可开始下款交货。"),
         ("before", "3、下款交货须待甲方付清首期款。"),
+        ("before", "3、甲方未付清首期款，乙方不得开始下款交货。"),
         ("after", "5、上述第4项的交货期限由双方另行约定。"),
         ("after", "5、上述第4项约定的日期仅适用于第一批过滤装置。"),
         ("after", "5、上述第4项约定的日期不适用于第二批过滤装置。"),
+        ("after", "5、第4项仅适用于第一批过滤装置。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -445,6 +447,19 @@ def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
     [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
     limits = lines[:1] if position == "before" else lines[-1:]
     assert (deadline.value, deadline.status, deadline.context) == (None, "PENDING", limits)
+
+
+@pytest.mark.parametrize("prefix", ["", "5、"])
+def test_ac05_following_deadline_for_different_goods_leaves_scope_intact(prefix: str) -> None:
+    lines = source_lines(
+        "4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, prefix + "叉车的交货期限以采购订单为准。"
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence) == (
+        "2041-12-07",
+        "READY",
+        lines[:-1],
+    )
 
 
 def test_ac05_adjacent_independent_place_and_payment_title_keep_delivery_valid() -> None:
