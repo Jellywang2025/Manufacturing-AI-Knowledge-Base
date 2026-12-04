@@ -511,7 +511,7 @@ def states_date_status(field: str, text: str) -> bool:
     if field == "delivery_date":
         label = r"(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
     elif field == "actual_arrival_date":
-        label = r"(?:实际)?(?:到货|送达)(?:日(?:期)?|时间)"
+        label = r"(?:实际(?:到货|送达)|(?<!约定)(?<!实际)(?:到货|送达))(?:日(?:期)?|时间)"
     elif field == "completion_deadline":
         label = r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日(?:期)?|时间|期限)"
     return (
@@ -623,8 +623,12 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1 or other_status:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            before = re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
-            parts = re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)
+            separator = DATE_CLAUSE_BOUNDARY if len(dates) > 1 else r"[;；。]"
+            previous = re.split(separator, before)
+            if len(previous) > 1 and CONDITION_LEAD.search(previous[-2]):
+                continue
+            before = previous[-1]
+            parts = re.split(separator, after, maxsplit=1)
             after = parts[0]
             if len(parts) > 1 and re.match(
                 rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})", parts[1]
