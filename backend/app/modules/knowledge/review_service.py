@@ -354,6 +354,14 @@ def covers_field_box(selection: SourceAnchor, lines: list[SourceLine]) -> bool:
     )
 
 
+def is_value_cell(field: str, line: SourceLine) -> bool:
+    # 分框后的内容必须像该字段的数值格。机器数值可以与人工核准值不同。
+    return (
+        commercial_fact(CandidateLine(normalized(line.text), [line])) is None
+        and selected_source_value(field, line) is not None
+    )
+
+
 def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
     left, top, right, bottom = label.bbox
     # 章印可把标签和数值拆成两段，也可能抹掉分隔符。只取同一行紧随标签的数值段。
@@ -368,7 +376,7 @@ def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -
         key=lambda line: line.bbox[0],
         default=None,
     )
-    if neighbor is not None and selected_source_value(field, neighbor) is not None:
+    if neighbor is not None and is_value_cell(field, neighbor):
         return neighbor
     return None
 
@@ -386,11 +394,9 @@ def numeric_source(
                 continue
             sources = line.sources
             if len(sources) > 1:
-                value_line = sources[-1]
-                if commercial_fact(CandidateLine(normalized(value_line.text), [value_line])):
-                    # 相邻的另一个有名字段不能当成标签后面的数值格。
+                if not is_value_cell(field, sources[-1]):
                     continue
-            elif line.text.rstrip(":= ").strip() == fact.label:
+            elif line.text == fact.label or line.text.endswith((":", "=")):
                 value_line = separated_value(field, sources[0], original.lines)
                 if value_line is None:
                     continue
@@ -431,6 +437,8 @@ def apply_decisions(
                 updated.value is not None
                 and numeric_field(current.field)
                 and not current.dependencies
+                # 重识即使漏读，也可再次确认已核准且本次不变的事实。
+                and not (decision.action == "CONFIRM" and row.manual and updated == current)
             ):
                 machine_lines = numeric_source(current.field, updated.evidence[-1], pages)
                 if decision.action == "CORRECT" and decision.source is not None:

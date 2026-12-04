@@ -116,7 +116,13 @@ def test_amount_accepts_a_value_only_box_despite_old_machine_reading(
 
 @pytest.mark.parametrize(
     ("neighbor", "expected"),
-    [("78万元", 204), ("2031年4月18日", 422), ("备件单价：9万元", 422)],
+    [
+        ("78万元", 204),
+        ("2031年4月18日", 422),
+        ("交货日期：2031-04-18", 422),
+        ("2台", 422),
+        ("备件单价：9万元", 422),
+    ],
 )
 def test_label_and_separate_value_must_belong_to_the_same_field(
     review_case: ReviewCase, neighbor: str, expected: int
@@ -199,3 +205,77 @@ def test_separated_stamp_damaged_value_can_be_corrected_from_the_original(
     assert evidence["spare_unit_price"]["value"] == "60000"
     assert [line["text"] for line in evidence["spare_unit_price"]["context"]] == ["备件单价", "5元"]
     assert evidence["spare_subtotal"]["value"] == "120000.00"
+
+
+def test_amount_alias_without_a_value_box_stays_pending(review_case: ReviewCase) -> None:
+    case = review_case
+    recognize(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MissingAmount:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [
+                line("合同总价：", 48, 478) if item["text"] == "合同总金额：78万元" else item
+                for item in lines
+            ]
+
+    app.state.ocr_provider = MissingAmount()
+    recognize(case, force=True)
+    total = review_items(case)["contract_total"]
+    source = {**total["evidence"][0], "text": "18万元"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": total["id"],
+                    "action": "CORRECT",
+                    "value": "180000",
+                    "source": source,
+                }
+            ],
+        ),
+        422,
+    )
+    assert "contract_total" not in formal(case)
+
+
+def test_calibrated_amount_can_be_reconfirmed_if_rescan_misses_it(review_case: ReviewCase) -> None:
+    case = review_case
+    recognize(case)
+    total = review_items(case)["contract_total"]
+    source = {**total["evidence"][0], "text": "合同总金额：18万元"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": total["id"],
+                    "action": "CORRECT",
+                    "value": "180000",
+                    "source": source,
+                }
+            ],
+        ),
+        204,
+    )
+    approved = formal(case)["contract_total"]
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class MissedAmount:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            return [
+                raw
+                for raw in case.recognition.recognize_page(original, page_no, engine=engine)
+                if raw["text"] != "合同总金额：78万元"
+            ]
+
+    app.state.ocr_provider = MissedAmount()
+    pages = recognize(case, force=True)
+    assert all(raw["text"] != "合同总金额：78万元" for raw in pages[2]["lines"])
+    assert formal(case)["contract_total"] == approved
+    assert_status(decide(case, [{"item_id": total["id"], "action": "CONFIRM"}]), 204)
+    assert formal(case)["contract_total"] == approved
