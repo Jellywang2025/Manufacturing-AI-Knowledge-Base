@@ -20,6 +20,7 @@ from app.modules.knowledge.permissions import (
     readable_documents,
 )
 from app.modules.knowledge.review_extraction import (
+    CONDITION_LEAD,
     CONFLICTING_VALUES,
     DATE,
     DATE_FIELDS,
@@ -31,6 +32,7 @@ from app.modules.knowledge.review_extraction import (
     commercial_fact,
     correction_value,
     delivery_fact,
+    extract,
     normalized,
     numeric_field,
     page_lines,
@@ -551,6 +553,10 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
     dates = list(DATE_SPAN.finditer(text))
     if not dates:
         return None
+    if len(dates) > 1 and re.search(
+        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
+    ):
+        return None
     if field == "actual_arrival_date":
         matches = [
             token
@@ -558,10 +564,6 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             if records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
-    if len(dates) > 1 and re.search(
-        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern})", text
-    ):
-        return None
     clean = [
         line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
         for line in sources
@@ -570,9 +572,10 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
     for token in dates:
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1:
-            # 同行的约定交货日和完成截止日可用分号独立成句，仍须各自有明确原文。
-            before = re.split(r"[;；]", before)[-1]
-            after = re.split(r"[;；]", after, maxsplit=1)[0]
+            # 同行的业务日期可独立成句，仍须各自有明确原文。
+            separator = r"[,，;；]"
+            before = re.split(separator, before)[-1]
+            after = re.split(separator, after, maxsplit=1)[0]
             if DATE_SPAN.search(before + after):
                 continue
         # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
@@ -624,6 +627,18 @@ def date_source(
     if len(matches) != 1:
         return []
     chosen, sources = next(iter(matches.items()))
+    # 沿用提取已经确认的相邻条件归属，不把原行单独提升为无条件的交货日期。
+    if (
+        field != "actual_arrival_date"
+        and any(CONDITION_LEAD.search(normalized(line.text)) for line in page.lines)
+        and any(
+            item.field == field
+            and any(line in item.evidence for line in sources)
+            and any(CONDITION_LEAD.search(normalized(line.text)) for line in item.context)
+            for item in extract([page])
+        )
+    ):
+        return []
     x1, y1, x2, y2 = selection.bbox
     for original in page.lines:
         _, top, _, bottom = original.bbox

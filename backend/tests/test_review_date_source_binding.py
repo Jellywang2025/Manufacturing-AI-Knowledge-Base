@@ -300,6 +300,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "实际到货日期为2031年4月19日或2031年4月20日。",
         "实际到货日期为2031年4月19日或4月20日。",
         "实际到货日期为2031年4月19日，或2031年4月20日。",
+        "实际到货日期为2031年4月19日，付款日期为2031年4月20日；上述两个日期均待双方确认。",
     ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
@@ -384,6 +385,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "付款日期为2031年4月20日，约定交货日期：2031年4月18日。",
+            "delivery_date",
+            "2031-04-18",
+            204,
+        ),
+        (
             "约定交货日期：2031年4月18日；2031年5月7日前供货完毕；上述两个日期均待双方确认。",
             "completion_deadline",
             "2031-05-07",
@@ -404,6 +411,11 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
             if field == "completion_deadline" and page_no == 3:
                 return [
                     {**item, "text": raw} if item["text"] == DEADLINE else item for item in lines
+                ]
+            if field == "delivery_date" and page_no == 2:
+                return [
+                    {**item, "text": raw} if item["text"] == DELIVERY_DATE else item
+                    for item in lines
                 ]
             return (
                 [*lines, line(raw, 48, 660)]
@@ -434,6 +446,33 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         assert result[field]["value"] == value
     else:
         assert field not in result
+
+
+def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    due = "乙方应于2031年4月18日交货。"
+    preceding = {**line("本批电机调试合格后", 30, 80), "bbox": [0.05, 0.10, 0.50, 0.13]}
+    value = {**line(due, 30, 112), "bbox": [0.05, 0.14, 0.70, 0.17]}
+
+    class WithCondition:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            if page_no != 2:
+                return lines
+            return [preceding, value, *(item for item in lines if item["text"] != DELIVERY_DATE)]
+
+    app.state.ocr_provider = WithCondition()
+    recognize(case, force=True)
+    item = review_items(case)["delivery_date"]
+    assert item["status"] == "PENDING"
+    source = {"page_no": 2, "bbox": value["bbox"], "text": due}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
+    assert_status(decide(case, [change]), 422)
+    assert "delivery_date" not in formal(case)
 
 
 def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
