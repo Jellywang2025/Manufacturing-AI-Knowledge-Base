@@ -96,8 +96,12 @@ export function useSourceColumns(api: Api, sources: Source[], bindings: Binding[
   }
 
   function forScope(join: Join, side: 'from' | 'to'): ColumnLookup {
-    const lookups = standardEndpoints(join, bindings)
-      .filter(({ path }) => path === join.path)
+    const endpoints = standardEndpoints(join, bindings).filter(({ path }) => path === join.path);
+    const opposite = side === 'from' ? 'to' : 'from';
+    const oppositeColumn = opposite === 'from' ? join.from_column : join.to_column;
+    const paired = endpoints.filter(({ [opposite]: { source, column } }) =>
+      column === oppositeColumn && hasColumn(source, column));
+    const lookups = (paired.length ? paired : endpoints)
       .map((relation) => ({ ...forBinding(relation[side].source), column: relation[side].column }));
     return {
       columns: [...new Set(lookups.filter((lookup) => lookup.columns.includes(lookup.column))

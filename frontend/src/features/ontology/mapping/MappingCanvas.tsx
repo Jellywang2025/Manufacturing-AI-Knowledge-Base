@@ -185,10 +185,10 @@ export default function MappingCanvas({ objects, sources, sourceColumns, draft, 
       const join = connectionJoin(connection);
       const start = sourceColumns.forJoin(join.from_table);
       const end = sourceColumns.forJoin(join.to_table);
-      return (connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle)
-        && start.columns.includes(join.from_column) && end.columns.includes(join.to_column)
+      const distinct = connection.source !== connection.target || connection.sourceHandle !== connection.targetHandle;
+      return start.columns.includes(join.from_column) && end.columns.includes(join.to_column)
         && (sourceColumns.standardPaths(join).length > 0
-          || (start.manualColumns.includes(join.from_column) && end.manualColumns.includes(join.to_column)));
+          || (distinct && start.manualColumns.includes(join.from_column) && end.manualColumns.includes(join.to_column)));
     }
     if (connection.sourceHandle === 'table') return connection.targetHandle === 'table';
     return Boolean(activeColumns && connection.source === objectId(object) && connection.target === sourceId(table)

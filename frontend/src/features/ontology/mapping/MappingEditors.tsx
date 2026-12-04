@@ -193,8 +193,10 @@ export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, on
         const ambiguous = !join.path
           && (columnsFor(join.from_table).ambiguousColumns.includes(join.from_column)
             || columnsFor(join.to_table).ambiguousColumns.includes(join.to_column));
+        const linked = join.path ? sourceColumns.standardPaths(join).includes(join.path)
+          : start.columns.includes(join.from_column) && end.columns.includes(join.to_column);
         const missing = !start.pending && !end.pending && !start.error && !end.error
-          && (!start.columns.includes(join.from_column) || !end.columns.includes(join.to_column));
+          && !linked;
         return <li key={joinId(join)}>
           <div>
             <span>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</span>

@@ -265,3 +265,34 @@ test('已保存标准线从其它范围的批次找不到它的原列时显示�
     { ...standard, from_column: '新版工单号', path: 'make_to_order' },
   ]));
 });
+
+test('合产线按工单或订单实际对应的另一端核对列，不能混接两条标准关系', async () => {
+  const allocation = { table_name: 'raw_work', batch_id: 1, sheet_name: '工单' };
+  const work = { table_name: 'raw_sales', batch_id: 2, sheet_name: '工单' };
+  const sales = { table_name: 'raw_sales', batch_id: 3, sheet_name: '工单' };
+  const stale: Join = {
+    from_table: 'raw_work', from_column: '工单键', to_table: 'raw_sales', to_column: '旧编号', path: 'merged',
+  };
+  const draft: Draft = {
+    ...initial,
+    joins: [stale],
+    bindings: [
+      { object: 'production_allocations', kind: 'bridge', source: allocation,
+        fields: { work_order_no: '工单键', sales_order_no: '销售键' } },
+      { object: 'work_orders', kind: 'main', source: work, fields: { work_order_no: '新编号' } },
+      { object: 'sales_orders', kind: 'main', source: sales, fields: { sales_order_no: '旧编号' } },
+    ],
+  };
+  const batchColumns = { '1': ['工单键', '销售键'], '2': ['新编号'], '3': ['旧编号'] };
+  const { user, checked } = open(async (params) =>
+    batchColumns[params.get('batch_id') as keyof typeof batchColumns], draft);
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  expect(await joins.findByText('列已缺失')).toBeVisible();
+  await user.click(joins.getByRole('button', { name: '修改' }));
+  const target = joins.getByLabelText('匹配列');
+  expect(within(target).getByRole('option', { name: '旧编号（列已缺失）' })).toBeDisabled();
+  await user.selectOptions(target, '新编号');
+  await user.click(joins.getByRole('button', { name: '保存对单键' }));
+  await waitFor(() => expect(checked.at(-1)?.joins).toEqual([{ ...stale, to_column: '新编号' }]));
+});
