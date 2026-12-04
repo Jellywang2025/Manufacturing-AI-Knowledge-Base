@@ -327,6 +327,9 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     recognize(case, force=True)
     arrival = review_items(case)["actual_arrival_date"]
     assert arrival["status"] == "PENDING"
+    if actual_text.startswith("截至"):
+        # 补读漏掉了原件中已识别出的否定文字。
+        actual_text = "乙方已于2031年4月19日到货。"
     assert_status(
         decide(
             case,
@@ -424,6 +427,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
         ),
         (
             "本批电机调试合格后，乙方应于2031年4月18日交货；前述付款日期作废。",
+            "delivery_date",
+            "2031-04-18",
+            422,
+        ),
+        (
+            "本批电机调试合格后，乙方应于交货；前述付款日期作废。",
             "delivery_date",
             "2031-04-18",
             422,
@@ -696,8 +705,9 @@ def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
 
 
+@pytest.mark.parametrize("omit_arrival", [False, True])
 def test_a_box_also_covering_a_neighboring_payment_date_requires_a_smaller_selection(
-    review_case: ReviewCase,
+    review_case: ReviewCase, omit_arrival: bool
 ) -> None:
     case = review_case
     app = case.client.app
@@ -706,17 +716,25 @@ def test_a_box_also_covering_a_neighboring_payment_date_requires_a_smaller_selec
     payment = {**line("付款日期为2031年4月20日。", 60, 680), "bbox": [0.10, 0.85, 0.68, 0.87]}
 
     class WithNeighboringDate:
+        def __init__(self, additions: list[dict]) -> None:
+            self.additions = additions
+
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
-            return [*lines, arrival, payment] if page_no == 2 else lines
+            return [*lines, *self.additions] if page_no == 2 else lines
 
-    app.state.ocr_provider = WithNeighboringDate()
+    app.state.ocr_provider = WithNeighboringDate([arrival, payment])
     recognize(case, force=True)
     item = review_items(case)["actual_arrival_date"]
+    if omit_arrival:
+        assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+        app.state.ocr_provider = WithNeighboringDate([payment])
+        recognize(case, force=True)
+        app.state.ocr_provider = WithNeighboringDate([arrival])
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-19"}
     source = {"page_no": 2, "bbox": arrival["bbox"], "text": "2031年4月19日"}
-    both = {**source, "bbox": [0.10, 0.80, 0.72, 0.87], "text": "2031年4月20日"}
-    assert_status(decide(case, [{**change, "value": "2031-04-20", "source": both}]), 422)
+    both = {**source, "bbox": [0.10, 0.80, 0.72, 0.87]}
+    assert_status(decide(case, [{**change, "source": both}]), 422)
     assert "actual_arrival_date" not in formal(case)
     assert_status(decide(case, [{**change, "source": source}]), 204)
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"

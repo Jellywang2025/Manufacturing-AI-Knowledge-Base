@@ -651,6 +651,12 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     left, _, right, _ = selection.bbox
     for original in page.lines:
         text = normalized(original.text)
+        for missing in MISSING_DELIVERY_DATE.finditer(text):
+            sentence = re.split(r"[;；。]", text[: missing.start()])[-1]
+            if any(
+                CONDITION_LEAD.search(clause.strip()) for clause in re.split(r"[,，]", sentence)
+            ) and covers_field_box(selection, [original], left, right):
+                return True
         for token in DATE_SPAN.finditer(text):
             sentence = re.split(r"[;；。]", text[: token.start()])[-1]
             clauses = re.split(r"[,，]", sentence)
@@ -712,7 +718,15 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                 return True
             text = normalized(original.text)
             for token in DATE_SPAN.finditer(text):
-                if date_reference_requires_review(text, token):
+                before, after = text[: token.start()], text[token.end() :]
+                clause = (
+                    re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
+                    + re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)[0]
+                )
+                no_arrival = field == "actual_arrival_date" and re.search(
+                    r"(?:未|没(?:有)?|并非)(?:于|在|完成|实际|曾)*\s*(?:到货|送达)", clause
+                )
+                if date_reference_requires_review(text, token) or no_arrival:
                     span = date_x_span(original, text, *token.span())
                     if span and covers_field_box(selection, [original], *span):
                         return True
@@ -721,8 +735,10 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
 
 def selected_date_cells(
     selection: SourceAnchor, page: RecognitionPage
-) -> set[tuple[tuple[float, float, float, float], str, int, int]]:
-    cells = set()
+) -> dict[
+    tuple[tuple[float, float, float, float], str, int, int], tuple[float, float, float, float]
+]:
+    cells = {}
     x1, y1, x2, y2 = selection.bbox
     for original in page.lines:
         _, top, _, bottom = original.bbox
@@ -733,8 +749,25 @@ def selected_date_cells(
             if span := date_x_span(original, text, *token.span()):
                 left, right = span
                 if 3 * (min(x2, right) - max(x1, left)) >= right - left:
-                    cells.add((original.bbox, text, *token.span()))
+                    cells[(original.bbox, text, *token.span())] = (left, top, right, bottom)
     return cells
+
+
+def reread_preserves_date_location(
+    selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
+) -> bool:
+    known = selected_date_cells(selection, original)
+    if not known:
+        return True
+    reread = selected_date_cells(selection, checked)
+    if len(known) != 1 or len(reread) != 1:
+        return False
+    x1, y1, x2, y2 = next(iter(known.values()))
+    left, top, right, bottom = next(iter(reread.values()))
+    # 二次识别可能改变字宽，但不能用选框中的另一处日期替代已识别的原格。
+    return 2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left) and 2 * (
+        min(y2, bottom) - max(y1, top)
+    ) > min(y2 - y1, bottom - top)
 
 
 def date_source(
@@ -783,7 +816,7 @@ def date_source(
     if has_delivery_condition(field, selection, page):
         return []
     # 宽框或高框实质圈入另一日期时，经办人须缩到对应的原格。
-    return [] if selected_date_cells(selection, page) - {chosen} else sources
+    return [] if selected_date_cells(selection, page).keys() - {chosen} else sources
 
 
 def saved_date_source(
@@ -857,8 +890,10 @@ def apply_decisions(
                 if current.field in DATE_FIELDS:
                     deferred = False
                     raw_page = pages.get(selection.page_no)
-                    if raw_page is not None:
-                        original_page = RecognitionPage.model_validate(raw_page)
+                    original_page = (
+                        RecognitionPage.model_validate(raw_page) if raw_page is not None else None
+                    )
+                    if original_page is not None:
                         if has_delivery_condition(current.field, selection, original_page):
                             raise ValueError("所选日期仍有交货前提，请核对完整条款")
                         if has_date_status(current.field, selection, original_page):
@@ -879,7 +914,10 @@ def apply_decisions(
                         if checked_pages is None:
                             needed_pages.add(selection.page_no)
                             deferred = True
-                        elif (checked := checked_pages.get(selection.page_no)) is not None:
+                        elif (checked := checked_pages.get(selection.page_no)) is not None and (
+                            original_page is None
+                            or reread_preserves_date_location(selection, original_page, checked)
+                        ):
                             machine_lines = date_source(
                                 current.field, selection, checked, expected=updated.value
                             )
