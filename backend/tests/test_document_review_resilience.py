@@ -165,6 +165,9 @@ def test_title_only_correction_requires_a_separate_source_anchor(
         "双方原则上约定于2031年4月18日交货。",
         "经甲方书面确认后乙方须于2031年4月18日交货。",
         "首批备件最早于2031年4月18日交货。",
+        "本批电机经甲方确认后应于2031年4月18日交货。",
+        "本批电机原则上应于2031年4月18日交货。",
+        "本批电机和变压器应于2031年4月18日交货。",
     ],
 )
 def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> None:
@@ -178,6 +181,23 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
     assert [(item.field, item.status, item.value) for item in result] == [
         ("delivery_date", "PENDING", None),
     ]
+
+
+@pytest.mark.parametrize("goods", ["本批电机", "首批数控折弯机", "本批 X3 型变压器"])
+def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
+    source = SourceLine(
+        page_no=1,
+        text=f"{goods}应于2031年4月18日交货。",
+        bbox=(0.05, 0.1, 0.9, 0.15),
+        confidence=1,
+    )
+    [due] = extract([RecognitionPage(page_no=1, source="ELECTRONIC", lines=[source])])
+    assert (due.field, due.status, due.value, due.evidence) == (
+        "delivery_date",
+        "READY",
+        "2031-04-18",
+        [source],
+    )
 
 
 def test_conflicting_subtotal_preserves_dependencies_and_can_be_human_calibrated() -> None:
@@ -234,10 +254,15 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
     assert electronic_continuation([source(2, "96. 合同变更事项。", 0.55, 0.17)], table[0]) is None
     continued = electronic_continuation(following, table[0])
     assert continued is not None
-    assert (
-        electronic_continuation([source(2, "第八条 违约责任", 0.05, 0.11), *following], table[0])
-        is None
-    )
+    for heading in ("第八条 违约责任", "第八章 验收条件", "第八节 验收要求", "附件一：验收清单"):
+        new_section = [source(2, heading, 0.05, 0.11), *following]
+        assert electronic_continuation(new_section, table[0]) is None
+        assert not extract(
+            [
+                RecognitionPage(page_no=1, source="ELECTRONIC", lines=first, tables=table),
+                RecognitionPage(page_no=2, source="ELECTRONIC", lines=new_section),
+            ]
+        )
     pages = [
         RecognitionPage(page_no=1, source="ELECTRONIC", lines=first, tables=table),
         RecognitionPage(page_no=2, source="ELECTRONIC", lines=following, tables=[continued]),
@@ -392,8 +417,18 @@ def test_reviewed_subtotal_retains_approval_when_only_an_input_source_changes(
     )
 
 
-def test_advance_formula_with_printed_result_needs_the_underlying_amount() -> None:
-    texts = ["合同总金额：18万元", "预付款比例：20%", "预付款：合同总金额 × 预付款比例 = 12万元"]
+@pytest.mark.parametrize(
+    ("printed", "expected"),
+    [("12万元", "120000"), ("12万元（含税）", "120000"), ("按另行协定的金额", None)],
+)
+def test_advance_formula_with_printed_result_needs_the_underlying_amount(
+    printed: str, expected: str | None
+) -> None:
+    texts = [
+        "合同总金额：18万元",
+        "预付款比例：20%",
+        f"预付款：合同总金额 × 预付款比例 = {printed}",
+    ]
     sources = [
         SourceLine(page_no=1, text=text, bbox=(0.1, i / 10, 0.9, i / 10 + 0.04), confidence=1)
         for i, text in enumerate(texts)
@@ -404,7 +439,7 @@ def test_advance_formula_with_printed_result_needs_the_underlying_amount() -> No
     }
     derived = facts["advance_payment"]
     assert derived.dependencies == ["contract_total", "advance_rate"]
-    assert derived.printed_value == "120000"
+    assert derived.printed_value == expected
     assert recalculated(derived, [None, facts["advance_rate"]], reviewed_amount=True).value is None
     assert (
         recalculated(derived, [facts["contract_total"], facts["advance_rate"]]).status == "PENDING"

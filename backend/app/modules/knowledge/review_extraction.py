@@ -166,11 +166,19 @@ def calculated_amount(
 ) -> Fact:
     segments = [segment.strip() for segment in terms.split("=")]
     printed = next(
-        (value for segment in segments if (value := monetary_value(segment)) is not None), None
+        (
+            value
+            for segment in segments
+            if (
+                value := monetary_value(re.sub(r"\s*\((?:含税|不含税)\)\s*[。.;；]?$", "", segment))
+            )
+            is not None
+        ),
+        None,
     )
-    correct_formula = len(segments) <= 2 and any(
-        re.fullmatch(formula, segment) for segment in segments
-    )
+    correct_formula = sum(
+        re.fullmatch(formula, segment) is not None for segment in segments
+    ) == 1 and (len(segments) == 1 or (len(segments) == 2 and printed is not None))
     result = fact(field, label, None, sources, dependencies=dependencies)
     result.calculation_conflict = not correct_formula and (printed is None or len(segments) != 1)
     result.printed_value = printed
@@ -255,9 +263,16 @@ def explicit_due_date(text: str, token: re.Match[str], *, endpoint: bool) -> boo
         return after == ""
     action = r"(?:交货|交付|供货|到货|送达)(?:完毕|完成)?"
     party = r"(?:双方|甲方|乙方|买方|卖方|供方|承运人|供应商)"
-    goods = r"(?:(?:首批|本批|全部)?(?:专用)?(?:备件|货物|设备|产品|材料|物料))"
-    if re.fullmatch(rf"{party}?\s*{goods}?\s*(?:应当?|须|必须|约定)(?:在|于)", before):
-        return re.fullmatch(rf"(?:前\s*)?{action}", after) is not None
+    obligation = re.fullmatch(r"(.*?)\s*(?:应当?|须|必须|约定)(?:在|于)", before)
+    if obligation and re.fullmatch(rf"(?:前\s*)?{action}", after):
+        subject = re.sub(rf"^{party}\s*", "", obligation[1])
+        if not subject or re.fullmatch(r"\s*(?:专用)?(?:备件|货物|设备|产品|材料|物料)", subject):
+            return True
+        named = re.fullmatch(r"(?:首批|本批|全部)\s*([\u3400-\u9fffA-Za-z0-9· -]{1,32})", subject)
+        if named:
+            return re.search(r"[\u3400-\u9fff]", named[1]) is not None and not re.search(
+                r"经|待|方可|后|确认|同意|审批|原则|通常|一般|大约|[和与及]", named[1]
+            )
     return endpoint and not before and re.fullmatch(rf"前\s*{action}", after) is not None
 
 
