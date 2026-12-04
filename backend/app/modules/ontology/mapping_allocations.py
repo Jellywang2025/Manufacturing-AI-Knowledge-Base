@@ -1,8 +1,8 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 
-from app.modules.ingestion.quality_values import decimal_value, text_value
+from app.modules.ingestion.quality_values import text_value
 from app.modules.ontology.mapping_schemas import (
     Allocation,
     Binding,
@@ -24,8 +24,13 @@ class SalesOrders:
 
 
 def quantity(value: object) -> Decimal | None:
-    number = decimal_value(value)
-    if number is None or number < 0:
+    try:
+        number = Decimal(text_value(value))
+    except InvalidOperation:
+        return None
+    if number.is_zero():
+        return Decimal(0)
+    if not number.is_finite() or number < 0 or not -28 <= number.adjusted() <= 28:
         return None
     parts = number.as_tuple()
     if not isinstance(parts.exponent, int):

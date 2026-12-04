@@ -201,6 +201,21 @@ def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
     assert not checked["valid"]
     assert any("框架订单与商机" in issue["message"] for issue in checked["issues"])
 
+    draft["enabled_paths"].remove("framework")
+    del sales["fields"]["opportunity_no"]
+    direct_batch = land_sheet(
+        client,
+        auth,
+        "sales_orders",
+        list(sales["fields"].values()),
+        [("0007", "HT-01", "C-01", "P-01", 60, 600, "2026-05-12")],
+    )
+    sales["source"]["batch_id"] = direct_batch
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+    assert "from_column: opportunity_no" in checked["yaml"]
+    assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
+
 
 def test_conflicting_contract_types_block_the_referenced_contract(factories: Factories) -> None:
     client, auth, _ = factories
@@ -267,7 +282,11 @@ def test_later_allocation_pages_keep_explicit_totals_and_accept_decimal_padding(
         auth,
         "production_allocations",
         list(bridge["fields"].values()),
-        [("AL-03", "WO-01", "0007", "60." + "0" * 29), ("AL-04", "WO-01", "0012", 30)],
+        [
+            ("AL-03", "WO-01", "0007", "60." + "0" * 29),
+            ("AL-04", "WO-01", "0012", 30),
+            ("AL-05", "WO-01", "0012", "0." + "0" * 29),
+        ],
     )
     bridge["source"]["batch_id"] = bridge_batch
 
@@ -284,6 +303,25 @@ def test_later_allocation_pages_keep_explicit_totals_and_accept_decimal_padding(
     assert len(preview) == 1 and preview[0]["work_order_no"] == "WO-01"
     assert preview[0]["unallocated_quantity"] == 10
     assert preview[0]["allocations"][0]["allocated_quantity"] == 60
+
+    zero_batch = land_sheet(
+        client,
+        auth,
+        "production_allocations",
+        list(bridge["fields"].values()),
+        [
+            ("AL-06", "WO-01", "0007", 60),
+            ("AL-07", "WO-01", "0012", "0." + "0" * 29),
+        ],
+    )
+    bridge["source"]["batch_id"] = zero_batch
+    response = client.post(
+        f"{MAPPINGS}/validate", headers=auth, json=draft, params={"allocation_page": 2}
+    )
+    assert_status(response, 200)
+    checked_zero = response.json()
+    assert checked_zero["valid"], checked_zero["issues"]
+    assert checked_zero["allocation_preview"][0]["unallocated_quantity"] == 40
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 

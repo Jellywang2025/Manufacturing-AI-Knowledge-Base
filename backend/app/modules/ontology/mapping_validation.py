@@ -177,10 +177,14 @@ def _path_fields(
         fields[obj] += (discriminator,)
 
 
-def _inactive_join_keys(draft: Draft, paths: set[PathCode]) -> set[tuple[str, str, str, str]]:
+def _inactive_join_pairs(draft: Draft, paths: set[PathCode]) -> set[tuple[str, str]]:
     main = {item.object: item for item in draft.bindings if item.kind != "detail"}
-    active: set[tuple[str, str, str, str]] = set()
-    inactive: set[tuple[str, str, str, str]] = set()
+    active = {
+        (item.source.table_name, main[item.object].source.table_name)
+        for item in draft.bindings
+        if item.kind == "detail" and item.object in main
+    }
+    inactive: set[tuple[str, str]] = set()
     for selected, relations in [
         (True, (ORDER_CONTRACT,)),
         *((path in paths, group) for path, group in PATH_RELATIONS.items()),
@@ -188,13 +192,9 @@ def _inactive_join_keys(draft: Draft, paths: set[PathCode]) -> set[tuple[str, st
         keys = active if selected else inactive
         for relation in relations:
             child, parent = main.get(relation.child), main.get(relation.parent)
-            if (
-                child
-                and parent
-                and (left := child.fields.get(relation.foreign_key))
-                and (right := parent.fields.get(relation.primary_key))
-            ):
-                keys.add((child.source.table_name, left, parent.source.table_name, right))
+            if child and parent:
+                # 路径由已绑定的业务对象确定。撤下停用路径的字段后，旧连线仍属于该路径。
+                keys.add((child.source.table_name, parent.source.table_name))
     return inactive - active
 
 
@@ -427,10 +427,10 @@ def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 
         visible_columns[resolved.binding.source.table_name].update(resolved.columns)
 
     joins: set[tuple[str, str, str, str]] = set()
-    inactive_joins = _inactive_join_keys(draft, paths)
+    inactive_joins = _inactive_join_pairs(draft, paths)
     for join in draft.joins:
         key = _join_key(join)
-        if key in inactive_joins:
+        if (join.from_table, join.to_table) in inactive_joins:
             continue
         if (join.from_table in inactive and join.from_table not in visible_columns) or (
             join.to_table in inactive and join.to_table not in visible_columns
