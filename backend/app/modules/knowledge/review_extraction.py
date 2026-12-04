@@ -124,14 +124,19 @@ UNCERTAIN_TARGET = re.compile(
 EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
 DELIVERY_LIMIT_SUBJECT = re.compile(
     r"交期|约定的?日期|(?:交货|交付|供货|到货)(?:截止)?(?:日期|时间|期限|义务)"
-    r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货)|第[\d零一二三四五六七八九十]+[条项款]"
+    r"|[上下](?:一)?[条项款].{0,8}(?:交货|交付|供货|到货|期限)|第[\d零一二三四五六七八九十]+[条项款]"
 )
 DELIVERY_LIMIT = re.compile(
     r"另议|另行|仅|只适用|为(?:准|条件)|前提|生效|方可|才可|须待|不得"
-    r"|取消|终止|调整|变更|改为|延后|延期|顺延|推迟|暂停|不(?:再)?适用"
+    r"|取消|终止|调整|变更|改为|延后|延期|顺延|推迟|暂停|不(?:再)?适用|须在[^。]{1,30}后"
 )
-DIRECT_DELIVERY_LIMIT = rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:{DELIVERY.pattern})"
-DELIVERY_ITEM_REFERENCE = re.compile(r"(?:上述|前述)?第(\d{1,3})[项款]")
+DIRECT_DELIVERY_LIMIT = (
+    rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:向{BUYER})?(?:{DELIVERY.pattern})"
+)
+DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
+DELIVERY_LIMIT_LEAD = re.compile(
+    rf"{DELIVERY_ITEM_REFERENCE.pattern}的?(?:{DELIVERY.pattern})(?:日期|时间|期限|义务)?[,，]?"
+)
 USAGE_END = re.compile(r"(?:具备|满足)(?:使用|投用)条件\s*[。.;；]?$")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
@@ -504,7 +509,8 @@ def delivery_section_heading(text: str) -> bool:
 
 def restricts_delivery(text: str) -> bool:
     return bool(
-        re.search(DIRECT_DELIVERY_LIMIT, text)
+        EXPLICIT_PREREQUISITE.search(text)
+        or re.search(DIRECT_DELIVERY_LIMIT, text)
         or (DELIVERY_LIMIT_SUBJECT.search(text) and DELIVERY_LIMIT.search(text))
     )
 
@@ -516,21 +522,35 @@ def named_delivery_goods(text: str) -> str | None:
         rf"(?:分批|分期|实际|实到|的?(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务)"
         rf"|{DIRECT_DELIVERY_LIMIT})",
         heading_text(text),
-    )
+    ) or re.search(rf"{DIRECT_DELIVERY_LIMIT}(?P<goods>{DELIVERY_GOODS})\s*(?:[,.，。;；]|$)", text)
     if subject and not re.search(r"货物|上述|前述|[与和及或]", subject["goods"]):
         return subject["goods"]
     return None
+
+
+def item_number(text: str) -> int | None:
+    if text.isdecimal():
+        return int(text)
+    digits = "零一二三四五六七八九"
+    if re.fullmatch(r"[一二三四五六七八九]?十[一二三四五六七八九]?", text):
+        tens, units = text.split("十")
+        return (digits.index(tens) if tens else 1) * 10 + (digits.index(units) if units else 0)
+    return digits.index(text) if len(text) == 1 and text in digits else None
 
 
 def limits_scoped_goods(line: CandidateLine, current: CandidateLine, goods: str) -> bool:
     if not restricts_delivery(line.text):
         return False
     item = ITEM_START.match(current.text)
-    reference = DELIVERY_ITEM_REFERENCE.match(heading_text(line.text))
-    if item and reference:
-        number = item[0].strip(" 、.()")
-        if number.isdecimal() and int(number) != int(reference[1]):
-            return False
+    references = DELIVERY_ITEM_REFERENCE.findall(line.text)
+    if item and references:
+        number = item_number(item[0].strip(" 、.()"))
+        targets = {item_number(reference) for reference in references}
+        if number is not None and None not in targets:
+            if number in targets:
+                return True
+            if not re.search(r"(?:该|本|[上下](?:一)?)[条项款]|[全各]项|所有交期", line.text):
+                return False
     # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
     subject = named_delivery_goods(line.text)
     if subject:
@@ -547,7 +567,7 @@ def preceding_clause_limits_delivery(
 ) -> bool:
     if restricts_delivery(line.text):
         return limits_scoped_goods(line, current, goods)
-    if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
+    if CONDITION_CONTEXT.search(line.text):
         return True
     if line.sources[0] is section:
         return False
@@ -585,8 +605,7 @@ def delivery_paragraph(
         ):
             independent = delivery_fact(line, None)
             if restriction and (
-                named_delivery_goods(line.text)
-                or DELIVERY_ITEM_REFERENCE.match(heading_text(line.text))
+                named_delivery_goods(line.text) or DELIVERY_ITEM_REFERENCE.search(line.text)
             ):
                 accumulated = normalized("".join(source.text.strip() for source in sources))
                 current_opening = OBLIGATION_START.match(accumulated)
@@ -664,14 +683,31 @@ def delivery_paragraph(
                 reason = "相邻原文包含交货前提，需核对完整条款"
                 context.extend(prior.sources)
         previous = last_clause_source
-        for following in lines[end:]:
-            if not adjacent_clause_lines(previous, following.sources[0]):
+        following_index = end
+        while following_index < len(lines):
+            following = lines[following_index]
+            following_index += 1
+            if delivery_section_heading(following.text) or not adjacent_clause_lines(
+                previous, following.sources[0]
+            ):
                 break
+            if following_index < len(lines) and DELIVERY_LIMIT_LEAD.fullmatch(
+                heading_text(following.text)
+            ):
+                tail = lines[following_index]
+                if (
+                    CONDITION_CONTEXT.search(tail.text)
+                    and not ITEM_START.match(tail.text)
+                    and adjacent_clause_lines(following.sources[-1], tail.sources[0])
+                ):
+                    following = CandidateLine(
+                        following.text + tail.text, following.sources + tail.sources
+                    )
+                    following_index += 1
             if limits_scoped_goods(following, first, goods):
                 reason = reason or "后续条款限制了本段的交货期限，需核对"
                 context.extend(following.sources)
-                break
-            if (
+            elif (
                 not restricts_delivery(following.text)
                 and commercial_fact(following) is None
                 and delivery_fact(following, None) is None
@@ -837,9 +873,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                 else:
                     result, paragraph_end = paragraph
                     delivery_limit_boxes.update(
-                        id(source)
-                        for source in result.context
-                        if restricts_delivery(normalized(source.text))
+                        id(source) for source in result.context if source is not section
                     )
             if result is None:
                 continue

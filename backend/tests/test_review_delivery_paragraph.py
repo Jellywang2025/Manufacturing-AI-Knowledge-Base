@@ -432,12 +432,18 @@ def test_ac05_preceding_numbered_obligation_does_not_condition_the_next_item() -
         ("before", "3、甲方未付清首期款，乙方不得开始下款交货。"),
         ("before", "3、甲方未付清首期款，乙方不得交货。"),
         ("before", "3、甲方未付清首期款，乙方不得交付过滤装置。"),
+        ("before", "3、首期款到账前，乙方不得向甲方交付过滤装置。"),
         ("after", "5、上述第4项的交货期限由双方另行约定。"),
         ("after", "5、上述第4项约定的日期仅适用于第一批过滤装置。"),
         ("after", "5、上述第4项约定的日期不适用于第二批过滤装置。"),
         ("after", "5、第4项仅适用于第一批过滤装置。"),
         ("after", "5、第4项交货以甲方付清首期款为条件。"),
         ("after", "5、经双方书面确认，第4项交期顺延三十日。"),
+        ("after", "5、第3项和第4项交期均顺延三十日。"),
+        ("after", "5、第3项约定的首期款未到账时，第4项交期顺延三十日。"),
+        ("after", "5、交货前提：甲方已付清首期款。"),
+        ("after", "5、第4项交货须在甲方付清首期款后执行。"),
+        ("after", "5、如遇不可抗力，上款期限顺延三十日。"),
     ],
 )
 def test_ac05_numbered_term_referring_to_the_obligation_requires_review(
@@ -485,6 +491,67 @@ def test_ac05_different_item_number_does_not_restrict_current_obligation(prefix:
         "2041-12-07",
         "READY",
         lines[1:5],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("current", "restriction"),
+    [
+        ("4、", "5、经双方书面确认，第3项交期顺延三十日。"),
+        ("4、", "5、第三项交期顺延三十日。"),
+        ("（四）", "5、第3项交期顺延三十日。"),
+    ],
+)
+def test_ac05_adjacent_reference_uses_corresponding_item_number(
+    current: str, restriction: str
+) -> None:
+    lines = source_lines(current + DEADLINE, RATE, LOCATION, REQUIREMENT, restriction)
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[:4],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "restrictions",
+    [
+        ("5、第4项交货", "以甲方付清首期款为条件。"),
+        ("5、第4项交货以甲方付清首期款为条件。", "该过滤装置的交货期限另议且备件数量：10台。"),
+    ],
+)
+def test_ac05_all_adjacent_restriction_frames_are_preserved(restrictions: tuple[str, ...]) -> None:
+    lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, *restrictions)
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        None,
+        "PENDING",
+        lines[:4],
+        lines[4:],
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "restriction"),
+    [
+        (True, "3、甲方未付清叉车首期款，乙方不得交付叉车。"),
+        (False, "叉车单独结算，叉车货款未付清前，乙方不得交付叉车。"),
+    ],
+)
+def test_ac05_delivery_ban_for_other_goods_keeps_completed_obligation(
+    before: bool, restriction: str
+) -> None:
+    texts = ["4、" + DEADLINE, RATE, LOCATION, REQUIREMENT]
+    texts.insert(0 if before else len(texts), restriction)
+    lines = source_lines(*texts)
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[1:] if before else lines[:-1],
         [],
     )
 
