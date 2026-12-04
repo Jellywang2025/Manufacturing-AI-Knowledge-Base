@@ -134,6 +134,11 @@ DIRECT_DELIVERY_LIMIT = (
     rf"(?:不得|不能|方可|才可|才能)(?:开始)?\s*(?:向{BUYER})?(?:{DELIVERY.pattern})"
 )
 DELIVERY_ITEM_REFERENCE = re.compile(r"第(\d{1,3}|[零一二三四五六七八九十]{1,3})[项款]")
+DELIVERY_ITEM_SUBJECT = re.compile(
+    rf"(?:上述|前述)?{DELIVERY_ITEM_REFERENCE.pattern}"
+    rf"(?:(?:、|和|与|及){DELIVERY_ITEM_REFERENCE.pattern})*"
+)
+PREVIOUS_ITEM_REFERENCE = re.compile(r"上(?:一)?[条项款]")
 DELIVERY_LIMIT_LEAD = re.compile(
     rf"{DELIVERY_ITEM_REFERENCE.pattern}的?(?:{DELIVERY.pattern})(?:日期|时间|期限|义务)?[,，]?"
 )
@@ -519,7 +524,8 @@ def named_delivery_goods(text: str) -> str | None:
     subject = re.match(
         rf"(?:(?:同时|且|并|但)\s*[,，]?\s*)?(?:本项目|本合同)?"
         rf"(?P<goods>{DELIVERY_GOODS})"
-        rf"(?:分批|分期|实际|实到|的?(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务)"
+        rf"(?:分批|分期|实际|实到|的?交期"
+        rf"|的?(?:{DELIVERY.pattern})(?:截止)?(?:日期|时间|期限|义务|前提|条件)"
         rf"|{DIRECT_DELIVERY_LIMIT})",
         heading_text(text),
     ) or re.search(rf"{DIRECT_DELIVERY_LIMIT}(?P<goods>{DELIVERY_GOODS})\s*(?:[,.，。;；]|$)", text)
@@ -541,23 +547,34 @@ def item_number(text: str) -> int | None:
 def limits_scoped_goods(line: CandidateLine, current: CandidateLine, goods: str) -> bool:
     if not restricts_delivery(line.text):
         return False
-    item = ITEM_START.match(current.text)
-    references = DELIVERY_ITEM_REFERENCE.findall(line.text)
-    if item and references:
+    # 按限制所在的分句核对主语，借用另一项的日期并不改变本句约束的货物。
+    clauses = [
+        clause.strip()
+        for clause in re.split(r"[,，。;；]", heading_text(line.text))
+        if restricts_delivery(clause)
+    ]
+    return any(
+        limits_delivery_subject(clause, current.text, goods)
+        for clause in (clauses or [heading_text(line.text)])
+    )
+
+
+def limits_delivery_subject(text: str, current: str, goods: str) -> bool:
+    item = ITEM_START.match(current)
+    subject_ref = DELIVERY_ITEM_SUBJECT.match(text)
+    if item and subject_ref:
         number = item_number(item[0].strip(" 、.()"))
-        targets = {item_number(reference) for reference in references}
+        targets = {
+            item_number(reference) for reference in DELIVERY_ITEM_REFERENCE.findall(subject_ref[0])
+        }
         if number is not None and None not in targets:
-            if number in targets:
-                return True
-            if not re.search(r"(?:该|本|[上下](?:一)?)[条项款]|[全各]项|所有交期", line.text):
-                return False
-    # 只有明确点名另一货物，才能将它的限制排除在当前义务之外。
-    subject = named_delivery_goods(line.text)
+            return number in targets
+    subject = named_delivery_goods(text)
     if subject:
         return (
-            goods in line.text
+            goods in text
             or subject in goods
-            or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", line.text) is not None
+            or re.search(r"(?:上述|前述|本条)(?:的)?(?:交期|交货期限)", text) is not None
         )
     return True
 
@@ -684,6 +701,7 @@ def delivery_paragraph(
                 context.extend(prior.sources)
         previous = last_clause_source
         following_index = end
+        previous_is_other_item = False
         while following_index < len(lines):
             following = lines[following_index]
             following_index += 1
@@ -704,15 +722,21 @@ def delivery_paragraph(
                         following.text + tail.text, following.sources + tail.sources
                     )
                     following_index += 1
+            if previous_is_other_item and PREVIOUS_ITEM_REFERENCE.search(following.text):
+                break
             if limits_scoped_goods(following, first, goods):
                 reason = reason or "后续条款限制了本段的交货期限，需核对"
                 context.extend(following.sources)
-            elif (
-                not restricts_delivery(following.text)
-                and commercial_fact(following) is None
-                and delivery_fact(following, None) is None
-            ):
-                break
+                if ITEM_START.match(following.text):
+                    previous_is_other_item = False
+            else:
+                independent = delivery_fact(following, None)
+                restriction = restricts_delivery(following.text)
+                if independent is None and not restriction and commercial_fact(following) is None:
+                    break
+                previous_is_other_item = previous_is_other_item or bool(
+                    ITEM_START.match(following.text) and (independent or restriction)
+                )
             previous = following.sources[-1]
     return (
         fact(

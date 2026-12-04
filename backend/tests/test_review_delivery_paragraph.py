@@ -534,6 +534,63 @@ def test_ac05_all_adjacent_restriction_frames_are_preserved(restrictions: tuple[
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "5、"])
+def test_ac05_borrowed_date_changes_the_named_goods_deadline(prefix: str) -> None:
+    lines = source_lines(
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        prefix + "该过滤装置的交货期限以第3项约定的日期为准。",
+    )
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert deadline.status == "PENDING"
+    assert deadline.value is None
+    assert lines[-1] in deadline.evidence + deadline.context
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        "5、第3项交期顺延三十日，第4项付款安排维持原约定。",
+        "5、第3项叉车交期按第4项付款条款所列日期顺延三十日。",
+        "5、叉车交货前提：甲方已付清叉车首期款。",
+    ],
+)
+def test_ac05_other_item_using_current_clause_as_reference_keeps_deadline(restriction: str) -> None:
+    lines = source_lines("4、" + DEADLINE, RATE, LOCATION, REQUIREMENT, restriction)
+    [deadline] = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[:4],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "intervening",
+    ["5、乙方应于2041年10月7日交货。", "5、叉车的交货期限由双方另行约定。"],
+)
+def test_ac05_relative_next_limit_does_not_skip_the_intervening_item(intervening: str) -> None:
+    lines = source_lines(
+        "4、" + DEADLINE,
+        RATE,
+        LOCATION,
+        REQUIREMENT,
+        intervening,
+        "6、如遇不可抗力，上款期限顺延三十日。",
+    )
+    facts = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    deadline = next(fact for fact in facts if fact.field == "completion_deadline")
+    assert (deadline.value, deadline.status, deadline.evidence, deadline.context) == (
+        "2041-12-07",
+        "READY",
+        lines[:4],
+        [],
+    )
+
+
 @pytest.mark.parametrize(
     ("before", "restriction"),
     [
