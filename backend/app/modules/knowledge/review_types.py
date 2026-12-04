@@ -9,7 +9,7 @@ from pydantic import AfterValidator, BaseModel, Field
 from app.modules.system.schemas import Id
 
 PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
-ANNEX_NUMBER = r"(?:[零〇一二三四五六七八九十百千\d]+|(?:[IVXLCDM]{1,6}|[A-Za-z])(?![A-Za-z]))"
+ANNEX_NUMBER = r"(?:[零〇一二三四五六七八九十百千\d]+|(?:(?i:[IVXLCDM]{1,6})|[A-Za-z])(?![A-Za-z]))"
 ANNEX_HEADING = re.compile(
     rf"^\s*(?P<kind>附件|附录|附表)\s*(?P<number>{ANNEX_NUMBER}|\(\s*{ANNEX_NUMBER}\s*\))"
 )
@@ -64,6 +64,12 @@ def last_section_before(lines: Iterable[SourceLine], y: float) -> str | None:
         default=None,
     )
     return heading.text if heading else None
+
+
+def annex_begins_after(lines: Iterable[SourceLine], y: float) -> bool:
+    return any(
+        line.bbox[1] >= y and ANNEX_HEADING.match(normalize("NFKC", line.text)) for line in lines
+    )
 
 
 class TableCell(BaseModel):

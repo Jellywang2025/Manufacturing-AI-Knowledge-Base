@@ -1,7 +1,7 @@
 import os
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import closing
 from io import BytesIO
 from itertools import pairwise
@@ -20,6 +20,7 @@ from app.modules.knowledge.review_types import (
     SourceLine,
     TableCell,
     TableStructure,
+    annex_begins_after,
     is_section_boundary,
     last_section_before,
 )
@@ -310,8 +311,10 @@ def grouped_rows(lines: list[SourceLine]) -> list[list[SourceLine]]:
 def electronic_continuation(
     lines: list[SourceLine],
     previous: TableStructure,
-    previous_lines: Iterable[SourceLine] = (),
+    previous_lines: Sequence[SourceLine] = (),
 ) -> TableStructure | None:
+    if annex_begins_after(previous_lines, previous.bbox[3]):
+        return None
     prior_parameter = next(
         (cell for cell in reversed(previous.cells) if cell.bbox and PARAMETER.match(cell.text)),
         None,

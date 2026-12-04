@@ -14,6 +14,7 @@ from app.modules.knowledge.review_types import (
     PARAMETER,
     RecognitionPage,
     SourceLine,
+    annex_begins_after,
     is_section_boundary,
     last_section_before,
 )
@@ -35,7 +36,7 @@ GOODS_ROW = re.compile(r"^\s*(\d{1,3})\s+([^\d\s].+)")
 GOODS_NOUN_END = (
     r"(?:备件|货物|设备|产品|材料|物料|装置|组件|总成|配件|工具|法兰|口罩|电池|轮胎|"
     r"轴承|螺母|"
-    r"[机箱台器泵阀柜管线缆床车模炉釜槽罐盘筒板座轮门灯表仪秤轴栓钉片架带杆柱"
+    r"[机箱台器泵阀柜管线缆床车模炉釜槽罐盘筒板座轮门灯表仪秤轴栓钉片丝圈架带杆柱"
     r"料油煤水液气钢铝铜铁布衣鞋胶砖粉剂纸笔砂土灰矿粮豆米茶酒盐药木膜漆])"
 )
 SCOPED_GOODS = re.compile(
@@ -424,6 +425,7 @@ def continuation(pages: list[RecognitionPage]) -> list[Fact]:
         if (
             int(after_hit[1]) != int(before_hit[1]) + 1
             or abs(before.bbox[0] - after.bbox[0]) > 0.08
+            or annex_begins_after(left, before.bbox[3])
             or any(
                 line.bbox[1] < after.bbox[1] and is_section_boundary(line.text, previous_section)
                 for line in right

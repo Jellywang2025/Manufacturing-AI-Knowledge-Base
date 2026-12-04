@@ -202,6 +202,8 @@ def test_negative_or_bounded_clause_does_not_publish_a_due_date(text: str) -> No
         "本批螺栓",
         "本批轴承",
         "本批垫片",
+        "本批螺丝",
+        "本批垫圈",
     ],
 )
 def test_direct_contract_obligation_publishes_the_date_for_named_goods(goods: str) -> None:
@@ -284,6 +286,8 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         "附件（Ａ）验收清单",
         "附件（２）验收清单",
         "附件Ⅱ验收清单",
+        "附件ⅱ验收清单",
+        "附件（ⅱ）验收清单",
     ):
         new_section = [source(2, heading, 0.05, 0.11), *following]
         assert electronic_continuation(new_section, table[0]) is None
@@ -321,6 +325,12 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
         update={"lines": [*first, source(1, "第八条 交货条款", 0.05, 0.72)]}
     )
     assert document_tables([with_other_clause, pages[1]], [approved])[0]["pages"] == [1, 2]
+    with_new_annex = pages[0].model_copy(
+        update={"lines": [*first, source(1, "附件二：验收清单", 0.05, 0.72)]}
+    )
+    assert not extract([with_new_annex, pages[1]])
+    assert electronic_continuation(following, table[0], with_new_annex.lines) is None
+    assert document_tables([with_new_annex, pages[1]], [approved])[0]["pages"] == [1]
     # 新附件即使复用原表头，也不能拼入上一张表。
     repeated_table_lines = [
         item.model_copy(update={"page_no": 2, "bbox": (x1, y1 + 0.04, x2, y2 + 0.04)})

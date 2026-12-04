@@ -6,6 +6,7 @@ from app.modules.knowledge.review_types import (
     RecognitionPage,
     SourceLine,
     TableStructure,
+    annex_begins_after,
     is_section_boundary,
     is_section_heading,
     last_section_before,
@@ -124,10 +125,14 @@ def document_tables(pages: list[RecognitionPage], facts: list[Fact]) -> list[dic
                 group = groups[-1]
                 prior = group.parts[-1]
                 previous_section = last_section_before(headings[prior.page_no], prior.table.bbox[1])
-                if prior.page_no + 1 == page.page_no and not any(
-                    line.bbox[1] < table.bbox[1]
-                    and is_section_boundary(line.text, previous_section)
-                    for line in headings[page.page_no]
+                if (
+                    prior.page_no + 1 == page.page_no
+                    and not annex_begins_after(headings[prior.page_no], prior.table.bbox[3])
+                    and not any(
+                        line.bbox[1] < table.bbox[1]
+                        and is_section_boundary(line.text, previous_section)
+                        for line in headings[page.page_no]
+                    )
                 ):
                     link = next(
                         (
