@@ -110,11 +110,16 @@ CONTRACT_REMEDY = re.compile(
     rf"否则\s*[,，]?\s*{BUYER}(?:可以?|有权)(?:视情况)?{REMEDY_ACTION}"
     rf"(?:或{REMEDY_ACTION})?(?:[,，]由此(?:带来|产生)的(?:经济)?损失由{SELLER}承担)?\s*。"
 )
-PAYMENT_TITLE = re.compile(r"(?:付款|支付|结算)(?:方式|安排|条款|条件|说明|约定)\s*:?$")
-CONTINUES_SENTENCE = re.compile(r"否则|但是|但|如|若|除非|且|并|同时")
-BATCH_SCOPE = re.compile(
-    r"(?:第[\d零一二两三四五六七八九十百]+|[单首末各本该某分每]|最后一|部分)\s*批|分期"
+PAYMENT_TOPIC = r"(?:付款|支付|结算)"
+PAYMENT_TITLE = re.compile(
+    rf"(?:{ITEM_START.pattern})?{PAYMENT_TOPIC}(?:[及与和]{PAYMENT_TOPIC})*"
+    r"(?:方式|安排|条款|条件|说明|约定)\s*:?$"
 )
+CONTINUES_SENTENCE = re.compile(r"否则|但是|但|如|若|除非|且|并|同时")
+UNCERTAIN_TARGET = re.compile(
+    r"[与和及或批]|分期|待|尚未|未定|可选|备选|择一|任一|并将|另行|移交|机动采购|零散采购"
+)
+EXPLICIT_PREREQUISITE = re.compile(r"(?:交货|供货|交付|到货)(?:的)?前提\s*:")
 UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UPPER_DIGIT = f"[{UPPER_DIGITS[1:]}]"
 UPPER_AMOUNT_GROUP = re.compile(
@@ -453,8 +458,7 @@ def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
         or Decimal(amount) <= 0
         or QUALIFIED_GOODS.search(goods)
         or DELIVERY.search(goods)
-        or re.search(r"[与和及或]|并将|另行|移交|机动采购|零散采购", goods)
-        or BATCH_SCOPE.search(goods)
+        or UNCERTAIN_TARGET.search(goods)
         or not 0 < Decimal(scope["rate"].replace(",", "")) <= 100
     ):
         return False
@@ -473,6 +477,23 @@ def valid_delivery_scope(scope: re.Match[str], tail: str) -> bool:
     )
 
 
+def delivery_section_heading(text: str) -> bool:
+    return bool(TITLE.fullmatch(text) or PAYMENT_TITLE.fullmatch(text) or is_section_heading(text))
+
+
+def preceding_clause_limits_delivery(line: CandidateLine, section: SourceLine | None) -> bool:
+    if CONDITION_CONTEXT.search(line.text) or EXPLICIT_PREREQUISITE.search(line.text):
+        return True
+    if (
+        line.text.endswith(("。", ".", "!", "?"))
+        or line.sources[0] is section
+        or commercial_fact(line) is not None
+    ):
+        return False
+    independent = delivery_fact(line, None)
+    return independent is None or independent.status != "READY"
+
+
 def delivery_paragraph(
     lines: list[CandidateLine], index: int, section: SourceLine | None
 ) -> tuple[Fact, int] | None:
@@ -483,16 +504,17 @@ def delivery_paragraph(
     end = index + 1
     for next_index in range(end, len(lines)):
         line = lines[next_index]
+        continues = CONTINUES_SENTENCE.match(line.text)
         if (
             len(line.sources) != 1
             or ITEM_START.match(line.text)
-            or is_section_heading(line.text)
+            or delivery_section_heading(line.text)
             or not adjacent_clause_lines(sources[-1], line.sources[0])
-            or commercial_fact(line) is not None
+            or (continues is None and commercial_fact(line) is not None)
         ):
             break
         prior = sources[-1]
-        if normalized(prior.text).endswith(("。", ".")) and not CONTINUES_SENTENCE.match(line.text):
+        if normalized(prior.text).endswith(("。", ".")) and continues is None:
             current = line.sources[0]
             # 句号后的重新缩进或明显加宽的行距是段落边界。
             if current.bbox[0] - prior.bbox[0] > 0.025 or (
@@ -685,11 +707,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
             if index < paragraph_end:
                 continue
             delivery_title = TITLE.fullmatch(line.text)
-            if (
-                delivery_title
-                or PAYMENT_TITLE.fullmatch(line.text)
-                or is_section_heading(line.text)
-            ):
+            if delivery_section_heading(line.text):
                 section = line.sources[0]
             if delivery_title:
                 title = line.sources[0]
@@ -718,9 +736,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
                         CONDITION_LEAD.search(prior.text)
                         or (
                             index < paragraph_end
-                            and not prior.text.endswith(("。", ".", "!", "?"))
-                            and prior.sources[0] is not section
-                            and commercial_fact(prior) is None
+                            and preceding_clause_limits_delivery(prior, section)
                         )
                     )
                 ):

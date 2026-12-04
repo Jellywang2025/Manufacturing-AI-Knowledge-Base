@@ -318,3 +318,54 @@ def test_ac05_a_new_delivery_heading_ends_the_preceding_payment_section() -> Non
         clause,
         heading,
     )
+
+
+@pytest.mark.parametrize(
+    ("position", "text"),
+    [
+        ("heading", "9、付款方式"),
+        ("heading", "9. 付款方式"),
+        ("heading", "付款及结算方式"),
+        ("before", "交货前提：甲方已支付首期款。"),
+        ("before", "以下交货期限以乙方收到甲方首期款为前提。"),
+        ("after", "否则备件数量：10台。"),
+        ("after", "否则上述交期另议，备件数量：10台。"),
+        ("subject", "前两批过滤装置"),
+        ("subject", "待选定的过滤装置"),
+    ],
+)
+def test_ac05_specific_restrictions_prevent_unqualified_publication(
+    position: str, text: str
+) -> None:
+    texts = [DEADLINE, RATE, LOCATION, REQUIREMENT]
+    if position == "before":
+        texts.insert(0, text)
+    if position == "after":
+        texts.append(text)
+    if position == "subject":
+        texts[:2] = [clause.replace("过滤装置", text) for clause in texts[:2]]
+    pages = [RecognitionPage(page_no=2, source="ELECTRONIC", lines=source_lines(*texts))]
+    if position == "heading":
+        pages.insert(
+            0, RecognitionPage(page_no=1, source="ELECTRONIC", lines=source_lines(text, page_no=1))
+        )
+    [deadline] = extract(pages)
+    assert (deadline.field, deadline.status, deadline.value) == (
+        "completion_deadline",
+        "PENDING",
+        None,
+    )
+
+
+def test_ac05_adjacent_independent_place_and_payment_title_keep_delivery_valid() -> None:
+    lines = source_lines(
+        "交货地点：湖州南区仓库", DEADLINE, RATE, LOCATION, REQUIREMENT, "付款方式"
+    )
+    facts = extract([RecognitionPage(page_no=2, source="ELECTRONIC", lines=lines)])
+    place, deadline = facts
+    assert (place.value, place.status, place.evidence) == ("湖州南区仓库", "READY", lines[:1])
+    assert (deadline.value, deadline.status, deadline.evidence) == (
+        "2041-12-07",
+        "READY",
+        lines[1:5],
+    )
