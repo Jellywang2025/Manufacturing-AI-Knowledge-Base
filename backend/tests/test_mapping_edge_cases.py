@@ -2,6 +2,7 @@ import shutil
 from decimal import Decimal
 from pathlib import Path
 
+from app.infra.minio_client import LocalFsStorageProvider
 from tests import test_ontology_mapping_contract as mapping_contract
 from tests.test_ingestion_raw_contract import (
     DATASOURCES,
@@ -67,6 +68,52 @@ def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Fac
     checked = validate(client, auth, draft)
     assert not checked["valid"]
     assert any("contract_amount" in issue["message"] for issue in checked["issues"])
+
+
+def test_source_columns_follow_the_requested_batch_and_workspace(
+    factories: Factories, isolated_env: dict[str, str]
+) -> None:
+    client, auth, other_auth = factories
+    table = "raw_contracts"
+    first = land_sheet(client, auth, "contracts", ["contract_no", "旧版金额"], [("0001", 100)])
+    second = land_sheet(client, auth, "contracts", ["contract_no", "新版金额"], [("0002", 150)])
+    endpoint = f"{MAPPINGS}/sources/columns"
+    selected = {"table_name": table, "batch_id": second, "sheet_name": "contracts"}
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert_status(reply, 200)
+    assert reply.headers["Cache-Control"] == "no-store"
+    assert reply.json() == ["contract_no", "新版金额"]
+    assert client.get(endpoint, headers=auth, params={**selected, "batch_id": first}).json() == [
+        "contract_no",
+        "旧版金额",
+    ]
+    assert client.get(endpoint, headers=auth, params={"table_name": table}).json() == [
+        "contract_no",
+        "旧版金额",
+        "新版金额",
+    ]
+    reply = client.get(endpoint, headers=auth, params={**selected, "sheet_name": "另一工作表"})
+    assert_status(reply, 422)
+    assert "工作表" in reply.json()["detail"]
+
+    land_sheet(client, other_auth, "contracts", ["contract_no", "另一厂列"], [("0001", 70)])
+    reply = client.get(endpoint, headers=other_auth, params=selected)
+    assert_status(reply, 422)
+    assert "新版金额" not in reply.text
+
+    dept = create_department(client, auth, "仓库")
+    role = create_role(client, auth, role_payload("ALL"))
+    create_employee(client, auth, employee_payload("source-reviewer", dept["id"], role["id"]))
+    employee = login(client, "source-reviewer", EMPLOYEE_PASSWORD)
+    denied = headers(employee["access_token"], auth["X-Workspace-Id"])
+    assert_status(client.get(endpoint, headers=denied, params=selected), 403)
+
+    storage = LocalFsStorageProvider(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage.delete("raw-uploads", auth["X-Workspace-Id"], f"{second}/original.xlsx")
+    assert_status(client.get(f"{MAPPINGS}/sources", headers=auth), 200)
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert_status(reply, 422)
+    assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
 
 
 def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:

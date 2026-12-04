@@ -1,11 +1,21 @@
 import { useState } from 'react';
-import { Button, Field } from '../../../components/ui';
+import { Button, Feedback, Field, Modal } from '../../../components/ui';
 import { batchLabel, bindingLabels, fileBatches, joinId, standardJoinPath, type Binding, type BusinessObject, type Draft, type Join, type Source } from './types';
+import type { ColumnLookup, SourceColumns } from './use-source-columns';
 
-export function BindingEditor({ object, binding, siblings, source, sources, addingDetail, editable,
+function ColumnOptions({ lookup, selected }: { lookup?: ColumnLookup; selected: string }) {
+  return <>
+    {selected && !lookup?.columns.includes(selected) && <option value={selected} disabled>
+      {selected}（{lookup?.pending ? '正在读取' : lookup?.error ? '无法核实' : '列已缺失'}）
+    </option>}
+    {lookup?.columns.map((column) => <option key={column} value={column}>{column}</option>)}
+  </>;
+}
+
+export function BindingEditor({ object, binding, siblings, source, sources, columns, addingDetail, editable,
   singlePathLabel, declared, onDeclaration, onBind, onChoose, onDetail, onCancelDetail, onSource,
   onFields, onRemove }: {
-  object: BusinessObject; binding?: Binding; siblings: Binding[]; source?: Source; sources: Source[];
+  object: BusinessObject; binding?: Binding; siblings: Binding[]; source?: Source; sources: Source[]; columns?: ColumnLookup;
   addingDetail: boolean; editable: boolean; onBind: (table: string) => void;
   singlePathLabel?: string; declared: boolean; onDeclaration: (checked: boolean) => void;
   onChoose: (table: string) => void; onDetail: () => void; onSource: (batchId?: number) => void;
@@ -48,12 +58,14 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
                 && <option value={binding.source.batch_id}>已失效批次 {binding.source.batch_id}</option>}
             </select>
           </Field>
-          {editable && <Button onClick={() => {
+          {editable && <Button disabled={!columns?.columns.length} onClick={() => {
             const matching = (object.fields ?? []).filter((field) =>
-              !binding.fields[field.code] && source.columns.includes(field.code));
+              !binding.fields[field.code] && columns?.columns.includes(field.code));
             onFields({ ...binding.fields, ...Object.fromEntries(matching.map((field) => [field.code, field.code])) });
           }}>匹配同名列</Button>}
         </div>
+        {columns?.pending && <p role="status" className="muted">正在读取批次列…</p>}
+        <Feedback error={columns?.error} />
         {singlePathLabel && <label>
           <input type="checkbox" disabled={!editable} checked={declared}
             onChange={(event) => onDeclaration(event.target.checked)} />
@@ -63,15 +75,14 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
           {(object.fields ?? []).map((field) => {
             const selected = binding.fields[field.code] ?? '';
             return <Field key={field.code} label={field.name}>
-              <select disabled={!editable} value={selected} onChange={(event) => {
+              <select disabled={!editable || columns?.pending} value={selected} onChange={(event) => {
                 const next = { ...binding.fields };
                 if (event.target.value) next[field.code] = event.target.value;
                 else delete next[field.code];
                 onFields(next);
               }}>
                 <option value="">未绑定</option>
-                {selected && !source.columns.includes(selected) && <option value={selected}>{selected}（列已缺失）</option>}
-                {source.columns.map((column) => <option key={column}>{column}</option>)}
+                <ColumnOptions lookup={columns} selected={selected} />
               </select>
             </Field>;
           })}
@@ -85,15 +96,49 @@ export function BindingEditor({ object, binding, siblings, source, sources, addi
 const blankJoin: Join = { from_table: '', from_column: '', to_table: '', to_column: '', path: null };
 const joinPathLabels = { framework: '框架合同', make_to_order: '按单生产', merged: '合并生产' };
 
-export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
-  draft: Draft; sources: Source[]; editable: boolean;
+type JoinPath = NonNullable<Join['path']>;
+
+function JoinPathField({ suggested, path, onChange }: {
+  suggested: JoinPath; path: Join['path']; onChange: (path: JoinPath | null) => void;
+}) {
+  return <Field label="适用路径">
+    <select value={path ?? ''} onChange={(event) => onChange(event.target.value ? suggested : null)}>
+      <option value="">所有记录</option>
+      <option value={suggested}>仅{joinPathLabels[suggested]}</option>
+    </select>
+  </Field>;
+}
+
+export function ConfirmJoin({ join, suggested, onConfirm, onDismiss }: {
+  join: Join; suggested: JoinPath; onConfirm: (join: Join) => void; onDismiss: () => void;
+}) {
+  const [path, setPath] = useState<Join['path']>(suggested);
+  return <Modal title="确认对单键适用路径" onDismiss={onDismiss}>
+    <form className="mapping-confirm-join" onSubmit={(event) => {
+      event.preventDefault();
+      onConfirm({ ...join, path });
+    }}>
+      <p>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</p>
+      <JoinPathField suggested={suggested} path={path} onChange={setPath} />
+      <div className="mapping-actions">
+        <Button type="submit" variant="primary">添加对单键</Button>
+        <Button onClick={onDismiss}>取消</Button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+export function JoinEditor({ draft, sources, columnsFor, editable, onSave, onRemove }: {
+  draft: Draft; sources: Source[]; columnsFor: SourceColumns['forJoin']; editable: boolean;
   onSave: (join: Join, replace?: string) => void; onRemove: (id: string) => void;
 }) {
   const [form, setForm] = useState<Join>(blankJoin);
   const [editing, setEditing] = useState('');
   const tables = sources.filter((source) =>
     draft.bindings.some((binding) => binding.source.table_name === source.table_name));
-  const canSubmit = Boolean(form.from_table && form.from_column && form.to_table && form.to_column);
+  const from = columnsFor(form.from_table);
+  const to = columnsFor(form.to_table);
+  const canSubmit = from.columns.includes(form.from_column) && to.columns.includes(form.to_column);
   const sourcePath = form.path ?? standardJoinPath(form, draft.bindings);
 
   return <section className="mapping-editor" aria-label="对单键设置">
@@ -108,7 +153,7 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
       {(['from', 'to'] as const).map((side) => {
         const tableKey = `${side}_table` as const;
         const columnKey = `${side}_column` as const;
-        const table = tables.find((item) => item.table_name === form[tableKey]);
+        const lookup = side === 'from' ? from : to;
         const label = side === 'from' ? '起点' : '匹配';
         return <div className="mapping-join-side" key={side}>
           <Field label={`${label}表`}>
@@ -118,38 +163,40 @@ export function JoinEditor({ draft, sources, editable, onSave, onRemove }: {
               {tables.map((item) => <option key={item.table_name}>{item.table_name}</option>)}
             </select>
           </Field>
-          <Field label={`${label}列`}>
-            <select disabled={!table} value={form[columnKey]} onChange={(event) =>
+          <Field label={`${label}列`} hint={lookup.error ?? (lookup.pending ? '正在读取批次列…' : undefined)}>
+            <select disabled={!form[tableKey] || !lookup.columns.length} value={form[columnKey]} onChange={(event) =>
               setForm({ ...form, [columnKey]: event.target.value, path: null })} required>
               <option value="">选择列</option>
-              {table?.columns.map((column) => <option key={column}>{column}</option>)}
+              <ColumnOptions lookup={lookup} selected={form[columnKey]} />
             </select>
           </Field>
         </div>;
       })}
-      {sourcePath && <Field label="适用路径">
-        <select value={form.path ?? ''} onChange={(event) =>
-          setForm({ ...form, path: event.target.value ? sourcePath : null })}>
-          <option value="">所有记录</option>
-          <option value={sourcePath}>仅{joinPathLabels[sourcePath]}</option>
-        </select>
-      </Field>}
+      {sourcePath && <JoinPathField suggested={sourcePath} path={form.path}
+        onChange={(path) => setForm({ ...form, path })} />}
       <Button type="submit" disabled={!canSubmit}>{editing ? '保存对单键' : '添加对单键'}</Button>
       {editing && <Button onClick={() => { setEditing(''); setForm(blankJoin); }}>取消</Button>}
     </form>}
     <ul className="mapping-joins">
-      {draft.joins.map((join) => <li key={joinId(join)}>
-        <div>
-          <span>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</span>
-          {' '}<small className="mapping-tag">{join.path ? `仅${joinPathLabels[join.path]}` : '所有记录'}</small>
-        </div>
-        {editable && <div className="mapping-actions">
-          <Button onClick={() => { setEditing(joinId(join)); setForm(join); }}>修改</Button>
-          <Button onClick={() => { onRemove(joinId(join)); if (editing === joinId(join)) {
-            setEditing(''); setForm(blankJoin);
-          } }}>删除</Button>
-        </div>}
-      </li>)}
+      {draft.joins.map((join) => {
+        const start = columnsFor(join.from_table);
+        const end = columnsFor(join.to_table);
+        const missing = !start.pending && !end.pending && !start.error && !end.error
+          && (!start.columns.includes(join.from_column) || !end.columns.includes(join.to_column));
+        return <li key={joinId(join)}>
+          <div>
+            <span>{join.from_table}.{join.from_column} → {join.to_table}.{join.to_column}</span>
+            {' '}<small className="mapping-tag">{join.path ? `仅${joinPathLabels[join.path]}` : '所有记录'}</small>
+            {missing && <small className="mapping-pending"> 列已缺失</small>}
+          </div>
+          {editable && <div className="mapping-actions">
+            <Button onClick={() => { setEditing(joinId(join)); setForm(join); }}>修改</Button>
+            <Button onClick={() => { onRemove(joinId(join)); if (editing === joinId(join)) {
+              setEditing(''); setForm(blankJoin);
+            } }}>删除</Button>
+          </div>}
+        </li>;
+      })}
     </ul>
   </section>;
 }

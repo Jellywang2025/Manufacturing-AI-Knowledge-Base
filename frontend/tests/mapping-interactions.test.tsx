@@ -1,0 +1,145 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { MappingPage } from '../src/features/ontology/mapping/MappingPage';
+import { endpoints, type Draft, type Join, type Source } from '../src/features/ontology/mapping/types';
+import { ApiError, type Api } from '../src/lib/api';
+
+const standard = {
+  from_table: 'raw_work', from_column: 'sales_order_no',
+  to_table: 'raw_sales', to_column: 'sales_order_no',
+};
+const manual = { ...standard, from_table: 'raw_notes' };
+const book = (batch_id: number) => ({ batch_id, filename: 'orders.xlsx', sheet_name: '工单' });
+const sources: Source[] = [
+  { table_name: 'raw_work', columns: ['sales_order_no', 'work_order_no', '新版工单号'],
+    excel_sources: [book(1), book(2), book(3)] },
+  { table_name: 'raw_sales', columns: ['sales_order_no'], excel_sources: [] },
+  { table_name: 'raw_notes', columns: ['sales_order_no'], excel_sources: [] },
+];
+const initial: Draft = {
+  enabled_paths: ['direct', 'make_to_order', 'merged'],
+  bindings: [
+    { object: 'work_orders', kind: 'main', source: { table_name: 'raw_work' },
+      fields: { sales_order_no: 'sales_order_no' } },
+    { object: 'sales_orders', kind: 'main', source: { table_name: 'raw_sales' },
+      fields: { sales_order_no: 'sales_order_no' } },
+    { object: 'invoices', kind: 'main', source: { table_name: 'raw_notes' }, fields: {} },
+  ],
+  joins: [],
+};
+
+// 真鼠标与 React Flow 画布连接另在 Chrome 验收。这里从同一个画布回调覆盖草稿转换。
+vi.mock('../src/features/ontology/mapping/MappingCanvas', () => ({
+  default: ({ onJoin, onObject }: { onJoin: (join: Join) => void; onObject: (id: string) => void }) => <>
+    <button onClick={() => onJoin(standard)}>拖工单线</button>
+    <button onClick={() => onJoin(manual)}>拖同名手工线</button>
+    <button onClick={() => onObject('work_orders')}>打开生产工单</button>
+  </>,
+}));
+
+function open(loadColumns?: (params: URLSearchParams) => Promise<string[]>) {
+  const checked: Draft[] = [];
+  const api: Api = async <T,>(path: string, options?: Parameters<Api>[1]) => {
+    const version = { id: 1, created_by: 1, created_at: '2026-12-04T01:00:00Z', draft: initial, yaml: '' };
+    if (path === `${endpoints}/templates`) return {
+      paths: [{ code: 'make_to_order', name: '按单生产' }, { code: 'merged', name: '合并生产' }],
+      objects: [{ code: 'work_orders', name: '生产工单', fields: [
+        { code: 'sales_order_no', name: '销售订单号' }, { code: 'work_order_no', name: '工单号' },
+      ] }],
+    } as T;
+    if (path === `${endpoints}/sources`) return sources as T;
+    if (path === `${endpoints}/versions`) return [version] as T;
+    if (path === `${endpoints}/versions/1`) return version as T;
+    if (path === `${endpoints}/validate`) {
+      checked.push(options?.body as Draft);
+      return { valid: true, coverage: { mapped: 2, required: 2 }, issues: [] } as T;
+    }
+    if (path.startsWith(`${endpoints}/sources/columns?`) && loadColumns) {
+      return await loadColumns(new URLSearchParams(path.split('?')[1])) as T;
+    }
+    throw new Error(path);
+  };
+  render(<MemoryRouter><MappingPage api={api} hasWorkspace canEdit /></MemoryRouter>);
+  return { user: userEvent.setup(), checked };
+}
+
+test('拖标准线须先确认范围，取消无改动，同端点可保留两种范围和独立修改', async () => {
+  const { user, checked } = open();
+  await user.click(await screen.findByRole('button', { name: '对单键' }));
+  const dragStandard = await screen.findByRole('button', { name: '拖工单线' });
+  const { getByRole, getAllByRole } = within(screen.getByRole('region', { name: '对单键设置' }));
+  await user.click(dragStandard);
+  let dialog = within(screen.getByRole('dialog', { name: '确认对单键适用路径' }));
+  expect(dialog.getByLabelText('适用路径')).toHaveValue('make_to_order');
+  await user.click(dialog.getByRole('button', { name: '取消' }));
+  expect(screen.queryByText('raw_work.sales_order_no → raw_sales.sales_order_no')).toBeNull();
+  await user.click(dragStandard);
+  dialog = within(screen.getByRole('dialog'));
+  await user.click(dialog.getByRole('button', { name: '添加对单键' }));
+  expect(getByRole('listitem')).toHaveTextContent('仅按单生产');
+  await user.click(dragStandard);
+  dialog = within(screen.getByRole('dialog'));
+  await user.selectOptions(dialog.getByLabelText('适用路径'), '');
+  await user.click(dialog.getByRole('button', { name: '添加对单键' }));
+  expect(getAllByRole('listitem')).toHaveLength(2);
+  await user.click(screen.getByRole('button', { name: '拖同名手工线' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const manualRow = getAllByRole('listitem').find((row) => row.textContent?.includes('raw_notes'))!;
+  expect(manualRow).toHaveTextContent('所有记录');
+  const standardRow = getAllByRole('listitem').find((row) => row.textContent?.includes('仅按单生产'))!;
+  await user.click(within(standardRow).getByRole('button', { name: '修改' }));
+  await user.click(getByRole('button', { name: '取消' }));
+  expect(getAllByRole('listitem')).toHaveLength(3);
+  await waitFor(() => expect(checked.at(-1)?.joins).toEqual([
+    { ...standard, path: 'make_to_order' }, { ...standard, path: null }, { ...manual, path: null },
+  ]));
+});
+
+test('批次列在下拉、同名匹配和对单键一致，迟到返回不会把旧列放回', async () => {
+  let releaseOld!: (columns: string[]) => void;
+  const old = new Promise<string[]>((resolve) => { releaseOld = resolve; });
+  const columns = vi.fn(async (params: URLSearchParams) => {
+    expect(params.get('table_name')).toBe('raw_work');
+    expect(params.get('sheet_name')).toBe('工单');
+    if (params.get('batch_id') === '1') return old;
+    if (params.get('batch_id') === '2') return ['新版工单号'];
+    throw new ApiError(422, '无法核实该批次的原始表头，请检查落仓归档');
+  });
+  const { user } = open(columns);
+  await user.click(await screen.findByRole('button', { name: '打开生产工单' }));
+  expect(columns).not.toHaveBeenCalled();
+  const editor = within(screen.getByRole('region', { name: '字段绑定' }));
+  const source = editor.getByLabelText('落仓来源');
+  const sales = within(editor.getByLabelText('销售订单号'));
+  const work = editor.getByLabelText('工单号');
+  await user.selectOptions(source, '1');
+  expect(editor.getByRole('button', { name: '匹配同名列' })).toBeDisabled();
+  await user.selectOptions(source, '2');
+  expect(await sales.findByRole('option', { name: 'sales_order_no（列已缺失）' })).toBeDisabled();
+  expect(within(work).queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  await act(async () => releaseOld(['sales_order_no', 'work_order_no']));
+  expect(within(work).queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  await user.click(editor.getByRole('button', { name: '匹配同名列' }));
+  expect(work).toHaveValue('');
+  await user.selectOptions(work, '新版工单号');
+  await user.click(screen.getByRole('button', { name: '对单键' }));
+  const joins = within(screen.getByRole('region', { name: '对单键设置' }));
+  await user.selectOptions(joins.getByLabelText('起点表'), 'raw_work');
+  const origins = within(joins.getByLabelText('起点列'));
+  expect(origins.getByRole('option', { name: '新版工单号' })).toBeEnabled();
+  expect(origins.queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: '表与字段' }));
+  const reopenedSource = screen.getByRole('combobox', { name: '落仓来源' });
+  const reopenedWork = within(screen.getByRole('combobox', { name: '工单号' }));
+  await user.selectOptions(reopenedSource, '1');
+  expect(await reopenedWork.findByRole('option', { name: '新版工单号（列已缺失）' })).toBeDisabled();
+  expect(reopenedWork.getByRole('option', { name: 'work_order_no' })).toBeEnabled();
+  await user.selectOptions(reopenedSource, '3');
+  expect(await screen.findByRole('alert')).toHaveTextContent('无法核实该批次的原始表头');
+  expect(screen.queryByRole('option', { name: 'work_order_no' })).toBeNull();
+  await user.selectOptions(reopenedSource, '');
+  expect(reopenedWork.getByRole('option', { name: 'work_order_no' })).toBeEnabled();
+  expect(reopenedWork.getByRole('option', { name: '新版工单号' })).toBeEnabled();
+});

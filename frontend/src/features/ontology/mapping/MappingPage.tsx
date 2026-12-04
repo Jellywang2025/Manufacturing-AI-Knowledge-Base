@@ -4,11 +4,12 @@ import { Link } from 'react-router-dom';
 import { Button, Feedback, Field } from '../../../components/ui';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
-import { BindingEditor, JoinEditor } from './MappingEditors';
+import { BindingEditor, ConfirmJoin, JoinEditor } from './MappingEditors';
 import {
-  emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type PathCode,
+  emptyDraft, endpoints, fileBatches, joinId, standardJoinPath, type Binding, type Draft, type Join, type PathCode,
   type Source, type Template, type Validation, type Version, type VersionSummary,
 } from './types';
+import { useSourceColumns } from './use-source-columns';
 import './mapping.css';
 
 const MappingCanvas = lazy(() => import('./MappingCanvas'));
@@ -77,8 +78,10 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const [table, setTable] = useState('');
   const [addingDetail, setAddingDetail] = useState(false);
   const [versionId, setVersionId] = useState<number>();
+  const [confirmJoin, setConfirmJoin] = useState<{ join: Join; path: NonNullable<Join['path']> }>();
   const record = useResource<Version>(api, drawer === 'history' && versionId ? `${endpoints}/versions/${versionId}` : null);
   const check = useValidation(api, draft);
+  const sourceColumns = useSourceColumns(api, sources, draft.bindings);
   const save = useMutation();
   const editable = canEdit && !save.pending;
   const selected = template.objects.find((item) => item.code === object);
@@ -148,6 +151,13 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
     }));
   }
 
+  function connectKeys(join: Join) {
+    if (!editable) return;
+    const path = standardJoinPath(join, draft.bindings);
+    if (path) setConfirmJoin({ join, path });
+    else linkKeys(join);
+  }
+
   function removeJoin(id: string) {
     if (!editable) return;
     setDraft((current) => ({ ...current, joins: current.joins.filter((join) => joinId(join) !== id) }));
@@ -213,17 +223,18 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         <h2>业务对象</h2><h2>落仓表 / Excel</h2>
       </div>}
       {sources.length ? <Suspense fallback={<p className="mapping-editor" role="status">正在打开画布…</p>}><MappingCanvas
-        objects={template.objects} sources={sources} draft={draft} mode={mode} editable={editable}
+        objects={template.objects} sources={sources} sourceColumns={sourceColumns} draft={draft} mode={mode} editable={editable}
         object={object} table={table} onObject={chooseObject} onTable={setTable} onBind={bindTable}
         onField={(code, name, field, column) => updateBinding(code, name, (item) => ({
           ...item, fields: { ...item.fields, [field]: column },
           declared_path: field === discriminator ? undefined : item.declared_path,
         }))}
-        onJoin={linkKeys} onRemoveJoin={removeJoin}
+        onJoin={connectKeys} onRemoveJoin={removeJoin}
       /></Suspense> : <p className="mapping-editor">当前工作空间还没有落仓表。前往<Link to="/data/sources">数据源与落仓</Link>导入台账。</p>}
       {mode === 'binding' && selected && (selected.kind !== 'bridge' || draft.enabled_paths.includes('merged')) &&
         <BindingEditor object={selected} binding={binding} siblings={siblings} source={boundSource}
-          sources={sources} addingDetail={addingDetail} editable={editable}
+          sources={sources} columns={binding && sourceColumns.forBinding(binding.source)}
+          addingDetail={addingDetail} editable={editable}
           singlePathLabel={singlePath?.name} declared={!!singlePath && binding?.declared_path === singlePath.code}
           onDeclaration={(checked) => {
             if (binding && singlePath) updateBinding(binding.object, binding.source.table_name, (item) => ({
@@ -250,7 +261,8 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
             setDraft((current) => withBindings(current, current.bindings.filter((item) => item !== binding)));
             setTable('');
           }} />}
-      {mode === 'join' && <JoinEditor draft={draft} sources={sources} editable={editable} onSave={linkKeys} onRemove={removeJoin} />}
+      {mode === 'join' && <JoinEditor draft={draft} sources={sources} columnsFor={sourceColumns.forJoin}
+        editable={editable} onSave={linkKeys} onRemove={removeJoin} />}
       <footer className="mapping-status">
         <div className="mapping-actions" role="status">
           <span>覆盖率 <strong>{check.value
@@ -270,6 +282,9 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         </div>
       </footer>
     </section>
+    {confirmJoin && <ConfirmJoin join={confirmJoin.join} suggested={confirmJoin.path}
+      onConfirm={(join) => { linkKeys(join); setConfirmJoin(undefined); }}
+      onDismiss={() => setConfirmJoin(undefined)} />}
     <Feedback {...save.result} />
     {drawer && <MappingDrawer mode={drawer} check={check} versions={versions} versionId={versionId}
       onVersion={setVersionId} record={record} onClose={() => setDrawer(undefined)} />}
