@@ -417,6 +417,48 @@ def test_verified_reread_remains_a_date_origin_after_leaving_it_pending(
     assert reread == [3]
 
 
+def test_deadline_reread_can_recover_a_date_missing_from_the_known_line(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+
+    class DeadlineWithoutDate:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            return [
+                {**raw, "text": "供货完毕。"} if raw["text"] == DEADLINE else raw
+                for raw in case.recognition.recognize_page(original, page_no, engine=engine)
+            ]
+
+    app.state.ocr_provider = DeadlineWithoutDate()
+    recognize(case, force=True)
+    deadline = review_items(case)["completion_deadline"]
+    assert deadline["status"] == "PENDING"
+    assert deadline["evidence"][0]["text"] == "供货完毕。"
+    reread = use_date_reread(case)
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": deadline["id"],
+                    "action": "CORRECT",
+                    "value": "2031-05-07",
+                    "source": {
+                        "page_no": 3,
+                        "bbox": [0.079, 0.117, 0.51, 0.15],
+                        "text": "2031年5月7日前供货完毕。",
+                    },
+                }
+            ],
+        ),
+        204,
+    )
+    assert reread == [3]
+    assert formal(case)["completion_deadline"]["value"] == "2031-05-07"
+
+
 def test_date_correction_without_new_box_uses_existing_field_origin(
     review_case: ReviewCase,
 ) -> None:

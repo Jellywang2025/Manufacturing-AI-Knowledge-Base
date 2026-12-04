@@ -614,7 +614,7 @@ def apply_decisions(
                         )
                         if not machine_lines:
                             machine_lines = saved_date_source(current, selection, updated.value)
-                    if not machine_lines and decision.source is not None and not current.evidence:
+                    if not machine_lines and decision.action == "CORRECT" and decision.source:
                         if checked_pages is None:
                             needed_pages.add(selection.page_no)
                             deferred = True
