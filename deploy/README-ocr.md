@@ -19,6 +19,8 @@ docker image save -o makb-offline.tar makb-app:release-offline \
 
 封装脚本校验冻结总清单与 126 项 CPU 组件的长度及 SHA-256。离线安装使用已验证的 wheel 和 Debian 共享库，应用的锁文件独立生效。安装完成后可用 `docker image load` 导入目标主机。模型与依赖无需从目标主机下载。建议在应用能同时承载数据库和对象存储的机器上进行合成件冷启动测量。识别默认单文档、每识别进程三个计算线程。
 
+基础应用镜像在构建时从 Debian Bookworm 安装文泉驿微米黑（`fonts-wqy-microhei`），为未嵌入中文字形的电子 PDF 提供本地预览和坐标回退。字体随基础镜像进入离线镜像，目标主机可断网运行。两份 Dockerfile 都以应用账号断网执行合成页字形与原框检查。离线镜像应从同一版本重新构建的基础镜像封装。Debian 的版权及许可证说明保留在镜像的 `/usr/share/doc/fonts-wqy-microhei/copyright`。 [许可原件](https://metadata.ftp-master.debian.org/changelogs/main/f/fonts-wqy-microhei/fonts-wqy-microhei_0.2.0-beta-3.1_copyright)
+
 ```sh
 export OCR_APP_IMAGE=makb-app:release-offline
 docker compose --env-file deploy/.env \

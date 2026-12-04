@@ -14,6 +14,10 @@ ENV PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never \
 WORKDIR /srv/backend
 COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
+# PDFium 的 Linux 中文替代字体，供预览和电子文字原框共用。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-wqy-microhei=0.2.0-beta-3.1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY backend/app/ ./app/
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
@@ -21,5 +25,7 @@ COPY --from=frontend /build/dist /srv/frontend/dist
 RUN useradd --uid 10001 --create-home app \
     && install -d -o app -g app /data /data/duckdb /data/objects
 USER app
+RUN --network=none --mount=type=bind,source=deploy/tests,target=/checks,readonly \
+    PYTHONPATH=/srv/backend python -B /checks/check_pdf_cjk.py
 EXPOSE 8000
 CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
