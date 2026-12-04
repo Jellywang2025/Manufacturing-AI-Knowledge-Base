@@ -260,7 +260,11 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase) -> None
 
 @pytest.mark.parametrize(
     "actual_text",
-    ["实际到货时间待确认，付款日期为2031年4月19日。", "截至2031年4月19日尚未实际到货。"],
+    [
+        "实际到货时间待确认，付款日期为2031年4月19日。",
+        "截至2031年4月19日尚未实际到货。",
+        "乙方未于2031年4月19日实际到货。",
+    ],
 )
 def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     review_case: ReviewCase, actual_text: str
@@ -384,6 +388,29 @@ def test_missing_date_requires_readback_from_the_selected_original_page(
     assert approved["context"][0]["page_no"] == 2
     assert any(item["page_no"] == 3 and item["crossed_out"] for item in approved["context"])
     assert reread == [2, 2, 2, 3, 3]
+
+
+def test_verified_reread_remains_a_date_origin_after_leaving_it_pending(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    case.recognition.has_deadline_line = False
+    recognize(case, force=True)
+    deadline = review_items(case)["completion_deadline"]
+    reread = use_date_reread(case)
+    change = {"item_id": deadline["id"], "action": "CORRECT", "value": "2031-05-07"}
+    source = {
+        "page_no": 3,
+        "bbox": [0.079, 0.117, 0.51, 0.15],
+        "text": "2031年5月7日前供货完毕。",
+    }
+    assert_status(decide(case, [{**change, "source": source}]), 204)
+    assert_status(decide(case, [{"item_id": deadline["id"], "action": "KEEP_PENDING"}]), 204)
+    assert "completion_deadline" not in formal(case)
+    assert_status(decide(case, [{**change, "value": "2031-05-08"}]), 422)
+    assert_status(decide(case, [change]), 204)
+    assert formal(case)["completion_deadline"]["value"] == "2031-05-07"
+    assert reread == [3]
 
 
 def test_date_correction_without_new_box_uses_existing_field_origin(

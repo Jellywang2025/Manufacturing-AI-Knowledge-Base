@@ -493,7 +493,8 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         if any(
             item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
         ) or re.search(
-            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|未实际|未到货|未送达|不晚于|不早于",
+            r"待确认|待定|未确定|预计|暂定|计划|截至|尚未|不晚于|不早于"
+            r"|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|到货|送达)",
             clause,
         ):
             return None
@@ -537,6 +538,17 @@ def date_source(
         ):
             matches.append(line.sources)
     return matches[0] if len(matches) == 1 else []
+
+
+def saved_date_source(current: Fact, selection: SourceAnchor, expected: str) -> list[SourceLine]:
+    # 原件内容固定。复用已留存的同页机器原行，人工框及转录本身不构成此处的证据。
+    original = [
+        line for line in current.context if line.page_no == selection.page_no and not line.manual
+    ]
+    if not original:
+        return []
+    page = RecognitionPage(page_no=selection.page_no, source="LOCAL_CPU", lines=original)
+    return date_source(current.field, selection, page, expected=expected)
 
 
 def apply_decisions(
@@ -586,6 +598,8 @@ def apply_decisions(
                         machine_lines = date_source(
                             current.field, selection, RecognitionPage.model_validate(raw_page)
                         )
+                        if not machine_lines:
+                            machine_lines = saved_date_source(current, selection, updated.value)
                     if not machine_lines and decision.source is not None and not current.evidence:
                         if checked_pages is None:
                             needed_pages.add(selection.page_no)
