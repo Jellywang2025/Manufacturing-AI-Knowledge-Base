@@ -501,7 +501,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
     label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际|实付|付款|支付|签订|签署|验收|结算|发票)"
     boundary = (
         rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
-        r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算))"
+        r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
+        r"|(?:甲方|乙方)?(?:已(?:经)?|实际)(?:于|在))"
     )
     before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
     if DATE_SPAN.search(before):
@@ -512,7 +513,8 @@ def records_actual_arrival(before: str, after: str) -> bool:
     if len(parts) > 1 and (
         parts[1] in {"?", "？"}
         or re.match(
-            r"\s*(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)|(?:尚|仍|有)?待[^,.，。;；!?！？]{0,12}"
+            r"\s*(?:(?:该|此)日期\s*)?(?:否则|或|待定|是否(?:属实|正确|准确)"
+            r"|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)|(?:尚|仍|有)?待[^,.，。;；!?！？]{0,12}"
             r"(?:确认|核实|核验|核对))",
             parts[2],
         )
@@ -573,6 +575,7 @@ def date_source(
     page: RecognitionPage,
     *,
     expected: str | None = None,
+    approved: str | None = None,
 ) -> list[SourceLine]:
     matches: dict[tuple[tuple[float, float, float, float], str, int, int], list[SourceLine]] = {}
     candidates = page_lines(page)
@@ -591,6 +594,16 @@ def date_source(
             continue
         start = token.start() - value_offset
         end = token.end() - value_offset
+        if (
+            approved is not None
+            and observed_date(token) != approved
+            and any(
+                other.span() != (start, end) and observed_date(other) == approved
+                for other in DATE_SPAN.finditer(text)
+            )
+        ):
+            # 机器值可由经办人纠错。若人录值恰是同一识别行的另一个字段，须重新核验原页。
+            continue
         span = date_x_span(value_line, text, start, end)
         if span and covers_field_box(selection, line.sources, *span):
             # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
@@ -671,7 +684,10 @@ def apply_decisions(
                     raw_page = pages.get(selection.page_no)
                     if raw_page is not None:
                         machine_lines = date_source(
-                            current.field, selection, RecognitionPage.model_validate(raw_page)
+                            current.field,
+                            selection,
+                            RecognitionPage.model_validate(raw_page),
+                            approved=updated.value,
                         )
                         if not machine_lines:
                             machine_lines = saved_date_source(current, selection, updated.value)

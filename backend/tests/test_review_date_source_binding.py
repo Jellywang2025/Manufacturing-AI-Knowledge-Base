@@ -289,6 +289,9 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方已于2031年4月19日到货的话，请安排卸货。",
         "实际到货日期：2031年4月19日待甲方核实。",
         "实际到货日期：2031年4月19日，待甲方核实。",
+        "实际到货日期：2031年4月19日，该日期尚待甲方核实。",
+        "实际到货日期：2031年4月19日，待定。",
+        "实际到货日期：2031年4月19日，是否属实？",
         "实际到货日期：2031年4月19日，对吗？",
         "实际到货日期为2031年4月19日或2031年4月20日。",
         "实际到货日期为2031年4月19日或4月20日。",
@@ -388,6 +391,11 @@ def test_full_width_ocr_does_not_shift_the_date_into_the_payment_box(
         left = 0.05 + 0.90 * start / len(text)
         right = 0.05 + 0.90 * (start + len(printed_date)) / len(text)
         source = {"page_no": 2, "bbox": [left, 0.82, right, 0.86], "text": "2031年4月19日"}
+        if printed_date == received:
+            payment_transcript = {**source, "text": "2031年4月20日"}
+            assert_status(
+                decide(case, [{**change, "value": "2031-04-20", "source": payment_transcript}]), 422
+            )
         assert_status(decide(case, [{**change, "source": source}]), expected_status)
     assert formal(case)["actual_arrival_date"]["value"] == "2031-04-19"
 
