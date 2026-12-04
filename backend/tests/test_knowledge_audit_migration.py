@@ -2,15 +2,17 @@
 
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
 from alembic.config import Config
 from pydantic import SecretStr
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, Engine, make_url
 
 from alembic import command
 from app.core.config import DatabaseSettings
@@ -21,16 +23,34 @@ TIME = datetime(2026, 12, 4, 12, tzinfo=UTC)
 ARCHIVE = "kb_department_log_archive"
 
 
+@contextmanager
+def isolated_postgres_url(url: str) -> Iterator[SecretStr]:
+    schema = "acl_audit_" + uuid4().hex
+    control = make_engine(DatabaseSettings(database_url=SecretStr(url)))
+    try:
+        with control.begin() as db:
+            db.execute(sa.schema.CreateSchema(schema))
+        try:
+            isolated = make_url(url).update_query_dict({"options": f"-csearch_path={schema}"})
+            yield SecretStr(isolated.render_as_string(hide_password=False))
+        finally:
+            with control.begin() as db:
+                db.execute(sa.schema.DropSchema(schema, cascade=True))
+    finally:
+        control.dispose()
+
+
 @pytest.fixture
 def history_db(tmp_path: Path) -> Iterator[Engine]:
-    url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL") or (
-        f"sqlite+pysqlite:///{(tmp_path / 'audit-history.sqlite').as_posix()}"
-    )
-    engine = make_engine(DatabaseSettings(database_url=SecretStr(url)))
-    try:
-        yield engine
-    finally:
-        engine.dispose()
+    postgres_url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL")
+    sqlite_url = SecretStr(f"sqlite+pysqlite:///{(tmp_path / 'audit-history.sqlite').as_posix()}")
+    isolated = isolated_postgres_url(postgres_url) if postgres_url else nullcontext(sqlite_url)
+    with isolated as url:
+        engine = make_engine(DatabaseSettings(database_url=url))
+        try:
+            yield engine
+        finally:
+            engine.dispose()
 
 
 def migrate(db: Connection, target: str, *, downgrade: bool = False) -> None:
