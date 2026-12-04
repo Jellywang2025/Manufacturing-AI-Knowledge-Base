@@ -147,7 +147,9 @@ DELIVERY_CLAUSE_BOUNDARY = re.compile(
     rf"|[且并但]\s*(?=(?:[上下](?:一)?[条项款]"
     rf"|(?:{SELLER})?{DELIVERY_MODAL}(?:[上下](?:一)?[条项款]"
     rf"|第(?:{ITEM_REFERENCE_NUMBER})[项款](?:{DELIVERY.pattern})"
-    rf"|(?:向{BUYER})?(?:{DELIVERY.pattern}){DELIVERY_GOODS}(?=[,.，。;；]|$))"
+    rf"|(?:向{BUYER})?(?:{DELIVERY.pattern})"
+    rf"(?![\u3400-\u9fffA-Za-z0-9· -]{{0,32}}货物(?=\s*[,.，。;；]|$))"
+    rf"{DELIVERY_GOODS}(?=[,.，。;；]|$))"
     rf"|{DELIVERY_GOODS}的?{DELIVERY_LIMIT_LABEL}))"
 )
 DELIVERY_CONDITION_BOUNDARY = re.compile(
@@ -548,8 +550,10 @@ def named_delivery_goods(text: str) -> str | None:
         rf"|{DIRECT_DELIVERY_LIMIT})",
         heading_text(text),
     ) or re.search(rf"{DIRECT_DELIVERY_LIMIT}(?P<goods>{DELIVERY_GOODS})\s*(?:[,.，。;；]|$)", text)
-    if subject and not re.search(r"货物|上述|前述|[与和及或]", subject["goods"]):
-        return subject["goods"]
+    if subject:
+        goods = re.sub(r"^(?:上述|前述|所述)\s*", "", subject["goods"])
+        if not re.search(r"货物|上述|前述|[与和及或]", goods):
+            return goods
     return None
 
 
