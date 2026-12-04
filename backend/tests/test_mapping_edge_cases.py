@@ -205,6 +205,7 @@ def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
 def test_conflicting_contract_types_block_the_referenced_contract(factories: Factories) -> None:
     client, auth, _ = factories
     draft = landed_mapping(client, auth, merged=False)
+    draft["joins"] = [join for join in draft["joins"] if join["from_table"] != "raw_opportunities"]
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     same_no = land_sheet(
         client,
