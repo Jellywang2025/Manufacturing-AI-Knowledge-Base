@@ -74,9 +74,12 @@ from tests.test_system_contract import (
     serialized,
 )
 
-# 拟定 S3 HTTP 路径及发布字段 published、confirm_warnings；Web 页面 /services/mcp 已冻结。
+# 拟定 S3 HTTP 发布路径及 published、confirm_warnings、warning_revision；Web 页面 /services/mcp 已冻结。
 READINESS = f"{API}/services/mcp/readiness"
 PUBLICATION = f"{API}/services/mcp/publication"
+PUBLISH_PERMISSION = "mcp:publish"
+GAP_READ = "ingestion:gap:read"
+PUBLICATION_ENABLED = "mcp.publication.enable"
 SSE = "/mcp/enterprise/sse"
 # 拟定 stdio 启动入口与单进程令牌变量，启动参数不传明文令牌。
 STDIO_MODULE = "app.modules.mcp_server.transport"
@@ -99,6 +102,8 @@ PRIVATE_GAP_TEXT = {
     "affected_scope": "AC05-PRIVATE-GAP-SCOPE",
     "degradation_strategy": "AC05-PRIVATE-GAP-STRATEGY",
 }
+REVISED_GAP_SCOPE = "试点订单第二批签收 AC05-PRIVATE-GAP-SCOPE-V2"
+REVISED_GAP_STRATEGY = "仅依据可查签收记录统计，待回单复核 AC05-PRIVATE-GAP-STRATEGY-V2"
 RECEIPT_GAP = re.compile(
     rf"\b(?:{RECEIPT}|missing_receipt_evidence|incomplete_receipt_evidence)\b"
     r"|(?:缺(?:少|失)?|未(?:登记|录入|取得|提供)|无)(?:客户)?签收(?:日期|记录|依据|凭据|凭证|证据|资料|回单)"
@@ -152,7 +157,7 @@ def case(
         planning = create_department(client, admin, "计划部")["id"]
         registered = {row["code"] for row in read_list(client, admin, f"{API}/system/permissions")}
         playbook_permissions = {"analytics:playbook:read", "analytics:metric:receivables"}
-        reader_permissions = [VIEW, "knowledge:read", "ontology:mapping:read"] + sorted(
+        reader_permissions = [VIEW, "knowledge:read", "ontology:mapping:read", GAP_READ] + sorted(
             playbook_permissions & registered
         )
         role_ids = {}
@@ -361,21 +366,22 @@ def web_overview(case: Case, scope: str) -> JsonObject:
     return read(case.client, case.users[scope].auth, OVERVIEW)
 
 
-def readiness(case: Case) -> JsonObject:
-    return read(case.client, case.admin, READINESS)
+def readiness(case: Case, actor: dict[str, str] | None = None) -> JsonObject:
+    return read(case.client, actor or case.admin, READINESS)
 
 
-def publish(
-    case: Case, *, confirm: bool = False, actor: dict[str, str] | None = None
-) -> httpx.Response:
-    return case.client.put(
-        PUBLICATION,
-        headers=actor or case.admin,
-        json={
-            "published": True,
-            "confirm_warnings": confirm,
-        },
-    )
+def warning_revision(state: JsonObject) -> str:
+    assert state["status"] == "yellow"
+    revision = state["warning_revision"]
+    assert isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision)
+    return revision
+
+
+def publish(case: Case, *, confirm: bool = False) -> httpx.Response:
+    payload: JsonObject = {"published": True}
+    if confirm:
+        payload.update(confirm_warnings=True, warning_revision=warning_revision(readiness(case)))
+    return case.client.put(PUBLICATION, headers=case.admin, json=payload)
 
 
 def ready_green(case: Case) -> None:
@@ -397,6 +403,35 @@ def register_gap(case: Case) -> JsonObject:
     result = case.client.post(GAPS, headers=case.admin, json=payload)
     assert_status(result, 200, 201)
     return result.json()
+
+
+def edit_open_gap(case: Case, gap: JsonObject, change: dict[str, str]) -> None:
+    route = f"{GAPS}/{gap['id']}"
+    assert_status(case.client.patch(route, headers=case.admin, json=change), 200, 204)
+    updated = read(case.client, case.admin, route)
+    assert (updated["id"], updated["gap_type"], updated["status"]) == (
+        gap["id"],
+        gap["gap_type"],
+        "OPEN",
+    )
+    assert all(updated[field] == value for field, value in change.items())
+
+
+def publication_audit_ids(case: Case) -> set[ObjectId]:
+    return {
+        row["id"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["action"] == PUBLICATION_ENABLED
+    }
+
+
+def gap_publisher(case: Case, *, can_read_gap: bool) -> Account:
+    permissions = [PUBLISH_PERMISSION, GAP_READ] if can_read_gap else [PUBLISH_PERMISSION]
+    username = "ac05_gap_publisher" if can_read_gap else "ac05_publisher"
+    name = "有缺口台账读权的发布者" if can_read_gap else "仅有发布权的发布者"
+    payload = role_payload("ALL", permissions=permissions) | {"code": username, "name": name}
+    role = create_role(case.client, case.admin, payload)
+    return account(case.client, case.admin, username, case.sales, [role["id"]])
 
 
 @contextmanager
@@ -530,7 +565,14 @@ def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) ->
     # 拟定 blockers[] 和 code，分别表达实际检查到的三类业务阻断。
     assert state["status"] == "red" and not state["published"]
     assert obstacle in {reason["code"] for reason in state["blockers"]}
-    assert_status(publish(case, confirm=True), 409, 422)
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={"published": True, "confirm_warnings": True, "warning_revision": "0" * 64},
+        ),
+        409,
+    )
     assert readiness(case)["published"] is False
 
 
@@ -550,11 +592,151 @@ def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     assert_yellow_warning(
         state["warnings"], [state.get("limitations"), state["warnings"]], can_view_source=True
     )
-    assert_status(publish(case), 409, 422)
-    assert_status(publish(case, confirm=True, actor=case.users["ALL"].auth), 403)
+    assert_status(publish(case), 409)
+    publisher = gap_publisher(case, can_read_gap=False)
+    publisher_state = readiness(case, publisher.auth)
+    assert not publisher_state["published"]
+    assert_yellow_warning(
+        publisher_state["warnings"], publisher_state["warnings"], can_view_source=False
+    )
+    assert_no_private_gap_material(publisher_state)
+    assert GAP_SHIPMENT not in serialized(publisher_state)
+    confirmed = {
+        "published": True,
+        "confirm_warnings": True,
+        "warning_revision": warning_revision(publisher_state),
+    }
+    audit_before = publication_audit_ids(case)
+    assert_status(case.client.put(PUBLICATION, headers=case.users["ALL"].auth, json=confirmed), 403)
     assert readiness(case)["published"] is False
-    assert_status(publish(case, confirm=True), 200, 204)
+    assert publication_audit_ids(case) == audit_before
+    assert_status(case.client.put(PUBLICATION, headers=publisher.auth, json=confirmed), 200, 204)
     assert readiness(case)["published"] is True
+    (created,) = [
+        row
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["action"] == PUBLICATION_ENABLED and row["id"] not in audit_before
+    ]
+    assert created["user_id"] == publisher.id
+
+
+def test_ac05_readiness_exposes_gap_details_only_to_authorized_publishers(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    gap = register_gap(case)
+    route = f"{GAPS}/{gap['id']}"
+    limited = gap_publisher(case, can_read_gap=False)
+    authorized = gap_publisher(case, can_read_gap=True)
+    for actor in (limited, authorized):
+        assert_status(case.client.get(OVERVIEW, headers=actor.auth), 403)
+    assert_status(case.client.get(route, headers=limited.auth), 403)
+    for actor in (authorized, case.users["ALL"], case.users["SELF_ONLY"]):
+        saved = read(case.client, actor.auth, route)
+        assert all(marker in saved[field] for field, marker in PRIVATE_GAP_TEXT.items())
+    assert_status(case.client.get(READINESS, headers=case.users["ALL"].auth), 403)
+    limited_state = readiness(case, limited.auth)
+    assert_yellow_warning(
+        limited_state["warnings"], limited_state["warnings"], can_view_source=False
+    )
+    assert_no_private_gap_material(limited_state)
+    assert GAP_SHIPMENT not in serialized(limited_state)
+    authorized_state = readiness(case, authorized.auth)
+    assert_yellow_warning(
+        authorized_state["warnings"], authorized_state["warnings"], can_view_source=False
+    )
+    assert warning_revision(authorized_state) == warning_revision(limited_state)
+    for gap_field, marker in PRIVATE_GAP_TEXT.items():
+        assert marker in serialized(authorized_state), f"具备缺口台账读权的发布者未取得 {gap_field}"
+
+
+@pytest.mark.parametrize(
+    ("revision_fields", "expected_status"),
+    [({}, 409), ({"warning_revision": None}, 409), ({"warning_revision": "无效版本"}, 422)],
+    ids=["omitted", "null", "malformed"],
+)
+def test_ac05_yellow_confirmation_rejects_missing_or_invalid_revision(
+    case: Case, revision_fields: JsonObject, expected_status: int
+) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    register_gap(case)
+    before = readiness(case)
+    warning_revision(before)
+    assert not before["published"] and not before["enabled"]
+    audit_before = publication_audit_ids(case)
+    response = case.client.put(
+        PUBLICATION,
+        headers=case.admin,
+        json={"published": True, "confirm_warnings": True, **revision_fields},
+    )
+    after = readiness(case)
+    assert (
+        response.status_code,
+        after["published"],
+        after["enabled"],
+        publication_audit_ids(case),
+    ) == (expected_status, False, False, audit_before)
+
+
+def test_ac05_yellow_edit_revokes_revision_seen_before_confirmation(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    gap = register_gap(case)
+    previously_seen = warning_revision(readiness(case))
+    audit_before = publication_audit_ids(case)
+    edit_open_gap(case, gap, {"affected_scope": REVISED_GAP_SCOPE})
+    rejected = case.client.put(
+        PUBLICATION,
+        headers=case.admin,
+        json={"published": True, "confirm_warnings": True, "warning_revision": previously_seen},
+    )
+    after = readiness(case)
+    assert (
+        rejected.status_code,
+        after["published"],
+        after["enabled"],
+        publication_audit_ids(case),
+    ) == (409, False, False, audit_before)
+    assert warning_revision(after) != previously_seen
+
+
+def test_ac05_yellow_edit_pauses_live_mcp_until_fresh_confirmation(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    gap = register_gap(case)
+    previously_confirmed = warning_revision(readiness(case))
+    confirmation = {
+        "published": True,
+        "confirm_warnings": True,
+        "warning_revision": previously_confirmed,
+    }
+    assert_status(case.client.put(PUBLICATION, headers=case.admin, json=confirmation), 204)
+    assert readiness(case)["published"]
+    audit_before = publication_audit_ids(case)
+    _, token = issue(case, "SELF_ONLY")
+
+    async def call() -> None:
+        async with mcp_session("http-sse", http_origin, token) as session:
+            assert yellow_call_data(await session.call_tool(ORDERS, {}), "SELF_ONLY")["rows"]
+            edit_open_gap(case, gap, {"degradation_strategy": REVISED_GAP_STRATEGY})
+            after_edit = readiness(case)
+            await assert_tool_denied(session, ORDERS, {})
+            assert after_edit["enabled"] and not after_edit["published"]
+            current = warning_revision(after_edit)
+            assert current != previously_confirmed
+            assert_status(case.client.put(PUBLICATION, headers=case.admin, json=confirmation), 409)
+            assert not readiness(case)["published"]
+            assert publication_audit_ids(case) == audit_before
+            assert_status(
+                case.client.put(
+                    PUBLICATION,
+                    headers=case.admin,
+                    json={**confirmation, "warning_revision": current},
+                ),
+                204,
+            )
+            assert readiness(case)["published"]
+            assert len(publication_audit_ids(case) - audit_before) == 1
+            assert yellow_call_data(await session.call_tool(ORDERS, {}), "SELF_ONLY")["rows"]
+
+    with serve_http() as http_origin:
+        asyncio.run(call())
 
 
 VISIBLE_ROWS = {
@@ -1155,9 +1337,16 @@ def assert_yellow_warning(warnings: object, limitations: object, *, can_view_sou
         assert GAP_SHIPMENT in serialized(warnings)
 
 
+def assert_no_private_gap_material(*surfaces: object) -> None:
+    payload = serialized(surfaces)
+    leaked = sorted(marker for marker in PRIVATE_GAP_TEXT.values() if marker in payload)
+    assert not leaked, f"企业输出或模型入参出现缺口登记的自由文本 {leaked}"
+
+
 def assert_no_hidden_gap_material(*surfaces: object) -> None:
+    assert_no_private_gap_material(*surfaces)
     outside_scope = VISIBLE_ROWS["ALL"] - VISIBLE_ROWS["SELF_ONLY"]
-    hidden = {GAP_SHIPMENT, *PRIVATE_GAP_TEXT.values()} | {
+    hidden = {GAP_SHIPMENT} | {
         f"{prefix}{i}"
         for prefix in (ORD, CON, "AC05-SH-", "AC05-WO-", "AC05-INV-", "AC05-PAY-")
         for i in outside_scope
@@ -1171,9 +1360,12 @@ def yellow_call_data(result: CallToolResult, scope: str) -> JsonObject:
     value = result_data(result)
     can_view_source = scope == "ALL"
     assert_yellow_warning(value["warnings"], value["limitations"], can_view_source=can_view_source)
-    if not can_view_source:
+    packet = result.model_dump(mode="json", by_alias=True)
+    if can_view_source:
+        assert_no_private_gap_material(packet)
+    else:
         # 同时检查结构化内容、兼容文本与协议结果的其他公开字段。
-        assert_no_hidden_gap_material(result.model_dump(mode="json", by_alias=True))
+        assert_no_hidden_gap_material(packet)
     return value
 
 
@@ -1244,6 +1436,7 @@ def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_
             web = response.json()
             web_prompts = serialized(local_model)
             assert "合同总金额 103元" in web_prompts
+            assert_no_private_gap_material(web, mcp_prompts, web_prompts)
             # 拟定 metrics、checks、evidence、evidence_notice，与 #21 同一业务结果。
             assert value["metrics"] == web["metrics"] and value["metrics"]
             assert value["checks"] == web["checks"] and value["checks"]
