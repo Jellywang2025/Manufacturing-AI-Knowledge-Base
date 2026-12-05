@@ -18,6 +18,7 @@ from test_contract_link_transfer_contract import (
     linked_document,
 )
 from test_document_review_contract import (
+    AMOUNT,
     COVER,
     STAMPED,
     ReviewCase,
@@ -209,6 +210,36 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     assert adjacent in model_traffic.prompts[-1]
     assert historical in model_traffic.prompts[-1]
     assert old_rate not in model_traffic.prompts[-1]
+
+
+def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
+    qa_review_case: ReviewCase, model_traffic: ModelTraffic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = qa_review_case
+    original_provider = case.recognition.recognize_page
+    pending = "合同总价：5000元"
+    other = "运输保费另付人民币5000元"
+    delivery = "设备应于2027年1月18日交货"
+
+    def reads_a_combined_source(original: bytes, page_no: int, *, engine: str):
+        original_lines = original_provider(original, page_no, engine=engine)
+        if page_no != 2 or engine != "LOCAL_CPU":
+            return original_lines
+        return [
+            line(f"{pending}，{other}。{delivery}。", 48, 478) if entry["text"] == AMOUNT else entry
+            for entry in original_lines
+        ]
+
+    monkeypatch.setattr(case.recognition, "recognize_page", reads_a_combined_source)
+    recognize(case)
+    row = review_items(case)["contract_total"]
+    if row["status"] != "PENDING":
+        assert_status(decide(case, [{"item_id": row["id"], "action": "KEEP_PENDING"}]), 204)
+    answer = ask(case.client, case.reader.auth, case.space_id, "这份资料写了哪些交付约定？")
+    assert pending not in serialized(answer)
+    assert pending not in model_traffic.prompts[-1]
+    assert other in model_traffic.prompts[-1]
+    assert delivery in model_traffic.prompts[-1] or "2027-01-18" in model_traffic.prompts[-1]
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(

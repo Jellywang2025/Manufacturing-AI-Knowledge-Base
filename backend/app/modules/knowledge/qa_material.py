@@ -33,6 +33,14 @@ FINANCIAL_FIELDS = {
     "advance_payment": re.compile(r"预付(?:款|金额)|首付款|首笔(?:打款|支付|货款)"),
     "advance_rate": re.compile(r"(?:预付|首付)(?:款)?(?:比例|比率|比重|占比)"),
 }
+REVIEW_CLAUSES = {
+    **FINANCIAL_FIELDS,
+    "delivery_date": re.compile(r"交货|交付|供货"),
+    "completion_deadline": re.compile(r"交货|交付|供货"),
+    "delivery_batches": re.compile(r"分批|批次"),
+    "delivery_place": re.compile(r"地点|地址|卸货|仓库"),
+    "actual_arrival_date": re.compile(r"实际到货|已到货|实际收货"),
+}
 CLAUSE_BREAK = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
 OTHER_CONTRACT = re.compile(
     r"(?:另一|上一|下一)(?:份|笔|宗).{0,12}?合同|(?:其他|别的)合同|"
@@ -62,6 +70,11 @@ class Source(NamedTuple):
     evidence_id: int | None = None
 
 
+class ReviewedRegion(NamedTuple):
+    anchor: SourceAnchor
+    separate_clauses: bool
+
+
 @dataclass(frozen=True)
 class Material:
     document_id: int
@@ -79,19 +92,25 @@ class Material:
 
 @dataclass
 class ReviewExclusions:
-    anchors: dict[int, list[SourceAnchor]] = field(default_factory=lambda: defaultdict(list))
+    anchors: dict[int, list[ReviewedRegion]] = field(default_factory=lambda: defaultdict(list))
     phrases: set[str] = field(default_factory=set)
     short_phrases: set[str] = field(default_factory=set)
     values: dict[str, set[Decimal]] = field(default_factory=lambda: defaultdict(set))
     labels: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
+    def refers_to_field(self, field_name: str, text: str) -> bool:
+        label = REVIEW_CLAUSES.get(field_name)
+        return bool(label and label.search(text)) or any(
+            value in text for value in self.labels[field_name]
+        )
+
     def add(self, fact_field: str, record: dict[str, Any]) -> None:
+        if label := record.get("label"):
+            self.labels[fact_field].add(normalized(label))
         monetary = fact_field in AMOUNT_FIELDS or fact_field.endswith(
             ("_unit_price", "_subtotal", "_amount")
         )
         if monetary:
-            if label := record.get("label"):
-                self.labels[fact_field].add(normalized(label))
             for key in ("value", "printed_value"):
                 text = str(record.get(key, ""))
                 if re.fullmatch(NUMBER, text):
@@ -99,15 +118,26 @@ class ReviewExclusions:
         for key in ("evidence", "context", "calculation_source"):
             for source in record.get(key, ()):
                 anchor = SourceAnchor.model_validate(source)
-                self.anchors[anchor.page_no].append(anchor)
-                text = "".join(normalized(anchor.text).split())
-                (self.phrases if len(text) >= 6 else self.short_phrases).add(text)
+                clauses = [
+                    part
+                    for value in CLAUSE_BREAK.split(anchor.text)[::2]
+                    if (part := normalized(value))
+                ]
+                related = [part for part in clauses if self.refers_to_field(fact_field, part)]
+                separate = bool(related and len(related) < len(clauses))
+                self.anchors[anchor.page_no].append(ReviewedRegion(anchor, separate))
+                for part in related if separate else (anchor.text,):
+                    text = "".join(normalized(part).split())
+                    (self.phrases if len(text) >= 6 else self.short_phrases).add(text)
 
     def clear_text(self, line: SourceAnchor) -> str:
         x1, y1, x2, y2 = line.bbox
+        compact_line = "".join(normalized(line.text).split())
         if any(
-            max(x1, left) < min(x2, right) and max(y1, top) < min(y2, bottom)
-            for anchor in self.anchors.get(line.page_no, ())
+            max(x1, left) < min(x2, right)
+            and max(y1, top) < min(y2, bottom)
+            and not (separate and compact_line == "".join(normalized(anchor.text).split()))
+            for anchor, separate in self.anchors.get(line.page_no, ())
             for left, top, right, bottom in (anchor.bbox,)
         ):
             return ""
@@ -136,11 +166,7 @@ class ReviewExclusions:
         # 仅匹配对应业务字段或无标签的数值单元。独立条款可使用相同的金额。
         bare_value = NUMBER_TOKEN.fullmatch(text.removeprefix("人民币").lstrip(" ￥¥"))
         for field_name, values in self.values.items():
-            label = FINANCIAL_FIELDS.get(field_name)
-            scoped = (label is not None and label.search(text)) or any(
-                value in text for value in self.labels[field_name]
-            )
-            if not bare_value and not scoped:
+            if not bare_value and not self.refers_to_field(field_name, text):
                 continue
             # 预付款比例属于单独字段。避免把百分比中的数字识别成预付款金额。
             if field_name == "advance_payment" and FINANCIAL_FIELDS["advance_rate"].search(text):
