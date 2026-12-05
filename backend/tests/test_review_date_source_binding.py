@@ -493,6 +493,18 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "原约定交货日期已作废；乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
+            "约定交货日期：　　2031年4月20日；2031年5月7日前供货完毕。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
             "乙方应于2031年4月18日交货　　在收到预付款的情况下，2031年5月7日前供货完毕。",
             "delivery_date",
             "2031-04-18",
@@ -587,6 +599,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         box = original["bbox"]
     if raw.startswith("乙方应于2031年4月18日交货　　"):
         box = [x1, y1, x1 + width * 0.42, y2]
+    if raw.startswith("约定交货日期：　　"):
+        box = [x1 + width * 0.29, y1, x1 + width * 0.55, y2]
     source = {
         "page_no": original["page_no"],
         "bbox": box,
@@ -617,7 +631,16 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
 
 @pytest.mark.parametrize(
     "layout",
-    ["inline", "split", "label_only", "label_connector", "arranged_date", "same_line_blanks"],
+    [
+        "inline",
+        "split",
+        "label_only",
+        "label_connector",
+        "arranged_date",
+        "same_line_blanks",
+        "unpunctuated_blanks",
+        "blanks_before_comma",
+    ],
 )
 def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     review_case: ReviewCase, layout: str
@@ -629,10 +652,18 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     x1, y1, x2, y2 = supplied["bbox"]
     first_cell = [x1, y1, (x1 + x2) / 2, y2]
     originals = [supplied]
-    if layout == "same_line_blanks":
-        supplied = {**supplied, "text": "付款日期：　　　　；实际到货日期为2031年4月19日。"}
+    if layout.endswith("blanks") or layout == "blanks_before_comma":
+        separator = {
+            "same_line_blanks": "；",
+            "unpunctuated_blanks": "",
+            "blanks_before_comma": "，",
+        }[layout]
+        supplied = {
+            **supplied,
+            "text": f"付款日期为　　　　{separator}实际到货日期为2031年4月19日。",
+        }
         originals = [supplied]
-        first_cell = [x1 + (x2 - x1) * 0.28, y1, x1 + (x2 - x1) * 0.48, y2]
+        first_cell = [x1 + (x2 - x1) * 0.23, y1, x1 + (x2 - x1) * 0.38, y2]
     elif layout != "inline":
         first_cell = [0.33, 0.80, 0.53, 0.84]
         label = {
@@ -1140,6 +1171,7 @@ def test_reread_follows_the_independent_clause_when_both_date_cells_were_omitted
         ("实际到货日期作废。", (0.51, 0.82, 0.74, 0.86)),
         ("约定付款日期：", (0.10, 0.82, 0.28, 0.86)),
         ("预计到货日期：", (0.10, 0.82, 0.28, 0.86)),
+        ("付款日期为　　　　实际到货日期为2031年4月19日。", (0.10, 0.82, 0.96, 0.86)),
     ],
 )
 def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
@@ -1168,7 +1200,7 @@ def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
     app.state.ocr_provider = ArrivalPage(fresh, box)
     recognize(case, force=True)
     assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
-    if "作废" in fresh or fresh.endswith("："):
+    if "作废" in fresh or fresh.endswith("：") or fresh.startswith("付款日期为　　　　"):
         # 复核读回日期也不能抹去现行页已明确识出的作废或不同字段的标签。
         app.state.ocr_provider = ArrivalPage(
             "实际到货日期为2031年4月20日。", (0.10, 0.82, 0.51, 0.86)

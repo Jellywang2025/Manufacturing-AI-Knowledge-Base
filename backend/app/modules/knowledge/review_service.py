@@ -68,10 +68,7 @@ DATE_UNCERTAIN = re.compile(
 DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
 DATE_CLAUSE_SEPARATOR = ",，;；。"
 DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
-DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|\s{{2,}}"
-DATE_SENTENCE_BOUNDARY = re.compile(
-    r"[;；。]|(?<=[货毕])\s{2,}|(?:(?<=交付)|(?<=送达)|(?<=完成))\s{2,}"
-)
+AFTER_DATE_CLAUSE = r"(?:(?<=\d[日号])|(?<=\d\s[日号])|(?<=\d{4}-\d{2}-\d{2})|(?<=[货毕])|(?<=交付)|(?<=送达)|(?<=完成))"
 OTHER_DATE_LABEL = re.compile(
     r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)"
     rf"(?:[:=为是])?(?:(?:已|仍)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern}))?$"
@@ -85,6 +82,11 @@ DATE_ORIGIN_LABELS = {
 PROVISIONAL_DATE_LABEL = (
     r"(?:预计|预期|计划|暂定|拟定|要求)(?:交货|交付|供货|到货|送达)(?:日期|时间|日|期限)"
 )
+DATE_LABELS_IN_COLUMNS = "|".join([*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DATE_LABEL])
+# 空白后出现另一个明确标签时，它是新列的起点，列末空白仍属于左栏。
+NEXT_DATE_COLUMN = rf"(?:(?<=\s\s)|(?<=\s\s,)|(?<=\s\s,\s))(?=(?:{DATE_LABELS_IN_COLUMNS}))"
+DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}|{NEXT_DATE_COLUMN}")
+DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}"
 ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
@@ -525,7 +527,7 @@ def observed_date(token: re.Match[str]) -> str | None:
         return None
 
 
-def states_date_status(field: str, text: str) -> bool:
+def states_date_status(field: str, text: str, date_position: int | None = None) -> bool:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     if field == "delivery_date":
         label = (
@@ -538,13 +540,23 @@ def states_date_status(field: str, text: str) -> bool:
         )
     elif field == "completion_deadline":
         label = r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日(?:期)?|时间|期限)"
-    return (
-        re.search(
-            rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
-            re.sub(r"\s+", "", text),
-        )
-        is not None
+    status = re.compile(
+        rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})"
     )
+    text = normalized(text)
+    for start, end in date_sentences(text):
+        clause = re.sub(r"\s+", "", text[start:end])
+        if not status.search(clause):
+            continue
+        # 写明旧日期作废且另列了新日期时，作废声明约束旧日期。
+        if (
+            date_position is not None
+            and date_position >= end
+            and re.search(r"(?:^|[:=,])(?:原(?:定)?|旧)", clause)
+        ):
+            continue
+        return True
+    return False
 
 
 def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
@@ -643,7 +655,7 @@ def covers_undated_sentence(
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
-    if not dates or states_date_status(field, text):
+    if not dates:
         return None
     if len(dates) > 1 and re.search(
         rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})",
@@ -654,7 +666,8 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         matches = [
             token
             for token in dates
-            if not date_reference_requires_review(text, token)
+            if not states_date_status(field, text, token.start())
+            and not date_reference_requires_review(text, token)
             and records_actual_arrival(text[: token.start()], text[token.end() :])
         ]
         return matches[0] if len(matches) == 1 else None
@@ -665,7 +678,9 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
     )
     matches = []
     for token in dates:
-        if date_reference_requires_review(text, token):
+        if states_date_status(field, text, token.start()) or date_reference_requires_review(
+            text, token
+        ):
             continue
         before, after = text[: token.start()], text[token.end() :]
         if len(dates) > 1 or other_status or DATE_SENTENCE_BOUNDARY.search(before):
@@ -777,9 +792,14 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         if 0 <= x1 - right <= 0.04 or 0 <= left - x2 <= 0.04 or left < x2 and right > x1:
-            if states_date_status(field, original.text):
-                return True
             text = normalized(original.text)
+            selected = []
+            for token in DATE_SPAN.finditer(text):
+                span = date_x_span(original, text, *token.span())
+                if span and covers_field_box(selection, [original], *span):
+                    selected.append(token)
+            if not selected and states_date_status(field, text):
+                return True
             if field == "actual_arrival_date":
                 for start, end in date_sentences(text):
                     sentence = text[start:end]
@@ -790,7 +810,7 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                         and covers_undated_sentence(selection, original, text, start, end)
                     ):
                         return True
-            for token in DATE_SPAN.finditer(text):
+            for token in selected:
                 before = DATE_SENTENCE_BOUNDARY.split(text[: token.start()])[-1]
                 after = DATE_SENTENCE_BOUNDARY.split(text[token.end() :], maxsplit=1)[0]
                 clause = (
@@ -803,10 +823,12 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                     and re.search(ARRIVAL_NEGATION, compact)
                     and re.search(r"到货|送达", compact)
                 )
-                if date_reference_requires_review(text, token) or no_arrival:
-                    span = date_x_span(original, text, *token.span())
-                    if span and covers_field_box(selection, [original], *span):
-                        return True
+                if (
+                    states_date_status(field, text, token.start())
+                    or date_reference_requires_review(text, token)
+                    or no_arrival
+                ):
+                    return True
     return False
 
 
@@ -840,7 +862,7 @@ def has_other_date_origin(field: str, selection: SourceAnchor, page: Recognition
             continue
         text = normalized(line.text)
         for start, end in date_sentences(text):
-            label = re.sub(r"\s+", "", text[start:end])
+            label = re.sub(r"\s+", "", text[start:end]).rstrip(",，")
             if not (OTHER_DATE_LABEL.search(label) or other_label.search(label)):
                 continue
             span = date_x_span(line, text, start, end)
