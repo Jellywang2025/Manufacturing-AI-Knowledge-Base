@@ -1,4 +1,6 @@
 from base64 import b64encode
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack
 from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
@@ -12,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from app.core.config import Settings
 from app.core.crypto import mask_secret
+
+type AuthorizeBody = Callable[[], AbstractContextManager[None]]
 
 
 def contains_model_key(value: str, key: str) -> bool:
@@ -98,7 +102,14 @@ class ModelGateway:
     def available(self, config: ModelConfig) -> bool:
         return not self._mock and bool(config.base_url and config.model_name.strip())
 
-    def _post(self, config: ModelConfig, path: str, payload: dict[str, Any], limit: int) -> Any:
+    def _post(
+        self,
+        config: ModelConfig,
+        path: str,
+        payload: dict[str, Any],
+        limit: int,
+        authorize: AuthorizeBody | None,
+    ) -> Any:
         try:
             if not self.available(config):
                 raise ValueError()
@@ -106,30 +117,51 @@ class ModelGateway:
             key = config.api_key.get_secret_value()
             if any(contains_model_key(value, key) for value in (config.base_url, payload["model"])):
                 raise ValueError()
-            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            body = dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
             deadline = monotonic() + 20
             with (
-                httpx.Client(timeout=12, follow_redirects=False, trust_env=False) as client,
-                client.stream(
-                    "POST", config.base_url.rstrip("/") + path, headers=headers, json=payload
-                ) as response,
+                ExitStack() as permission,
+                httpx.Client(
+                    timeout=httpx.Timeout(12, connect=4, write=4),
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client,
             ):
-                response.raise_for_status()
-                data = bytearray()
-                for chunk in response.iter_bytes():
-                    data.extend(chunk)
-                    if len(data) > limit or monotonic() > deadline:
-                        raise ValueError()
+                if authorize is not None:
+                    permission.enter_context(authorize())
+
+                def send_body() -> Iterator[bytes]:
+                    # 传输层发送这一块之后继续迭代。只保护外发，响应等待期间允许撤权。
+                    try:
+                        yield body
+                    finally:
+                        permission.close()
+
+                with client.stream(
+                    "POST", config.base_url.rstrip("/") + path, headers=headers, content=send_body()
+                ) as response:
+                    response.raise_for_status()
+                    data = bytearray()
+                    for chunk in response.iter_bytes():
+                        data.extend(chunk)
+                        if len(data) > limit or monotonic() > deadline:
+                            raise ValueError()
             return loads(data)
         except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             raise ModelUnavailable() from None
 
-    def embeddings(self, config: ModelConfig, texts: list[str]) -> list[list[float]]:
+    def embeddings(
+        self, config: ModelConfig, texts: list[str], *, authorize: AuthorizeBody | None = None
+    ) -> list[list[float]]:
         entries = self._post(
             config,
             "/embeddings",
             {"model": self.embedding_model(config), "input": texts},
             16_000_000,
+            authorize,
         )
         try:
             vectors = sorted(entries["data"], key=lambda entry: entry["index"])
@@ -154,7 +186,14 @@ class ModelGateway:
         except (KeyError, IndexError, TypeError, ValueError, OverflowError):
             raise ModelUnavailable() from None
 
-    def answer(self, config: ModelConfig, question: str, evidence: str) -> str:
+    def answer(
+        self,
+        config: ModelConfig,
+        question: str,
+        evidence: str,
+        *,
+        authorize: AuthorizeBody | None = None,
+    ) -> str:
         response = self._post(
             config,
             "/chat/completions",
@@ -179,6 +218,7 @@ class ModelGateway:
                 ],
             },
             100_000,
+            authorize,
         )
         try:
             answer = response["choices"][0]["message"]["content"]

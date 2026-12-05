@@ -42,7 +42,7 @@ from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
 
 router = APIRouter(prefix="/knowledge", tags=["合同原件"], dependencies=[Depends(no_store)])
-CONTRACT_LABEL = re.compile(r"^(?:本合同)?合同\s*(?:编号|号码|号)\s*:\s*(?P<value>.*)$")
+CONTRACT_LABEL = re.compile(r"^本?合同\s*(?:编号|号码|号)\s*:\s*(?P<value>.*)$")
 CUSTOMER_LABEL = re.compile(
     r"^(?:甲方(?:\s*\(\s*(?:买方|采购方|采购人)\s*\))?|买方|采购方|采购人|客户名称)"
     r"\s*:\s*(?P<value>.*)$"

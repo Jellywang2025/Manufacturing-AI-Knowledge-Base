@@ -15,23 +15,21 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
-from app.modules.knowledge.models import Access, Document, SpaceMember
+from app.modules.knowledge.models import Access, Document, Space, SpaceMember
 from app.modules.knowledge.permissions import formal_document_condition, readable_document_ids
 from app.modules.knowledge.qa_models import Embedding
-from app.modules.knowledge.review_extraction import AMOUNT_FIELDS, normalized, quality_issue
+from app.modules.knowledge.review_extraction import AMOUNT_FIELDS, NUMBER, normalized, quality_issue
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.review_types import RecognitionPage, SourceAnchor
 from app.modules.knowledge.service import member_access, read_eligible_user_ids
-from app.modules.system.models import User
+from app.modules.system.models import Role, User, Workspace
 
 CHUNK_CHARS = 1200
 RESULT_LIMIT = 8
 MODEL_BATCH = 16
-FINANCIAL_VALUE = re.compile(
-    r"(?:金额|总价|总额|价款|预付|单价|小计).*(?:[0-9壹贰叁肆伍陆柒捌玖拾佰仟万]|元|%|[×=])"
-    r"|(?:[\d.,]+|[零壹贰叁肆伍陆柒捌玖拾佰仟万]+)\s*(?:万(?:元)?|元整|元)"
-)
+CONTRACT_AMOUNT = re.compile(r"合同(?:.{0,12})(?:金额|总价|总额|价款|汇总)|预付|人民币|价税合计")
+NUMBER_TOKEN = re.compile(rf"(?<![0-9A-Za-z]){NUMBER}(?![0-9A-Za-z])")
 
 
 class Source(NamedTuple):
@@ -60,24 +58,34 @@ class Material:
 class ReviewExclusions:
     anchors: dict[int, list[SourceAnchor]] = field(default_factory=lambda: defaultdict(list))
     phrases: set[str] = field(default_factory=set)
-    has_amounts: bool = False
+    short_phrases: set[str] = field(default_factory=set)
+    amounts: set[Decimal] = field(default_factory=set)
 
     def add(self, fact_field: str, record: dict[str, Any]) -> None:
-        self.has_amounts |= fact_field in AMOUNT_FIELDS or fact_field.endswith(
+        monetary = fact_field in AMOUNT_FIELDS or fact_field.endswith(
             ("_unit_price", "_subtotal", "_amount")
         )
+        if monetary and fact_field != "advance_rate":
+            for key in ("value", "printed_value"):
+                text = str(record.get(key, ""))
+                if re.fullmatch(NUMBER, text):
+                    self.amounts.add(Decimal(text.replace(",", "")))
         for key in ("evidence", "context", "calculation_source"):
             for source in record.get(key, ()):
                 anchor = SourceAnchor.model_validate(source)
                 self.anchors[anchor.page_no].append(anchor)
-                if len(text := normalized(anchor.text)) >= 6:
-                    self.phrases.add(text)
+                text = "".join(normalized(anchor.text).split())
+                (self.phrases if len(text) >= 6 else self.short_phrases).add(text)
 
     def excludes(self, line: SourceAnchor) -> bool:
         text = normalized(line.text)
-        if self.has_amounts and FINANCIAL_VALUE.search(text):
-            return True
-        if any(phrase in text for phrase in self.phrases):
+        # 同一金额可能在另一页采用无单位、千分位或小数尾零写法。
+        if self.amounts and (CONTRACT_AMOUNT.search(text) or re.fullmatch(NUMBER, text)):
+            for token in NUMBER_TOKEN.finditer(text):
+                if Decimal(token.group().replace(",", "")) in self.amounts:
+                    return True
+        compact = "".join(text.split())
+        if compact in self.short_phrases or any(phrase in compact for phrase in self.phrases):
             return True
         x1, y1, x2, y2 = line.bbox
         return any(
@@ -100,15 +108,17 @@ def recognized_material(
         for line in page.lines:
             if quality_issue([line]) or (excluded is not None and excluded.excludes(line)):
                 continue
-            excerpt = line.text.strip()[:CHUNK_CHARS]
-            if not excerpt:
-                continue
-            if excerpts and size + len(excerpt) > CHUNK_CHARS:
-                yield Material(document_id, filename, (page_source(page.page_no, excerpts, boxes),))
-                excerpts, boxes, size = [], [], 0
-            excerpts.append(excerpt)
-            boxes.append(line.bbox)
-            size += len(excerpt) + 1
+            text = line.text.strip()
+            for start in range(0, len(text), CHUNK_CHARS):
+                excerpt = text[start : start + CHUNK_CHARS]
+                if excerpts and size + len(excerpt) > CHUNK_CHARS:
+                    yield Material(
+                        document_id, filename, (page_source(page.page_no, excerpts, boxes),)
+                    )
+                    excerpts, boxes, size = [], [], 0
+                excerpts.append(excerpt)
+                boxes.append(line.bbox)
+                size += len(excerpt) + 1
         if excerpts:
             yield Material(document_id, filename, (page_source(page.page_no, excerpts, boxes),))
 
@@ -199,6 +209,34 @@ def groups(sources: list[Source]) -> Iterable[tuple[Source, ...]]:
         size += len(source.excerpt) + 1
     if group:
         yield tuple(group)
+
+
+def lock_material(db: Session, workspace_id: int, space_id: int, document_ids: set[int]) -> None:
+    """与模型配置、空间授权及识别/复核的写入使用同一组行锁。"""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
+    db.scalar(select(Space.id).where(Space.id == space_id).with_for_update(read=True))
+    db.scalars(
+        select(Document.id)
+        .where(Document.space_id == space_id, Document.id.in_(document_ids))
+        .order_by(Document.id)
+        .with_for_update(read=True)
+    ).all()
+
+
+def lock_readers(db: Session, workspace_id: int, user_ids: set[int] | Select[tuple[int]]) -> None:
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    db.scalars(
+        select(Role.id)
+        .where(Role.workspace_id == workspace_id)
+        .order_by(Role.id)
+        .with_for_update(read=True)
+    ).all()
+    db.scalars(
+        select(User.id).where(User.id.in_(user_ids)).order_by(User.id).with_for_update(read=True)
+    ).all()
 
 
 def eligible_for_index(db: Session, document: Document, workspace_id: int) -> bool:

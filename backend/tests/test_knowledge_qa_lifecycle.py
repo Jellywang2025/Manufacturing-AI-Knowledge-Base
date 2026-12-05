@@ -17,7 +17,16 @@ from test_contract_link_transfer_contract import (
     contract_records,
     linked_document,
 )
-from test_document_review_contract import COVER, STAMPED, ReviewCase, recognize
+from test_document_review_contract import (
+    COVER,
+    STAMPED,
+    ReviewCase,
+    correction,
+    decide,
+    line,
+    recognize,
+    review_items,
+)
 from test_fde_checklist_contract import ATTACHMENTS, CHECKLISTS, ITEMS, get_json
 from test_knowledge_library_contract import (
     ORIGINAL,
@@ -69,6 +78,32 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
         )
         assert_status(echoed, 503)
         assert key not in echoed.text
+    history = f"{SPACES}/{users.space_id}/questions"
+    acl = document_url(document, "acl")
+    restricted = {"scope_type": "USER", "user_grants": [user_access(users.child)]}
+    assembled, send = Event(), Event()
+    gateway_answer = gateway.answer
+
+    def before_send(*args, **kwargs):
+        assembled.set()
+        assert send.wait(15)
+        return gateway_answer(*args, **kwargs)
+
+    preceding_prompts = len(model_traffic.prompts)
+    with monkeypatch.context() as timing, ThreadPoolExecutor(max_workers=1) as workers:
+        timing.setattr(gateway, "answer", before_send)
+        unsent = workers.submit(
+            client.post, history, headers=reader.auth, json={"question": question}
+        )
+        try:
+            assert assembled.wait(15)
+            assert_status(client.put(acl, headers=users.admin, json=restricted), 204)
+        finally:
+            send.set()
+        assert_status(unsent.result(15), 404, 409)
+    assert len(model_traffic.prompts) == preceding_prompts
+    assert_status(client.put(acl, headers=users.admin, json={"scope_type": "COMPANY"}), 204)
+
     ready, resume = Event(), Event()
     respond = model_traffic.respond
 
@@ -79,7 +114,6 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
         return respond(request)
 
     monkeypatch.setattr(model_traffic, "respond", delayed)
-    history = f"{SPACES}/{users.space_id}/questions"
     with ThreadPoolExecutor(max_workers=1) as workers:
         pending = workers.submit(
             client.post, history, headers=reader.auth, json={"question": question}
@@ -88,9 +122,9 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
             assert ready.wait(15)
             assert_status(
                 client.put(
-                    document_url(document, "acl"),
+                    acl,
                     headers=users.admin,
-                    json={"scope_type": "USER", "user_grants": [user_access(users.child)]},
+                    json=restricted,
                 ),
                 204,
             )
@@ -122,18 +156,43 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
 
 
 def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_values(
-    qa_review_case: ReviewCase, model_traffic: ModelTraffic
+    qa_review_case: ReviewCase, model_traffic: ModelTraffic, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = qa_review_case
+    original_provider = case.recognition.recognize_page
+    paraphrase = "合同汇总：人民币 780,000.00"
+    notice = "门禁卡押金为50元，交回时退还"
+    tail = "长行末尾另有交接注意事项"
+
+    def reads_duplicate_amount(original: bytes, page_no: int, *, engine: str):
+        recognized_lines = original_provider(original, page_no, engine=engine)
+        if page_no == 3 and engine == "LOCAL_CPU":
+            recognized_lines.extend(
+                [
+                    line(paraphrase, 48, 699),
+                    line(notice, 48, 732),
+                    line("交接说明" + "文" * 1200 + tail, 48, 768),
+                ]
+            )
+        return recognized_lines
+
+    monkeypatch.setattr(case.recognition, "recognize_page", reads_duplicate_amount)
     recognize(case)
     answer = ask(case.client, case.reader.auth, case.space_id, "原件封面与交接条款写了什么？")
     assert any(
         source["page_no"] == 1 and COVER in source["excerpt"] for source in answer["citations"]
     )
     assert COVER in model_traffic.prompts[-1]
+    assert notice in model_traffic.prompts[-1]
+    assert tail in model_traffic.prompts[-1]
     assert STAMPED not in model_traffic.prompts[-1]
     assert STAMPED not in serialized(answer)
     assert any(source["evidence_id"] is not None for source in answer["citations"])
+    assert_status(decide(case, correction(review_items(case))), 204)
+    ask(case.client, case.reader.auth, case.space_id, "合同总金额是多少？")
+    assert "180000" in model_traffic.prompts[-1]
+    assert "780000" not in model_traffic.prompts[-1]
+    assert paraphrase not in model_traffic.prompts[-1]
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(

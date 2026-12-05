@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from itertools import islice
 from logging import getLogger
 from threading import Lock
@@ -11,11 +12,13 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.infra.model_gateway import ModelGateway, ModelUnavailable
-from app.modules.knowledge.models import Document, Space
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.qa_material import (
     MODEL_BATCH,
     eligible_for_index,
+    lock_material,
+    lock_readers,
     recognized_material,
     store_vectors,
 )
@@ -96,6 +99,24 @@ def index_recognized_pages(
             is None
         )
 
+    def lock_current(db: Session) -> None:
+        lock_material(db, workspace_id, document.space_id, {document.id})
+        lock_readers(
+            db,
+            workspace_id,
+            select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id),
+        )
+
+    @contextmanager
+    def outbound(config: ModelConfig) -> Iterator[None]:
+        with factory() as db:
+            lock_current(db)
+            if effective_model(db, workspace_id, cipher, gateway)[0] != config or not is_current(
+                db
+            ):
+                raise ModelUnavailable()
+            yield
+
     try:
         with factory() as db:
             config, _ = effective_model(db, workspace_id, cipher, gateway)
@@ -108,8 +129,11 @@ def index_recognized_pages(
         if not chunks:
             return
         # 最多预生成一批，后续切片按发问者权限惰性补齐，避免长期占用识别槽。
-        vectors = gateway.embeddings(config, [item.text for item in chunks])
+        vectors = gateway.embeddings(
+            config, [item.text for item in chunks], authorize=partial(outbound, config)
+        )
         with factory() as db:
+            lock_current(db)
             if effective_model(db, workspace_id, cipher, gateway)[0] == config and is_current(db):
                 store_vectors(
                     db,

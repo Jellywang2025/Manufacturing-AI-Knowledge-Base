@@ -1,4 +1,7 @@
 from asyncio import to_thread
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
 from itertools import batched
 from typing import Annotated, Any
 
@@ -6,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import StringConstraints
 from sqlalchemy import Select, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
@@ -161,6 +164,7 @@ class AskRequest:
         self.credentials = credentials
         self.space_id = space_id
         self.gateway: ModelGateway = request.app.state.model_gateway
+        self.factory: sessionmaker[Session] = request.app.state.session_factory
 
     def access(self, db: Session) -> PermissionContext:
         context = qa_read(
@@ -195,6 +199,24 @@ class AskRequest:
             raise changed()
         return context
 
+    def lock_current(
+        self, db: Session, config: ModelConfig, items: dict[str, material.Material]
+    ) -> PermissionContext:
+        context = self.access(db)
+        workspace_id = context.selected_workspace()
+        material.lock_material(
+            db, workspace_id, self.space_id, {item.document_id for item in items.values()}
+        )
+        material.lock_readers(db, workspace_id, {service.actor_id(context)})
+        db.expire_all()
+        return self.keep(db, config, items)
+
+    @contextmanager
+    def outbound(self, config: ModelConfig, items: dict[str, material.Material]) -> Iterator[None]:
+        with self.factory() as db:
+            self.lock_current(db, config, items)
+            yield
+
     def candidates(
         self, db: Session, config: ModelConfig, size: int
     ) -> tuple[dict[str, material.Material], set[str]]:
@@ -208,7 +230,7 @@ class AskRequest:
         items: dict[str, material.Material],
         vectors: list[list[float]],
     ) -> None:
-        self.keep(db, config, items)
+        self.lock_current(db, config, items)
         material.store_vectors(
             db,
             (
@@ -241,20 +263,11 @@ class AskRequest:
         config: ModelConfig | None = None,
         items: dict[str, material.Material] | None = None,
     ) -> dict[str, Any]:
-        context = self.access(db)
-        if config is not None and items:
-            # 完成时按授权变更的锁顺序取得空间和资料；模型调用永远在锁外执行。
-            service.space_for(db, context, self.space_id, lock=True, operation=READ)
-            db.execute(
-                select(Document.id)
-                .where(
-                    Document.space_id == self.space_id,
-                    Document.id.in_({item.document_id for item in items.values()}),
-                )
-                .order_by(Document.id)
-                .with_for_update()
-            ).all()
-            context = self.keep(db, config, items)
+        context = (
+            self.lock_current(db, config, items)
+            if config is not None and items
+            else self.access(db)
+        )
         record = Question(
             space_id=self.space_id,
             asked_by=service.actor_id(context),
@@ -296,17 +309,23 @@ async def ask(
         if not first:
             return await run_in_threadpool(action.save, db, form.question, NO_EVIDENCE)
 
-    # 模型等待期间释放数据库连接。每次传资料前与每次接收结果后重新读取权限和正式依据。
+    # 只在传输正文时固定当前权限和证据。等待模型响应时释放连接并允许业务写入。
     try:
-        (query,) = await to_thread(action.gateway.embeddings, config, [form.question])
+        (query,) = await to_thread(
+            action.gateway.embeddings,
+            config,
+            [form.question],
+            authorize=partial(action.outbound, config, {}),
+        )
         async with db_session(request) as db:
             items, cached = await run_in_threadpool(action.candidates, db, config, len(query))
         for keys in batched((key for key in items if key not in cached), material.MODEL_BATCH):
             window = {key: items[key] for key in keys}
-            async with db_session(request) as db:
-                await run_in_threadpool(action.keep, db, config, window)
             vectors = await to_thread(
-                action.gateway.embeddings, config, [item.text for item in window.values()]
+                action.gateway.embeddings,
+                config,
+                [item.text for item in window.values()],
+                authorize=partial(action.outbound, config, window),
             )
             if any(len(vector) != len(query) for vector in vectors):
                 raise ModelUnavailable()
@@ -316,12 +335,17 @@ async def ask(
             sources = await run_in_threadpool(action.select_sources, db, config, items, query)
             if not sources:
                 return await run_in_threadpool(action.save, db, form.question, NO_EVIDENCE)
-            await run_in_threadpool(action.keep, db, config, sources)
         excerpt = "\n\n".join(
             f"资料 {index}，{item.filename}\n{item.text}"
             for index, item in enumerate(sources.values(), 1)
         )
-        answer = await to_thread(action.gateway.answer, config, form.question, excerpt)
+        answer = await to_thread(
+            action.gateway.answer,
+            config,
+            form.question,
+            excerpt,
+            authorize=partial(action.outbound, config, sources),
+        )
     except ModelUnavailable:
         async with db_session(request) as db:
             await run_in_threadpool(action.access, db)
