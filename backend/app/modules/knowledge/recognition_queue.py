@@ -81,14 +81,25 @@ def index_recognized_pages(
 ) -> None:
     gateway: ModelGateway = app.state.model_gateway
     cipher = app.state.credential_cipher
+    published = [page.model_dump(mode="json") for page in pages]
+
+    def is_current(db: Session) -> bool:
+        job = db.get(RecognitionJob, document.id, populate_existing=True)
+        return bool(
+            job
+            and job.status == "READY"
+            and job.pages == published
+            and eligible_for_index(db, document, workspace_id)
+            and db.scalar(
+                select(ReviewFact.id).where(ReviewFact.document_id == document.id).limit(1)
+            )
+            is None
+        )
+
     try:
         with factory() as db:
             config, _ = effective_model(db, workspace_id, cipher, gateway)
-            if not gateway.available(config) or not eligible_for_index(db, document, workspace_id):
-                return
-            if db.scalar(
-                select(ReviewFact.id).where(ReviewFact.document_id == document.id).limit(1)
-            ):
+            if not gateway.available(config) or not is_current(db):
                 return
         revision = gateway.embedding_revision(config)
         chunks = list(
@@ -99,9 +110,7 @@ def index_recognized_pages(
         # 最多预生成一批，后续切片按发问者权限惰性补齐，避免长期占用识别槽。
         vectors = gateway.embeddings(config, [item.text for item in chunks])
         with factory() as db:
-            if effective_model(db, workspace_id, cipher, gateway)[0] != config:
-                return
-            if eligible_for_index(db, document, workspace_id):
+            if effective_model(db, workspace_id, cipher, gateway)[0] == config and is_current(db):
                 store_vectors(
                     db,
                     (
@@ -153,8 +162,6 @@ def run_one(app: FastAPI, engine: Engine, factory: sessionmaker[Session]) -> boo
             # 记录故障类型，避免组件把合同文字或连接信息记录到日志。
             logger.warning("资料识别失败 document_id=%d kind=%s", next_id, type(failure).__name__)
             error = "原件读取或识别失败，请检查存储和识别环境后重试"
-        if result is not None and not result[1]:
-            index_recognized_pages(app, factory, document, space_id, result[0])
         with factory() as db:
             document = db.scalars(
                 select(Document).where(Document.id == next_id).with_for_update()
@@ -172,4 +179,6 @@ def run_one(app: FastAPI, engine: Engine, factory: sessionmaker[Session]) -> boo
                 job.status = "FAILED"
                 job.error = error
             db.commit()
+        if result is not None and not result[1]:
+            index_recognized_pages(app, factory, document, space_id, result[0])
         return True

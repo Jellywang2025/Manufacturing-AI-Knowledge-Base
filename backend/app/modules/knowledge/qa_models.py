@@ -1,19 +1,11 @@
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy.types import UserDefinedType
 
 from app.infra.db import Base
+from app.infra.pgvector import Vector
 from app.modules.system.models import utc_now
-
-
-class Vector(UserDefinedType[str]):
-    cache_ok = True
-
-    def get_col_spec(self, **_kwargs: Any) -> str:
-        return "vector"
 
 
 class Embedding(Base):

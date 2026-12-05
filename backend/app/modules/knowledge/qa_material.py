@@ -1,11 +1,12 @@
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from hashlib import sha256
 from json import dumps, loads
 from math import dist, sqrt
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from sqlalchemy import Select, cast, literal, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -13,19 +14,24 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.infra.pgvector import Vector, quoted_schema, vector_schema
 from app.modules.knowledge.models import Access, Document, SpaceMember
 from app.modules.knowledge.permissions import formal_document_condition, readable_document_ids
-from app.modules.knowledge.qa_models import Embedding, Vector
-from app.modules.knowledge.review_extraction import quality_issue
+from app.modules.knowledge.qa_models import Embedding
+from app.modules.knowledge.review_extraction import AMOUNT_FIELDS, normalized, quality_issue
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import formal_evidence_query
-from app.modules.knowledge.review_types import RecognitionPage
+from app.modules.knowledge.review_types import RecognitionPage, SourceAnchor
 from app.modules.knowledge.service import member_access, read_eligible_user_ids
 from app.modules.system.models import User
 
 CHUNK_CHARS = 1200
 RESULT_LIMIT = 8
 MODEL_BATCH = 16
+FINANCIAL_VALUE = re.compile(
+    r"(?:金额|总价|总额|价款|预付|单价|小计).*(?:[0-9壹贰叁肆伍陆柒捌玖拾佰仟万]|元|%|[×=])"
+    r"|(?:[\d.,]+|[零壹贰叁肆伍陆柒捌玖拾佰仟万]+)\s*(?:万(?:元)?|元整|元)"
+)
 
 
 class Source(NamedTuple):
@@ -50,15 +56,49 @@ class Material:
         return sha256(identity.encode()).hexdigest()
 
 
+@dataclass
+class ReviewExclusions:
+    anchors: dict[int, list[SourceAnchor]] = field(default_factory=lambda: defaultdict(list))
+    phrases: set[str] = field(default_factory=set)
+    has_amounts: bool = False
+
+    def add(self, fact_field: str, record: dict[str, Any]) -> None:
+        self.has_amounts |= fact_field in AMOUNT_FIELDS or fact_field.endswith(
+            ("_unit_price", "_subtotal", "_amount")
+        )
+        for key in ("evidence", "context", "calculation_source"):
+            for source in record.get(key, ()):
+                anchor = SourceAnchor.model_validate(source)
+                self.anchors[anchor.page_no].append(anchor)
+                if len(text := normalized(anchor.text)) >= 6:
+                    self.phrases.add(text)
+
+    def excludes(self, line: SourceAnchor) -> bool:
+        text = normalized(line.text)
+        if self.has_amounts and FINANCIAL_VALUE.search(text):
+            return True
+        if any(phrase in text for phrase in self.phrases):
+            return True
+        x1, y1, x2, y2 = line.bbox
+        return any(
+            max(x1, left) < min(x2, right) and max(y1, top) < min(y2, bottom)
+            for anchor in self.anchors.get(line.page_no, ())
+            for left, top, right, bottom in (anchor.bbox,)
+        )
+
+
 def recognized_material(
-    document_id: int, filename: str, pages: Iterable[RecognitionPage]
+    document_id: int,
+    filename: str,
+    pages: Iterable[RecognitionPage],
+    excluded: ReviewExclusions | None = None,
 ) -> Iterable[Material]:
     for page in pages:
         excerpts = []
         boxes = []
         size = 0
         for line in page.lines:
-            if quality_issue([line]):
+            if quality_issue([line]) or (excluded is not None and excluded.excludes(line)):
                 continue
             excerpt = line.text.strip()[:CHUNK_CHARS]
             if not excerpt:
@@ -110,37 +150,41 @@ def materials(
     eligible = eligible_documents(context, space_id)
     if ids is not None:
         eligible = eligible.where(Document.id.in_(ids))
-    has_review = select(ReviewFact.id).where(ReviewFact.document_id == Document.id).exists()
     documents = db.execute(
-        select(Document.id, Document.filename, RecognitionJob.pages, has_review)
+        select(Document.id, Document.filename, RecognitionJob.pages)
         .join(RecognitionJob, RecognitionJob.document_id == Document.id)
         .where(Document.id.in_(eligible))
         .order_by(Document.id)
     ).all()
-    reviewed = {document_id for document_id, _, _, review in documents if review}
+    exclusions: dict[int, ReviewExclusions] = defaultdict(ReviewExclusions)
+    for row in db.scalars(select(ReviewFact).where(ReviewFact.document_id.in_(eligible))):
+        exclusions[row.document_id].add(row.field, row.data)
     facts: dict[int, list[Source]] = defaultdict(list)
-    if reviewed:
+    if exclusions:
+        # 包含旧证据框。更正可移动原文定位，旧框和重复旧表述仍不得回到正文。
+        for row in db.scalars(
+            select(FormalEvidence).where(FormalEvidence.document_id.in_(eligible))
+        ):
+            exclusions[row.document_id].add(row.field, row.data)
         for row in db.scalars(
             formal_evidence_query(context)
-            .where(
-                FormalEvidence.document_id.in_(eligible), FormalEvidence.document_id.in_(reviewed)
-            )
+            .where(FormalEvidence.document_id.in_(eligible))
             .order_by(FormalEvidence.id)
         ):
             if source := formal_source(row):
                 facts[row.document_id].append(source)
     result = []
-    for document_id, filename, pages, review in documents:
-        if review:
-            # 复核文档由正式出口统一提供，原扫描和疑难字段不作为问答正文。
-            for group in groups(facts[document_id]):
-                result.append(Material(document_id, filename, group))
-        else:
-            result.extend(
-                recognized_material(
-                    document_id, filename, (RecognitionPage.model_validate(page) for page in pages)
-                )
+    for document_id, filename, pages in documents:
+        for group in groups(facts[document_id]):
+            result.append(Material(document_id, filename, group))
+        result.extend(
+            recognized_material(
+                document_id,
+                filename,
+                (RecognitionPage.model_validate(page) for page in pages),
+                exclusions.get(document_id),
             )
+        )
     return result
 
 
@@ -187,6 +231,7 @@ def cached_digests(db: Session, items: dict[str, Material], dimensions: int) -> 
 
 def store_vectors(db: Session, items: Iterable[tuple[str, Material, list[float]]]) -> None:
     postgres = db.get_bind().dialect.name == "postgresql"
+    vector_type = Vector(vector_schema(db.connection())) if postgres else None
     insert = pg_insert(Embedding) if postgres else sqlite_insert(Embedding)
     rows = []
     for digest, item, vector in items:
@@ -196,7 +241,7 @@ def store_vectors(db: Session, items: Iterable[tuple[str, Material, list[float]]
                 "document_id": item.document_id,
                 "digest": digest,
                 "dimensions": len(vector),
-                "vector": cast(literal(serialized), Vector()) if postgres else serialized,
+                "vector": cast(literal(serialized), vector_type) if vector_type else serialized,
             }
         )
     if rows:
@@ -223,10 +268,11 @@ def rank(
         .where(Embedding.digest.in_(items), Embedding.dimensions == len(query))
     )
     if db.get_bind().dialect.name == "postgresql":
+        schema = vector_schema(db.connection())
         # 固定排序的输入集合，避免向量算子从不合格资料计算距离或提前截断。
         eligible = vectors.cte("authorized_material").prefix_with("MATERIALIZED")
-        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector())
-        distance = eligible.c.vector.op("<=>")(vector)
+        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(schema))
+        distance = eligible.c.vector.op(f"OPERATOR({quoted_schema(schema)}.<=>)")(vector)
         keys = db.scalars(
             select(eligible.c.digest).order_by(distance, eligible.c.digest).limit(RESULT_LIMIT)
         )

@@ -20,6 +20,10 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
     engine: Engine = request.getfixturevalue("history_db")
     with engine.begin() as db:
         migrate(db, "0010")
+        if db.dialect.name == "postgresql":
+            # DBA 可预先安装扩展，旧应用 schema 的默认搜索路径仍只包含自身。
+            db.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+            assert db.scalar(sa.text("SELECT to_regtype('vector')")) is None
         seed_document(db)
         seed_scan(db, SCAN_TABLES)
         originals = db.execute(sa.text("SELECT * FROM kb_document")).all()
@@ -29,7 +33,15 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
         assert db.execute(sa.text("SELECT * FROM kb_document")).all() == originals
         assert scan_rows(db) == review
         if db.dialect.name == "postgresql":
-            assert db.scalar(sa.text("SELECT '[1,0]'::vector <=> '[1,0]'::vector")) == 0
+            assert db.scalar(sa.text("SELECT to_regtype('vector')")) is None
+            assert (
+                db.scalar(
+                    sa.text(
+                        "SELECT '[1,0]'::public.vector OPERATOR(public.<=>) '[1,0]'::public.vector"
+                    )
+                )
+                == 0
+            )
         history = sa.Table("kb_qa_question", sa.MetaData(), autoload_with=db)
         db.execute(
             history.insert().values(

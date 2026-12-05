@@ -185,7 +185,8 @@ def test_postgres_downgrade_refuses_snapshot_older_than_committed_scan_history(
     if engine.dialect.name != "postgresql":
         pytest.skip("需 PostgreSQL 的可重复读旧快照")
     with engine.begin() as db:
-        migrate(db, "head")
+        # 固定扫描分支行为，避免下游迁移自己的隔离检查掩盖这一条断言。
+        migrate(db, "0010")
         seed_document(db)
 
     with (
@@ -199,5 +200,5 @@ def test_postgres_downgrade_refuses_snapshot_older_than_committed_scan_history(
         migrate(stale, "0008", downgrade=True)
 
     with engine.begin() as db:
-        assert revisions(db) == {"0011"}
+        assert revisions(db) == {"0010"}
         assert scan_rows(db)[JOB][0]["pages"] == [{"page_no": 1}]

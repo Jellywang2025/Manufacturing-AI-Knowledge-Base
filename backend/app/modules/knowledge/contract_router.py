@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.db import Database
+from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document, Status
 from app.modules.knowledge.permissions import (
@@ -29,8 +30,10 @@ from app.modules.knowledge.review_extraction import normalized, page_lines, qual
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.router import no_store
+from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.mapping_validation import CONTRACT_PATHS
 from app.modules.ontology.router_mapping import READ as MAPPING_READ
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
@@ -44,7 +47,8 @@ CUSTOMER_LABEL = re.compile(
     r"^(?:甲方(?:\s*\(\s*(?:买方|采购方|采购人)\s*\))?|买方|采购方|采购人|客户名称)"
     r"\s*:\s*(?P<value>.*)$"
 )
-CLEAR_NUMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]{0,79}")
+CLEAR_NUMBER = re.compile(r"[^\W_][\w./\-]{0,119}")
+PLACEHOLDER_NUMBERS = {"无", "空", "未知", "待定", "待核", "暂无", "同上", "不明", "未填"}
 RECORD_ID = re.compile(r"(?P<key>[A-Za-z0-9_-]{1,640})\.[0-9a-f]{64}")
 
 
@@ -114,16 +118,28 @@ def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, 
 def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[ContractRecord]:
     records: list[tuple[str, int, str, str]] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
+    enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
+    contract_types = classifications(CONTRACT_PATHS, draft.path_values)
     for binding in main_bindings(draft, "contracts", {"contract_no", "customer_no"}):
         fields = tuple(dict.fromkeys(binding.fields[field] for field in sorted(binding.fields)))
         number_column = binding.fields["contract_no"]
         customer_index = fields.index(binding.fields["customer_no"])
+        type_column = binding.fields.get("contract_type")
+        type_index = fields.index(type_column) if type_column else None
+        default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
         for batch, source_no, *values in warehouse.matching_rows(
             binding.source, fields, number_column, [number]
         ):
             assert isinstance(batch, int) and isinstance(source_no, str)
+            path = (
+                contract_types.get(text_value(values[type_index]))
+                if type_index is not None
+                else default
+            )
+            if path not in enabled or (binding.declared_path and path != binding.declared_path):
+                continue
             key = (binding.source.table_name, batch, source_no, *values)
             seen_in_binding[key] += 1
             occurrence = seen_in_binding[key]
@@ -150,7 +166,11 @@ def original_contract(pages: Sequence[dict]) -> tuple[str, str] | None:
             buyer = CUSTOMER_LABEL.fullmatch(line.text)
             if number:
                 value = number["value"].strip()
-                if quality_issue(line.sources) or not CLEAR_NUMBER.fullmatch(value):
+                if (
+                    quality_issue(line.sources)
+                    or not CLEAR_NUMBER.fullmatch(value)
+                    or value in PLACEHOLDER_NUMBERS
+                ):
                     return None
                 numbers.add(value)
             if buyer:
@@ -200,6 +220,8 @@ def get_link(
     workspace = context.selected_workspace()
     version = active_mapping(db, workspace)
     record_id = None
+    original = None
+    selected = None
     if version is not None and document.version and document.status == Status.ACTIVE:
         draft = Draft.model_validate(version.draft)
         selected = db.get(ContractLink, document_id)
@@ -212,6 +234,7 @@ def get_link(
                 ):
                     record_id = selected.record_id
             elif job and job.status == "READY" and (found := original_contract(job.pages)):
+                original = found
                 record_id = automatic(contract_records(warehouse, draft, found[0]), found[1])
     require_contract_access(db, context, document_permission=READ)
     final = service.readable_document(db, context, document_id)
@@ -219,6 +242,20 @@ def get_link(
         return link_view(None)
     if version is not None:
         verify_mapping(db, workspace, version.id)
+    if record_id is not None:
+        latest = db.get(ContractLink, document_id, populate_existing=True)
+        if selected is not None:
+            if latest is None or latest.record_id != record_id:
+                return link_view(None)
+        else:
+            job = db.get(RecognitionJob, document_id, populate_existing=True)
+            if (
+                latest
+                or not job
+                or job.status != "READY"
+                or original_contract(job.pages) != original
+            ):
+                return link_view(None)
     return link_view(record_id)
 
 
@@ -275,7 +312,7 @@ def list_contracts(
     if not records:
         return []
     eligible = readable_documents(context).where(formal_document_condition()).subquery()
-    documents: dict[str, list[tuple[int, str, bool]]] = defaultdict(list)
+    documents: dict[str, list[tuple[int, str, tuple[str, str] | None]]] = defaultdict(list)
     keys = {record.id for record in records}
     for document_id, filename, saved, status, pages in db.execute(
         select(
@@ -289,18 +326,19 @@ def list_contracts(
         .outerjoin(RecognitionJob, RecognitionJob.document_id == eligible.c.id)
         .order_by(eligible.c.id)
     ):
+        found = None
         match = saved
         if saved is None and status == "READY" and len(records) == 1:
             found = original_contract(pages)
             if found is not None and found[0] == number:
                 match = automatic(records, found[1])
         if match in keys:
-            documents[match].append((document_id, filename, saved is not None))
+            documents[match].append((document_id, filename, found))
     require_contract_access(db, context)
     verify_mapping(db, workspace, version.id)
     current = {
-        document_id: (saved, status)
-        for document_id, saved, status in db.execute(
+        document_id: (saved, status, pages)
+        for document_id, saved, status, pages in db.execute(
             readable_documents(context)
             .outerjoin(ContractLink, ContractLink.document_id == Document.id)
             .outerjoin(RecognitionJob, RecognitionJob.document_id == Document.id)
@@ -308,9 +346,30 @@ def list_contracts(
                 formal_document_condition(),
                 Document.id.in_({doc_id for group in documents.values() for doc_id, _, _ in group}),
             )
-            .with_only_columns(Document.id, ContractLink.record_id, RecognitionJob.status)
+            .with_only_columns(
+                Document.id, ContractLink.record_id, RecognitionJob.status, RecognitionJob.pages
+            )
         )
     }
+    links: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for key, entries in documents.items():
+        for doc_id, filename, origin in entries:
+            if doc_id not in current:
+                continue
+            saved, status, pages = current[doc_id]
+            valid = (
+                saved == key
+                if origin is None
+                else saved is None and status == "READY" and original_contract(pages) == origin
+            )
+            if valid:
+                links[key].append(
+                    {
+                        "id": doc_id,
+                        "filename": filename,
+                        "preview_url": f"/api/v1/knowledge/documents/{doc_id}/preview?page=1",
+                    }
+                )
     return [
         {
             "id": record.id,
@@ -318,20 +377,7 @@ def list_contracts(
             "customer_name": record.customer_name,
             "source_batch_id": record.source_batch_id,
             "source_record_no": record.source_record_no,
-            "documents": [
-                {
-                    "id": doc_id,
-                    "filename": filename,
-                    "preview_url": f"/api/v1/knowledge/documents/{doc_id}/preview?page=1",
-                }
-                for doc_id, filename, manual in documents[record.id]
-                if doc_id in current
-                and (
-                    current[doc_id][0] == record.id
-                    if manual
-                    else current[doc_id] == (None, "READY")
-                )
-            ],
+            "documents": links[record.id],
         }
         for record in records
     ]

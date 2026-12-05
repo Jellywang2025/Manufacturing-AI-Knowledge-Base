@@ -2,12 +2,22 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from uuid import uuid4
 
 import httpx
 import knowledge_qa_support as support
 import pytest
+import test_knowledge_qa_contract as qa_contract
 from fastapi import FastAPI
 from knowledge_qa_support import ModelTraffic, ask, citation_url, question_url, recognized
+from pydantic import SecretStr
+from test_contract_link_transfer_contract import (
+    CUSTOMER,
+    contract_pdf,
+    contract_records,
+    linked_document,
+)
+from test_document_review_contract import COVER, STAMPED, ReviewCase, recognize
 from test_fde_checklist_contract import ATTACHMENTS, CHECKLISTS, ITEMS, get_json
 from test_knowledge_library_contract import (
     ORIGINAL,
@@ -17,12 +27,14 @@ from test_knowledge_library_contract import (
     library_users,
     user_access,
 )
-from test_system_contract import assert_status
+from test_system_contract import assert_status, serialized
 
 from app.modules.knowledge.models import Document, Status
+from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
 
 qa_library = support.qa_library
 model_traffic = support.model_traffic
+qa_review_case = qa_contract.qa_review_case
 
 
 def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
@@ -44,6 +56,19 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
     model_traffic.answer = "QAOPEN1 和 QAOPEN2 都存在。"
     first = ask(client, reader.auth, users.space_id, question)
     assert len(first["citations"]) == 2
+    app = client.app
+    assert isinstance(app, FastAPI)
+    gateway = app.state.model_gateway
+    key = uuid4().hex
+    default = gateway.default.model_copy(update={"api_key": SecretStr(key)})
+    with monkeypatch.context() as upstream:
+        upstream.setattr(gateway, "default", default)
+        upstream.setattr(model_traffic, "answer", f"上游故障回显 {key}")
+        echoed = client.post(
+            f"{SPACES}/{users.space_id}/questions", headers=reader.auth, json={"question": question}
+        )
+        assert_status(echoed, 503)
+        assert key not in echoed.text
     ready, resume = Event(), Event()
     respond = model_traffic.respond
 
@@ -89,13 +114,54 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
         204,
     )
     assert_status(client.get(question_url(users.space_id, first), headers=reader.auth), 200)
-    app = client.app
-    assert isinstance(app, FastAPI)
     with app.state.session_factory.begin() as db:
         db.get_one(Document, document).status = Status.UNKNOWN
     assert_status(client.get(document_url(document, "preview"), headers=reader.auth), 200)
     assert_status(client.get(question_url(users.space_id, first), headers=reader.auth), 404)
     assert client.get(history, headers=reader.auth).json() == []
+
+
+def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_values(
+    qa_review_case: ReviewCase, model_traffic: ModelTraffic
+) -> None:
+    case = qa_review_case
+    recognize(case)
+    answer = ask(case.client, case.reader.auth, case.space_id, "原件封面与交接条款写了什么？")
+    assert any(
+        source["page_no"] == 1 and COVER in source["excerpt"] for source in answer["citations"]
+    )
+    assert COVER in model_traffic.prompts[-1]
+    assert STAMPED not in model_traffic.prompts[-1]
+    assert STAMPED not in serialized(answer)
+    assert any(source["evidence_id"] is not None for source in answer["citations"])
+
+
+def test_contract_record_outside_enabled_mapping_path_is_unavailable(
+    qa_library: Library, model_traffic: ModelTraffic
+) -> None:
+    users = library_users(qa_library)
+    client, admin = users.client, users.admin
+    draft = landed_mapping(client, admin, merged=False)
+    land_sheet(
+        client,
+        admin,
+        "contracts",
+        ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount"],
+        [("HT-INACTIVE", "C-01", "framework", "2026-05-01", 700)],
+    )
+    activate(client, admin, draft)
+    document = support.upload_original(
+        client,
+        admin,
+        users.space_id,
+        "明确客户的合同.pdf",
+        contract_pdf("HT-INACTIVE", CUSTOMER),
+        scope_type="USER",
+        user_grants=[{"user_id": users.admin_id, "access": "READ"}],
+    )
+    recognized(client, admin, document)
+    assert contract_records(client, admin, "HT-INACTIVE") == []
+    assert linked_document(client, admin, document)["status"] == "NEEDS_REVIEW"
 
 
 def test_ac06_transfer_retry_after_storage_failure_only_publishes_one_document(

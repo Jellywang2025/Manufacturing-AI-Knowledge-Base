@@ -182,7 +182,12 @@ class ModelGateway:
         )
         try:
             answer = response["choices"][0]["message"]["content"]
-            if not isinstance(answer, str) or not answer.strip() or len(answer) > 8000:
+            if (
+                not isinstance(answer, str)
+                or not answer.strip()
+                or len(answer) > 8000
+                or contains_model_key(answer, config.api_key.get_secret_value())
+            ):
                 raise ValueError()
             return answer.strip()
         except (KeyError, IndexError, TypeError, ValueError):

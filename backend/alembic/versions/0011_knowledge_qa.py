@@ -3,7 +3,7 @@
 import sqlalchemy as sa
 
 from alembic import op
-from app.modules.knowledge.qa_models import Vector
+from app.infra.pgvector import Vector, vector_schema
 
 revision = "0011"
 down_revision = "0010"
@@ -12,14 +12,16 @@ depends_on = None
 
 
 def upgrade() -> None:
+    schema = None
     if op.get_context().dialect.name == "postgresql":
-        op.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        op.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+        schema = vector_schema(op.get_bind())
     op.create_table(
         "kb_qa_embedding",
         sa.Column("document_id", sa.Integer(), sa.ForeignKey("kb_document.id"), primary_key=True),
         sa.Column("digest", sa.String(64), primary_key=True),
         sa.Column("dimensions", sa.Integer(), nullable=False),
-        sa.Column("vector", Vector().with_variant(sa.Text(), "sqlite"), nullable=False),
+        sa.Column("vector", Vector(schema).with_variant(sa.Text(), "sqlite"), nullable=False),
     )
     op.create_table(
         "kb_qa_question",
