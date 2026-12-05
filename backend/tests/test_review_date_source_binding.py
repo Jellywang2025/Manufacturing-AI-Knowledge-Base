@@ -980,9 +980,10 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
         "bbox": [0.13, 0.44, 0.32, 0.47] if tail else value["bbox"],
         "text": transcript,
     }
+    before = formal(case)
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
     assert_status(decide(case, [change]), 422)
-    assert "delivery_date" not in formal(case)
+    assert formal(case) == before
 
 
 @pytest.mark.parametrize("condition_left, status", [(0.05, 204), (0.48, 422)])
