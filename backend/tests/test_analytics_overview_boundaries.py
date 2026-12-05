@@ -2,10 +2,12 @@ import json
 
 import duckdb
 import pytest
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
-from app.modules.system.models import DataScope
+from app.modules.system.models import AuditLog, DataScope
 from tests.test_analytics_overview_contract import (
     LETTER,
     OVERVIEW,
@@ -312,3 +314,47 @@ def test_disabled_contract_paths_and_uncertain_receipts_stay_out_of_totals(case:
     receivables = {row["contract_no"]: row for row in data["receivables"]}
     assert receivables["HT-BAD-AMOUNT"]["missing_items"] == ["amount_conflict"]
     assert receivables["HT-BAD-RECEIPT"]["missing_items"] == ["payment_amount"]
+
+
+def test_commit_response_loss_preserves_the_committed_attachment(
+    case: Case,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commit = Session.commit
+
+    def lose_receipt(db: Session) -> None:
+        is_supplement = any(
+            isinstance(row, AuditLog) and row.action == "analytics.settlement.supplement"
+            for row in db.new
+        )
+        commit(db)
+        if is_supplement:
+            raise OperationalError(None, None, ConnectionError("测试提交回执丢失"))
+
+    monkeypatch.setattr(Session, "commit", lose_receipt)
+    target = supplement_path(record(case, "HT-77"))
+    content = b"%PDF-1.4\n% Test document\n%%EOF"
+    checked(
+        case.client.post(
+            target,
+            headers=case.editor.auth,
+            data={
+                "basis": json.dumps(
+                    {
+                        "base_version": 0,
+                        "due_date": case.day(-2),
+                        "explanation": "已核对余款截止日。",
+                    }
+                )
+            },
+            files=[("attachments", ("结算单.pdf", content, "application/pdf"))],
+        ),
+        204,
+    )
+    (saved,) = read_list(case.client, case.editor.auth, f"{target}/history")
+    (attachment,) = saved["attachments"]
+    downloaded = case.client.get(
+        f"{target}/attachments/{attachment['id']}", headers=case.editor.auth
+    )
+    checked(downloaded, 200)
+    assert downloaded.content == content

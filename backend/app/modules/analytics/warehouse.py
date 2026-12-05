@@ -231,7 +231,9 @@ class AnalyticsWarehouse:
                         if value
                         else contract.declared_path or default_path
                     )
-                    candidates.setdefault(text_value(number), []).append(kind)
+                    candidates.setdefault(text_value(number), []).append(
+                        kind if contract.declared_path in (None, kind) else None
+                    )
         return {key for key, kinds in candidates.items() if len(kinds) == 1 and kinds[0] in enabled}
 
     def detail_rows(

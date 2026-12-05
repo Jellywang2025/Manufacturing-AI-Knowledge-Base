@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import HTTPException, UploadFile
 from minio.error import S3Error
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
@@ -142,6 +143,7 @@ def save_revision(
         for name in ("due_date", "trigger_date", "payment_node", "confirmed_amount")
     }
     uploaded: list[str] = []
+    committed_identity = None
     try:
         for entry in files:
             key = f"analytics-settlement/{uuid4().hex}"
@@ -174,9 +176,27 @@ def save_revision(
         db.add(saved)
         db.flush()
         audit(db, actor.id, workspace, "analytics.settlement.supplement", saved.id)
+        committed_identity = (saved.id, saved.version, saved.created_at)
         db.commit()
     except Exception as error:
         db.rollback()
+        if committed_identity is not None:
+            revision_id, expected_version, created_at = committed_identity
+            try:
+                persisted = db.scalar(
+                    select(SettlementRevision.id).where(
+                        SettlementRevision.id == revision_id,
+                        SettlementRevision.workspace_id == workspace,
+                        SettlementRevision.record_key == record_key,
+                        SettlementRevision.version == expected_version,
+                        SettlementRevision.created_at == created_at,
+                    )
+                )
+            except SQLAlchemyError:
+                # 回执未知时保留附件，避免误删可能已提交的结算凭证。
+                raise HTTPException(503, "暂时无法确认保存结果，请查看补录历史") from None
+            if persisted is not None:
+                return
         for key in uploaded:
             try:
                 storage.delete(NAMESPACE, workspace, key)
@@ -184,4 +204,6 @@ def save_revision(
                 getLogger(__name__).warning("清理未生效的结算依据附件失败")
         if isinstance(error, STORAGE_ERRORS):
             raise HTTPException(503, "附件暂时无法保存，请稍后重试") from None
+        if isinstance(error, SQLAlchemyError):
+            raise HTTPException(503, "结算依据暂时无法保存，请稍后重试") from None
         raise
