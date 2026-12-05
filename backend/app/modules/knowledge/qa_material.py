@@ -47,11 +47,11 @@ OTHER_CONTRACT = re.compile(
     r"(?:19|20)\d{2}年(?:度)?(?:的)?旧合同"
 )
 THIS_CONTRACT = re.compile(r"本合同|当前合同")
-AMOUNT_CONTINUATION = re.compile(
-    r"^(?:(?:暂(?:按|以|为|计|列|定)|折合|折算(?:后)?|即(?:为)?|"
-    r"合计|计为|含税(?:为)?|不含税(?:为)?|按|约(?:为)?|为)\s*)?"
-    r"(?:人民币\s*)?[￥¥]?\s*[\d壹贰叁肆伍陆柒捌玖]"
+AMOUNT_PREFIX = re.compile(
+    r"^(?:暂(?:按|以|为|计|列|定)|折合|折算(?:后)?|即(?:为)?|"
+    r"合计|计为|含税(?:为)?|不含税(?:为)?|按|约(?:为)?|为)\s*"
 )
+AMOUNT_ACTION = re.compile(r"^(?:计列|计取|计算|结算|支付|计入)")
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
@@ -78,6 +78,15 @@ class Source(NamedTuple):
 class ReviewedRegion(NamedTuple):
     anchor: SourceAnchor
     separate_clauses: bool
+
+
+def continues_amount(text: str) -> bool:
+    value = AMOUNT_PREFIX.sub("", text, count=1).removeprefix("人民币").lstrip(" ￥¥")
+    token = NUMBER_TOKEN.match(value)
+    if token is None:
+        return False
+    remainder = value[token.end() :].strip()
+    return bool(token["unit"] or not remainder or AMOUNT_ACTION.match(remainder))
 
 
 @dataclass(frozen=True)
@@ -150,7 +159,7 @@ class ReviewExclusions:
                 following_value = False
                 for part in clauses:
                     following_value = self.refers_to_field(fact_field, part) or bool(
-                        monetary and following_value and AMOUNT_CONTINUATION.match(part)
+                        monetary and following_value and continues_amount(part)
                     )
                     if following_value:
                         related.append(part)

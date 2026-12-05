@@ -222,7 +222,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     pending = "合同总价：5000元"
     continuation = "暂按人民币5000元计列"
     other = "运输保费另付人民币5000元"
-    delivery = "设备应于2027年1月18日交货"
+    delivery = "2027年1月18日交货"
 
     def reads_a_combined_source(original: bytes, page_no: int, *, engine: str):
         original_lines = original_provider(original, page_no, engine=engine)
