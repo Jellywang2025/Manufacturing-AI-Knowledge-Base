@@ -21,6 +21,7 @@ from test_knowledge_library_contract import (
     user_access,
 )
 from test_system_contract import (
+    AUDIT_LOGS,
     JsonObject,
     ObjectId,
     assert_status,
@@ -87,6 +88,7 @@ def test_ac06_same_batch_contracts_use_effective_mapped_business_values(
             ("HT-66", "C-01", "direct", "2026-05-02", 200),
             ("HT-66", "C-01", "direct", "2026-05-02", 200),
             ("HT-00", "C-01", "direct", None, 0),
+            ("HT-02", "C-01", "direct", "2026-05-06", "0E-29"),
             ("HT-10", "C-01", "direct", "无效日期", "无有效金额"),
             ("HT-20", "C-01", "direct", "2026-05-06", "1234567890123.450000"),
         ],
@@ -122,6 +124,7 @@ def test_ac06_same_batch_contracts_use_effective_mapped_business_values(
 
     for number, signed_date, amount in (
         ("HT-00", None, "0"),
+        ("HT-02", "2026-05-06", "0E-29"),
         ("HT-10", None, None),
         ("HT-20", "2026-05-06", "1234567890123.450000"),
     ):
@@ -243,3 +246,81 @@ def test_ac06_reopen_contract_resolves_exact_current_authorized_record(qa_librar
         "record_id": current_unique["id"],
         "contract_no": "HT-01",
     }
+
+
+def test_ac06_changing_source_columns_cannot_reuse_another_rows_link(qa_library: Library) -> None:
+    client, token, workspace = qa_library
+    admin = headers(token, workspace)
+    mapping = landed_mapping(client, admin, merged=False)
+    land_sheet(
+        client,
+        admin,
+        "contracts",
+        [*CONTRACT_COLUMNS, "other_signed_date"],
+        [
+            ("HT-78", "C-01", "direct", "2026-05-02", 200, "2026-05-03"),
+            ("HT-78", "C-01", "direct", "2026-05-03", 200, "2026-05-02"),
+            ("HT-79", "C-01", "direct", "2026-05-06", 600, "2026-05-06"),
+        ],
+    )
+    activate(client, admin, mapping)
+    clerk = contract_clerk(client, admin, workspace)
+    auth = clerk.auth
+    space = create_space(client, admin, "列变更合同核对", [clerk])
+    scope = {"scope_type": "USER", "user_grants": [user_access(clerk)]}
+    document_id = upload_contract(client, auth, space, "HT-78", **scope)
+    unchanged_doc = upload_contract(client, auth, space, "HT-79", **scope)
+    path = contract_link_path(document_id)
+    old_rows = {row["signed_date"]: row for row in contract_records(client, auth, "HT-78")}
+    selected = old_rows["2026-05-02"]
+    response = client.put(path, headers=auth, json={"record_id": selected["id"]})
+    assert_status(response, 200)
+    assert linked_document(client, auth, document_id)["record_id"] == selected["id"]
+    (unchanged,) = contract_records(client, auth, "HT-79")
+    unchanged_path = contract_link_path(unchanged_doc)
+    preserved = client.put(unchanged_path, headers=auth, json={"record_id": unchanged["id"]})
+    assert_status(preserved, 200)
+
+    contract_binding = next(
+        binding for binding in mapping["bindings"] if binding["object"] == "contracts"
+    )
+    contract_binding["fields"]["signed_date"] = "other_signed_date"
+    activate(client, admin, mapping)
+    assert_pending(linked_document(client, auth, document_id))
+    assert all(not row["documents"] for row in contract_records(client, auth, "HT-78"))
+    stale = client.put(path, headers=auth, json={"record_id": selected["id"]})
+    assert_status(stale, 422)
+    assert "重新查询" in stale.json()["detail"]
+    assert_pending(linked_document(client, auth, document_id))
+    assert all(not row["documents"] for row in contract_records(client, auth, "HT-78"))
+
+    current = {row["signed_date"]: row for row in contract_records(client, auth, "HT-78")}
+    assert {row["id"] for row in old_rows.values()}.isdisjoint(
+        row["id"] for row in current.values()
+    )
+    current_id = current["2026-05-03"]["id"]
+    expected = {"status": "LINKED", "record_id": current_id, "contract_no": "HT-78"}
+    for _ in range(2):
+        response = client.put(path, headers=auth, json={"record_id": current_id})
+        assert_status(response, 200)
+        assert response.json() == expected
+        assert linked_document(client, auth, document_id) == expected
+    # 重新发布同一份列映射时，已经核对的这条和一直无冲突的旧关联仍可重开。
+    activate(client, admin, mapping)
+    assert linked_document(client, auth, document_id) == expected
+    linked = {row["signed_date"]: row for row in contract_records(client, auth, "HT-78")}
+    assert linked["2026-05-03"]["id"] == current_id
+    assert [item["id"] for item in linked["2026-05-03"]["documents"]] == [document_id]
+    assert not linked["2026-05-02"]["documents"]
+    assert linked_document(client, auth, unchanged_doc) == preserved.json()
+    (same_row,) = contract_records(client, auth, "HT-79")
+    assert same_row["id"] == unchanged["id"]
+    assert [item["id"] for item in same_row["documents"]] == [unchanged_doc]
+    audit = client.get(AUDIT_LOGS, headers=admin)
+    assert_status(audit, 200)
+    confirmations = [
+        entry
+        for entry in audit.json()
+        if entry["action"] == "knowledge.contract.confirm" and entry["resource_id"] == document_id
+    ]
+    assert len(confirmations) == 2

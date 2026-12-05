@@ -136,7 +136,13 @@ class Warehouse:
             yield from page
 
     def matching_rows(
-        self, source: SourceRef, columns: Sequence[str], field: str, values: list[str]
+        self,
+        source: SourceRef,
+        columns: Sequence[str],
+        field: str,
+        values: list[str],
+        *,
+        include_row_witness: bool = False,
     ) -> Iterator[tuple[object, ...]]:
         """按映射字段和登记批次读取匹配行，并保留业务记录的来源。"""
         table = self.tables.get(source.table_name)
@@ -151,8 +157,17 @@ class Warehouse:
                 return
             batch_ids = [batch.id]
         projection = ", ".join(_quote(column) for column in columns)
+        witness = ""
+        if include_row_witness:
+            # 行标识只在同一次落仓快照的多个投影之间作比较。
+            if any(column.casefold() == "rowid" for column in table.columns):
+                raw_fields = ", ".join(_quote(column) for column in table.columns)
+                witness = f"sha256(to_json(list_value({raw_fields}))), "
+            else:
+                witness = "rowid, "
         cursor = self.raw.execute(
-            f"SELECT ingest_batch_id, raw_doc_no, {projection} FROM main.{_quote(source.table_name)} "
+            f"SELECT ingest_batch_id, raw_doc_no, {witness}{projection} "
+            f"FROM main.{_quote(source.table_name)} "
             f"WHERE ingest_batch_id IN (SELECT unnest(?)) AND trim({_quote(field)}) IN (SELECT unnest(?)) "
             f"ORDER BY ingest_batch_id, raw_doc_no, {projection}",
             [batch_ids, values],

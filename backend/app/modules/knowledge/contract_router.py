@@ -4,6 +4,7 @@ from binascii import Error
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from json import dumps
 from typing import Annotated
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.db import Database
-from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
+from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document, Status
 from app.modules.knowledge.permissions import (
@@ -31,6 +32,7 @@ from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.router import no_store
 from app.modules.ontology.mapping_allocations import classifications
+from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
@@ -74,6 +76,20 @@ class ContractRecord:
             self.signed_date,
             self.contract_amount,
         )
+
+
+@dataclass(frozen=True)
+class ProjectedContract:
+    digest: str
+    key: tuple[object, ...]
+    table: str
+    batch: int
+    source_no: str
+    row_witness: int | str
+    columns: tuple[str, ...]
+    customer_code: str
+    signed_date: str
+    amount: str
 
 
 def require_contract_access(
@@ -126,13 +142,28 @@ def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, 
     }
 
 
-def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[ContractRecord]:
-    records: list[tuple[str, int, str, str, str | None, str | None]] = []
+def displayed_amount(value: str) -> str | None:
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        return None
+    # 台账只显示原值，金额汇总的数值尺度限制不适用。
+    return value if number.is_finite() else None
+
+
+def contract_projections(draft: Draft) -> list[tuple[Binding, tuple[str, ...]]]:
+    return [
+        (binding, tuple(dict.fromkeys(binding.fields[field] for field in sorted(binding.fields))))
+        for binding in main_bindings(draft, "contracts", {"contract_no", "customer_no"})
+    ]
+
+
+def projected_contracts(warehouse: Warehouse, draft: Draft, number: str) -> list[ProjectedContract]:
+    records: list[ProjectedContract] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
     enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
     contract_types = classifications(CONTRACT_PATHS, draft.path_values)
-    for binding in main_bindings(draft, "contracts", {"contract_no", "customer_no"}):
-        fields = tuple(dict.fromkeys(binding.fields[field] for field in sorted(binding.fields)))
+    for binding, fields in contract_projections(draft):
         number_column = binding.fields["contract_no"]
         customer_index = fields.index(binding.fields["customer_no"])
         type_column = binding.fields.get("contract_type")
@@ -144,10 +175,11 @@ def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[Co
         default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
-        for batch, source_no, *values in warehouse.matching_rows(
-            binding.source, fields, number_column, [number]
+        for batch, source_no, row_witness, *values in warehouse.matching_rows(
+            binding.source, fields, number_column, [number], include_row_witness=True
         ):
             assert isinstance(batch, int) and isinstance(source_no, str)
+            assert isinstance(row_witness, (int, str))
             path = (
                 contract_types.get(text_value(values[type_index]))
                 if type_index is not None
@@ -163,33 +195,91 @@ def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[Co
             counts[key] = occurrence
             digest = sha256(dumps([warehouse.workspace_id, key, occurrence]).encode()).hexdigest()
             code = str(values[customer_index] or "").strip()
-            # 日期和金额仅用于展示、核对，保留源值及原有记录标识。
-            signed = text_value(values[date_index]) if date_index is not None else ""
-            amount = text_value(values[amount_index]) if amount_index is not None else ""
             records.append(
-                (
-                    digest,
-                    batch,
-                    source_no,
-                    code,
-                    signed if date_value(signed) is not None else None,
-                    amount if decimal_value(amount) is not None else None,
+                ProjectedContract(
+                    digest=digest,
+                    key=key,
+                    table=binding.source.table_name,
+                    batch=batch,
+                    source_no=source_no,
+                    row_witness=row_witness,
+                    columns=fields,
+                    customer_code=code,
+                    signed_date=text_value(values[date_index]) if date_index is not None else "",
+                    amount=text_value(values[amount_index]) if amount_index is not None else "",
                 )
             )
-    customer_names = customers(warehouse, draft, {code for _, _, _, code, _, _ in records if code})
-    encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
-    return [
-        ContractRecord(
-            f"{encoded}.{digest}",
-            number,
-            customer_names.get(code),
-            batch,
-            source_no,
-            signed,
-            amount,
+    return records
+
+
+def conflicting_digests(
+    db: Session,
+    warehouse: Warehouse,
+    version: MappingVersion,
+    number: str,
+    current: list[ProjectedContract],
+) -> set[str]:
+    by_digest = {row.digest: row for row in current}
+    layouts = {(row.table, row.columns) for row in current}
+    conflicts: set[str] = set()
+    history = db.scalars(
+        select(MappingVersion.draft).where(
+            MappingVersion.workspace_id == warehouse.workspace_id,
+            MappingVersion.id < version.id,
         )
-        for digest, batch, source_no, code, signed, amount in records
-    ]
+    )
+    for snapshot in history:
+        prior = Draft.model_validate(snapshot)
+        # 旧算法包含来源表及有序值。只有等宽的换列投影可能把旧标识指向另一行。
+        if not any(
+            binding.source.table_name == table and len(fields) == len(columns) and fields != columns
+            for binding, fields in contract_projections(prior)
+            for table, columns in layouts
+        ):
+            continue
+        previous = projected_contracts(warehouse, prior, number)
+        repetitions = Counter(row.key for row in previous)
+        for row in previous:
+            active = by_digest.get(row.digest)
+            if active is not None and (
+                row.row_witness != active.row_witness or repetitions[row.key] > 1
+            ):
+                conflicts.add(row.digest)
+    return conflicts
+
+
+def contract_records(
+    db: Session, warehouse: Warehouse, version: MappingVersion, number: str
+) -> list[ContractRecord]:
+    draft = Draft.model_validate(version.draft)
+    rows = projected_contracts(warehouse, draft, number)
+    if not rows:
+        return []
+    conflicts = conflicting_digests(db, warehouse, version, number, rows)
+    customer_names = customers(
+        warehouse, draft, {row.customer_code for row in rows if row.customer_code}
+    )
+    encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
+    records = []
+    for row in rows:
+        digest = row.digest
+        if digest in conflicts:
+            # 仅冲突记录使用换列后的标识。重复发布同一投影仍解析到同一行。
+            digest = sha256(
+                dumps(["contract-projection", digest, row.columns]).encode()
+            ).hexdigest()
+        records.append(
+            ContractRecord(
+                f"{encoded}.{digest}",
+                number,
+                customer_names.get(row.customer_code),
+                row.batch,
+                row.source_no,
+                row.signed_date if date_value(row.signed_date) is not None else None,
+                displayed_amount(row.amount),
+            )
+        )
+    return records
 
 
 def original_contract(pages: Sequence[dict]) -> tuple[str, str] | None:
@@ -266,16 +356,15 @@ def get_link(
     original = None
     selected = None
     if version is not None and document.version and document.status == Status.ACTIVE:
-        draft = Draft.model_validate(version.draft)
         selected = db.get(ContractLink, document_id)
         job = db.get(RecognitionJob, document_id)
         with ruling_warehouse(request, db, workspace) as warehouse:
             if selected is not None and (number := link_number(selected.record_id)):
-                records = contract_records(warehouse, draft, number)
+                records = contract_records(db, warehouse, version, number)
                 record = reviewable(records).get(selected.record_id)
             elif job and job.status == "READY" and (found := original_contract(job.pages)):
                 original = found
-                record = automatic(contract_records(warehouse, draft, found[0]), found[1])
+                record = automatic(contract_records(db, warehouse, version, found[0]), found[1])
     require_contract_access(db, context, document_permission=READ)
     final = service.readable_document(db, context, document_id)
     if not final.version or final.status != Status.ACTIVE:
@@ -306,6 +395,7 @@ def set_link(
     require_contract_access(db, context, document_permission=MANAGE)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
+    # 映射发布使用同一把锁。读取生效版本、核对当前标识和写入在锁内完成。
     db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update())
     service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
     document = service.editable_document(db, context, document_id, lock=True)
@@ -314,12 +404,11 @@ def set_link(
     selected = None
     if version is not None and number and document.version and document.status == Status.ACTIVE:
         with ruling_warehouse(request, db, workspace) as warehouse:
-            draft = Draft.model_validate(version.draft)
-            records = contract_records(warehouse, draft, number)
+            records = contract_records(db, warehouse, version, number)
             selected = reviewable(records).get(form.record_id)
     if selected is None:
         raise HTTPException(
-            422, "请选择本企业生效台账中可核对区分的合同记录", headers=service.NO_STORE
+            422, "请重新查询本企业生效台账，并选择可核对区分的合同记录", headers=service.NO_STORE
         )
     require_contract_access(db, context, document_permission=MANAGE)
     service.readable_document(db, context, document_id)
@@ -347,9 +436,8 @@ def list_contracts(
     version = active_mapping(db, workspace)
     if version is None or not (number := contract_no.strip()):
         return []
-    draft = Draft.model_validate(version.draft)
     with ruling_warehouse(request, db, workspace) as warehouse:
-        records = contract_records(warehouse, draft, number)
+        records = contract_records(db, warehouse, version, number)
     if not records:
         return []
     eligible = readable_documents(context).where(formal_document_condition()).subquery()
