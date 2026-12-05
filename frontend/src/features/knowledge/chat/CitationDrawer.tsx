@@ -11,7 +11,7 @@ export function Correction({ citation }: { citation: Citation }) {
   if (!citation.corrected) return null;
   const current = citation.replacement;
   return <span className="knowledge-correction tabular">
-    {current ? `已更正 · 当前值 ${current.excerpt || current.value}` : '已更正 · 当前依据暂不可用'}
+    {current ? `已更正 · ${current.excerpt || `当前值 ${current.value}`}` : '已更正 · 当前依据暂不可用'}
   </span>;
 }
 
