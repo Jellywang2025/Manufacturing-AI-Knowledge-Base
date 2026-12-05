@@ -103,6 +103,10 @@ DATE_CONDITION_START = re.compile(
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
 )
+MISSING_ARRIVAL_DATE = re.compile(
+    r"(?:已|实际)(?:于|在)(?=\s*(?:实际)?(?:到货|送达))"
+    rf"|(?:{DATE_ORIGIN_LABELS['actual_arrival_date']})(?:[:=为是])?\s*$"
+)
 
 
 class DateSourceNeeded(Exception):
@@ -659,7 +663,7 @@ def date_sentences(
     for gap in DATE_COLUMN_GAP.finditer(text):
         # 下一个明确标签可能含 OCR 插入的空格。其起点才是列界，标签前的留白属于前一列。
         if DATE_COLUMN_LABEL.match(re.sub(r"\s+", "", text[gap.end() :])) and not (
-            DATE_LABEL_MODIFIER.search(text[: gap.start()])
+            DATE_LABEL_MODIFIER.search(re.sub(r"\s+", "", text[: gap.start()]))
         ):
             boundaries.add((gap.end(), gap.end()))
     spans = []
@@ -815,7 +819,9 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             text = clause[0]
             target_field = field
             if arrival:
-                if not date_in_field(field, text, [value_line]):
+                if not (
+                    date_in_field(field, text, [value_line]) or MISSING_ARRIVAL_DATE.search(text)
+                ):
                     continue
                 # 复用交货前提的相邻行几何判断，只用占位句检测关系。
                 text = "乙方应于2000年1月2日交货。"
@@ -947,15 +953,25 @@ def has_other_date_origin(field: str, selection: SourceAnchor, page: Recognition
     x1, y1, x2, y2 = selection.bbox
     other_labels = "|".join(label for name, label in DATE_ORIGIN_LABELS.items() if name != field)
     other_label = re.compile(rf"(?:{other_labels}|{PROVISIONAL_DATE_LABEL})(?:[:=为是])?$")
+    for candidate in page_lines(page):
+        commercial = commercial_fact(candidate)
+        if not commercial or not numeric_field(commercial.field):
+            continue
+        sources = candidate.sources
+        if len(sources) == 1:
+            value_left = inline_value_left(commercial.field, sources[0])
+        elif is_value_cell(commercial.field, sources[-1]):
+            value_left = sources[-1].bbox[0]
+        else:
+            value_left = None
+        if value_left is not None and covers_field_box(selection, sources, value_left):
+            return True
     for line in page.lines:
         _, top, _, bottom = line.bbox
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
-        commercial = commercial_fact(CandidateLine(text, [line]))
-        if (
-            TITLE.fullmatch(text) or (commercial and commercial.value is not None)
-        ) and covers_field_box(selection, [line], x1, x2):
+        if TITLE.fullmatch(text) and covers_field_box(selection, [line], x1, x2):
             return True
         for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
             label = re.sub(r"\s+", "", text[start:end]).rstrip(",，")

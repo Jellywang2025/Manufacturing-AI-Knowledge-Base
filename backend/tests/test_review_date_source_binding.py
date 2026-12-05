@@ -53,12 +53,36 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
     return calls
 
 
-@pytest.mark.parametrize("wrong_origin", ["amount", "deadline", "title", "label_only"])
+@pytest.mark.parametrize(
+    "wrong_origin",
+    ["amount", "split_amount", "uncertain_amount", "deadline", "title", "label_only"],
+)
 def test_wrong_date_source_rejects_the_entire_batch(
     review_case: ReviewCase, wrong_origin: str
 ) -> None:
     case = review_case
-    recognize(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    amount_box = (
+        [0.46, 0.80, 0.70, 0.84] if wrong_origin == "split_amount" else [0.10, 0.80, 0.70, 0.84]
+    )
+    if wrong_origin in {"split_amount", "uncertain_amount"}:
+        originals = (
+            [
+                {**line("合同总金额：", 48, 640), "bbox": [0.10, 0.80, 0.45, 0.84]},
+                {**line("18万元", 260, 640), "bbox": amount_box},
+            ]
+            if wrong_origin == "split_amount"
+            else [{**line("合同总金额：18万元。", 48, 640, confidence=0.72), "bbox": amount_box}]
+        )
+
+        class OtherAmount:
+            def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+                lines = case.recognition.recognize_page(original, page_no, engine=engine)
+                return [*lines, *originals] if page_no == 2 else lines
+
+        app.state.ocr_provider = OtherAmount()
+    recognize(case, force=wrong_origin in {"split_amount", "uncertain_amount"})
     fields = review_items(case)
     date = fields["delivery_date"]
     assert_status(
@@ -82,6 +106,8 @@ def test_wrong_date_source_rejects_the_entire_batch(
     date = fields["delivery_date"]
     if wrong_origin == "amount":
         wrong = fields["contract_total"]["evidence"][0]
+    elif wrong_origin in {"split_amount", "uncertain_amount"}:
+        wrong = {"page_no": 2, "bbox": amount_box}
     elif wrong_origin == "deadline":
         wrong = fields["completion_deadline"]["evidence"][0]
     elif wrong_origin == "title":
@@ -91,9 +117,7 @@ def test_wrong_date_source_rejects_the_entire_batch(
         x1, y1, x2, y2 = original["bbox"]
         wrong = {**original, "bbox": [x1, y1, x1 + (x2 - x1) * 0.24, y2]}
 
-    if wrong_origin in {"amount", "title"}:
-        app = case.client.app
-        assert isinstance(app, FastAPI)
+    if wrong_origin in {"amount", "split_amount", "uncertain_amount", "title"}:
 
         class RereadMislabelsOtherCell:
             def recognize_page(self, original: bytes, page_no: int, *, engine: str):
@@ -312,6 +336,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "乙方将于2031年4月19日实际到货。",
         "乙方定于2031年4月19日实际到货。",
         "双方约定  实际到货日期为2031年4月19日。",
+        "双方约 定  实际到货日期为2031年4月19日。",
         "乙方是否已于2031年4月19日到货？",
         "如乙方已于2031年4月19日到货，请安排卸货。",
         "除非乙方已于2031年4月19日到货，否则不得卸货。",
@@ -819,6 +844,13 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
             422,
         ),
         (
+            "actual_arrival_date",
+            "才认定乙方已于　　　　到货。",
+            "才认定乙方已于2031年4月19日到货。",
+            "2031-04-19",
+            422,
+        ),
+        (
             "delivery_date",
             "乙方应于交货，以质检通过为前提。",
             "乙方应于2031年4月18日交货。",
@@ -859,8 +891,17 @@ def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
         def recognize_page(self, original_bytes: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original_bytes, page_no, engine=engine)
             if page_no == 2:
+                extra = []
+                if not reading_again and original.startswith("才认定"):
+                    extra.append(
+                        {
+                            **line("仅当甲方认定签收记录属实，", 48, 600),
+                            "bbox": [0.10, box[1] - 0.04, 0.43, box[1] - 0.01],
+                        }
+                    )
                 return [
                     *(item for item in lines if item["text"] != DELIVERY_DATE),
+                    *extra,
                     {**line(page_text, 48, 660), "bbox": read_box if reading_again else box},
                 ]
             return lines
