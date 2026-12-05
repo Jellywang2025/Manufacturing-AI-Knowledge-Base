@@ -323,33 +323,52 @@ def upload_document(
     workspace_id = space.workspace_id
     object_key = reserve_upload(db, storage, space)
     try:
-        space_for(db, context, space_id, lock=True, operation=UPLOAD)
-        pending = db.get(PendingUpload, object_key)
-        if pending is None:
-            raise HTTPException(409, "文件上传已过期，请重试")
-        document = Document(
-            space_id=space_id,
-            filename=filename,
-            object_key=object_key,
-            media_type=media_type,
-            uploaded_by=actor_id(context),
-            version=form.version,
-            status=form.status,
-            scope_type=form.scope_type,
-            allow_download=form.allow_download is True,
+        space = space_for(db, context, space_id, lock=True, operation=UPLOAD)
+        document_id = write_upload(
+            db, context, space, form, storage, object_key, filename, media_type, data
         )
-        db.add(document)
-        db.flush()
-        save_grants(db, document, form)
-        db.add(RecognitionJob(document_id=document.id))
-        audit(db, context.user_id, workspace_id, "knowledge.document.upload", document.id)
-        db.flush()
-        storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
-        db.delete(pending)
+        space_for(db, context, space_id, operation=UPLOAD)
         db.commit()
-    except (SQLAlchemyError, HTTPException):
+    except (SQLAlchemyError, HTTPException, *STORAGE_FAILURES):
         recover_upload(db, storage, workspace_id, space_id, object_key)
         raise
+    return document_id
+
+
+def write_upload(
+    db: Session,
+    context: PermissionContext,
+    space: Space,
+    form: UploadInput,
+    storage: StorageProvider,
+    object_key: str,
+    filename: str,
+    media_type: str,
+    data: bytes,
+) -> int:
+    pending = db.get(PendingUpload, object_key)
+    if pending is None:
+        raise HTTPException(409, "文件上传已过期，请重试")
+    verify_targets(db, context, form)
+    document = Document(
+        space_id=space.id,
+        filename=filename,
+        object_key=object_key,
+        media_type=media_type,
+        uploaded_by=actor_id(context),
+        version=form.version,
+        status=form.status,
+        scope_type=form.scope_type,
+        allow_download=form.allow_download is True,
+    )
+    db.add(document)
+    db.flush()
+    save_grants(db, document, form)
+    db.add(RecognitionJob(document_id=document.id))
+    audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
+    db.flush()
+    storage.put(NAMESPACE, space.workspace_id, object_key, data, content_type=media_type)
+    db.delete(pending)
     return document.id
 
 

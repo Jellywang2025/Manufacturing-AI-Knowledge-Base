@@ -1,0 +1,337 @@
+import re
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from binascii import Error
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import StringConstraints
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext
+from app.infra.db import Database
+from app.modules.knowledge import service
+from app.modules.knowledge.models import Document, Status
+from app.modules.knowledge.permissions import (
+    MANAGE,
+    READ,
+    current_operation_condition,
+    formal_document_condition,
+    readable_documents,
+)
+from app.modules.knowledge.qa_models import ContractLink
+from app.modules.knowledge.review_extraction import normalized, page_lines, quality_issue
+from app.modules.knowledge.review_models import RecognitionJob
+from app.modules.knowledge.review_types import RecognitionPage
+from app.modules.knowledge.router import no_store
+from app.modules.ontology.mapping_schemas import Binding, Draft
+from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.router_mapping import READ as MAPPING_READ
+from app.modules.ontology.router_mapping import Read as MappingRead
+from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.system.models import DataScope, Role, UserRole, Workspace
+from app.modules.system.schemas import Id, Input
+from app.modules.system.service import audit
+
+router = APIRouter(prefix="/knowledge", tags=["合同原件"], dependencies=[Depends(no_store)])
+CONTRACT_LABEL = re.compile(r"^(?:本合同)?合同\s*(?:编号|号码|号)\s*:\s*(?P<value>.*)$")
+CUSTOMER_LABEL = re.compile(
+    r"^(?:甲方(?:\s*\(\s*(?:买方|采购方|采购人)\s*\))?|买方|采购方|采购人|客户名称)"
+    r"\s*:\s*(?P<value>.*)$"
+)
+CLEAR_NUMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]{0,79}")
+RECORD_ID = re.compile(r"(?P<key>[A-Za-z0-9_-]{1,640})\.[0-9a-f]{64}")
+
+
+class LinkInput(Input):
+    record_id: Annotated[str, StringConstraints(min_length=1, max_length=720)]
+
+
+@dataclass(frozen=True)
+class ContractRecord:
+    id: str
+    contract_no: str
+    customer_name: str | None
+    source_batch_id: int
+    source_record_no: str
+
+
+def require_contract_access(
+    db: Session, context: PermissionContext, *, document_permission: str | None = None
+) -> None:
+    conditions = [current_operation_condition(context, MAPPING_READ)]
+    if not context.is_fde_admin:
+        # 原始台账没有可靠部门归属，沿用映射模块的全公司数据权限边界。
+        all_company = (
+            select(Role.id)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(
+                UserRole.user_id == context.user_id,
+                Role.workspace_id == context.workspace_id,
+                Role.data_scope == DataScope.ALL,
+            )
+            .exists()
+        )
+        conditions.append(all_company)
+    if document_permission:
+        conditions.append(current_operation_condition(context, document_permission))
+    if db.scalar(select(1).where(*conditions)) is None:
+        raise HTTPException(403, "当前账号缺少合同台账或资料操作权限", headers=service.NO_STORE)
+
+
+def main_bindings(draft: Draft, object_name: str, fields: set[str]) -> list[Binding]:
+    return [
+        binding
+        for binding in draft.bindings
+        if binding.kind == "main"
+        and binding.object == object_name
+        and fields <= binding.fields.keys()
+    ]
+
+
+def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, str]:
+    names: dict[str, set[str]] = defaultdict(set)
+    for binding in main_bindings(draft, "customers", {"customer_no", "customer_name"}):
+        code, name = (binding.fields[key] for key in ("customer_no", "customer_name"))
+        for _, _, customer_no, customer_name in warehouse.matching_rows(
+            binding.source, (code, name), code, sorted(codes)
+        ):
+            key = str(customer_no or "").strip()
+            value = normalized(str(customer_name or ""))
+            names[key].add(value)
+    return {
+        code: next(iter(choices))
+        for code, choices in names.items()
+        if len(choices) == 1 and "" not in choices
+    }
+
+
+def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[ContractRecord]:
+    records: list[tuple[str, int, str, str]] = []
+    counts: dict[tuple[object, ...], int] = defaultdict(int)
+    for binding in main_bindings(draft, "contracts", {"contract_no", "customer_no"}):
+        fields = tuple(dict.fromkeys(binding.fields[field] for field in sorted(binding.fields)))
+        number_column = binding.fields["contract_no"]
+        customer_index = fields.index(binding.fields["customer_no"])
+        # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
+        seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
+        for batch, source_no, *values in warehouse.matching_rows(
+            binding.source, fields, number_column, [number]
+        ):
+            assert isinstance(batch, int) and isinstance(source_no, str)
+            key = (binding.source.table_name, batch, source_no, *values)
+            seen_in_binding[key] += 1
+            occurrence = seen_in_binding[key]
+            if counts[key] >= occurrence:
+                continue
+            counts[key] = occurrence
+            digest = sha256(dumps([warehouse.workspace_id, key, occurrence]).encode()).hexdigest()
+            code = str(values[customer_index] or "").strip()
+            records.append((digest, batch, source_no, code))
+    customer_names = customers(warehouse, draft, {code for _, _, _, code in records if code})
+    encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
+    return [
+        ContractRecord(f"{encoded}.{digest}", number, customer_names.get(code), batch, source_no)
+        for digest, batch, source_no, code in records
+    ]
+
+
+def original_contract(pages: Sequence[dict]) -> tuple[str, str] | None:
+    numbers: set[str] = set()
+    buyers: set[str] = set()
+    for page in pages:
+        for line in page_lines(RecognitionPage.model_validate(page)):
+            number = CONTRACT_LABEL.fullmatch(line.text)
+            buyer = CUSTOMER_LABEL.fullmatch(line.text)
+            if number:
+                value = number["value"].strip()
+                if quality_issue(line.sources) or not CLEAR_NUMBER.fullmatch(value):
+                    return None
+                numbers.add(value)
+            if buyer:
+                value = buyer["value"].strip()
+                if quality_issue(line.sources) or not value or len(value) > 160 or "?" in value:
+                    return None
+                buyers.add(value)
+    if len(numbers) == 1 and len(buyers) == 1:
+        return next(iter(numbers)), next(iter(buyers))
+    return None
+
+
+def automatic(candidates: list[ContractRecord], customer: str) -> str | None:
+    if len(candidates) == 1 and candidates[0].customer_name == customer:
+        return candidates[0].id
+    return None
+
+
+def link_number(record_id: str) -> str | None:
+    match = RECORD_ID.fullmatch(record_id)
+    if match is None:
+        return None
+    encoded = match["key"]
+    try:
+        number = urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+    except (Error, UnicodeError):
+        return None
+    return number if 1 <= len(number) <= 120 else None
+
+
+def verify_mapping(db: Session, workspace: int, version_id: int) -> None:
+    latest = active_mapping(db, workspace)
+    if latest is None or latest.id != version_id:
+        raise HTTPException(409, "合同台账的生效映射已变化，请重新查询", headers=service.NO_STORE)
+
+
+def link_view(record_id: str | None) -> dict[str, str | None]:
+    return {"status": "LINKED" if record_id else "NEEDS_REVIEW", "record_id": record_id}
+
+
+@router.get("/documents/{document_id}/contract-link")
+def get_link(
+    document_id: Id, request: Request, context: MappingRead, db: Database
+) -> dict[str, str | None]:
+    require_contract_access(db, context, document_permission=READ)
+    document = service.readable_document(db, context, document_id)
+    workspace = context.selected_workspace()
+    version = active_mapping(db, workspace)
+    record_id = None
+    if version is not None and document.version and document.status == Status.ACTIVE:
+        draft = Draft.model_validate(version.draft)
+        selected = db.get(ContractLink, document_id)
+        job = db.get(RecognitionJob, document_id)
+        with ruling_warehouse(request, db, workspace) as warehouse:
+            if selected is not None and (number := link_number(selected.record_id)):
+                if any(
+                    item.id == selected.record_id
+                    for item in contract_records(warehouse, draft, number)
+                ):
+                    record_id = selected.record_id
+            elif job and job.status == "READY" and (found := original_contract(job.pages)):
+                record_id = automatic(contract_records(warehouse, draft, found[0]), found[1])
+    require_contract_access(db, context, document_permission=READ)
+    final = service.readable_document(db, context, document_id)
+    if not final.version or final.status != Status.ACTIVE:
+        return link_view(None)
+    if version is not None:
+        verify_mapping(db, workspace, version.id)
+    return link_view(record_id)
+
+
+@router.put("/documents/{document_id}/contract-link")
+def set_link(
+    document_id: Id, form: LinkInput, request: Request, context: MappingRead, db: Database
+) -> dict[str, str | None]:
+    require_contract_access(db, context, document_permission=MANAGE)
+    document = service.readable_document(db, context, document_id)
+    workspace = context.selected_workspace()
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update())
+    service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
+    document = service.editable_document(db, context, document_id, lock=True)
+    version = active_mapping(db, workspace)
+    number = link_number(form.record_id)
+    selected = False
+    if version is not None and number and document.version and document.status == Status.ACTIVE:
+        with ruling_warehouse(request, db, workspace) as warehouse:
+            draft = Draft.model_validate(version.draft)
+            selected = any(
+                item.id == form.record_id for item in contract_records(warehouse, draft, number)
+            )
+    if not selected:
+        raise HTTPException(422, "请选择本企业生效台账中的合同记录", headers=service.NO_STORE)
+    require_contract_access(db, context, document_permission=MANAGE)
+    service.readable_document(db, context, document_id)
+    link = db.get(ContractLink, document_id)
+    if link is None:
+        db.add(ContractLink(document_id=document_id, record_id=form.record_id))
+    elif link.record_id == form.record_id:
+        return link_view(form.record_id)
+    else:
+        link.record_id = form.record_id
+    audit(db, context.user_id, workspace, "knowledge.contract.confirm", document_id)
+    db.commit()
+    return link_view(form.record_id)
+
+
+@router.get("/contracts")
+def list_contracts(
+    request: Request,
+    context: MappingRead,
+    db: Database,
+    contract_no: Annotated[str, Query(min_length=1, max_length=120)],
+) -> list[dict[str, object]]:
+    require_contract_access(db, context)
+    workspace = context.selected_workspace()
+    version = active_mapping(db, workspace)
+    if version is None or not (number := contract_no.strip()):
+        return []
+    draft = Draft.model_validate(version.draft)
+    with ruling_warehouse(request, db, workspace) as warehouse:
+        records = contract_records(warehouse, draft, number)
+    if not records:
+        return []
+    eligible = readable_documents(context).where(formal_document_condition()).subquery()
+    documents: dict[str, list[tuple[int, str, bool]]] = defaultdict(list)
+    keys = {record.id for record in records}
+    for document_id, filename, saved, status, pages in db.execute(
+        select(
+            eligible.c.id,
+            eligible.c.filename,
+            ContractLink.record_id,
+            RecognitionJob.status,
+            RecognitionJob.pages,
+        )
+        .outerjoin(ContractLink, ContractLink.document_id == eligible.c.id)
+        .outerjoin(RecognitionJob, RecognitionJob.document_id == eligible.c.id)
+        .order_by(eligible.c.id)
+    ):
+        match = saved
+        if saved is None and status == "READY" and len(records) == 1:
+            found = original_contract(pages)
+            if found is not None and found[0] == number:
+                match = automatic(records, found[1])
+        if match in keys:
+            documents[match].append((document_id, filename, saved is not None))
+    require_contract_access(db, context)
+    verify_mapping(db, workspace, version.id)
+    current = {
+        document_id: (saved, status)
+        for document_id, saved, status in db.execute(
+            readable_documents(context)
+            .outerjoin(ContractLink, ContractLink.document_id == Document.id)
+            .outerjoin(RecognitionJob, RecognitionJob.document_id == Document.id)
+            .where(
+                formal_document_condition(),
+                Document.id.in_({doc_id for group in documents.values() for doc_id, _, _ in group}),
+            )
+            .with_only_columns(Document.id, ContractLink.record_id, RecognitionJob.status)
+        )
+    }
+    return [
+        {
+            "id": record.id,
+            "contract_no": record.contract_no,
+            "customer_name": record.customer_name,
+            "source_batch_id": record.source_batch_id,
+            "source_record_no": record.source_record_no,
+            "documents": [
+                {
+                    "id": doc_id,
+                    "filename": filename,
+                    "preview_url": f"/api/v1/knowledge/documents/{doc_id}/preview?page=1",
+                }
+                for doc_id, filename, manual in documents[record.id]
+                if doc_id in current
+                and (
+                    current[doc_id][0] == record.id
+                    if manual
+                    else current[doc_id] == (None, "READY")
+                )
+            ],
+        }
+        for record in records
+    ]

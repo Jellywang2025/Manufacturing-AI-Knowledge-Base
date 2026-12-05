@@ -135,6 +135,31 @@ class Warehouse:
         while page := cursor.fetchmany(2048):
             yield from page
 
+    def matching_rows(
+        self, source: SourceRef, columns: Sequence[str], field: str, values: list[str]
+    ) -> Iterator[tuple[object, ...]]:
+        """按映射字段和登记批次读取匹配行，并保留业务记录的来源。"""
+        table = self.tables.get(source.table_name)
+        if self.raw is None or table is None or not values:
+            return
+        if not {*columns, field} <= set(table.columns):
+            raise ValueError("映射字段已不在落仓表内")
+        batch_ids = list(table.batches)
+        if source.batch_id is not None:
+            batch = table.batches.get(source.batch_id)
+            if batch is None or source.sheet_name not in (None, batch.sheet_name):
+                return
+            batch_ids = [batch.id]
+        projection = ", ".join(_quote(column) for column in columns)
+        cursor = self.raw.execute(
+            f"SELECT ingest_batch_id, raw_doc_no, {projection} FROM main.{_quote(source.table_name)} "
+            f"WHERE ingest_batch_id IN (SELECT unnest(?)) AND trim({_quote(field)}) IN (SELECT unnest(?)) "
+            f"ORDER BY ingest_batch_id, raw_doc_no, {projection}",
+            [batch_ids, values],
+        )
+        while page := cursor.fetchmany(2048):
+            yield from page
+
 
 @contextmanager
 def open_warehouse(

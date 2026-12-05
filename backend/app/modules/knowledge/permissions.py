@@ -1,4 +1,4 @@
-from sqlalchemy import Select, String, and_, case, cast, false, literal, or_, select
+from sqlalchemy import Select, String, and_, case, cast, false, literal, or_, select, true
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
 from app.core.policy import PermissionContext
@@ -45,7 +45,11 @@ def current_operation_condition(context: PermissionContext, permission: str) -> 
     if context.user_id is None or context.workspace_id is None or not context.allows(permission):
         return false()
     if context.is_fde_admin:
-        return select(User.id).where(User.id == context.user_id, User.is_fde_admin).exists()
+        return (
+            select(User.id)
+            .where(User.id == context.user_id, User.is_fde_admin, ~User.must_change_password)
+            .exists()
+        )
     granted = (
         select(RolePermission.role_id)
         .join(Role, Role.id == RolePermission.role_id)
@@ -113,15 +117,28 @@ def document_access(
 
 
 def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
+    department = (
+        select(User.dept_id)
+        .where(User.id == context.user_id, User.workspace_id == context.workspace_id)
+        .scalar_subquery()
+    )
+    company_member = (
+        select(User.id)
+        .where(
+            User.id == context.user_id,
+            User.workspace_id == context.workspace_id,
+            ~User.must_change_password,
+        )
+        .exists()
+    )
     return (
         select(Document)
         .join(Space, Space.id == Document.space_id)
         .where(
             space_condition(context),
+            true() if context.is_fde_admin else company_member,
             current_operation_condition(context, READ),
-            document_access(
-                context.user_id, context.dept_id, company_member=not context.is_fde_admin
-            )
+            document_access(context.user_id, department, company_member=not context.is_fde_admin)
             == Access.READ,
         )
     )
