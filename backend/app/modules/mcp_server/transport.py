@@ -163,6 +163,11 @@ class EnterpriseRequest:
         )
         return db.scalar(query.with_for_update(read=True) if lock else query)
 
+    def require_active_token(self, db: Session) -> None:
+        token = self.token(db, lock=True)
+        if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
+            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+
     def audit(self, db: Session, operation: str, allowed: bool) -> bool:
         token = self.token(db, lock=allowed)
         allowed = bool(
@@ -219,10 +224,8 @@ class EnterpriseRequest:
         *,
         for_publication: bool = True,
     ) -> PermissionContext:
-        # 先锁令牌和组织授权，再取得工作空间独占锁。审计和最终结论共用外层事务。
-        token = self.token(db, lock=True)
-        if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
-            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+        # 先锁令牌和组织授权，再取得工作空间锁。审计和最终结论共用外层事务。
+        self.require_active_token(db)
         workspace = expected.selected_workspace()
         lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
         if for_publication:
@@ -342,6 +345,7 @@ class EnterpriseRequest:
                 lambda db, context: self.locked_context(
                     db, context, permission, for_publication=False
                 ),
+                self.require_active_token,
             )
             ranked = await service.run()
             async with db_session(self.request) as db:

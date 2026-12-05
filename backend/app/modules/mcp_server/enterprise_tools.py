@@ -266,11 +266,13 @@ class DocumentSearch:
         form: SearchInput,
         authorize: Callable[[Session], PermissionContext],
         lock_authorization: Callable[[Session, PermissionContext], PermissionContext],
+        check_lifetime: Callable[[Session], None],
     ) -> None:
         self.request = request
         self.form = form
         self.authorize = authorize
         self.lock_authorization = lock_authorization
+        self.check_lifetime = check_lifetime
         self.gateway: ModelGateway = request.app.state.model_gateway
         self.factory: sessionmaker[Session] = request.app.state.session_factory
 
@@ -313,6 +315,7 @@ class DocumentSearch:
             _, current, items = self.current(db, identity)
             if current != config or not expected.keys() <= items.keys():
                 raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
+            self.check_lifetime(db)
             yield
 
     def confirm(
