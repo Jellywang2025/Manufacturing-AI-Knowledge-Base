@@ -1,9 +1,12 @@
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from json import loads
 
 import pytest
 from test_analytics_playbook_contract import (
     COLLECTION,
     FULFILLMENT,
+    RUNS,
     PlaybookCase,
     active_version,
     run_analysis,
@@ -27,7 +30,9 @@ from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet,
 from tests.test_system_contract import API, JsonObject
 
 
-def publish_mapping_and_ruling(case: PlaybookCase, draft: JsonObject) -> None:
+def publish_mapping_and_ruling(
+    case: PlaybookCase, draft: JsonObject, *, effective: date | None = None
+) -> None:
     client = case.client
     accepted = validate(client, case.admin, draft)
     assert accepted["valid"], accepted["issues"]
@@ -49,7 +54,9 @@ def publish_mapping_and_ruling(case: PlaybookCase, draft: JsonObject) -> None:
         },
     )
     checked(card, 201)
-    active_version(client, case.chair.auth, f"{RULINGS}/{card.json()['id']}", SHIP, case.today)
+    active_version(
+        client, case.chair.auth, f"{RULINGS}/{card.json()['id']}", SHIP, effective or case.today
+    )
 
 
 def test_fulfillment_snapshot_carries_receipt_and_allocation_sources(
@@ -132,6 +139,14 @@ def test_fulfillment_snapshot_carries_receipt_and_allocation_sources(
     assert {item["raw_doc_no"] for item in products} == {"PD-0007", "PD-0012"}
     assert all(item["batch_id"] == product_batch for item in products)
     assert product_batch in result["batch_ids"]
+    prompt = loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"]
+    offered = loads(prompt)
+    shipment = next(row for row in offered["rows"] if row["number"] == "SH-103")
+    assert shipment["facts"]["发收差额"] == "5"
+    option = next(row for row in offered["归因候选"] if row["row_index"] == shipment["row_index"])
+    assert {result["evidence"][index]["label"] for index in option["evidence_indices"]} == {
+        "发货原单", "签收明细"
+    }
 
 
 def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
@@ -140,6 +155,50 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     result = run_analysis(playbook_case, playbook_case.employee, COLLECTION)
     assert result["warnings"] and result["metrics"]["overdue_receivables"] == "0"
     assert result["checks"][0]["passed"] is False
+
+
+def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effectivity(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    contract = next(binding for binding in draft["bindings"] if binding["object"] == "contracts")
+    contract["source"] = {"table_name": contract["source"]["table_name"]}
+    day = case.today - timedelta(days=5)
+    publish_mapping_and_ruling(case, draft, effective=day)
+
+    def run() -> JsonObject:
+        response = client.post(RUNS, headers=auth, json={"scene": COLLECTION, "business_date": day.isoformat()})
+        checked(response, 201)
+        return response.json()
+
+    initial = Decimal(run()["metrics"]["overdue_receivables"])
+    department = read(client, auth, f"{API}/auth/me")["dept_id"]
+    fields = contract["fields"]
+    rows = []
+    for number, signed in (
+        ("NEW-LATER", day + timedelta(days=2)),
+        ("NEW-UNKNOWN", None),
+        ("NEW-EFFECTIVE", day - timedelta(days=7)),
+    ):
+        data = {
+            "contract_no": number, "customer_no": "C-01", "contract_type": "framework",
+            "signed_date": signed.isoformat() if signed else None,
+            "contract_amount": 100, "receivable_amount": 100, "payment_node": "验收后付款",
+            "payment_trigger_date": (day - timedelta(days=3)).isoformat(),
+            "payment_due_date": (day - timedelta(days=1)).isoformat(),
+            "department_id": department, "owner_user_id": case.chair.id,
+        }
+        rows.append(tuple(data.get(key) for key in fields))
+    land_sheet(client, case.admin, "overview_contracts", list(fields.values()), rows)
+    result = run()
+    assert Decimal(result["metrics"]["overdue_receivables"]) == initial + 100
+    assert {row["number"]: row["category"] for row in result["rows"] if row["number"].startswith("NEW-")} == {
+        "NEW-UNKNOWN": "资料不足·待补依据", "NEW-EFFECTIVE": "已确认逾期",
+    }
+    assert "NEW-LATER" not in str(result) and "NEW-LATER" not in case.traffic.prompts[-1]
+    assert any("NEW-UNKNOWN" in warning and "生效日期待核" in warning for warning in result["warnings"])
 
 
 @pytest.mark.parametrize("embedded_receipt", [False, True])

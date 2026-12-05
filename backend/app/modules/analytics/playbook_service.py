@@ -132,6 +132,7 @@ class FactRow(BaseModel):
     reason: str | None = Field(default=None, exclude=True)
     contract_no: str | None = Field(default=None, exclude=True)
     contract_record_id: str | None = Field(default=None, exclude=True)
+    shipments: frozenset[str] = Field(default_factory=frozenset, exclude=True)
 
 
 class Attribution(BaseModel):
@@ -378,6 +379,10 @@ def fulfillment(
                 facts=facts,
                 object_code="sales_orders",
                 reason=reason,
+                shipments=frozenset(
+                    item.shipment_no for item in order.shipments
+                    if item.difference_quantity not in (None, ZERO) or item.signed_quantity is None
+                ),
                 contract_no=(
                     next(iter(linked)) if not order.review_sources and len(linked) == 1 else None
                 ),
@@ -394,13 +399,18 @@ def fulfillment(
             }.items():
                 if value is not None:
                     facts[name] = str(value)
+            reason = None
+            if shipment.signed_quantity is None:
+                reason = "签收量缺少唯一可核对依据"
+            elif shipment.difference_quantity not in (None, ZERO):
+                reason = "已核实发货量与签收量不一致"
             rows.append(
                 FactRow(
                     number=shipment.shipment_no,
                     category="发货与签收",
                     facts=facts,
                     object_code="shipments",
-                    reason="签收量缺少唯一可核对依据" if shipment.signed_quantity is None else None,
+                    reason=reason,
                 )
             )
         warnings.extend(f"{number} 出库记录需核对" for number in order.review_shipment_nos)
@@ -541,7 +551,9 @@ def receivables(
         .order_by(SettlementRevision.version)
     )
     revised = {row.record_key: row for row in revisions}
-    paid = payments(warehouse, contracts, day)
+    signed = [row for row in contracts if business_event_date(row.values.get("signed_date"))]
+    lifecycles = {row.id for row in signed}
+    paid = payments(warehouse, signed, day)
     groups: dict[str, Decimal] = defaultdict(Decimal)
     recorded: dict[date, Decimal] = defaultdict(Decimal)
     observed = set(paid)
@@ -561,6 +573,21 @@ def receivables(
     supplements: list[SettlementEvidence] = []
     for contract in contracts:
         number = text_value(contract.values["contract_no"])
+        if contract.id not in lifecycles:
+            reason = "合同生效日期待核，当前无法确认应收状态"
+            warnings.append(f"{number} · {reason}")
+            amount = quantity(contract.values.get("contract_amount"))
+            rows.append(
+                FactRow(
+                    number=number,
+                    category="资料不足·待补依据",
+                    facts={"合同台账金额": str(amount)} if amount is not None else {},
+                    reason=reason,
+                    object_code="contracts",
+                    contract_record_id=contract.id,
+                )
+            )
+            continue
         revision = revised.get(contract.settlement_key)
         row = receivable_view(contract, paid.get(number), revision, day, days, False)
         if row is None:
@@ -663,6 +690,7 @@ def receivables(
         warnings=warnings,
         limitations=[
             "金额冲突或缺付款依据的记录单列核对，未知金额不纳入合计。",
+            "按所选业务日截断合同与到账资料，合同生效日期待核时不判断逾期。",
             "原文供核对依据，补录说明单独标记，经营数字沿用生效口径。",
         ],
         narrative=ADVICE["receivables"],
@@ -676,25 +704,35 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
     for index, row in enumerate(result.rows):
         if row.reason is None:
             continue
-        indices = []
+        indices: list[tuple[int, int]] = []
         for evidence_index, item in enumerate(result.evidence):
             if isinstance(item, RawEvidence):
+                # 发收原单排在合同等背景资料前，方便直接核对差额。
+                priority = 0 if item.object_code == "shipments" else 2
                 matches = (
-                    item.business_no == row.number
-                    and item.object_code is not None
-                    and item.object_code == row.object_code
-                    and number_counts[row.object_code, row.number] == 1
+                    item.object_code is not None
+                    and number_counts[item.object_code, item.business_no] == 1
+                    and (
+                        (item.object_code == row.object_code and item.business_no == row.number)
+                        or (item.object_code == "shipments" and item.business_no in row.shipments)
+                    )
                 )
             elif isinstance(item, SettlementEvidence):
+                priority = 1
                 matches = item.record_id == row.contract_record_id
             elif row.contract_record_id is not None:
+                priority = 1
                 matches = item.contract_record_id == row.contract_record_id
             else:
+                priority = 1
                 matches = item.contract_no == row.contract_no
             if matches:
-                indices.append(evidence_index)
-        indices.sort(key=lambda i: isinstance(result.evidence[i], RawEvidence))
-        options[index] = Attribution(row_index=index, reason=row.reason, evidence_indices=indices[:6])
+                indices.append((priority, evidence_index))
+        options[index] = Attribution(
+            row_index=index,
+            reason=row.reason,
+            evidence_indices=[evidence_index for _, evidence_index in sorted(indices)[:6]],
+        )
         if len(options) == 80:
             break
     return options
@@ -800,7 +838,11 @@ def calculate_otc_facts(
                 )
             else:
                 warehouse = AnalyticsWarehouse(raw, context, mapping)
-                contracts = warehouse.contracts(db)
+                contracts = [
+                    row for row in warehouse.contracts(db)
+                    if (signed_on := business_event_date(row.values.get("signed_date"))) is None
+                    or signed_on <= business_date
+                ]
                 result = receivables(db, warehouse, business_date, days, contracts)
                 numbers = {text_value(row.values["contract_no"]) for row in contracts}
                 allowed_records = {row.id for row in contracts}
