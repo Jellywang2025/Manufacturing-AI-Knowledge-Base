@@ -11,10 +11,21 @@ const readiness = '/api/v1/services/mcp/readiness';
 const audit = '/api/v1/system/audit-logs';
 const gap = '出库单 AC05-SH-1 缺签收日期';
 const restriction = '仅依据可查签收记录统计';
+const firstWarning = { code: 'missing_receipt_date', message: gap, limitation: restriction };
+const revisedWarning = {
+  ...firstWarning,
+  message: '出库单 AC05-SH-1 和 AC05-SH-2 缺签收日期',
+  limitation: '仅统计已复核签收回单，未复核出库暂不计入',
+};
+const initialRevision = 'a'.repeat(64);
+const revisedRevision = 'b'.repeat(64);
+const conflict = '请确认当前数据缺口及调用限制后发布';
 type Status = 'red' | 'yellow' | 'green';
 
 function openPublication(status: Status) {
   let published = false;
+  let warning = firstWarning;
+  let warningRevision = initialRevision;
   const publishAttempts: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const path = String(input).split('?')[0];
@@ -28,16 +39,19 @@ function openPublication(status: Status) {
     expect(headers.get('X-Workspace-Id')).toBe(String(workspace.id));
     expect(headers.get('Authorization')).toBe('Bearer ui-test-session');
     if (path === readiness) return Response.json({
-      status, published,
+      status, published, enabled: published,
       blockers: status === 'red' ? [{ code: 'unconfirmed_ruling', message: '交付数量口径尚未确认' }] : [],
-      warnings: status === 'yellow' ? [{ code: 'missing_receipt_date', message: gap, limitation: restriction }] : [],
+      warnings: status === 'yellow' ? [warning] : [],
+      warning_revision: status === 'yellow' ? warningRevision : null,
       tools: [{ name: 'query_orders', label: '订单跟进', status }],
     });
     if (path === publication && method === 'PUT') {
       const payload = JSON.parse(String(options?.body));
       publishAttempts.push(payload);
-      if (status === 'red' || (status === 'yellow' && payload.confirm_warnings !== true)) {
-        return Response.json({ detail: '当前就绪状态禁止直接发布' }, { status: 409 });
+      if (status === 'red' || (status === 'yellow' && (
+        payload.confirm_warnings !== true || payload.warning_revision !== warningRevision
+      ))) {
+        return Response.json({ detail: conflict }, { status: 409 });
       }
       published = payload.published === true;
       return new Response(null, { status: 204 });
@@ -53,7 +67,14 @@ function openPublication(status: Status) {
   }));
   sessionStorage.setItem('makb.session', 'ui-test-session');
   render(<MemoryRouter initialEntries={['/services/mcp']}><App /></MemoryRouter>);
-  return { publishAttempts, user: userEvent.setup() };
+  return {
+    publishAttempts,
+    user: userEvent.setup(),
+    reviseWarning() {
+      warning = revisedWarning;
+      warningRevision = revisedRevision;
+    },
+  };
 }
 
 async function publicationPage() {
@@ -83,8 +104,36 @@ test('AC-05 黄灯查看具体缺口和每次调用限制，取消后仍未发�
   expect(publishAttempts).toHaveLength(0);
   await user.click(main.getByRole('button', { name: /^(申请)?发布(企业 MCP)?$/ }));
   await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /确认发布/ }));
-  expect(publishAttempts).toEqual([{ published: true, confirm_warnings: true }]);
+  expect(publishAttempts).toEqual([{ published: true, confirm_warnings: true, warning_revision: initialRevision }]);
   expect(await main.findByText('已发布')).toBeVisible();
+});
+
+test('AC-05 黄灯确认过期后展示最新告警，须再次手动确认且不自动重发', async () => {
+  const { publishAttempts, reviseWarning, user } = openPublication('yellow');
+  const main = await publicationPage();
+  const publishButton = /^(申请)?发布(企业 MCP)?$/;
+  expect(await main.findByText(gap)).toBeVisible();
+  await user.click(main.getByRole('button', { name: publishButton }));
+  const previousDialog = within(await screen.findByRole('dialog'));
+  expect(previousDialog.getByText(restriction)).toBeVisible();
+
+  reviseWarning();
+  await user.click(previousDialog.getByRole('button', { name: /确认发布/ }));
+  const firstAttempt = { published: true, confirm_warnings: true, warning_revision: initialRevision };
+  expect(publishAttempts).toEqual([firstAttempt]);
+  expect(await main.findByText(revisedWarning.message)).toBeVisible();
+  expect(main.queryByText('已发布')).not.toBeInTheDocument();
+  expect(main).not.toHaveTextContent(revisedRevision);
+  expect(publishAttempts).toEqual([firstAttempt]);
+
+  if (!screen.queryByRole('dialog')) await user.click(main.getByRole('button', { name: publishButton }));
+  const currentDialog = within(await screen.findByRole('dialog'));
+  expect(currentDialog.getByText(revisedWarning.limitation)).toBeVisible();
+  expect(currentDialog.queryByText(restriction)).not.toBeInTheDocument();
+  expect(publishAttempts).toEqual([firstAttempt]);
+  await user.click(currentDialog.getByRole('button', { name: /确认发布/ }));
+  expect(await main.findByText('已发布')).toBeVisible();
+  expect(publishAttempts).toEqual([firstAttempt, { ...firstAttempt, warning_revision: revisedRevision }]);
 });
 
 test('AC-05 绿灯可正常发布，发布后展示企业令牌接入说明和成功、拒绝两类调用审计', async () => {
@@ -98,6 +147,7 @@ test('AC-05 绿灯可正常发布，发布后展示企业令牌接入说明和�
   expect(publishAttempts).toHaveLength(1);
   expect(publishAttempts[0]).toMatchObject({ published: true });
   expect(publishAttempts[0]).not.toMatchObject({ confirm_warnings: true });
+  expect(publishAttempts[0]).not.toHaveProperty('warning_revision');
   expect(main.getByText(/企业受限令牌/)).toBeVisible();
   expect(main.getByText(/HTTP|SSE/)).toBeVisible();
   expect(main.getByText(/stdio/i)).toBeVisible();
