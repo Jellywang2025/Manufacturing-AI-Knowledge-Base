@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from test_analytics_playbook_contract import (
     PRIVATE_AMOUNT,
     PRIVATE_FILE,
@@ -10,7 +12,7 @@ from test_analytics_playbook_contract import playbook_case as playbook_case  # n
 from test_analytics_reports_contract import save_run
 from test_knowledge_library_contract import document_url
 
-from tests.test_analytics_overview_contract import Account, checked, read, read_list
+from tests.test_analytics_overview_contract import OVERVIEW, Account, checked, read, read_list
 from tests.test_system_contract import API, ObjectId, role_payload
 
 
@@ -99,10 +101,51 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
         client.post(
             f"{path}/share",
             headers=case.chair.auth,
-            json={
-                "user_ids": [case.employee.id],
-                "acknowledge_restricted": True,
-            },
+            json={"user_ids": [case.employee.id], "acknowledge_restricted": True},
         ),
         403,
     )
+
+
+def test_report_snapshots_the_actual_settlement_revision_without_sending_its_note(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    target = f"{OVERVIEW}/receivables/{case.contract_record}/supplement"
+    first = "已核对独立结算凭据的合成说明"
+    second = "再次核对后记录的合成说明"
+
+    def supplement(note: str, amount: str) -> None:
+        checked(
+            client.put(
+                target,
+                headers=auth,
+                json={
+                    "payment_node": "验收后付款",
+                    "due_date": (case.today - timedelta(days=1)).isoformat(),
+                    "confirmed_amount": amount,
+                    "explanation": note,
+                },
+            ),
+            204,
+        )
+
+    supplement(first, "1200")
+    revision = next(
+        item for item in read_list(client, auth, f"{target}/history") if item["version"] == 1
+    )
+    before_model = len(case.traffic.prompts)
+    path, run = save_run(case)
+    revision_evidence = [item for item in run["evidence"] if item.get("kind") == "settlement"]
+    (anchor,) = revision_evidence
+    assert anchor["revision_id"] == revision["id"]
+    assert anchor["version"] == 1 and anchor["record_id"] == case.contract_record
+    assert anchor["explanation"] == first
+    assert first not in "\n".join(case.traffic.prompts[before_model:])
+    supplement(second, "1250")
+    stored = read(client, auth, f"{path}/export?format=json")["snapshot"]
+    assert [
+        item for item in stored["evidence"] if item.get("kind") == "settlement"
+    ] == revision_evidence
+    assert second not in str(stored)

@@ -135,6 +135,7 @@ def summary(
 
 
 def list_reports(db: Session, context: PermissionContext) -> list[ReportSummary]:
+    verify_scope(db, context)
     query = visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at)
     return [
         summary(report, scene, generated_at, context)

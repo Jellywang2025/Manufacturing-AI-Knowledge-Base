@@ -2,7 +2,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, _build_context
+from app.core.policy import PermissionContext, _build_context, require_current_web_session
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.system.models import DataScope, McpToken, User
 
@@ -35,6 +35,7 @@ def verify_scope(db: Session, context: PermissionContext) -> None:
     lock_readers(db, workspace, {actor} if actor is not None else set())
     db.expire_all()
     user = db.get(User, actor) if actor is not None else None
+    require_current_web_session(context, user)
     if actor is not None and (
         user is None
         or user.must_change_password

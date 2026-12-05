@@ -12,7 +12,11 @@ export type DocumentEvidence = {
   kind: 'document'; document_id: number; evidence_id: number; filename: string; document_version: string;
   contract_no: string; label: string; page_no: number; bbox: [number, number, number, number]; text: string;
 };
-export type Evidence = RawEvidence | DocumentEvidence;
+export type SettlementEvidence = {
+  kind: 'settlement'; revision_id: number; record_id: string; contract_no: string;
+  version: number; username: string; created_at: string; explanation: string;
+};
+export type Evidence = RawEvidence | DocumentEvidence | SettlementEvidence;
 export type ChartData = {
   title: string; unit: string; categories: string[]; series: { name: string; data: (string | null)[] }[];
 };
@@ -20,6 +24,10 @@ export type Snapshot = {
   scene: Scene; business_date: string; generated_at: string; data_updated_at: string | null;
   mapping_version_id: number | null; ruling_version_id: number | null; ruling_method: string | null;
   batch_ids: number[]; source_systems: string[]; metrics: Record<string, string | null>;
+  framework_execution?: {
+    unit: 'ratio'; rate: string | null; agreed_quantity: string | null;
+    delivered_quantity: string | null; reasons: string[];
+  } | null;
   metric_definitions: Record<string, string>;
   rows: { number: string; category: string; facts: Record<string, string> }[];
   checks: { label: string; passed: boolean; detail: string }[];

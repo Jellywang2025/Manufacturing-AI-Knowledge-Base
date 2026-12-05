@@ -31,6 +31,7 @@ from app.modules.analytics.overview_service import (
     work_order_views,
 )
 from app.modules.analytics.playbook_access import verify_scope
+from app.modules.analytics.playbook_framework import FrameworkExecution, framework_execution
 from app.modules.analytics.playbook_traces import FulfillmentWarehouse, RawEvidence
 from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
@@ -99,6 +100,17 @@ class Check(BaseModel):
     detail: str
 
 
+class SettlementEvidence(BaseModel):
+    kind: Literal["settlement"] = "settlement"
+    revision_id: int
+    record_id: str
+    contract_no: str
+    version: int
+    username: str
+    created_at: datetime
+    explanation: str
+
+
 class Series(BaseModel):
     name: str
     data: list[Decimal | None]
@@ -128,6 +140,7 @@ class AnalysisResult(BaseModel):
     source_systems: list[str] = Field(default_factory=list)
     data_updated_at: datetime | None = None
     metrics: dict[str, Decimal | None]
+    framework_execution: FrameworkExecution | None = None
     metric_definitions: dict[str, str]
     rows: list[FactRow] = Field(default_factory=list)
     checks: list[Check] = Field(default_factory=list)
@@ -137,7 +150,9 @@ class AnalysisResult(BaseModel):
     limitations: list[str] = Field(default_factory=list)
     narrative: str
     evidence_notice: str | None = None
-    evidence: list[RawEvidence | DocumentEvidence] = Field(default_factory=list)
+    evidence: list[RawEvidence | DocumentEvidence | SettlementEvidence] = Field(
+        default_factory=list
+    )
 
 
 def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
@@ -286,17 +301,26 @@ def fulfillment(
     differences = [
         row.difference_quantity for row in shipments if row.difference_quantity is not None
     ]
-    remaining = sum((row.unshipped_quantity or ZERO for row in orders_with_amount), ZERO)
-    difference = sum(differences, ZERO)
-    awaiting = sum(shipped_waiting, ZERO)
+    remaining = (
+        sum((row.unshipped_quantity or ZERO for row in orders_with_amount), ZERO)
+        if orders_with_amount
+        else None
+    )
+    difference = sum(differences, ZERO) if differences else None
+    awaiting = sum(shipped_waiting, ZERO) if dispatched else None
     unallocated = sum((row.unallocated_quantity for row in work), ZERO) if work else None
     dispatch_total = sum(dispatched.values(), ZERO)
     receipt_total = sum(received.values(), ZERO)
-    delivered = receipt_total if signed else dispatch_total
+    delivered = (
+        (receipt_total if signed else dispatch_total)
+        if (received if signed else dispatched)
+        else None
+    )
+    execution, framework_evidence = framework_execution(warehouse, orders, day, signed=signed)
     limitations = [
         "仅采用已落仓、可对齐且在所选业务日内发生的发收事实。",
         "待发量仅汇总数量可以核实的订单，缺签收凭据不判定延期。",
-        "当前映射未提供框架合同约定数量，暂不计算框架合同执行率。",
+        *execution.reasons,
     ]
     if warehouse.context.data_scope != DataScope.ALL:
         limitations.append("合产分配涉及跨部门订单，当前范围不展示整张工单余量。")
@@ -370,50 +394,54 @@ def fulfillment(
         {row.work_order_no for row in work},
     )
     evidence += warehouse.contribution_sources(orders, work)
+    evidence += framework_evidence
     checks = [
         Check(
             label="订单与已发核对",
-            passed=all(
-                row.unshipped_quantity is None
-                or (
-                    row.order_quantity is not None
-                    and row.unshipped_quantity
-                    == max(
-                        row.order_quantity
-                        - sum(
-                            (shipment.shipped_quantity or ZERO for shipment in row.shipments), ZERO
-                        ),
-                        ZERO,
-                    )
+            passed=bool(orders_with_amount)
+            and all(
+                row.order_quantity is not None
+                and row.unshipped_quantity
+                == max(
+                    row.order_quantity
+                    - sum((shipment.shipped_quantity or ZERO for shipment in row.shipments), ZERO),
+                    ZERO,
                 )
-                for row in orders
+                for row in orders_with_amount
             ),
-            detail="逐单核对订单数量、有效出库量和待发数量。",
-        ),
-        Check(
-            label="发收差额核对",
-            passed=all(
-                row.difference_quantity is None
-                or (
-                    row.shipped_quantity is not None
-                    and row.signed_quantity is not None
-                    and row.difference_quantity == row.shipped_quantity - row.signed_quantity
-                )
-                for row in shipments
-            ),
-            detail="仅有有效签收量时才核算发收差额。",
-        ),
-        Check(
-            label="合产分配核对",
-            passed=all(
-                sum((line.allocated_quantity for line in item.allocations), ZERO)
-                + item.unallocated_quantity
-                == item.completed_quantity
-                for item in work
-            ),
-            detail="合产完工量按已明确分配与待分配核对。",
+            detail=f"可核对 {len(orders_with_amount)} 笔，待补数量 {len(orders) - len(orders_with_amount)} 笔。",
         ),
     ]
+    if shipments:
+        checks.append(
+            Check(
+                label="发收差额核对",
+                passed=bool(differences)
+                and all(
+                    row.difference_quantity is None
+                    or (
+                        row.shipped_quantity is not None
+                        and row.signed_quantity is not None
+                        and row.difference_quantity == row.shipped_quantity - row.signed_quantity
+                    )
+                    for row in shipments
+                ),
+                detail=f"可核对 {len(differences)} 笔，待补发收依据 {len(shipments) - len(differences)} 笔。",
+            )
+        )
+    if work:
+        checks.append(
+            Check(
+                label="合产分配核对",
+                passed=all(
+                    sum((line.allocated_quantity for line in item.allocations), ZERO)
+                    + item.unallocated_quantity
+                    == item.completed_quantity
+                    for item in work
+                ),
+                detail=f"可核对 {len(work)} 张工单的完工量、明确分配量和待分配量。",
+            )
+        )
     return AnalysisResult(
         scene="fulfillment",
         business_date=day,
@@ -424,8 +452,9 @@ def fulfillment(
             "shipment_difference": difference,
             "unallocated_quantity": unallocated,
             "delivered_quantity": delivered,
-            "framework_execution_rate": None,
+            "framework_execution_rate": execution.rate,
         },
+        framework_execution=execution,
         metric_definitions=OTC_METRICS,
         rows=rows,
         checks=checks,
@@ -482,6 +511,7 @@ def receivables(
             if paid.get(text_value(row["contract_no"])) is not None:
                 recorded[paid_on] += amount
     warnings, rows, checks = [], [], []
+    supplements: list[SettlementEvidence] = []
     for contract in contracts:
         number = text_value(contract.values["contract_no"])
         revision = revised.get(contract.settlement_key)
@@ -504,9 +534,20 @@ def receivables(
         }.items():
             if value is not None:
                 facts[name] = str(value)
-        if row.source:
+        if row.source and revision is not None:
             facts["结算依据"] = (
                 f"{row.source.label}（{row.source.username}，{row.source.created_at.date()}）"
+            )
+            supplements.append(
+                SettlementEvidence(
+                    revision_id=revision.id,
+                    record_id=contract.id,
+                    contract_no=number,
+                    version=revision.version,
+                    username=revision.username,
+                    created_at=as_utc(revision.created_at),
+                    explanation=revision.explanation,
+                )
             )
         if row.missing_items:
             warnings.append(f"{number} · " + "、".join(MISSING[key] for key in row.missing_items))
@@ -563,7 +604,7 @@ def receivables(
             "原文供核对依据，补录说明单独标记，经营数字沿用生效口径。",
         ],
         narrative=ADVICE["receivables"],
-        evidence=list(evidence),
+        evidence=[*evidence, *supplements],
     )
 
 
@@ -602,7 +643,7 @@ def apply_guidance(
     result.limitations.append("本次采用场景指导书的标准跟进动作。")
 
 
-def analyze_otc(
+def calculate_otc_facts(
     context: PermissionContext,
     scene: Scene,
     business_date: date,
@@ -610,10 +651,8 @@ def analyze_otc(
     db: Session,
     manager: DuckDBManager,
     storage: StorageProvider,
-    gateway: ModelGateway,
-    cipher: CredentialCipher,
 ) -> AnalysisResult:
-    """Web 和企业消费面共用的只读场景分析。"""
+    """计算已裁剪的事实、口径和证据，可直接用于企业只读查数。"""
     workspace_id = context.selected_workspace()
     require_analysis(db, context, scene)
     if business_date > utc_now().astimezone(BUSINESS_TZ).date():
@@ -673,6 +712,25 @@ def analyze_otc(
     if not result.rows:
         result.limitations.append("当前可查范围内没有符合场景的经营记录。")
     require_analysis(db, context, scene)
+    return result
+
+
+def analyze_otc(
+    context: PermissionContext,
+    scene: Scene,
+    business_date: date,
+    *,
+    db: Session,
+    manager: DuckDBManager,
+    storage: StorageProvider,
+    gateway: ModelGateway,
+    cipher: CredentialCipher,
+) -> AnalysisResult:
+    """共用的业务归因，模型只从既定建议中选择。"""
+    result = calculate_otc_facts(
+        context, scene, business_date, db=db, manager=manager, storage=storage
+    )
+    documents = [item for item in result.evidence if isinstance(item, DocumentEvidence)]
     apply_guidance(result, db, context, gateway, cipher, documents)
     require_analysis(db, context, scene)
     return result

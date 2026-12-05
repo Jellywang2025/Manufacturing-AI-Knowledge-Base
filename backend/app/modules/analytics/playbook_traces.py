@@ -30,6 +30,7 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
     def __init__(self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion):
         super().__init__(warehouse, context, mapping)
         self.headers: dict[str, object] = {}
+        self.work_products: dict[str, str] = {}
         self.details: dict[str, list[dict[str, object]]] = defaultdict(list)
         self.batches = {
             key: batch.source_system
@@ -55,18 +56,29 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             )
             or object_code == "production_allocations"
         )
+        product_details = (
+            object_code == "sales_orders"
+            and selectors is not None
+            and fields_key == ("sales_order_no", "product_code")
+        )
         rows = super().rows(
             object_code,
             fields,
             selectors=selectors,
-            include_source=include_source or sources,
+            include_source=include_source or sources or product_details,
             respect_related_ownership=respect_related_ownership,
         )
         if sources:
             self.details[object_code].extend(rows)
+        elif product_details:
+            self.details["allocation_products"].extend(rows)
         elif object_code == "sales_orders" and include_source:
             self.headers.update(
                 (text_value(row["sales_order_no"]), row["order_quantity"]) for row in rows
+            )
+        elif object_code == "work_orders" and "product_code" in fields:
+            self.work_products.update(
+                (text_value(row["work_order_no"]), text_value(row["product_code"])) for row in rows
             )
         return rows
 
@@ -101,6 +113,9 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             for item in work
             for allocation in item.allocations
         }
+        allocated_products = {
+            (order_no, self.work_products[work_no]) for work_no, order_no, _ in allocations
+        }
         chosen = [
             (row, "订单数量明细", text_value(row["sales_order_no"]))
             for row in self.details["sales_orders"]
@@ -126,6 +141,12 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
                 quantity(row["allocated_quantity"]),
             )
             in allocations
+        )
+        chosen.extend(
+            (row, "合产对应订单明细", text_value(row["sales_order_no"]))
+            for row in self.details["allocation_products"]
+            if (text_value(row["sales_order_no"]), text_value(row["product_code"]))
+            in allocated_products
         )
         evidence = {}
         for row, label, number in chosen:

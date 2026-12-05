@@ -52,14 +52,13 @@ def contract_matches(
             for customer, label in warehouse.scan(
                 binding, (code, name), relation=(code, customer_ids), within_scope=False
             ):
-                if label := normalized(text_value(label)):
-                    customers[text_value(customer)].add(label)
+                customers[str(customer or "").strip()].add(normalized(str(label or "")))
     return {
         number: [
             ContractRecord(
                 identity,
                 number,
-                next(iter(names)) if len(names) == 1 else None,
+                next(iter(names)) if len(names) == 1 and "" not in names else None,
                 row.batch,
                 row.source_no,
                 row.signed_date,

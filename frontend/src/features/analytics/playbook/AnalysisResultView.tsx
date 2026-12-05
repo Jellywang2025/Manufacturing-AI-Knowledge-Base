@@ -34,7 +34,7 @@ function OriginalEvidence({ api, transfer, item }: {
       <div><dt>关联合同</dt><dd>{item.contract_no}</dd></div>
       <div><dt>留档原件版次</dt><dd>{item.document_version}</dd></div>
       <div><dt>依据</dt><dd>{item.label}</dd></div>
-      <div><dt>当前取材状态</dt><dd>{reference.eligible_for_formal ? '有效' : '历史依据'}</dd></div>
+      <div><dt>依据状态</dt><dd>{reference.eligible_for_formal ? '分析时正式依据' : '历史依据'}</dd></div>
       <div><dt>引用位置</dt><dd>第 {item.page_no} 页</dd></div>
     </dl>
     {reference.corrected && <p className="analysis-warning">此依据已更正，下面保留分析时的原文位置。</p>}
@@ -85,6 +85,20 @@ export function AnalysisResultView({ result, api, transfer }: {
       </div>
       <Panel title="归因结论与跟进">
         <p className="analysis-conclusion">{result.narrative}</p>
+        {result.framework_execution && <dl className="analysis-framework">
+          <div>
+            <dt>框架合同执行率</dt>
+            <dd>{result.framework_execution.rate === null ? '暂不可核算'
+              : new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 })
+                .format(Number(result.framework_execution.rate))}</dd>
+          </div>
+          <div>
+            <dt>{result.framework_execution.rate === null ? '缺少依据' : '核算依据'}</dt>
+            {result.framework_execution.rate === null
+              ? result.framework_execution.reasons.map((reason) => <dd className="muted" key={reason}>{reason}</dd>)
+              : <dd className="muted">已交付 {result.framework_execution.delivered_quantity} 件 ÷ 合同约定 {result.framework_execution.agreed_quantity} 件</dd>}
+          </div>
+        </dl>}
         <div className="analysis-charts" role="img" aria-label={`${result.chart.title}与${result.trend.title}`}>
           <Suspense fallback={<p role="status" className="muted">正在绘制图表…</p>}>
             <Chart data={result.chart} />
@@ -118,13 +132,17 @@ export function AnalysisResultView({ result, api, transfer }: {
         {result.evidence_notice && <p className="analysis-warning">{result.evidence_notice}</p>}
         <div className="analysis-evidence">
           {result.evidence.map((item) => {
-            const document = item.kind === 'document';
-            const key = document ? item.evidence_id : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}`;
+            const key = item.kind === 'document' ? `document/${item.evidence_id}`
+              : item.kind === 'settlement' ? `settlement/${item.revision_id}`
+                : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}`;
+            const label = item.kind === 'document' ? item.filename
+              : item.kind === 'settlement' ? `人工补录说明 · ${item.contract_no}`
+                : `${item.label} · ${item.raw_doc_no}`;
             return <Button key={key} aria-expanded={selected === item} onClick={(event) => {
               trigger.current = event.currentTarget;
               setSelected(item);
             }}>
-              {document ? item.filename : `${item.label} · ${item.raw_doc_no}`}
+              {label}
             </Button>;
           })}
         </div>
@@ -133,11 +151,19 @@ export function AnalysisResultView({ result, api, transfer }: {
     </div>
     {selected && <aside className="panel analysis-drawer" aria-label="原始依据" ref={drawer} tabIndex={-1}
       onKeyDown={(event) => { if (event.key === 'Escape') closeEvidence(); }}>
-      <div className="panel-heading"><h2>{selected.kind === 'document' ? '合同原文定位' : '原始单据'}</h2>
+      <div className="panel-heading"><h2>{selected.kind === 'document' ? '合同原文定位'
+        : selected.kind === 'settlement' ? '人工补录说明' : '原始单据'}</h2>
         <Button onClick={closeEvidence}>关闭依据</Button>
       </div>
       <div className="panel-body">{selected.kind === 'document' ? <OriginalEvidence
-        key={selected.evidence_id} api={api} transfer={transfer} item={selected} /> :
+        key={selected.evidence_id} api={api} transfer={transfer} item={selected} />
+        : selected.kind === 'settlement' ? <dl className="analysis-detail-list">
+          <div><dt>关联合同</dt><dd>{selected.contract_no}</dd></div>
+          <div><dt>补录记录</dt><dd>{selected.revision_id} · 第 {selected.version} 次</dd></div>
+          <div><dt>补录人</dt><dd>{selected.username}</dd></div>
+          <div><dt>补录时间</dt><dd>{displayTime(selected.created_at)}</dd></div>
+          <div><dt>情况说明</dt><dd>{selected.explanation}</dd></div>
+        </dl> :
         <dl className="analysis-detail-list">
           <div><dt>原始单号</dt><dd>{selected.raw_doc_no}</dd></div>
           <div><dt>业务单号</dt><dd>{selected.business_no}</dd></div>

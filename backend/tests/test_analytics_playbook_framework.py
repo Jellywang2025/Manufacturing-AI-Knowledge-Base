@@ -1,0 +1,247 @@
+import os
+from datetime import timedelta
+from decimal import Decimal
+from typing import cast
+
+import pytest
+from fastapi import FastAPI
+from fastapi.security import HTTPAuthorizationCredentials
+from starlette.requests import Request
+from test_analytics_playbook_contract import FULFILLMENT, PlaybookCase, active_version, run_analysis
+from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
+from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
+from test_analytics_playbook_live_ui import test_live_otc_workbench as run_live_workbench
+
+from app.core.policy import get_permission_context
+from app.modules.analytics.playbook_service import calculate_otc_facts
+from tests.test_analytics_overview_contract import checked, read
+from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
+from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
+from tests.test_system_contract import API
+
+
+def prepare_contract_quantity(case: PlaybookCase, agreed: int) -> tuple[str, int | str]:
+    client, admin = case.client, case.admin
+    draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    draft["enabled_paths"].append("direct")
+    bindings = {item["object"]: item for item in draft["bindings"]}
+    employee_dept = read(client, case.employee.auth, f"{API}/auth/me")["dept_id"]
+    chair_dept = read(client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+
+    def day(offset: int) -> str:
+        return (case.today + timedelta(days=offset)).isoformat()
+
+    contract_fields = (
+        "contract_no",
+        "customer_no",
+        "contract_type",
+        "signed_date",
+        "contract_amount",
+        "contract_quantity",
+        "owner_user_id",
+        "department_id",
+    )
+    names = ("HT-77", "HT-88", "HT-TODAY", "HT-LATE", "HT-SOON", "HT-TRIGGER", "HT-PAID")
+    contract_batch = land_sheet(
+        client,
+        admin,
+        "overview_contracts",
+        list(contract_fields),
+        [
+            ("HT-01", "C-01", "framework", day(-30), 1000, agreed, case.employee.id, employee_dept),
+            ("HT-31", "C-01", "framework", day(-30), 900, 50, case.chair.id, chair_dept),
+            *(
+                (key, "C-01", "direct", day(-30), 800, 1000, case.chair.id, chair_dept)
+                for key in names
+            ),
+        ],
+    )
+    bindings["contracts"]["fields"] = {key: key for key in contract_fields}
+    bindings["contracts"]["source"]["batch_id"] = contract_batch
+    land_sheet(
+        client,
+        admin,
+        "overview_opportunities",
+        ["opportunity_no", "customer_no", "contract_no"],
+        [("CRM-DIRECT", "C-01", "HT-77"), ("CRM-FRAME", "C-01", "HT-31")],
+    )
+    bindings["opportunities"]["source"] = {"table_name": "raw_overview_opportunities"}
+    sales_fields = bindings["sales_orders"]["fields"]
+    land_sheet(
+        client,
+        admin,
+        "overview_sales_orders",
+        list(sales_fields.values()),
+        [
+            tuple(
+                {
+                    "sales_order_no": order,
+                    "contract_no": contract,
+                    "opportunity_no": opportunity,
+                    "product_code": "P-01",
+                    "order_quantity": 100,
+                    "order_amount": 500,
+                    "promised_date": day(1),
+                    "owner_user_id": case.chair.id,
+                    "department_id": chair_dept,
+                }.get(key)
+                for key in sales_fields
+            )
+            for order, contract, opportunity in (
+                ("OTC-DIRECT", "HT-77", "CRM-DIRECT"),
+                ("OTC-FRAME", "HT-31", "CRM-FRAME"),
+            )
+        ],
+    )
+    bindings["sales_orders"]["source"] = {"table_name": "raw_overview_sales_orders"}
+    land_sheet(
+        client,
+        admin,
+        "overview_shipments",
+        [
+            "shipment_no",
+            "sales_order_no",
+            "shipped_quantity",
+            "shipped_date",
+            "customer_signed_at",
+            "signed_quantity",
+        ],
+        [
+            ("SH-DIRECT", "OTC-DIRECT", 80, day(-1), day(0), 78),
+            ("SH-FRAME", "OTC-FRAME", 20, day(-1), day(0), 10),
+        ],
+    )
+    bindings["shipments"]["source"] = {"table_name": "raw_overview_shipments"}
+    source_name = "playbook_framework_receipts"
+    source_table = f"raw_{source_name}"
+    receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    receipt_batch = land_sheet(
+        client,
+        admin,
+        source_name,
+        list(receipt_fields),
+        [
+            ("SH-103", day(-2), 50),
+        ],
+    )
+    draft["bindings"].append(
+        {
+            "object": "shipments",
+            "kind": "detail",
+            "source": {
+                "batch_id": receipt_batch,
+                "table_name": source_table,
+                "sheet_name": source_name,
+            },
+            "fields": {key: key for key in receipt_fields},
+        }
+    )
+    draft["joins"].append(
+        {
+            "from_table": source_table,
+            "from_column": "shipment_no",
+            "to_table": "raw_overview_shipments",
+            "to_column": "shipment_no",
+        }
+    )
+    checked_mapping = validate(client, admin, draft)
+    assert checked_mapping["valid"], checked_mapping["issues"]
+    mapping_id = activate(client, admin, draft)["id"]
+    card = client.post(
+        RULINGS,
+        headers=case.chair.auth,
+        json={
+            "name": "框架合同交付裁决",
+            "metric_code": "delivered_quantity",
+            "owner_user_id": case.chair.id,
+            "mapping_version_id": mapping_id,
+            "batch_id": case.shipment_batch,
+            "positions": [
+                {"department_id": case.sales, "method": SHIP},
+                {"department_id": chair_dept, "method": SIGN},
+            ],
+        },
+    )
+    checked(card, 201)
+    card_path = f"{RULINGS}/{card.json()['id']}"
+    active_version(client, case.chair.auth, card_path, SHIP, case.today - timedelta(days=1))
+    return card_path, contract_batch
+
+
+def test_framework_contract_rate_uses_scoped_orders_and_current_delivery_ruling(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    card, contract_batch = prepare_contract_quantity(case, 200)
+    shipped = run_analysis(case, case.chair, FULFILLMENT)
+    assert shipped["framework_execution"] == {
+        "unit": "ratio",
+        "rate": "0.6",
+        "delivered_quantity": "150",
+        "agreed_quantity": "250",
+        "reasons": [],
+    }
+    assert shipped["metrics"]["framework_execution_rate"] == "0.6"
+    assert shipped["metrics"]["delivered_quantity"] == "230"
+    denominators = [item for item in shipped["evidence"] if item.get("label") == "框架合同约定数量"]
+    assert {item["raw_doc_no"] for item in denominators} == {"HT-01", "HT-31"}
+    assert all(item["batch_id"] == contract_batch for item in denominators)
+    assert contract_batch in shipped["batch_ids"]
+    employee = run_analysis(case, case.employee, FULFILLMENT)
+    assert employee["metrics"]["framework_execution_rate"] is None
+    assert "范围无法完整核对" in str(employee["framework_execution"]["reasons"])
+    assert employee["framework_execution"]["agreed_quantity"] is None
+
+    active_version(case.client, case.chair.auth, card, SIGN, case.today)
+    signed = run_analysis(case, case.chair, FULFILLMENT)
+    assert signed["metrics"]["framework_execution_rate"] == "0.5"
+    assert signed["framework_execution"]["delivered_quantity"] == "125"
+    assert signed["metrics"]["delivered_quantity"] == "203"
+
+    state = cast(FastAPI, case.client.app).state
+    with state.session_factory() as db:
+        request = Request(
+            {
+                "type": "http",
+                "app": case.client.app,
+                "headers": [(b"x-workspace-id", str(case.chair.workspace).encode())],
+                "query_string": b"",
+            }
+        )
+        token = case.chair.auth["Authorization"].removeprefix("Bearer ")
+        context = get_permission_context(
+            request,
+            db,
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+        )
+        sent = len(case.traffic.prompts)
+        facts = calculate_otc_facts(
+            context,
+            FULFILLMENT,
+            case.today,
+            db=db,
+            manager=state.duckdb_manager,
+            storage=state.storage_provider,
+        )
+        assert facts.metrics["framework_execution_rate"] == Decimal("0.5")
+        assert len(case.traffic.prompts) == sent
+
+
+def test_framework_contract_rate_with_zero_denominator_is_unavailable(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    prepare_contract_quantity(case, 0)
+    result = run_analysis(case, case.chair, FULFILLMENT)
+    assert result["metrics"]["framework_execution_rate"] is None
+    assert "约定数量为零" in str(result["framework_execution"]["reasons"])
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_S2_UI_FRAMEWORK"),
+    reason="需要工单 #21 独占 Chrome 验证脚本",
+)
+def test_chrome_framework_contract_execution_rate(playbook_case: PlaybookCase) -> None:
+    assert os.environ.get("MAKB_S2_CHROME_SCRIPT")
+    prepare_contract_quantity(playbook_case, 200)
+    run_live_workbench(playbook_case)
