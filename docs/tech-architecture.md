@@ -65,6 +65,8 @@ flowchart TB
 
 同一套 3 容器镜像（`app` / `postgres` / `minio`），仅通过 `.env` 运行模式与反代配置切换两种形态：
 
+在标准部署的 `deploy/.env` 中，默认对话模型填入 `DEFAULT_LLM_MODEL`。供应方另配检索向量模型时，把其模型名填入 `DEFAULT_EMBEDDING_MODEL`。两类请求使用同一个已生效的 OpenAI 兼容服务地址。向量模型留空时，当前对话模型还需支持向量接口。
+
 ### 3.1 形态 A：单厂内网私有化部署（正式交付主力）
 - **硬件门槛**：单台 8–16G 内存、4–8 核 CPU Linux/Windows 服务器即可稳跑（有无 GPU 均可）。
 - **网络与端口安全**：

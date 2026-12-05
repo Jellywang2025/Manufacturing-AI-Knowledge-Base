@@ -7,6 +7,14 @@ import { ArchivePage } from '../features/fde-checklist/ArchivePage';
 import { ChecklistPage } from '../features/fde-checklist/ChecklistPage';
 import { ExtractAndLoad } from '../features/ingestion/extract-and-load/ExtractAndLoad';
 import { QualityAndGap } from '../features/ingestion/quality-and-gap/QualityAndGap';
+import { KnowledgeChat } from '../features/knowledge/chat/KnowledgeChat';
+import { ContractLedger } from '../features/knowledge/contracts/ContractLedger';
+import { createLibraryTransfer } from '../features/knowledge/library/api';
+import { Library } from '../features/knowledge/library/Library';
+import { MappingPage } from '../features/ontology/mapping/MappingPage';
+import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
+import { RulingPage } from '../features/ontology/rulings/RulingPage';
+import { canReadRulings } from '../features/ontology/rulings/types';
 import { Organization } from '../features/system/Organization';
 import { SystemSettings } from '../features/system/SystemSettings';
 import type { Profile, Workspace } from '../features/system/types';
@@ -63,6 +71,7 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const workspaceId = activeWorkspace?.id ?? null;
   const scopedApi = useMemo(() => createApi(token, workspaceId, logout), [token, workspaceId, logout]);
   const attachmentTransfer = useMemo(() => createAttachmentTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
+  const libraryTransfer = useMemo(() => createLibraryTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
 
   const error = profile.error ?? workspaceResource.error;
   if (error) return <main className="login-page"><div className="login-card">
@@ -72,6 +81,7 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   if (!profile.value || !workspaceResource.value) return <main className="login-page" aria-busy="true"><p role="status">正在进入工作台…</p></main>;
 
   const user = profile.value;
+  const knowledgeContext = `${user.user_id}/${workspaceId}`;
   const target = user.is_fde_admin ? paths.organization : paths.overview;
   return <Routes>
     <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
@@ -89,6 +99,21 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
         ? <ArchivePage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
       <Route path={paths.sources} element={<ExtractAndLoad key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={paths.dataQuality} element={<QualityAndGap key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
+      <Route path={`${paths.library}/:documentId?`} element={<Library key={workspaceId}
+        api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
+      <Route path={paths.knowledgeChat} element={<KnowledgeChat key={knowledgeContext} api={scopedApi}
+        transfer={libraryTransfer} hasWorkspace={workspaceId !== null}
+        canRead={user.is_fde_admin || user.permissions?.includes('knowledge:read') === true} />} />
+      <Route path={paths.contracts} element={canReadMapping(user)
+        ? <ContractLedger key={knowledgeContext} api={scopedApi} transfer={libraryTransfer} hasWorkspace={workspaceId !== null} />
+        : <Navigate to={target} replace />} />
+      <Route path={paths.dataMapping} element={canReadMapping(user)
+        ? <MappingPage key={workspaceId} api={scopedApi} hasWorkspace={workspaceId !== null}
+          canEdit={user.is_fde_admin || user.permissions.includes(activatePermission)} />
+        : <Navigate to={target} replace />} />
+      <Route path={paths.dataMetrics} element={canReadRulings(user)
+        ? <RulingPage key={workspaceId} api={scopedApi} profile={user} hasWorkspace={workspaceId !== null} />
+        : <Navigate to={target} replace />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>

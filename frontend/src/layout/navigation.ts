@@ -7,7 +7,8 @@ export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
-  dataMetrics: '/data/metrics', mcpServices: '/services/mcp',
+  dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
 const navigation: NavigationGroup[] = [
@@ -17,14 +18,15 @@ const navigation: NavigationGroup[] = [
     { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
   ] },
   { title: '文档知识', icon: BookOpen, links: [
-    { to: '/knowledge/chat', label: '知识空间问答', empty: '在有权访问的知识空间中查阅依据并提问。' },
-    { to: '/knowledge/library', label: '企业资料库', empty: '在所属知识空间内查阅已授权的企业资料。' },
+    { to: paths.knowledgeChat, label: '知识空间问答' },
+    { to: paths.library, label: '企业资料库' },
+    { to: paths.contracts, label: '合同台账' },
   ] },
   { title: '数据与本体', icon: Database, links: [
     { to: paths.sources, label: '数据源与落仓' },
     { to: paths.dataQuality, label: '体检与 Data Gap' },
-    { to: paths.dataMapping, label: '对象与表映射', empty: '按业务对象核对与落仓表的对应关系。' },
-    { to: paths.dataMetrics, label: '指标口径裁决', empty: '查看各部门共同确认的指标定义与生效口径。' },
+    { to: paths.dataMapping, label: '对象与表映射' },
+    { to: paths.dataMetrics, label: '指标口径裁决' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
     { to: paths.mcpServices, label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
@@ -37,8 +39,10 @@ const navigation: NavigationGroup[] = [
   ] },
 ];
 
-export function visibleNavigation(isAdmin: boolean): NavigationGroup[] {
+export function visibleNavigation(isAdmin: boolean, showMapping = isAdmin, showRulings = isAdmin): NavigationGroup[] {
   return navigation.filter((group) => !group.adminOnly || isAdmin).map((group) => ({
-    ...group, links: group.links.filter((link) => !link.adminOnly || isAdmin),
+    ...group, links: group.links.filter((link) =>
+      (!link.adminOnly || isAdmin) && (![paths.dataMapping, paths.contracts].includes(link.to) || showMapping)
+      && (link.to !== paths.dataMetrics || showRulings)),
   }));
 }

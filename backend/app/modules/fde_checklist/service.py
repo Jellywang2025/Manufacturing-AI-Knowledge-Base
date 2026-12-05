@@ -361,15 +361,22 @@ class WorkspaceChecklist:
             raise
         return self._attachment_view(attachment, item.title)
 
-    def download(self, attachment_id: int) -> tuple[ArchiveAttachment, bytes]:
+    def locked_attachment(self, attachment_id: int) -> ArchiveAttachment:
         attachment = self._find(ArchiveAttachment, attachment_id)
         item = self._find(ChecklistItem, attachment.item_id, lock=True)
         attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
         if item.deletion_pending or attachment.deletion_pending:
             raise HTTPException(404, "当前附件已移出可下载范围")
-        data = self._storage_call(
+        return attachment
+
+    def attachment_data(self, attachment: ArchiveAttachment) -> bytes:
+        return self._storage_call(
             lambda: self.storage.get(ARCHIVE_NAMESPACE, self.workspace_id, attachment.object_id)
         )
+
+    def download(self, attachment_id: int) -> tuple[ArchiveAttachment, bytes]:
+        attachment = self.locked_attachment(attachment_id)
+        data = self.attachment_data(attachment)
         self._save("attachment.download", attachment_id)
         return attachment, data
 

@@ -1,0 +1,103 @@
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { Button, Feedback } from '../../../components/ui';
+import { ApiError, errorMessage } from '../../../lib/api';
+import type { LibraryTransfer } from '../library/api';
+import type { SourceLine } from './api';
+
+export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor,
+  onLoading, onLoaded, onAccessLost }: {
+  documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
+  evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
+  onAnchor?: (page: number, box: SourceLine['bbox']) => void;
+  onLoading?: () => void; onLoaded?: () => void; onAccessLost?: (message: string) => void;
+}) {
+  const [page, setPage] = useState(initialPage);
+  const [zoom, setZoom] = useState(100);
+  const [retry, setRetry] = useState(0);
+  const start = useRef<[number, number] | null>(null);
+  const [image, setImage] = useState<{
+    page: number; retry: number; url?: string; pages?: number; error?: string;
+    bounds?: [number, number, number, number];
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let url: string | undefined;
+    transfer.preview(documentId, page, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(result.blob);
+      setImage({ page, retry, url, pages: result.pages, bounds: result.bounds });
+      onLoaded?.();
+    }, (error: unknown) => {
+      if (controller.signal.aborted) return;
+      const message = errorMessage(error);
+      setImage({ page, retry, error: message });
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) onAccessLost?.(message);
+    });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [documentId, page, retry, transfer, onLoaded, onAccessLost]);
+  const visible = image?.page === page && image.retry === retry ? image : undefined;
+  const boxes = [
+    ...evidence.filter((line) => line.page_no === page).map((line) => ({ line, context: false })),
+    ...context.filter((line) => line.page_no === page).map((line) => ({ line, context: true })),
+  ];
+  function changePage(value: number) {
+    onLoading?.();
+    setPage(value);
+    onPage?.(value);
+  }
+  function point(event: PointerEvent<HTMLDivElement>): [number, number] {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const [left, top, width, height] = visible?.bounds ?? [0, 0, 1, 1];
+    return [
+      Math.min(1, Math.max(0, ((event.clientX - rect.x) / rect.width - left) / width)),
+      Math.min(1, Math.max(0, ((event.clientY - rect.y) / rect.height - top) / height)),
+    ];
+  }
+
+  return <section className="review-original" aria-label="整页原件">
+    <div className="review-page-tools">
+      <Button disabled={page <= 1 || !visible?.url} onClick={() => changePage(page - 1)}>上一页</Button>
+      <span>第 {page}{image?.pages ? ` / ${image.pages}` : ''} 页</span>
+      <Button disabled={!visible?.url || page >= (image?.pages ?? page)} onClick={() => changePage(page + 1)}>下一页</Button>
+      <span className="review-spacer" />
+      <Button aria-label="缩小" disabled={zoom <= 70} onClick={() => setZoom((value) => value - 30)}>−</Button>
+      <span aria-label="缩放比例">{zoom}%</span>
+      <Button aria-label="放大" disabled={zoom >= 250} onClick={() => setZoom((value) => value + 30)}>＋</Button>
+    </div>
+    <div className="review-page-scroll">
+      {visible?.error && <div><Feedback error={visible.error} />
+        <Button onClick={() => { onLoading?.(); setRetry((value) => value + 1); }}>重新加载原页</Button></div>}
+      {!visible && <p role="status" className="muted">正在加载第 {page} 页…</p>}
+      {visible?.url && <div className={onAnchor ? 'review-page-image selecting' : 'review-page-image'}
+        style={{ width: `${zoom}%` }}
+        onPointerDown={onAnchor ? (event) => {
+          start.current = point(event);
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } : undefined}
+        onPointerCancel={() => { start.current = null; }}
+        onPointerUp={onAnchor ? (event) => {
+          if (!start.current) return;
+          const [x1, y1] = start.current;
+          const [x2, y2] = point(event);
+          start.current = null;
+          if (Math.abs(x2 - x1) > .005 && Math.abs(y2 - y1) > .005) {
+            onAnchor(page, [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
+          }
+        } : undefined}>
+        <img src={visible.url} alt={`${filename}，第 ${page} 页`} draggable={false} />
+        {boxes.map(({ line, context: nearby }, index) => {
+          const [x1, y1, x2, y2] = line.bbox;
+          const [left, top, width, height] = visible.bounds ?? [0, 0, 1, 1];
+          return <span aria-label={nearby && boxes.some((box) => !box.context) ? '上下文高亮'
+            : index === 0 ? '原文高亮' : '原文位置'} key={index}
+          className={nearby ? 'review-box nearby' : 'review-box'}
+          style={{ left: `${(left + x1 * width) * 100}%`, top: `${(top + y1 * height) * 100}%`,
+            width: `${(x2 - x1) * width * 100}%`, height: `${(y2 - y1) * height * 100}%` }} />;
+        })}
+      </div>}
+    </div>
+  </section>;
+}

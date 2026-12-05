@@ -1,0 +1,216 @@
+import { FileText } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { ApiError, errorMessage, type Api } from '../../../lib/api';
+import { useResource } from '../../../lib/use-resource';
+import { spacesPath, type LibraryTransfer, type Space } from '../library/api';
+import { questionsPath, type Answer, type Citation, type QuestionSummary } from './api';
+import { CitationDrawer, Correction } from './CitationDrawer';
+import './knowledge-chat.css';
+import '../review/review.css';
+
+type View = { kind: 'loading'; id?: number } | { kind: 'error'; message: string }
+  | { kind: 'answer'; value: Answer; citation?: Citation };
+
+const historyTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+
+export function KnowledgeChat({ api, transfer, hasWorkspace, canRead }: {
+  api: Api; transfer: LibraryTransfer; hasWorkspace: boolean; canRead: boolean;
+}) {
+  const [spaceId, setSpaceId] = useState('');
+  const spaces = useResource<Space[]>(api, hasWorkspace && canRead ? spacesPath : null);
+  return <div className="page-stack">
+    <div className="page-heading"><h1>知识空间问答</h1></div>
+    {!hasWorkspace && <section className="panel empty-panel">请先选择企业工作空间。</section>}
+    {hasWorkspace && !canRead && <Feedback error="当前账号没有知识空间阅读权限。" />}
+    {hasWorkspace && canRead && <ResourceState state={spaces}>{(items) => items.length ? <>
+      <section className="panel knowledge-space">
+        <Field label="知识空间"><select value={spaceId} onChange={(event) => setSpaceId(event.target.value)}>
+          <option value="">选择知识空间</option>
+          {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
+        </select></Field>
+      </section>
+      {items.some((space) => String(space.id) === spaceId) &&
+        <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api} transfer={transfer} />}
+    </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
+  </div>;
+}
+
+function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; transfer: LibraryTransfer }) {
+  const [revision, setRevision] = useState(0);
+  const refreshHistory = useCallback(() => setRevision((value) => value + 1), []);
+  const history = useResource<QuestionSummary[]>(api, path, revision);
+  if ([401, 403, 404].includes(history.errorStatus ?? 0)) {
+    return <Panel title="提问历史">
+      <Feedback error={history.error} />
+      <Button onClick={refreshHistory}>重试加载历史</Button>
+    </Panel>;
+  }
+  return <QuestionThread path={path} api={api} transfer={transfer} history={history} refreshHistory={refreshHistory} />;
+}
+
+function QuestionThread({ path, api, transfer, history, refreshHistory }: {
+  path: string; api: Api; transfer: LibraryTransfer;
+  history: { value?: QuestionSummary[]; error?: string }; refreshHistory: () => void;
+}) {
+  const [question, setQuestion] = useState('');
+  const [view, setView] = useState<View>();
+  const [originalReady, setOriginalReady] = useState(false);
+  const request = useRef<AbortController>(null);
+  const returnFocus = useRef<number>(null);
+  const historyHeading = useRef<HTMLDivElement>(null);
+  const answer = view?.kind === 'answer' ? view.value : undefined;
+  const citation = view?.kind === 'answer' ? view.citation : undefined;
+  const currentId = answer?.id ?? (view?.kind === 'loading' ? view.id : undefined);
+
+  useEffect(() => () => request.current?.abort(), []);
+
+  const accessLost = useCallback((message: string) => {
+    setView({ kind: 'error', message });
+    refreshHistory();
+    historyHeading.current?.focus();
+  }, [refreshHistory]);
+
+  const run = useCallback(async (load: (signal: AbortSignal) => Promise<{
+    value: Answer; citation?: Citation;
+  }>, id?: number, retainDrawer = false) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setOriginalReady(false);
+    if (!retainDrawer) setView({ kind: 'loading', id });
+    try {
+      const result = await load(controller.signal);
+      if (controller.signal.aborted) return;
+      setView({ kind: 'answer', ...result });
+      if (retainDrawer) setOriginalReady(true);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) accessLost(error.message);
+      else setView({ kind: 'error', message: errorMessage(error) });
+    }
+  }, [accessLost]);
+
+  const openHistory = useCallback((id: number) => {
+    void run(async (signal) => ({ value: await api<Answer>(`${path}/${id}`, { signal }) }), id);
+  }, [api, path, run]);
+
+  useEffect(() => {
+    function recheck() {
+      if (document.visibilityState === 'hidden') return;
+      refreshHistory();
+      if (currentId !== undefined) openHistory(currentId);
+    }
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [currentId, openHistory, refreshHistory]);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = question.trim();
+    if (!text || view?.kind === 'loading') return;
+    void run(async (signal) => {
+      const value = await api<Answer>(path, { method: 'POST', body: { question: text }, signal });
+      if (!signal.aborted) {
+        setQuestion((previous) => previous.trim() === text ? '' : previous);
+        refreshHistory();
+      }
+      return { value };
+    });
+  }
+
+  const readCitation = useCallback(async (id: number, citationId: number, signal: AbortSignal) => {
+    const answerPath = `${path}/${id}`;
+    const value = await api<Answer>(answerPath, { signal });
+    signal.throwIfAborted();
+    const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
+    if (source.id !== citationId || !value.citations.some((item) =>
+      item.id === citationId && item.document_id === source.document_id)) {
+      throw new ApiError(404, '资料不存在或无权访问');
+    }
+    return {
+      value: { ...value, citations: value.citations.map((item) => item.id === citationId ? source : item) },
+      citation: source,
+    };
+  }, [api, path]);
+
+  function openCitation(id: number, citationId: number) {
+    returnFocus.current = citationId;
+    void run((signal) => readCitation(id, citationId, signal), id);
+  }
+
+  const citationId = citation?.id;
+  const sourceReady = useCallback(() => {
+    if (currentId === undefined || citationId === undefined) return;
+    void run((signal) => readCitation(currentId, citationId, signal), currentId, true);
+  }, [citationId, currentId, readCitation, run]);
+  const sourceLoading = useCallback(() => {
+    request.current?.abort();
+    setOriginalReady(false);
+  }, []);
+
+  return <div className={citation ? 'knowledge-questions with-citation' : 'knowledge-questions'}>
+    <div className="knowledge-thread">
+      <Panel title="提问">
+        <form className="form-stack" onSubmit={submit}>
+          <Field label="问题"><textarea value={question} onChange={(event) => setQuestion(event.target.value)}
+            placeholder="输入要核对的业务问题" rows={3} required /></Field>
+          <div className="knowledge-actions">
+            <Button type="submit" variant="primary" disabled={!question.trim() || view?.kind === 'loading'}>提问</Button>
+          </div>
+        </form>
+      </Panel>
+      {view?.kind === 'loading' && <p role="status" className="muted">{currentId === undefined ? '正在查找依据并回答…' : '正在核验并读取记录…'}</p>}
+      {view?.kind === 'error' && <Feedback error={view.message} />}
+      {answer && (!citation || originalReady) && <Panel title="回答">
+        <div className="knowledge-answer" aria-live="polite">
+          <h3>{answer.question}</h3>
+          {answer.answer && <p className="tabular">{answer.answer}</p>}
+          {!answer.citations.length && <p className="muted">没有可展示的引用依据。</p>}
+          {!!answer.citations.length && <ul className="knowledge-citations" aria-label="回答引用">
+            {answer.citations.map((source) => <li key={source.id}>
+              <Button className="knowledge-citation" aria-expanded={citation?.id === source.id}
+                ref={(element) => {
+                  if (element && !citation && returnFocus.current === source.id) {
+                    returnFocus.current = null;
+                    element.focus();
+                  }
+                }} onClick={() => openCitation(answer.id, source.id)}>
+                <FileText size={15} aria-hidden="true" /><span>{source.filename}</span><Correction citation={source} />
+              </Button>
+            </li>)}
+          </ul>}
+        </div>
+      </Panel>}
+      <Panel title="提问历史">
+        <div className="knowledge-history" ref={historyHeading} tabIndex={-1}>
+          <ResourceState state={history}>{(items) => items.length ? <ul>
+            {items.map((item) => {
+              const time = item.created_at ? Date.parse(item.created_at) : NaN;
+              const duplicate = items.some((other) => other.id !== item.id && other.question === item.question);
+              return <li key={item.id}><Button aria-pressed={currentId === item.id}
+                onClick={() => { returnFocus.current = null; openHistory(item.id); }}>
+                <span>{item.question}</span>
+                {(Number.isFinite(time) || duplicate) && <span>
+                  {Number.isFinite(time) && <time className="muted tabular" dateTime={item.created_at}>{historyTime.format(time)}</time>}
+                  {duplicate && <small className="muted tabular"> · 记录 {item.id}</small>}
+                </span>}
+              </Button></li>;
+            })}
+          </ul> : <p className="muted">此空间暂无提问记录。</p>}</ResourceState>
+          {history.error && <Button onClick={refreshHistory}>重试加载历史</Button>}
+        </div>
+      </Panel>
+    </div>
+    {answer && citation && <CitationDrawer key={`${answer.id}/${citation.id}`} api={api} citation={citation} transfer={transfer}
+      ready={originalReady}
+      onClose={() => {
+        if (originalReady) setView({ kind: 'answer', value: answer });
+        else openHistory(answer.id);
+      }} onLoading={sourceLoading} onLoaded={sourceReady} onAccessLost={accessLost} />}
+  </div>;
+}

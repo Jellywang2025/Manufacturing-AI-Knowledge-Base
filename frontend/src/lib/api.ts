@@ -15,6 +15,7 @@ export function createApi(token?: string, workspaceId?: number | null, expired?:
     if (body) headers.set('Content-Type', 'application/json');
     const response = await fetch(`/api/v1${path}`, {
       headers, method, signal, body: body ? JSON.stringify(body) : undefined,
+      cache: token ? 'no-store' : undefined,
     });
     if (!response.ok) {
       if (response.status === 401 && !signal?.aborted) expired?.();

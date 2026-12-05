@@ -1,14 +1,17 @@
-from collections.abc import Iterator
+from asyncio import Lock
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from sqlite3 import Connection as SQLiteConnection
 from typing import Annotated
 
 from alembic.config import Config
 from fastapi import Depends, Request
+from fastapi.concurrency import contextmanager_in_threadpool
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from alembic import command
 from app.core.config import DatabaseSettings
@@ -22,11 +25,14 @@ def make_engine(settings: DatabaseSettings) -> Engine:
     url = make_url(settings.database_url.get_secret_value())
     if url.drivername in {"postgresql", "postgres"}:
         url = url.set(drivername="postgresql+psycopg")
-    if url.get_backend_name() == "sqlite" and url.database in {None, "", ":memory:"}:
+    if url.get_backend_name() == "sqlite":
+        # 本地 SQLite 的请求与识别队列共用一个连接，避免读事务同时升级为写事务。
         engine = create_engine(
             url,
             connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
             hide_parameters=True,
         )
     else:
@@ -58,9 +64,18 @@ def migrate(engine: Engine) -> None:
         command.upgrade(config, "head")
 
 
-def get_db(request: Request) -> Iterator[Session]:
+@asynccontextmanager
+async def db_session(request: Request) -> AsyncIterator[Session]:
     factory: sessionmaker[Session] = request.app.state.session_factory
-    with factory() as db:
+    sqlite_lock: Lock | None = request.app.state.sqlite_session_lock
+    # 在事件循环等待 SQLite 会话，避免取连接的请求占满处理当前事务所需的线程。
+    lock = sqlite_lock if sqlite_lock is not None else nullcontext()
+    async with lock, contextmanager_in_threadpool(factory()) as db:
+        yield db
+
+
+async def get_db(request: Request) -> AsyncIterator[Session]:
+    async with db_session(request) as db:
         yield db
 
 

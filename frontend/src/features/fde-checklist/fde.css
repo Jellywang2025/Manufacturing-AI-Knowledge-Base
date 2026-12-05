@@ -180,3 +180,4 @@
   .fde-item-content { grid-template-columns: minmax(0, 1fr); }
   .fde-item-actions { justify-content: flex-start; }
 }
+.transfer-file-settings { margin: 0; padding: 0; border: 0; min-width: 0; }

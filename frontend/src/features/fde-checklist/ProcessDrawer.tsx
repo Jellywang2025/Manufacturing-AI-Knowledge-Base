@@ -9,6 +9,7 @@ import {
 } from './api';
 import { AttachmentList, NoteTimeline } from './ArchiveRecords';
 import { ArchiveBoundary, ConfirmDelete, FdeResourceState, ToolLink } from './shared';
+import { AttachmentTransferAction } from './TransferAttachment';
 
 type RecordToDelete = { kind: 'note'; value: ArchiveNote } | { kind: 'attachment'; value: ArchiveAttachment };
 
@@ -113,10 +114,13 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
         </Field>}
         <FdeResourceState data={attachments} retry={refresh}>
           {(records) => <AttachmentList attachments={records} transfer={transfer} disabled={changes.pending}
-            actions={(attachment) => !item.deletion_pending && <Button disabled={!canChange}
-              onClick={() => setDeleting({ kind: 'attachment', value: attachment })}>
-              {attachment.deletion_pending ? '重试删除' : '删除附件'}
-            </Button>} />}
+            actions={(attachment) => !item.deletion_pending && <>
+              <AttachmentTransferAction api={api} attachment={attachment} disabled={!canChange} />
+              <Button disabled={!canChange}
+                onClick={() => setDeleting({ kind: 'attachment', value: attachment })}>
+                {attachment.deletion_pending ? '重试删除' : '删除附件'}
+              </Button>
+            </>} />}
         </FdeResourceState>
       </section>
       {!editing && !deleting && <Feedback {...changes.result} />}

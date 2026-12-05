@@ -46,7 +46,9 @@ export function ResourceState<T>({ state, children }: {
   return children(state.value);
 }
 
-export function Modal({ title, children, onDismiss }: { title: string; children: ReactNode; onDismiss?: () => void }) {
+export function Modal({ title, children, onDismiss, className }: {
+  title: string; children: ReactNode; onDismiss?: () => void; className?: string;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   const headingId = useId();
   useEffect(() => {
@@ -54,7 +56,7 @@ export function Modal({ title, children, onDismiss }: { title: string; children:
     dialog?.showModal();
     return () => { if (dialog?.open) dialog.close(); };
   }, []);
-  return <dialog ref={ref} aria-labelledby={headingId} onCancel={(event) => { event.preventDefault(); onDismiss?.(); }}>
+  return <dialog ref={ref} className={className} aria-labelledby={headingId} onCancel={(event) => { event.preventDefault(); onDismiss?.(); }}>
     <h2 id={headingId}>{title}</h2>{children}
   </dialog>;
 }

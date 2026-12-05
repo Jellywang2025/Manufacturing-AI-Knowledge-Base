@@ -1,0 +1,91 @@
+.ruling-card-list,
+.ruling-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ruling-card-list,
+.ruling-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.ruling-page button[aria-pressed="true"] {
+  color: var(--accent-enterprise);
+  border-color: currentColor;
+}
+
+.ruling-fields,
+.ruling-history-grid,
+.ruling-provenance {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 12px 20px;
+}
+
+.ruling-fields > *,
+.ruling-history-grid > * {
+  min-width: 0;
+}
+
+.ruling-history {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+
+.ruling-provenance {
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.ruling-provenance dt,
+.ruling-results small {
+  color: var(--text-muted);
+}
+
+.ruling-provenance dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.ruling-documents,
+.ruling-confirm {
+  margin-top: 16px;
+}
+
+.ruling-documents summary {
+  cursor: pointer;
+}
+
+.ruling-documents p {
+  max-height: 16rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.ruling-results li {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-default);
+}
+
+.ruling-results li:first-child {
+  padding-top: 0;
+}
+
+.ruling-results li:last-child {
+  border-bottom: 0;
+}
+
+.ruling-results li > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ruling-results p {
+  margin: 8px 0 4px;
+}

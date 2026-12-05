@@ -1,5 +1,7 @@
+from asyncio import Event, Lock, create_task, wait_for
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from logging import getLogger
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -21,6 +23,17 @@ from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIO
 from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
 from app.modules.ingestion.router_quality import router as quality_router
+from app.modules.knowledge.contract_router import router as contract_router
+from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
+from app.modules.knowledge.qa_router import router as knowledge_qa_router
+from app.modules.knowledge.recognition import OfflineOcr
+from app.modules.knowledge.recognition_queue import run_one
+from app.modules.knowledge.review_router import router as review_router
+from app.modules.knowledge.router import router as knowledge_router
+from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
+from app.modules.ontology.router_mapping import router as mapping_router
+from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
+from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -39,7 +52,14 @@ def create_app(
     storage = create_storage_provider(settings)
     engine = make_engine(settings)
     factory = make_session_factory(engine)
-    permission_catalog = dict(module_permissions or {}) | INGESTION_PERMISSIONS | QUALITY_PERMISSIONS
+    permission_catalog = (
+        dict(module_permissions or {})
+        | INGESTION_PERMISSIONS
+        | QUALITY_PERMISSIONS
+        | KNOWLEDGE_PERMISSIONS
+        | MAPPING_PERMISSIONS
+        | RULING_PERMISSIONS
+    )
 
     def prepare_database() -> None:
         migrate(engine)
@@ -48,19 +68,40 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+        shutdown = Event()
+
+        async def process_recognition() -> None:
+            while not shutdown.is_set():
+                try:
+                    if await run_in_threadpool(run_one, _application, engine, factory):
+                        continue
+                except Exception as error:  # noqa: BLE001 - 后台任务失败不应结束资料库服务
+                    getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
+                try:
+                    await wait_for(shutdown.wait(), timeout=0.4)
+                except TimeoutError:
+                    continue
+
         try:
             await run_in_threadpool(prepare_database)
-            yield
+            worker = create_task(process_recognition())
+            try:
+                yield
+            finally:
+                shutdown.set()
+                await worker
         finally:
             await run_in_threadpool(engine.dispose)
 
     app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
     app.state.settings = settings
     app.state.session_factory = factory
+    app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
+    app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
 
@@ -81,6 +122,12 @@ def create_app(
     app.include_router(checklist_router, prefix="/api/v1")
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
+    app.include_router(knowledge_router, prefix="/api/v1")
+    app.include_router(knowledge_qa_router, prefix="/api/v1")
+    app.include_router(contract_router, prefix="/api/v1")
+    app.include_router(review_router, prefix="/api/v1")
+    app.include_router(mapping_router, prefix="/api/v1")
+    app.include_router(ruling_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
 
