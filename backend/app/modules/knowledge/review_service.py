@@ -1,8 +1,10 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import date
 from decimal import Decimal
+from itertools import pairwise
 from typing import Any
-from unicodedata import east_asian_width
+from unicodedata import east_asian_width, normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -19,13 +21,22 @@ from app.modules.knowledge.permissions import (
     readable_documents,
 )
 from app.modules.knowledge.review_extraction import (
+    CONDITION_CONTEXT,
+    CONDITION_LEAD,
     CONFLICTING_VALUES,
+    DATE,
     DATE_FIELDS,
+    LABELS,
     NUMBER,
+    OTHER_DATE,
+    TITLE,
     CandidateLine,
     Fact,
+    calendar_value,
     commercial_fact,
     correction_value,
+    delivery_fact,
+    extract,
     normalized,
     numeric_field,
     page_lines,
@@ -45,6 +56,66 @@ from app.modules.knowledge.review_types import (
     SourceLine,
 )
 from app.modules.system.models import User, as_utc
+
+MASKED_DIGIT = r"[\d?█■□�]"
+DATE_SPAN = re.compile(
+    rf"{DATE.pattern}|(?<!\d)\d{{4}}-\d{{2}}-\d{{2}}(?!\d)"
+    rf"|{MASKED_DIGIT}{{4}}\s*年\s*{MASKED_DIGIT}{{1,2}}\s*月\s*"
+    rf"{MASKED_DIGIT}{{1,2}}\s*[日号]"
+)
+DATE_UNCERTAIN = re.compile(
+    r"待定|未确定|(?:待|需|须).{0,12}(?:确认|核实|核验|核对)|(?:是否|能否)(?:属实|正确|准确|确定|确认)"
+)
+DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
+DATE_CLAUSE_SEPARATOR = ",，;；。"
+DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
+AFTER_DATE_CLAUSE = (
+    r"(?:(?<=\d[日号])|(?<=\d\s[日号])|(?<=\d{4}-\d{2}-\d{2})"
+    r"|(?<=[货毕])|(?<=交付)|(?<=送达)|(?<=完成)"
+    r"|(?<=作废)|(?<=废止)|(?<=取消)|(?<=不再适用)|(?<=待定))"
+)
+UNRELATED_DATE_LABEL = r"(?:实付|付款|支付|签订|签署|签收|验收|结算|发票)(?:日期|时间|日|期限)"
+OTHER_DATE_LABEL = re.compile(
+    rf"{UNRELATED_DATE_LABEL}"
+    rf"(?:[:=为是])?(?:(?:已|仍)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern}))?$"
+)
+PROVISIONAL_DATE = r"(?<!预计)(?<!预期)(?<!计划)(?<!暂定)(?<!拟定)(?<!要求)"
+DATE_ORIGIN_LABELS = {
+    "delivery_date": r"(?:约定(?:交货|交付|供货|到货)|交货|交付|供货)(?:日期|时间|日|期限)",
+    "actual_arrival_date": r"实际(?:到货|送达)(?:日期|时间|日)",
+    "completion_deadline": r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日期|时间|日|期限)",
+}
+PROVISIONAL_DATE_LABEL = (
+    r"(?:预计|预期|计划|暂定|拟定|要求)(?:交货|交付|供货|到货|送达)(?:日期|时间|日|期限)"
+)
+DATE_LABELS_IN_COLUMNS = "|".join(
+    [*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DATE_LABEL, UNRELATED_DATE_LABEL]
+)
+DATE_COLUMN_LABEL = re.compile(rf"(?:本?合同)?(?:{DATE_LABELS_IN_COLUMNS})")
+DATE_COLUMN_GAP = re.compile(r"\s{2,}(?:,\s*)?")
+DATE_LABEL_MODIFIER = re.compile(r"(?:约定|要求|预计|预期|计划|暂定|拟定|承诺|确认|否认|认定)$")
+DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}")
+DATE_COLUMN_BOUNDARY = re.compile(rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}")
+ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
+DATE_CONDITION_START = re.compile(
+    r"^(?:只有|仅当|唯有|一旦|倘(?:若)?|假如|若(?!干)|除非|如需|如果)"
+)
+MISSING_DELIVERY_DATE = re.compile(
+    r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
+)
+MISSING_ARRIVAL_DATE = re.compile(
+    r"(?:已|实际)(?:于|在)(?=\s*(?:实际)?(?:到货|送达))"
+    rf"|(?:{DATE_ORIGIN_LABELS['actual_arrival_date']})(?:[:=为是])?\s*$"
+)
+
+
+class DateSourceNeeded(Exception):
+    def __init__(
+        self, document: Document, pages: set[int], decisions: list[ReviewDecision]
+    ) -> None:
+        self.document = document
+        self.pages = pages
+        self.decisions = decisions
 
 
 def writable_document(
@@ -324,7 +395,13 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
     if "evidence" in update and not current.dependencies:
-        observed = selected_source_value(current.field, update["evidence"][0])
+        source = update["evidence"][0]
+        observed = selected_source_value(current.field, source)
+        if observed is None and current.field in DATE_FIELDS:
+            text = normalized(source.text)
+            token = date_in_field(current.field, text, [source])
+            if token:
+                observed = observed_date(token)
         if observed is not None:
             approved = update.get("value", current.value)
             matches = (
@@ -342,11 +419,17 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
     return current.model_copy(update={**update, "status": "CONFIRMED", "reason": "已由经办人核准"})
 
 
-def covers_field_box(selection: SourceAnchor, lines: list[SourceLine], value_left: float) -> bool:
+def covers_field_box(
+    selection: SourceAnchor,
+    lines: list[SourceLine],
+    value_left: float,
+    value_right: float | None = None,
+) -> bool:
     x1, y1, x2, y2 = selection.bbox
     left = min(line.bbox[0] for line in lines)
     right = max(line.bbox[2] for line in lines)
-    _, top, value_right, bottom = lines[-1].bbox
+    _, top, last_right, bottom = lines[-1].bbox
+    value_right = last_right if value_right is None else value_right
     # 框选可只包住金额，也可带少量边距。标签和数值分框时，须选中数值格。
     return (
         2 * (min(x2, right) - max(x1, left)) > x2 - x1
@@ -366,6 +449,28 @@ def is_value_cell(field: str, line: SourceLine) -> bool:
     )
 
 
+def line_x_at(line: SourceLine, text: str, index: int) -> float:
+    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度估计位置。
+    widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
+    left, _, right, _ = line.bbox
+    value_fraction = sum(widths[:index]) / sum(widths)
+    return left + (right - left) * value_fraction
+
+
+def date_x_span(line: SourceLine, text: str, start: int, end: int) -> tuple[float, float] | None:
+    # 文本识别用归一化数字，坐标仍按原机读字符宽度分配。
+    widths = []
+    for char in line.text.strip():
+        length = len(normalize("NFKC", char))
+        width = 2 if east_asian_width(char) in ("W", "F") else 1
+        widths.extend([width / length] * length)
+    if len(widths) != len(text) or not widths:
+        return None
+    left, _, right, _ = line.bbox
+    scale = (right - left) / sum(widths)
+    return left + scale * sum(widths[:start]), left + scale * sum(widths[:end])
+
+
 def inline_value_left(field: str, line: SourceLine) -> float | None:
     text = normalized(line.text)
     delimiter = re.search(r"[:=]\s*", text)
@@ -374,14 +479,12 @@ def inline_value_left(field: str, line: SourceLine) -> float | None:
         field, line.model_copy(update={"text": text[value.end() :]})
     ):
         return None
-    # 整行 OCR 没有字级坐标。按全角、半角的相对宽度估计数值起点。
-    widths = [2 if east_asian_width(char) in ("W", "F") else 1 for char in text]
-    value_fraction = sum(widths[: value.end()]) / sum(widths)
-    left, _, right, _ = line.bbox
-    return left + (right - left) * value_fraction
+    return line_x_at(line, text, value.end())
 
 
-def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
+def separated_value(
+    field: str, label: SourceLine, original: list[SourceLine], *, equation_result: bool = False
+) -> SourceLine | None:
     left, top, right, bottom = label.bbox
     # 章印可把标签和数值拆成两段，也可能抹掉分隔符。只取同一行紧随标签的数值段。
     neighbor = min(
@@ -395,9 +498,55 @@ def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -
         key=lambda line: line.bbox[0],
         default=None,
     )
-    if neighbor is not None and is_value_cell(field, neighbor):
+    if neighbor is None:
+        return None
+    value = neighbor
+    if equation_result:
+        text = normalized(neighbor.text).removeprefix("=").lstrip()
+        value = neighbor.model_copy(update={"text": text})
+    if is_value_cell(field, value):
         return neighbor
     return None
+
+
+def numeric_source_candidates(
+    selection: SourceAnchor, page: RecognitionPage, *, include_derived: bool = False
+) -> Iterator[tuple[str, list[SourceLine]]]:
+    for line in page_lines(page):
+        fact = commercial_fact(line)
+        if (
+            fact is None
+            or not numeric_field(fact.field)
+            or (fact.dependencies and not include_derived)
+        ):
+            continue
+        field = fact.field
+        sources = line.sources
+        if fact.dependencies and (fact.printed_value is not None or not fact.calculation_conflict):
+            # 已识别的算式或印刷结果都属于原金额格，不参与日期校准。
+            result = separated_value(field, sources[-1], page.lines, equation_result=True)
+            if result is not None:
+                sources = [*sources, result]
+            left, _, right, _ = selection.bbox
+            if covers_field_box(selection, sources, left, right):
+                yield field, sources
+            continue
+        if len(sources) > 1:
+            if not is_value_cell(field, sources[-1]):
+                continue
+            value_left = sources[-1].bbox[0]
+        elif line.text == fact.label or line.text.endswith((":", "=")):
+            value_line = separated_value(field, sources[0], page.lines)
+            if value_line is None:
+                continue
+            sources = [*sources, value_line]
+            value_left = value_line.bbox[0]
+        else:
+            value_left = inline_value_left(field, sources[0])
+            if value_left is None:
+                continue
+        if covers_field_box(selection, sources, value_left):
+            yield field, sources
 
 
 def numeric_source(
@@ -407,34 +556,589 @@ def numeric_source(
     matches = []
     if page is not None:
         original = RecognitionPage.model_validate(page)
-        for line in page_lines(original):
-            fact = commercial_fact(line)
-            if fact is None or fact.field != field or fact.dependencies:
-                continue
-            sources = line.sources
-            if len(sources) > 1:
-                if not is_value_cell(field, sources[-1]):
-                    continue
-                value_left = sources[-1].bbox[0]
-            elif line.text == fact.label or line.text.endswith((":", "=")):
-                value_line = separated_value(field, sources[0], original.lines)
-                if value_line is None:
-                    continue
-                sources = [*sources, value_line]
-                value_left = value_line.bbox[0]
-            else:
-                value_left = inline_value_left(field, sources[0])
-                if value_left is None:
-                    continue
-            if covers_field_box(selection, sources, value_left):
-                matches.append(sources)
+        matches = [
+            sources
+            for name, sources in numeric_source_candidates(selection, original)
+            if name == field
+        ]
     if len(matches) != 1:
         raise ValueError("所选区域无法对应此字段，请核对原件后重新框选")
     return matches[0]
 
 
+def observed_date(token: re.Match[str]) -> str | None:
+    if token["year"] is not None:
+        return calendar_value(token)
+    try:
+        return date.fromisoformat(token[0]).isoformat()
+    except ValueError:
+        return None
+
+
+def date_status_clauses(field: str, text: str) -> Iterator[tuple[int, int, bool]]:
+    label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
+    if field == "delivery_date":
+        label = (
+            rf"{PROVISIONAL_DATE}(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
+        )
+    elif field == "actual_arrival_date":
+        label = (
+            rf"{PROVISIONAL_DATE}(?<!约定)(?<!实际)"
+            r"(?:实际)?(?:到货|送达)(?:日(?:期)?|时间)"
+        )
+    elif field == "completion_deadline":
+        label = r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日(?:期)?|时间|期限)"
+    status = re.compile(
+        rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})"
+    )
+    for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
+        clause = re.sub(r"\s+", "", text[start:end])
+        if match := status.search(clause):
+            old = (
+                re.search(r"(?:原(?:定|合同|条款)?|旧(?:合同|条款)?)$", clause[: match.start()])
+                is not None
+            )
+            yield start, end, old
+
+
+def states_date_status(field: str, text: str, date_position: int) -> bool:
+    # 写明旧日期作废且另列了新日期时，作废声明约束旧条款。
+    return any(not old or date_position < end for _, end, old in date_status_clauses(field, text))
+
+
+def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
+    next_date = DATE_SPAN.search(text, token.end())
+    until = next_date.start() if next_date else len(text)
+    return (
+        re.search(
+            rf"(?:前述|上述|该|此|原(?:定)?)日期.{{0,12}}(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})",
+            text[token.end() : until],
+        )
+        is not None
+    )
+
+
+def records_actual_arrival(before: str, after: str) -> bool:
+    sentences = [before[start:end] for start, end in date_sentences(before)]
+    if len(sentences) > 1 and is_date_condition(re.split(DATE_CLAUSE_BOUNDARY, sentences[-2])[-1]):
+        return False
+    before = sentences[-1]
+    sentence = re.split(r"[.!?！？]", before)[-1].lstrip()
+    if any(is_date_condition(clause) for clause in re.split(r"[,，:：]", sentence)) or re.search(
+        r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence
+    ):
+        return False
+    # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
+    arrival_label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际)"
+    label = rf"(?:{arrival_label}|实付|付款|支付|签订|签署|验收|结算|发票)"
+    boundary = (
+        rf"[,.，。;；!?！？]|\s+(?={label}(?:日期|时间|日|时)"
+        r"|(?:是否|能否)(?:可以|可|能|应|须)?(?:付款|支付|验收|结算)"
+        rf"|(?:付款|支付|验收|结算)\s*(?:已经|已)?\s*(?:{DATE_VOID.pattern})"
+        r"|(?:(?:甲|乙|供|需|买|卖|收货|供货|承运)\s*方)?(?:已(?:经)?|实际)(?:于|在))"
+    )
+    before = re.split(r"[,.，。;；!?！？]", before.rstrip())[-1]
+    if DATE_SPAN.search(before) or any(
+        marker[0] not in {"实际", "已于", "已到"} for marker in OTHER_DATE.finditer(before)
+    ):
+        before = re.split(boundary, before)[-1]
+    before = re.sub(r"\s+", "", before)
+    parts = re.split(rf"({boundary})", after, maxsplit=1)
+    after = re.sub(r"\s+", "", parts[0])
+    if len(parts) > 1 and (
+        parts[1] in {"?", "？"}
+        or re.match(
+            r"\s*(?:但|惟|然而)?\s*(?:(?:该|此)日期\s*)?(?:否则|或|(?:对|是|属实)[吗么](?=\s*[?？.。]|$)"
+            rf"|(?:尚|仍|有)?(?:{DATE_UNCERTAIN.pattern})"
+            rf"|(?:{arrival_label}(?:日期|时间)?\s*(?:已经|已)?)?(?:{DATE_VOID.pattern}))",
+            parts[2],
+        )
+    ):
+        return False
+    clause = before + after
+    if DATE_SPAN.search(clause) or DATE_VOID.search(clause):
+        return False
+    if any(
+        item[0] not in {"实际", "已于", "已到"} for item in OTHER_DATE.finditer(clause)
+    ) or re.search(
+        rf"{DATE_UNCERTAIN.pattern}|是否|能否|预计|预期|暂定|计划|截至|尚未|不晚于|不早于|以后|之后"
+        r"|(?:[吗么]|没有)$|或|不实|不属实|失实"
+        r"|约定|要求|必须|承诺|安排|(?:拟|定|订|约)(?:于|在)|将于|将在|将会|将要|如果|若|的话"
+        r"|(?:应当?|须|需|可以?|能)(?:于|在|实际)"
+        rf"|{ARRIVAL_NEGATION}",
+        clause,
+    ):
+        return False
+    if re.search(rf"{arrival_label}(?:日期|时间)?(?:为|是|:|于|在)?$", before):
+        return True
+    arrived = re.match(r"(?P<done>已(?:经)?实际|已(?:经)?|实际)?(?:到货|送达)(?!率)", after)
+    return arrived is not None and (
+        before.endswith(("已于", "已在", "实际于", "实际在"))
+        or (arrived["done"] is not None and (not before or before.endswith(("于", "在"))))
+    )
+
+
+def date_classification_line(line: SourceLine) -> SourceLine:
+    # 人工应能核对低置信度原图，此处只使用机读行判断文字和位置是否对应字段。
+    return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+
+
+def is_date_condition(text: str) -> bool:
+    text = text.strip()
+    return CONDITION_LEAD.search(text) is not None or DATE_CONDITION_START.match(text) is not None
+
+
+def date_sentences(
+    text: str, boundary: re.Pattern[str] = DATE_SENTENCE_BOUNDARY
+) -> list[tuple[int, int]]:
+    boundaries = {separator.span() for separator in boundary.finditer(text)}
+    for gap in DATE_COLUMN_GAP.finditer(text):
+        # 下一个明确标签可能含 OCR 插入的空格。其起点才是列界，标签前的留白属于前一列。
+        if DATE_COLUMN_LABEL.match(re.sub(r"\s+", "", text[gap.end() :])) and not (
+            DATE_LABEL_MODIFIER.search(re.sub(r"\s+", "", text[: gap.start()]))
+        ):
+            boundaries.add((gap.end(), gap.end()))
+    spans = []
+    start = 0
+    for left, right in sorted(boundaries):
+        if left < start or left == right == start:
+            continue
+        spans.append((start, left))
+        start = right
+    spans.append((start, len(text)))
+    return spans
+
+
+def covers_undated_sentence(
+    selection: SourceAnchor, line: SourceLine, text: str, start: int, end: int
+) -> bool:
+    left, _, right, _ = selection.bbox
+    if not text[end:].strip(" ,，;；。"):
+        end = len(text)
+    span = date_x_span(line, text, start, end)
+    return (
+        span is not None
+        and 2 * (min(right, span[1]) - max(left, span[0])) > right - left
+        and covers_field_box(selection, [line], left, right)
+    )
+
+
+def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
+    dates = list(DATE_SPAN.finditer(text))
+    if not dates:
+        return None
+    if len(dates) > 1 and re.search(
+        rf"(?:上述|以上|两个|两项|各)(?:两个|两项)?日期.{{0,8}}(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})",
+        text,
+    ):
+        return None
+    if field == "actual_arrival_date":
+        matches = [
+            token
+            for token in dates
+            if not states_date_status(field, text, token.start())
+            and not date_reference_requires_review(text, token)
+            and records_actual_arrival(text[: token.start()], text[token.end() :])
+        ]
+        return matches[0] if len(matches) == 1 else None
+    clean = [date_classification_line(line) for line in sources]
+    other_status = re.search(
+        rf"(?:付款|支付|结算|发票|验收)[^,，;；。]{{0,12}}(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})",
+        text,
+    )
+    matches = []
+    for token in dates:
+        if states_date_status(field, text, token.start()) or date_reference_requires_review(
+            text, token
+        ):
+            continue
+        before, after = text[: token.start()], text[token.end() :]
+        superseded = any(
+            old and end <= token.start() for _, end, old in date_status_clauses(field, text)
+        )
+        boundary = DATE_COLUMN_BOUNDARY if len(dates) > 1 or superseded else DATE_SENTENCE_BOUNDARY
+        sentences = date_sentences(text, boundary)
+        if len(sentences) > 1 or other_status:
+            # 同行的业务日期可独立成句，仍须各自有明确原文。
+            index = next(
+                (
+                    index
+                    for index, (start, end) in enumerate(sentences)
+                    if start <= token.start() and token.end() <= end
+                ),
+                None,
+            )
+            if index is None:
+                continue
+            if index and is_date_condition(text[slice(*sentences[index - 1])]):
+                continue
+            start, end = sentences[index]
+            before, after = text[start : token.start()], text[token.end() : end]
+            if index + 1 < len(sentences) and re.match(
+                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern}"
+                rf"|{CONDITION_CONTEXT.pattern})",
+                text[sentences[index + 1][0] :],
+            ):
+                continue
+            if DATE_SPAN.search(before + after):
+                continue
+        if DATE_VOID.search(before + after):
+            continue
+        # 用可解析日期只判断原句的业务归属，允许机器把原格内的月、日读错。
+        match = delivery_fact(CandidateLine(before + "2000年1月2日" + after, clean), None)
+        if match and match.field == field and match.status == "READY":
+            matches.append(token)
+    return matches[0] if len(matches) == 1 else None
+
+
+def has_delivery_condition(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    arrival = field == "actual_arrival_date"
+    delivery_lines = [] if arrival else page.lines
+    left, _, right, _ = selection.bbox
+    for original in delivery_lines:
+        text = normalized(original.text)
+        sentences = date_sentences(text)
+        for index, (left_index, right_index) in enumerate(sentences):
+            sentence = text[left_index:right_index]
+            prior_condition = index > 0 and is_date_condition(
+                re.split(DATE_CLAUSE_BOUNDARY, text[slice(*sentences[index - 1])])[-1]
+            )
+            for missing in MISSING_DELIVERY_DATE.finditer(sentence):
+                before = re.split(r"[,，]", sentence[: missing.start()])
+                after = sentence[missing.end() :]
+                has_condition = (
+                    prior_condition
+                    or CONDITION_CONTEXT.search(after)
+                    or any(is_date_condition(clause) for clause in before)
+                )
+                if has_condition and covers_undated_sentence(
+                    selection, original, text, left_index, right_index
+                ):
+                    return True
+            for token in DATE_SPAN.finditer(sentence):
+                before = re.split(r"[,，]", sentence[: token.start()])
+                after = sentence[token.end() :]
+                next_date = DATE_SPAN.search(after)
+                if next_date is not None:
+                    after = after[: next_date.start()]
+                if not (
+                    prior_condition
+                    or any(is_date_condition(clause) for clause in before[:-1])
+                    or CONDITION_CONTEXT.search(after)
+                ):
+                    continue
+                start, end = (left_index + index for index in token.span())
+                span = date_x_span(original, text, start, end)
+                if span and covers_field_box(selection, [original], *span):
+                    return True
+    lines = page_lines(page)
+    for prior, current in pairwise(lines):
+        if not is_date_condition(prior.text) or not covers_field_box(
+            selection, current.sources, left, right
+        ):
+            continue
+        value_line = current.sources[-1]
+        raw = normalized(value_line.text)
+        offset = len(current.text) - len(raw)
+        for clause in re.finditer(rf"[^{DATE_CLAUSE_SEPARATOR}]+", current.text):
+            if clause.end() <= offset:
+                continue
+            span = date_x_span(
+                value_line, raw, max(0, clause.start() - offset), clause.end() - offset
+            )
+            if span is None or span[0] >= right or span[1] <= left:
+                continue
+            text = clause[0]
+            target_field = field
+            if arrival:
+                if not (
+                    date_in_field(field, text, [value_line]) or MISSING_ARRIVAL_DATE.search(text)
+                ):
+                    continue
+                # 复用交货前提的相邻行几何判断，只用占位句检测关系。
+                text = "乙方应于2000年1月2日交货。"
+                target_field = "delivery_date"
+            elif not DATE_SPAN.search(text):
+                # 预读漏掉整个日期时，只用占位日期核验前提与原行的关系。
+                text = MISSING_DELIVERY_DATE.sub(r"\g<1>2000年1月2日", text)
+            else:
+                text = DATE_SPAN.sub(
+                    lambda token: (
+                        token[0] if token["year"] and observed_date(token) else "2000年1月2日"
+                    ),
+                    text,
+                )
+            top, bottom = value_line.bbox[1], value_line.bbox[3]
+            clause_left = span[0] if clause.start() > offset else current.sources[0].bbox[0]
+            # 单独复用原有相邻行判定，并保留同行各分句的实际横向位置。
+            condition = prior.text if CONDITION_LEAD.search(prior.text) else "如果前提成立"
+            prior_source = prior.sources[0].model_copy(update={"text": condition})
+            selected_source = date_classification_line(value_line).model_copy(
+                update={"text": text, "bbox": (clause_left, top, span[1], bottom)}
+            )
+            pair = page.model_copy(update={"lines": [prior_source, selected_source], "tables": []})
+            if any(
+                item.field == target_field and prior_source in item.context
+                for item in extract([pair])
+            ):
+                return True
+    return False
+
+
+def has_independent_new_date_clause(
+    field: str, selection: SourceAnchor, page: RecognitionPage, old_line: SourceLine
+) -> bool:
+    left, _, right, _ = selection.bbox
+    for line in page.lines:
+        if line is old_line or not covers_field_box(selection, [line], left, right):
+            continue
+        text = normalized(line.text)
+        if re.search(r"(?:更正|调整|修订)后", text) and date_in_field(field, text, [line]):
+            return True
+        if line.bbox[0] >= old_line.bbox[2] and MISSING_DELIVERY_DATE.search(text):
+            # 已识别的是独立的新条款，只是当前机读漏了日期，仍可核查同格旁证。
+            value = MISSING_DELIVERY_DATE.sub(r"\g<1>2000年1月2日", text)
+            match = delivery_fact(CandidateLine(value, [date_classification_line(line)]), None)
+            if match and match.field == field and match.status == "READY":
+                return True
+    return False
+
+
+def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    for original in page.lines:
+        left, top, right, bottom = original.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
+            continue
+        if 0 <= x1 - right <= 0.04 or 0 <= left - x2 <= 0.04 or left < x2 and right > x1:
+            text = normalized(original.text)
+            selected = []
+            for token in DATE_SPAN.finditer(text):
+                span = date_x_span(original, text, *token.span())
+                if span and covers_field_box(selection, [original], *span):
+                    selected.append(token)
+            if not selected and any(
+                not old
+                or covers_undated_sentence(selection, original, text, start, end)
+                or (
+                    not text[end:].strip(" ,，;；。")
+                    and not text[:start].strip(" ,，;；。")
+                    and (0 <= left - x2 <= 0.04 or not selected_date_cells(selection, page))
+                    and not has_independent_new_date_clause(field, selection, page, original)
+                )
+                for start, end, old in date_status_clauses(field, text)
+            ):
+                return True
+            if field == "actual_arrival_date":
+                for start, end in date_sentences(text):
+                    sentence = text[start:end]
+                    if (
+                        not DATE_SPAN.search(sentence)
+                        and re.search(ARRIVAL_NEGATION, re.sub(r"\s+", "", sentence))
+                        and re.search(r"到货|送达", sentence)
+                        and covers_undated_sentence(selection, original, text, start, end)
+                    ):
+                        return True
+            for token in selected:
+                before = DATE_SENTENCE_BOUNDARY.split(text[: token.start()])[-1]
+                after = DATE_SENTENCE_BOUNDARY.split(text[token.end() :], maxsplit=1)[0]
+                clause = (
+                    re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
+                    + re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)[0]
+                )
+                compact = re.sub(r"\s+", "", clause)
+                no_arrival = (
+                    field == "actual_arrival_date"
+                    and re.search(ARRIVAL_NEGATION, compact)
+                    and re.search(r"到货|送达", compact)
+                )
+                if (
+                    states_date_status(field, text, token.start())
+                    or date_reference_requires_review(text, token)
+                    or no_arrival
+                ):
+                    return True
+    return False
+
+
+def selected_date_cells(
+    selection: SourceAnchor, page: RecognitionPage
+) -> dict[
+    tuple[tuple[float, float, float, float], str, int, int], tuple[float, float, float, float]
+]:
+    cells = {}
+    x1, y1, x2, y2 = selection.bbox
+    for original in page.lines:
+        _, top, _, bottom = original.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= bottom - top:
+            continue
+        text = normalized(original.text)
+        for token in DATE_SPAN.finditer(text):
+            if span := date_x_span(original, text, *token.span()):
+                left, right = span
+                if 3 * (min(x2, right) - max(x1, left)) >= right - left:
+                    cells[(original.bbox, text, *token.span())] = (left, top, right, bottom)
+    return cells
+
+
+def has_other_date_origin(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    # 印刷小计可证明此处是金额格。小计核准仍使用已复核依赖值计算。
+    if next(numeric_source_candidates(selection, page, include_derived=True), None) is not None:
+        return True
+    x1, y1, x2, y2 = selection.bbox
+    other_labels = "|".join(label for name, label in DATE_ORIGIN_LABELS.items() if name != field)
+    other_label = re.compile(rf"(?:{other_labels}|{PROVISIONAL_DATE_LABEL})(?:[:=为是])?$")
+    for line in page.lines:
+        _, top, _, bottom = line.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
+            continue
+        text = normalized(line.text)
+        if TITLE.fullmatch(text) and covers_field_box(selection, [line], x1, x2):
+            return True
+        for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
+            label = re.sub(r"\s+", "", text[start:end]).rstrip(",，")
+            if not (OTHER_DATE_LABEL.search(label) or other_label.search(label)):
+                continue
+            span = date_x_span(line, text, start, end)
+            if span and (
+                x1 <= span[1] <= x2
+                or 0 <= x1 - span[1] <= 0.04
+                or 2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0])
+            ):
+                # 当本格的标签已明确归属，旧识别或重新识别都不能把它用于另一字段。
+                return True
+    return False
+
+
+def reread_preserves_date_location(
+    field: str, selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
+) -> bool:
+    if has_other_date_origin(field, selection, original):
+        return False
+    known = selected_date_cells(selection, original)
+    if not known:
+        return True
+    reread = selected_date_cells(selection, checked)
+    if len(known) != 1 or len(reread) != 1:
+        return False
+    box, text, start, end = next(iter(known))
+    has_label = any(
+        len(line.sources) > 1
+        and line.sources[-1].bbox == box
+        and normalized(line.sources[-1].text) == text
+        for line in page_lines(original)
+    )
+    # 初读已有日期和上下文时，补读只能补清数值，不能改写已选日期所在条款的归属。
+    has_context = has_label or any(char.isalnum() for char in text[:start] + text[end:])
+    if has_context and not date_source(field, selection, original):
+        return False
+    x1, y1, x2, y2 = next(iter(known.values()))
+    left, top, right, bottom = next(iter(reread.values()))
+    # 二次识别可能改变字宽，但不能用选框中的另一处日期替代已识别的原格。
+    return 2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left) and 2 * (
+        min(y2, bottom) - max(y1, top)
+    ) > min(y2 - y1, bottom - top)
+
+
+def date_source(
+    field: str,
+    selection: SourceAnchor,
+    page: RecognitionPage,
+    *,
+    expected: str | None = None,
+    approved: str | None = None,
+) -> list[SourceLine]:
+    matches: dict[tuple[tuple[float, float, float, float], str, int, int], list[SourceLine]] = {}
+    candidates = page_lines(page)
+    joined = {id(line.sources[-1]) for line in candidates if len(line.sources) > 1}
+    for line in candidates:
+        value_line = line.sources[-1]
+        # 实际到货声明须连同紧邻的机读标签判断，避免独立值格跳过待核标记。
+        if field == "actual_arrival_date" and len(line.sources) == 1 and id(value_line) in joined:
+            continue
+        token = date_in_field(field, line.text, line.sources)
+        if token is None or (expected is not None and observed_date(token) != expected):
+            continue
+        text = normalized(value_line.text)
+        value_offset = len(line.text) - len(text)
+        if token.start() < value_offset:
+            continue
+        start = token.start() - value_offset
+        end = token.end() - value_offset
+        if (
+            approved is not None
+            and observed_date(token) != approved
+            and any(
+                other.span() != (start, end) and observed_date(other) == approved
+                for other in DATE_SPAN.finditer(text)
+            )
+        ):
+            # 机器值可由经办人纠错。若人录值恰是同一识别行的另一个字段，须重新核验原页。
+            continue
+        span = date_x_span(value_line, text, start, end)
+        if span and covers_field_box(selection, line.sources, *span):
+            # page_lines 同时提供拼接行和其中的独立值行。同一个机器原格只计一次。
+            matches.setdefault((value_line.bbox, text, start, end), line.sources)
+    if len(matches) != 1 or has_date_status(field, selection, page):
+        return []
+    chosen, sources = next(iter(matches.items()))
+    # 沿用提取已经确认的相邻条件归属，不把原行单独提升为无条件的交货日期。
+    if has_delivery_condition(field, selection, page):
+        return []
+    # 宽框或高框实质圈入另一日期时，经办人须缩到对应的原格。
+    return [] if selected_date_cells(selection, page).keys() - {chosen} else sources
+
+
+def saved_date_source(
+    current: Fact, selection: SourceAnchor, expected: str, page: RecognitionPage
+) -> list[SourceLine]:
+    if has_other_date_origin(current.field, selection, page) or has_date_status(
+        current.field, selection, page
+    ):
+        return []
+    # 现有机读行在选区确有日期时，留存的旧机读行不能推翻本次归属判定。
+    x1, y1, x2, y2 = selection.bbox
+    for line in page.lines:
+        _, top, right, bottom = line.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
+            continue
+        text = normalized(line.text)
+        checked_statuses = {
+            (start, end) for start, end, _ in date_status_clauses(current.field, text)
+        }
+        for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
+            if (start, end) in checked_statuses:
+                continue
+            clause = text[start:end]
+            if not (DATE_UNCERTAIN.search(clause) or DATE_VOID.search(clause)):
+                continue
+            span = date_x_span(line, text, start, end)
+            if span and (
+                2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0])
+                or (0 <= x1 - right <= 0.04 and LABELS[current.field] in clause)
+            ):
+                return []
+        for token in DATE_SPAN.finditer(text):
+            span = date_x_span(line, text, *token.span())
+            if span and 2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0]):
+                return []
+    # 当前区域漏读时，复用已留存的同页机器原行。人工框及转录本身不构成证据。
+    original = [
+        line for line in current.context if line.page_no == selection.page_no and not line.manual
+    ]
+    if not original:
+        return []
+    page = RecognitionPage(page_no=selection.page_no, source="LOCAL_CPU", lines=original)
+    return date_source(current.field, selection, page, expected=expected)
+
+
 def apply_decisions(
-    db: Session, context: PermissionContext, document_id: int, decisions: list[ReviewDecision]
+    db: Session,
+    context: PermissionContext,
+    document_id: int,
+    decisions: list[ReviewDecision],
+    *,
+    checked_pages: Mapping[int, RecognitionPage] | None = None,
 ) -> None:
     document = writable_document(db, context, document_id)
     rows = {row.field: row for row in db.scalars(facts_query(document.id).where(ReviewFact.active))}
@@ -444,6 +1148,7 @@ def apply_decisions(
     updates: dict[str, tuple[Fact, Fact]] = {}
     job = db.get(RecognitionJob, document.id)
     pages = {entry["page_no"]: entry for entry in job.pages} if job else {}
+    needed_pages = set()
     actor = service.actor_id(context)
     for decision in decisions:
         row = by_id.get(decision.item_id)
@@ -458,23 +1163,69 @@ def apply_decisions(
             if decision.source is not None and decision.source.page_no not in pages:
                 raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
+            machine_lines = []
             if (
                 updated.value is not None
-                and numeric_field(current.field)
+                and (numeric_field(current.field) or current.field in DATE_FIELDS)
                 and not current.dependencies
                 # 重识即使漏读，也可再次确认已核准且本次不变的事实。
                 and not (decision.action == "CONFIRM" and row.manual and updated == current)
             ):
-                machine_lines = numeric_source(current.field, updated.evidence[-1], pages)
-                if decision.action == "CORRECT" and decision.source is not None:
-                    context_lines = [*updated.context]
-                    context_lines.extend(
-                        line for line in machine_lines if line not in context_lines
+                selection = updated.evidence[-1]
+                if current.field in DATE_FIELDS:
+                    deferred = False
+                    raw_page = pages.get(selection.page_no)
+                    original_page = (
+                        RecognitionPage.model_validate(raw_page) if raw_page is not None else None
                     )
-                    updated = updated.model_copy(update={"context": context_lines})
+                    if original_page is not None:
+                        if has_delivery_condition(current.field, selection, original_page):
+                            raise ValueError("所选日期仍有前提，请核对完整条款")
+                        if has_date_status(current.field, selection, original_page):
+                            raise ValueError("所选日期仍待核实或已作废，请核对原件")
+                        if len(selected_date_cells(selection, original_page)) > 1:
+                            raise ValueError("所选区域包含多个日期，请重新框选对应日期")
+                        machine_lines = date_source(
+                            current.field,
+                            selection,
+                            original_page,
+                            approved=updated.value,
+                        )
+                        if not machine_lines:
+                            machine_lines = saved_date_source(
+                                current, selection, updated.value, original_page
+                            )
+                    if not machine_lines and decision.action == "CORRECT" and decision.source:
+                        if checked_pages is None:
+                            needed_pages.add(selection.page_no)
+                            deferred = True
+                        elif (checked := checked_pages.get(selection.page_no)) is not None and (
+                            original_page is None
+                            or reread_preserves_date_location(
+                                current.field, selection, original_page, checked
+                            )
+                        ):
+                            machine_lines = date_source(
+                                current.field, selection, checked, expected=updated.value
+                            )
+                    if not machine_lines and not deferred:
+                        raise ValueError("所选区域无法对应此日期，请核对原件后重新框选")
+                else:
+                    machine_lines = numeric_source(current.field, selection, pages)
+            if machine_lines and decision.action == "CORRECT" and decision.source is not None:
+                context_lines = [*updated.context]
+                context_lines.extend(line for line in machine_lines if line not in context_lines)
+                updated = updated.model_copy(update={"context": context_lines})
         except ValueError as error:
             raise HTTPException(422, str(error), headers=service.NO_STORE) from None
         updates[row.field] = current, updated
+    if needed_pages:
+        # 补读期间会释放写锁，即使旧客户端省略版本，也须防止覆盖同批字段的新更正。
+        pinned = [
+            decision.model_copy(update={"revision": by_id[decision.item_id].revision})
+            for decision in decisions
+        ]
+        raise DateSourceNeeded(document, needed_pages, pinned)
 
     effective = {
         field: updates[field][1] if field in updates else Fact.model_validate(row.data)

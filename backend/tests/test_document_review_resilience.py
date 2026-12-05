@@ -15,6 +15,7 @@ from test_document_review_contract import (
     review_case,  # noqa: F401 - 复用冻结流程建立普通用户、文件和识别结果
     review_items,
 )
+from test_review_date_source_binding import use_date_reread
 from test_system_contract import assert_status
 
 from app.modules.knowledge import recognition as scan_recognition
@@ -137,7 +138,8 @@ def test_title_only_correction_requires_a_separate_source_anchor(
 ) -> None:
     case: ReviewCase = request.getfixturevalue("review_case")
     case.recognition.has_deadline_line = False
-    recognize(case)
+    recognize(case, force=True)
+    use_date_reread(case)
     row = review_items(case)["completion_deadline"]
     change = {"item_id": row["id"], "action": "CORRECT", "value": "2031-05-07"}
     assert_status(decide(case, [change]), 422)
