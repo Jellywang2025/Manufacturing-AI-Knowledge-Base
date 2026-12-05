@@ -21,6 +21,10 @@ export type Order = {
     difference_quantity: Amount | null; shipped_date: string | null; signed_date: string | null;
   }[];
   reference_letters?: { reference_no: string; label: string; proposed_date: string | null }[];
+  review_sources?: {
+    batch_id: number; raw_doc_no: string; promised_date: string | null; order_quantity: Amount | null;
+  }[];
+  review_shipment_nos?: string[];
 };
 
 export type WorkOrder = {
@@ -29,6 +33,7 @@ export type WorkOrder = {
   unallocated_quantity: Amount;
   unallocated_label: string | null;
   allocations: { sales_order_no: string; allocated_quantity: Amount }[];
+  review_order_nos?: string[];
 };
 
 export type SupplementSource = { label: string; username: string; created_at: string; user_id: number };

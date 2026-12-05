@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from typing import Literal
 
@@ -15,6 +15,7 @@ from app.modules.analytics.schemas import (
     MissingItem,
     Order,
     OrderLabel,
+    OrderReviewSource,
     Overview,
     Priority,
     Receivable,
@@ -78,17 +79,41 @@ def effective_ruling(
     )
 
 
-def shipment_view(row: dict[str, object]) -> Shipment:
-    shipped, signed = quantity(row["shipped_quantity"]), quantity(row["signed_quantity"])
-    signed_on = date_value(row["customer_signed_at"])
-    difference = (
-        shipped - signed if shipped is not None and signed is not None and signed_on else None
-    )
+def business_event_date(value: object) -> date | None:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        timestamp = (
+            value if isinstance(value, datetime) else datetime.fromisoformat(text_value(value))
+        )
+        if timestamp.utcoffset() is not None:
+            timestamp = timestamp.astimezone(BUSINESS_TZ)
+        return timestamp.date()
+    except (ValueError, OverflowError):
+        return None
+
+
+def shipment_view(
+    number: str,
+    shipped_on: date,
+    shipped: Decimal | None,
+    today: date,
+    receipt_rows: Sequence[dict[str, object]],
+) -> Shipment:
+    receipts = {
+        (signed_on, signed)
+        for row in receipt_rows
+        if (signed_on := business_event_date(row["customer_signed_at"])) is not None
+        and shipped_on <= signed_on <= today
+        and (signed := quantity(row["signed_quantity"])) is not None
+    }
+    signed_on, signed = next(iter(receipts)) if len(receipts) == 1 else (None, None)
+    difference = shipped - signed if shipped is not None and signed is not None else None
     return Shipment(
-        shipment_no=text_value(row["shipment_no"]),
+        shipment_no=number,
         shipped_quantity=shipped,
         signed_quantity=signed,
-        shipped_date=date_value(row["shipped_date"]),
+        shipped_date=shipped_on,
         signed_date=signed_on,
         difference_quantity=difference,
     )
@@ -102,25 +127,88 @@ def group_by(rows: Sequence[dict[str, object]], key: str) -> dict[str, list[dict
     return grouped
 
 
-def shipment_totals(
-    shipments: list[Shipment], promised: date | None, today: date
-) -> tuple[Decimal | None, Decimal | None]:
-    total = on_time = ZERO
-    dated = True
-    for shipment in shipments:
-        if shipment.shipped_quantity is None:
-            return None, None
-        if shipment.shipped_date is None:
-            dated = False
-        if shipment.shipped_date is None or shipment.shipped_date <= today:
-            total += shipment.shipped_quantity
-        if promised and shipment.shipped_date and shipment.shipped_date <= promised:
-            on_time += shipment.shipped_quantity
-    return total, on_time if dated else None
+def shipment_facts(
+    rows: Sequence[dict[str, object]],
+    receipt_details: dict[str, list[dict[str, object]]],
+    incomplete_receipts: set[str],
+    dispatch_counts: Counter[str],
+    today: date,
+    promised: date | None,
+) -> tuple[list[Shipment], list[str], Decimal | None, Decimal | None]:
+    shipments: list[Shipment] = []
+    review = []
+    shipped = on_time = ZERO
+    complete = True
+    candidates: defaultdict[str, list[tuple[date | None, Decimal | None, dict[str, object]]]] = (
+        defaultdict(list)
+    )
+    for row in rows:
+        shipped_on = business_event_date(row["shipped_date"])
+        if shipped_on is not None and shipped_on > today:
+            continue
+        number = text_value(row["shipment_no"])
+        if not number:
+            complete = False
+            continue
+        candidates[number].append((shipped_on, quantity(row["shipped_quantity"]), row))
+    for number, records in candidates.items():
+        dispatch = {(shipped_on, amount) for shipped_on, amount, _ in records}
+        if dispatch_counts[number] > len(records) or len(dispatch) != 1:
+            complete = False
+            review.append(number)
+            continue
+        (shipped_on, amount) = next(iter(dispatch))
+        if shipped_on is None:
+            complete = False
+            continue
+        receipts = (
+            [record[2] for record in records] + receipt_details.get(number, [])
+            if number not in incomplete_receipts
+            else []
+        )
+        fact = shipment_view(number, shipped_on, amount, today, receipts)
+        shipments.append(fact)
+        if amount is None:
+            complete = False
+            continue
+        shipped += amount
+        if promised is not None and shipped_on <= promised:
+            on_time += amount
+    if not complete:
+        return shipments, sorted(review), None, None
+    return shipments, [], shipped, on_time
+
+
+def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter]:
+    letters = {
+        (
+            letter,
+            date_value(row["reference_delivery_date"]),
+            is_effective(row["reference_letter_effective"]),
+        )
+        for row in rows
+        if (letter := text_value(row["reference_letter_no"]))
+    }
+    return [
+        ReferenceLetter(
+            reference_no=letter,
+            proposed_date=proposed,
+            label="函件生效待核" if effective else "未生效参考函件",
+        )
+        for letter, proposed, effective in sorted(
+            letters, key=lambda entry: (entry[0], entry[1] or date.min, entry[2])
+        )
+    ]
 
 
 def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[Order]:
-    orders_in_scope = warehouse.rows("sales_orders", warehouse.object_fields("sales_orders"))
+    def current_activity(_number: str, value: object) -> bool:
+        event_date = business_event_date(value)
+        return event_date is None or event_date <= today
+
+    orders_in_scope = warehouse.rows(
+        "sales_orders", warehouse.object_fields("sales_orders"), include_source=True
+    )
     active_contracts = warehouse.enabled_order_contracts(
         {text_value(row["contract_no"]) for row in orders_in_scope}
     )
@@ -129,34 +217,91 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
         "sales_order_no",
     )
     keys = warehouse.related_keys("sales_orders", "sales_order_no", set(source))
-    details = group_by(
-        warehouse.detail_rows(
-            "sales_orders", "sales_order_no", keys, ("sales_order_no", "order_quantity")
-        ),
-        "sales_order_no",
+    quantities, _ = warehouse.detail_rows(
+        "sales_orders", "sales_order_no", keys, ("sales_order_no", "order_quantity")
     )
+    details = group_by(quantities, "sales_order_no")
     shipment_rows, shipment_keys = warehouse.related_rows(
-        "shipments", "sales_orders", "sales_order_no", keys, {"shipment_no", "shipped_quantity"}
+        "shipments",
+        "sales_orders",
+        "sales_order_no",
+        keys,
+        {"shipment_no", "shipped_quantity"},
+        activity=("shipped_date", current_activity),
     )
+    receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    shipment_numbers = {
+        number for row in shipment_rows if (number := text_value(row["shipment_no"]))
+    }
+    available_dates = [
+        (text_value(link["shipment_no"]), shipped_on)
+        for link in warehouse.shipment_dates(shipment_numbers)
+        if (shipped_on := business_event_date(link["shipped_date"])) is None or shipped_on <= today
+    ]
+    dispatch_counts = Counter(number for number, _ in available_dates)
+    unique_dates = {
+        number: shipped_on for number, shipped_on in available_dates if dispatch_counts[number] == 1
+    }
+
+    def current_receipt(number: str, value: object) -> bool:
+        signed_on = business_event_date(value)
+        shipped_on = unique_dates[number]
+        return signed_on is None or ((shipped_on or date.min) <= signed_on <= today)
+
+    receipts, incomplete_receipts = warehouse.detail_rows(
+        "shipments",
+        "shipment_no",
+        set(unique_dates),
+        receipt_fields,
+        activity=("customer_signed_at", current_receipt),
+    )
+    receipt_details = group_by(receipts, "shipment_no")
     related = group_by(shipment_rows, "sales_order_no")
     orders = []
     for number, rows in sorted(source.items()):
-        promises = {date_value(row["promised_date"]) for row in rows}
-        promised = next(iter(promises)) if len(promises) == 1 else None
-        amounts = [quantity(row["order_quantity"]) for row in rows]
-        if amounts == [None] and (lines := details.get(number)):
+        letters = reference_letters(rows)
+        if number not in keys or len(rows) != 1:
+            # 同号范围未能唯一定位主记录，只展示按当前组织权限裁剪的订单原件。
+            review_sources = [
+                OrderReviewSource(
+                    batch_id=int(text_value(row["ingest_batch_id"])),
+                    raw_doc_no=text_value(row["raw_doc_no"]),
+                    promised_date=date_value(row["promised_date"]),
+                    order_quantity=quantity(row["order_quantity"]),
+                )
+                for row in rows
+            ]
+            orders.append(
+                Order(
+                    sales_order_no=number,
+                    labels=[],
+                    promised_date=None,
+                    order_quantity=None,
+                    unshipped_quantity=None,
+                    shipments=[],
+                    reference_letters=letters,
+                    review_sources=sorted(
+                        review_sources, key=lambda row: (row.batch_id, row.raw_doc_no)
+                    ),
+                )
+            )
+            continue
+
+        promised = date_value(rows[0]["promised_date"])
+        ordered = quantity(rows[0]["order_quantity"])
+        if ordered is None and (lines := details.get(number)):
             amounts = [quantity(line["order_quantity"]) for line in lines]
-        ordered = (
-            None if None in amounts else sum((item for item in amounts if item is not None), ZERO)
+            if None not in amounts:
+                ordered = sum((item for item in amounts if item is not None), ZERO)
+        shipments, review_shipments, shipped, on_time = shipment_facts(
+            related.get(number, []),
+            receipt_details,
+            incomplete_receipts,
+            dispatch_counts,
+            today,
+            promised,
         )
-        evidence = related.get(number, [])
-        shipments = [shipment_view(row) for row in evidence if text_value(row["shipment_no"])]
-        shipped, on_time = shipment_totals(shipments, promised, today)
-        if (
-            number not in shipment_keys
-            or len(evidence) != len(shipments)
-            or len({row.shipment_no for row in shipments}) != len(shipments)
-        ):
+        if number not in shipment_keys:
             shipped, on_time = None, None
         unshipped = (
             max(ordered - shipped, ZERO) if ordered is not None and shipped is not None else None
@@ -175,15 +320,6 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
             labels.append("发收有差异")
         if any(row.signed_date is None or row.signed_quantity is None for row in shipments):
             labels.append("缺签收凭据")
-        letters = {
-            (
-                letter,
-                date_value(row["reference_delivery_date"]),
-                is_effective(row["reference_letter_effective"]),
-            )
-            for row in rows
-            if (letter := text_value(row["reference_letter_no"]))
-        }
         orders.append(
             Order(
                 sales_order_no=number,
@@ -192,16 +328,8 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
                 order_quantity=ordered,
                 unshipped_quantity=unshipped,
                 shipments=shipments,
-                reference_letters=[
-                    ReferenceLetter(
-                        reference_no=letter,
-                        proposed_date=proposed,
-                        label="函件生效待核" if effective else "未生效参考函件",
-                    )
-                    for letter, proposed, effective in sorted(
-                        letters, key=lambda entry: (entry[0], entry[1] or date.min, entry[2])
-                    )
-                ],
+                reference_letters=letters,
+                review_shipment_nos=review_shipments,
             )
         )
     return orders
@@ -256,7 +384,11 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
         row for row in joined_orders if text_value(row["contract_no"]) in active_contracts
     ]
     sales_keys = {text_value(row["sales_order_no"]) for row in sales_headers}
-    sale_details = warehouse.detail_rows("sales_orders", "sales_order_no", sales_keys, order_fields)
+    unique_sales = warehouse.related_keys("sales_orders", "sales_order_no", sales_keys)
+    ambiguous_sales = sales_keys - unique_sales
+    sale_details, _ = warehouse.detail_rows(
+        "sales_orders", "sales_order_no", unique_sales, order_fields
+    )
     sales = group_by(
         sales_headers + sale_details,
         "sales_order_no",
@@ -271,8 +403,13 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
         if completed is None or number not in allocatable or not product:
             continue
         found = []
+        review_orders: set[str] = set()
         for row in allocations.get(number, []):
             order_no = text_value(row["sales_order_no"])
+            if order_no in ambiguous_sales:
+                # 同号订单无法确认这笔分配归属，数量随未确认部分继续待定。
+                review_orders.add(order_no)
+                continue
             allocation_no = text_value(row["allocation_no"])
             amount = quantity(row["allocated_quantity"])
             if (
@@ -293,6 +430,7 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
                         unallocated_quantity=completed - allocated,
                         unallocated_label="分配待定" if allocated < completed else None,
                         allocations=found,
+                        review_order_nos=sorted(review_orders),
                     )
                 )
     return result
@@ -317,33 +455,37 @@ def latest_revisions(
 def payments(
     warehouse: AnalyticsWarehouse, contracts: list[ContractRow], today: date
 ) -> dict[str, Decimal | None]:
+    def in_payment_window(paid_on: date | None) -> bool:
+        return paid_on is None or paid_on <= today
+
     numbers = {text_value(row.values["contract_no"]) for row in contracts if row.unambiguous}
     rows, covered = warehouse.related_rows(
-        "payments", "contracts", "contract_no", numbers, {"payment_no", "payment_amount"}
+        "payments",
+        "contracts",
+        "contract_no",
+        numbers,
+        {"payment_no", "payment_amount"},
+        activity=(
+            "payment_date",
+            lambda _number, value: in_payment_window(business_event_date(value)),
+        ),
     )
     grouped = group_by(rows, "contract_no")
-    require_payment_date = any(
-        "payment_date" in binding.fields for binding in warehouse.bindings("payments")
-    )
     result: dict[str, Decimal | None] = {}
     for number in covered:
         total = ZERO
         seen: set[str] = set()
         for row in grouped.get(number, []):
+            paid_on = business_event_date(row["payment_date"])
+            if not in_payment_window(paid_on):
+                continue
             payment_no = text_value(row["payment_no"])
             amount = quantity(row["payment_amount"])
-            paid_on = date_value(row["payment_date"])
-            if (
-                not payment_no
-                or payment_no in seen
-                or amount is None
-                or (require_payment_date and paid_on is None)
-            ):
+            if paid_on is None or not payment_no or payment_no in seen or amount is None:
                 result[number] = None
                 break
             seen.add(payment_no)
-            if paid_on is None or paid_on <= today:
-                total += amount
+            total += amount
         else:
             result[number] = total
     return result
@@ -397,6 +539,8 @@ def receivable_view(
         missing.append("payment_term")
     if trigger is None or trigger > today:
         missing.append("trigger_date")
+    # 到账流水待核不能用结算依据补录解决。
+    missing_basis = any(item != "payment_amount" for item in missing)
     status: ReceivableStatus | None = "资料不足·待补依据"
     if balance == ZERO and not missing:
         status = "已结清"
@@ -427,9 +571,7 @@ def receivable_view(
         paid_amount=paid,
         outstanding_amount=balance,
         prepayment_status=prepayment_status,
-        can_supplement=(
-            writable and row.unambiguous and (status == "资料不足·待补依据" or revision is not None)
-        ),
+        can_supplement=writable and row.unambiguous and (missing_basis or revision is not None),
         source=(
             SupplementSource(
                 user_id=revision.user_id, username=revision.username, created_at=revision.created_at

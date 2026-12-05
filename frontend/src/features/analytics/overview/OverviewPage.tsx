@@ -129,7 +129,8 @@ function ItemButton({ children, selected, onClick }: { children: ReactNode; sele
 type ListProps = { data: Overview; onSelect: (item: Selection) => void; selected?: Selection };
 
 function OrderList({ data, onSelect, selected }: ListProps) {
-  const orders = data.orders.filter((item) => item.labels.length > 0);
+  const orders = data.orders.filter((item) =>
+    item.labels.length > 0 || item.review_sources?.length || item.review_shipment_nos?.length);
   return <Panel title="订单跟进">
     <div className="overview-summary"><Package size={17} aria-hidden="true" /><span>需要跟进</span><strong>{orders.length}</strong><span>单</span></div>
     {orders.length ? <div className="overview-table"><table>
@@ -138,7 +139,11 @@ function OrderList({ data, onSelect, selected }: ListProps) {
         <td><ItemButton selected={selected?.type === 'order' && selected.key === item.sales_order_no}
           onClick={() => onSelect({ type: 'order', key: item.sales_order_no })}>{item.sales_order_no}</ItemButton></td>
         <td>{tableDate(item.promised_date)}</td><td>{number(item.unshipped_quantity)}</td>
-        <td><div className="overview-states">{item.labels.map((label) => <StateLabel key={label} status={label} />)}</div></td>
+        <td><div className="overview-states">
+          {item.labels.map((label) => <StateLabel key={label} status={label} />)}
+          {!!item.review_sources?.length && <span className="muted">订单归属待核对</span>}
+          {!!item.review_shipment_nos?.length && <span className="muted">出库记录待核对</span>}
+        </div></td>
       </tr>)}</tbody>
     </table></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有需要跟进的订单。' : '完成经营数据映射后，可查看订单跟进。'}</p>}
     {data.work_orders.length > 0 && <div className="overview-work">
@@ -181,19 +186,36 @@ function Facts({ items }: { items: [string, ReactNode][] }) {
 }
 
 function OrderDetail({ item }: { item: Order }) {
+  const reviewSources = item.review_sources ?? [];
+  const reviewShipments = item.review_shipment_nos ?? [];
   return <div className="overview-detail-stack">
-    <Facts items={[[ '正式交期', item.promised_date ?? '—' ], [ '订单数量', quantity(item.order_quantity) ],
-      [ '未发数量', quantity(item.unshipped_quantity) ]]} />
-    {item.labels.includes('缺签收凭据') && <p className="overview-note">缺签收凭据本身不判延期。</p>}
-    <section>
-      <h3>发货与签收</h3>
-      {item.shipments.length === 0 && <p className="muted">暂无出库凭据。</p>}
-      {item.shipments.map((shipment, index) => <div key={`${shipment.shipment_no}/${index}`} className="overview-evidence">
-        <p className="overview-evidence-key">{shipment.shipment_no}</p>
-        <Facts items={[[ '出库', quantity(shipment.shipped_quantity) ], [ '签收', quantity(shipment.signed_quantity) ],
-          [ '发收差额', quantity(shipment.difference_quantity) ], [ '签收日', shipment.signed_date ?? '—' ]]} />
+    {reviewSources.length > 0 ? <section>
+      <h3>待核对的订单原件</h3>
+      <p className="overview-note">请按落仓批次和原单号核对订单。核对前暂不汇总订单数量或归集出库记录。</p>
+      {reviewSources.map((source, index) => <div
+        key={`${source.batch_id}/${source.raw_doc_no}/${index}`} className="overview-evidence">
+        <Facts items={[[ '落仓批次', source.batch_id ], [ '原单号', source.raw_doc_no ],
+          [ '原件交期', source.promised_date ?? '—' ], [ '原件数量', quantity(source.order_quantity) ]]} />
       </div>)}
-    </section>
+    </section> : <>
+      <Facts items={[[ '正式交期', item.promised_date ?? '—' ], [ '订单数量', quantity(item.order_quantity) ],
+        [ '未发数量', quantity(item.unshipped_quantity) ]]} />
+      {item.labels.includes('缺签收凭据') && <p className="overview-note">缺签收凭据本身不判延期。</p>}
+      {(item.shipments.length > 0 || reviewShipments.length === 0) && <section>
+        <h3>发货与签收</h3>
+        {item.shipments.length === 0 && <p className="muted">暂无出库凭据。</p>}
+        {item.shipments.map((shipment, index) => <div key={`${shipment.shipment_no}/${index}`} className="overview-evidence">
+          <p className="overview-evidence-key">{shipment.shipment_no}</p>
+          <Facts items={[[ '出库日', shipment.shipped_date ?? '—' ], [ '出库', quantity(shipment.shipped_quantity) ],
+            [ '签收', quantity(shipment.signed_quantity) ], [ '发收差额', quantity(shipment.difference_quantity) ],
+            [ '签收日', shipment.signed_date ?? '—' ]]} />
+        </div>)}
+      </section>}
+      {!!reviewShipments.length && <section>
+        <h3>出库记录待核对</h3>
+        <ul className="overview-allocations">{reviewShipments.map((number) => <li key={number}>{number}</li>)}</ul>
+      </section>}
+    </>}
     {Boolean(item.reference_letters?.length) && <section><h3>参考函件</h3>
       {item.reference_letters?.map((letter, index) => <div className="overview-evidence" key={`${letter.reference_no}/${index}`}>
         <p className="overview-evidence-key">{letter.reference_no}</p>
@@ -206,6 +228,10 @@ function OrderDetail({ item }: { item: Order }) {
 function WorkDetail({ item }: { item: WorkOrder }) {
   return <div className="overview-detail-stack">
     <Facts items={[[ '总完工量', quantity(item.completed_quantity) ], [ '分配待定', quantity(item.unallocated_quantity) ]]} />
+    {item.review_order_nos?.length ? <section>
+      <h3>分配归属待核对</h3>
+      <ul className="overview-allocations">{item.review_order_nos.map((number) => <li key={number}>{number}</li>)}</ul>
+    </section> : null}
     <section><h3>已明确分配</h3>
       {item.allocations.length ? <ul className="overview-allocations">
         {item.allocations.map((row, index) => <li key={`${row.sales_order_no}/${index}`}><span>{row.sales_order_no}</span>{quantity(row.allocated_quantity)}</li>)}

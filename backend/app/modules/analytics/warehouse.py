@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
@@ -17,8 +17,11 @@ from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_templates import OBJECTS
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
+from app.modules.system.models import DataScope
 
 TRACE = ("ingest_batch_id", "raw_doc_no")
+OWNERSHIP = {"department_id", "owner_user_id"}
+type ActivityWindow = tuple[str, Callable[[str, object], bool]]
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,8 @@ class AnalyticsWarehouse:
         fields: Sequence[str],
         *,
         selectors: Sequence[tuple[Binding, tuple[str, Collection[str]] | None]] | None = None,
+        include_source: bool = False,
+        respect_related_ownership: bool = False,
     ) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
         # 同一有效落仓行可能由多个兼容路径映射，共用同一组事实。
@@ -136,13 +141,19 @@ class AnalyticsWarehouse:
             columns = [*TRACE, *bound.values()]
             seen: Counter[tuple[object, ...]] = Counter()
             for batch, raw_no, *values in self.scan(
-                binding, columns, relation=selector, within_scope=selector is None
+                binding,
+                columns,
+                relation=selector,
+                within_scope=selector is None
+                or (respect_related_ownership and bool(OWNERSHIP.intersection(binding.fields))),
             ):
                 row: dict[str, object] = {field: None for field in fields}
                 row.update(zip(bound, values, strict=True))
                 identity = (binding.source.table_name, batch, raw_no, *row.values())
                 seen[identity] += 1
                 if seen[identity] > previous[identity]:
+                    if include_source:
+                        row.update(zip(TRACE, (batch, raw_no), strict=True))
                     rows.append(row)
             previous |= seen
         return rows
@@ -182,6 +193,7 @@ class AnalyticsWarehouse:
         required: set[str],
         *,
         other_relation: tuple[str, str] | None = None,
+        activity: ActivityWindow | None = None,
     ) -> tuple[list[dict[str, object]], set[str]]:
         selectors = []
         covered: set[str] = set()
@@ -199,7 +211,17 @@ class AnalyticsWarehouse:
             if matched:
                 selectors.append((binding, (binding.fields[key], matched)))
                 covered.update(matched)
-        return self.rows(child, self.object_fields(child), selectors=selectors), covered
+        for binding, (field, matched) in selectors:
+            covered.difference_update(self.withheld_keys(binding, field, matched, activity))
+        return (
+            self.rows(
+                child,
+                self.object_fields(child),
+                selectors=selectors,
+                respect_related_ownership=True,
+            ),
+            covered,
+        )
 
     def related_keys(self, object_code: str, key: str, keys: set[str]) -> set[str]:
         counts: Counter[str] = Counter()
@@ -213,6 +235,16 @@ class AnalyticsWarehouse:
                     )
                 )
         return {key for key, count in counts.items() if count == 1}
+
+    def shipment_dates(self, numbers: set[str]) -> list[dict[str, object]]:
+        fields = ("shipment_no", "shipped_date")
+        selectors = [
+            (binding, (binding.fields["shipment_no"], numbers))
+            for binding in self.bindings("shipments")
+            if self.usable(binding, set(fields))
+        ]
+        # 只取当前可见出库单号及日期，核对当前业务日内的主记录覆盖。
+        return self.rows("shipments", fields, selectors=selectors)
 
     def enabled_order_contracts(self, keys: set[str]) -> set[str]:
         enabled = CONTRACT_PATHS.intersection(self.draft.enabled_paths)
@@ -238,18 +270,63 @@ class AnalyticsWarehouse:
                     )
         return {key for key, kinds in candidates.items() if len(kinds) == 1 and kinds[0] in enabled}
 
+    def withheld_keys(
+        self,
+        binding: Binding,
+        physical_key: str,
+        keys: set[str],
+        activity: ActivityWindow | None,
+    ) -> set[str]:
+        if self.context.data_scope == DataScope.ALL or not OWNERSHIP.intersection(binding.fields):
+            return set()
+        columns = (physical_key,)
+        if activity is not None and self.usable(binding, {activity[0]}):
+            columns += (binding.fields[activity[0]],)
+        counts = []
+        for scoped in (False, True):
+            counts.append(
+                Counter(
+                    text_value(value)
+                    for value, *event_date in self.scan(
+                        binding,
+                        columns,
+                        relation=(physical_key, keys),
+                        within_scope=scoped,
+                    )
+                    if not event_date
+                    or activity is None
+                    or activity[1](text_value(value), event_date[0])
+                )
+            )
+        # 仅探测已授权业务号的覆盖，避免读取或汇总受限记录的数量。
+        return set(counts[0] - counts[1])
+
     def detail_rows(
-        self, object_code: str, key: str, keys: Collection[str], fields: Sequence[str]
-    ) -> list[dict[str, object]]:
-        selectors = [
-            (binding, (binding.fields[key], keys))
+        self,
+        object_code: str,
+        key: str,
+        keys: set[str],
+        fields: Sequence[str],
+        *,
+        activity: ActivityWindow | None = None,
+    ) -> tuple[list[dict[str, object]], set[str]]:
+        bindings = [
+            binding
             for binding in self.draft.bindings
             if binding.object == object_code
             and binding.kind == "detail"
             and self.usable(binding, set(fields) | {key})
             and self.joins(binding, key, object_code)
         ]
-        return self.rows(object_code, fields, selectors=selectors)
+        incomplete: set[str] = set()
+        for binding in bindings:
+            incomplete.update(self.withheld_keys(binding, binding.fields[key], keys, activity))
+        covered = keys - incomplete
+        selectors = [(binding, (binding.fields[key], covered)) for binding in bindings]
+        return (
+            self.rows(object_code, fields, selectors=selectors, respect_related_ownership=True),
+            incomplete,
+        )
 
     def identity_rows(
         self,

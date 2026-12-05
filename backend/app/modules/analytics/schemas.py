@@ -106,6 +106,13 @@ class ReferenceLetter(BaseModel):
     label: Literal["未生效参考函件", "函件生效待核"]
 
 
+class OrderReviewSource(BaseModel):
+    batch_id: int
+    raw_doc_no: str
+    promised_date: date | None
+    order_quantity: Decimal | None
+
+
 class Order(BaseModel):
     sales_order_no: str
     labels: list[OrderLabel]
@@ -114,6 +121,8 @@ class Order(BaseModel):
     unshipped_quantity: Decimal | None
     shipments: list[Shipment]
     reference_letters: list[ReferenceLetter]
+    review_sources: list[OrderReviewSource] = Field(default_factory=list)
+    review_shipment_nos: list[str] = Field(default_factory=list)
 
 
 class AllocationView(BaseModel):
@@ -127,6 +136,7 @@ class WorkOrder(BaseModel):
     unallocated_quantity: Decimal
     unallocated_label: Literal["分配待定"] | None
     allocations: list[AllocationView]
+    review_order_nos: list[str] = Field(default_factory=list)
 
 
 class Receivable(BaseModel):

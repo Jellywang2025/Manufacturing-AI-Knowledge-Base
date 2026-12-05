@@ -126,7 +126,7 @@ def apply_supplement(
                 text_value(contract.values["contract_no"])
             )
             current = receivable_view(contract, paid, None, today, warning_days(db, context), True)
-            if current is None or current.status != "资料不足·待补依据":
+            if current is None or not current.can_supplement:
                 raise HTTPException(409, "当前合同无需补录结算依据", headers=NO_STORE)
         supplement_service.save_revision(
             db,
