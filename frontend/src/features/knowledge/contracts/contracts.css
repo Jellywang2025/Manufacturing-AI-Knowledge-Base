@@ -1,0 +1,16 @@
+.contract-link, .contract-search { display: grid; gap: 10px; min-width: 0; }
+.contract-link { padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.contract-link > a { justify-self: start; }
+.contract-search-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.contract-search-fields > .field { width: min(100%, 270px); }
+.contract-candidates { min-width: 0; }
+.contract-candidate { display: flex; align-items: start; gap: 8px; padding: 8px 0; cursor: pointer; }
+.contract-candidate input { margin-top: 4px; }
+.contract-identity { display: flex; flex-wrap: wrap; column-gap: 12px; overflow-wrap: anywhere; min-width: 0; }
+.contract-identity small { align-self: baseline; }
+.contract-candidate + .contract-candidate,
+.contract-records > li, .contract-documents > li + li { border-top: 1px solid var(--border-subtle); }
+.contract-records > li { display: grid; gap: 6px; padding: 12px 0; }
+.contract-documents > li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 0; overflow-wrap: anywhere; }
+.contract-original { width: min(calc(100% - 30px), 760px); }
+.contract-original .review-page-scroll { max-height: 62dvh; }

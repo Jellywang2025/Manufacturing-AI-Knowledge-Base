@@ -8,6 +8,7 @@ export const paths = {
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
 const navigation: NavigationGroup[] = [
@@ -17,8 +18,9 @@ const navigation: NavigationGroup[] = [
     { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
   ] },
   { title: '文档知识', icon: BookOpen, links: [
-    { to: '/knowledge/chat', label: '知识空间问答', empty: '在有权访问的知识空间中查阅依据并提问。' },
+    { to: paths.knowledgeChat, label: '知识空间问答' },
     { to: paths.library, label: '企业资料库' },
+    { to: paths.contracts, label: '合同台账' },
   ] },
   { title: '数据与本体', icon: Database, links: [
     { to: paths.sources, label: '数据源与落仓' },
@@ -40,7 +42,7 @@ const navigation: NavigationGroup[] = [
 export function visibleNavigation(isAdmin: boolean, showMapping = isAdmin, showRulings = isAdmin): NavigationGroup[] {
   return navigation.filter((group) => !group.adminOnly || isAdmin).map((group) => ({
     ...group, links: group.links.filter((link) =>
-      (!link.adminOnly || isAdmin) && (link.to !== paths.dataMapping || showMapping)
+      (!link.adminOnly || isAdmin) && (![paths.dataMapping, paths.contracts].includes(link.to) || showMapping)
       && (link.to !== paths.dataMetrics || showRulings)),
   }));
 }

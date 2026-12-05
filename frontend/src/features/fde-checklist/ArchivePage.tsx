@@ -3,6 +3,7 @@ import { Panel } from '../../components/ui';
 import { type Archive, fdePaths, useFdeResource } from './api';
 import { AttachmentList, NoteTimeline } from './ArchiveRecords';
 import { ArchiveBoundary, FdeResourceState, NoWorkspace, type FdePageProps } from './shared';
+import { AttachmentTransferAction } from './TransferAttachment';
 
 export function ArchivePage({ api, transfer, workspace }: FdePageProps) {
   return <div className="page-stack fde-page">
@@ -19,7 +20,8 @@ function WorkspaceArchive({ api, transfer }: Omit<FdePageProps, 'workspace'>) {
     {({ notes, attachments }) => <div className="fde-archive-grid">
       <Panel title={`过程备注 · ${notes.length} 条`}><NoteTimeline notes={notes} acrossItems /></Panel>
       <Panel title={`过程附件 · ${attachments.length} 份`}>
-        <AttachmentList attachments={attachments} transfer={transfer} acrossItems />
+        <AttachmentList attachments={attachments} transfer={transfer} acrossItems
+          actions={(attachment) => <AttachmentTransferAction api={api} attachment={attachment} />} />
       </Panel>
     </div>}
   </FdeResourceState>;

@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Button, Feedback, Field, ResourceState } from '../../../components/ui';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
+import { canReadMapping } from '../../ontology/mapping/types';
 import type { Profile, Workspace } from '../../system/types';
 import { ReviewWorkspace } from '../review/ReviewWorkspace';
 import { UploadForm } from './AccessForm';
@@ -97,6 +98,7 @@ export function Library({ api, profile, workspace, token, logout }: {
           </div>}
           {!detail.error && <ResourceState state={detail}>{(item) =>
             <DocumentDetail key={item.id} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
+              canOpenContracts={canReadMapping(profile)}
               onChanged={() => refresh('文件授权已保存')}
               onReview={() => { if (active) setReviewScope({ spaceId: active.id, documentId: item.id }); }} />
           }</ResourceState>}

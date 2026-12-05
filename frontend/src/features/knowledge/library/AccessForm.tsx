@@ -13,8 +13,8 @@ const initialAcl: Acl = {
   scope_type: 'USER', department_grants: [], user_grants: [], allow_download: true,
 };
 
-function GrantFields({ api, spaceId, acl, setAcl, selfId }: {
-  api: Api; spaceId: number; acl: Acl; setAcl: (value: Acl) => void; selfId?: number;
+export function GrantFields({ api, spaceId, acl, setAcl, selfId, requireScope }: {
+  api: Api; spaceId: number; acl: Acl; setAcl: (value: Acl) => void; selfId?: number; requireScope?: boolean;
 }) {
   const [showPeople, setShowPeople] = useState(false);
   const withDepartments = acl.scope_type === 'DEPT' || acl.scope_type === 'COMBINED';
@@ -29,9 +29,10 @@ function GrantFields({ api, spaceId, acl, setAcl, selfId }: {
   }
 
   return <>
-    <Field label="文件授权范围"><select value={acl.scope_type}
+    <Field label="文件授权范围"><select value={acl.scope_type} required={requireScope}
       onChange={(event) => setAcl({ ...acl, scope_type: event.target.value as Scope })}>
-      {(['USER', 'DEPT', 'COMPANY', 'COMBINED', 'UNSET'] as const).map((scope) =>
+      {requireScope && <option value="UNSET" disabled>选择授权范围</option>}
+      {(['USER', 'DEPT', 'COMPANY', 'COMBINED', 'UNSET'] as const).filter((scope) => !requireScope || scope !== 'UNSET').map((scope) =>
         <option key={scope} value={scope}>{scopeNames[scope]}</option>)}
     </select></Field>
     {withDepartments && <fieldset className="library-grants">
@@ -99,7 +100,7 @@ function GrantFields({ api, spaceId, acl, setAcl, selfId }: {
   </>;
 }
 
-function activeAcl(acl: Acl): Acl {
+export function activeAcl(acl: Acl): Acl {
   if (acl.scope_type === 'UNSET') return { ...acl, user_grants: [], department_grants: [] };
   const withDepartments = acl.scope_type === 'DEPT' || acl.scope_type === 'COMBINED';
   return { ...acl, department_grants: withDepartments ? acl.department_grants : [] };

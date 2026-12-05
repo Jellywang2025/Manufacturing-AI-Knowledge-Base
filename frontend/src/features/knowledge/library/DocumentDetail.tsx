@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Button, Feedback, ResourceState } from '../../../components/ui';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
+import { ContractLinkPanel } from '../contracts/ContractLinkPanel';
 import { Calibration, CurrentEvidence, RecognitionStatus } from '../review/Calibration';
 import { EditAccessForm } from './AccessForm';
 import {
@@ -91,8 +92,9 @@ function Logs({ api, id, revision }: { api: Api; id: number; revision: number })
   </section>;
 }
 
-export function DocumentDetail({ api, item, transfer, revision, backTo, onChanged, onReview }: {
+export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenContracts, onChanged, onReview }: {
   api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; backTo: string;
+  canOpenContracts: boolean;
   onChanged: () => void; onReview: () => void;
 }) {
   const [showPreview, setShowPreview] = useState(false);
@@ -101,6 +103,7 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, onChange
   const [showCalibration, setShowCalibration] = useState(false);
   const [showEvidence, setShowEvidence] = useState(false);
   const [showRecognition, setShowRecognition] = useState(false);
+  const [showContracts, setShowContracts] = useState(false);
   const currentDownload = useRef<AbortController | null>(null);
   const mutation = useMutation();
   useEffect(() => () => currentDownload.current?.abort(), []);
@@ -131,6 +134,7 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, onChange
       {item.can_manage && item.space_id != null && <Button onClick={() => setEditing(true)}>编辑授权</Button>}
       <Button onClick={() => setShowLogs(!showLogs)} aria-expanded={showLogs}>权限日志</Button>
       {item.can_read && <>
+        {canOpenContracts && <Button onClick={() => setShowContracts(!showContracts)} aria-expanded={showContracts}>合同关联</Button>}
         <Button onClick={onReview}>资料复核</Button>
         <Button onClick={() => setShowRecognition(!showRecognition)} aria-expanded={showRecognition}>文字识别</Button>
         <Button onClick={() => setShowEvidence(!showEvidence)} aria-expanded={showEvidence}>有效证据</Button>
@@ -143,6 +147,8 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, onChange
     {item.can_read && showRecognition && <RecognitionStatus api={api} id={item.id} writable={item.can_manage === true} />}
     {item.can_read && showEvidence && <CurrentEvidence api={api} item={item} transfer={transfer} revision={revision} />}
     {item.can_read && showCalibration && <Calibration api={api} item={item} transfer={transfer} revision={revision} />}
+    {item.can_read && canOpenContracts && showContracts &&
+      <ContractLinkPanel api={api} documentId={item.id} canManage={item.can_manage === true} />}
     {editing && item.can_manage && <EditAccessForm api={api} item={item} onClose={() => setEditing(false)}
       onSaved={() => { setEditing(false); onChanged(); }} />}
   </>;

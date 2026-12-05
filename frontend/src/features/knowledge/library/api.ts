@@ -61,6 +61,14 @@ export const libraryPath = '/knowledge/library';
 export const spacesPath = '/knowledge/spaces';
 export const documentPath = (id: string | number) => `/knowledge/documents/${id}`;
 
+export function controlledPreviewPage(id: number, url?: string | null) {
+  const path = `/api/v1${documentPath(id)}/preview`;
+  if (url === path) return 1;
+  if (!url?.startsWith(`${path}?page=`)) return undefined;
+  const page = Number(url.slice(path.length + '?page='.length));
+  return Number.isSafeInteger(page) && page > 0 && url === `${path}?page=${page}` ? page : undefined;
+}
+
 export function createLibraryTransfer(token: string, workspaceId: number | null, expired: () => void) {
   async function request(path: string, signal: AbortSignal, body?: FormData) {
     const headers = new Headers({ Authorization: `Bearer ${token}` });

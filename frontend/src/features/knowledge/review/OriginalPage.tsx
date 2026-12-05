@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import { Button, Feedback } from '../../../components/ui';
-import { errorMessage } from '../../../lib/api';
+import { ApiError, errorMessage } from '../../../lib/api';
 import type { LibraryTransfer } from '../library/api';
 import type { SourceLine } from './api';
 
-export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor }: {
+export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor,
+  onLoaded, onAccessLost }: {
   documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
   evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
   onAnchor?: (page: number, box: SourceLine['bbox']) => void;
+  onLoaded?: () => void; onAccessLost?: (message: string) => void;
 }) {
   const [page, setPage] = useState(initialPage);
   const [zoom, setZoom] = useState(100);
@@ -24,14 +26,18 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(result.blob);
       setImage({ page, retry, url, pages: result.pages, bounds: result.bounds });
+      onLoaded?.();
     }, (error: unknown) => {
-      if (!controller.signal.aborted) setImage({ page, retry, error: errorMessage(error) });
+      if (controller.signal.aborted) return;
+      const message = errorMessage(error);
+      setImage({ page, retry, error: message });
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) onAccessLost?.(message);
     });
     return () => {
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [documentId, page, retry, transfer]);
+  }, [documentId, page, retry, transfer, onLoaded, onAccessLost]);
   const visible = image?.page === page && image.retry === retry ? image : undefined;
   const boxes = [
     ...evidence.filter((line) => line.page_no === page).map((line) => ({ line, context: false })),
