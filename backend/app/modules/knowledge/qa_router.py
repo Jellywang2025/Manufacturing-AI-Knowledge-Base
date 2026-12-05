@@ -46,10 +46,11 @@ def changed() -> HTTPException:
 
 
 def visible_questions(context: PermissionContext, space_id: int) -> Select[tuple[Question]]:
-    eligible = material.eligible_documents(context, space_id)
+    # 重识状态影响新取材；旧回答按引用资料的现时阅读权和正式业务状态回读。
+    readable = material.readable_formal_document_ids(context, space_id)
     missing_source = (
         select(Citation.id)
-        .where(Citation.question_id == Question.id, Citation.document_id.not_in(eligible))
+        .where(Citation.question_id == Question.id, Citation.document_id.not_in(readable))
         .exists()
     )
     return select(Question).where(

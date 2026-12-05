@@ -297,11 +297,15 @@ def formal_source(row: FormalEvidence) -> Source | None:
     return Source(anchor["page_no"], tuple(anchor["bbox"]), excerpt, row.id)
 
 
+def readable_formal_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
+    return readable_document_ids(context, space_id).where(formal_document_condition())
+
+
 def eligible_documents(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
     return (
-        readable_document_ids(context, space_id)
+        readable_formal_document_ids(context, space_id)
         .join(RecognitionJob, RecognitionJob.document_id == Document.id)
-        .where(formal_document_condition(), RecognitionJob.status == "READY")
+        .where(RecognitionJob.status == "READY")
     )
 
 
