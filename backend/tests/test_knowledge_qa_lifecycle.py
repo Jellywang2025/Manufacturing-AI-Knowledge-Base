@@ -173,11 +173,11 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
         if page_no == 3 and engine == "LOCAL_CPU":
             recognized_lines.extend(
                 [
-                    line(paraphrase, 48, 699),
+                    line(paraphrase, 48, 130),
                     line(wan, 48, 662),
                     line(notice, 48, 732),
                     line(unrelated, 48, 585),
-                    line(f"{wan}，{adjacent}", 48, 313),
+                    line(f"{wan}，{adjacent}", 48, 699),
                     line(old_rate, 48, 230),
                     line("交接说明" + "文" * 1200 + tail, 48, 768),
                 ]
