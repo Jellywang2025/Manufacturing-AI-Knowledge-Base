@@ -69,9 +69,21 @@ DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
 DATE_CLAUSE_SEPARATOR = ",，;；。"
 DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
 DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|\s{{2,}}"
-DATE_SENTENCE_BOUNDARY = re.compile(r"[;；。]|(?<=[货毕])\s{2,}")
+DATE_SENTENCE_BOUNDARY = re.compile(
+    r"[;；。]|(?<=[货毕])\s{2,}|(?:(?<=交付)|(?<=送达)|(?<=完成))\s{2,}"
+)
 OTHER_DATE_LABEL = re.compile(
-    r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)[:=]?$"
+    r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)"
+    rf"(?:[:=为是])?(?:(?:已|仍)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern}))?$"
+)
+PROVISIONAL_DATE = r"(?<!预计)(?<!预期)(?<!计划)(?<!暂定)(?<!拟定)(?<!要求)"
+DATE_ORIGIN_LABELS = {
+    "delivery_date": r"(?:约定(?:交货|交付|供货|到货)|交货|交付|供货)(?:日期|时间|日|期限)",
+    "actual_arrival_date": r"实际(?:到货|送达)(?:日期|时间|日)",
+    "completion_deadline": r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日期|时间|日|期限)",
+}
+PROVISIONAL_DATE_LABEL = (
+    r"(?:预计|预期|计划|暂定|拟定|要求)(?:交货|交付|供货|到货|送达)(?:日期|时间|日|期限)"
 )
 ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
@@ -516,10 +528,12 @@ def observed_date(token: re.Match[str]) -> str | None:
 def states_date_status(field: str, text: str) -> bool:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     if field == "delivery_date":
-        label = r"(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
+        label = (
+            rf"{PROVISIONAL_DATE}(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
+        )
     elif field == "actual_arrival_date":
         label = (
-            r"(?<!约定)(?<!预计)(?<!预期)(?<!计划)(?<!暂定)(?<!拟定)(?<!要求)(?<!实际)"
+            rf"{PROVISIONAL_DATE}(?<!约定)(?<!实际)"
             r"(?:实际)?(?:到货|送达)(?:日(?:期)?|时间)"
         )
     elif field == "completion_deadline":
@@ -546,7 +560,8 @@ def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
 
 
 def records_actual_arrival(before: str, after: str) -> bool:
-    sentence = re.split(r"[.。;；!?！？]", before)[-1].lstrip()
+    before = DATE_SENTENCE_BOUNDARY.split(before)[-1]
+    sentence = re.split(r"[.!?！？]", before)[-1].lstrip()
     if re.search(r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
@@ -618,12 +633,12 @@ def covers_undated_sentence(
     selection: SourceAnchor, line: SourceLine, text: str, start: int, end: int
 ) -> bool:
     left, _, right, _ = selection.bbox
-    if DATE_SPAN.search(text):
-        # 同行已识别其他日期时，只让限制约束它所在的分句。
-        span = date_x_span(line, text, start, end)
-        if span is None or 2 * (min(right, span[1]) - max(left, span[0])) <= right - left:
-            return False
-    return covers_field_box(selection, [line], left, right)
+    span = date_x_span(line, text, start, end)
+    return (
+        span is not None
+        and 2 * (min(right, span[1]) - max(left, span[0])) > right - left
+        and covers_field_box(selection, [line], left, right)
+    )
 
 
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
@@ -776,7 +791,8 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                     ):
                         return True
             for token in DATE_SPAN.finditer(text):
-                before, after = text[: token.start()], text[token.end() :]
+                before = DATE_SENTENCE_BOUNDARY.split(text[: token.start()])[-1]
+                after = DATE_SENTENCE_BOUNDARY.split(text[token.end() :], maxsplit=1)[0]
                 clause = (
                     re.split(DATE_CLAUSE_BOUNDARY, before)[-1]
                     + re.split(DATE_CLAUSE_BOUNDARY, after, maxsplit=1)[0]
@@ -814,19 +830,34 @@ def selected_date_cells(
     return cells
 
 
+def has_other_date_origin(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    other_labels = "|".join(label for name, label in DATE_ORIGIN_LABELS.items() if name != field)
+    other_label = re.compile(rf"(?:{other_labels}|{PROVISIONAL_DATE_LABEL})(?:[:=为是])?$")
+    for line in page.lines:
+        _, top, _, bottom = line.bbox
+        if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
+            continue
+        text = normalized(line.text)
+        for start, end in date_sentences(text):
+            label = re.sub(r"\s+", "", text[start:end])
+            if not (OTHER_DATE_LABEL.search(label) or other_label.search(label)):
+                continue
+            span = date_x_span(line, text, start, end)
+            if span and (
+                (not text[end:].strip(";；。 ") and 0 <= x1 - span[1] <= 0.04)
+                or 2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0])
+            ):
+                # 当本格的标签已明确归属，旧识别或重新识别都不能把它用于另一字段。
+                return True
+    return False
+
+
 def reread_preserves_date_location(
     field: str, selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
 ) -> bool:
-    x1, y1, x2, y2 = selection.bbox
-    for line in original.lines:
-        left, top, right, bottom = line.bbox
-        if (
-            (0 <= x1 - right <= 0.04 or left < x2 and right > x1)
-            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
-            and OTHER_DATE_LABEL.search(re.sub(r"\s+", "", normalized(line.text)))
-        ):
-            # 相邻标签已给漏读的值格定性，第二次阅读不能把付款等日期改成收货或交货。
-            return False
+    if has_other_date_origin(field, selection, original):
+        return False
     known = selected_date_cells(selection, original)
     if not known:
         return True
@@ -904,6 +935,8 @@ def date_source(
 def saved_date_source(
     current: Fact, selection: SourceAnchor, expected: str, page: RecognitionPage
 ) -> list[SourceLine]:
+    if has_other_date_origin(current.field, selection, page):
+        return []
     # 现有机读行在选区确有日期时，留存的旧机读行不能推翻本次归属判定。
     x1, y1, x2, y2 = selection.bbox
     for line in page.lines:
