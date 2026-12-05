@@ -499,7 +499,19 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "原约定交货日期已作废，乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
             "约定交货日期：　　2031年4月20日；2031年5月7日前供货完毕。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
+            "约定交货日期：　　2031年4月20日　　2031年5月7日前供货完毕。",
             "delivery_date",
             "2031-04-20",
             204,
@@ -640,6 +652,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         "same_line_blanks",
         "unpunctuated_blanks",
         "blanks_before_comma",
+        "only_comma",
     ],
 )
 def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
@@ -652,18 +665,20 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     x1, y1, x2, y2 = supplied["bbox"]
     first_cell = [x1, y1, (x1 + x2) / 2, y2]
     originals = [supplied]
-    if layout.endswith("blanks") or layout == "blanks_before_comma":
+    if layout.endswith("blanks") or layout in {"blanks_before_comma", "only_comma"}:
         separator = {
-            "same_line_blanks": "；",
-            "unpunctuated_blanks": "",
-            "blanks_before_comma": "，",
+            "same_line_blanks": "　　　　；",
+            "unpunctuated_blanks": "　　　　",
+            "blanks_before_comma": "　　　　，",
+            "only_comma": "，",
         }[layout]
         supplied = {
             **supplied,
-            "text": f"付款日期为　　　　{separator}实际到货日期为2031年4月19日。",
+            "text": f"付款日期为{separator}实际到货日期为2031年4月19日。",
         }
         originals = [supplied]
-        first_cell = [x1 + (x2 - x1) * 0.23, y1, x1 + (x2 - x1) * 0.38, y2]
+        left = 0.19 if layout == "only_comma" else 0.23
+        first_cell = [x1 + (x2 - x1) * left, y1, x1 + (x2 - x1) * 0.38, y2]
     elif layout != "inline":
         first_cell = [0.33, 0.80, 0.53, 0.84]
         label = {
@@ -702,29 +717,42 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
 
 
 @pytest.mark.parametrize(
-    "field, original, reread, value",
+    "field, original, reread, value, status",
     [
         (
             "actual_arrival_date",
             "乙方尚未实际到货。",
             "乙方已于2031年4月19日到货。",
             "2031-04-19",
+            422,
         ),
         (
             "delivery_date",
             "乙方应于交货，以质检通过为前提。",
             "乙方应于2031年4月18日交货。",
             "2031-04-18",
+            422,
+        ),
+        (
+            "delivery_date",
+            "原约定交货日期已作废；乙方应于　　交货。",
+            "乙方应于2031年4月20日交货。",
+            "2031-04-20",
+            204,
         ),
     ],
 )
 def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
-    review_case: ReviewCase, field: str, original: str, reread: str, value: str
+    review_case: ReviewCase, field: str, original: str, reread: str, value: str, status: int
 ) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
     page_text = reread
+    visible = line(original, 48, 660)
+    box = visible["bbox"]
+    read_box = [0.55, box[1], 0.94, box[3]] if status == 204 else box
+    reading_again = False
 
     class Limitation:
         def recognize_page(self, original_bytes: bytes, page_no: int, *, engine: str):
@@ -732,7 +760,7 @@ def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
             if page_no == 2:
                 return [
                     *(item for item in lines if item["text"] != DELIVERY_DATE),
-                    line(page_text, 48, 660),
+                    {**line(page_text, 48, 660), "bbox": read_box if reading_again else box},
                 ]
             return lines
 
@@ -743,16 +771,20 @@ def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
     page_text = original
     recognize(case, force=True)
     item = review_items(case)[field]
-    visible = line(original, 48, 660)
     page_text = reread
+    reading_again = True
     change = {
         "item_id": item["id"],
         "action": "CORRECT",
         "value": value,
-        "source": {"page_no": 2, "bbox": visible["bbox"], "text": reread},
+        "source": {"page_no": 2, "bbox": read_box, "text": reread},
     }
-    assert_status(decide(case, [change]), 422)
-    assert field not in formal(case)
+    assert_status(decide(case, [change]), status)
+    result = formal(case)
+    if status == 204:
+        assert result[field]["evidence"][0]["bbox"] == read_box
+    else:
+        assert field not in result
 
 
 @pytest.mark.parametrize(

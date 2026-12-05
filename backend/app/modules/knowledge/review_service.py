@@ -1,5 +1,5 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import date
 from decimal import Decimal
 from itertools import pairwise
@@ -86,7 +86,7 @@ DATE_LABELS_IN_COLUMNS = "|".join([*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DAT
 # 空白后出现另一个明确标签时，它是新列的起点，列末空白仍属于左栏。
 NEXT_DATE_COLUMN = rf"(?:(?<=\s\s)|(?<=\s\s,)|(?<=\s\s,\s))(?=(?:{DATE_LABELS_IN_COLUMNS}))"
 DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}|{NEXT_DATE_COLUMN}")
-DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}"
+DATE_COLUMN_BOUNDARY = re.compile(rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}")
 ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
@@ -527,7 +527,7 @@ def observed_date(token: re.Match[str]) -> str | None:
         return None
 
 
-def states_date_status(field: str, text: str, date_position: int | None = None) -> bool:
+def date_status_clauses(field: str, text: str) -> Iterator[tuple[int, int, bool]]:
     label = re.escape(LABELS[field]) + ("期?" if LABELS[field].endswith("日") else "")
     if field == "delivery_date":
         label = (
@@ -543,20 +543,16 @@ def states_date_status(field: str, text: str, date_position: int | None = None) 
     status = re.compile(
         rf"{label}[:：]?(?:尚|仍|已经|已|为)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern})"
     )
-    text = normalized(text)
-    for start, end in date_sentences(text):
+    for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
         clause = re.sub(r"\s+", "", text[start:end])
-        if not status.search(clause):
-            continue
-        # 写明旧日期作废且另列了新日期时，作废声明约束旧日期。
-        if (
-            date_position is not None
-            and date_position >= end
-            and re.search(r"(?:^|[:=,])(?:原(?:定)?|旧)", clause)
-        ):
-            continue
-        return True
-    return False
+        if status.search(clause):
+            old = re.search(r"(?:^|[:=,])(?:原(?:定)?|旧)", clause) is not None
+            yield start, end, old
+
+
+def states_date_status(field: str, text: str, date_position: int) -> bool:
+    # 写明旧日期作废且另列了新日期时，作废声明约束旧条款。
+    return any(not old or date_position < end for _, end, old in date_status_clauses(field, text))
 
 
 def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
@@ -631,10 +627,12 @@ def date_classification_line(line: SourceLine) -> SourceLine:
     return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
 
 
-def date_sentences(text: str) -> list[tuple[int, int]]:
+def date_sentences(
+    text: str, boundary: re.Pattern[str] = DATE_SENTENCE_BOUNDARY
+) -> list[tuple[int, int]]:
     spans = []
     start = 0
-    for separator in DATE_SENTENCE_BOUNDARY.finditer(text):
+    for separator in boundary.finditer(text):
         spans.append((start, separator.start()))
         start = separator.end()
     spans.append((start, len(text)))
@@ -683,19 +681,33 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         ):
             continue
         before, after = text[: token.start()], text[token.end() :]
-        if len(dates) > 1 or other_status or DATE_SENTENCE_BOUNDARY.search(before):
+        superseded = any(
+            old and end <= token.start() for _, end, old in date_status_clauses(field, text)
+        )
+        if len(dates) > 1 or superseded or other_status or DATE_SENTENCE_BOUNDARY.search(before):
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            separator = DATE_COLUMN_BOUNDARY if len(dates) > 1 else DATE_SENTENCE_BOUNDARY
-            previous = re.split(separator, before)
-            if len(previous) > 1 and CONDITION_LEAD.search(previous[-2]):
+            boundary = (
+                DATE_COLUMN_BOUNDARY if len(dates) > 1 or superseded else DATE_SENTENCE_BOUNDARY
+            )
+            sentences = date_sentences(text, boundary)
+            index = next(
+                (
+                    index
+                    for index, (start, end) in enumerate(sentences)
+                    if start <= token.start() and token.end() <= end
+                ),
+                None,
+            )
+            if index is None:
                 continue
-            before = previous[-1]
-            parts = re.split(separator, after, maxsplit=1)
-            after = parts[0]
-            if len(parts) > 1 and re.match(
+            if index and CONDITION_LEAD.search(text[slice(*sentences[index - 1])]):
+                continue
+            start, end = sentences[index]
+            before, after = text[start : token.start()], text[token.end() : end]
+            if index + 1 < len(sentences) and re.match(
                 rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern}"
                 rf"|{CONDITION_CONTEXT.pattern})",
-                parts[1],
+                text[sentences[index + 1][0] :],
             ):
                 continue
             if DATE_SPAN.search(before + after):
@@ -798,7 +810,10 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                 span = date_x_span(original, text, *token.span())
                 if span and covers_field_box(selection, [original], *span):
                     selected.append(token)
-            if not selected and states_date_status(field, text):
+            if not selected and any(
+                not old or covers_undated_sentence(selection, original, text, start, end)
+                for start, end, old in date_status_clauses(field, text)
+            ):
                 return True
             if field == "actual_arrival_date":
                 for start, end in date_sentences(text):
@@ -861,13 +876,13 @@ def has_other_date_origin(field: str, selection: SourceAnchor, page: Recognition
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
-        for start, end in date_sentences(text):
+        for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
             label = re.sub(r"\s+", "", text[start:end]).rstrip(",，")
             if not (OTHER_DATE_LABEL.search(label) or other_label.search(label)):
                 continue
             span = date_x_span(line, text, start, end)
             if span and (
-                (not text[end:].strip(";；。 ") and 0 <= x1 - span[1] <= 0.04)
+                (abs(x1 - span[1]) <= 0.04)
                 or 2 * (min(x2, span[1]) - max(x1, span[0])) > min(x2 - x1, span[1] - span[0])
             ):
                 # 当本格的标签已明确归属，旧识别或重新识别都不能把它用于另一字段。
