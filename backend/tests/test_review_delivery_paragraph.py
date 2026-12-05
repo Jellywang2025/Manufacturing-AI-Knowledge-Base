@@ -201,6 +201,18 @@ def test_ac07_correcting_the_wrapped_deadline_keeps_the_full_obligation_and_old_
     replacement = case.get(f"formal-evidence/{current['id']}", case.reader)
     assert isinstance(replacement, dict)
     assert replacement["evidence"] == current["evidence"]
+    approved_item = review_items(case)["completion_deadline"]
+    logs = case.get("calibration-logs")
+    revert = {
+        "item_id": approved_item["id"],
+        "revision": approved_item["revision"],
+        "action": "CORRECT",
+        "value": "2041-12-09",
+    }
+    for change in (revert, {**revert, "source": {**source, "text": "2041年12月9日"}}):
+        assert_status(decide(case, [change]), 422)
+        assert formal(case)["completion_deadline"] == current
+        assert case.get("calibration-logs") == logs
     revoke = case.client.put(
         case.url("acl"),
         headers=case.admin,
@@ -261,27 +273,47 @@ def test_ac07_wrapped_deadline_rejects_unrelated_boxes_and_preserves_the_batch(
         assert case.get("calibration-logs") == logs
 
 
+@pytest.mark.parametrize(
+    "original_goods,other_goods",
+    [("过滤装置", "抽气装置"), ("AB 12过滤装置", "A B12过滤装置")],
+    ids=["different-goods", "different-model-segments"],
+)
 def test_ac07_wrapped_deadline_reread_cannot_replace_the_goods_in_the_same_box(
-    request: pytest.FixtureRequest,
+    request: pytest.FixtureRequest, original_goods: str, other_goods: str
 ) -> None:
     initial: ReviewCase = request.getfixturevalue("review_case")
+    amount = source_lines("预付款比例：20%", top=0.6)
     case, provider = wrapped_review_case(
-        initial, source_lines(DEADLINE.replace("7日前", "9日前"), RATE, LOCATION, REQUIREMENT)
+        initial,
+        [
+            *source_lines(
+                DEADLINE.replace("7日前", "9日前").replace("过滤装置", original_goods),
+                RATE.replace("过滤装置", original_goods),
+                LOCATION,
+                REQUIREMENT,
+            ),
+            *amount,
+        ],
     )
-    item = review_items(case)["completion_deadline"]
+    items = review_items(case)
+    item = items["completion_deadline"]
     before = formal(case)
     logs = case.get("calibration-logs")
-    provider.lines = source_lines(
-        DEADLINE.replace("过滤装置", "抽气装置"),
-        RATE.replace("过滤装置", "抽气装置"),
-        LOCATION,
-        REQUIREMENT,
-    )
+    provider.lines = [
+        *source_lines(
+            DEADLINE.replace("过滤装置", other_goods),
+            RATE.replace("过滤装置", other_goods),
+            LOCATION,
+            REQUIREMENT,
+        ),
+        *amount,
+    ]
     provider.calls.clear()
     assert_status(
         decide(
             case,
             [
+                {"item_id": items["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
                 {
                     "item_id": item["id"],
                     "revision": item["revision"],

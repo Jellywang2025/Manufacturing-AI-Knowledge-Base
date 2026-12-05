@@ -27,6 +27,7 @@ from app.modules.knowledge.review_extraction import (
     CONFLICTING_VALUES,
     DATE,
     DATE_FIELDS,
+    DELIVERY_SCOPE,
     LABELS,
     NUMBER,
     OBLIGATION_START,
@@ -1138,6 +1139,7 @@ def saved_date_source(
 class WrappedDeadlineOrigin:
     page_no: int
     scope: str
+    goods: str
     date_parts: list[tuple[SourceLine, tuple[float, float]]]
 
 
@@ -1152,8 +1154,9 @@ def wrapped_deadline_origin(fact: Fact) -> WrappedDeadlineOrigin | None:
     lines = [normalized(source.text) for source in sources]
     text = "".join(lines)
     opening = OBLIGATION_START.match(text)
+    delivery_scope = DELIVERY_SCOPE.match(text, opening.end()) if opening else None
     token = DATE.search(text, 0, opening.end()) if opening else None
-    if token is None:
+    if token is None or delivery_scope is None:
         return None
     parts = []
     offset = 0
@@ -1163,7 +1166,8 @@ def wrapped_deadline_origin(fact: Fact) -> WrappedDeadlineOrigin | None:
             parts.append((source, span))
         offset += len(line)
     scope = re.sub(r"\s+", "", text[: token.start()] + text[token.end() :])
-    return WrappedDeadlineOrigin(page_no, scope, parts)
+    goods = " ".join(delivery_scope["goods"].split())
+    return WrappedDeadlineOrigin(page_no, scope, goods, parts)
 
 
 def wrapped_deadline_fact(
@@ -1172,7 +1176,11 @@ def wrapped_deadline_fact(
     for fact in extract([pages[number] for number in sorted(pages)]):
         if fact.status != "READY" or not (origin := wrapped_deadline_origin(fact)):
             continue
-        if origin.page_no != original.page_no or origin.scope != original.scope:
+        if (origin.page_no, origin.scope, origin.goods) != (
+            original.page_no,
+            original.scope,
+            original.goods,
+        ):
             continue
         # 同货同文也可能重复印在一页。用日期所在原框的重叠位置锁定这一处。
         for source, (left, right) in original.date_parts:
@@ -1202,6 +1210,7 @@ def select_wrapped_deadline(
 
 
 def review_wrapped_deadline(
+    current: Fact,
     updated: Fact,
     decision: ReviewDecision,
     origin: WrappedDeadlineOrigin,
@@ -1216,7 +1225,7 @@ def review_wrapped_deadline(
     if selection is not None:
         select_wrapped_deadline(selection, recognized, original_pages[origin.page_no])
     verified = original
-    if original.value != updated.value:
+    if original.value != updated.value or current.value != updated.value:
         if decision.action != "CORRECT" or selection is None:
             raise ValueError("请框选原日期并填写核准值")
         if checked_pages is None:
@@ -1283,7 +1292,7 @@ def apply_decisions(
                 wrapped = wrapped_deadline_origin(current)
                 if wrapped is not None:
                     verified = review_wrapped_deadline(
-                        updated, decision, wrapped, pages, checked_pages
+                        current, updated, decision, wrapped, pages, checked_pages
                     )
                     if verified is None:
                         needed_pages.add(wrapped.page_no)
