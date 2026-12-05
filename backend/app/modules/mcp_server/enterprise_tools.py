@@ -1,6 +1,6 @@
 from asyncio import to_thread
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
@@ -258,13 +258,13 @@ class DocumentSearch:
         request: Request,
         form: SearchInput,
         authorize: Callable[[Session], PermissionContext],
-        lock_authorization: Callable[[Session, PermissionContext], PermissionContext],
+        confirmed_source: Callable[[Session], AbstractContextManager[AnalyticsWarehouse]],
         check_lifetime: Callable[[Session], None],
     ) -> None:
         self.request = request
         self.form = form
         self.authorize = authorize
-        self.lock_authorization = lock_authorization
+        self.confirmed_source = confirmed_source
         self.check_lifetime = check_lifetime
         self.gateway: ModelGateway = request.app.state.model_gateway
         self.factory: sessionmaker[Session] = request.app.state.session_factory
@@ -298,9 +298,11 @@ class DocumentSearch:
         config: ModelConfig,
         expected: dict[str, qa_material.Material],
     ) -> Iterator[None]:
-        with self.factory() as db:
+        with self.factory() as db, self.confirmed_source(db) as facts:
             # 模型网关在请求正文传完时释放本作用域，响应等待期间允许令牌吊销。
-            identity = self.lock_authorization(db, context)
+            identity = facts.context
+            if identity != context:
+                raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
             workspace = identity.selected_workspace()
             qa_material.lock_material(
                 db, workspace, self.form.space_id, {row.document_id for row in expected.values()}

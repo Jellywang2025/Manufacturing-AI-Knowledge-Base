@@ -39,7 +39,6 @@ from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelUnavailable
 from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
-from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
 from app.modules.mcp_server.readiness_service import (
@@ -225,17 +224,12 @@ class EnterpriseRequest:
         db: Session,
         expected: PermissionContext,
         permission: str | None = None,
-        *,
-        for_publication: bool = True,
     ) -> PermissionContext:
         # 先锁令牌和组织授权，再取得工作空间锁。审计和最终结论共用外层事务。
         self.require_active_token(db)
         workspace = expected.selected_workspace()
         lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
-        if for_publication:
-            lock_publication_workspace(db, workspace)
-        else:
-            lock_mapping(db, workspace)
+        lock_publication_workspace(db, workspace)
         # 同源鉴权在保存点提交自己的审计，外层的权限行锁和工作空间行锁继续持有。
         with Session(bind=db.connection(), join_transaction_mode="create_savepoint") as auth:
             current = self.context(auth, permission)
@@ -398,9 +392,7 @@ class EnterpriseRequest:
                 self.request,
                 form,
                 lambda db: self.context(db, permission),
-                lambda db, context: self.locked_context(
-                    db, context, permission, for_publication=False
-                ),
+                lambda db: self.confirmed_source(db, permission, scope),
                 self.require_active_token,
             )
             ranked = await service.run()
