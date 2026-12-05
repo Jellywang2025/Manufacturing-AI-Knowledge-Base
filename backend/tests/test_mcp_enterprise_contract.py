@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -92,6 +93,26 @@ ARCHIVE_MARKER = "AC05-PRIVATE-FDE-ARCHIVE"
 CUSTOMER = "脱敏客户甲"
 ORD = "AC05-ORD-"
 CON = "AC05-HT-"
+GAP_SHIPMENT = "AC05-SH-1"
+PRIVATE_GAP_TEXT = {
+    "title": "AC05-PRIVATE-GAP-TITLE",
+    "affected_scope": "AC05-PRIVATE-GAP-SCOPE",
+    "degradation_strategy": "AC05-PRIVATE-GAP-STRATEGY",
+}
+RECEIPT_GAP = re.compile(
+    rf"\b(?:{RECEIPT}|missing_receipt_evidence|incomplete_receipt_evidence)\b"
+    r"|(?:缺(?:少|失)?|未(?:登记|录入|取得|提供)|无)(?:客户)?签收(?:日期|记录|依据|凭据|凭证|证据|资料|回单)"
+    r"|签收(?:日期|记录|依据|凭据|凭证|证据|资料|回单)(?:不全|不足|不完整|缺失|未(?:登记|录入|提供))"
+)
+VERIFIED_RECEIPTS_ONLY = re.compile(
+    r"\b(?:verified_receipts_only|verifiable_receipts_only|verified_receipt_records_only)\b"
+    r"|(?<!不)(?<!不再)(?:仅|只)[^。；，\n]{0,12}"
+    r"(?:(?:可(?:查|核验|核对|核实|验证|追溯)|[已经](?:核验|核对|核实|确认))的?(?:客户)?签收"
+    r"|有签收(?:记录|依据|凭据|凭证|证据|回单)"
+    r"|签收(?:日期|记录|依据|凭据|凭证|证据|回单)(?:齐全|可查|可核验))"
+    r"|(?:缺少|没有|无)(?:可查|可核验)?签收(?:记录|依据|凭据|凭证|证据|回单)"
+    r"[^。；，\n]{0,12}(?:不|不得)(?:计入|纳入|参与|用于)(?:签收)?统计"
+)
 BACKEND = Path(__file__).resolve().parents[1]
 TRANSPORT_TIMEOUT = 8
 
@@ -365,10 +386,13 @@ def ready_green(case: Case) -> None:
 
 
 def register_gap(case: Case) -> JsonObject:
-    payload = gap_payload(RECEIPT) | {
-        "title": "AC05-SH-1 缺签收日期",
-        "affected_scope": "AC05-SH-1 对应订单的客户签收",
+    details = {
+        "title": f"{GAP_SHIPMENT} 缺签收日期",
+        "affected_scope": f"{GAP_SHIPMENT} 对应订单的客户签收",
         "degradation_strategy": "仅依据可查签收记录统计，不把出库当作签收。",
+    }
+    payload = gap_payload(RECEIPT) | {
+        key: f"{detail} {PRIVATE_GAP_TEXT[key]}" for key, detail in details.items()
     }
     result = case.client.post(GAPS, headers=case.admin, json=payload)
     assert_status(result, 200, 201)
@@ -522,7 +546,10 @@ def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     register_gap(case)
     state = readiness(case)
     assert state["status"] == "yellow" and not state["published"]
-    assert "AC05-SH-1" in serialized(state["warnings"])
+    # 管理页可把限制放在告警条目内，企业工具仍须随每次结果提供限制。
+    assert_yellow_warning(
+        state["warnings"], [state.get("limitations"), state["warnings"]], can_view_source=True
+    )
     assert_status(publish(case), 409, 422)
     assert_status(publish(case, confirm=True, actor=case.users["ALL"].auth), 403)
     assert readiness(case)["published"] is False
@@ -541,11 +568,25 @@ VISIBLE_ROWS = {
 
 
 def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) -> None:
-    confirm_ruling(case, land_warehouse(case))
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    gap = register_gap(case)
+    assert gap["gap_type"] == RECEIPT
+    assert all(marker in gap[key] for key, marker in PRIVATE_GAP_TEXT.items())
     for scope, expected in VISIBLE_ROWS.items():
         overview = web_overview(case, scope)
-        assert set(orders(overview)) == {f"{ORD}{i}" for i in expected}
+        visible = orders(overview)
+        assert set(visible) == {f"{ORD}{i}" for i in expected}
         assert set(receivables(overview)) == {f"{CON}{i}" for i in expected}
+        if scope == "ALL":
+            assert [
+                (order_no, shipment["shipment_no"])
+                for order_no, row in visible.items()
+                for shipment in row["shipments"]
+                if shipment["signed_date"] is None
+            ] == [(f"{ORD}1", GAP_SHIPMENT)]
+        if scope == "SELF_ONLY":
+            (own_shipment,) = visible[f"{ORD}3"]["shipments"]
+            assert own_shipment["shipment_no"] == "AC05-SH-3" and own_shipment["signed_date"]
 
 
 @pytest.mark.parametrize("transport", ["http-sse", "stdio"])
@@ -976,10 +1017,50 @@ def yellow_documents(case: Case) -> Documents:
     return documents
 
 
-def assert_yellow_warning(value: JsonObject) -> None:
-    # 拟定 warnings、limitations，语义要求具体到本次受影响的来源与降级限制。
-    assert "AC05-SH-1" in serialized(value["warnings"])
-    assert "仅依据可查签收记录" in serialized(value["limitations"])
+def warning_terms(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if item is True:
+                yield str(key)
+            else:
+                yield from warning_terms(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from warning_terms(item)
+
+
+def assert_yellow_warning(warnings: object, limitations: object, *, can_view_source: bool) -> None:
+    # 拟定 warnings、limitations。具体类别和限制可用结构化值或受控文案表达。
+    assert any(RECEIPT_GAP.search(term) for term in warning_terms(warnings)), "缺少签收依据缺口类别"
+    assert any(VERIFIED_RECEIPTS_ONLY.search(term) for term in warning_terms(limitations)), (
+        "缺少仅依据可核查签收记录的限制"
+    )
+    if can_view_source:
+        assert GAP_SHIPMENT in serialized(warnings)
+
+
+def assert_no_hidden_gap_material(*surfaces: object) -> None:
+    outside_scope = VISIBLE_ROWS["ALL"] - VISIBLE_ROWS["SELF_ONLY"]
+    hidden = {GAP_SHIPMENT, *PRIVATE_GAP_TEXT.values()} | {
+        f"{prefix}{i}"
+        for prefix in (ORD, CON, "AC05-SH-", "AC05-WO-", "AC05-INV-", "AC05-PAY-")
+        for i in outside_scope
+    }
+    payload = serialized(surfaces)
+    leaked = sorted(marker for marker in hidden if marker in payload)
+    assert not leaked, f"仅本人响应或模型入参出现范围外的合成标记 {leaked}"
+
+
+def yellow_call_data(result: CallToolResult, scope: str) -> JsonObject:
+    value = result_data(result)
+    can_view_source = scope == "ALL"
+    assert_yellow_warning(value["warnings"], value["limitations"], can_view_source=can_view_source)
+    if not can_view_source:
+        # 同时检查结构化内容、兼容文本与协议结果的其他公开字段。
+        assert_no_hidden_gap_material(result.model_dump(mode="json", by_alias=True))
+    return value
 
 
 def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
@@ -1002,9 +1083,8 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
             _, token = issue(case, scope)
             async with mcp_session("http-sse", http_origin, token) as session:
                 for tool, (arguments, result_field) in args.items():
-                    value = result_data(await session.call_tool(tool, arguments))
+                    value = yellow_call_data(await session.call_tool(tool, arguments), scope)
                     assert value[result_field]
-                    assert_yellow_warning(value)
 
     with serve_http() as http_origin:
         asyncio.run(call())
@@ -1029,8 +1109,9 @@ def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_
             _, token = issue(case, scope)
             local_model.clear()
             async with mcp_session("http-sse", http_origin, token) as session:
-                value = result_data(await session.call_tool(ANALYZE, scene))
-            assert_yellow_warning(value)
+                value = yellow_call_data(await session.call_tool(ANALYZE, scene), scope)
+            if scope == "SELF_ONLY":
+                assert_no_hidden_gap_material(local_model)
             response = case.client.post(PLAYBOOK, headers=case.users[scope].auth, json=scene)
             assert_status(response, 200, 201)
             web = response.json()
@@ -1046,6 +1127,7 @@ def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_
                 assert yellow_documents.secret_id in documents
                 assert Decimal(web["metrics"]["overdue_receivables"]) == 330
             else:
+                assert_no_hidden_gap_material(web, local_model)
                 surfaces = serialized(value) + serialized(web) + serialized(local_model)
                 assert value["evidence_notice"] == web["evidence_notice"] == RESTRICTED
                 assert Decimal(web["metrics"]["overdue_receivables"]) == 83
