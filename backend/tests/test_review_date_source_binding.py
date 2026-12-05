@@ -1563,12 +1563,26 @@ def test_date_correction_without_new_box_uses_existing_field_origin(
     assert "delivery_date" not in formal(case)
 
 
-@pytest.mark.parametrize("leave_pending", [False, True])
+@pytest.mark.parametrize("leave_pending, shift", [(False, 0.0), (True, 0.0), (True, 0.045)])
 def test_refuted_first_read_cannot_be_published_again(
-    review_case: ReviewCase, leave_pending: bool
+    review_case: ReviewCase, leave_pending: bool, shift: float
 ) -> None:
     case = review_case
     first_reads_wrong_delivery_date(case)
+    if shift:
+        app = case.client.app
+        assert isinstance(app, FastAPI)
+
+        class ShiftedDateReread:
+            def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+                originals = case.recognition.recognize_page(original, page_no, engine=engine)
+                for row in originals:
+                    if page_no == 2 and row["text"] == DELIVERY_DATE:
+                        x1, y1, x2, y2 = row["bbox"]
+                        row = {**row, "bbox": [x1 - shift, y1, x2 - shift, y2]}
+                    yield row
+
+        app.state.ocr_provider = ShiftedDateReread()
     fields = review_items(case)
     item_id = fields["delivery_date"]["id"]
     correction = {"item_id": item_id, "action": "CORRECT", "value": "2031-04-18"}
@@ -1583,7 +1597,7 @@ def test_refuted_first_read_cannot_be_published_again(
     bad = {**correction, "value": "2031-04-19"}
     same_box = {
         "page_no": 2,
-        "bbox": [0.30, 0.485, 0.68, 0.527],
+        "bbox": [0.54, 0.49, 0.67, 0.522] if shift else [0.30, 0.485, 0.68, 0.527],
         "text": "2031年4月19日",
     }
 

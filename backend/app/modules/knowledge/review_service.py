@@ -1124,21 +1124,14 @@ def saved_date_source(
     return date_source(current.field, selection, page, expected=expected)
 
 
-def saved_date_differs(current: Fact, selection: SourceAnchor, expected: str) -> bool:
-    page = RecognitionPage(
-        page_no=selection.page_no,
-        source="LOCAL_CPU",
-        lines=[
-            line
-            for line in current.context
-            if line.page_no == selection.page_no and not line.manual
-        ],
+def saved_date_differs(current: Fact, page_no: int, expected: str) -> bool:
+    # 补读的文字框可能有偏移。留存的同页读数只触发重读，归属仍以新选框核验。
+    return any(
+        (value := observed_date(token)) is not None and value != expected
+        for line in current.context
+        if line.page_no == page_no and not line.manual
+        for token in DATE_SPAN.finditer(normalized(line.text))
     )
-    for _, text, start, end in selected_date_cells(selection, page):
-        token = DATE_SPAN.fullmatch(text[start:end])
-        if token and (value := observed_date(token)) and value != expected:
-            return True
-    return False
 
 
 @dataclass(frozen=True)
@@ -1358,7 +1351,7 @@ def apply_decisions(
                             and current.value != updated.value
                             and (
                                 current.value is not None
-                                or saved_date_differs(current, selection, updated.value)
+                                or saved_date_differs(current, selection.page_no, updated.value)
                             )
                         ):
                             # 已人工核过的日期再改，首读值不能推翻之前的原页核验。
