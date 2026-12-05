@@ -1,7 +1,7 @@
 import { documentPath } from '../library/api';
 
 export type RecordId = string | number;
-export type ContractLink = { status: 'LINKED' | 'NEEDS_REVIEW'; record_id: RecordId | null; contract_no?: string };
+export type ContractLink = { status: 'LINKED' | 'NEEDS_REVIEW'; record_id: RecordId | null; contract_no?: string | null };
 export type ContractDocument = { id: number; filename: string; preview_url?: string | null };
 export type ContractRecord = {
   id: RecordId;
@@ -10,9 +10,15 @@ export type ContractRecord = {
   source_batch_id: string | number;
   source_record_no: string | null;
   source_row_no?: number | null;
+  signed_date?: string | null;
+  contract_amount?: string | null;
   documents: ContractDocument[];
 };
 
 export const contractLinkPath = (documentId: number) => `${documentPath(documentId)}/contract-link`;
-export const contractQuery = (contractNo: string) => new URLSearchParams({ contract_no: contractNo }).toString();
+export function contractQuery(contractNo: string, recordId?: RecordId) {
+  const query = new URLSearchParams({ contract_no: contractNo });
+  if (recordId !== undefined) query.set('record_id', String(recordId));
+  return query.toString();
+}
 export const contractRecordsPath = (contractNo: string) => `/knowledge/contracts?${contractQuery(contractNo)}`;
