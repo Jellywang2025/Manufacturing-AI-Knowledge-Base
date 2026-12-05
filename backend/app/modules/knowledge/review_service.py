@@ -71,10 +71,11 @@ DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
 AFTER_DATE_CLAUSE = (
     r"(?:(?<=\d[日号])|(?<=\d\s[日号])|(?<=\d{4}-\d{2}-\d{2})"
     r"|(?<=[货毕])|(?<=交付)|(?<=送达)|(?<=完成)"
-    r"|(?<=作废)|(?<=废止)|(?<=取消)|(?<=待定)|(?<=核实)|(?<=确认))"
+    r"|(?<=作废)|(?<=废止)|(?<=取消)|(?<=不再适用)|(?<=待定)|(?<=核实)|(?<=确认))"
 )
+UNRELATED_DATE_LABEL = r"(?:实付|付款|支付|签订|签署|签收|验收|结算|发票)(?:日期|时间|日|期限)"
 OTHER_DATE_LABEL = re.compile(
-    r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)"
+    rf"{UNRELATED_DATE_LABEL}"
     rf"(?:[:=为是])?(?:(?:已|仍)?(?:{DATE_VOID.pattern}|{DATE_UNCERTAIN.pattern}))?$"
 )
 PROVISIONAL_DATE = r"(?<!预计)(?<!预期)(?<!计划)(?<!暂定)(?<!拟定)(?<!要求)"
@@ -86,7 +87,9 @@ DATE_ORIGIN_LABELS = {
 PROVISIONAL_DATE_LABEL = (
     r"(?:预计|预期|计划|暂定|拟定|要求)(?:交货|交付|供货|到货|送达)(?:日期|时间|日|期限)"
 )
-DATE_LABELS_IN_COLUMNS = "|".join([*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DATE_LABEL])
+DATE_LABELS_IN_COLUMNS = "|".join(
+    [*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DATE_LABEL, UNRELATED_DATE_LABEL]
+)
 # 空白后出现另一个明确标签时，它是新列的起点，列末空白仍属于左栏。
 NEXT_DATE_COLUMN = rf"(?:(?<=\s\s)|(?<=\s\s,)|(?<=\s\s,\s))(?=(?:{DATE_LABELS_IN_COLUMNS}))"
 DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}|{NEXT_DATE_COLUMN}")
@@ -553,7 +556,7 @@ def date_status_clauses(field: str, text: str) -> Iterator[tuple[int, int, bool]
     for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
         clause = re.sub(r"\s+", "", text[start:end])
         if match := status.search(clause):
-            old = re.search(r"(?:原(?:定)?|旧)$", clause[: match.start()]) is not None
+            old = re.search(r"(?:原(?:定)?|旧(?:合同|条款)?)$", clause[: match.start()]) is not None
             yield start, end, old
 
 
@@ -575,9 +578,14 @@ def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
 
 
 def records_actual_arrival(before: str, after: str) -> bool:
-    before = DATE_SENTENCE_BOUNDARY.split(before)[-1]
+    sentences = DATE_SENTENCE_BOUNDARY.split(before)
+    if len(sentences) > 1 and is_date_condition(re.split(DATE_CLAUSE_BOUNDARY, sentences[-2])[-1]):
+        return False
+    before = sentences[-1]
     sentence = re.split(r"[.!?！？]", before)[-1].lstrip()
-    if re.search(r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence):
+    if any(is_date_condition(clause) for clause in re.split(r"[,，:：]", sentence)) or re.search(
+        r"(?:^|[,，:：]\s*)(?:如(?!实)|假如|若|倘|一旦|只有|只要|除非)", sentence
+    ):
         return False
     # 同行可并排记录到货和付款等日期。只读日期所处的分句，并忽略 OCR 插入的空格。
     arrival_label = r"(?:实际(?:到货|送达)|(?:到货|送达)实际)"
@@ -739,13 +747,19 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     left, _, right, _ = selection.bbox
     for original in page.lines:
         text = normalized(original.text)
-        for left_index, right_index in date_sentences(text):
+        sentences = date_sentences(text)
+        for index, (left_index, right_index) in enumerate(sentences):
             sentence = text[left_index:right_index]
+            prior_condition = index > 0 and is_date_condition(
+                re.split(DATE_CLAUSE_BOUNDARY, text[slice(*sentences[index - 1])])[-1]
+            )
             for missing in MISSING_DELIVERY_DATE.finditer(sentence):
                 before = re.split(r"[,，]", sentence[: missing.start()])
                 after = sentence[missing.end() :]
-                has_condition = CONDITION_CONTEXT.search(after) or any(
-                    is_date_condition(clause) for clause in before
+                has_condition = (
+                    prior_condition
+                    or CONDITION_CONTEXT.search(after)
+                    or any(is_date_condition(clause) for clause in before)
                 )
                 if has_condition and covers_undated_sentence(
                     selection, original, text, left_index, right_index
@@ -758,7 +772,8 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
                 if next_date is not None:
                     after = after[: next_date.start()]
                 if not (
-                    any(is_date_condition(clause) for clause in before[:-1])
+                    prior_condition
+                    or any(is_date_condition(clause) for clause in before[:-1])
                     or CONDITION_CONTEXT.search(after)
                 ):
                     continue
@@ -768,7 +783,7 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
                     return True
     lines = page_lines(page)
     for prior, current in pairwise(lines):
-        if not CONDITION_LEAD.search(prior.text) or not covers_field_box(
+        if not is_date_condition(prior.text) or not covers_field_box(
             selection, current.sources, left, right
         ):
             continue
@@ -797,7 +812,8 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             top, bottom = value_line.bbox[1], value_line.bbox[3]
             clause_left = span[0] if clause.start() > offset else current.sources[0].bbox[0]
             # 单独复用原有相邻行判定，并保留同行各分句的实际横向位置。
-            prior_source = prior.sources[0].model_copy(update={"text": prior.text})
+            condition = prior.text if CONDITION_LEAD.search(prior.text) else "如果前提成立"
+            prior_source = prior.sources[0].model_copy(update={"text": condition})
             selected_source = date_classification_line(value_line).model_copy(
                 update={"text": text, "bbox": (clause_left, top, span[1], bottom)}
             )
@@ -805,6 +821,25 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             if any(
                 item.field == field and prior_source in item.context for item in extract([pair])
             ):
+                return True
+    return False
+
+
+def has_independent_new_date_clause(
+    field: str, selection: SourceAnchor, page: RecognitionPage, old_line: SourceLine
+) -> bool:
+    left, _, right, _ = selection.bbox
+    for line in page.lines:
+        if line is old_line or not covers_field_box(selection, [line], left, right):
+            continue
+        text = normalized(line.text)
+        if re.search(r"(?:更正|调整|修订)后", text) and date_in_field(field, text, [line]):
+            return True
+        if line.bbox[0] >= old_line.bbox[2] and MISSING_DELIVERY_DATE.search(text):
+            # 已识别的是独立的新条款，只是当前机读漏了日期，仍可核查同格旁证。
+            value = MISSING_DELIVERY_DATE.sub(r"\g<1>2000年1月2日", text)
+            match = delivery_fact(CandidateLine(value, [date_classification_line(line)]), None)
+            if match and match.field == field and match.status == "READY":
                 return True
     return False
 
@@ -829,6 +864,7 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
                     not text[end:].strip(" ,，;；。")
                     and not text[:start].strip(" ,，;；。")
                     and (0 <= left - x2 <= 0.04 or not selected_date_cells(selection, page))
+                    and not has_independent_new_date_clause(field, selection, page, original)
                 )
                 for start, end, old in date_status_clauses(field, text)
             ):
@@ -1002,7 +1038,12 @@ def saved_date_source(
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
+        checked_statuses = {
+            (start, end) for start, end, _ in date_status_clauses(current.field, text)
+        }
         for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
+            if (start, end) in checked_statuses:
+                continue
             clause = text[start:end]
             if not (DATE_UNCERTAIN.search(clause) or DATE_VOID.search(clause)):
                 continue

@@ -224,6 +224,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
         "实际到货日期为2031年4月19日    付款 已取消。",
         "付款已取消    实际到货日期为2031年4月19日。",
         "实际到货日期为2031年4月19日    是否可以付款？",
+        "更正后实际到货日期为2031年4月19日。",
     ],
 )
 def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual: str) -> None:
@@ -234,7 +235,18 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
     class WithActualArrival:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
-            return [*lines, line(actual, 48, 660)] if page_no == 2 else lines
+            if page_no != 2:
+                return lines
+            if actual.startswith("更正后"):
+                return [
+                    *lines,
+                    {**line(actual, 48, 660), "bbox": [0.10, 0.80, 0.50, 0.84]},
+                    {
+                        **line("原实际到货日期已作废。", 310, 660),
+                        "bbox": [0.51, 0.80, 0.74, 0.84],
+                    },
+                ]
+            return [*lines, line(actual, 48, 660)]
 
     app.state.ocr_provider = WithActualArrival()
     recognize(case, force=True)
@@ -289,6 +301,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "除非乙方已于2031年4月19日到货，否则不得卸货。",
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
         "付款日期为2031年4月20日，如乙方已于2031年4月19日到货，请安排卸货。",
+        "仅当甲方认定签收记录属实，才认定乙方已于2031年4月19日到货。",
         "乙方已于2031年4月19日到货吗。",
         "乙方已于2031年4月19日到货了没有。",
         "乙方已于2031年4月19日到货的说法不实。",
@@ -511,6 +524,18 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "合同原约定交货日期不再适用　　乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
+            "旧合同约定交货日期已作废；乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
             "原约定交货日期已作废，只有甲方同意，乙方应于2031年4月20日交货。",
             "delivery_date",
             "2031-04-20",
@@ -667,6 +692,7 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         "unpunctuated_blanks",
         "blanks_before_comma",
         "only_comma",
+        "next_signing_label",
     ],
 )
 def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
@@ -679,7 +705,13 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     x1, y1, x2, y2 = supplied["bbox"]
     first_cell = [x1, y1, (x1 + x2) / 2, y2]
     originals = [supplied]
-    if layout.endswith("blanks") or layout in {"blanks_before_comma", "only_comma"}:
+    if layout == "next_signing_label":
+        originals = [
+            {**supplied, "text": "付款日期为　　　　签署日期为2031年4月19日。"},
+            line("实际到货日期为2031年4月19日。", 48, 700),
+        ]
+        first_cell = [x1 + (x2 - x1) * 0.23, y1, x1 + (x2 - x1) * 0.42, y2]
+    elif layout.endswith("blanks") or layout in {"blanks_before_comma", "only_comma"}:
         separator = {
             "same_line_blanks": "　　　　；",
             "unpunctuated_blanks": "　　　　",
@@ -749,6 +781,13 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
         ),
         (
             "delivery_date",
+            "若甲方确认　　乙方应于　　交货。",
+            "乙方应于2031年4月18日交货。",
+            "2031-04-18",
+            422,
+        ),
+        (
+            "delivery_date",
             "原约定交货日期已作废；乙方应于　　交货。",
             "乙方应于2031年4月20日交货。",
             "2031-04-20",
@@ -766,6 +805,8 @@ def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
     visible = line(original, 48, 660)
     box = visible["bbox"]
     read_box = [0.55, box[1], 0.94, box[3]] if status == 204 else box
+    if original.startswith("若甲方确认"):
+        read_box = [0.58, box[1], 0.80, box[3]]
     reading_again = False
 
     class Limitation:
@@ -802,18 +843,19 @@ def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
 
 
 @pytest.mark.parametrize(
-    "confidence, day, tail",
+    "condition, confidence, day, tail",
     [
-        (0.999, "18", ""),
-        (0.95, "18", ""),
-        (0.999, "?", ""),
-        (0.999, "?", "；付款日期为2031年4月20日。"),
-        (0.999, "?", "。付款日期为2031年4月20日。"),
-        (0.999, "", "。付款日期为2031年4月20日。"),
+        ("本批电机调试合格后", 0.999, "18", ""),
+        ("本批电机调试合格后", 0.95, "18", ""),
+        ("本批电机调试合格后", 0.999, "?", ""),
+        ("本批电机调试合格后", 0.999, "?", "；付款日期为2031年4月20日。"),
+        ("本批电机调试合格后", 0.999, "?", "。付款日期为2031年4月20日。"),
+        ("本批电机调试合格后", 0.999, "", "。付款日期为2031年4月20日。"),
+        ("只有甲方同意，", 0.999, "18", ""),
     ],
 )
 def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
-    review_case: ReviewCase, confidence: float, day: str, tail: str
+    review_case: ReviewCase, condition: str, confidence: float, day: str, tail: str
 ) -> None:
     case = review_case
     app = case.client.app
@@ -825,7 +867,7 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     date_text = f"2031年4月{day}日" if day else ""
     due = f"乙方应于{date_text}交货{tail or '。'}"
     transcript = "乙方应于2031年4月18日交货。"
-    preceding = {**line("本批电机调试合格后", 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
+    preceding = {**line(condition, 30, 320), "bbox": [0.05, 0.40, 0.50, 0.43]}
     value = {**line(due, 30, 352, confidence=confidence), "bbox": [0.05, 0.44, 0.70, 0.47]}
 
     class WithCondition:
@@ -1263,8 +1305,9 @@ def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
     assert reference["evidence"] == old["evidence"]
 
 
+@pytest.mark.parametrize("separate_boxes", [False, True])
 def test_a_saved_date_can_be_reused_in_a_clause_separate_from_a_void_old_date(
-    review_case: ReviewCase,
+    review_case: ReviewCase, separate_boxes: bool
 ) -> None:
     case = review_case
     app = case.client.app
@@ -1275,6 +1318,13 @@ def test_a_saved_date_can_be_reused_in_a_clause_separate_from_a_void_old_date(
     class TwoVersions:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            if page_no == 2 and separate_boxes:
+                old, new = clause.split("；")
+                return [
+                    *(item for item in lines if item["text"] != DELIVERY_DATE),
+                    {**line(old + "；", 48, 640), "bbox": [0.10, 0.80, 0.56, 0.84]},
+                    {**line(new, 312, 640), "bbox": [0.57, 0.80, 0.90, 0.84]},
+                ]
             return [
                 {**line(clause, 48, 640), "bbox": full_box}
                 if item["text"] == DELIVERY_DATE
