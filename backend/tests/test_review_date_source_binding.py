@@ -53,6 +53,51 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
     return calls
 
 
+def test_matching_date_box_does_not_support_a_different_day(review_case: ReviewCase) -> None:
+    case = review_case
+    calls = use_date_reread(case)
+    pages = recognize(case, force=True)
+    assert any("2031年5月7日前供货完毕" in row["text"] for row in pages[3]["lines"])
+    fields = review_items(case)
+    deadline = fields["completion_deadline"]
+    before = formal(case)
+    logs = case.get("calibration-logs")
+    source = {
+        "page_no": 3,
+        "bbox": [0.08011702, 0.11694355, 0.49701061, 0.14364113],
+        "text": "2031年5月7日前供货完毕。",
+    }
+    change = {"item_id": deadline["id"], "action": "CORRECT", "source": source}
+    calls.clear()
+
+    wrong = decide(
+        case,
+        [
+            {"item_id": fields["contract_total"]["id"], "action": "CORRECT", "value": "190000"},
+            {
+                **change,
+                "value": "2031-05-08",
+                "source": {**source, "text": "2031年5月8日前供货完毕。"},
+            },
+        ],
+    )
+
+    assert_status(wrong, 422)
+    assert calls == [3]
+    assert formal(case) == before
+    assert review_items(case) == fields
+    assert case.get("calibration-logs") == logs
+
+    assert_status(decide(case, [{**change, "value": "2031-05-07"}]), 204)
+    assert calls == [3]
+    approved = formal(case)["completion_deadline"]
+    assert approved["value"] == "2031-05-07"
+    assert approved["evidence"][0]["manual"]
+    assert any(
+        "2031年5月7日前供货完毕" in row["text"] and not row["manual"] for row in approved["context"]
+    )
+
+
 @pytest.mark.parametrize(
     "wrong_origin",
     [
@@ -242,10 +287,7 @@ def test_date_reread_cannot_overwrite_a_concurrent_calibration_without_client_re
     assert "completion_deadline" not in after
 
 
-def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
-    review_case: ReviewCase,
-) -> None:
-    case = review_case
+def first_reads_wrong_delivery_date(case: ReviewCase) -> None:
     app = case.client.app
     assert isinstance(app, FastAPI)
 
@@ -260,6 +302,16 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
 
     app.state.ocr_provider = MisreadDelivery()
     recognize(case, force=True)
+    # 原件第 2 页确为 18 日。只让首读替身报错，补读返回同一原件的正确日期。
+    app.state.ocr_provider = case.recognition
+    case.recognition.calls.clear()
+
+
+def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    first_reads_wrong_delivery_date(case)
     date = review_items(case)["delivery_date"]
     old = formal(case)["delivery_date"]
     machine = old["evidence"][0]
@@ -279,6 +331,7 @@ def test_ocr_misread_date_can_be_corrected_with_the_value_only_box(
         ),
         204,
     )
+    assert case.recognition.calls == [(2, "LOCAL_CPU")]
     current = formal(case)["delivery_date"]
     assert current["value"] == "2031-04-18"
     assert current["evidence"][0]["manual"] is True
@@ -1203,6 +1256,7 @@ def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(
     recognize(case, force=True)
     deadline = review_items(case)["completion_deadline"]
     assert deadline["status"] == "PENDING"
+    calls = use_date_reread(case)
     assert_status(
         decide(
             case,
@@ -1220,6 +1274,7 @@ def test_a_scratched_date_character_can_be_corrected_in_the_known_deadline_box(
     approved = formal(case)["completion_deadline"]
     assert approved["value"] == "2031-05-07"
     assert deadline["evidence"][0] in approved["context"]
+    assert calls == [3]
 
 
 def test_missing_date_requires_readback_from_the_selected_original_page(
@@ -1482,8 +1537,9 @@ def test_date_correction_without_new_box_uses_existing_field_origin(
     review_case: ReviewCase,
 ) -> None:
     case = review_case
-    recognize(case)
+    first_reads_wrong_delivery_date(case)
     date = review_items(case)["delivery_date"]
+    assert date["value"] == "2031-04-19"
     assert_status(decide(case, [{"item_id": date["id"], "action": "CONFIRM"}]), 204)
     approved = formal(case)["delivery_date"]
     assert approved["evidence"] == date["evidence"]
@@ -1491,10 +1547,16 @@ def test_date_correction_without_new_box_uses_existing_field_origin(
     assert_status(decide(case, [{"item_id": date["id"], "action": "CONFIRM"}]), 204)
     assert case.get("calibration-logs") == logs
     assert_status(
-        decide(case, [{"item_id": date["id"], "action": "CORRECT", "value": "2031-04-19"}]),
+        decide(case, [{"item_id": date["id"], "action": "CORRECT", "value": "2031-04-18"}]),
         204,
     )
-    assert formal(case)["delivery_date"]["evidence"] == date["evidence"]
+    corrected = formal(case)["delivery_date"]
+    assert corrected["evidence"] == date["evidence"]
+    assert corrected["value"] == "2031-04-18"
+    assert any(
+        DELIVERY_DATE == line["text"] and not line["manual"] for line in corrected["context"]
+    )
+    assert case.recognition.calls == [(2, "LOCAL_CPU")]
     assert_status(decide(case, [{"item_id": date["id"], "action": "KEEP_PENDING"}]), 204)
     assert "delivery_date" not in formal(case)
 

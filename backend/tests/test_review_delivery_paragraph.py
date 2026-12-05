@@ -281,14 +281,15 @@ def test_ac07_wrapped_deadline_rejects_unrelated_boxes_and_preserves_the_batch(
         ("reread", "作废"),
     ],
 )
+@pytest.mark.parametrize("right_neighbor", [False, True])
 def test_ac07_wrapped_deadline_respects_the_original_date_status(
-    request: pytest.FixtureRequest, phase: str, marker: str
+    request: pytest.FixtureRequest, phase: str, marker: str, right_neighbor: bool
 ) -> None:
     initial: ReviewCase = request.getfixturevalue("review_case")
     status = SourceLine(
         page_no=2,
         text=f"交付截止日期：{marker}",
-        bbox=(0.432, 0.118, 0.62, 0.136),
+        bbox=(0.84, 0.118, 0.98, 0.136) if right_neighbor else (0.432, 0.118, 0.62, 0.136),
         confidence=0.999,
     )
     clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
@@ -338,6 +339,46 @@ def test_ac07_wrapped_deadline_respects_the_original_date_status(
         )
         assert review_items(case)["completion_deadline"]["status"] == "PENDING"
         assert "completion_deadline" not in formal(case)
+
+
+def test_ac07_conflicting_deadlines_can_be_resolved_at_an_independent_original_line(
+    request: pytest.FixtureRequest,
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    independent = source_lines("2041年12月10日前供货完毕。", top=0.54)[0]
+    case, provider = wrapped_review_case(initial, [*clause, independent])
+    item = review_items(case)["completion_deadline"]
+    assert item["status"] == "PENDING"
+    assert "completion_deadline" not in formal(case)
+    provider.calls.clear()
+
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": item["id"],
+                    "revision": item["revision"],
+                    "action": "CORRECT",
+                    "value": "2041-12-10",
+                    "source": {
+                        "page_no": independent.page_no,
+                        "bbox": independent.bbox,
+                        "text": independent.text,
+                    },
+                }
+            ],
+        ),
+        204,
+    )
+    actual = formal(case)["completion_deadline"]
+    assert actual["value"] == "2041-12-10"
+    assert [line["text"] for line in actual["evidence"]] == [independent.text]
+    assert any(
+        line["text"] == independent.text and not line["manual"] for line in actual["context"]
+    )
+    assert provider.calls == []
 
 
 @pytest.mark.parametrize(
