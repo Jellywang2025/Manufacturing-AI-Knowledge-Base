@@ -199,9 +199,10 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
 
 
 @pytest.mark.parametrize(
-    "routing", ["standard", "invalid-workspace", "oversized-body", "revoke-during-body"]
+    "routing",
+    ["standard", "invalid-workspace", "oversized-body", "revoke-during-body", "reopen-sse"],
 )
-def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
+def test_revoked_sse_request_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")
 
@@ -235,7 +236,9 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing:
                     revoke()
                 if routing == "invalid-workspace":
                     request_headers["X-Workspace-Id"] = "invalid"
-                if routing == "oversized-body":
+                if routing == "reopen-sse":
+                    denied = await client.get(origin + contract.SSE, headers=request_headers)
+                elif routing == "oversized-body":
                     denied = await client.post(
                         target,
                         headers=request_headers,
@@ -291,12 +294,15 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing:
 
     with serve_http() as origin:
         asyncio.run(verify(origin))
+    recognized = {"mcp.message.denied", "mcp.connect.denied", f"mcp.call.{ORDERS}.denied"}
     calls = [
         row["action"]
         for row in read_list(case.client, case.admin, AUDIT_LOGS)
         if row["mcp_token_id"] == token_id
-        and (row["action"].startswith("mcp.call.") or row["action"] == "mcp.message.denied")
+        and (row["action"].startswith("mcp.call.") or row["action"] in recognized)
     ]
-    assert calls == [
-        "mcp.message.denied" if routing == "oversized-body" else f"mcp.call.{ORDERS}.denied"
-    ]
+    expected = {
+        "oversized-body": "mcp.message.denied",
+        "reopen-sse": "mcp.connect.denied",
+    }
+    assert calls == [expected.get(routing, f"mcp.call.{ORDERS}.denied")]

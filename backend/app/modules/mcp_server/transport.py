@@ -38,6 +38,7 @@ from app.infra.db import db_session
 from app.infra.model_gateway import ModelUnavailable
 from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
+from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
 from app.modules.mcp_server.readiness_service import (
@@ -211,7 +212,12 @@ class EnterpriseRequest:
             return ApprovedScope(context, gate, gate_warnings(db, context, gate, facts, today))
 
     def locked_context(
-        self, db: Session, expected: PermissionContext, permission: str | None = None
+        self,
+        db: Session,
+        expected: PermissionContext,
+        permission: str | None = None,
+        *,
+        for_publication: bool = True,
     ) -> PermissionContext:
         # 先锁令牌和组织授权，再取得工作空间独占锁。审计和最终结论共用外层事务。
         token = self.token(db, lock=True)
@@ -219,7 +225,10 @@ class EnterpriseRequest:
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         workspace = expected.selected_workspace()
         lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
-        lock_publication_workspace(db, workspace)
+        if for_publication:
+            lock_publication_workspace(db, workspace)
+        else:
+            lock_mapping(db, workspace)
         # 同源鉴权在保存点提交自己的审计，外层的权限行锁和工作空间行锁继续持有。
         with Session(bind=db.connection(), join_transaction_mode="create_savepoint") as auth:
             current = self.context(auth, permission)
@@ -327,7 +336,12 @@ class EnterpriseRequest:
 
         if isinstance(form, SearchInput):
             service = tools.DocumentSearch(
-                self.request, form, lambda db: self.context(db, permission)
+                self.request,
+                form,
+                lambda db: self.context(db, permission),
+                lambda db, context: self.locked_context(
+                    db, context, permission, for_publication=False
+                ),
             )
             ranked = await service.run()
             async with db_session(self.request) as db:
@@ -509,6 +523,11 @@ def enterprise_router() -> APIRouter:
     server = make_server()
     connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
 
+    def close_credential_streams(digest: str | None) -> None:
+        if digest is not None:
+            for connection in tuple(connections.get(digest, ())):
+                connection.cancel()
+
     async def connect(scope: Scope, receive: Receive, send: Send) -> None:
         identity = scope["user"]
         assert isinstance(identity, AuthenticatedUser)
@@ -547,13 +566,15 @@ def enterprise_router() -> APIRouter:
     async def get_sse(request: Request) -> Response:
         credentials = await bearer(request)
         action = EnterpriseRequest(request, credentials)
+        digest = credential_hash(credentials)
         try:
             async with db_session(request) as db:
                 await run_in_threadpool(action.authorize_protocol, db, "connect", check_origin=True)
-        except HTTPException:
+        except HTTPException as error:
             await action.record("connect", False)
+            if error.status_code == 401:
+                close_credential_streams(digest)
             raise
-        digest = credential_hash(credentials)
         assert digest is not None
         return ProtocolResponse(connect, digest)
 
@@ -583,8 +604,7 @@ def enterprise_router() -> APIRouter:
                     )(scope, receive, send)
                 finally:
                     if error.status_code == 401:
-                        for connection in tuple(connections.get(digest, ())):
-                            connection.cancel()
+                        close_credential_streams(digest)
                 return False
             return True
 
