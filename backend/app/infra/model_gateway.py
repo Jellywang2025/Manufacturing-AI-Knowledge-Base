@@ -140,9 +140,18 @@ class ModelGateway:
                     finally:
                         permission.close()
 
-                def before_response(event: str, _details: dict[str, Any]) -> None:
-                    # HTTPCore 在对端提前拒写时仍可能读响应，此时正文迭代未正常结束。
-                    if event == "http11.receive_response_headers.started":
+                send_failed = False
+
+                def transport_progress(event: str, _details: dict[str, Any]) -> None:
+                    nonlocal send_failed
+                    if event in {
+                        "http11.send_request_headers.failed",
+                        "http11.send_request_body.failed",
+                    }:
+                        send_failed = True
+                        permission.close()
+                    elif event == "http11.receive_response_headers.started":
+                        # 对端提前拒写时，正文迭代可能没有正常结束。
                         permission.close()
 
                 with client.stream(
@@ -150,8 +159,10 @@ class ModelGateway:
                     config.base_url.rstrip("/") + path,
                     headers=headers,
                     content=send_body(),
-                    extensions={"trace": before_response},
+                    extensions={"trace": transport_progress},
                 ) as response:
+                    if send_failed:
+                        raise ModelUnavailable()
                     response.raise_for_status()
                     data = bytearray()
                     for chunk in response.iter_bytes():
