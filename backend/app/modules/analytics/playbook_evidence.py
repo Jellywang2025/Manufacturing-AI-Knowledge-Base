@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, or_, select
@@ -252,9 +253,32 @@ def linked_evidence(
     return result, bool(formally_active - accessible.keys())
 
 
+@dataclass(frozen=True)
+class ModelContractBasis:
+    """正文实际采用的正式依据及供服务端重新核验的来源。"""
+
+    evidence_index: int
+    contract_no: str
+    contract_record_id: str | None
+    document_id: int
+    document_version: str
+    evidence_id: int
+    page_no: int
+    bbox: tuple[float, float, float, float]
+    excerpt: str
+
+    def model_fields(self) -> dict[str, str | int]:
+        return {
+            "依据序号": self.evidence_index,
+            "合同号": self.contract_no,
+            "原文页": self.page_no,
+            "核准依据": self.excerpt,
+        }
+
+
 def guidance_material(
     db: Session, context: PermissionContext, evidence: Mapping[int, DocumentEvidence]
-) -> list[dict[str, str | int]]:
+) -> tuple[ModelContractBasis, ...]:
     by_id = {item.evidence_id: (index, item) for index, item in evidence.items()}
     rows = db.scalars(
         formal_evidence_query(context)
@@ -263,13 +287,19 @@ def guidance_material(
         .order_by(FormalEvidence.id)
         .limit(60)
     )
-    return [
-        {
-            "依据序号": by_id[row.id][0],
-            "合同号": by_id[row.id][1].contract_no,
-            "原文页": source.page_no,
-            "核准依据": source.excerpt,
-        }
+    return tuple(
+        ModelContractBasis(
+            evidence_index=index,
+            contract_no=item.contract_no,
+            contract_record_id=item.contract_record_id,
+            document_id=item.document_id,
+            document_version=item.document_version,
+            evidence_id=row.id,
+            page_no=source.page_no,
+            bbox=source.bbox,
+            excerpt=source.excerpt,
+        )
         for row in rows
         if (source := formal_source(row)) is not None
-    ]
+        for index, item in [by_id[row.id]]
+    )

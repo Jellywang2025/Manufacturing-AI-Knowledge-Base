@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, localcontext
 from json import dumps
@@ -15,7 +16,7 @@ from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext
 from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
-from app.infra.model_gateway import ModelGateway, ModelUnavailable
+from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
 from app.modules.analytics.models import SettlementRevision
 from app.modules.analytics.overview_service import (
@@ -174,6 +175,39 @@ class AnalysisResult(BaseModel):
     evidence: list[RawEvidence | DocumentEvidence | SettlementEvidence] = Field(
         default_factory=list
     )
+
+
+type AuthorizeOtcModelBody = Callable[
+    [AnalysisResult, tuple[playbook_evidence.ModelContractBasis, ...], ModelConfig],
+    AbstractContextManager[None],
+]
+
+
+class _ModelBodyRejected(Exception):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+
+def _model_body_guard(
+    authorize: AuthorizeOtcModelBody,
+    result: AnalysisResult,
+    basis: tuple[playbook_evidence.ModelContractBasis, ...],
+    config: ModelConfig,
+) -> AuthorizeBody:
+    frozen = result.model_copy(deep=True)
+    expected_config = config.model_copy(deep=True)
+
+    @contextmanager
+    def guard() -> Iterator[None]:
+        try:
+            with authorize(frozen, basis, expected_config):
+                yield
+        except Exception as error:
+            # 授权方错误不能被模型不可用或响应校验的回退路径吸收。
+            raise _ModelBodyRejected(error) from error
+
+    return guard
 
 
 def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
@@ -744,6 +778,7 @@ def apply_guidance(
     context: PermissionContext,
     gateway: ModelGateway,
     cipher: CredentialCipher,
+    authorize_model_body: AuthorizeOtcModelBody | None,
 ) -> None:
     config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
     if not result.rows:
@@ -754,11 +789,12 @@ def apply_guidance(
             include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
         )
         # 正式核准值用于归因，原文框文字在依据区供授权人核对。
-        payload["合同依据"] = playbook_evidence.guidance_material(
+        basis = playbook_evidence.guidance_material(
             db,
             context,
             {i: item for i, item in enumerate(result.evidence) if isinstance(item, DocumentEvidence)},
         )
+        payload["合同依据"] = [item.model_fields() for item in basis]
         options = attribution_options(result)
         rows = payload["rows"]
         payload["rows"] = (
@@ -775,6 +811,11 @@ def apply_guidance(
             if not isinstance((item := result.evidence[index]), DocumentEvidence)
         ]
         payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
+        guard = None
+        if authorize_model_body is not None:
+            guard = _model_body_guard(authorize_model_body, result, basis, config)
+            # 受控调用的计算事务为只读。交还连接和事务锁后，授权方才能用独立事务核验。
+            db.rollback()
         try:
             advice = gateway.answer(
                 config,
@@ -784,6 +825,7 @@ def apply_guidance(
                 + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
                 + " 没有归因候选时，从跟进动作中原样返回一句。",
                 dumps(payload, ensure_ascii=False),
+                authorize=guard,
             )
             if advice in RECOMMENDATIONS[result.scene]:
                 result.narrative = advice
@@ -799,6 +841,8 @@ def apply_guidance(
                 result.attribution = option.model_copy(update={"evidence_indices": selected})
                 result.narrative = RECOMMENDATIONS[result.scene][choice.action_index]
                 return
+        except _ModelBodyRejected as rejected:
+            raise rejected.error from None
         except (ModelUnavailable, ValidationError):
             pass
     result.limitations.append("本次采用场景指导书的标准跟进动作。")
@@ -892,11 +936,17 @@ def analyze_otc(
     storage: StorageProvider,
     gateway: ModelGateway,
     cipher: CredentialCipher,
+    authorize_model_body: AuthorizeOtcModelBody | None = None,
 ) -> AnalysisResult:
-    """共用的业务归因，模型只选择已核实的事实、依据和跟进动作。"""
+    """Web 或服务端受控归因。
+
+    传入正文授权回调时，db 仅用于读取。释放计算事务后由回调独立复核。
+    """
+    if authorize_model_body is not None and (db.new or db.dirty or db.deleted):
+        raise ValueError("受控分析需要独立的只读会话")
     result = calculate_otc_facts(
         context, scene, business_date, db=db, manager=manager, storage=storage
     )
-    apply_guidance(result, db, context, gateway, cipher)
+    apply_guidance(result, db, context, gateway, cipher, authorize_model_body)
     require_analysis(db, context, scene)
     return result

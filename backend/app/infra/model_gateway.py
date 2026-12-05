@@ -130,11 +130,11 @@ class ModelGateway:
                     trust_env=False,
                 ) as client,
             ):
-                if authorize is not None:
-                    permission.enter_context(authorize())
-
                 def send_body() -> Iterator[bytes]:
-                    # 传输层发送这一块之后继续迭代。只保护外发，响应等待期间允许撤权。
+                    # 建连和发送请求头可以先发生。在实际取正文时重新核验授权。
+                    if authorize is not None:
+                        permission.enter_context(authorize())
+                    # 传输层发送这一块之后继续迭代。响应等待期间允许撤权。
                     try:
                         yield body
                     finally:
