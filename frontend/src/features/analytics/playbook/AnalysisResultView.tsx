@@ -26,6 +26,7 @@ function OriginalEvidence({ api, transfer, item }: {
   api: Api; transfer: LibraryTransfer; item: DocumentEvidence;
 }) {
   const [lost, setLost] = useState('');
+  const [showPage, setShowPage] = useState(false);
   const status = useResource<EvidenceReference>(
     api, `${documentPath(item.document_id)}/formal-evidence/${item.evidence_id}`,
   );
@@ -39,9 +40,13 @@ function OriginalEvidence({ api, transfer, item }: {
     </dl>
     {reference.corrected && <p className="analysis-warning">此依据已更正，下面保留分析时的原文位置。</p>}
     <blockquote>{item.text}</blockquote>
-    {typeof URL.createObjectURL === 'function' ?
-      <OriginalPage documentId={item.document_id} filename={item.filename} transfer={transfer}
-        initialPage={item.page_no} evidence={[item]} context={[]} onAccessLost={setLost} />
+    {typeof URL.createObjectURL === 'function' ? <>
+      <Button aria-expanded={showPage} onClick={() => setShowPage((visible) => !visible)}>
+        {showPage ? '收起整页原件' : '查看整页原件定位'}
+      </Button>
+      {showPage && <OriginalPage documentId={item.document_id} filename={item.filename} transfer={transfer}
+        initialPage={item.page_no} evidence={[item]} context={[]} onAccessLost={setLost} />}
+    </>
       : <p className="muted">当前环境暂无法打开整页原件。</p>}
   </>}</ResourceState>;
 }
