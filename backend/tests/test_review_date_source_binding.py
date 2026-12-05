@@ -505,6 +505,18 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "合同原约定交货日期已作废　　乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
+            "原约定交货日期已作废，只有甲方同意，乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            422,
+        ),
+        (
             "约定交货日期：　　2031年4月20日；2031年5月7日前供货完毕。",
             "delivery_date",
             "2031-04-20",
@@ -621,6 +633,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     if "前述日期作废" in raw:
         # 补读即使只读回日期原句，也不得推翻现行原页的作废说明。
         raw = "2031年5月7日前供货完毕。"
+    elif "只有甲方同意" in raw:
+        raw = "乙方应于2031年4月20日交货。"
     elif status == 422 and (
         "前述交货日期作废" in raw
         or "前述到货日期作废" in raw
@@ -1201,6 +1215,7 @@ def test_reread_follows_the_independent_clause_when_both_date_cells_were_omitted
         ("实际到货日期作废。", (0.10, 0.82, 0.51, 0.86)),
         ("实际到货日期作废。", (0.10, 0.82, 0.30, 0.86)),
         ("实际到货日期作废。", (0.51, 0.82, 0.74, 0.86)),
+        ("原实际到货日期已作废。", (0.51, 0.82, 0.74, 0.86)),
         ("约定付款日期：", (0.10, 0.82, 0.28, 0.86)),
         ("预计到货日期：", (0.10, 0.82, 0.28, 0.86)),
         ("付款日期为　　　　实际到货日期为2031年4月19日。", (0.10, 0.82, 0.96, 0.86)),
@@ -1246,6 +1261,44 @@ def test_a_saved_date_cannot_override_a_contradictory_current_recognition(
     assert isinstance(reference, dict)
     assert reference["value"] == old["value"]
     assert reference["evidence"] == old["evidence"]
+
+
+def test_a_saved_date_can_be_reused_in_a_clause_separate_from_a_void_old_date(
+    review_case: ReviewCase,
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    clause = "原约定交货日期已作废；乙方应于2031年4月20日交货。"
+    full_box = [0.10, 0.80, 0.90, 0.84]
+
+    class TwoVersions:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original, page_no, engine=engine)
+            return [
+                {**line(clause, 48, 640), "bbox": full_box}
+                if item["text"] == DELIVERY_DATE
+                else item
+                for item in lines
+            ]
+
+    # 保留已知字段，再让经办人从同一原页选定新日期所在的分句。
+    recognize(case)
+    item = review_items(case)["delivery_date"]
+    assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+    app.state.ocr_provider = TwoVersions()
+    recognize(case, force=True)
+    item = review_items(case)["delivery_date"]
+    source = {"page_no": 2, "bbox": [0.61, 0.80, 0.81, 0.84], "text": "2031年4月20日"}
+    change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-20"}
+    assert_status(decide(case, [{**change, "source": source}]), 204)
+    old = formal(case)["delivery_date"]
+
+    clause = "原约定交货日期已作废；乙方应于　　交货。"
+    recognize(case, force=True)
+    assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+    assert_status(decide(case, [change]), 204)
+    assert formal(case)["delivery_date"]["evidence"] == old["evidence"]
 
 
 def test_date_correction_without_new_box_uses_existing_field_origin(
