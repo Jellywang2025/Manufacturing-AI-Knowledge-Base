@@ -29,7 +29,7 @@ const navigation: NavigationGroup[] = [
     { to: paths.dataMetrics, label: '指标口径裁决' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
-    { to: paths.mcpServices, label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
+    { to: paths.mcpServices, label: 'MCP 服务发布' },
     { to: paths.organization, label: '组织与权限' },
     { to: paths.settings, label: '系统设置', adminOnly: true },
   ] },

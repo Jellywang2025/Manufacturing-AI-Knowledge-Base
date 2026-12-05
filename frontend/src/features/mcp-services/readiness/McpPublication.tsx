@@ -1,0 +1,75 @@
+import { useState } from 'react';
+import { Button, Feedback, Modal, Panel, ResourceState } from '../../../components/ui';
+import type { Api } from '../../../lib/api';
+import { useMutation, useResource } from '../../../lib/use-resource';
+import { readinessPath, setPublication, type GapWarning, type Light, type Readiness } from '../api';
+import { CallAudit, EnterpriseAccess } from '../enterprise/EnterpriseAccess';
+import './publication.css';
+
+const lights: Record<Light, string> = { red: '红灯', yellow: '黄灯', green: '绿灯' };
+const toolLights: Record<Light, string> = { red: '阻断', yellow: '有数据缺口', green: '就绪' };
+const lightDescription: Record<Light, string> = {
+  red: '请处理阻断项后再发布。',
+  yellow: '管理员确认后可发布。每次调用附带以下缺口和限制。',
+  green: '数据映射和交付口径已就绪。',
+};
+
+function Warnings({ warnings, showMessage = true }: { warnings: GapWarning[]; showMessage?: boolean }) {
+  return <ul className="mcp-findings">{warnings.map((warning) => <li key={warning.code}>
+    {showMessage && <p>{warning.message}</p>}<p className="muted">{warning.limitation}</p>
+  </li>)}</ul>;
+}
+
+type Props = { api: Api; hasWorkspace: boolean; canPublish: boolean; canAudit: boolean; canManageTokens: boolean };
+
+export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canManageTokens }: Props) {
+  const [inspection, setInspection] = useState(0);
+  const [confirm, setConfirm] = useState<Readiness>();
+  const mutation = useMutation();
+  const revision = inspection + mutation.revision;
+  const readiness = useResource<Readiness>(api, hasWorkspace && canPublish ? readinessPath : null, revision);
+
+  function publish(published: boolean, warningRevision?: string | null) {
+    setConfirm(undefined);
+    void mutation.run(() => setPublication(api, published, warningRevision), published ? '企业服务发布成功' : '企业服务已停止发布');
+  }
+
+  return <div className="page-stack mcp-page">
+    <div className="page-heading"><h1>MCP 服务发布</h1>
+      {hasWorkspace && (canPublish || canAudit) && <Button onClick={() => setInspection((value) => value + 1)}>重新检查</Button>}
+    </div>
+    {!hasWorkspace ? <section className="panel empty-panel"><p>请选择要管理的企业工作空间。</p></section> : <>
+      <Feedback {...mutation.result} />
+      <div className="mcp-publication-grid">
+        {canPublish ? <Panel title="发布就绪">
+          <ResourceState state={readiness}>{(state) => <>
+            <div className="mcp-summary">
+              <span className={`mcp-light mcp-light-${state.status}`}>{lights[state.status]}</span>
+              <span className="mcp-published">{state.published ? '已发布' : state.enabled ? '发布已暂停' : '未发布'}</span>
+            </div>
+            <p className="muted">{lightDescription[state.status]}</p>
+            {state.blockers.length > 0 && <ul className="mcp-findings">{state.blockers.map((blocker) =>
+              <li key={blocker.code}>{blocker.message}</li>)}</ul>}
+            {state.warnings.length > 0 && <Warnings warnings={state.warnings} />}
+            <ul className="mcp-tools" aria-label="企业只读工具">{state.tools.map((tool) => <li key={tool.name}>
+              <span>{tool.label}</span><span className={`mcp-light mcp-light-${tool.status}`}>{toolLights[tool.status]}</span>
+            </li>)}</ul>
+            <div className="form-actions mcp-action">
+              {!state.published && <Button variant="primary" disabled={state.status === 'red' || mutation.pending}
+                onClick={() => state.status === 'yellow' ? setConfirm(state) : publish(true)}>发布企业 MCP</Button>}
+              {(state.enabled ?? state.published) && <Button disabled={mutation.pending} onClick={() => publish(false)}>停止发布</Button>}
+            </div>
+          </>}</ResourceState>
+        </Panel> : <Panel title="发布就绪"><p className="muted">请联系具有发布权限的工作空间管理员查看。</p></Panel>}
+        <EnterpriseAccess canManageTokens={canManageTokens} />
+      </div>
+      {canAudit && <CallAudit api={api} revision={revision} />}
+    </>}
+    {confirm && <Modal title="确认黄灯发布" onDismiss={() => setConfirm(undefined)}>
+      <p>每次调用都会带上数据缺口与以下限制。</p>
+      <Warnings warnings={confirm.warnings} showMessage={false} />
+      <div className="form-actions"><Button onClick={() => setConfirm(undefined)}>取消</Button>
+        <Button variant="primary" onClick={() => publish(true, confirm.warning_revision ?? null)}>确认发布</Button></div>
+    </Modal>}
+  </div>;
+}
