@@ -13,7 +13,7 @@ export const paths = {
 
 const navigation: NavigationGroup[] = [
   { title: '经营分析', icon: BarChart3, links: [
-    { to: paths.overview, label: '经营预警概览', empty: '完成数据落仓后，可查看企业经营风险。' },
+    { to: paths.overview, label: '经营预警概览' },
     { to: '/analysis/otc', label: 'OTC 场景分析', empty: '归集产销履约与合同回款数据后，可开展场景分析。' },
     { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
   ] },

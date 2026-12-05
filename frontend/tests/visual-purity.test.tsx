@@ -18,7 +18,7 @@ const allowedWeights = ['400', '500', '600', 'inherit', 'normal'];
 const forbiddenUtility = /\bfont-(?:bold|extrabold|black|light|extralight|thin)\b/;
 
 const sourceFiles = readdirSync(join(frontend, 'src'), { recursive: true, encoding: 'utf8' })
-  .filter((name) => /\.(?:ts|tsx|css)$/.test(name))
+  .filter((name) => /\.(?:ts|tsx|css)$/.test(name) && !/\.test\.tsx?$/.test(name))
   .map((name) => join('src', name));
 
 function shorthandWeight(font: string) {

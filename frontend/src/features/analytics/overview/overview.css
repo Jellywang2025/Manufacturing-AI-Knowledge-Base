@@ -1,0 +1,88 @@
+.overview, .overview-lists, .overview-columns, .overview-detail { min-width: 0; }
+.overview-heading, .overview-window, .overview-window > span, .overview-toolbar,
+.overview-summary, .overview-states, .overview-actions, .overview-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.overview-heading { justify-content: space-between; }
+.overview-window { color: var(--text-secondary); }
+.overview-toolbar .button[aria-pressed='true'], .overview-presets .button[aria-pressed='true'] {
+  color: var(--accent-enterprise);
+  border-color: #bfdbfe;
+  background: var(--accent-enterprise-bg);
+  font-weight: 500;
+}
+.overview-columns, .overview-lists, .overview-detail-stack, .overview-form, .overview-history {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+}
+.overview-columns { grid-template-columns: minmax(0, 1fr); }
+.overview-summary { margin-bottom: 12px; color: var(--text-secondary); }
+.overview-summary strong { font-size: 22px; font-weight: 600; color: var(--text-primary); }
+.overview-summary svg { color: var(--text-muted); }
+.overview-table { overflow: auto; }
+.overview-table td { vertical-align: top; }
+.overview-table th { color: var(--text-muted); background: var(--bg-sidebar); }
+.overview-table :is(th, td):first-child { padding-left: 8px; }
+.overview-states { gap: 4px 10px; }
+.overview-state { display: inline-flex; gap: 6px; align-items: baseline; font-weight: 400; }
+.overview-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.overview-state-danger { color: #b91c1c; }
+.overview-state-orange { color: #9a4108; }
+.overview-state-yellow { color: #785709; }
+.overview-state-blue { color: var(--accent-enterprise); }
+.overview-state-green { color: #047857; }
+.overview-item-link {
+  display: inline-flex;
+  align-items: center;
+  text-align: start;
+  gap: 3px;
+  color: var(--accent-enterprise);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.overview-item-link:focus-visible, .overview-item-link:hover, .overview-item-link[aria-expanded='true'] {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.overview-item-link svg { flex: none; }
+.overview-table, .overview-facts, .overview-work, .overview-evidence { font-variant-numeric: tabular-nums; }
+.overview-empty, .overview-note { color: var(--text-secondary); }
+.overview-note { border-left: 2px solid #bfdbfe; padding: 6px 10px; background: var(--bg-sidebar); }
+.overview-work { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.overview-work li, .overview-allocations li, .overview-attachment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 13px;
+  align-items: center;
+  padding: 5px 0;
+}
+.overview-detail-heading { justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
+.overview-detail-heading h2 { font-size: 14px; font-weight: 600; }
+.overview-detail-heading .button { flex: none; }
+.overview-facts, .overview-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.overview-facts dt { color: var(--text-muted); font-weight: 400; }
+.overview-evidence { padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+.overview-evidence-key, .overview-history h4 { font-weight: 500; color: var(--text-primary); }
+.overview-missing { list-style: disc; padding-left: 18px; color: #785709; }
+.overview-modal { width: min(calc(100% - 30px), 530px); }
+.overview-modal input { width: 100%; min-width: 0; }
+.overview-modal { overflow-wrap: anywhere; }
+@media (min-width: 1180px) {
+  .overview-with-detail { grid-template-columns: minmax(0, 1fr) minmax(360px, 390px); align-items: start; }
+  .overview-detail { position: sticky; top: 12px; }
+}
+@media (860px <= width < 1180px) {
+  .overview-detail .overview-detail-stack { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .overview-detail .overview-actions, .overview-detail .overview-history { grid-column: 1 / -1; }
+}
+@media (width < 860px) {
+  .overview-table table { min-width: 390px; }
+}

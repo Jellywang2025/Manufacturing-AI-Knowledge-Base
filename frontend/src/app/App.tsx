@@ -1,6 +1,8 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { Brand, Button, Feedback } from '../components/ui';
+import { configureOverview, readOverview } from '../features/analytics/api';
+import { OverviewPage } from '../features/analytics/overview/OverviewPage';
 import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth/Login';
 import { createAttachmentTransfer } from '../features/fde-checklist/api';
 import { ArchivePage } from '../features/fde-checklist/ArchivePage';
@@ -86,6 +88,9 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   return <Routes>
     <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
       <Route index element={<Navigate to={target} replace />} />
+      <Route path={paths.overview} element={<OverviewPage key={knowledgeContext} api={scopedApi} token={token}
+        workspaceId={workspaceId} logout={logout} canRead={user.is_fde_admin || user.permissions?.includes(readOverview) === true}
+        canConfigure={user.is_fde_admin || user.permissions?.includes(configureOverview) === true} />} />
       <Route path={paths.organization} element={<Organization api={scopedApi} profile={user} workspace={activeWorkspace}
         workspaces={workspaces} onWorkspaceCreated={(workspace) => {
           setCreatedWorkspaces((current) => [...current, workspace]);
