@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 from importlib import import_module
 from json import dumps
 from typing import Any
@@ -35,7 +36,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.core.policy import PermissionContext, bearer, get_permission_context
 from app.core.security import TOKEN_PREFIX, hash_mcp_token
 from app.infra.db import db_session
-from app.infra.model_gateway import ModelUnavailable
+from app.infra.model_gateway import ModelConfig, ModelUnavailable
 from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.contract_router import lock_mapping
@@ -52,6 +53,7 @@ from app.modules.mcp_server.readiness_service import (
 )
 from app.modules.mcp_server.schemas import AnalysisInput, SearchInput, Warning
 from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
+from app.modules.system.service import effective_model
 
 SSE_PREFIX = "/mcp/enterprise"
 MESSAGE_PATH = "/messages"
@@ -208,7 +210,9 @@ class EnterpriseRequest:
             require_published(gate)
             assert facts is not None
             result, orders = tools.operating_data(db, context, facts, today, name)
-            return self.release_result(db, operation, result, visible_warnings(gate, context, orders))
+            return self.release_result(
+                db, operation, result, visible_warnings(gate, context, orders)
+            )
 
     def snapshot(self, db: Session, permission: str) -> ApprovedScope:
         context = self.context(db, permission)
@@ -270,23 +274,84 @@ class EnterpriseRequest:
         return None
 
     def analyze(
-        self, db: Session, context: PermissionContext, form: AnalysisInput
-    ) -> tuple[dict[str, Any], dict[int, str]]:
+        self, scope: ApprovedScope, permission: str, form: AnalysisInput
+    ) -> tuple[dict[str, Any], dict[int, str | None]]:
         # 场景实现由分析模块提供，企业消费只序列化同一个分析结果。
         service = import_module("app.modules.analytics.playbook_service")
         runtime = self.request.app.state
-        result = service.analyze_otc(
-            context,
-            form.scene,
-            form.business_date,
-            db=db,
-            manager=runtime.duckdb_manager,
-            storage=runtime.storage_provider,
-            gateway=runtime.model_gateway,
-            cipher=runtime.credential_cipher,
-        )
+        with runtime.session_factory() as db:
+            result = service.analyze_otc(
+                scope.context,
+                form.scene,
+                form.business_date,
+                db=db,
+                manager=runtime.duckdb_manager,
+                storage=runtime.storage_provider,
+                gateway=runtime.model_gateway,
+                cipher=runtime.credential_cipher,
+                authorize_model_body=partial(
+                    self.authorize_analysis_body, scope, permission, form.business_date
+                ),
+            )
         serialized = result.model_dump(mode="json")
-        return serialized, tools.analysis_links(db, serialized)
+        return serialized, tools.analysis_records(tools.analysis_documents(result))
+
+    @contextmanager
+    def authorize_analysis_body(
+        self,
+        scope: ApprovedScope,
+        permission: str,
+        business_day: date,
+        result: Any,
+        basis: tuple[object, ...],
+        config: ModelConfig,
+    ) -> Iterator[None]:
+        runtime = self.request.app.state
+        evidence = import_module("app.modules.analytics.playbook_evidence")
+        documents = tools.analysis_documents(result)
+        with (
+            runtime.session_factory() as db,
+            self.confirmed_source(db, permission, scope) as facts,
+        ):
+            self.recheck_analysis(
+                db,
+                facts,
+                business_day,
+                result.model_dump(mode="json"),
+                tools.analysis_records(documents),
+            )
+            current_config, _ = effective_model(
+                db,
+                scope.context.selected_workspace(),
+                runtime.credential_cipher,
+                runtime.model_gateway,
+            )
+            if (
+                current_config != config
+                or evidence.guidance_material(db, facts.context, documents) != basis
+            ):
+                raise HTTPException(409, "归因依据或模型配置已变化，请重新分析")
+            self.require_active_token(db)
+            yield
+
+    def recheck_analysis(
+        self,
+        db: Session,
+        facts: AnalyticsWarehouse,
+        business_day: date,
+        result: dict[str, Any],
+        records: dict[int, str | None],
+    ) -> None:
+        ruling = effective_ruling(
+            db, facts.context.selected_workspace(), facts.mapping.id, business_day
+        )
+        if (
+            result["mapping_version_id"] != facts.mapping.id
+            or ruling is None
+            or result["ruling_version_id"] != ruling.id
+        ):
+            raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
+        tools.recheck_analysis_evidence(db, facts, result, records)
 
     def release_analysis(
         self,
@@ -295,20 +360,11 @@ class EnterpriseRequest:
         permission: str,
         scope: ApprovedScope,
         business_day: date,
-        analysis: tuple[dict[str, Any], dict[int, str]],
+        analysis: tuple[dict[str, Any], dict[int, str | None]],
     ) -> dict[str, Any] | None:
-        result, links = analysis
+        result, records = analysis
         with self.confirmed_source(db, permission, scope) as facts:
-            ruling = effective_ruling(
-                db, facts.context.selected_workspace(), facts.mapping.id, business_day
-            )
-            if (
-                result["mapping_version_id"] != facts.mapping.id
-                or ruling is None
-                or result["ruling_version_id"] != ruling.id
-            ):
-                raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
-            tools.recheck_analysis_evidence(db, facts, result, links)
+            self.recheck_analysis(db, facts, business_day, result, records)
             return self.release_result(db, operation, result, scope.warnings)
 
     def release_documents(
@@ -362,8 +418,7 @@ class EnterpriseRequest:
         assert isinstance(form, AnalysisInput)
         if form.scene == "receivables" and not scope.context.allows(tools.RECEIVABLE_METRICS):
             raise HTTPException(403, FORBIDDEN)
-        async with db_session(self.request) as db:
-            analysis = await run_in_threadpool(self.analyze, db, scope.context, form)
+        analysis = await run_in_threadpool(self.analyze, scope, permission, form)
         async with db_session(self.request) as db:
             return await run_in_threadpool(
                 self.release_analysis,

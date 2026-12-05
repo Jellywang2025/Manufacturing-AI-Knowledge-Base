@@ -26,7 +26,6 @@ from app.modules.knowledge import qa_material
 from app.modules.knowledge import service as knowledge
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
-from app.modules.knowledge.qa_models import ContractLink
 from app.modules.mcp_server.schemas import (
     TOOL_LABELS,
     AnalysisInput,
@@ -194,25 +193,19 @@ def citations(sources: Sequence[qa_material.Material]) -> dict[str, Any]:
     }
 
 
-def analysis_links(db: Session, result: dict[str, Any]) -> dict[int, str]:
-    ids = {row["document_id"] for row in result["evidence"] if row["kind"] == "document"}
-    if not ids:
-        return {}
-    return {
-        row.document_id: row.record_id
-        for row in db.execute(
-            select(ContractLink.document_id, ContractLink.record_id).where(
-                ContractLink.document_id.in_(ids)
-            )
-        )
-    }
+def analysis_documents(result: Any) -> dict[int, Any]:
+    return {index: row for index, row in enumerate(result.evidence) if row.kind == "document"}
+
+
+def analysis_records(documents: dict[int, Any]) -> dict[int, str | None]:
+    return {row.evidence_id: row.contract_record_id for row in documents.values()}
 
 
 def recheck_analysis_evidence(
     db: Session,
     facts: AnalyticsWarehouse,
     result: dict[str, Any],
-    links: dict[int, str],
+    records: dict[int, str | None],
 ) -> None:
     returned = [row for row in result["evidence"] if row["kind"] == "document"]
     spaces: dict[int, set[int]] = {}
@@ -225,8 +218,6 @@ def recheck_analysis_evidence(
             spaces.setdefault(space_id, set()).add(document_id)
     for space_id, document_ids in sorted(spaces.items()):
         qa_material.lock_material(db, facts.context.selected_workspace(), space_id, document_ids)
-    if analysis_links(db, result) != links:
-        raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
     if not returned:
         return
     numbers = {row["contract_no"] for row in returned}
@@ -245,12 +236,14 @@ def recheck_analysis_evidence(
     service = import_module("app.modules.analytics.playbook_service")
     # 沿用分析域的当前正式关联、可见权限和原文框，确认同一证据仍对应该合同。
     confirmed = {
-        row["evidence_id"]: service.DocumentEvidence.model_validate(row).model_dump(mode="json")
-        for row in current
+        row["evidence_id"]: service.DocumentEvidence.model_validate(row) for row in current
     }
     for row in returned:
-        if confirmed.get(row["evidence_id"]) != row:
+        current_row = confirmed.get(row["evidence_id"])
+        if current_row is None or current_row.model_dump(mode="json") != row:
             raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
+        if current_row.contract_record_id != records.get(row["evidence_id"]):
+            raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
 
 
 @dataclass(frozen=True)
