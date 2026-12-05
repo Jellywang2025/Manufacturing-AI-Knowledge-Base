@@ -94,7 +94,7 @@
 
 1. **[Spec-01：共性底座骨架 + FDE 里程碑核对表 + OTC 落仓与体检](../spec/planned/01-core-fde-checklist-and-otc-ingestion.md)**
    - 多工作空间隔离、基础 RBAC 角色权限（超管/FDE 视角 vs 企业角色视角）、FDE 入企里程碑核对表（模板克隆、CRUD、指引、备注与过程附件隔离留痕）、OTC 最小取数清单、Excel/CSV/关系库只读落仓原始层、自动数据体检与白话核对单、Data Gap 登记与补录模板导出。
-2. **[Spec-02：可视化本体映射 + 口径裁决 + 文档知识空间与原文挂接](../spec/implement/02-ontology-mapping-ruling-and-document-acl.md)**
+2. **[Spec-02：可视化本体映射 + 口径裁决 + 文档知识空间与原文挂接](../spec/archived/02-ontology-mapping-ruling-and-document-acl.md)**
    - OTC 业务对象与物理表/Excel 可视化映射（主从表与多对多分配桥梁，实时同步版本化 YAML）、轻量口径裁决卡、企业文档知识空间完整权限与状态规则落地、文档挂接到业务对象与原文定位核对。
 3. **[Spec-03：OTC 经营分析工作台 + 场景指导书 + 受控 MCP Server 出口](../spec/planned/03-otc-analysis-playbook-and-mcp-server.md)**
    - OTC 指标卡字典与场景分析指导书（产销履约交付 + 合同应收回款：问数 → 问因 → 问策）、数据自洽校验 / 口径冲突告警 / 假设与限制声明、MCP 发布就绪红绿灯、面向外部 Agent 的受控标准 MCP Server 端到端闭环。

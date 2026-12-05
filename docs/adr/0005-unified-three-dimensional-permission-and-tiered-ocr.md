@@ -43,5 +43,5 @@ deciders: 老板（三维权限模型与扫描件 OCR 方案确认）、Antigrav
 ## Consequences
 
 - `Spec-01` 须落地类芋道 7 张核心系统表、`PermissionContext` 统一鉴权框架、5 档 `DataScope` 元数据与 `Scoped MCP Token` 表结构及基础管理能力。
-- `Spec-02` 的扫描识别与持续校准切片开工前须通过**有界 OCR POC**（以典型中文制造业盖章扫描合同与跨页明细表实测 `Docling + RapidOCR (CPU)` 与多模态视觉模型的准确率、内存峰值与单页耗时），以实测数据锁定默认置信度阈值、容器并发度与离线模型打包方案。对象与表映射、口径裁决和资料阅读权限按[定版规格的切片依赖](../../spec/implement/02-ontology-mapping-ruling-and-document-acl.md#切片与证据)先行。整版合并仍须通过扫描识别验证。
+- `Spec-02` 的扫描识别与持续校准切片开工前须通过**有界 OCR POC**（以典型中文制造业盖章扫描合同与跨页明细表实测 `Docling + RapidOCR (CPU)` 与多模态视觉模型的准确率、内存峰值与单页耗时），以实测数据锁定默认置信度阈值、容器并发度与离线模型打包方案。对象与表映射、口径裁决和资料阅读权限按[定版规格的切片依赖](../../spec/archived/02-ontology-mapping-ruling-and-document-acl.md#切片与证据)先行。整版合并仍须通过扫描识别验证。
 - `Spec-03` 的经营查数与 MCP 工具必须通过跨角色/跨部门/越权探测契约测试，验证 Web 与 MCP 返回的权限裁剪结果 100% 一致。

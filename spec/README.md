@@ -15,16 +15,14 @@
 
 本项目按语义化迭代版本与 Spec 一一对应，并与 GitHub Milestone / Issue / PR 同步维护：
 - `Spec-01` = **`0.0.1`**（已验收归档）
-- `Spec-02` = **`0.0.2`**（已定版，实施中）
+- `Spec-02` = **`0.0.2`**（已验收归档）
 - `Spec-03` = **`0.0.3`**（规划中）
 
 ### 已归档的规格（`archived/`）
 
 1. [Spec-01（版本 `0.0.1`）：共性底座骨架、FDE 入企里程碑核对表与 OTC 落仓体检](archived/01-core-fde-checklist-and-otc-ingestion.md)
 
-### 实施中的规格（`implement/`）
-
-2. [Spec-02（版本 `0.0.2`）：可视化本体映射、口径裁决与企业文档知识空间（含分层 OCR 与四态 ACL）](implement/02-ontology-mapping-ruling-and-document-acl.md)
+2. [Spec-02（版本 `0.0.2`）业务对象与表格映射、统计口径裁决、企业文档权限与扫描识别](archived/02-ontology-mapping-ruling-and-document-acl.md)
 
 ### 规划中的后续规格（`planned/`）
 
