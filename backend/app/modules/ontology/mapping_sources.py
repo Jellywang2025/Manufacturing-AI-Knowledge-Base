@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO, StringIO
 from pathlib import PurePath
 from xml.etree.ElementTree import ParseError
@@ -20,6 +21,7 @@ from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ontology.mapping_schemas import BatchSource, SourceRef, WarehouseSource
+from app.modules.system.models import as_utc
 
 TRACE_COLUMNS = {"source_system", "raw_doc_no", "ingest_batch_id", "ingested_at"}
 
@@ -143,6 +145,7 @@ class Warehouse:
         values: list[str],
         *,
         include_row_witness: bool = False,
+        landed_by: datetime | None = None,
     ) -> Iterator[tuple[object, ...]]:
         """按映射字段和登记批次读取匹配行，并保留业务记录的来源。"""
         table = self.tables.get(source.table_name)
@@ -165,12 +168,18 @@ class Warehouse:
                 witness = f"sha256(to_json(list_value({raw_fields}))), "
             else:
                 witness = "rowid, "
+        parameters: list[object] = [batch_ids, values]
+        landing_cutoff = ""
+        if landed_by is not None:
+            landing_cutoff = "AND ingested_at <= ? "
+            parameters.append(as_utc(landed_by).replace(tzinfo=None))
         cursor = self.raw.execute(
             f"SELECT ingest_batch_id, raw_doc_no, {witness}{projection} "
             f"FROM main.{_quote(source.table_name)} "
             f"WHERE ingest_batch_id IN (SELECT unnest(?)) AND trim({_quote(field)}) IN (SELECT unnest(?)) "
+            f"{landing_cutoff}"
             f"ORDER BY ingest_batch_id, raw_doc_no, {projection}",
-            [batch_ids, values],
+            parameters,
         )
         while page := cursor.fetchmany(2048):
             yield from page

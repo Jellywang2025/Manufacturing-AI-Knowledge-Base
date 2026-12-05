@@ -91,6 +91,7 @@ def test_ac06_same_batch_contracts_use_effective_mapped_business_values(
             ("HT-02", "C-01", "direct", "2026-05-06", "0E-29"),
             ("HT-10", "C-01", "direct", "无效日期", "无有效金额"),
             ("HT-20", "C-01", "direct", "2026-05-06", "1234567890123.450000"),
+            ("HT-21", "C-01", "direct", " 2026-05-06 ", " 123.450000 "),
         ],
     )
     activate(client, admin, mapping)
@@ -127,6 +128,7 @@ def test_ac06_same_batch_contracts_use_effective_mapped_business_values(
         ("HT-02", "2026-05-06", "0E-29"),
         ("HT-10", None, None),
         ("HT-20", "2026-05-06", "1234567890123.450000"),
+        ("HT-21", " 2026-05-06 ", " 123.450000 "),
     ):
         (record,) = contract_records(client, auth, number)
         assert (record["signed_date"], record["contract_amount"]) == (signed_date, amount)

@@ -4,6 +4,7 @@ from binascii import Error
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from json import dumps
@@ -73,8 +74,8 @@ class ContractRecord:
             self.customer_name,
             self.source_batch_id,
             self.source_record_no,
-            self.signed_date,
-            self.contract_amount,
+            self.signed_date.strip() if self.signed_date is not None else None,
+            self.contract_amount.strip() if self.contract_amount is not None else None,
         )
 
 
@@ -88,8 +89,8 @@ class ProjectedContract:
     row_witness: int | str
     columns: tuple[str, ...]
     customer_code: str
-    signed_date: str
-    amount: str
+    signed_date: str | None
+    amount: str | None
 
 
 def require_contract_access(
@@ -142,9 +143,11 @@ def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, 
     }
 
 
-def displayed_amount(value: str) -> str | None:
+def displayed_amount(value: str | None) -> str | None:
+    if value is None:
+        return None
     try:
-        number = Decimal(value)
+        number = Decimal(value.strip())
     except InvalidOperation:
         return None
     # 台账只显示原值，金额汇总的数值尺度限制不适用。
@@ -158,7 +161,14 @@ def contract_projections(draft: Draft) -> list[tuple[Binding, tuple[str, ...]]]:
     ]
 
 
-def projected_contracts(warehouse: Warehouse, draft: Draft, number: str) -> list[ProjectedContract]:
+def raw_text(values: list[object], index: int | None) -> str | None:
+    value = values[index] if index is not None else None
+    return str(value) if value is not None else None
+
+
+def projected_contracts(
+    warehouse: Warehouse, draft: Draft, number: str, *, landed_by: datetime | None = None
+) -> list[ProjectedContract]:
     records: list[ProjectedContract] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
     enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
@@ -176,7 +186,12 @@ def projected_contracts(warehouse: Warehouse, draft: Draft, number: str) -> list
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
         for batch, source_no, row_witness, *values in warehouse.matching_rows(
-            binding.source, fields, number_column, [number], include_row_witness=True
+            binding.source,
+            fields,
+            number_column,
+            [number],
+            include_row_witness=True,
+            landed_by=landed_by,
         ):
             assert isinstance(batch, int) and isinstance(source_no, str)
             assert isinstance(row_witness, (int, str))
@@ -205,8 +220,8 @@ def projected_contracts(warehouse: Warehouse, draft: Draft, number: str) -> list
                     row_witness=row_witness,
                     columns=fields,
                     customer_code=code,
-                    signed_date=text_value(values[date_index]) if date_index is not None else "",
-                    amount=text_value(values[amount_index]) if amount_index is not None else "",
+                    signed_date=raw_text(values, date_index),
+                    amount=raw_text(values, amount_index),
                 )
             )
     return records
@@ -222,13 +237,18 @@ def conflicting_digests(
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, row.columns) for row in current}
     conflicts: set[str] = set()
-    history = db.scalars(
-        select(MappingVersion.draft).where(
+    history = db.execute(
+        select(MappingVersion.draft, MappingVersion.created_at)
+        .where(
             MappingVersion.workspace_id == warehouse.workspace_id,
             MappingVersion.id < version.id,
         )
+        .order_by(MappingVersion.id.desc())
     )
-    for snapshot in history:
+    superseded_at = version.created_at
+    for snapshot, created_at in history:
+        # 后续版本开始生效之后才落仓的原始行不参与这段历史投影。
+        landed_by, superseded_at = superseded_at, created_at
         prior = Draft.model_validate(snapshot)
         # 旧算法包含来源表及有序值。只有等宽的换列投影可能把旧标识指向另一行。
         if not any(
@@ -237,7 +257,7 @@ def conflicting_digests(
             for table, columns in layouts
         ):
             continue
-        previous = projected_contracts(warehouse, prior, number)
+        previous = projected_contracts(warehouse, prior, number, landed_by=landed_by)
         repetitions = Counter(row.key for row in previous)
         for row in previous:
             active = by_digest.get(row.digest)
@@ -338,6 +358,11 @@ def verify_mapping(db: Session, workspace: int, version_id: int) -> None:
         raise HTTPException(409, "合同台账的生效映射已变化，请重新查询", headers=service.NO_STORE)
 
 
+def lock_mapping(db: Session, workspace: int, *, write: bool = False) -> None:
+    # 映射发布独占同一行。核对读取与发布串行，提交继续持锁直至写入结束。
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=not write))
+
+
 def link_view(record: ContractRecord | None) -> dict[str, str | None]:
     if record is None:
         return {"status": "NEEDS_REVIEW", "record_id": None}
@@ -351,6 +376,7 @@ def get_link(
     require_contract_access(db, context, document_permission=READ)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
+    lock_mapping(db, workspace)
     version = active_mapping(db, workspace)
     record = None
     original = None
@@ -395,8 +421,7 @@ def set_link(
     require_contract_access(db, context, document_permission=MANAGE)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
-    # 映射发布使用同一把锁。读取生效版本、核对当前标识和写入在锁内完成。
-    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update())
+    lock_mapping(db, workspace, write=True)
     service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
     document = service.editable_document(db, context, document_id, lock=True)
     version = active_mapping(db, workspace)
@@ -433,6 +458,7 @@ def list_contracts(
 ) -> list[dict[str, object]]:
     require_contract_access(db, context)
     workspace = context.selected_workspace()
+    lock_mapping(db, workspace)
     version = active_mapping(db, workspace)
     if version is None or not (number := contract_no.strip()):
         return []
