@@ -361,9 +361,11 @@ def test_commit_response_loss_preserves_the_committed_attachment(
     assert downloaded.content == content
 
 
+@pytest.mark.parametrize("initial_rowid", [False, True])
 def test_attachment_history_survives_warehouse_schema_extension(
     case: Case,  # noqa: F811
     isolated_env: dict[str, str],
+    initial_rowid: bool,
 ) -> None:
     client, admin = case.client, case.admin
     manager = DuckDBManager(isolated_env["DUCKDB_DATA_DIR"])
@@ -379,8 +381,10 @@ def test_attachment_history_survives_warehouse_schema_extension(
         client,
         admin,
         target_table,
-        [*columns, "rowid"],
-        [(*row, f"原表行-{index}") for index, row in enumerate(original)],
+        [*columns, "rowid"] if initial_rowid else columns,
+        [(*row, f"原表行-{index}") for index, row in enumerate(original)]
+        if initial_rowid
+        else original,
     )
     draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping_id}")["draft"]
     for binding in draft["bindings"]:

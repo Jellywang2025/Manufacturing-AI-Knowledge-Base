@@ -15,6 +15,7 @@ from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
 from app.modules.analytics.models import SettlementAttachment, SettlementRevision
 from app.modules.analytics.schemas import AttachmentView, SupplementInput, SupplementView
+from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.system.models import User
 from app.modules.system.service import audit
 
@@ -183,6 +184,8 @@ def save_revision(
         if committed_identity is not None:
             revision_id, expected_version, created_at = committed_identity
             try:
+                # 等待原工作空间的写事务结束，再核对最终可见的版本。
+                lock_mapping(db, workspace, write=True)
                 persisted = db.scalar(
                     select(SettlementRevision.id).where(
                         SettlementRevision.id == revision_id,
@@ -197,6 +200,8 @@ def save_revision(
                 raise HTTPException(503, "暂时无法确认保存结果，请查看补录历史") from None
             if persisted is not None:
                 return
+            # 提交结果未能证实。保留受控附件以免删除可能已提交的依据。
+            raise HTTPException(503, "暂时无法确认保存结果，请查看补录历史") from None
         for key in uploaded:
             try:
                 storage.delete(NAMESPACE, workspace, key)

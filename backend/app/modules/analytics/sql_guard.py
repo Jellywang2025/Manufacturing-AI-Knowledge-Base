@@ -20,6 +20,7 @@ class QueryAccess:
     related_keys: Collection[str] | None = None
     within_scope: bool = True
     identity_witness: tuple[str, ...] | None = None
+    fingerprint_columns: tuple[str, ...] = ()
 
 
 def column(name: str) -> exp.Column:
@@ -111,14 +112,41 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
         )
         predicates.append(exp.or_(departments, owner))
     query = query.where(exp.and_(*predicates))
+    fields = list(query.expressions)
+    if (access.identity_witness is not None or access.fingerprint_columns) and [
+        field.name for field in fields[:2]
+    ] != ["ingest_batch_id", "raw_doc_no"]:
+        raise ValueError("身份查询必须保留批次与原单号")
     if access.identity_witness is not None:
-        fields = list(query.expressions)
-        if [field.name for field in fields[:2]] != ["ingest_batch_id", "raw_doc_no"]:
-            raise ValueError("身份查询必须保留批次与原单号")
         # 物理列恰好名为 rowid 时，在数据库内构造同一快照的行校验值。
         witness = (
-            row_fingerprint(access.identity_witness) if access.identity_witness else column("rowid")
+            exp.Anonymous(
+                this="sha256",
+                expressions=[
+                    exp.Anonymous(
+                        this="to_json",
+                        expressions=[
+                            exp.Anonymous(
+                                this="list_value",
+                                expressions=[column(name) for name in access.identity_witness],
+                            )
+                        ],
+                    )
+                ],
+            )
+            if access.identity_witness
+            else column("rowid")
         )
         query.set("expressions", [*fields[:2], witness, *fields[2:]])
         query = query.order_by(*fields)
+    if access.fingerprint_columns:
+        fields = list(query.expressions)
+        query.set(
+            "expressions",
+            [
+                *fields[:2],
+                row_fingerprint(access.fingerprint_columns),
+                *fields[2:],
+            ],
+        )
     return query.sql("duckdb")

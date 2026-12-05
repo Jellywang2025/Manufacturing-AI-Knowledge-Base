@@ -53,6 +53,7 @@ class AnalyticsWarehouse:
         relation: tuple[str, Collection[str]] | None = None,
         within_scope: bool = True,
         identity: bool = False,
+        fingerprint: bool = False,
         visible_batches: set[int] | None = None,
     ) -> Iterator[tuple[object, ...]]:
         warehouse = self.warehouse
@@ -100,6 +101,7 @@ class AnalyticsWarehouse:
             )
             if identity
             else None,
+            tuple(table.columns) if fingerprint else (),
         )
         result = warehouse.raw.execute(
             checked_select(projection.sql("duckdb"), access, self.context)
@@ -272,11 +274,13 @@ class AnalyticsWarehouse:
         if not enabled:
             return []
         types = classifications(CONTRACT_PATHS, self.draft.path_values)
-        visible: dict[str, dict[tuple[object, ...], dict[str, object]]] = {}
+        visible: dict[str, dict[tuple[object, ...], tuple[dict[str, object], object]]] = {}
         for binding, columns in contract_projections(self.draft):
             default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
             match = (binding.fields["contract_no"], (number,)) if number is not None else None
-            for batch, raw_no, *data in self.scan(binding, (*TRACE, *columns), relation=match):
+            for batch, raw_no, witness, *data in self.scan(
+                binding, (*TRACE, *columns), relation=match, fingerprint=True
+            ):
                 physical = dict(zip(columns, data, strict=True))
                 values = {field: physical[column] for field, column in binding.fields.items()}
                 path = (
@@ -290,7 +294,7 @@ class AnalyticsWarehouse:
                 if path in enabled and binding.declared_path in (None, path):
                     visible.setdefault(key, {})[
                         (binding.source.table_name, batch, raw_no, *data)
-                    ] = values
+                    ] = (values, witness)
 
         result = []
         # 同号流水可能关联实际存在但未参与本次裁决的合同，仍要阻断歧义归集。
@@ -301,14 +305,15 @@ class AnalyticsWarehouse:
                 db, self.warehouse, self.mapping, self.draft, key, read_rows=self.identity_rows
             )
             for original, record_id in identities:
-                if (values := items.get(original.key)) is not None:
+                if (visible_row := items.get(original.key)) is not None:
+                    values, witness = visible_row
                     source_key = sha256(
                         dumps(
                             [
                                 original.table,
                                 original.batch,
                                 original.source_no,
-                                original.row_witness,
+                                witness,
                                 key,
                             ]
                         ).encode()
