@@ -18,3 +18,5 @@ COPY --from=ocr-runtime /opt/ocr /opt/ocr
 ENV OCR_PYTHON=/opt/ocr/bin/python OCR_MODELS_DIR=/opt/ocr/models
 
 USER app
+RUN --network=none --mount=type=bind,source=deploy/tests,target=/checks,readonly \
+    PYTHONPATH=/srv/backend python -B /checks/check_pdf_cjk.py
