@@ -514,6 +514,12 @@ def numeric_source_candidates(
             continue
         field = fact.field
         sources = line.sources
+        if fact.dependencies and (fact.printed_value is not None or not fact.calculation_conflict):
+            # 已识别的算式或印刷结果都属于原金额格，不参与日期校准。
+            left, _, right, _ = selection.bbox
+            if covers_field_box(selection, sources, left, right):
+                yield field, sources
+            continue
         if len(sources) > 1:
             if not is_value_cell(field, sources[-1]):
                 continue

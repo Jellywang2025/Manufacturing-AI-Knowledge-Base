@@ -62,6 +62,7 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
         "equals_split_amount",
         "uncertain_amount",
         "printed_subtotal",
+        "formula_subtotal",
         "deadline",
         "title",
         "label_only",
@@ -74,21 +75,32 @@ def test_wrong_date_source_rejects_the_entire_batch(
     app = case.client.app
     assert isinstance(app, FastAPI)
     split_amount = wrong_origin.endswith("split_amount")
-    custom_amount = split_amount or wrong_origin in {"uncertain_amount", "printed_subtotal"}
-    amount_left = {"wide_split_amount": 0.51}.get(wrong_origin, 0.46 if split_amount else 0.10)
+    subtotal = wrong_origin in {"printed_subtotal", "formula_subtotal"}
+    custom_amount = split_amount or subtotal or wrong_origin == "uncertain_amount"
+    amount_left = {"wide_split_amount": 0.51, "formula_subtotal": 0.55}.get(
+        wrong_origin, 0.46 if split_amount else 0.10
+    )
     amount_box = [amount_left, 0.80, 0.70, 0.84]
     if custom_amount:
         label = "合同总金额=" if wrong_origin == "equals_split_amount" else "合同总金额："
-        if wrong_origin == "printed_subtotal":
+        if subtotal:
             label = "备件小计："
         confidence = 0.72 if wrong_origin == "uncertain_amount" else 0.999
+        text = label + (
+            "备件数量 × 备件单价 = 18万元。" if wrong_origin == "formula_subtotal" else "18万元。"
+        )
         originals = (
             [
                 {**line(label, 48, 640), "bbox": [0.10, 0.80, 0.45, 0.84]},
                 {**line("18万元", 260, 640), "bbox": amount_box},
             ]
             if split_amount
-            else [{**line(label + "18万元。", 48, 640, confidence=confidence), "bbox": amount_box}]
+            else [
+                {
+                    **line(text, 48, 640, confidence=confidence),
+                    "bbox": [0.10, 0.80, 0.70, 0.84],
+                }
+            ]
         )
 
         class OtherAmount:
