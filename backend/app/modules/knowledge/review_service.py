@@ -482,7 +482,9 @@ def inline_value_left(field: str, line: SourceLine) -> float | None:
     return line_x_at(line, text, value.end())
 
 
-def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -> SourceLine | None:
+def separated_value(
+    field: str, label: SourceLine, original: list[SourceLine], *, equation_result: bool = False
+) -> SourceLine | None:
     left, top, right, bottom = label.bbox
     # 章印可把标签和数值拆成两段，也可能抹掉分隔符。只取同一行紧随标签的数值段。
     neighbor = min(
@@ -496,7 +498,13 @@ def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -
         key=lambda line: line.bbox[0],
         default=None,
     )
-    if neighbor is not None and is_value_cell(field, neighbor):
+    if neighbor is None:
+        return None
+    value = neighbor
+    if equation_result:
+        text = normalized(neighbor.text).removeprefix("=").lstrip()
+        value = neighbor.model_copy(update={"text": text})
+    if is_value_cell(field, value):
         return neighbor
     return None
 
@@ -516,6 +524,9 @@ def numeric_source_candidates(
         sources = line.sources
         if fact.dependencies and (fact.printed_value is not None or not fact.calculation_conflict):
             # 已识别的算式或印刷结果都属于原金额格，不参与日期校准。
+            result = separated_value(field, sources[-1], page.lines, equation_result=True)
+            if result is not None:
+                sources = [*sources, result]
             left, _, right, _ = selection.bbox
             if covers_field_box(selection, sources, left, right):
                 yield field, sources

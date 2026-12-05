@@ -63,6 +63,8 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
         "uncertain_amount",
         "printed_subtotal",
         "formula_subtotal",
+        "formula_subtotal_split",
+        "formula_subtotal_split_equals",
         "deadline",
         "title",
         "label_only",
@@ -75,20 +77,20 @@ def test_wrong_date_source_rejects_the_entire_batch(
     app = case.client.app
     assert isinstance(app, FastAPI)
     split_amount = wrong_origin.endswith("split_amount")
-    subtotal = wrong_origin in {"printed_subtotal", "formula_subtotal"}
+    formula_subtotal = wrong_origin.startswith("formula_subtotal")
+    split_formula = formula_subtotal and "split" in wrong_origin
+    subtotal = wrong_origin == "printed_subtotal" or formula_subtotal
     custom_amount = split_amount or subtotal or wrong_origin == "uncertain_amount"
     amount_left = {"wide_split_amount": 0.51, "formula_subtotal": 0.55}.get(
         wrong_origin, 0.46 if split_amount else 0.10
     )
-    amount_box = [amount_left, 0.80, 0.70, 0.84]
+    amount_box = [0.66, 0.80, 0.88, 0.84] if split_formula else [amount_left, 0.80, 0.70, 0.84]
     if custom_amount:
         label = "合同总金额=" if wrong_origin == "equals_split_amount" else "合同总金额："
         if subtotal:
             label = "备件小计："
         confidence = 0.72 if wrong_origin == "uncertain_amount" else 0.999
-        text = label + (
-            "备件数量 × 备件单价 = 18万元。" if wrong_origin == "formula_subtotal" else "18万元。"
-        )
+        text = label + ("备件数量 × 备件单价 = 18万元。" if formula_subtotal else "18万元。")
         originals = (
             [
                 {**line(label, 48, 640), "bbox": [0.10, 0.80, 0.45, 0.84]},
@@ -102,6 +104,15 @@ def test_wrong_date_source_rejects_the_entire_batch(
                 }
             ]
         )
+        if split_formula:
+            printed = "= 18万元。" if wrong_origin.endswith("equals") else "18万元。"
+            originals = [
+                {
+                    **line("备件小计：备件数量 × 备件单价", 48, 640),
+                    "bbox": [0.10, 0.80, 0.65, 0.84],
+                },
+                {**line(printed, 396, 640), "bbox": amount_box},
+            ]
 
         class OtherAmount:
             def recognize_page(self, original: bytes, page_no: int, *, engine: str):
