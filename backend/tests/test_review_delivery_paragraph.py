@@ -6,12 +6,15 @@ from fastapi import FastAPI
 from test_document_review_contract import (
     PageRecognition,
     ReviewCase,
+    decide,
     formal,
     published_library,  # noqa: F401 - 复用已发布资料库夹具
     recognize,
     review_case,  # noqa: F401 - 复用冻结流程中的角色和上传入口
     review_items,
+    user_access,
 )
+from test_system_contract import assert_status
 
 from app.modules.knowledge.review_extraction import extract
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
@@ -97,6 +100,346 @@ DEADLINE = "卖方应于2041年12月7日前完成价值18.5万元过滤装置的
 RATE = "并保证买方指定清单过滤装置到货率≥92.5%。"
 LOCATION = "将上述货物在收货方指定卸货月台清点完毕之后交付，"
 REQUIREMENT = "符合现场使用要求，并具备使用条件。"
+
+
+def wrapped_review_case(
+    initial: ReviewCase, lines: list[SourceLine]
+) -> tuple[ReviewCase, WrappedDeliveryRecognition]:
+    recognize(initial)
+    provider = WrappedDeliveryRecognition(initial.recognition.original, lines)
+    app = initial.client.app
+    assert isinstance(app, FastAPI)
+    app.state.ocr_provider = provider
+    case = replace(initial, recognition=provider)
+    recognize(case, force=True)
+    return case, provider
+
+
+def test_ac07_confirming_the_wrapped_deadline_keeps_all_original_boxes(
+    request: pytest.FixtureRequest,
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    case, provider = wrapped_review_case(
+        initial, source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    )
+    item = review_items(case)["completion_deadline"]
+    original = formal(case)["completion_deadline"]
+    calls = list(provider.calls)
+    assert original["value"] == "2041-12-07"
+    assert len(original["evidence"]) == 4
+
+    assert_status(
+        decide(case, [{"item_id": item["id"], "revision": item["revision"], "action": "CONFIRM"}]),
+        204,
+    )
+    assert review_items(case)["completion_deadline"]["status"] == "CONFIRMED"
+    assert formal(case)["completion_deadline"] == original
+    assert provider.calls == calls
+
+
+@pytest.mark.parametrize("split_date", [False, True], ids=["four-boxes", "date-on-two-lines"])
+def test_ac07_correcting_the_wrapped_deadline_keeps_the_full_obligation_and_old_reference(
+    request: pytest.FixtureRequest, split_date: bool
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    if split_date:
+        before_date = "卖方应于2041年12月"
+        lines = source_lines(
+            before_date, DEADLINE.removeprefix(before_date), RATE, LOCATION, REQUIREMENT
+        )
+        date_index = 1
+        date_box = [0.10, 0.146, 0.17, 0.168]
+    else:
+        lines = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+        date_index = 0
+        date_box = [0.24, 0.118, 0.43, 0.14]
+    misread = lines.copy()
+    misread[date_index] = lines[date_index].model_copy(
+        update={"text": lines[date_index].text.replace("7日前", "9日前")}
+    )
+    case, provider = wrapped_review_case(initial, misread)
+    item = review_items(case)["completion_deadline"]
+    old = formal(case)["completion_deadline"]
+    assert old["value"] == "2041-12-09"
+    assert_status(case.client.get(case.url("preview?page=2"), headers=case.reviewer.auth), 200)
+
+    provider.lines = lines
+    provider.calls.clear()
+    source = {"page_no": 2, "bbox": date_box, "text": "2041年12月7日"}
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": item["id"],
+                    "revision": item["revision"],
+                    "action": "CORRECT",
+                    "value": "2041-12-07",
+                    "source": source,
+                }
+            ],
+        ),
+        204,
+    )
+    assert provider.calls == [(2, "LOCAL_CPU")]
+    current = formal(case)["completion_deadline"]
+    assert (current["value"], current["id"] != old["id"]) == ("2041-12-07", True)
+    assert [line["text"] for line in current["evidence"] if not line["manual"]] == [
+        line.text for line in lines
+    ]
+    manual = [line for line in current["evidence"] if line["manual"]]
+    assert [(line["text"], line["bbox"]) for line in manual] == [(source["text"], date_box)]
+    assert any("9日前" in line["text"] and not line["manual"] for line in current["context"])
+
+    reference_path = f"formal-evidence/{old['id']}"
+    reference = case.get(reference_path, case.reader)
+    assert isinstance(reference, dict)
+    assert reference["value"] == old["value"]
+    assert reference["evidence"] == old["evidence"]
+    assert reference["corrected"] is True and reference["eligible_for_formal"] is False
+    assert reference["replacement"]["id"] == current["id"]
+    replacement = case.get(f"formal-evidence/{current['id']}", case.reader)
+    assert isinstance(replacement, dict)
+    assert replacement["evidence"] == current["evidence"]
+    approved_item = review_items(case)["completion_deadline"]
+    logs = case.get("calibration-logs")
+    revert = {
+        "item_id": approved_item["id"],
+        "revision": approved_item["revision"],
+        "action": "CORRECT",
+        "value": "2041-12-09",
+    }
+    for change in (revert, {**revert, "source": {**source, "text": "2041年12月9日"}}):
+        assert_status(decide(case, [change]), 422)
+        assert formal(case)["completion_deadline"] == current
+        assert case.get("calibration-logs") == logs
+    revoke = case.client.put(
+        case.url("acl"),
+        headers=case.admin,
+        json={
+            "scope_type": "USER",
+            "user_grants": [
+                user_access(case.uploader),
+                user_access(case.reviewer),
+                user_access(case.reader, "DISCOVER"),
+            ],
+            "department_grants": [],
+        },
+    )
+    assert_status(revoke, 200, 204)
+    assert_status(case.client.get(case.url(reference_path), headers=case.reader.auth), 404)
+
+
+def test_ac07_wrapped_deadline_rejects_unrelated_boxes_and_preserves_the_batch(
+    request: pytest.FixtureRequest,
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    wrong_boxes = source_lines(
+        "合同总金额：18.5万元。",
+        "叉车实际于2041年12月8日到货。",
+        "交货日期：2041年12月10日。",
+        "预付款比例：20%",
+        top=0.52,
+    )
+    other_page = source_lines("交货日期：2041年12月11日。", page_no=3)[0]
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    case, _ = wrapped_review_case(initial, [*clause, *wrong_boxes, other_page])
+    before = formal(case)
+    items = review_items(case)
+    logs = case.get("calibration-logs")
+    for wrong in (wrong_boxes[0], clause[-1], *wrong_boxes[1:3], other_page):
+        assert_status(
+            decide(
+                case,
+                [
+                    {"item_id": items["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+                    {
+                        "item_id": items["completion_deadline"]["id"],
+                        "revision": items["completion_deadline"]["revision"],
+                        "action": "CORRECT",
+                        "value": "2041-12-07",
+                        "source": {
+                            "page_no": wrong.page_no,
+                            "bbox": wrong.bbox,
+                            "text": "2041年12月7日",
+                        },
+                    },
+                ],
+            ),
+            422,
+        )
+        assert formal(case) == before
+        assert review_items(case) == items
+        assert case.get("calibration-logs") == logs
+
+
+@pytest.mark.parametrize(
+    "phase, marker",
+    [
+        ("confirm", "作废"),
+        ("correction", "待确认"),
+        ("reread", "作废"),
+    ],
+)
+@pytest.mark.parametrize("right_neighbor", [False, True])
+def test_ac07_wrapped_deadline_respects_the_original_date_status(
+    request: pytest.FixtureRequest, phase: str, marker: str, right_neighbor: bool
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    status = SourceLine(
+        page_no=2,
+        text=f"交付截止日期：{marker}",
+        bbox=(0.84, 0.118, 0.98, 0.136) if right_neighbor else (0.432, 0.118, 0.62, 0.136),
+        confidence=0.999,
+    )
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    amount = source_lines("预付款比例：20%", top=0.6)
+    if phase == "reread":
+        misread = clause[0].model_copy(update={"text": DEADLINE.replace("7日前", "9日前")})
+        initial_lines = [misread, *clause[1:], *amount]
+    else:
+        initial_lines = [*clause, status, *amount]
+    case, provider = wrapped_review_case(initial, initial_lines)
+    before = formal(case)
+    items = review_items(case)
+    item = items["completion_deadline"]
+    logs = case.get("calibration-logs")
+    assert item["status"] == "READY"
+    correction = {"item_id": item["id"], "revision": item["revision"], "action": "CONFIRM"}
+    if phase != "confirm":
+        correction.update(
+            action="CORRECT",
+            value="2041-12-07",
+            source={"page_no": 2, "bbox": [0.24, 0.118, 0.43, 0.14], "text": "2041年12月7日"},
+        )
+    provider.lines = [*clause, status, *amount]
+    provider.calls.clear()
+
+    response = decide(
+        case,
+        [
+            {"item_id": items["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+            correction,
+        ],
+    )
+
+    assert_status(response, 422)
+    assert "待核实或已作废" in response.json()["detail"]
+    assert provider.calls == ([(2, "LOCAL_CPU")] if phase == "reread" else [])
+    assert formal(case) == before
+    assert review_items(case) == items
+    assert case.get("calibration-logs") == logs
+    if phase == "confirm":
+        assert_status(
+            decide(
+                case,
+                [{"item_id": item["id"], "revision": item["revision"], "action": "KEEP_PENDING"}],
+            ),
+            204,
+        )
+        assert review_items(case)["completion_deadline"]["status"] == "PENDING"
+        assert "completion_deadline" not in formal(case)
+
+
+def test_ac07_conflicting_deadlines_can_be_resolved_at_an_independent_original_line(
+    request: pytest.FixtureRequest,
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    independent = source_lines("2041年12月10日前供货完毕。", top=0.54)[0]
+    case, provider = wrapped_review_case(initial, [*clause, independent])
+    item = review_items(case)["completion_deadline"]
+    assert item["status"] == "PENDING"
+    assert "completion_deadline" not in formal(case)
+    provider.calls.clear()
+
+    assert_status(
+        decide(
+            case,
+            [
+                {
+                    "item_id": item["id"],
+                    "revision": item["revision"],
+                    "action": "CORRECT",
+                    "value": "2041-12-10",
+                    "source": {
+                        "page_no": independent.page_no,
+                        "bbox": independent.bbox,
+                        "text": independent.text,
+                    },
+                }
+            ],
+        ),
+        204,
+    )
+    actual = formal(case)["completion_deadline"]
+    assert actual["value"] == "2041-12-10"
+    assert [line["text"] for line in actual["evidence"]] == [independent.text]
+    assert any(
+        line["text"] == independent.text and not line["manual"] for line in actual["context"]
+    )
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize(
+    "original_goods,other_goods",
+    [("过滤装置", "抽气装置"), ("AB 12过滤装置", "A B12过滤装置")],
+    ids=["different-goods", "different-model-segments"],
+)
+def test_ac07_wrapped_deadline_reread_cannot_replace_the_goods_in_the_same_box(
+    request: pytest.FixtureRequest, original_goods: str, other_goods: str
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    amount = source_lines("预付款比例：20%", top=0.6)
+    case, provider = wrapped_review_case(
+        initial,
+        [
+            *source_lines(
+                DEADLINE.replace("7日前", "9日前").replace("过滤装置", original_goods),
+                RATE.replace("过滤装置", original_goods),
+                LOCATION,
+                REQUIREMENT,
+            ),
+            *amount,
+        ],
+    )
+    items = review_items(case)
+    item = items["completion_deadline"]
+    before = formal(case)
+    logs = case.get("calibration-logs")
+    provider.lines = [
+        *source_lines(
+            DEADLINE.replace("过滤装置", other_goods),
+            RATE.replace("过滤装置", other_goods),
+            LOCATION,
+            REQUIREMENT,
+        ),
+        *amount,
+    ]
+    provider.calls.clear()
+    assert_status(
+        decide(
+            case,
+            [
+                {"item_id": items["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+                {
+                    "item_id": item["id"],
+                    "revision": item["revision"],
+                    "action": "CORRECT",
+                    "value": "2041-12-07",
+                    "source": {
+                        "page_no": 2,
+                        "bbox": [0.24, 0.118, 0.43, 0.14],
+                        "text": "2041年12月7日",
+                    },
+                },
+            ],
+        ),
+        422,
+    )
+    assert provider.calls == [(2, "LOCAL_CPU")]
+    assert formal(case) == before
+    assert case.get("calibration-logs") == logs
 
 
 @pytest.mark.parametrize("engine", ["ELECTRONIC", "LOCAL_CPU"])
