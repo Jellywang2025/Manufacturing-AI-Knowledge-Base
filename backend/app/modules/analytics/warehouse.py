@@ -244,7 +244,7 @@ class AnalyticsWarehouse:
             for binding in self.draft.bindings
             if binding.object == object_code
             and binding.kind == "detail"
-            and self.usable(binding, {key})
+            and self.usable(binding, set(fields) | {key})
             and self.joins(binding, key, object_code)
         ]
         return self.rows(object_code, fields, selectors=selectors)

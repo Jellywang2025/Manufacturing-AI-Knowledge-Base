@@ -34,6 +34,26 @@ def membership(name: str, values: Sequence[str | int], *, trim: bool = False) ->
     return exp.In(this=source, expressions=[exp.convert(value) for value in values])
 
 
+def row_fingerprint(fields: tuple[str, ...]) -> exp.Expr:
+    values = []
+    for name in sorted(fields):
+        field = column(name)
+        pair = exp.Anonymous(this="list_value", expressions=[exp.convert(name), field.copy()])
+        values.append(
+            exp.Case(
+                ifs=[
+                    exp.If(
+                        this=exp.Not(this=exp.Is(this=field, expression=exp.Null())),
+                        true=exp.Anonymous(this="to_json", expressions=[pair]),
+                    )
+                ]
+            )
+        )
+    # 后续批次可能扩列。旧行在新列上的空值不改变已有行身份。
+    fingerprint = exp.Anonymous(this="concat_ws", expressions=[exp.convert(","), *values])
+    return exp.Anonymous(this="sha256", expressions=[fingerprint])
+
+
 def checked_select(sql: str, access: QueryAccess, context: PermissionContext) -> str:
     """仅接受单表明示投影，批次、业务关系和组织过滤全部由服务端注入。"""
     if context.selected_workspace() != access.workspace_id:
@@ -97,22 +117,7 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
             raise ValueError("身份查询必须保留批次与原单号")
         # 物理列恰好名为 rowid 时，在数据库内构造同一快照的行校验值。
         witness = (
-            exp.Anonymous(
-                this="sha256",
-                expressions=[
-                    exp.Anonymous(
-                        this="to_json",
-                        expressions=[
-                            exp.Anonymous(
-                                this="list_value",
-                                expressions=[column(name) for name in access.identity_witness],
-                            )
-                        ],
-                    )
-                ],
-            )
-            if access.identity_witness
-            else column("rowid")
+            row_fingerprint(access.identity_witness) if access.identity_witness else column("rowid")
         )
         query.set("expressions", [*fields[:2], witness, *fields[2:]])
         query = query.order_by(*fields)
