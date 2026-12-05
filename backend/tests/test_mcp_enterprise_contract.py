@@ -1,0 +1,1058 @@
+"""#22 AC-05。以下测试从正式工作台接口与 MCP 客户端验证企业消费面。"""
+
+import asyncio
+import json
+import os
+import socket
+import sys
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from time import monotonic, sleep
+
+import anyio
+import httpx
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+from knowledge_qa_support import ask, recognized, upload_original
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.sse import sse_client
+from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
+from mcp.types import CallToolResult
+from test_contract_link_transfer_contract import contract_records, linked_document
+from test_fde_checklist_contract import (
+    ARCHIVE,
+    CHECKLISTS,
+    FILENAME,
+    create_item,
+    create_note,
+    item_payload,
+    upload_attachment,
+)
+from test_knowledge_library_contract import Member, create_space, document_url
+from test_knowledge_qa_contract import handover_pdf
+
+from tests.test_analytics_overview_contract import (
+    BUSINESS_TZ,
+    OVERVIEW,
+    VIEW,
+    Account,
+    account,
+    orders,
+    read,
+    read_list,
+    receivables,
+)
+from tests.test_data_gap_contract import GAPS, RECEIPT, gap_payload
+from tests.test_metric_ruling_contract import RULING_PERMISSIONS, RULINGS, SHIP, SIGN
+from tests.test_ontology_mapping_contract import Rows, activate, land_sheet, validate
+from tests.test_system_contract import (
+    API,
+    AUDIT_LOGS,
+    MCP_TOKENS,
+    JsonObject,
+    ObjectId,
+    OpenClient,
+    admin_token,
+    assert_no_plaintext,
+    assert_status,
+    create_department,
+    create_role,
+    create_workspace,
+    headers,
+    mcp_token_payload,
+    persisted_rows,
+    role_payload,
+    serialized,
+)
+
+# 拟定 S3 HTTP 路径及发布字段 published、confirm_warnings；Web 页面 /services/mcp 已冻结。
+READINESS = f"{API}/services/mcp/readiness"
+PUBLICATION = f"{API}/services/mcp/publication"
+SSE = "/mcp/enterprise/sse"
+# 拟定 stdio 启动入口与单进程令牌变量，启动参数不传明文令牌。
+STDIO_MODULE = "app.modules.mcp_server.transport"
+STDIO_TOKEN_VARIABLE = "MAKB_MCP_TOKEN"
+# 拟定 MCP 工具名，arguments、rows、metrics、citations 及 warning/limitation 等字段见各断言。
+ORDERS, RECEIVABLES, METRICS = "query_orders", "query_receivables", "query_metrics"
+ANALYZE, SEARCH = "analyze_otc", "search_documents"
+READ_TOOLS = {ORDERS, RECEIVABLES, METRICS, ANALYZE, SEARCH}
+WRITE_TOOL, GOVERNANCE_TOOL = "supplement_settlement", "fde_checklist_update"
+# 拟定 S2 场景 HTTP 路径及输入 scene、business_date，与 #21 的公开契约一致。
+PLAYBOOK = f"{API}/analysis/otc/runs"
+RESTRICTED = "另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款"
+ARCHIVE_MARKER = "AC05-PRIVATE-FDE-ARCHIVE"
+CUSTOMER = "脱敏客户甲"
+ORD = "AC05-ORD-"
+CON = "AC05-HT-"
+BACKEND = Path(__file__).resolve().parents[1]
+TRANSPORT_TIMEOUT = 8
+
+
+@dataclass(frozen=True)
+class Case:
+    client: TestClient
+    admin: dict[str, str] = field(repr=False)
+    other_admin: dict[str, str] = field(repr=False)
+    users: dict[str, Account] = field(repr=False)
+    owners: list[tuple[ObjectId, ObjectId]]
+    sales: ObjectId
+    other_workspace: ObjectId
+
+    @property
+    def workspace(self) -> int:
+        return int(self.admin["X-Workspace-Id"])
+
+    def day(self, offset: int) -> str:
+        return (datetime.now(BUSINESS_TZ).date() + timedelta(days=offset)).isoformat()
+
+
+@pytest.fixture
+def case(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    local_model: list[str],
+) -> Iterator[Case]:
+    with open_client() as client:
+        token = admin_token(client, isolated_env)
+        workspace = create_workspace(client, token, "mcp-ac05-a", "脱敏泵厂甲")["id"]
+        other = create_workspace(client, token, "mcp-ac05-b", "脱敏泵厂乙")["id"]
+        admin, other_admin = headers(token, workspace), headers(token, other)
+        sales = create_department(client, admin, "销售中心")["id"]
+        child = create_department(client, admin, "泵件销售组", sales)["id"]
+        finance = create_department(client, admin, "财务部")["id"]
+        planning = create_department(client, admin, "计划部")["id"]
+        registered = {row["code"] for row in read_list(client, admin, f"{API}/system/permissions")}
+        playbook_permissions = {"analytics:playbook:read", "analytics:metric:receivables"}
+        reader_permissions = [VIEW, "knowledge:read", "ontology:mapping:read"] + sorted(
+            playbook_permissions & registered
+        )
+        role_ids = {}
+        for scope in ("ALL", "CUSTOM_DEPT", "DEPT_AND_CHILD", "DEPT_ONLY", "SELF_ONLY"):
+            permissions = reader_permissions + (
+                sorted(RULING_PERMISSIONS | {"analytics:settlement:supplement"})
+                if scope == "ALL"
+                else []
+            )
+            role_ids[scope] = create_role(
+                client,
+                admin,
+                role_payload(
+                    scope,
+                    permissions=permissions,
+                    custom_dept_ids=[finance] if scope == "CUSTOM_DEPT" else [],
+                ),
+            )["id"]
+        users = {
+            scope: account(client, admin, f"ac05_{scope.lower()}", dept, [role_ids[scope]])
+            for scope, dept in {
+                "ALL": sales,
+                "DEPT_ONLY": sales,
+                "DEPT_AND_CHILD": sales,
+                "CUSTOM_DEPT": planning,
+                "SELF_ONLY": planning,
+            }.items()
+        }
+        users["UNION"] = account(
+            client,
+            admin,
+            "ac05_union",
+            child,
+            [role_ids["DEPT_ONLY"], role_ids["SELF_ONLY"]],
+        )
+        owners = [
+            (users["DEPT_ONLY"].id, sales),
+            (users["DEPT_AND_CHILD"].id, child),
+            (users["SELF_ONLY"].id, finance),
+            (users["UNION"].id, planning),
+        ]
+        yield Case(client, admin, other_admin, users, owners, sales, other)
+
+
+@dataclass(frozen=True)
+class Landed:
+    draft: JsonObject
+    mapping_id: ObjectId
+    card_id: ObjectId
+    order_columns: list[str]
+    order_rows: Rows
+
+
+def land_warehouse(case: Case, *, local_gap: bool = False) -> Landed:
+    day = case.day
+    indexed = list(enumerate(case.owners, start=1))
+    order_rows: Rows = [
+        (f"{ORD}{i}", f"{CON}{i}", "P-01", 10 + i, 100 + i, day(2), *owner) for i, owner in indexed
+    ]
+    tables: dict[str, tuple[str, Rows]] = {
+        "customers": ("customer_no customer_name", [("C-AC05", CUSTOMER)]),
+        "contracts": (
+            (
+                "contract_no customer_no contract_type signed_date contract_amount payment_node "
+                "payment_trigger_date payment_due_date receivable_amount prepayment_amount 经办人 归属班组"
+            ),
+            [
+                (
+                    f"{CON}{i}",
+                    "C-AC05",
+                    "direct",
+                    day(-10),
+                    100 + i,
+                    "交付后付款",
+                    day(-6),
+                    day(-2),
+                    100 + i,
+                    0,
+                    *owner,
+                )
+                for i, owner in indexed
+            ],
+        ),
+        "sales_orders": (
+            "sales_order_no contract_no product_code order_quantity order_amount promised_date 经办人 归属班组",
+            order_rows,
+        ),
+        "work_orders": (
+            "work_order_no production_mode sales_order_no product_code completed_quantity completed_date",
+            [
+                (f"AC05-WO-{i}", "make_to_order", f"{ORD}{i}", "P-01", 10 + i, day(-8))
+                for i, _ in indexed
+            ],
+        ),
+        "shipments": (
+            "shipment_no sales_order_no shipped_quantity shipped_date customer_signed_at signed_quantity",
+            [
+                (
+                    f"AC05-SH-{i}",
+                    f"{ORD}{i}",
+                    5 + i,
+                    day(-7),
+                    None if local_gap and i == 1 else day(-6),
+                    None if local_gap and i == 1 else 5 + i,
+                )
+                for i, _ in indexed
+            ],
+        ),
+        "invoices": (
+            "invoice_no contract_no sales_order_no invoice_date invoice_amount",
+            [(f"AC05-INV-{i}", f"{CON}{i}", f"{ORD}{i}", day(-5), 100 + i) for i, _ in indexed],
+        ),
+        "payments": (
+            "payment_no invoice_no contract_no payment_date payment_amount",
+            [(f"AC05-PAY-{i}", f"AC05-INV-{i}", f"{CON}{i}", day(-4), 20) for i, _ in indexed],
+        ),
+    }
+    field_names = {"经办人": "owner_user_id", "归属班组": "department_id"}
+    bindings, batches = [], {}
+    for obj, (headings, rows) in tables.items():
+        name, cols = f"mcp_{obj}", headings.split()
+        batches[obj] = land_sheet(case.client, case.admin, name, cols, rows)
+        bindings.append(
+            {
+                "object": obj,
+                "kind": "main",
+                "source": {"table_name": f"raw_{name}"},
+                "fields": {field_names.get(column, column): column for column in cols},
+            }
+        )
+    draft = {
+        "enabled_paths": ["direct", "make_to_order"],
+        "bindings": bindings,
+        "joins": [
+            {
+                "from_table": f"raw_mcp_{source}",
+                "from_column": key,
+                "to_table": f"raw_mcp_{target}",
+                "to_column": key,
+            }
+            for source, key, target in (
+                ("sales_orders", "contract_no", "contracts"),
+                ("work_orders", "sales_order_no", "sales_orders"),
+                ("shipments", "sales_order_no", "sales_orders"),
+                ("invoices", "contract_no", "contracts"),
+                ("payments", "contract_no", "contracts"),
+            )
+        ],
+    }
+    preview = validate(case.client, case.admin, draft)
+    assert preview["valid"], f"AC-05 夹具映射校验失败 {preview['issues']}"
+    mapping = activate(case.client, case.admin, draft)
+    owner = case.users["ALL"]
+    card = case.client.post(
+        RULINGS,
+        headers=owner.auth,
+        json={
+            "name": "本厂交付数量",
+            "metric_code": "delivered_quantity",
+            "owner_user_id": owner.id,
+            "mapping_version_id": mapping["id"],
+            "batch_id": batches["shipments"],
+            "positions": [
+                {"department_id": case.sales, "method": SHIP},
+                {"department_id": case.owners[2][1], "method": SIGN},
+            ],
+        },
+    )
+    assert_status(card, 201)
+    return Landed(
+        draft, mapping["id"], card.json()["id"], tables["sales_orders"][0].split(), order_rows
+    )
+
+
+def confirm_ruling(case: Case, landed: Landed) -> ObjectId:
+    path = f"{RULINGS}/{landed.card_id}"
+    actor = case.users["ALL"].auth
+    confirmed = case.client.post(
+        f"{path}/versions",
+        headers=actor,
+        json={
+            "method": SHIP,
+            "effective_on": case.day(-1),
+        },
+    )
+    assert_status(confirmed, 201)
+    version = confirmed.json()["id"]
+    snapshot = case.client.post(
+        f"{path}/snapshots", headers=actor, json={"business_date": case.day(0)}
+    )
+    assert_status(snapshot, 200, 201)
+    assert snapshot.json()["version_id"] == version
+    assert Decimal(snapshot.json()["value"]) == 30
+    return version
+
+
+def issue(case: Case, scope: str) -> tuple[ObjectId, str]:
+    issued = case.client.post(
+        MCP_TOKENS, headers=case.admin, json=mcp_token_payload(case.users[scope].id)
+    )
+    assert_status(issued, 201)
+    return issued.json()["id"], issued.json()["plain_token"]
+
+
+def web_overview(case: Case, scope: str) -> JsonObject:
+    return read(case.client, case.users[scope].auth, OVERVIEW)
+
+
+def readiness(case: Case) -> JsonObject:
+    return read(case.client, case.admin, READINESS)
+
+
+def publish(
+    case: Case, *, confirm: bool = False, actor: dict[str, str] | None = None
+) -> httpx.Response:
+    return case.client.put(
+        PUBLICATION,
+        headers=actor or case.admin,
+        json={
+            "published": True,
+            "confirm_warnings": confirm,
+        },
+    )
+
+
+def ready_green(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    assert readiness(case)["status"] == "green"  # 拟定 status 及 green/yellow/red 序列化值。
+    assert_status(publish(case), 200, 204)
+    assert readiness(case)["published"] is True
+
+
+def register_gap(case: Case) -> JsonObject:
+    payload = gap_payload(RECEIPT) | {
+        "title": "AC05-SH-1 缺签收日期",
+        "affected_scope": "AC05-SH-1 对应订单的客户签收",
+        "degradation_strategy": "仅依据可查签收记录统计，不把出库当作签收。",
+    }
+    result = case.client.post(GAPS, headers=case.admin, json=payload)
+    assert_status(result, 200, 201)
+    return result.json()
+
+
+@contextmanager
+def serve_http() -> Iterator[str]:
+    # 先走完上传和识别，再开真实回环 TCP，避免两个识别队列竞争夹具的 SQLite 写入。
+    from app.main import create_app
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="warning", access_log=False))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + TRANSPORT_TIMEOUT
+            while not server.started and thread.is_alive() and monotonic() < deadline:
+                sleep(0.02)
+            assert server.started, "正式应用未在回环端口启动"
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            thread.join(TRANSPORT_TIMEOUT)
+
+
+@asynccontextmanager
+async def mcp_session(transport: str, origin: str, token: str) -> AsyncIterator[ClientSession]:
+    with anyio.fail_after(30):
+        if transport == "http-sse":
+            async with (
+                sse_client(origin + SSE, headers=headers(token), sse_read_timeout=8) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                yield session
+        else:
+            # 启动产品入口。传递测试夹具的所有配置，同时沿用平台启动子进程所需环境。
+            environment = {
+                key: value
+                for key, value in os.environ.items()
+                if key
+                in {
+                    "DATABASE_URL",
+                    "STORAGE_BACKEND",
+                    "STORAGE_LOCAL_ROOT",
+                    "DUCKDB_DATA_DIR",
+                    "APP_SECRET_ENCRYPTION_KEY",
+                    "LLM_MOCK_MODE",
+                    "DEFAULT_LLM_BASE_URL",
+                    "DEFAULT_LLM_API_KEY",
+                    "DEFAULT_LLM_MODEL",
+                    "BOOTSTRAP_FDE_ADMIN_USERNAME",
+                    "BOOTSTRAP_FDE_ADMIN_PASSWORD",
+                }
+            }
+            environment[STDIO_TOKEN_VARIABLE] = token
+            arguments = StdioServerParameters(
+                command=sys.executable, args=["-m", STDIO_MODULE], cwd=BACKEND, env=environment
+            )
+            async with stdio_client(arguments) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                yield session
+
+
+def result_data(result: CallToolResult) -> JsonObject:
+    assert not result.isError, "已获授权的只读调用未返回业务结果"
+    if result.structuredContent is not None:
+        return result.structuredContent
+    for item in result.content:
+        if item.type == "text":
+            data = json.loads(item.text)
+            assert isinstance(data, dict)
+            return data
+    pytest.fail("只读工具应返回结构化内容或等价的 JSON 文本", pytrace=False)
+
+
+async def assert_tool_denied(session: ClientSession, tool: str, arguments: JsonObject) -> None:
+    try:
+        result = await session.call_tool(tool, arguments)
+    except McpError:
+        return
+    assert result.isError, f"企业消费面必须拒绝 {tool}"
+
+
+def test_ac05_existing_workspace_mapping_web_context_and_token_prerequisites(
+    case: Case,
+    tmp_path: Path,
+) -> None:
+    landed = land_warehouse(case)
+    version = confirm_ruling(case, landed)
+    self_scope = case.users["SELF_ONLY"]
+    token_id, token = issue(case, "SELF_ONLY")
+    web = read(case.client, self_scope.auth, f"{API}/auth/me")
+    external = read(case.client, headers(token), f"{API}/auth/me")
+    assert external == web
+    assert web["workspace_id"] == case.workspace and web["data_scope"] == "SELF_ONLY"
+    overview = web_overview(case, "ALL")
+    assert (overview["mapping_version_id"], overview["ruling_version_id"]) == (
+        landed.mapping_id,
+        version,
+    )
+    assert len(orders(overview)) == len(receivables(overview)) == 4
+    assert_status(case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204)
+    assert_status(case.client.get(f"{API}/auth/me", headers=headers(token)), 401)
+    stored = persisted_rows(tmp_path, "sys_audit_log")
+    assert any(row["action"] == "mcp.revoke" and row["resource_id"] == token_id for row in stored)
+    assert_no_plaintext(serialized(stored), token)
+
+
+@pytest.mark.parametrize(
+    "obstacle", ["missing_mapping", "unconfirmed_ruling", "broken_primary_keys"]
+)
+def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) -> None:
+    if obstacle != "missing_mapping":
+        landed = land_warehouse(case)
+        if obstacle == "broken_primary_keys":
+            confirm_ruling(case, landed)
+            # 每条原单追加同号不同数量的主单；表级绑定读到的问题由正式映射校验确认。
+            duplicate_orders = [(*row[:4], 50, *row[5:]) for row in landed.order_rows]
+            land_sheet(
+                case.client, case.admin, "mcp_sales_orders", landed.order_columns, duplicate_orders
+            )
+            assert not validate(case.client, case.admin, landed.draft)["valid"]
+        else:
+            assert (
+                read_list(
+                    case.client, case.users["ALL"].auth, f"{RULINGS}/{landed.card_id}/versions"
+                )
+                == []
+            )
+    state = readiness(case)
+    # 拟定 blockers[] 和 code，分别表达实际检查到的三类业务阻断。
+    assert state["status"] == "red" and not state["published"]
+    assert obstacle in {reason["code"] for reason in state["blockers"]}
+    assert_status(publish(case, confirm=True), 409, 422)
+    assert readiness(case)["published"] is False
+
+
+def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None:
+    ready_green(case)
+    assert readiness(case)["blockers"] == []
+    other = read(case.client, case.other_admin, READINESS)
+    assert other["status"] == "red" and not other["published"]
+
+
+def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    register_gap(case)
+    state = readiness(case)
+    assert state["status"] == "yellow" and not state["published"]
+    assert "AC05-SH-1" in serialized(state["warnings"])
+    assert_status(publish(case), 409, 422)
+    assert_status(publish(case, confirm=True, actor=case.users["ALL"].auth), 403)
+    assert readiness(case)["published"] is False
+    assert_status(publish(case, confirm=True), 200, 204)
+    assert readiness(case)["published"] is True
+
+
+VISIBLE_ROWS = {
+    "ALL": {1, 2, 3, 4},
+    "DEPT_AND_CHILD": {1, 2},
+    "DEPT_ONLY": {1},
+    "CUSTOM_DEPT": {3},
+    "SELF_ONLY": {3},
+    "UNION": {2, 4},
+}
+
+
+def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    for scope, expected in VISIBLE_ROWS.items():
+        overview = web_overview(case, scope)
+        assert set(orders(overview)) == {f"{ORD}{i}" for i in expected}
+        assert set(receivables(overview)) == {f"{CON}{i}" for i in expected}
+
+
+@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(
+    case: Case,
+    tmp_path: Path,
+    transport: str,
+) -> None:
+    ready_green(case)
+    token_id, token = issue(case, "ALL")
+    web_before = web_overview(case, "ALL")
+
+    async def probe(origin: str) -> None:
+        async with mcp_session(transport, origin, token) as session:
+            listed = await session.list_tools()
+            assert {tool.name for tool in listed.tools} == READ_TOOLS
+            before = result_data(await session.call_tool(ORDERS, {}))
+            assert {row["sales_order_no"] for row in before["rows"]} == set(orders(web_before))
+            await assert_tool_denied(session, GOVERNANCE_TOOL, {})
+            await assert_tool_denied(
+                session,
+                WRITE_TOOL,
+                {
+                    "record_id": receivables(web_before)[f"{CON}1"]["id"],
+                    "due_date": case.day(9),
+                    "explanation": "验收拒绝测试",
+                },
+            )
+            assert_status(
+                case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
+            )
+            try:
+                await assert_tool_denied(session, ORDERS, {})
+            except (anyio.EndOfStream, httpx.HTTPStatusError):
+                # 协议端也可以关闭被吊销的连接，新的连接仍须拒绝。
+                pass
+        try:
+            async with mcp_session(transport, origin, token) as new_session:
+                await assert_tool_denied(new_session, ORDERS, {})
+        except (McpError, anyio.EndOfStream, httpx.HTTPStatusError):
+            # 新连接也可在建立协议上下文前被拒绝。
+            pass
+        except ExceptionGroup as errors:
+            network_rejections, unexpected = errors.split(
+                (McpError, anyio.EndOfStream, httpx.HTTPStatusError)
+            )
+            if unexpected is not None or network_rejections is None:
+                raise
+
+    if transport == "http-sse":
+        with serve_http() as http_origin:
+            asyncio.run(probe(http_origin))
+    else:
+        asyncio.run(probe(""))
+    web_after = web_overview(case, "ALL")
+    assert receivables(web_after) == receivables(web_before)
+    audit = read_list(case.client, case.admin, AUDIT_LOGS)
+    persisted = persisted_rows(tmp_path, "sys_audit_log")
+    # 拟定动作码 mcp.call.*，须可辨认工具和结果；mcp.authenticate 不抵充工具留痕。
+    expected = {
+        f"mcp.call.{ORDERS}.allowed",
+        f"mcp.call.{GOVERNANCE_TOOL}.denied",
+        f"mcp.call.{WRITE_TOOL}.denied",
+        f"mcp.call.{ORDERS}.denied",
+    }
+    assert expected <= {row["action"] for row in audit if row["mcp_token_id"] == token_id}
+    assert expected <= {
+        row["action"]
+        for row in persisted
+        if row["mcp_token_id"] == token_id and row["workspace_id"] == case.workspace
+    }
+    assert_no_plaintext(serialized(audit) + serialized(persisted), token)
+
+
+def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
+    case: Case,
+) -> None:
+    ready_green(case)
+
+    async def compare() -> None:
+        for scope, expected in VISIBLE_ROWS.items():
+            web = web_overview(case, scope)
+            _, token = issue(case, scope)
+            async with mcp_session("http-sse", http_origin, token) as session:
+                order_body = result_data(await session.call_tool(ORDERS, {}))
+                cash_body = result_data(await session.call_tool(RECEIVABLES, {}))
+                metrics = result_data(await session.call_tool(METRICS, {}))
+                assert {
+                    row["sales_order_no"]: Decimal(row["order_quantity"])
+                    for row in order_body["rows"]
+                } == {key: Decimal(row["order_quantity"]) for key, row in orders(web).items()}
+                assert {
+                    row["contract_no"]: Decimal(row["outstanding_amount"])
+                    for row in cash_body["rows"]
+                } == {
+                    key: Decimal(row["outstanding_amount"]) for key, row in receivables(web).items()
+                }
+                assert metrics["ruling_version_id"] == web["ruling_version_id"]
+                delivered = next(
+                    row for row in metrics["metrics"] if row["code"] == "delivered_quantity"
+                )
+                assert Decimal(delivered["value"]) == sum(5 + i for i in expected)
+
+    with serve_http() as http_origin:
+        _, bound = issue(case, "SELF_ONLY")
+        for auth, expected in (
+            ({}, (401, 403)),
+            (case.users["ALL"].auth, (401, 403)),
+            (headers(bound, case.other_workspace), (403,)),
+        ):
+            with httpx.stream("GET", http_origin + SSE, headers=auth, timeout=5) as response:
+                assert_status(response, *expected)
+        asyncio.run(compare())
+
+
+@pytest.fixture
+def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """仅替换外部模型 HTTP 响应。识别、索引、排序、权限与引用保留实际应用逻辑。"""
+    submitted: list[str] = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            submitted.append(serialized(request))
+            if self.path == "/v1/embeddings":
+                texts = request["input"]
+                reply = {
+                    "data": [
+                        {"index": index, "embedding": [1.0, 0.0]} for index, _ in enumerate(texts)
+                    ]
+                }
+            elif self.path == "/v1/chat/completions":
+                reply = {"choices": [{"message": {"content": "请按本次可查依据核对业务。"}}]}
+            else:
+                self.send_error(404)
+                return
+            body = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as model:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"http://127.0.0.1:{model.server_port}/v1")
+        monkeypatch.setenv("DEFAULT_LLM_API_KEY", "")
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield submitted
+        finally:
+            model.shutdown()
+            thread.join()
+
+
+@dataclass(frozen=True)
+class Documents:
+    space: ObjectId
+    visible: dict[str, set[ObjectId]]
+    company_id: ObjectId
+    secret_id: ObjectId
+    forbidden_filenames: dict[str, set[str]]
+
+
+def create_documents(case: Case) -> Documents:
+    all_user, worker = case.users["ALL"], case.users["SELF_ONLY"]
+    members = [Member(user.id, user.username, user.auth) for user in (all_user, worker)]
+    space = create_space(case.client, case.admin, "AC05 合同资料", members)
+    admin_id = read(case.client, case.admin, f"{API}/auth/me")["user_id"]
+    admin_grant = {"user_id": admin_id, "access": "READ"}
+    parent = {"dept_id": case.sales, "include_children": True}
+    worker_read = {"user_id": worker.id, "access": "READ"}
+
+    def put(
+        filename: str,
+        marker: str,
+        scope: str,
+        *,
+        departments: list[JsonObject] | None = None,
+        grants: list[JsonObject] | None = None,
+        **metadata: object,
+    ) -> ObjectId:
+        original = handover_pdf(marker)
+        if marker == "QZSECRT":
+            original = original.replace(b"Confidential handover", b"Quoted 9375147 amount")
+        doc = upload_original(
+            case.client,
+            case.admin,
+            space,
+            filename,
+            original,
+            scope_type=scope,
+            department_grants=departments or [],
+            user_grants=[admin_grant, *(grants or [])],
+            **metadata,
+        )
+        recognized_text = serialized(recognized(case.client, case.admin, doc))
+        if marker not in recognized_text:
+            pytest.fail(f"电子原件未读回合成标记 {marker}", pytrace=False)
+        if marker == "QZSECRT":
+            assert "9375147" in recognized_text
+        return doc
+
+    company = put("公司交接甲.pdf", "ACODOCA", "COMPANY")
+    dept = put("销售中心附件.pdf", "ACODOCB", "COMBINED", departments=[parent])
+    personal = put("员工本人附件.pdf", "ACODOCC", "USER", grants=[worker_read])
+    discover = put(
+        "仅可见文件名.pdf",
+        "ACODOCD",
+        "COMPANY",
+        grants=[{"user_id": worker.id, "access": "DISCOVER"}],
+    )
+    denied = put(
+        "企业范围个人拒绝.pdf",
+        "ACODOCE",
+        "COMPANY",
+        grants=[{"user_id": worker.id, "access": "DENY"}],
+    )
+    unknown = put("生效状态未知附件.pdf", "ACODOCF", "COMPANY", status="UNKNOWN")
+    secret = put(
+        "合同核价保密页.pdf", "QZSECRT", "USER", grants=[{"user_id": all_user.id, "access": "READ"}]
+    )
+    dept_only = upload_original(
+        case.client,
+        case.admin,
+        space,
+        "本部门附件.pdf",
+        handover_pdf("ACODOCG"),
+        scope_type="DEPT",
+        department_grants=[parent],
+    )
+    assert "ACODOCG" in serialized(recognized(case.client, all_user.auth, dept_only))
+    unset = upload_original(
+        case.client,
+        case.admin,
+        space,
+        "未开放附件.pdf",
+        handover_pdf("ACODOCH"),
+        scope_type="UNSET",
+    )
+    assert_status(case.client.get(document_url(unset), headers=all_user.auth), 403, 404)
+
+    # DEPT 与 COMBINED 都走正式 ACL。改成部门范围后验证当前读权限立即更新，再恢复组合范围。
+    acl = document_url(dept, "acl")
+    assert_status(
+        case.client.put(
+            acl,
+            headers=case.admin,
+            json={
+                "scope_type": "DEPT",
+                "department_grants": [parent],
+                "user_grants": [],
+            },
+        ),
+        204,
+    )
+    assert_status(case.client.get(document_url(dept), headers=all_user.auth), 200)
+    assert_status(case.client.get(document_url(dept), headers=worker.auth), 403, 404)
+    assert_status(
+        case.client.put(
+            acl,
+            headers=case.admin,
+            json={
+                "scope_type": "COMBINED",
+                "department_grants": [parent],
+                "user_grants": [admin_grant],
+            },
+        ),
+        204,
+    )
+    assert_status(case.client.get(document_url(discover), headers=worker.auth), 200)
+    assert_status(case.client.get(document_url(discover, "preview"), headers=worker.auth), 403, 404)
+    assert_status(case.client.get(document_url(denied), headers=worker.auth), 403, 404)
+    assert_status(case.client.get(document_url(unknown, "recognition"), headers=worker.auth), 200)
+    (contract,) = contract_records(case.client, case.admin, f"{CON}3")
+    for doc in (company, secret):
+        linked = case.client.put(
+            document_url(doc, "contract-link"),
+            headers=case.admin,
+            json={"record_id": contract["id"]},
+        )
+        assert_status(linked, 200)
+    assert linked_document(case.client, all_user.auth, secret)["record_id"] == contract["id"]
+    assert_status(
+        case.client.get(document_url(secret, "contract-link"), headers=worker.auth), 403, 404
+    )
+
+    checklist = read(case.client, case.admin, CHECKLISTS)
+    stage = checklist["summary"]["stages"][0]["stage_code"]
+    item = create_item(case.client, case.admin, item_payload(stage))
+    create_note(case.client, case.admin, item["id"], content=ARCHIVE_MARKER)
+    upload_attachment(case.client, case.admin, item["id"])
+    fde = serialized(read(case.client, case.admin, ARCHIVE))
+    assert ARCHIVE_MARKER in fde and FILENAME in fde
+    assert_status(case.client.get(ARCHIVE, headers=worker.auth), 403)
+    return Documents(
+        space,
+        {
+            "ALL": {company, dept, dept_only, discover, denied, secret},
+            "SELF_ONLY": {company, personal},
+        },
+        company,
+        secret,
+        {
+            "ALL": {"员工本人附件.pdf", "生效状态未知附件.pdf", "未开放附件.pdf"},
+            "SELF_ONLY": {
+                "销售中心附件.pdf",
+                "本部门附件.pdf",
+                "仅可见文件名.pdf",
+                "企业范围个人拒绝.pdf",
+                "生效状态未知附件.pdf",
+                "未开放附件.pdf",
+                "合同核价保密页.pdf",
+                "QZSECRT",
+                "9375147",
+            },
+        },
+    )
+
+
+type Anchor = tuple[ObjectId, int, tuple[float, ...]]
+
+
+def anchor_locations(data: JsonObject) -> set[Anchor]:
+    # 拟定 MCP citations，锚点语义沿用现有知识问答的 document_id、page_no、bbox。
+    return {
+        (item["document_id"], item["page_no"], tuple(item["bbox"])) for item in data["citations"]
+    }
+
+
+def web_document_locations(case: Case, documents: Documents) -> dict[str, set[Anchor]]:
+    locations = {}
+    for scope, expected in documents.visible.items():
+        web = ask(case.client, case.users[scope].auth, documents.space, "核对本空间的交接依据")
+        anchors = anchor_locations(web)
+        assert {doc for doc, _, _ in anchors} == expected
+        assert all(page == 1 and len(box) == 4 for _, page, box in anchors)
+        assert all(text not in serialized(web) for text in documents.forbidden_filenames[scope])
+        locations[scope] = anchors
+    return locations
+
+
+def test_ac05_existing_web_knowledge_search_filters_formal_anchors_and_fde_archive(
+    case: Case,
+) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    web_document_locations(case, create_documents(case))
+
+
+def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
+    case: Case,
+) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    documents = create_documents(case)
+    web = web_document_locations(case, documents)
+    assert_status(publish(case), 200, 204)
+
+    async def compare() -> None:
+        for scope, anchors in web.items():
+            _, token = issue(case, scope)
+            async with mcp_session("http-sse", http_origin, token) as session:
+                results = result_data(
+                    await session.call_tool(
+                        SEARCH,
+                        {
+                            "space_id": documents.space,
+                            "query": "核对本空间的交接依据",
+                        },
+                    )
+                )
+                assert anchor_locations(results) == anchors
+                assert not any(
+                    text in serialized(results) for text in documents.forbidden_filenames[scope]
+                )
+                archive = result_data(
+                    await session.call_tool(
+                        SEARCH,
+                        {
+                            "space_id": documents.space,
+                            "query": ARCHIVE_MARKER,
+                        },
+                    )
+                )
+                assert ARCHIVE_MARKER not in serialized(archive) and FILENAME not in serialized(
+                    archive
+                )
+                if scope == "SELF_ONLY":
+                    manager = case.users["ALL"]
+                    updated = case.client.put(
+                        document_url(documents.company_id, "acl"),
+                        headers=case.admin,
+                        json={
+                            "scope_type": "USER",
+                            "user_grants": [{"user_id": manager.id, "access": "READ"}],
+                        },
+                    )
+                    assert_status(updated, 204)
+                    question = "核对本空间的交接依据"
+                    web_changed = ask(
+                        case.client, case.users[scope].auth, documents.space, question
+                    )
+                    changed = result_data(
+                        await session.call_tool(
+                            SEARCH,
+                            {
+                                "space_id": documents.space,
+                                "query": question,
+                            },
+                        )
+                    )
+                    remaining = {anchor for anchor in anchors if anchor[0] != documents.company_id}
+                    assert anchor_locations(changed) == anchor_locations(web_changed) == remaining
+                    assert "公司交接甲.pdf" not in serialized(changed)
+
+    with serve_http() as http_origin:
+        asyncio.run(compare())
+
+
+@pytest.fixture
+def yellow_documents(case: Case) -> Documents:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    documents = create_documents(case)
+    register_gap(case)
+    return documents
+
+
+def assert_yellow_warning(value: JsonObject) -> None:
+    # 拟定 warnings、limitations，语义要求具体到本次受影响的来源与降级限制。
+    assert "AC05-SH-1" in serialized(value["warnings"])
+    assert "仅依据可查签收记录" in serialized(value["limitations"])
+
+
+def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
+    case: Case,
+    yellow_documents: Documents,
+) -> None:
+    assert_status(publish(case, confirm=True), 200, 204)
+    args = {
+        ORDERS: ({}, "rows"),
+        RECEIVABLES: ({}, "rows"),
+        METRICS: ({}, "metrics"),
+        SEARCH: (
+            {"space_id": yellow_documents.space, "query": "核对本空间的交接依据"},
+            "citations",
+        ),
+    }
+
+    async def call() -> None:
+        for scope in ("ALL", "SELF_ONLY"):
+            _, token = issue(case, scope)
+            async with mcp_session("http-sse", http_origin, token) as session:
+                for tool, (arguments, result_field) in args.items():
+                    value = result_data(await session.call_tool(tool, arguments))
+                    assert value[result_field]
+                    assert_yellow_warning(value)
+
+    with serve_http() as http_origin:
+        asyncio.run(call())
+
+
+def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_evidence(
+    case: Case,
+    yellow_documents: Documents,
+    local_model: list[str],
+) -> None:
+    assert_status(publish(case, confirm=True), 200, 204)
+    # #21 必须真实联测，模型替身仅提供确定性文本和向量。
+    scene = {"scene": "receivables", "business_date": case.day(0)}
+
+    def scenario_anchors(value: JsonObject) -> set[Anchor]:
+        return anchor_locations(
+            {"citations": [item for item in value["evidence"] if item.get("document_id")]}
+        )
+
+    async def call() -> None:
+        for scope in ("ALL", "SELF_ONLY"):
+            _, token = issue(case, scope)
+            local_model.clear()
+            async with mcp_session("http-sse", http_origin, token) as session:
+                value = result_data(await session.call_tool(ANALYZE, scene))
+            assert_yellow_warning(value)
+            response = case.client.post(PLAYBOOK, headers=case.users[scope].auth, json=scene)
+            assert_status(response, 200, 201)
+            web = response.json()
+            # 拟定 metrics、checks、evidence、evidence_notice，与 #21 同一业务结果。
+            assert value["metrics"] == web["metrics"] and value["metrics"]
+            assert value["checks"] == web["checks"] and value["checks"]
+            assert value["mapping_version_id"] == web["mapping_version_id"]
+            assert value["ruling_version_id"] == web["ruling_version_id"]
+            assert scenario_anchors(value) == scenario_anchors(web)
+            documents = {doc for doc, _, _ in scenario_anchors(web)}
+            assert yellow_documents.company_id in documents
+            if scope == "ALL":
+                assert yellow_documents.secret_id in documents
+                assert Decimal(web["metrics"]["overdue_receivables"]) == 330
+            else:
+                surfaces = serialized(value) + serialized(web) + serialized(local_model)
+                assert value["evidence_notice"] == web["evidence_notice"] == RESTRICTED
+                assert Decimal(web["metrics"]["overdue_receivables"]) == 83
+                assert any(item.get("raw_doc_no") == "AC05-PAY-3" for item in value["evidence"])
+                assert all(
+                    text not in surfaces for text in yellow_documents.forbidden_filenames[scope]
+                )
+
+    with serve_http() as http_origin:
+        asyncio.run(call())
