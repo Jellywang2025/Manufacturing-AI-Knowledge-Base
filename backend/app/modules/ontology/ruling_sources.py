@@ -71,7 +71,7 @@ def ruling_warehouse(request: Request, db: Session, workspace_id: int) -> Iterat
 def _bindings(mapping: MappingVersion) -> list[Binding]:
     return [
         binding
-        for binding in Draft.model_validate(mapping.draft).bindings
+        for binding in Draft.model_validate(mapping.public_draft).bindings
         if binding.object == "shipments"
     ]
 

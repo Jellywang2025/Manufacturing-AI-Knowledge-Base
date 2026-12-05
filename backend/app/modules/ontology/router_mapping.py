@@ -5,12 +5,16 @@ from typing import Annotated
 
 from duckdb import Error as DuckDBError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from app.core.policy import PermissionContext, require_web_permission
 from app.infra.db import Database
-from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.mapping_models import (
+    CONTRACT_HISTORY,
+    ContractVersionHistory,
+    MappingVersion,
+)
 from app.modules.ontology.mapping_schemas import (
     Draft,
     SourceRef,
@@ -21,6 +25,7 @@ from app.modules.ontology.mapping_schemas import (
 from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
 from app.modules.ontology.mapping_templates import TEMPLATE
 from app.modules.ontology.mapping_validation import validate_mapping
+from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import DataScope, Workspace, as_utc
 from app.modules.system.service import audit
 
@@ -50,7 +55,7 @@ class VersionSummary(BaseModel):
 
 
 class VersionView(VersionSummary):
-    draft: dict[str, object]
+    draft: dict[str, object] = Field(validation_alias="public_draft")
     yaml: str
 
 
@@ -143,6 +148,28 @@ def read_version(version_id: int, db: Database, context: Read) -> MappingVersion
     return result
 
 
+def contract_handoff(
+    warehouse: Warehouse, previous: MappingVersion | None
+) -> ContractVersionHistory:
+    if previous is None:
+        return ContractVersionHistory()
+    draft = Draft.model_validate(previous.public_draft)
+    sources = {
+        binding.source.table_name
+        for binding in draft.bindings
+        if binding.object == "contracts" and binding.kind == "main"
+    }
+    batch_ids = {
+        batch_id
+        for table_name in sources
+        if (table := warehouse.tables.get(table_name)) is not None
+        for batch_id in table.batches
+    }
+    return ContractVersionHistory(
+        previous_version_id=previous.id, completed_batch_ids=sorted(batch_ids)
+    )
+
+
 @router.post("/versions", response_model=VersionView, status_code=201)
 def activate(
     draft: Draft, request: Request, db: Database, context: Read, _write: Activate
@@ -151,14 +178,18 @@ def activate(
     assert context.user_id is not None
     # 同一空间串行生效，最新记录按递增 ID 确定。历史只有查询入口。
     db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+    previous = active_mapping(db, workspace_id)
     with _warehouse(request, db, context) as warehouse:
         checked = validate_mapping(warehouse, draft)
+        history = contract_handoff(warehouse, previous)
     if not checked.valid:
         raise HTTPException(422, f"映射校验未通过。{checked.issues[0].message}")
+    stored_draft = draft.model_dump(mode="json", exclude_unset=True)
+    stored_draft[CONTRACT_HISTORY] = history.model_dump(mode="json")
     version = MappingVersion(
         workspace_id=workspace_id,
         created_by=context.user_id,
-        draft=draft.model_dump(mode="json", exclude_unset=True),
+        draft=stored_draft,
         yaml=checked.yaml,
     )
     db.add(version)

@@ -136,7 +136,14 @@ class Warehouse:
             yield from page
 
     def matching_rows(
-        self, source: SourceRef, columns: Sequence[str], field: str, values: list[str]
+        self,
+        source: SourceRef,
+        columns: Sequence[str],
+        field: str,
+        values: list[str],
+        *,
+        include_row_witness: bool = False,
+        visible_batches: set[int] | None = None,
     ) -> Iterator[tuple[object, ...]]:
         """按映射字段和登记批次读取匹配行，并保留业务记录的来源。"""
         table = self.tables.get(source.table_name)
@@ -144,15 +151,34 @@ class Warehouse:
             return
         if not {*columns, field} <= set(table.columns):
             raise ValueError("映射字段已不在落仓表内")
-        batch_ids = list(table.batches)
+        batch_ids = [
+            batch_id
+            for batch_id in table.batches
+            if visible_batches is None or batch_id in visible_batches
+        ]
         if source.batch_id is not None:
             batch = table.batches.get(source.batch_id)
-            if batch is None or source.sheet_name not in (None, batch.sheet_name):
+            if (
+                batch is None
+                or batch.id not in batch_ids
+                or source.sheet_name not in (None, batch.sheet_name)
+            ):
                 return
             batch_ids = [batch.id]
+        if not batch_ids:
+            return
         projection = ", ".join(_quote(column) for column in columns)
+        witness = ""
+        if include_row_witness:
+            # 行标识只在同一次落仓快照的多个投影之间作比较。
+            if any(column.casefold() == "rowid" for column in table.columns):
+                raw_fields = ", ".join(_quote(column) for column in table.columns)
+                witness = f"sha256(to_json(list_value({raw_fields}))), "
+            else:
+                witness = "rowid, "
         cursor = self.raw.execute(
-            f"SELECT ingest_batch_id, raw_doc_no, {projection} FROM main.{_quote(source.table_name)} "
+            f"SELECT ingest_batch_id, raw_doc_no, {witness}{projection} "
+            f"FROM main.{_quote(source.table_name)} "
             f"WHERE ingest_batch_id IN (SELECT unnest(?)) AND trim({_quote(field)}) IN (SELECT unnest(?)) "
             f"ORDER BY ingest_batch_id, raw_doc_no, {projection}",
             [batch_ids, values],
