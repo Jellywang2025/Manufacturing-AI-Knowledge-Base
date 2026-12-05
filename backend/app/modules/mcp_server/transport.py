@@ -182,10 +182,17 @@ class EnterpriseRequest:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
-    def published(self, db: Session) -> PermissionContext:
+    def authorize_protocol(
+        self, db: Session, operation: str, *, check_origin: bool = False
+    ) -> PermissionContext:
         context = self.context(db)
-        with evaluated_source(self.request, db, context) as (gate, _, _):
+        if check_origin:
+            enforce_origin(self.request)
+        context = self.locked_context(db, context)
+        with evaluated_source(self.request, db, context, write=True) as (gate, _, _):
             require_published(gate)
+            if not self.audit(db, operation, True):
+                raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         return context
 
     def operate(self, db: Session, name: str, operation: str) -> dict[str, Any] | None:
@@ -195,7 +202,7 @@ class EnterpriseRequest:
             require_published(gate)
             assert facts is not None
             result, orders = tools.operating_data(db, context, facts, today, name)
-            return self.release_result(db, operation, result, visible_warnings(gate, orders))
+            return self.release_result(db, operation, result, visible_warnings(gate, context, orders))
 
     def snapshot(self, db: Session, permission: str) -> ApprovedScope:
         context = self.context(db, permission)
@@ -204,7 +211,7 @@ class EnterpriseRequest:
             return ApprovedScope(context, gate, gate_warnings(db, context, gate, facts, today))
 
     def locked_context(
-        self, db: Session, expected: PermissionContext, permission: str
+        self, db: Session, expected: PermissionContext, permission: str | None = None
     ) -> PermissionContext:
         # 先锁令牌和组织授权，再取得工作空间独占锁。审计和最终结论共用外层事务。
         token = self.token(db, lock=True)
@@ -245,7 +252,7 @@ class EnterpriseRequest:
         result: dict[str, Any],
         warnings: list[Warning],
     ) -> dict[str, Any] | None:
-        payload = tools.response_with_warnings(result, warnings)
+        payload = tools.response_with_warnings(operation.removeprefix("call."), result, warnings)
         if self.audit(db, operation, True):
             return payload
         return None
@@ -371,13 +378,10 @@ def protocol_error(error: HTTPException) -> types.ErrorData:
 async def protocol_access(action: EnterpriseRequest, operation: str) -> PermissionContext:
     try:
         async with db_session(action.request) as db:
-            context = await run_in_threadpool(action.published, db)
+            return await run_in_threadpool(action.authorize_protocol, db, operation)
     except HTTPException as error:
         await action.record(operation, False)
         raise McpError(protocol_error(error)) from error
-    if not await action.record(operation, True):
-        raise McpError(types.ErrorData(code=-32001, message=UNAUTHORIZED))
-    return context
 
 
 def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
@@ -545,13 +549,10 @@ def enterprise_router() -> APIRouter:
         action = EnterpriseRequest(request, credentials)
         try:
             async with db_session(request) as db:
-                await run_in_threadpool(action.published, db)
-            enforce_origin(request)
+                await run_in_threadpool(action.authorize_protocol, db, "connect", check_origin=True)
         except HTTPException:
             await action.record("connect", False)
             raise
-        if not await action.record("connect", True):
-            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         digest = credential_hash(credentials)
         assert digest is not None
         return ProtocolResponse(connect, digest)
@@ -565,12 +566,15 @@ def enterprise_router() -> APIRouter:
             await action.record("message", False)
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
 
-        async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        async def authenticate_message(
+            scope: Scope, receive: Receive, send: Send, *, inspect_body: bool = True
+        ) -> bool:
             try:
                 async with db_session(request) as db:
                     await run_in_threadpool(action.context, db)
             except HTTPException as error:
-                await action.record(await rejected_operation(scope, receive), False)
+                operation = await rejected_operation(scope, receive) if inspect_body else "message"
+                await action.record(operation, False)
                 try:
                     await JSONResponse(
                         {"detail": UNAUTHORIZED if error.status_code == 401 else FORBIDDEN},
@@ -581,6 +585,11 @@ def enterprise_router() -> APIRouter:
                     if error.status_code == 401:
                         for connection in tuple(connections.get(digest, ())):
                             connection.cancel()
+                return False
+            return True
+
+        async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+            if not await authenticate_message(scope, receive, send):
                 return
 
             try:
@@ -599,9 +608,25 @@ def enterprise_router() -> APIRouter:
                     await action.record("message", False)
                 await send(message)
 
-            await RequestBodyLimitMiddleware(
-                transport.handle_post_message, DEFAULT_MAX_REQUEST_BODY_SIZE
-            )(scope, receive, audit_rejection)
+            replaced_size_response = False
+
+            async def reject_oversize(message: Message) -> None:
+                nonlocal replaced_size_response
+                if message["type"] == "http.response.start" and message["status"] == 413:
+                    replaced_size_response = not await authenticate_message(
+                        scope, receive, send, inspect_body=False
+                    )
+                if not replaced_size_response:
+                    await audit_rejection(message)
+
+            async def forward(scope: Scope, receive: Receive, _send: Send) -> None:
+                # 凭据可能在等待有界请求体时吊销。验证通过后才进入官方 SDK。
+                if await authenticate_message(scope, receive, send):
+                    await transport.handle_post_message(scope, receive, audit_rejection)
+
+            await RequestBodyLimitMiddleware(forward, DEFAULT_MAX_REQUEST_BODY_SIZE)(
+                scope, receive, reject_oversize
+            )
 
         return ProtocolResponse(dispatch, digest)
 
@@ -627,11 +652,9 @@ async def run_stdio() -> None:
     action = EnterpriseRequest(request, credentials)
     try:
         async with db_session(request) as db:
-            await run_in_threadpool(action.published, db)
+            await run_in_threadpool(action.authorize_protocol, db, "connect")
     except HTTPException:
         await action.record("connect", False)
-        return
-    if not await action.record("connect", True):
         return
     server = make_server(action)
     async with stdio_server() as (reader, writer):

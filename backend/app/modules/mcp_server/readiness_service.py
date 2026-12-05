@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import DataScope, PermissionContext
 from app.modules.analytics.overview_service import (
     business_date,
     business_event_date,
@@ -44,17 +44,18 @@ from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import Workspace
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
+ALLOCATION_GAP: GapType = "missing_production_allocation"
 GAP_READ = "ingestion:gap:read"
 UNPUBLISHED = "当前企业 MCP 服务尚未发布或发布已暂停"
 GAP_MESSAGES: dict[GapType, tuple[str, str]] = {
     RECEIPT_GAP: ("部分出库记录缺少有效签收依据", "仅依据可查签收记录统计，出库不作为签收依据。"),
-    "missing_production_allocation": (
+    ALLOCATION_GAP: (
         "部分合并生产工单缺少分配依据",
         "按明确的分配记录归集，未分配完工量不分摊到订单。",
     ),
     "custom": (
-        "仍有待核对的数据缺口，当前台账可核对的记录可继续查询",
-        "各项只按本次可查的有效单据、指标口径和正式资料出数，缺失的依据无法用于判断。",
+        "已登记的数据缺口尚无法定位到可核查的单据或指标",
+        "发布后按各项实际能核对的单据、口径或正式原文提供结果，未定位的影响不计入。",
     ),
 }
 
@@ -70,6 +71,7 @@ class Gate:
     mapping_version_id: int | None = None
     ruling_version_id: int | None = None
     gap_basis: tuple[GapBasis, ...] = field(default=(), repr=False)
+    unallocated_numbers: tuple[str, ...] = field(default=(), repr=False)
 
 
 def mapped_rows(
@@ -167,7 +169,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
                 if quantity(row.unallocated_quantity)
             )
     if unallocated:
-        gap_types.add("missing_production_allocation")
+        gap_types.add(ALLOCATION_GAP)
     assert ruling is not None
     if not gap_types:
         return Gate(
@@ -203,6 +205,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         mapping_version_id=facts.mapping.id,
         ruling_version_id=ruling.id,
         gap_basis=gap_basis,
+        unallocated_numbers=tuple(sorted({number for number, _ in unallocated})),
     )
 
 
@@ -248,7 +251,9 @@ def evaluated_source(
         yield evaluate(db, workspace, facts, today), facts, today
 
 
-def visible_warnings(gate: Gate, orders: Sequence[Order]) -> list[Warning]:
+def visible_warnings(
+    gate: Gate, context: PermissionContext, orders: Sequence[Order]
+) -> list[Warning]:
     warnings = []
     for kind in gate.gap_types:
         message, limitation = GAP_MESSAGES[kind]
@@ -265,6 +270,16 @@ def visible_warnings(gate: Gate, orders: Sequence[Order]) -> list[Warning]:
                 message = f"出库单 {'、'.join(numbers[:20])} 缺少有效签收依据"
                 if len(numbers) > 20:
                     message += "，其余请查看订单跟进"
+        elif (
+            kind == ALLOCATION_GAP
+            and context.allows(READ)
+            and context.data_scope == DataScope.ALL
+            and gate.unallocated_numbers
+        ):
+            numbers = "、".join(gate.unallocated_numbers[:20])
+            message = f"合产工单 {numbers} 有完工量待分配"
+            if len(gate.unallocated_numbers) > 20:
+                message += "，其余请查看订单跟进"
         warnings.append(Warning(code=kind, message=message, limitation=limitation))
     return warnings
 
@@ -279,7 +294,7 @@ def gate_warnings(
     orders = []
     if RECEIPT_GAP in gate.gap_types and facts is not None and context.allows(READ):
         orders = order_views(facts, today, warning_days(db, context))
-    return visible_warnings(gate, orders)
+    return visible_warnings(gate, context, orders)
 
 
 def describe(request: Request, db: Session, context: PermissionContext) -> Readiness:

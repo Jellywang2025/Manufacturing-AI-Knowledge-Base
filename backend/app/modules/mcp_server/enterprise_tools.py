@@ -12,12 +12,11 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from mcp.types import Tool, ToolAnnotations
-from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
-from app.core.policy import PermissionContext
+from app.core.policy import DataScope, PermissionContext
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics.overview_service import build_overview
@@ -28,7 +27,13 @@ from app.modules.knowledge import service as knowledge
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
 from app.modules.knowledge.qa_models import ContractLink
-from app.modules.mcp_server.schemas import TOOL_LABELS, AnalysisInput, SearchInput, ToolInput
+from app.modules.mcp_server.schemas import (
+    TOOL_LABELS,
+    AnalysisInput,
+    SearchInput,
+    ToolInput,
+    Warning,
+)
 from app.modules.system.service import effective_model
 
 PLAYBOOK_READ = "analytics:playbook:read"
@@ -69,17 +74,25 @@ def amount_total(values: Sequence[Decimal | None], *, partial: bool = False) -> 
 def metrics(overview: Overview, context: PermissionContext) -> list[dict[str, str | None]]:
     shipments = [shipment for row in overview.orders for shipment in row.shipments]
     signed = overview.delivered_quantity_method == "signed_quantity"
+    known_unshipped = [
+        row.unshipped_quantity for row in overview.orders if row.unshipped_quantity is not None
+    ]
     values = {
         "delivered_quantity": amount_total(
             [row.signed_quantity if signed else row.shipped_quantity for row in shipments],
             partial=signed,
         ),
-        "unshipped_quantity": amount_total([row.unshipped_quantity for row in overview.orders]),
+        "unshipped_quantity": amount_total(known_unshipped) if known_unshipped else None,
         "awaiting_receipt_quantity": amount_total(
             [row.shipped_quantity for row in shipments if row.signed_date is None]
         ),
         "shipment_difference": amount_total(
             [row.difference_quantity for row in shipments if row.signed_date is not None]
+        ),
+        "unallocated_quantity": (
+            amount_total([row.unallocated_quantity for row in overview.work_orders])
+            if overview.work_orders
+            else None
         ),
     }
     if context.allows(RECEIVABLE_METRICS):
@@ -152,6 +165,10 @@ def operating_data(
         result["evidence"] = evidence
         result["batch_ids"] = sorted({*result["batch_ids"], *(row["batch_id"] for row in evidence)})
         result["limitations"] = list(execution["reasons"])
+        if any(row.unshipped_quantity is None for row in overview.orders):
+            result["limitations"].append("待发量仅汇总数量可以核实的订单，缺少依据的订单未计入。")
+        if context.data_scope != DataScope.ALL:
+            result["limitations"].append("合产分配涉及跨部门订单，当前范围不展示整张工单余量。")
         if context.allows(RECEIVABLE_METRICS) and any(
             row.status == "资料不足·待补依据" and row.outstanding_amount is None
             for row in overview.receivables
@@ -351,8 +368,61 @@ class DocumentSearch:
         )
 
 
-def response_with_warnings(result: dict[str, Any], warnings: Sequence[BaseModel]) -> dict[str, Any]:
-    serialized = [warning.model_dump(mode="json") for warning in warnings]
+def unlocated_gap_limit(tool: str, result: dict[str, Any]) -> str:
+    if tool == "query_orders":
+        orders = result["rows"]
+        verified = sum(row["unshipped_quantity"] is not None for row in orders)
+        return (
+            f"本次列出 {len(orders)} 笔授权订单，其中 {verified} 笔待发量可核对。"
+            "缺正式发收依据的订单不能确认是否已交齐。"
+        )
+    if tool == "query_receivables":
+        rows = result["rows"]
+        verified = sum(
+            not row["missing_items"]
+            and row["due_date"] is not None
+            and row["outstanding_amount"] is not None
+            for row in rows
+        )
+        return (
+            f"本次有 {verified} 笔可同时核对到期依据和未收额，余下 {len(rows) - verified} 笔"
+            "未纳入按期催收判断，无法确认其是否逾期。"
+        )
+    if tool == "query_metrics":
+        metrics = result["metrics"]
+        verified = sum(row["value"] is not None for row in metrics)
+        return (
+            f"本次按生效口径返回 {verified} 项有值指标，其余 {len(metrics) - verified} 项暂无法出数。"
+            "缺少可归属依据的贡献量无法计入，不能用已有小计确认全量结果。"
+        )
+    if tool == "search_documents":
+        anchors = len(result["citations"])
+        return (
+            f"本次返回 {anchors} 处可读正式原文锚点。"
+            "仅能核对这些引用，无法确认未命中的条款或该缺口对应的原件。"
+        )
+    if result["scene"] == "receivables":
+        return (
+            "回款归因采用已核对的收款流水、到期依据和可读正式条款。"
+            "缺少正式到期或金额依据的款项不能确认逾期，也不能据此归入具体成因。"
+        )
+    return (
+        "履约归因采用所选业务日内可对齐的订单与已核实发收记录。"
+        "缺签收依据的订单无法据此判定交付延期，也不能归入具体成因。"
+    )
+
+
+def response_with_warnings(
+    tool: str, result: dict[str, Any], warnings: Sequence[Warning]
+) -> dict[str, Any]:
+    serialized = [
+        warning.model_copy(update={"limitation": unlocated_gap_limit(tool, result)}).model_dump(
+            mode="json"
+        )
+        if warning.code == "custom"
+        else warning.model_dump(mode="json")
+        for warning in warnings
+    ]
     return result | {
         "warnings": [*result.get("warnings", []), *serialized],
         "limitations": list(

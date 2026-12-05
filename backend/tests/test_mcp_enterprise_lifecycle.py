@@ -1,6 +1,7 @@
 """发布条件实时变化时，已连接的客户端也必须服从当前门禁。"""
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -197,7 +198,9 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
         assert {"mcp.ping.denied", "mcp.initialize.denied"} <= denied
 
 
-@pytest.mark.parametrize("routing", ["standard", "invalid-workspace", "oversized-body"])
+@pytest.mark.parametrize(
+    "routing", ["standard", "invalid-workspace", "oversized-body", "revoke-during-body"]
+)
 def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")
@@ -213,11 +216,23 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing:
                 stream = source.aiter_sse()
                 endpoint = await anext(stream)
                 assert source.response.status_code == 200 and endpoint.event == "endpoint"
-                assert_status(
-                    case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
-                )
                 target = urljoin(origin, endpoint.data)
                 request_headers = headers(token)
+                message = {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": ORDERS, "arguments": {}},
+                }
+
+                def revoke() -> None:
+                    response = case.client.post(
+                        f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin
+                    )
+                    assert_status(response, 204)
+
+                if routing != "revoke-during-body":
+                    revoke()
                 if routing == "invalid-workspace":
                     request_headers["X-Workspace-Id"] = "invalid"
                 if routing == "oversized-body":
@@ -226,16 +241,48 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing:
                         headers=request_headers,
                         content=b" " * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1),
                     )
+                elif routing == "revoke-during-body":
+                    entered = anyio.Event()
+                    resume = anyio.Event()
+                    results: list[httpx.Response] = []
+
+                    async def body() -> AsyncIterator[bytes]:
+                        encoded = contract.serialized(message).encode()
+                        yield encoded[:10]
+                        entered.set()
+                        await resume.wait()
+                        yield encoded[10:]
+
+                    async def post() -> None:
+                        results.append(
+                            await client.post(
+                                target,
+                                headers=request_headers | {"Content-Type": "application/json"},
+                                content=body(),
+                            )
+                        )
+
+                    async with anyio.create_task_group() as tasks:
+                        tasks.start_soon(post)
+                        await entered.wait()
+                        # 确认服务已完成首轮鉴权，再吊销并放行剩余请求体。
+                        while True:
+                            audits = read_list(case.client, case.admin, AUDIT_LOGS)
+                            if sum(
+                                row["action"] == "mcp.authenticate"
+                                and row["mcp_token_id"] == token_id
+                                for row in audits
+                            ) >= 3:
+                                break
+                            await anyio.sleep(0.02)
+                        revoke()
+                        resume.set()
+                    (denied,) = results
                 else:
                     denied = await client.post(
                         target,
                         headers=request_headers,
-                        json={
-                            "jsonrpc": "2.0",
-                            "id": 3,
-                            "method": "tools/call",
-                            "params": {"name": ORDERS, "arguments": {}},
-                        },
+                        json=message,
                     )
                 assert denied.status_code == 401
                 assert denied.headers["WWW-Authenticate"].startswith("Bearer")

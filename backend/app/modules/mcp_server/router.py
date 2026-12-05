@@ -1,9 +1,16 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
 
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.policy import (
+    PermissionContext,
+    bearer,
+    get_permission_context,
+    require_web_permission,
+)
 from app.infra.db import Database
+from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.readiness_service import (
     describe,
@@ -14,7 +21,8 @@ from app.modules.mcp_server.schemas import PUBLISH, PublicationInput, Readiness
 from app.modules.system.service import audit
 
 router = APIRouter(prefix="/services/mcp", tags=["MCP 服务发布"])
-Publisher = Annotated[PermissionContext, Depends(require_web_permission(PUBLISH))]
+require_publisher = require_web_permission(PUBLISH)
+Publisher = Annotated[PermissionContext, Depends(require_publisher)]
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -25,8 +33,17 @@ def readiness(request: Request, db: Database, context: Publisher, response: Resp
 
 
 @router.put("/publication", status_code=204)
-def publication(form: PublicationInput, request: Request, db: Database, context: Publisher) -> None:
+def publication(
+    form: PublicationInput,
+    request: Request,
+    db: Database,
+    context: Publisher,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> None:
     workspace = context.selected_workspace()
+    lock_readers(db, workspace, {context.user_id} if context.user_id is not None else set())
+    lock_publication_workspace(db, workspace)
+    context = require_publisher(get_permission_context(request, db, credentials))
     confirmed = None
     if form.published:
         with evaluated_source(request, db, context, write=True) as (gate, _, _):
@@ -47,8 +64,6 @@ def publication(form: PublicationInput, request: Request, db: Database, context:
                     raise HTTPException(
                         409, "请重新查看并确认当前数据缺口及调用限制", headers=NO_STORE
                     )
-    else:
-        lock_publication_workspace(db, workspace)
     db.merge(
         Publication(workspace_id=workspace, enabled=form.published, confirmed_warnings=confirmed)
     )
