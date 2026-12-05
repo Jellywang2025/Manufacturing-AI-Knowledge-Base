@@ -55,7 +55,16 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
 
 @pytest.mark.parametrize(
     "wrong_origin",
-    ["amount", "split_amount", "uncertain_amount", "deadline", "title", "label_only"],
+    [
+        "amount",
+        "split_amount",
+        "wide_split_amount",
+        "equals_split_amount",
+        "uncertain_amount",
+        "deadline",
+        "title",
+        "label_only",
+    ],
 )
 def test_wrong_date_source_rejects_the_entire_batch(
     review_case: ReviewCase, wrong_origin: str
@@ -63,16 +72,18 @@ def test_wrong_date_source_rejects_the_entire_batch(
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
-    amount_box = (
-        [0.46, 0.80, 0.70, 0.84] if wrong_origin == "split_amount" else [0.10, 0.80, 0.70, 0.84]
-    )
-    if wrong_origin in {"split_amount", "uncertain_amount"}:
+    split_amount = wrong_origin.endswith("split_amount")
+    custom_amount = split_amount or wrong_origin == "uncertain_amount"
+    amount_left = {"wide_split_amount": 0.51}.get(wrong_origin, 0.46 if split_amount else 0.10)
+    amount_box = [amount_left, 0.80, 0.70, 0.84]
+    if custom_amount:
+        label = "合同总金额=" if wrong_origin == "equals_split_amount" else "合同总金额："
         originals = (
             [
-                {**line("合同总金额：", 48, 640), "bbox": [0.10, 0.80, 0.45, 0.84]},
+                {**line(label, 48, 640), "bbox": [0.10, 0.80, 0.45, 0.84]},
                 {**line("18万元", 260, 640), "bbox": amount_box},
             ]
-            if wrong_origin == "split_amount"
+            if split_amount
             else [{**line("合同总金额：18万元。", 48, 640, confidence=0.72), "bbox": amount_box}]
         )
 
@@ -82,7 +93,7 @@ def test_wrong_date_source_rejects_the_entire_batch(
                 return [*lines, *originals] if page_no == 2 else lines
 
         app.state.ocr_provider = OtherAmount()
-    recognize(case, force=wrong_origin in {"split_amount", "uncertain_amount"})
+    recognize(case, force=custom_amount)
     fields = review_items(case)
     date = fields["delivery_date"]
     assert_status(
@@ -106,7 +117,7 @@ def test_wrong_date_source_rejects_the_entire_batch(
     date = fields["delivery_date"]
     if wrong_origin == "amount":
         wrong = fields["contract_total"]["evidence"][0]
-    elif wrong_origin in {"split_amount", "uncertain_amount"}:
+    elif custom_amount:
         wrong = {"page_no": 2, "bbox": amount_box}
     elif wrong_origin == "deadline":
         wrong = fields["completion_deadline"]["evidence"][0]
@@ -117,7 +128,7 @@ def test_wrong_date_source_rejects_the_entire_batch(
         x1, y1, x2, y2 = original["bbox"]
         wrong = {**original, "bbox": [x1, y1, x1 + (x2 - x1) * 0.24, y2]}
 
-    if wrong_origin in {"amount", "split_amount", "uncertain_amount", "title"}:
+    if custom_amount or wrong_origin in {"amount", "title"}:
 
         class RereadMislabelsOtherCell:
             def recognize_page(self, original: bytes, page_no: int, *, engine: str):

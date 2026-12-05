@@ -501,6 +501,33 @@ def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -
     return None
 
 
+def numeric_source_candidates(
+    selection: SourceAnchor, page: RecognitionPage
+) -> Iterator[tuple[str, list[SourceLine]]]:
+    for line in page_lines(page):
+        fact = commercial_fact(line)
+        if fact is None or fact.dependencies or not numeric_field(fact.field):
+            continue
+        field = fact.field
+        sources = line.sources
+        if len(sources) > 1:
+            if not is_value_cell(field, sources[-1]):
+                continue
+            value_left = sources[-1].bbox[0]
+        elif line.text == fact.label or line.text.endswith((":", "=")):
+            value_line = separated_value(field, sources[0], page.lines)
+            if value_line is None:
+                continue
+            sources = [*sources, value_line]
+            value_left = value_line.bbox[0]
+        else:
+            value_left = inline_value_left(field, sources[0])
+            if value_left is None:
+                continue
+        if covers_field_box(selection, sources, value_left):
+            yield field, sources
+
+
 def numeric_source(
     field: str, selection: SourceAnchor, pages: dict[int, dict[str, Any]]
 ) -> list[SourceLine]:
@@ -508,27 +535,11 @@ def numeric_source(
     matches = []
     if page is not None:
         original = RecognitionPage.model_validate(page)
-        for line in page_lines(original):
-            fact = commercial_fact(line)
-            if fact is None or fact.field != field or fact.dependencies:
-                continue
-            sources = line.sources
-            if len(sources) > 1:
-                if not is_value_cell(field, sources[-1]):
-                    continue
-                value_left = sources[-1].bbox[0]
-            elif line.text == fact.label or line.text.endswith((":", "=")):
-                value_line = separated_value(field, sources[0], original.lines)
-                if value_line is None:
-                    continue
-                sources = [*sources, value_line]
-                value_left = value_line.bbox[0]
-            else:
-                value_left = inline_value_left(field, sources[0])
-                if value_left is None:
-                    continue
-            if covers_field_box(selection, sources, value_left):
-                matches.append(sources)
+        matches = [
+            sources
+            for name, sources in numeric_source_candidates(selection, original)
+            if name == field
+        ]
     if len(matches) != 1:
         raise ValueError("所选区域无法对应此字段，请核对原件后重新框选")
     return matches[0]
@@ -950,22 +961,11 @@ def selected_date_cells(
 
 
 def has_other_date_origin(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
+    if next(numeric_source_candidates(selection, page), None) is not None:
+        return True
     x1, y1, x2, y2 = selection.bbox
     other_labels = "|".join(label for name, label in DATE_ORIGIN_LABELS.items() if name != field)
     other_label = re.compile(rf"(?:{other_labels}|{PROVISIONAL_DATE_LABEL})(?:[:=为是])?$")
-    for candidate in page_lines(page):
-        commercial = commercial_fact(candidate)
-        if not commercial or not numeric_field(commercial.field):
-            continue
-        sources = candidate.sources
-        if len(sources) == 1:
-            value_left = inline_value_left(commercial.field, sources[0])
-        elif is_value_cell(commercial.field, sources[-1]):
-            value_left = sources[-1].bbox[0]
-        else:
-            value_left = None
-        if value_left is not None and covers_field_box(selection, sources, value_left):
-            return True
     for line in page.lines:
         _, top, _, bottom = line.bbox
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
