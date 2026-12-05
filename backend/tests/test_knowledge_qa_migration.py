@@ -6,9 +6,9 @@ from sqlalchemy import Engine
 
 from tests.test_knowledge_audit_migration import (
     TIME,
+    assert_current_head,
     history_db,  # noqa: F401 - 复用隔离的 SQLite 或 PostgreSQL schema
     migrate,
-    revisions,
     seed_document,
 )
 from tests.test_scan_review_migration import SCAN_TABLES, scan_rows, seed_scan
@@ -29,7 +29,7 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
         originals = db.execute(sa.text("SELECT * FROM kb_document")).all()
         review = scan_rows(db)
         migrate(db, "head")
-        assert revisions(db) == {"0011"}
+        assert_current_head(db)
         assert db.execute(sa.text("SELECT * FROM kb_document")).all() == originals
         assert scan_rows(db) == review
         if db.dialect.name == "postgresql":
@@ -52,6 +52,6 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
     with pytest.raises(RuntimeError, match="已有问答"), engine.begin() as db:
         migrate(db, "0010", downgrade=True)
     with engine.begin() as db:
-        assert revisions(db) == {"0011"}
+        assert_current_head(db)
         assert db.scalar(sa.text("SELECT answer FROM kb_qa_question")) == "历史答复"
         assert scan_rows(db) == review
