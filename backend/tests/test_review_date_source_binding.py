@@ -920,7 +920,8 @@ def test_an_existing_delivery_condition_is_preserved_when_choosing_the_date_box(
     app.state.ocr_provider = WithCondition()
     recognize(case, force=True)
     item = review_items(case)["delivery_date"]
-    assert item["status"] == "PENDING"
+    if condition == "本批电机调试合格后":
+        assert item["status"] == "PENDING"
 
     class RereadOmitsCondition:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):

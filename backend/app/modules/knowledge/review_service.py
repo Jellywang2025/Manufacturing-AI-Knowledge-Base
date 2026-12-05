@@ -72,7 +72,7 @@ DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
 AFTER_DATE_CLAUSE = (
     r"(?:(?<=\d[日号])|(?<=\d\s[日号])|(?<=\d{4}-\d{2}-\d{2})"
     r"|(?<=[货毕])|(?<=交付)|(?<=送达)|(?<=完成)"
-    r"|(?<=作废)|(?<=废止)|(?<=取消)|(?<=不再适用)|(?<=待定)|(?<=核实)|(?<=确认))"
+    r"|(?<=作废)|(?<=废止)|(?<=取消)|(?<=不再适用)|(?<=待定))"
 )
 UNRELATED_DATE_LABEL = r"(?:实付|付款|支付|签订|签署|签收|验收|结算|发票)(?:日期|时间|日|期限)"
 OTHER_DATE_LABEL = re.compile(
@@ -93,6 +93,7 @@ DATE_LABELS_IN_COLUMNS = "|".join(
 )
 DATE_COLUMN_LABEL = re.compile(rf"(?:本?合同)?(?:{DATE_LABELS_IN_COLUMNS})")
 DATE_COLUMN_GAP = re.compile(r"\s{2,}(?:,\s*)?")
+DATE_LABEL_MODIFIER = re.compile(r"(?:约定|要求|预计|预期|计划|暂定|拟定|承诺|确认|否认|认定)$")
 DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}")
 DATE_COLUMN_BOUNDARY = re.compile(rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}")
 ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
@@ -657,7 +658,9 @@ def date_sentences(
     boundaries = {separator.span() for separator in boundary.finditer(text)}
     for gap in DATE_COLUMN_GAP.finditer(text):
         # 下一个明确标签可能含 OCR 插入的空格。其起点才是列界，标签前的留白属于前一列。
-        if DATE_COLUMN_LABEL.match(re.sub(r"\s+", "", text[gap.end() :])):
+        if DATE_COLUMN_LABEL.match(re.sub(r"\s+", "", text[gap.end() :])) and not (
+            DATE_LABEL_MODIFIER.search(text[: gap.start()])
+        ):
             boundaries.add((gap.end(), gap.end()))
     spans = []
     start = 0
