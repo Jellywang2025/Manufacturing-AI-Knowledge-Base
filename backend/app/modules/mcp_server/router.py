@@ -32,8 +32,14 @@ def publication(form: PublicationInput, request: Request, db: Database, context:
                 raise HTTPException(409, detail, headers=NO_STORE)
             if gate.status == "yellow":
                 confirmed = gate.warning_revision
-                if not form.confirm_warnings or form.warning_revision not in (None, confirmed):
-                    raise HTTPException(409, "请确认当前数据缺口及调用限制后发布", headers=NO_STORE)
+                if (
+                    not form.confirm_warnings
+                    or confirmed is None
+                    or form.warning_revision != confirmed
+                ):
+                    raise HTTPException(
+                        409, "请重新查看并确认当前数据缺口及调用限制", headers=NO_STORE
+                    )
     else:
         lock_mapping(db, workspace, write=True)
     db.merge(

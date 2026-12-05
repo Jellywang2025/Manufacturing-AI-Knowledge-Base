@@ -1,6 +1,7 @@
 from asyncio import to_thread
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from functools import partial
@@ -11,6 +12,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 from mcp.types import Tool, ToolAnnotations
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -22,7 +24,10 @@ from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
 from app.modules.knowledge import service as knowledge
+from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
+from app.modules.knowledge.review_models import FormalEvidence
+from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.mcp_server.schemas import TOOL_LABELS, AnalysisInput, SearchInput, ToolInput
 from app.modules.system.service import effective_model
 
@@ -84,7 +89,8 @@ def metrics(overview: Overview, context: PermissionContext) -> list[dict[str, st
             ("insufficient_receivables", "资料不足·待补依据"),
         ):
             values[code] = amount_total(
-                [row.outstanding_amount for row in overview.receivables if row.status == status]
+                [row.outstanding_amount for row in overview.receivables if row.status == status],
+                partial=code == "insufficient_receivables",
             )
     return [{"code": code, "value": value} for code, value in values.items()]
 
@@ -118,6 +124,11 @@ def operating_data(
         ]
     else:
         result["metrics"] = metrics(overview, context)
+        if context.allows(RECEIVABLE_METRICS) and any(
+            row.status == "资料不足·待补依据" and row.outstanding_amount is None
+            for row in overview.receivables
+        ):
+            result["limitations"] = ["资料不足金额仅汇总已明确的未收金额，未知金额不纳入。"]
     return result, overview.orders
 
 
@@ -138,6 +149,54 @@ def citations(sources: Sequence[qa_material.Material]) -> dict[str, Any]:
     }
 
 
+def recheck_analysis_evidence(
+    db: Session, context: PermissionContext, result: dict[str, Any]
+) -> None:
+    expected = {
+        row["evidence_id"]: (
+            row["document_id"],
+            row["document_version"],
+            row["page_no"],
+            row["bbox"],
+        )
+        for row in result["evidence"]
+        if row["kind"] == "document"
+    }
+    if not expected:
+        return
+    ids = {item[0] for item in expected.values()}
+    spaces = db.execute(select(Document.id, Document.space_id).where(Document.id.in_(ids))).all()
+    for space_id in sorted({row.space_id for row in spaces}):
+        qa_material.lock_material(
+            db,
+            context.selected_workspace(),
+            space_id,
+            {row.id for row in spaces if row.space_id == space_id},
+        )
+    qa_material.lock_readers(db, context.selected_workspace(), {knowledge.actor_id(context)})
+    versions = {
+        row.id: row.version
+        for row in db.execute(select(Document.id, Document.version).where(Document.id.in_(ids)))
+    }
+    current = {}
+    for row in db.scalars(formal_evidence_query(context).where(FormalEvidence.id.in_(expected))):
+        if anchor := qa_material.formal_source(row):
+            current[row.id] = (
+                row.document_id,
+                versions[row.document_id],
+                anchor.page_no,
+                list(anchor.bbox),
+            )
+    if current != expected:
+        raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
+
+
+@dataclass(frozen=True)
+class RankedDocuments:
+    config: ModelConfig
+    sources: tuple[qa_material.Material, ...]
+
+
 class DocumentSearch:
     def __init__(
         self, request: Request, form: SearchInput, authorize: Callable[[Session], PermissionContext]
@@ -155,10 +214,10 @@ class DocumentSearch:
         return self.current(db, context)
 
     def current(
-        self, db: Session, context: PermissionContext
+        self, db: Session, context: PermissionContext, ids: set[int] | None = None
     ) -> tuple[PermissionContext, ModelConfig, dict[str, qa_material.Material]]:
         knowledge.space_for(db, context, self.form.space_id, operation=KNOWLEDGE_READ)
-        items = qa_material.materials(db, context, self.form.space_id)
+        items = qa_material.materials(db, context, self.form.space_id, ids)
         config = self.gateway.default
         if items:
             config = effective_model(
@@ -189,11 +248,28 @@ class DocumentSearch:
                 raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
             yield
 
-    async def run(self) -> dict[str, Any]:
+    def confirm(
+        self, db: Session, context: PermissionContext, ranked: RankedDocuments
+    ) -> dict[str, Any]:
+        if not ranked.sources:
+            return citations([])
+        ids = {item.document_id for item in ranked.sources}
+        workspace = context.selected_workspace()
+        qa_material.lock_material(db, workspace, self.form.space_id, ids)
+        qa_material.lock_readers(db, workspace, {knowledge.actor_id(context)})
+        _, config, current = self.current(db, context, ids)
+        revision = self.gateway.embedding_revision(config)
+        if config != ranked.config or any(
+            item.digest(revision) not in current for item in ranked.sources
+        ):
+            raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
+        return citations(ranked.sources)
+
+    async def run(self) -> RankedDocuments:
         async with db_session(self.request) as db:
             context, config, items = await run_in_threadpool(self.snapshot, db)
         if not items:
-            return citations([])
+            return RankedDocuments(config, ())
         (query,) = await to_thread(
             self.gateway.embeddings,
             config,
@@ -209,7 +285,7 @@ class DocumentSearch:
                 ranked = await run_in_threadpool(
                     qa_material.rank, db, context, self.form.space_id, items, query
                 )
-                return citations(ranked)
+                return RankedDocuments(config, tuple(ranked))
 
         # 企业消费只读共用索引。未缓存的当前语料可临时排序，结果不写回索引或提问记录。
         scores: list[tuple[float, str]] = []
@@ -226,11 +302,9 @@ class DocumentSearch:
             scores.extend(
                 (dist(query, vector), key) for key, vector in zip(keys, vectors, strict=True)
             )
-        async with db_session(self.request) as db:
-            latest, current, candidates = await run_in_threadpool(self.snapshot, db)
-            if latest != context or current != config or candidates.keys() != items.keys():
-                raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
-        return citations([items[key] for _, key in sorted(scores)[: qa_material.RESULT_LIMIT]])
+        return RankedDocuments(
+            config, tuple(items[key] for _, key in sorted(scores)[: qa_material.RESULT_LIMIT])
+        )
 
 
 def response_with_warnings(result: dict[str, Any], warnings: Sequence[BaseModel]) -> dict[str, Any]:

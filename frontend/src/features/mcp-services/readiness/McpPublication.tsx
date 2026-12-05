@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Button, Feedback, Modal, Panel, ResourceState } from '../../../components/ui';
-import type { Api } from '../../../lib/api';
+import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { readinessPath, setPublication, type GapWarning, type Light, type Readiness } from '../api';
 import { CallAudit, EnterpriseAccess } from '../enterprise/EnterpriseAccess';
@@ -29,9 +29,16 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
   const revision = inspection + mutation.revision;
   const readiness = useResource<Readiness>(api, hasWorkspace && canPublish ? readinessPath : null, revision);
 
-  function publish(published: boolean, warningRevision?: string | null) {
+  function publish(published: boolean, warningRevision?: string) {
     setConfirm(undefined);
-    void mutation.run(() => setPublication(api, published, warningRevision), published ? '企业服务发布成功' : '企业服务已停止发布');
+    void mutation.run(async () => {
+      try {
+        await setPublication(api, published, warningRevision);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) setInspection((value) => value + 1);
+        throw error;
+      }
+    }, published ? '企业服务发布成功' : '企业服务已停止发布');
   }
 
   return <div className="page-stack mcp-page">
@@ -51,11 +58,18 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
             {state.blockers.length > 0 && <ul className="mcp-findings">{state.blockers.map((blocker) =>
               <li key={blocker.code}>{blocker.message}</li>)}</ul>}
             {state.warnings.length > 0 && <Warnings warnings={state.warnings} />}
+            {!!state.gap_basis?.length && <details className="mcp-gap-basis">
+              <summary>查看缺口台账详情</summary>
+              <ul className="mcp-findings">{state.gap_basis.map((gap) => <li key={gap.id}>
+                <p>{gap.title}</p><p className="muted">{gap.affected_scope}</p>
+                <p className="muted">{gap.degradation_strategy}</p>
+              </li>)}</ul>
+            </details>}
             <ul className="mcp-tools" aria-label="企业只读工具">{state.tools.map((tool) => <li key={tool.name}>
               <span>{tool.label}</span><span className={`mcp-light mcp-light-${tool.status}`}>{toolLights[tool.status]}</span>
             </li>)}</ul>
             <div className="form-actions mcp-action">
-              {!state.published && <Button variant="primary" disabled={state.status === 'red' || mutation.pending}
+              {!state.published && <Button variant="primary" disabled={state.status === 'red' || mutation.pending || (state.status === 'yellow' && !state.warning_revision)}
                 onClick={() => state.status === 'yellow' ? setConfirm(state) : publish(true)}>发布企业 MCP</Button>}
               {(state.enabled ?? state.published) && <Button disabled={mutation.pending} onClick={() => publish(false)}>停止发布</Button>}
             </div>
@@ -69,7 +83,8 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
       <p>每次调用都会带上数据缺口与以下限制。</p>
       <Warnings warnings={confirm.warnings} showMessage={false} />
       <div className="form-actions"><Button onClick={() => setConfirm(undefined)}>取消</Button>
-        <Button variant="primary" onClick={() => publish(true, confirm.warning_revision ?? null)}>确认发布</Button></div>
+        <Button variant="primary" disabled={!confirm.warning_revision}
+          onClick={() => publish(true, confirm.warning_revision ?? undefined)}>确认发布</Button></div>
     </Modal>}
   </div>;
 }

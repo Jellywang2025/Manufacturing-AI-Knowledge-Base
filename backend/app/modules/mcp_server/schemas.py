@@ -29,6 +29,13 @@ class Warning(Finding):
     limitation: str
 
 
+class GapBasis(BaseModel):
+    id: int
+    title: str
+    affected_scope: str
+    degradation_strategy: str
+
+
 class ToolStatus(BaseModel):
     name: str
     label: str
@@ -43,6 +50,7 @@ class Readiness(BaseModel):
     warnings: list[Warning]
     tools: list[ToolStatus]
     warning_revision: str | None
+    gap_basis: list[GapBasis]
 
 
 class ToolInput(BaseModel):

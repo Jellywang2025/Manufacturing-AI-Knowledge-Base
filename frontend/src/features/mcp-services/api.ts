@@ -16,6 +16,7 @@ export type Readiness = {
   warnings: GapWarning[];
   tools: { name: string; label: string; status: Light }[];
   warning_revision?: string | null;
+  gap_basis?: { id: number; title: string; affected_scope: string; degradation_strategy: string }[];
 };
 
 export type AuditEvent = {
@@ -26,13 +27,13 @@ export type AuditEvent = {
   action: string;
 };
 
-export function setPublication(api: Api, published: boolean, warningRevision?: string | null) {
+export function setPublication(api: Api, published: boolean, warningRevision?: string) {
   return api<void>('/services/mcp/publication', {
     method: 'PUT',
     body: warningRevision === undefined ? { published } : {
       published,
       confirm_warnings: true,
-      ...(warningRevision ? { warning_revision: warningRevision } : {}),
+      warning_revision: warningRevision,
     },
   });
 }

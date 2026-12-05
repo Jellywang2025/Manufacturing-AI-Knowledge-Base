@@ -17,6 +17,7 @@
 .mcp-findings, .mcp-tools { list-style: none; padding: 0; margin: 12px 0; }
 .mcp-findings li { border-left: 2px solid #e2e8f0; padding-left: 12px; margin: 9px 0; overflow-wrap: anywhere; }
 .mcp-findings p { margin: 4px 0; }
+.mcp-gap-basis summary { cursor: pointer; font-weight: 500; }
 .mcp-tools li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 0; border-top: 1px solid #f1f5f9; }
 .mcp-tools .mcp-light { font-size: 0.82rem; }
 .mcp-action { margin-top: 14px; }

@@ -1,7 +1,7 @@
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
 from json import dumps
@@ -29,6 +29,7 @@ from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.schemas import (
     TOOL_LABELS,
     Finding,
+    GapBasis,
     Readiness,
     Status,
     ToolStatus,
@@ -41,13 +42,17 @@ from app.modules.ontology.mapping_validation import validate_mapping
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
+GAP_READ = "ingestion:gap:read"
 GAP_MESSAGES: dict[GapType, tuple[str, str]] = {
     RECEIPT_GAP: ("部分出库记录缺少有效签收依据", "仅依据可查签收记录统计，出库不作为签收依据。"),
     "missing_production_allocation": (
         "部分合并生产工单缺少分配依据",
         "按明确的分配记录归集，未分配完工量不分摊到订单。",
     ),
-    "custom": ("存在尚未解决的数据缺口", "仅使用已落仓且可核对的事实，缺失数据留空。"),
+    "custom": (
+        "仍有待核对的数据缺口，当前台账可核对的记录可继续查询",
+        "各项只按本次可查的有效单据、指标口径和正式资料出数，缺失的依据无法用于判断。",
+    ),
 }
 
 
@@ -59,6 +64,9 @@ class Gate:
     blockers: tuple[Finding, ...] = ()
     gap_types: tuple[GapType, ...] = ()
     warning_revision: str | None = None
+    mapping_version_id: int | None = None
+    ruling_version_id: int | None = None
+    gap_basis: tuple[GapBasis, ...] = field(default=(), repr=False)
 
 
 def mapped_rows(
@@ -70,7 +78,7 @@ def mapped_rows(
             yield dict(zip(mapped, values, strict=True))
 
 
-def missing_receipts(warehouse: Warehouse, draft: Draft, today: date) -> set[str]:
+def missing_receipts(warehouse: Warehouse, draft: Draft, today: date) -> dict[str, list[str]]:
     # 体检沿用生效映射和工作台签收规则。未裁剪的单号只用于计算门禁版本。
     dispatches: dict[str, set[date]] = defaultdict(set)
     receipts: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -90,7 +98,7 @@ def missing_receipts(warehouse: Warehouse, draft: Draft, today: date) -> set[str
                 dispatches[number].add(day)
             receipts[number].append({name: row.get(name) for name in receipt_fields})
     return {
-        number
+        number: sorted(day.isoformat() for day in days)
         for number, days in dispatches.items()
         if len(days) != 1
         or shipment_view(number, next(iter(days)), None, today, receipts[number]).signed_date
@@ -121,8 +129,8 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
     if blockers:
         return Gate("red", enabled, False, tuple(blockers))
 
-    gaps = db.execute(
-        select(DataGap.id, DataGap.gap_type)
+    gaps = db.scalars(
+        select(DataGap)
         .where(
             DataGap.workspace_id == workspace_id,
             DataGap.deleted_at.is_(None),
@@ -130,31 +138,55 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         )
         .order_by(DataGap.id)
     ).all()
-    gap_types = {gap.gap_type for gap in gaps}
+    gap_types: set[GapType] = {gap.gap_type for gap in gaps}
+    gap_basis = tuple(
+        GapBasis(
+            id=gap.id,
+            title=gap.title,
+            affected_scope=gap.affected_scope,
+            degradation_strategy=gap.degradation_strategy,
+        )
+        for gap in gaps
+    )
     missing = missing_receipts(warehouse, draft, today)
     if missing:
         gap_types.add(RECEIPT_GAP)
-    if "missing_production_allocation" not in gap_types:
+    unallocated: list[tuple[str, int | str]] = []
+    if "merged" in draft.enabled_paths:
         size = validation.allocation_page_size
         for offset in range(0, validation.allocation_count, size):
             page = (
                 validation if not offset else validate_mapping(warehouse, draft, offset // size + 1)
             )
-            if any(quantity(row.unallocated_quantity) for row in page.allocation_preview):
-                gap_types.add("missing_production_allocation")
-                break
-    if not gap_types:
-        return Gate("green", enabled, enabled)
-
+            unallocated.extend(
+                (row.work_order_no, row.unallocated_quantity)
+                for row in page.allocation_preview
+                if quantity(row.unallocated_quantity)
+            )
+    if unallocated:
+        gap_types.add("missing_production_allocation")
     assert ruling is not None
+    if not gap_types:
+        return Gate(
+            "green",
+            enabled,
+            enabled,
+            mapping_version_id=facts.mapping.id,
+            ruling_version_id=ruling.id,
+        )
+
     revision = sha256(
         dumps(
             [
                 facts.mapping.id,
                 ruling.id,
-                sorted(missing),
+                sorted(missing.items()),
+                unallocated,
                 sorted(gap_types),
-                [(gap.id, gap.gap_type) for gap in gaps],
+                [
+                    (gap.gap_type, basis.model_dump())
+                    for gap, basis in zip(gaps, gap_basis, strict=True)
+                ],
             ]
         ).encode()
     ).hexdigest()
@@ -165,6 +197,9 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         enabled and confirmed,
         gap_types=tuple(sorted(gap_types)),
         warning_revision=revision,
+        mapping_version_id=facts.mapping.id,
+        ruling_version_id=ruling.id,
+        gap_basis=gap_basis,
     )
 
 
@@ -241,6 +276,7 @@ def describe(request: Request, db: Session, context: PermissionContext) -> Readi
                 for name, label in TOOL_LABELS.items()
             ],
             warning_revision=gate.warning_revision,
+            gap_basis=list(gate.gap_basis) if context.allows(GAP_READ) else [],
         )
 
 
