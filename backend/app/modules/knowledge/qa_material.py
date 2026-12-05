@@ -29,10 +29,11 @@ CHUNK_CHARS = 1200
 RESULT_LIMIT = 8
 MODEL_BATCH = 16
 FINANCIAL_FIELDS = {
-    "contract_total": re.compile(r"合同.{0,12}(?:金额|总价|总额|价款|汇总)|价税合计"),
+    "contract_total": re.compile(r"合同(?:\s|的)*(?:总?金额|总价|总额|价款|汇总)|价税合计"),
     "advance_payment": re.compile(r"预付(?:款|金额)|首付款|首笔(?:打款|支付|货款)"),
-    "advance_rate": re.compile(r"预付(?:款)?(?:比例|比率)|首付(?:款)?(?:比例|比率)"),
+    "advance_rate": re.compile(r"(?:预付|首付)(?:款)?(?:比例|比率|比重|占比)"),
 }
+CLAUSE_BREAK = re.compile(r"([，；。;！!？?]|(?<!\d),|,(?!\d))")
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
@@ -77,12 +78,15 @@ class ReviewExclusions:
     phrases: set[str] = field(default_factory=set)
     short_phrases: set[str] = field(default_factory=set)
     values: dict[str, set[Decimal]] = field(default_factory=lambda: defaultdict(set))
+    labels: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
     def add(self, fact_field: str, record: dict[str, Any]) -> None:
         monetary = fact_field in AMOUNT_FIELDS or fact_field.endswith(
             ("_unit_price", "_subtotal", "_amount")
         )
         if monetary:
+            if label := record.get("label"):
+                self.labels[fact_field].add(normalized(label))
             for key in ("value", "printed_value"):
                 text = str(record.get(key, ""))
                 if re.fullmatch(NUMBER, text):
@@ -94,26 +98,43 @@ class ReviewExclusions:
                 text = "".join(normalized(anchor.text).split())
                 (self.phrases if len(text) >= 6 else self.short_phrases).add(text)
 
-    def excludes(self, line: SourceAnchor) -> bool:
-        text = normalized(line.text)
-        if self.values and self.repeats_reviewed_value(text):
-            return True
-        compact = "".join(text.split())
-        if compact in self.short_phrases or any(phrase in compact for phrase in self.phrases):
-            return True
+    def clear_text(self, line: SourceAnchor) -> str:
         x1, y1, x2, y2 = line.bbox
-        return any(
+        if any(
             max(x1, left) < min(x2, right) and max(y1, top) < min(y2, bottom)
             for anchor in self.anchors.get(line.page_no, ())
             for left, top, right, bottom in (anchor.bbox,)
-        )
+        ):
+            return ""
+        text = line.text.strip()
+        parts = CLAUSE_BREAK.split(text)
+        clear = []
+        for index in range(0, len(parts), 2):
+            part = normalized(parts[index])
+            compact = "".join(part.split())
+            if (
+                not compact
+                or compact in self.short_phrases
+                or any(phrase in compact for phrase in self.phrases)
+            ):
+                continue
+            if self.values and self.repeats_reviewed_value(part):
+                continue
+            clear.append("".join(parts[index : index + 2]))
+        return "".join(clear).strip()
 
     def repeats_reviewed_value(self, text: str) -> bool:
         # 仅匹配对应业务字段或无标签的数值单元。独立条款可使用相同的金额。
         bare_value = NUMBER_TOKEN.fullmatch(text.removeprefix("人民币").lstrip(" ￥¥"))
         for field_name, values in self.values.items():
             label = FINANCIAL_FIELDS.get(field_name)
-            if not bare_value and (label is None or not label.search(text)):
+            scoped = (label is not None and label.search(text)) or any(
+                value in text for value in self.labels[field_name]
+            )
+            if not bare_value and not scoped:
+                continue
+            # 预付款比例属于单独字段。避免把百分比中的数字识别成预付款金额。
+            if field_name == "advance_payment" and FINANCIAL_FIELDS["advance_rate"].search(text):
                 continue
             for token in NUMBER_TOKEN.finditer(text):
                 unit = token["unit"]
@@ -140,9 +161,9 @@ def recognized_material(
         boxes = []
         size = 0
         for line in page.lines:
-            if quality_issue([line]) or (excluded is not None and excluded.excludes(line)):
+            if quality_issue([line]):
                 continue
-            text = line.text.strip()
+            text = excluded.clear_text(line) if excluded is not None else line.text.strip()
             for start in range(0, len(text), CHUNK_CHARS):
                 excerpt = text[start : start + CHUNK_CHARS]
                 if excerpts and size + len(excerpt) > CHUNK_CHARS:
@@ -170,7 +191,9 @@ def formal_source(row: FormalEvidence) -> Source | None:
         return None
     anchor = row.data["evidence"][0]
     value = row.data["value"]
-    if row.field in {"contract_total", "advance_payment"}:
+    if row.field in {"contract_total", "advance_payment"} or row.field.endswith(
+        ("_unit_price", "_subtotal", "_amount")
+    ):
         value = f"{value}元"
     elif row.field == "advance_rate":
         value = f"{Decimal(value) * 100:g}%"

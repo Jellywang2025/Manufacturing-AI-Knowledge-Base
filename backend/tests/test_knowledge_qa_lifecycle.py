@@ -163,7 +163,9 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     paraphrase = "合同汇总：人民币 780,000.00"
     wan = "合同汇总折合 78万元"
     notice = "门禁卡押金为50元，交回时退还"
-    unrelated = "运输保费另付人民币780000元"
+    unrelated = "合同履约保证金金额为人民币780000元"
+    adjacent = "运输保费另付人民币780000元"
+    old_rate = "首付占比为20.00％"
     tail = "长行末尾另有交接注意事项"
 
     def reads_duplicate_amount(original: bytes, page_no: int, *, engine: str):
@@ -175,6 +177,8 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
                     line(wan, 48, 662),
                     line(notice, 48, 732),
                     line(unrelated, 48, 585),
+                    line(f"{wan}，{adjacent}", 48, 313),
+                    line(old_rate, 48, 230),
                     line("交接说明" + "文" * 1200 + tail, 48, 768),
                 ]
             )
@@ -199,6 +203,8 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     assert paraphrase not in model_traffic.prompts[-1]
     assert wan not in model_traffic.prompts[-1]
     assert unrelated in model_traffic.prompts[-1]
+    assert adjacent in model_traffic.prompts[-1]
+    assert old_rate not in model_traffic.prompts[-1]
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(
