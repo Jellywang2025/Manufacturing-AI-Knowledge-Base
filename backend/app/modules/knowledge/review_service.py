@@ -1,5 +1,6 @@
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from itertools import pairwise
@@ -28,6 +29,7 @@ from app.modules.knowledge.review_extraction import (
     DATE_FIELDS,
     LABELS,
     NUMBER,
+    OBLIGATION_START,
     OTHER_DATE,
     TITLE,
     CandidateLine,
@@ -1132,6 +1134,113 @@ def saved_date_source(
     return date_source(current.field, selection, page, expected=expected)
 
 
+@dataclass(frozen=True)
+class WrappedDeadlineOrigin:
+    page_no: int
+    scope: str
+    date_parts: list[tuple[SourceLine, tuple[float, float]]]
+
+
+def wrapped_deadline_origin(fact: Fact) -> WrappedDeadlineOrigin | None:
+    sources = [line for line in fact.evidence if not line.manual]
+    if fact.field != "completion_deadline" or len(sources) < 2:
+        return None
+    page_no = sources[0].page_no
+    if any(line.page_no != page_no for line in sources):
+        return None
+    # 使用自动提取的同一交付义务开头，按机读原行分配跨行日期的字位。
+    lines = [normalized(source.text) for source in sources]
+    text = "".join(lines)
+    opening = OBLIGATION_START.match(text)
+    token = DATE.search(text, 0, opening.end()) if opening else None
+    if token is None:
+        return None
+    parts = []
+    offset = 0
+    for source, line in zip(sources, lines, strict=True):
+        start, end = max(0, token.start() - offset), min(len(line), token.end() - offset)
+        if start < end and (span := date_x_span(source, line, start, end)):
+            parts.append((source, span))
+        offset += len(line)
+    scope = re.sub(r"\s+", "", text[: token.start()] + text[token.end() :])
+    return WrappedDeadlineOrigin(page_no, scope, parts)
+
+
+def wrapped_deadline_fact(
+    original: WrappedDeadlineOrigin, pages: Mapping[int, RecognitionPage]
+) -> tuple[Fact, WrappedDeadlineOrigin]:
+    for fact in extract([pages[number] for number in sorted(pages)]):
+        if fact.status != "READY" or not (origin := wrapped_deadline_origin(fact)):
+            continue
+        if origin.page_no != original.page_no or origin.scope != original.scope:
+            continue
+        # 同货同文也可能重复印在一页。用日期所在原框的重叠位置锁定这一处。
+        for source, (left, right) in original.date_parts:
+            _, top, _, bottom = source.bbox
+            anchor = SourceAnchor(
+                page_no=origin.page_no, text=source.text, bbox=(left, top, right, bottom)
+            )
+            if any(covers_field_box(anchor, [line], *span) for line, span in origin.date_parts):
+                return fact, origin
+    raise ValueError("无法核验交付义务与原日期框，请核对原件或保留待核对")
+
+
+def select_wrapped_deadline(
+    selection: SourceAnchor, origin: WrappedDeadlineOrigin, page: RecognitionPage
+) -> None:
+    if selection.page_no != origin.page_no or not any(
+        covers_field_box(selection, [line], *span) for line, span in origin.date_parts
+    ):
+        raise ValueError("请选择该交付义务的日期原框")
+    # 日期本身可能拆成两行。只允许框内其他可识别日期属于本条款的日期位置。
+    for left, top, right, bottom in selected_date_cells(selection, page).values():
+        anchor = SourceAnchor(
+            page_no=page.page_no, text=selection.text, bbox=(left, top, right, bottom)
+        )
+        if not any(covers_field_box(anchor, [line], *span) for line, span in origin.date_parts):
+            raise ValueError("所选区域包含其他日期，请重新框选对应日期")
+
+
+def review_wrapped_deadline(
+    updated: Fact,
+    decision: ReviewDecision,
+    origin: WrappedDeadlineOrigin,
+    pages: Mapping[int, dict[str, Any]],
+    checked_pages: Mapping[int, RecognitionPage] | None,
+) -> Fact | None:
+    original_pages = {
+        number: RecognitionPage.model_validate(page) for number, page in pages.items()
+    }
+    original, recognized = wrapped_deadline_fact(origin, original_pages)
+    selection = decision.source
+    if selection is not None:
+        select_wrapped_deadline(selection, recognized, original_pages[origin.page_no])
+    verified = original
+    if original.value != updated.value:
+        if decision.action != "CORRECT" or selection is None:
+            raise ValueError("请框选原日期并填写核准值")
+        if checked_pages is None:
+            return None
+        checked = checked_pages.get(origin.page_no)
+        if checked is None:
+            raise ValueError("暂未重读出该交付义务的日期")
+        verified, verified_origin = wrapped_deadline_fact(
+            recognized, {**original_pages, origin.page_no: checked}
+        )
+        select_wrapped_deadline(selection, verified_origin, checked)
+        if verified.value != updated.value:
+            raise ValueError("补读日期与核准值不一致，请核对原件")
+    if decision.action != "CORRECT" or selection is None:
+        return updated
+    evidence = [*updated.evidence, *verified.evidence]
+    # 人工选框、核验后的整段原框及首识原读分别保留。
+    context = list(updated.context)
+    for line in [*original.evidence, *original.context, *verified.context]:
+        if line not in evidence and line not in context:
+            context.append(line)
+    return updated.model_copy(update={"evidence": evidence, "context": context})
+
+
 def apply_decisions(
     db: Session,
     context: PermissionContext,
@@ -1171,8 +1280,17 @@ def apply_decisions(
                 # 重识即使漏读，也可再次确认已核准且本次不变的事实。
                 and not (decision.action == "CONFIRM" and row.manual and updated == current)
             ):
-                selection = updated.evidence[-1]
-                if current.field in DATE_FIELDS:
+                wrapped = wrapped_deadline_origin(current)
+                if wrapped is not None:
+                    verified = review_wrapped_deadline(
+                        updated, decision, wrapped, pages, checked_pages
+                    )
+                    if verified is None:
+                        needed_pages.add(wrapped.page_no)
+                    else:
+                        updated = verified
+                elif current.field in DATE_FIELDS:
+                    selection = updated.evidence[-1]
                     deferred = False
                     raw_page = pages.get(selection.page_no)
                     original_page = (
@@ -1211,7 +1329,7 @@ def apply_decisions(
                     if not machine_lines and not deferred:
                         raise ValueError("所选区域无法对应此日期，请核对原件后重新框选")
                 else:
-                    machine_lines = numeric_source(current.field, selection, pages)
+                    machine_lines = numeric_source(current.field, updated.evidence[-1], pages)
             if machine_lines and decision.action == "CORRECT" and decision.source is not None:
                 context_lines = [*updated.context]
                 context_lines.extend(line for line in machine_lines if line not in context_lines)
