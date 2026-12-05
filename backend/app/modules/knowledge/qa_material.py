@@ -47,6 +47,11 @@ OTHER_CONTRACT = re.compile(
     r"(?:19|20)\d{2}年(?:度)?(?:的)?旧合同"
 )
 THIS_CONTRACT = re.compile(r"本合同|当前合同")
+AMOUNT_CONTINUATION = re.compile(
+    r"^(?:(?:暂(?:按|以|为|计|列|定)|折合|折算(?:后)?|即(?:为)?|"
+    r"合计|计为|含税(?:为)?|不含税(?:为)?|按|约(?:为)?|为)\s*)?"
+    r"(?:人民币\s*)?[￥¥]?\s*[\d壹贰叁肆伍陆柒捌玖]"
+)
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
@@ -104,6 +109,24 @@ class ReviewExclusions:
             value in text for value in self.labels[field_name]
         )
 
+    def refers_to_other_contract(self, text: str) -> bool:
+        other = OTHER_CONTRACT.search(text)
+        if other is None or THIS_CONTRACT.search(text):
+            return False
+        # 只有金额标签前的对象限定生效。金额后的款项说明不能改变字段归属。
+        positions = [
+            match.start()
+            for pattern in FINANCIAL_FIELDS.values()
+            if (match := pattern.search(text))
+        ]
+        positions.extend(
+            position
+            for labels in self.labels.values()
+            for label in labels
+            if (position := text.find(label)) >= 0
+        )
+        return bool(positions) and other.start() <= min(positions)
+
     def add(self, fact_field: str, record: dict[str, Any]) -> None:
         if label := record.get("label"):
             self.labels[fact_field].add(normalized(label))
@@ -123,7 +146,14 @@ class ReviewExclusions:
                     for value in CLAUSE_BREAK.split(anchor.text)[::2]
                     if (part := normalized(value))
                 ]
-                related = [part for part in clauses if self.refers_to_field(fact_field, part)]
+                related = []
+                following_value = False
+                for part in clauses:
+                    following_value = self.refers_to_field(fact_field, part) or bool(
+                        monetary and following_value and AMOUNT_CONTINUATION.match(part)
+                    )
+                    if following_value:
+                        related.append(part)
                 separate = bool(related and len(related) < len(clauses))
                 self.anchors[anchor.page_no].append(ReviewedRegion(anchor, separate))
                 for part in related if separate else (anchor.text,):
@@ -148,7 +178,7 @@ class ReviewExclusions:
             part = normalized(parts[index])
             compact = "".join(part.split())
             # 同一页可能并列说明另外一份合同。仅有明确对象区分时保留该条款。
-            if OTHER_CONTRACT.search(part) and not THIS_CONTRACT.search(part):
+            if self.refers_to_other_contract(part):
                 clear.append("".join(parts[index : index + 2]))
                 continue
             if (

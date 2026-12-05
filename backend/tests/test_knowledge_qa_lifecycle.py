@@ -163,6 +163,7 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     original_provider = case.recognition.recognize_page
     paraphrase = "合同汇总：人民币 780,000.00"
     fullwidth = "合同汇总折合人民币780，000.00元"
+    qualified_current = "合同总金额为人民币780000元（含上一份合同转入款项）"
     wan = "合同汇总折合 78万元"
     notice = "门禁卡押金为50元，交回时退还"
     unrelated = "合同履约保证金金额为人民币780000元"
@@ -176,7 +177,7 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
         if page_no == 3 and engine == "LOCAL_CPU":
             recognized_lines.extend(
                 [
-                    line(f"{paraphrase}；{fullwidth}", 48, 130),
+                    line(f"{paraphrase}；{fullwidth}；{qualified_current}", 48, 130),
                     line(wan, 48, 662),
                     line(notice, 48, 732),
                     line(f"{unrelated}；{historical}", 48, 585),
@@ -205,6 +206,7 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     assert "合同总金额 780000" not in model_traffic.prompts[-1]
     assert paraphrase not in model_traffic.prompts[-1]
     assert fullwidth not in model_traffic.prompts[-1]
+    assert qualified_current not in model_traffic.prompts[-1]
     assert wan not in model_traffic.prompts[-1]
     assert unrelated in model_traffic.prompts[-1]
     assert adjacent in model_traffic.prompts[-1]
@@ -218,6 +220,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     case = qa_review_case
     original_provider = case.recognition.recognize_page
     pending = "合同总价：5000元"
+    continuation = "暂按人民币5000元计列"
     other = "运输保费另付人民币5000元"
     delivery = "设备应于2027年1月18日交货"
 
@@ -226,7 +229,9 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
         if page_no != 2 or engine != "LOCAL_CPU":
             return original_lines
         return [
-            line(f"{pending}，{other}。{delivery}。", 48, 478) if entry["text"] == AMOUNT else entry
+            line(f"{pending}，{continuation}，{other}。{delivery}。", 48, 478)
+            if entry["text"] == AMOUNT
+            else entry
             for entry in original_lines
         ]
 
@@ -238,6 +243,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     answer = ask(case.client, case.reader.auth, case.space_id, "这份资料写了哪些交付约定？")
     assert pending not in serialized(answer)
     assert pending not in model_traffic.prompts[-1]
+    assert continuation not in model_traffic.prompts[-1]
     assert other in model_traffic.prompts[-1]
     assert delivery in model_traffic.prompts[-1] or "2027-01-18" in model_traffic.prompts[-1]
 
