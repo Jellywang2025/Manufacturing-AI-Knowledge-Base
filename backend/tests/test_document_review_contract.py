@@ -35,6 +35,8 @@ from test_system_contract import (
     serialized,
 )
 
+from app.modules.knowledge.preview import PDF_LOCK
+
 PDF = Path(__file__).with_name("fixtures") / "document_review" / "mixed-delivery.pdf"
 FILENAME = "设备交付核对样本.pdf"
 COVER = "ELECTRONIC-SOURCE R2407"
@@ -266,7 +268,7 @@ def test_ac05_existing_upload_and_current_acl_expose_complete_mixed_pages(
     review_case: ReviewCase,
 ) -> None:
     case = review_case
-    with pdfium.PdfDocument(case.recognition.original) as pdf:
+    with PDF_LOCK, pdfium.PdfDocument(case.recognition.original) as pdf:
         for page_index in range(3):
             with closing(pdf[page_index]) as page, closing(page.get_textpage()) as text_page:
                 text = text_page.get_text_range().strip()
