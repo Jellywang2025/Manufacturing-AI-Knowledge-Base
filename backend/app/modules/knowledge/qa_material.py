@@ -33,7 +33,12 @@ FINANCIAL_FIELDS = {
     "advance_payment": re.compile(r"预付(?:款|金额)|首付款|首笔(?:打款|支付|货款)"),
     "advance_rate": re.compile(r"(?:预付|首付)(?:款)?(?:比例|比率|比重|占比)"),
 }
-CLAUSE_BREAK = re.compile(r"([，；。;！!？?]|(?<!\d),|,(?!\d))")
+CLAUSE_BREAK = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
+OTHER_CONTRACT = re.compile(
+    r"(?:另一|上一|下一)(?:份|笔|宗).{0,12}?合同|(?:其他|别的)合同|"
+    r"(?:19|20)\d{2}年(?:度)?(?:的)?旧合同"
+)
+THIS_CONTRACT = re.compile(r"本合同|当前合同")
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
@@ -112,6 +117,10 @@ class ReviewExclusions:
         for index in range(0, len(parts), 2):
             part = normalized(parts[index])
             compact = "".join(part.split())
+            # 同一页可能并列说明另外一份合同。仅有明确对象区分时保留该条款。
+            if OTHER_CONTRACT.search(part) and not THIS_CONTRACT.search(part):
+                clear.append("".join(parts[index : index + 2]))
+                continue
             if (
                 not compact
                 or compact in self.short_phrases

@@ -161,11 +161,13 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     case = qa_review_case
     original_provider = case.recognition.recognize_page
     paraphrase = "合同汇总：人民币 780,000.00"
+    fullwidth = "合同汇总折合人民币780，000.00元"
     wan = "合同汇总折合 78万元"
     notice = "门禁卡押金为50元，交回时退还"
     unrelated = "合同履约保证金金额为人民币780000元"
     adjacent = "运输保费另付人民币780000元"
     old_rate = "首付占比为20.00％"
+    historical = "已结清的2024年旧合同总金额为人民币780000元"
     tail = "长行末尾另有交接注意事项"
 
     def reads_duplicate_amount(original: bytes, page_no: int, *, engine: str):
@@ -173,10 +175,10 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
         if page_no == 3 and engine == "LOCAL_CPU":
             recognized_lines.extend(
                 [
-                    line(paraphrase, 48, 130),
+                    line(f"{paraphrase}；{fullwidth}", 48, 130),
                     line(wan, 48, 662),
                     line(notice, 48, 732),
-                    line(unrelated, 48, 585),
+                    line(f"{unrelated}；{historical}", 48, 585),
                     line(f"{wan}，{adjacent}", 48, 699),
                     line(old_rate, 48, 230),
                     line("交接说明" + "文" * 1200 + tail, 48, 768),
@@ -201,9 +203,11 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     assert "180000" in model_traffic.prompts[-1]
     assert "合同总金额 780000" not in model_traffic.prompts[-1]
     assert paraphrase not in model_traffic.prompts[-1]
+    assert fullwidth not in model_traffic.prompts[-1]
     assert wan not in model_traffic.prompts[-1]
     assert unrelated in model_traffic.prompts[-1]
     assert adjacent in model_traffic.prompts[-1]
+    assert historical in model_traffic.prompts[-1]
     assert old_rate not in model_traffic.prompts[-1]
 
 
