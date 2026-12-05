@@ -19,8 +19,9 @@ from app.modules.knowledge.contract_router import (
 )
 from app.modules.knowledge.models import Access, Document, Scope, Space, UserGrant
 from app.modules.knowledge.permissions import formal_document_condition, readable_documents
-from app.modules.knowledge.qa_material import formal_source, lock_material, lock_readers
+from app.modules.knowledge.qa_material import formal_source, lock_material
 from app.modules.knowledge.qa_models import ContractLink
+from app.modules.knowledge.review_extraction import normalized
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.service import member_access, read_eligible_user_ids
@@ -51,8 +52,8 @@ def contract_matches(
             for customer, label in warehouse.scan(
                 binding, (code, name), relation=(code, customer_ids), within_scope=False
             ):
-                if text_value(label):
-                    customers[text_value(customer)].add(text_value(label))
+                if label := normalized(text_value(label)):
+                    customers[text_value(customer)].add(label)
     return {
         number: [
             ContractRecord(
@@ -81,6 +82,20 @@ def current_document_ids(db: Session, context: PermissionContext, ids: set[int])
             .where(Document.id.in_(ids), formal_document_condition())
         )
     )
+
+
+def lock_documents(db: Session, workspace: int, ids: set[int]) -> None:
+    if not ids:
+        return
+    by_space: dict[int, set[int]] = defaultdict(set)
+    for document_id, space_id in db.execute(
+        select(Document.id, Document.space_id)
+        .join(Space, Space.id == Document.space_id)
+        .where(Space.workspace_id == workspace, Document.id.in_(ids))
+    ):
+        by_space[space_id].add(document_id)
+    for space_id, document_ids in sorted(by_space.items()):
+        lock_material(db, workspace, space_id, document_ids)
 
 
 def share_has_restrictions(
@@ -165,8 +180,6 @@ def linked_evidence(
                 inferred[doc_id] = found
     for space_id, document_ids in sorted(by_space.items()):
         lock_material(db, workspace, space_id, document_ids)
-    if context.user_id is not None:
-        lock_readers(db, workspace, {context.user_id})
 
     # 若旧识别结果在等待空间/资料锁时重识，继续使用前先复核归属及有效状态。
     if inferred:
@@ -179,14 +192,22 @@ def linked_evidence(
         for key in inferred.keys() - stable:
             linked.pop(key)
     formally_active = set(
-        db.scalars(select(Document.id).where(Document.id.in_(linked), formal_document_condition()))
+        db.scalars(
+            select(Document.id)
+            .join(RecognitionJob, RecognitionJob.document_id == Document.id)
+            .where(
+                Document.id.in_(linked),
+                formal_document_condition(),
+                RecognitionJob.status == "READY",
+            )
+        )
     )
 
     accessible = {
         item.id: item
         for item in db.scalars(
             readable_documents(context)
-            .where(Document.id.in_(linked), formal_document_condition())
+            .where(Document.id.in_(formally_active), formal_document_condition())
             .execution_options(populate_existing=True)
         )
     }
@@ -235,7 +256,8 @@ def guidance_material(
     by_id = {item.evidence_id: item for item in evidence}
     rows = db.scalars(
         formal_evidence_query(context)
-        .where(FormalEvidence.id.in_(by_id))
+        .join(RecognitionJob, RecognitionJob.document_id == FormalEvidence.document_id)
+        .where(FormalEvidence.id.in_(by_id), RecognitionJob.status == "READY")
         .order_by(FormalEvidence.id)
         .limit(60)
     )

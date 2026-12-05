@@ -52,8 +52,9 @@ function ReportLibrary({ api, transfer, download }: {
         </div>
       </div>
       <Feedback {...action.result} message={notice || action.result.message} />
-      <ResourceState state={detail}>{(report) =>
-        <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
+      <ResourceState state={detail}>{(report) => report.snapshot
+        ? <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
+        : <Panel title="报告内容"><p className="muted">{report.data_notice}</p></Panel>
       }</ResourceState>
       {share && <ShareReport key={selection.id} api={api} report={selection} onClose={() => setShare(false)}
         onShared={() => { setShare(false); setNotice('报告已分享给所选对象。'); }} />}
@@ -101,7 +102,7 @@ function ShareReport({ api, report, onClose, onShared }: {
     className="analysis-share">
     {risk ? <>
       <p className="analysis-risk" role="alert">{risk}</p>
-      <p>所选对象可进入报告库查阅此快照。</p>
+      <p>所选对象可进入报告库，经营数据和原文按当前权限显示。</p>
     </> : <div className="analysis-share-options">
       <fieldset><legend>指定人员</legend>
         {choices.users.length === 0 && <p className="muted">暂无可选人员。</p>}

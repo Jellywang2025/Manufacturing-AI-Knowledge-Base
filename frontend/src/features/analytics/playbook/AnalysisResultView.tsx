@@ -34,6 +34,7 @@ function OriginalEvidence({ api, transfer, item }: {
       <div><dt>关联合同</dt><dd>{item.contract_no}</dd></div>
       <div><dt>留档原件版次</dt><dd>{item.document_version}</dd></div>
       <div><dt>依据</dt><dd>{item.label}</dd></div>
+      <div><dt>当前取材状态</dt><dd>{reference.eligible_for_formal ? '有效' : '历史依据'}</dd></div>
       <div><dt>引用位置</dt><dd>第 {item.page_no} 页</dd></div>
     </dl>
     {reference.corrected && <p className="analysis-warning">此依据已更正，下面保留分析时的原文位置。</p>}

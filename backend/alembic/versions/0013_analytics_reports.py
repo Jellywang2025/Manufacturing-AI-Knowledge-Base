@@ -19,6 +19,7 @@ def upgrade() -> None:
         sa.Column("scene", sa.String(20), nullable=False),
         sa.Column("generated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("snapshot", sa.JSON(), nullable=False),
+        sa.Column("data_scope", sa.JSON(), nullable=False),
     )
     op.create_table(
         "analytics_report",

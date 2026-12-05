@@ -30,6 +30,8 @@ from app.modules.analytics.overview_service import (
     warning_days,
     work_order_views,
 )
+from app.modules.analytics.playbook_access import verify_scope
+from app.modules.analytics.playbook_traces import FulfillmentWarehouse, RawEvidence
 from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import lock_mapping
@@ -78,15 +80,6 @@ MISSING = {
     "receivable_amount": "缺明确应收金额",
     "payment_amount": "到账流水待核",
 }
-
-
-class RawEvidence(BaseModel):
-    kind: Literal["raw"] = "raw"
-    raw_doc_no: str
-    business_no: str
-    batch_id: int
-    source_system: str
-    label: str
 
 
 class DocumentEvidence(SourceAnchor):
@@ -264,7 +257,7 @@ def timeline(title: str, unit: str, values: dict[str, dict[date, Decimal]]) -> C
 
 
 def fulfillment(
-    warehouse: AnalyticsWarehouse, day: date, days: int, *, signed: bool
+    warehouse: FulfillmentWarehouse, day: date, days: int, *, signed: bool
 ) -> tuple[AnalysisResult, set[str]]:
     orders = order_views(warehouse, day, days)
     historical = day < utc_now().astimezone(BUSINESS_TZ).date()
@@ -376,6 +369,7 @@ def fulfillment(
         "work_order_no",
         {row.work_order_no for row in work},
     )
+    evidence += warehouse.contribution_sources(orders, work)
     checks = [
         Check(
             label="订单与已发核对",
@@ -552,8 +546,9 @@ def receivables(
         checks=[
             Check(
                 label="应收与到账核对",
-                passed=all(checks),
-                detail="只将金额可核对、账期与触发日期有效且超期的未收款计入逾期。",
+                passed=bool(checks) and len(checks) == len(rows) and all(checks),
+                detail=f"可核对 {len(checks)} 笔，待核对 {len(rows) - sum(checks)} 笔。"
+                "仅将金额可核对、账期与触发日期有效且超期的未收款计入逾期。",
             )
         ],
         chart=structure(
@@ -624,6 +619,8 @@ def analyze_otc(
     if business_date > utc_now().astimezone(BUSINESS_TZ).date():
         raise HTTPException(422, "业务日期不能晚于今天")
     lock_mapping(db, workspace_id)
+    verify_scope(db, context)
+    require_analysis(db, context, scene)
     mapping = active_mapping(db, workspace_id)
     if mapping is None:
         raise HTTPException(409, "请先完成经营台账映射并确认生效口径")
@@ -632,14 +629,15 @@ def analyze_otc(
         raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
     try:
         with open_warehouse(db, manager, storage, workspace_id) as raw, localcontext(prec=90):
-            warehouse = AnalyticsWarehouse(raw, context, mapping)
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":
+                warehouse = FulfillmentWarehouse(raw, context, mapping)
                 result, numbers = fulfillment(
                     warehouse, business_date, days, signed=ruling.method == "signed_quantity"
                 )
             else:
+                warehouse = AnalyticsWarehouse(raw, context, mapping)
                 contracts = warehouse.contracts(db)
                 result = receivables(db, warehouse, business_date, days, contracts)
                 numbers = {text_value(row.values["contract_no"]) for row in contracts}

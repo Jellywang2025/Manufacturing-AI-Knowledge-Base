@@ -6,7 +6,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.analytics.playbook_evidence import current_document_ids, share_has_restrictions
+from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
+from app.modules.analytics.playbook_evidence import (
+    current_document_ids,
+    lock_documents,
+    share_has_restrictions,
+)
 from app.modules.analytics.playbook_service import (
     ADVICE,
     RECEIVABLES_DOMAIN,
@@ -16,11 +21,13 @@ from app.modules.analytics.playbook_service import (
 )
 from app.modules.analytics.report_models import AnalysisReport, AnalysisRun, ReportGrant
 from app.modules.knowledge.permissions import current_operation_condition
+from app.modules.knowledge.qa_material import lock_readers
 from app.modules.system.models import Department, User, as_utc
 from app.modules.system.service import audit
 
 REPORT_READ = "analytics:report:read"
 SHARE_ACTION = "analytics.report.share"
+DATA_SCOPE_NOTICE = "报告包含超出当前可查范围的经营数据，本次仅显示报告信息。"
 SHARE_RISK = "报告引用了受限合同条款。请核对分享对象并确认风险。报告分享不授予合同原件查阅权限。"
 
 
@@ -34,7 +41,8 @@ class ReportSummary(BaseModel):
 
 
 class ReportDetail(ReportSummary):
-    snapshot: AnalysisResult
+    snapshot: AnalysisResult | None
+    data_notice: str | None = None
 
 
 class ShareOption(BaseModel):
@@ -60,6 +68,7 @@ def record_run(db: Session, context: PermissionContext, result: AnalysisResult) 
         scene=result.scene,
         generated_at=result.generated_at,
         snapshot=result.model_dump(mode="json"),
+        data_scope=ScopeEnvelope.from_context(context).model_dump(mode="json"),
     )
     db.add(run)
     db.flush()
@@ -137,6 +146,7 @@ def save_report(
     db: Session, context: PermissionContext, analysis_id: int, title: str
 ) -> ReportSummary:
     workspace_id, user_id = context.selected_workspace(), actor(context)
+    verify_scope(db, context)
     run = db.scalar(
         select(AnalysisRun).where(
             AnalysisRun.id == analysis_id,
@@ -148,6 +158,7 @@ def save_report(
     )
     if run is None:
         raise HTTPException(404, "当前可查范围没有这次分析")
+    require_snapshot_scope(context, run)
     report = AnalysisReport(workspace_id=workspace_id, user_id=user_id, run_id=run.id, title=title)
     db.add(report)
     db.flush()
@@ -174,9 +185,14 @@ def require_report(
 
 
 def read_report(db: Session, context: PermissionContext, report_id: int) -> ReportDetail:
+    verify_scope(db, context)
     report, run = require_report(db, context, report_id)
+    metadata = summary(report, run.scene, run.generated_at, context).model_dump()
+    if not can_read_snapshot(context, run):
+        return ReportDetail(**metadata, snapshot=None, data_notice=DATA_SCOPE_NOTICE)
     result = AnalysisResult.model_validate(run.snapshot)
     ids = {row.document_id for row in result.evidence if isinstance(row, DocumentEvidence)}
+    lock_documents(db, context.selected_workspace(), ids)
     allowed = current_document_ids(db, context, ids)
     if ids - allowed:
         result.evidence = [
@@ -187,13 +203,22 @@ def read_report(db: Session, context: PermissionContext, report_id: int) -> Repo
         result.evidence_notice = RESTRICTED_NOTICE
         # 历史归因可能关联已无权阅读的文档，统一回落到公开的场景跟进动作。
         result.narrative = ADVICE[result.scene]
-    return ReportDetail(
-        **summary(report, run.scene, run.generated_at, context).model_dump(), snapshot=result
-    )
+    return ReportDetail(**metadata, snapshot=result)
+
+
+def can_read_snapshot(context: PermissionContext, run: AnalysisRun) -> bool:
+    return ScopeEnvelope.from_context(context).covers(ScopeEnvelope.model_validate(run.data_scope))
+
+
+def require_snapshot_scope(context: PermissionContext, run: AnalysisRun) -> None:
+    if not can_read_snapshot(context, run):
+        raise HTTPException(403, "当前经营数据范围无法覆盖该分析")
 
 
 def share_options(db: Session, context: PermissionContext, report_id: int) -> ShareOptions:
-    require_report(db, context, report_id, owner=True)
+    verify_scope(db, context)
+    _, run = require_report(db, context, report_id, owner=True)
+    require_snapshot_scope(context, run)
     workspace_id = context.selected_workspace()
     users = db.execute(
         select(User.id, User.username)
@@ -225,7 +250,9 @@ def share(
     department_ids: set[int],
     acknowledged: bool,
 ) -> None:
+    verify_scope(db, context)
     report, run = require_report(db, context, report_id, owner=True, lock=True)
+    require_snapshot_scope(context, run)
     workspace_id = context.selected_workspace()
     if not (user_ids or department_ids):
         raise HTTPException(422, "请选择分享人员或部门")
@@ -253,6 +280,8 @@ def share(
     docs = [row for row in result.evidence if isinstance(row, DocumentEvidence)]
     # 当时的保护标记保留，权限后来收紧仍然重新要求确认。
     ids = {row.document_id for row in docs}
+    lock_documents(db, workspace_id, ids)
+    lock_readers(db, workspace_id, users)
     restricted = any(row.restricted for row in docs) or share_has_restrictions(
         db,
         context,

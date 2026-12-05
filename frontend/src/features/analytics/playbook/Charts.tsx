@@ -22,7 +22,17 @@ export default function Chart({ data, trend = false }: { data: ChartData; trend?
       animation: false,
       color: ['#3658b5', '#087f77', '#a64e15', '#7a5096'],
       textStyle: { fontFamily: 'inherit', fontWeight: 400 },
-      tooltip: { trigger: 'axis', renderMode: 'richText' },
+      tooltip: {
+        trigger: 'axis', renderMode: 'richText',
+        formatter: (value) => {
+          const points = Array.isArray(value) ? value : [value];
+          const index = points[0]?.dataIndex;
+          if (index === undefined) return '';
+          return [data.categories[index], ...data.series.map((series) =>
+            `${series.name} · ${series.data[index] ?? '暂无'} ${data.unit}`,
+          )].join('\n');
+        },
+      },
       legend: trend && data.series.length > 1 ? { top: 0 } : undefined,
       grid: { left: 12, right: 16, top: trend ? 44 : 28, bottom: 8, outerBoundsMode: 'same' },
       xAxis: {

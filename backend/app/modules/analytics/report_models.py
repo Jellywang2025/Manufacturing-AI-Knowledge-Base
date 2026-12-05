@@ -17,6 +17,7 @@ class AnalysisRun(Base):
     scene: Mapped[str] = mapped_column(String(20))
     generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSON)
+    data_scope: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class AnalysisReport(Base):

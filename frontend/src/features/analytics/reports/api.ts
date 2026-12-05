@@ -6,7 +6,7 @@ export const reportsPath = '/analysis/reports';
 export type Report = {
   id: number; title: string; scene: Scene; generated_at: string; saved_at: string; can_share: boolean;
 };
-export type SavedReport = Report & { snapshot: Snapshot };
+export type SavedReport = Report & { snapshot: Snapshot | null; data_notice?: string | null };
 export type ShareOptions = {
   users: { id: number; name: string }[];
   departments: { id: number; name: string }[];
