@@ -73,7 +73,7 @@ DATE_SENTENCE_BOUNDARY = re.compile(r"[;；。]|(?<=[货毕])\s{2,}")
 OTHER_DATE_LABEL = re.compile(
     r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)[:=]?$"
 )
-ARRIVAL_NEGATION = r"(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
+ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
 )
@@ -518,7 +518,10 @@ def states_date_status(field: str, text: str) -> bool:
     if field == "delivery_date":
         label = r"(?<!实际)(?:约定)?(?:交货|交付|供货|到货)(?:日(?:期)?|时间|期限)"
     elif field == "actual_arrival_date":
-        label = r"(?:实际(?:到货|送达)|(?<!约定)(?<!实际)(?:到货|送达))(?:日(?:期)?|时间)"
+        label = (
+            r"(?<!约定)(?<!预计)(?<!预期)(?<!计划)(?<!暂定)(?<!拟定)(?<!要求)(?<!实际)"
+            r"(?:实际)?(?:到货|送达)(?:日(?:期)?|时间)"
+        )
     elif field == "completion_deadline":
         label = r"(?:全部)?(?:供货|交货|交付|到货|完成)截止(?:日(?:期)?|时间|期限)"
     return (
@@ -611,6 +614,18 @@ def date_sentences(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def covers_undated_sentence(
+    selection: SourceAnchor, line: SourceLine, text: str, start: int, end: int
+) -> bool:
+    left, _, right, _ = selection.bbox
+    if DATE_SPAN.search(text):
+        # 同行已识别其他日期时，只让限制约束它所在的分句。
+        span = date_x_span(line, text, start, end)
+        if span is None or 2 * (min(right, span[1]) - max(left, span[0])) <= right - left:
+            return False
+    return covers_field_box(selection, [line], left, right)
+
+
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
     if not dates or states_date_status(field, text):
@@ -674,14 +689,14 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             sentence = text[left_index:right_index]
             for missing in MISSING_DELIVERY_DATE.finditer(sentence):
                 before = re.split(r"[,，]", sentence[: missing.start()])
-                if any(CONDITION_LEAD.search(clause.strip()) for clause in before):
-                    span = date_x_span(original, text, left_index, right_index)
-                    relevant = not DATE_SPAN.search(text) or (
-                        span is not None
-                        and 2 * (min(right, span[1]) - max(left, span[0])) > right - left
-                    )
-                    if relevant and covers_field_box(selection, [original], left, right):
-                        return True
+                after = sentence[missing.end() :]
+                has_condition = CONDITION_CONTEXT.search(after) or any(
+                    CONDITION_LEAD.search(clause.strip()) for clause in before
+                )
+                if has_condition and covers_undated_sentence(
+                    selection, original, text, left_index, right_index
+                ):
+                    return True
             for token in DATE_SPAN.finditer(sentence):
                 before = re.split(r"[,，]", sentence[: token.start()])
                 after = sentence[token.end() :]
@@ -750,6 +765,16 @@ def has_date_status(field: str, selection: SourceAnchor, page: RecognitionPage) 
             if states_date_status(field, original.text):
                 return True
             text = normalized(original.text)
+            if field == "actual_arrival_date":
+                for start, end in date_sentences(text):
+                    sentence = text[start:end]
+                    if (
+                        not DATE_SPAN.search(sentence)
+                        and re.search(ARRIVAL_NEGATION, re.sub(r"\s+", "", sentence))
+                        and re.search(r"到货|送达", sentence)
+                        and covers_undated_sentence(selection, original, text, start, end)
+                    ):
+                        return True
             for token in DATE_SPAN.finditer(text):
                 before, after = text[: token.start()], text[token.end() :]
                 clause = (

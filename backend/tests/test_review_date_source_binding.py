@@ -278,6 +278,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "截至2031年4月19日尚未实际到货。",
         "乙方未于2031年4月19日实际到货。",
         "乙方未 于2031年4月19日实际到货。",
+        "乙方否认已于2031年4月19日到货。",
         "乙方于2031年4月19日未完成实际到货。",
         "乙方须于2031年4月19日实际到货。",
         "乙方将于2031年4月19日实际到货。",
@@ -468,6 +469,18 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "预计到货日期已作废；实际到货日期为2031年4月19日。",
+            "actual_arrival_date",
+            "2031-04-19",
+            204,
+        ),
+        (
+            "乙方应于2031年4月18日交货　　在收到预付款的情况下，2031年5月7日前供货完毕。",
+            "delivery_date",
+            "2031-04-18",
+            204,
+        ),
+        (
             "约定交货日期：2031年4月18日；2031年5月7日前供货完毕；上述两个日期均待双方确认。",
             "completion_deadline",
             "2031-05-07",
@@ -554,6 +567,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
     )
     if "以质检通过为前提" in raw:
         box = original["bbox"]
+    if raw.startswith("乙方应于2031年4月18日交货　　"):
+        box = [x1, y1, x1 + width * 0.42, y2]
     source = {
         "page_no": original["page_no"],
         "bbox": box,
@@ -624,6 +639,60 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     }
     assert_status(decide(case, [change]), 422)
     assert "actual_arrival_date" not in formal(case)
+
+
+@pytest.mark.parametrize(
+    "field, original, reread, value",
+    [
+        (
+            "actual_arrival_date",
+            "乙方尚未实际到货。",
+            "乙方已于2031年4月19日到货。",
+            "2031-04-19",
+        ),
+        (
+            "delivery_date",
+            "乙方应于交货，以质检通过为前提。",
+            "乙方应于2031年4月18日交货。",
+            "2031-04-18",
+        ),
+    ],
+)
+def test_reread_preserves_a_limitation_when_the_original_date_was_omitted(
+    review_case: ReviewCase, field: str, original: str, reread: str, value: str
+) -> None:
+    case = review_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    page_text = reread
+
+    class Limitation:
+        def recognize_page(self, original_bytes: bytes, page_no: int, *, engine: str):
+            lines = case.recognition.recognize_page(original_bytes, page_no, engine=engine)
+            if page_no == 2:
+                return [
+                    *(item for item in lines if item["text"] != DELIVERY_DATE),
+                    line(page_text, 48, 660),
+                ]
+            return lines
+
+    app.state.ocr_provider = Limitation()
+    recognize(case, force=True)
+    item = review_items(case)[field]
+    assert_status(decide(case, [{"item_id": item["id"], "action": "KEEP_PENDING"}]), 204)
+    page_text = original
+    recognize(case, force=True)
+    item = review_items(case)[field]
+    visible = line(original, 48, 660)
+    page_text = reread
+    change = {
+        "item_id": item["id"],
+        "action": "CORRECT",
+        "value": value,
+        "source": {"page_no": 2, "bbox": visible["bbox"], "text": reread},
+    }
+    assert_status(decide(case, [change]), 422)
+    assert field not in formal(case)
 
 
 @pytest.mark.parametrize(
