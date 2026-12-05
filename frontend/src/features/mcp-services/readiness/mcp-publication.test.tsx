@@ -123,7 +123,7 @@ test('AC-05 黄灯确认过期后展示最新告警，须再次手动确认且�
   expect(publishAttempts).toEqual([firstAttempt]);
   expect(await main.findByText(revisedWarning.message)).toBeVisible();
   expect(main.queryByText('已发布')).not.toBeInTheDocument();
-  expect(main).not.toHaveTextContent(revisedRevision);
+  expect(screen.getByRole('main')).not.toHaveTextContent(revisedRevision);
   expect(publishAttempts).toEqual([firstAttempt]);
 
   if (!screen.queryByRole('dialog')) await user.click(main.getByRole('button', { name: publishButton }));
