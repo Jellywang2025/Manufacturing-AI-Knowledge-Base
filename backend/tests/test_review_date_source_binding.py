@@ -420,6 +420,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "首批电机调试合格后，乙方应于交货　　2031年5月7日前供货完毕。",
+            "completion_deadline",
+            "2031-05-07",
+            204,
+        ),
+        (
             "付款日期为2031年4月20日，约定交货日期：2031年4月18日。",
             "delivery_date",
             "2031-04-18",
@@ -546,6 +552,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         if status == 422 and raw.startswith(("2031", "乙方"))
         else [x1 + width * split, y1, x2, y2]
     )
+    if "以质检通过为前提" in raw:
+        box = original["bbox"]
     source = {
         "page_no": original["page_no"],
         "bbox": box,
@@ -574,18 +582,30 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         assert field not in result
 
 
-def test_a_date_reread_cannot_reassign_the_selected_payment_cell(review_case: ReviewCase) -> None:
+@pytest.mark.parametrize("layout", ["inline", "split", "label_only"])
+def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
+    review_case: ReviewCase, layout: str
+) -> None:
     case = review_case
     app = case.client.app
     assert isinstance(app, FastAPI)
     supplied = line("约定付款日期为2031年4月20日，实际到货日期为2031年4月19日。", 48, 660)
     x1, y1, x2, y2 = supplied["bbox"]
     first_cell = [x1, y1, (x1 + x2) / 2, y2]
+    originals = [supplied]
+    if layout != "inline":
+        first_cell = [0.33, 0.80, 0.53, 0.84]
+        originals = [
+            {**line("约定付款日期：", 48, 640), "bbox": [0.06, 0.80, 0.31, 0.84]},
+            line("乙方已于2031年4月19日到货。", 48, 680),
+        ]
+        if layout == "split":
+            originals.append({**line("2031年4月20日", 205, 640), "bbox": first_cell})
 
     class PaymentAndArrival:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
-            return [*lines, supplied] if page_no == 2 else lines
+            return [*lines, *originals] if page_no == 2 else lines
 
     class RereadMislabelsPayment:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):

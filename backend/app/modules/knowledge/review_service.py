@@ -69,6 +69,10 @@ DATE_VOID = re.compile(r"作废|废止|取消|不再适用")
 DATE_CLAUSE_SEPARATOR = ",，;；。"
 DATE_CLAUSE_BOUNDARY = rf"[{DATE_CLAUSE_SEPARATOR}]"
 DATE_COLUMN_BOUNDARY = rf"{DATE_CLAUSE_BOUNDARY}|\s{{2,}}"
+DATE_SENTENCE_BOUNDARY = re.compile(r"[;；。]|(?<=[货毕])\s{2,}")
+OTHER_DATE_LABEL = re.compile(
+    r"(?:实付|付款|支付|签订|签署|验收|结算|发票)(?:日期|时间|日|期限)[:=]?$"
+)
 ARRIVAL_NEGATION = r"(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 MISSING_DELIVERY_DATE = re.compile(
     r"((?:应当?|须|必须|约定)(?:在|于))(?=\s*(?:交货|交付|供货|到货|送达))"
@@ -597,6 +601,16 @@ def date_classification_line(line: SourceLine) -> SourceLine:
     return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
 
 
+def date_sentences(text: str) -> list[tuple[int, int]]:
+    spans = []
+    start = 0
+    for separator in DATE_SENTENCE_BOUNDARY.finditer(text):
+        spans.append((start, separator.start()))
+        start = separator.end()
+    spans.append((start, len(text)))
+    return spans
+
+
 def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[str] | None:
     dates = list(DATE_SPAN.finditer(text))
     if not dates or states_date_status(field, text):
@@ -624,9 +638,9 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         if date_reference_requires_review(text, token):
             continue
         before, after = text[: token.start()], text[token.end() :]
-        if len(dates) > 1 or other_status:
+        if len(dates) > 1 or other_status or DATE_SENTENCE_BOUNDARY.search(before):
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            separator = DATE_COLUMN_BOUNDARY if len(dates) > 1 else r"[;；。]"
+            separator = DATE_COLUMN_BOUNDARY if len(dates) > 1 else DATE_SENTENCE_BOUNDARY
             previous = re.split(separator, before)
             if len(previous) > 1 and CONDITION_LEAD.search(previous[-2]):
                 continue
@@ -634,7 +648,9 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
             parts = re.split(separator, after, maxsplit=1)
             after = parts[0]
             if len(parts) > 1 and re.match(
-                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern})", parts[1]
+                rf"\s*(?:但|惟)?\s*(?:{DATE_UNCERTAIN.pattern}|{DATE_VOID.pattern}"
+                rf"|{CONDITION_CONTEXT.pattern})",
+                parts[1],
             ):
                 continue
             if DATE_SPAN.search(before + after):
@@ -654,16 +670,17 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
     left, _, right, _ = selection.bbox
     for original in page.lines:
         text = normalized(original.text)
-        for segment in re.finditer(r"[^;；。]+", text):
-            sentence = segment[0]
+        for left_index, right_index in date_sentences(text):
+            sentence = text[left_index:right_index]
             for missing in MISSING_DELIVERY_DATE.finditer(sentence):
                 before = re.split(r"[,，]", sentence[: missing.start()])
                 if any(CONDITION_LEAD.search(clause.strip()) for clause in before):
-                    span = date_x_span(original, text, *segment.span())
-                    if span and (
-                        2 * (min(right, span[1]) - max(left, span[0])) > right - left
-                        and covers_field_box(selection, [original], left, right)
-                    ):
+                    span = date_x_span(original, text, left_index, right_index)
+                    relevant = not DATE_SPAN.search(text) or (
+                        span is not None
+                        and 2 * (min(right, span[1]) - max(left, span[0])) > right - left
+                    )
+                    if relevant and covers_field_box(selection, [original], left, right):
                         return True
             for token in DATE_SPAN.finditer(sentence):
                 before = re.split(r"[,，]", sentence[: token.start()])
@@ -676,7 +693,7 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
                     or CONDITION_CONTEXT.search(after)
                 ):
                     continue
-                start, end = (segment.start() + index for index in token.span())
+                start, end = (left_index + index for index in token.span())
                 span = date_x_span(original, text, start, end)
                 if span and covers_field_box(selection, [original], *span):
                     return True
@@ -775,17 +792,32 @@ def selected_date_cells(
 def reread_preserves_date_location(
     field: str, selection: SourceAnchor, original: RecognitionPage, checked: RecognitionPage
 ) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    for line in original.lines:
+        left, top, right, bottom = line.bbox
+        if (
+            (0 <= x1 - right <= 0.04 or left < x2 and right > x1)
+            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
+            and OTHER_DATE_LABEL.search(re.sub(r"\s+", "", normalized(line.text)))
+        ):
+            # 相邻标签已给漏读的值格定性，第二次阅读不能把付款等日期改成收货或交货。
+            return False
     known = selected_date_cells(selection, original)
     if not known:
         return True
     reread = selected_date_cells(selection, checked)
     if len(known) != 1 or len(reread) != 1:
         return False
-    _, text, start, end = next(iter(known))
+    box, text, start, end = next(iter(known))
+    has_label = any(
+        len(line.sources) > 1
+        and line.sources[-1].bbox == box
+        and normalized(line.sources[-1].text) == text
+        for line in page_lines(original)
+    )
     # 初读已有日期和上下文时，补读只能补清数值，不能改写已选日期所在条款的归属。
-    if any(char.isalnum() for char in text[:start] + text[end:]) and not date_source(
-        field, selection, original
-    ):
+    has_context = has_label or any(char.isalnum() for char in text[:start] + text[end:])
+    if has_context and not date_source(field, selection, original):
         return False
     x1, y1, x2, y2 = next(iter(known.values()))
     left, top, right, bottom = next(iter(reread.values()))
