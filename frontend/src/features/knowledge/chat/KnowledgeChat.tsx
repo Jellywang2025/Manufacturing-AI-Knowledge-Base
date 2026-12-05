@@ -73,16 +73,17 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
 
   const run = useCallback(async (load: (signal: AbortSignal) => Promise<{
     value: Answer; citation?: Citation;
-  }>, id?: number) => {
+  }>, id?: number, retainDrawer = false) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setOriginalReady(false);
-    setView({ kind: 'loading', id });
+    if (!retainDrawer) setView({ kind: 'loading', id });
     try {
       const result = await load(controller.signal);
       if (controller.signal.aborted) return;
       setView({ kind: 'answer', ...result });
+      if (retainDrawer) setOriginalReady(true);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) accessLost(error.message);
@@ -122,25 +123,34 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
     });
   }
 
-  function openCitation(id: number, citationId: number) {
+  const readCitation = useCallback(async (id: number, citationId: number, signal: AbortSignal) => {
     const answerPath = `${path}/${id}`;
+    const value = await api<Answer>(answerPath, { signal });
+    const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
+    if (source.id !== citationId || !value.citations.some((item) =>
+      item.id === citationId && item.document_id === source.document_id)) {
+      throw new ApiError(404, '资料不存在或无权访问');
+    }
+    return {
+      value: { ...value, citations: value.citations.map((item) => item.id === citationId ? source : item) },
+      citation: source,
+    };
+  }, [api, path]);
+
+  function openCitation(id: number, citationId: number) {
     returnFocus.current = citationId;
-    void run(async (signal) => {
-      const value = await api<Answer>(answerPath, { signal });
-      const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
-      if (source.id !== citationId || !value.citations.some((item) =>
-        item.id === citationId && item.document_id === source.document_id)) {
-        throw new ApiError(404, '资料不存在或无权访问');
-      }
-      return {
-        value: { ...value, citations: value.citations.map((item) => item.id === citationId ? source : item) },
-        citation: source,
-      };
-    }, id);
+    void run((signal) => readCitation(id, citationId, signal), id);
   }
 
-  const sourceReady = useCallback(() => setOriginalReady(true), []);
-  const sourceLoading = useCallback(() => setOriginalReady(false), []);
+  const citationId = citation?.id;
+  const sourceReady = useCallback(() => {
+    if (currentId === undefined || citationId === undefined) return;
+    void run((signal) => readCitation(currentId, citationId, signal), currentId, true);
+  }, [citationId, currentId, readCitation, run]);
+  const sourceLoading = useCallback(() => {
+    request.current?.abort();
+    setOriginalReady(false);
+  }, []);
 
   return <div className={citation ? 'knowledge-questions with-citation' : 'knowledge-questions'}>
     <div className="knowledge-thread">
@@ -184,8 +194,10 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
               return <li key={item.id}><Button aria-pressed={currentId === item.id}
                 onClick={() => { returnFocus.current = null; openHistory(item.id); }}>
                 <span>{item.question}</span>
-                {Number.isFinite(time) ? <time className="muted tabular" dateTime={item.created_at}>{historyTime.format(time)}</time>
-                  : duplicate && <small className="muted tabular">记录 {item.id}</small>}
+                {(Number.isFinite(time) || duplicate) && <span>
+                  {Number.isFinite(time) && <time className="muted tabular" dateTime={item.created_at}>{historyTime.format(time)}</time>}
+                  {duplicate && <small className="muted tabular"> · 记录 {item.id}</small>}
+                </span>}
               </Button></li>;
             })}
           </ul> : <p className="muted">此空间暂无提问记录。</p>}</ResourceState>
@@ -194,6 +206,7 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
       </Panel>
     </div>
     {answer && citation && <CitationDrawer key={`${answer.id}/${citation.id}`} api={api} citation={citation} transfer={transfer}
+      ready={originalReady}
       onClose={() => {
         if (originalReady) setView({ kind: 'answer', value: answer });
         else openHistory(answer.id);

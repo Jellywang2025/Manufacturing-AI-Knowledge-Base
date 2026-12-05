@@ -63,7 +63,9 @@ test('引用两处展示同一更正值，翻页核验期间关闭需要重新�
     id: 8, document_id: 46, filename: file, excerpt: '历史采购金额', page_no: 1, bbox: [0.1, 0.2, 0.3, 0.4],
     preview_url: '/api/v1/knowledge/documents/46/preview?page=1', corrected: false,
   };
+  const otherCitation = { ...citation, id: 10, document_id: 47, filename: '采购谈判记录.pdf' };
   let revoked = false;
+  let otherSourceRevoked = false;
   let pageRequest: AbortSignal | null | undefined;
   let resolvePage!: (response: Response) => void;
   const pendingPage = new Promise<Response>((resolve) => { resolvePage = resolve; });
@@ -73,18 +75,23 @@ test('引用两处展示同一更正值，翻页核验期间关闭需要重新�
   });
   const user = startChat(async (path, options) => {
     if (path === questions) return Response.json([question]);
-    if (path === `${questions}/6`) return Response.json(revoked
-      ? { ...question, answer: '原回答已受权限限制。', citations: [] }
-      : { ...question, answer: '历史采购价为 33 万元。', citations: [citation] });
+    if (path === `${questions}/6`) {
+      if (revoked) return Response.json({ ...question, answer: '原回答已受权限限制。', citations: [] });
+      if (otherSourceRevoked) return Response.json({ ...question, answer: '部分引用已受权限限制。', citations: [citation] });
+      return Response.json({ ...question, answer: '历史采购价为 33 万元。', citations: [citation, otherCitation] });
+    }
     if (path === `${questions}/6/citations/8`) return Response.json({
       ...citation, corrected: true, replacement: { id: 9, value: '290000' },
     });
-    if (path === '/knowledge/documents/46/preview?page=1') return new Response(new Uint8Array([137, 80, 78, 71]), {
-      headers: { 'Content-Type': 'image/png', 'X-Page-Count': '2' },
-    });
-    if (path === '/knowledge/documents/46/preview?page=2') {
+    if (path === '/knowledge/documents/46/preview?page=2' && revoked) {
       pageRequest = options?.signal;
       return pendingPage;
+    }
+    if (path === '/knowledge/documents/46/preview?page=2') otherSourceRevoked = true;
+    if (path.startsWith('/knowledge/documents/46/preview?page=')) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        headers: { 'Content-Type': 'image/png', 'X-Page-Count': '2' },
+      });
     }
     throw new Error(`未预期的请求 ${path}`);
   });
@@ -94,6 +101,13 @@ test('引用两处展示同一更正值，翻页核验期间关闭需要重新�
   const drawer = await screen.findByRole('dialog', { name: '引用证据' });
   expect(await within(drawer).findByText('已更正 · 当前值 290000')).toBeVisible();
   expect(await screen.findByRole('button', { name: /机床合同.pdf.*已更正.*290000/ })).toBeVisible();
+  expect(screen.getByRole('button', { name: '采购谈判记录.pdf' })).toBeVisible();
+  await user.click(within(drawer).getByRole('button', { name: '下一页' }));
+  expect(await screen.findByText('部分引用已受权限限制。')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '采购谈判记录.pdf' })).not.toBeInTheDocument();
+  expect(screen.queryByText('历史采购价为 33 万元。')).not.toBeInTheDocument();
+  await user.click(within(drawer).getByRole('button', { name: '上一页' }));
+  expect(await within(drawer).findByText('已更正 · 当前值 290000')).toBeVisible();
 
   revoked = true;
   await user.click(within(drawer).getByRole('button', { name: '下一页' }));
@@ -134,4 +148,50 @@ test('历史列表收到空间拒绝后清除回答并取消在途的历史详�
   expect(detailSignal?.aborted).toBe(true);
   await act(() => resolveDetail(Response.json(record)));
   expect(screen.queryByText(record.answer)).not.toBeInTheDocument();
+});
+
+test('再次校准后从原引用打开最新更正依据和原页位置', async () => {
+  const questions = '/knowledge/spaces/4/questions';
+  const question = { id: 9, question: '采购款如何校准？' };
+  const filename = '检测设备合同.pdf';
+  const intermediate = { id: 61, value: '310000', label: '采购款',
+    evidence: [{ page_no: 1, bbox: [0.15, 0.2, 0.45, 0.35], text: '上一版采购款' }] };
+  const current = { id: 62, value: '250000', label: '采购款',
+    evidence: [{ page_no: 2, bbox: [0.3, 0.33, 0.76, 0.45], text: '最新核准采购款' }] };
+  let recalibrated = false;
+  const quote = () => ({
+    id: 8, document_id: 46, filename, excerpt: '历史采购款', page_no: 1, bbox: [0.1, 0.2, 0.3, 0.4],
+    preview_url: '/api/v1/knowledge/documents/46/preview?page=1', corrected: true,
+    replacement: recalibrated ? { id: current.id, value: current.value } : { id: intermediate.id, value: intermediate.value },
+  });
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:calibrated-origin'; }
+    static revokeObjectURL() {}
+  });
+  const user = startChat(async (path) => {
+    if (path === questions) return Response.json([question]);
+    if (path === `${questions}/9`) return Response.json({ ...question, answer: '当时列示采购款 40 万元。', citations: [quote()] });
+    if (path === `${questions}/9/citations/8`) return Response.json(quote());
+    if (path === '/knowledge/documents/46/formal-evidence/61') {
+      return Response.json({ ...intermediate, corrected: true, replacement: current });
+    }
+    if (path === '/knowledge/documents/46/formal-evidence/62') return Response.json({ ...current, corrected: false });
+    if (path.startsWith('/knowledge/documents/46/preview?page=')) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        headers: { 'Content-Type': 'image/png', 'X-Page-Count': '2' },
+      });
+    }
+    throw new Error(`未预期的请求 ${path}`);
+  });
+  await user.selectOptions(await screen.findByLabelText('知识空间'), '4');
+  await user.click(await screen.findByRole('button', { name: question.question }));
+  await user.click(await screen.findByRole('button', { name: new RegExp(filename) }));
+  const drawer = await screen.findByRole('dialog', { name: '引用证据' });
+  expect(await within(drawer).findByText('已更正 · 当前值 310000')).toBeVisible();
+  recalibrated = true;
+  await user.click(within(drawer).getByRole('button', { name: '查看更正依据' }));
+  expect(await within(drawer).findByText('已更正 · 当前值 250000')).toBeVisible();
+  expect(await within(drawer).findByLabelText('原文高亮')).toHaveStyle({ left: '30%', top: '33%' });
+  expect(await within(drawer).findByRole('img', { name: /第 2 页/ })).toBeVisible();
+  expect(screen.queryByText(/310000/)).not.toBeInTheDocument();
 });
