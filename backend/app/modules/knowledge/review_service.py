@@ -720,12 +720,10 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
         superseded = any(
             old and end <= token.start() for _, end, old in date_status_clauses(field, text)
         )
-        if len(dates) > 1 or superseded or other_status or DATE_SENTENCE_BOUNDARY.search(before):
+        boundary = DATE_COLUMN_BOUNDARY if len(dates) > 1 or superseded else DATE_SENTENCE_BOUNDARY
+        sentences = date_sentences(text, boundary)
+        if len(sentences) > 1 or other_status:
             # 同行的业务日期可独立成句，仍须各自有明确原文。
-            boundary = (
-                DATE_COLUMN_BOUNDARY if len(dates) > 1 or superseded else DATE_SENTENCE_BOUNDARY
-            )
-            sentences = date_sentences(text, boundary)
             index = next(
                 (
                     index
