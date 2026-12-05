@@ -27,6 +27,8 @@ docker compose --env-file deploy/.env \
   -f deploy/docker-compose.yml -f deploy/docker-compose.ocr.yml up -d --pull never --no-build
 ```
 
+离线部署从同一份 `deploy/.env` 读取[问答模型配置](../docs/tech-architecture.md#3-双形态部署与网络拓扑)。`DEFAULT_EMBEDDING_MODEL` 填写厂内模型服务的检索向量模型名，留空时沿用当前对话模型。
+
 数据库已有扫描识别、复核、证据或校准记录时，迁移会拒绝删除这些表的降级。PostgreSQL 扫描复核降级沿用项目默认的读已提交事务，确保拿到表锁后能看见刚提交的记录。需要回退应用版本时，从与目标版本匹配的升级前备份恢复，并先核对备份后新增的业务记录。
 
 ## 产品操作
