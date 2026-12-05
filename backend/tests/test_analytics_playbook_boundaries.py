@@ -1,5 +1,6 @@
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 
+import pytest
 from test_analytics_playbook_contract import (
     COLLECTION,
     FULFILLMENT,
@@ -13,6 +14,13 @@ from test_analytics_reports_contract import REPORTS
 from test_contract_link_transfer_contract import contract_records
 from test_knowledge_library_contract import document_url
 
+from app.modules.analytics.playbook_service import (
+    AnalysisResult,
+    Chart,
+    FactRow,
+    attribution_options,
+)
+from app.modules.analytics.playbook_traces import RawEvidence
 from tests.test_analytics_overview_contract import DAYS, checked, read
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
@@ -134,23 +142,29 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     assert result["checks"][0]["passed"] is False
 
 
+@pytest.mark.parametrize("embedded_receipt", [False, True])
 def test_conflicting_receipt_originals_are_retained_in_the_export(
     playbook_case: PlaybookCase,
+    embedded_receipt: bool,
 ) -> None:
     case = playbook_case
     client = case.client
     draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
     main = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
     fields = ("shipment_no", "customer_signed_at", "signed_quantity")
-    batches = set()
-    for name, amount in (("receipt_primary", 4), ("receipt_secondary", 7)):
+    number = "SH-101" if embedded_receipt else "SH-103"
+    batches = {case.shipment_batch} if embedded_receipt else set()
+    incoming = [("receipt_secondary", 7)]
+    if not embedded_receipt:
+        incoming.append(("receipt_primary", 4))
+    for name, amount in incoming:
         table = f"raw_{name}"
         batch = land_sheet(
             client,
             case.admin,
             name,
             ["receipt_no", *fields],
-            [(name, "SH-103", (case.today - timedelta(days=2)).isoformat(), amount)],
+            [(name, number, (case.today - timedelta(days=2)).isoformat(), amount)],
         )
         batches.add(batch)
         draft["bindings"].append(
@@ -164,8 +178,8 @@ def test_conflicting_receipt_originals_are_retained_in_the_export(
         )
     publish_mapping_and_ruling(case, draft)
     run = run_analysis(case, case.chair, FULFILLMENT)
-    assert any("SH-103" in warning and "相互冲突的签收单" in warning for warning in run["warnings"])
-    row = next(item for item in run["rows"] if item["number"] == "SH-103")
+    assert any(number in warning and "相互冲突的签收单" in warning for warning in run["warnings"])
+    row = next(item for item in run["rows"] if item["number"] == number)
     assert "已签收量" not in row["facts"]
     saved = client.post(
         REPORTS,
@@ -175,9 +189,39 @@ def test_conflicting_receipt_originals_are_retained_in_the_export(
     checked(saved, 201)
     snapshot = read(client, case.chair.auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
     sources = [row for row in snapshot["evidence"] if row.get("label") == "冲突待核签收单"]
-    assert {row["raw_doc_no"] for row in sources} == {"receipt_primary", "receipt_secondary"}
-    assert {row["observed_quantity"] for row in sources} == {"4", "7"}
+    first_record, first_amount = (number, "25") if embedded_receipt else ("receipt_primary", "4")
+    assert {row["raw_doc_no"] for row in sources} == {first_record, "receipt_secondary"}
+    assert {row["observed_quantity"] for row in sources} == {first_amount, "7"}
     assert {row["batch_id"] for row in sources} == batches <= set(snapshot["batch_ids"])
+
+
+def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number() -> None:
+    chart = Chart(title="数量", unit="件", categories=[], series=[])
+    result = AnalysisResult(
+        scene=FULFILLMENT,
+        business_date=date(2031, 3, 30),
+        generated_at=datetime(2031, 3, 30, tzinfo=UTC),
+        metrics={},
+        metric_definitions={},
+        chart=chart,
+        trend=chart,
+        narrative="核对交期",
+        rows=[FactRow(
+            number="SO-01", category="已确认延期", facts={"待发量": "4"},
+            object_code="sales_orders", reason="待发量已超过交期",
+        )],
+        evidence=[
+            RawEvidence(
+                raw_doc_no="SO-01", business_no="SO-01", batch_id=1, source_system="台账",
+                label="销售订单", object_code="sales_orders",
+            ),
+            RawEvidence(
+                raw_doc_no="SO-01", business_no="SO-01", batch_id=2, source_system="台账",
+                label="框架合同约定数量", object_code="contracts",
+            ),
+        ],
+    )
+    assert attribution_options(result)[0].evidence_indices == [0]
 
 
 def test_stale_manual_contract_link_follows_standard_reviewability(

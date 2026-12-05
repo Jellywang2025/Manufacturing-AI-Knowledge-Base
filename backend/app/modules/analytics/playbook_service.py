@@ -128,6 +128,7 @@ class FactRow(BaseModel):
     number: str
     category: str
     facts: dict[str, str]
+    object_code: str | None = Field(default=None, exclude=True)
     reason: str | None = Field(default=None, exclude=True)
     contract_no: str | None = Field(default=None, exclude=True)
     contract_record_id: str | None = Field(default=None, exclude=True)
@@ -264,6 +265,7 @@ def raw_sources(
                 batch_id=batch_id,
                 source_system=table.batches[batch_id].source_system,
                 label=label,
+                object_code=obj,
             )
     return [result[key] for key in sorted(result)]
 
@@ -374,6 +376,7 @@ def fulfillment(
                 number=order.sales_order_no,
                 category=" · ".join(order.labels) or "销售订单",
                 facts=facts,
+                object_code="sales_orders",
                 reason=reason,
                 contract_no=(
                     next(iter(linked)) if not order.review_sources and len(linked) == 1 else None
@@ -396,6 +399,7 @@ def fulfillment(
                     number=shipment.shipment_no,
                     category="发货与签收",
                     facts=facts,
+                    object_code="shipments",
                     reason="签收量缺少唯一可核对依据" if shipment.signed_quantity is None else None,
                 )
             )
@@ -405,6 +409,7 @@ def fulfillment(
             FactRow(
                 number=item.work_order_no,
                 category=item.unallocated_label or "合产工单",
+                object_code="work_orders",
                 facts={
                     "总完工量": str(item.completed_quantity),
                     "待分配量": str(item.unallocated_quantity),
@@ -611,6 +616,7 @@ def receivables(
                 number=number,
                 category=row.status or "正常监测",
                 facts=facts,
+                object_code="contracts",
                 reason=reason,
                 contract_record_id=contract.id,
             )
@@ -666,7 +672,7 @@ def receivables(
 
 def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
     options = {}
-    number_counts = Counter(row.number for row in result.rows)
+    number_counts = Counter((row.object_code, row.number) for row in result.rows)
     for index, row in enumerate(result.rows):
         if row.reason is None:
             continue
@@ -675,8 +681,9 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
             if isinstance(item, RawEvidence):
                 matches = (
                     item.business_no == row.number
-                    and number_counts[row.number] == 1
-                    and (row.contract_record_id is None or item.label == "合同台账")
+                    and item.object_code is not None
+                    and item.object_code == row.object_code
+                    and number_counts[row.object_code, row.number] == 1
                 )
             elif isinstance(item, SettlementEvidence):
                 matches = item.record_id == row.contract_record_id

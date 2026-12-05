@@ -58,7 +58,7 @@ def framework_sources(
             signed_on = business_event_date(row["signed_date"])
             if number and (signed_on is None or signed_on <= day):
                 agreed = quantity(row["contract_quantity"])
-                source = warehouse.source(row, "框架合同约定数量", number)
+                source = warehouse.source(row, "框架合同约定数量", number, "contracts")
                 sources[number].append(
                     ContractSource(binding.source.table_name, agreed, signed_on, source)
                 )
