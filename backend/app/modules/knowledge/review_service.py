@@ -29,6 +29,7 @@ from app.modules.knowledge.review_extraction import (
     LABELS,
     NUMBER,
     OTHER_DATE,
+    TITLE,
     CandidateLine,
     Fact,
     calendar_value,
@@ -90,9 +91,9 @@ PROVISIONAL_DATE_LABEL = (
 DATE_LABELS_IN_COLUMNS = "|".join(
     [*DATE_ORIGIN_LABELS.values(), PROVISIONAL_DATE_LABEL, UNRELATED_DATE_LABEL]
 )
-# 空白后出现另一个明确标签时，它是新列的起点，列末空白仍属于左栏。
-NEXT_DATE_COLUMN = rf"(?:(?<=\s\s)|(?<=\s\s,)|(?<=\s\s,\s))(?=(?:{DATE_LABELS_IN_COLUMNS}))"
-DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}|{NEXT_DATE_COLUMN}")
+DATE_COLUMN_LABEL = re.compile(rf"(?:本?合同)?(?:{DATE_LABELS_IN_COLUMNS})")
+DATE_COLUMN_GAP = re.compile(r"\s{2,}(?:,\s*)?")
+DATE_SENTENCE_BOUNDARY = re.compile(rf"[;；。]|{AFTER_DATE_CLAUSE}\s{{2,}}")
 DATE_COLUMN_BOUNDARY = re.compile(rf"{DATE_CLAUSE_BOUNDARY}|{DATE_SENTENCE_BOUNDARY.pattern}")
 ARRIVAL_NEGATION = r"否认|(?:未|不|没(?:有)?|无|并非)(?:于|在|按|实际|曾|能|会|完成|到货|送达)"
 DATE_CONDITION_START = re.compile(
@@ -556,7 +557,10 @@ def date_status_clauses(field: str, text: str) -> Iterator[tuple[int, int, bool]
     for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
         clause = re.sub(r"\s+", "", text[start:end])
         if match := status.search(clause):
-            old = re.search(r"(?:原(?:定)?|旧(?:合同|条款)?)$", clause[: match.start()]) is not None
+            old = (
+                re.search(r"(?:原(?:定|合同|条款)?|旧(?:合同|条款)?)$", clause[: match.start()])
+                is not None
+            )
             yield start, end, old
 
 
@@ -578,7 +582,7 @@ def date_reference_requires_review(text: str, token: re.Match[str]) -> bool:
 
 
 def records_actual_arrival(before: str, after: str) -> bool:
-    sentences = DATE_SENTENCE_BOUNDARY.split(before)
+    sentences = [before[start:end] for start, end in date_sentences(before)]
     if len(sentences) > 1 and is_date_condition(re.split(DATE_CLAUSE_BOUNDARY, sentences[-2])[-1]):
         return False
     before = sentences[-1]
@@ -650,11 +654,18 @@ def is_date_condition(text: str) -> bool:
 def date_sentences(
     text: str, boundary: re.Pattern[str] = DATE_SENTENCE_BOUNDARY
 ) -> list[tuple[int, int]]:
+    boundaries = {separator.span() for separator in boundary.finditer(text)}
+    for gap in DATE_COLUMN_GAP.finditer(text):
+        # 下一个明确标签可能含 OCR 插入的空格。其起点才是列界，标签前的留白属于前一列。
+        if DATE_COLUMN_LABEL.match(re.sub(r"\s+", "", text[gap.end() :])):
+            boundaries.add((gap.end(), gap.end()))
     spans = []
     start = 0
-    for separator in boundary.finditer(text):
-        spans.append((start, separator.start()))
-        start = separator.end()
+    for left, right in sorted(boundaries):
+        if left < start or left == right == start:
+            continue
+        spans.append((start, left))
+        start = right
     spans.append((start, len(text)))
     return spans
 
@@ -663,6 +674,8 @@ def covers_undated_sentence(
     selection: SourceAnchor, line: SourceLine, text: str, start: int, end: int
 ) -> bool:
     left, _, right, _ = selection.bbox
+    if not text[end:].strip(" ,，;；。"):
+        end = len(text)
     span = date_x_span(line, text, start, end)
     return (
         span is not None
@@ -742,10 +755,10 @@ def date_in_field(field: str, text: str, sources: list[SourceLine]) -> re.Match[
 
 
 def has_delivery_condition(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
-    if field == "actual_arrival_date":
-        return False
+    arrival = field == "actual_arrival_date"
+    delivery_lines = [] if arrival else page.lines
     left, _, right, _ = selection.bbox
-    for original in page.lines:
+    for original in delivery_lines:
         text = normalized(original.text)
         sentences = date_sentences(text)
         for index, (left_index, right_index) in enumerate(sentences):
@@ -799,7 +812,14 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             if span is None or span[0] >= right or span[1] <= left:
                 continue
             text = clause[0]
-            if not DATE_SPAN.search(text):
+            target_field = field
+            if arrival:
+                if not date_in_field(field, text, [value_line]):
+                    continue
+                # 复用交货前提的相邻行几何判断，只用占位句检测关系。
+                text = "乙方应于2000年1月2日交货。"
+                target_field = "delivery_date"
+            elif not DATE_SPAN.search(text):
                 # 预读漏掉整个日期时，只用占位日期核验前提与原行的关系。
                 text = MISSING_DELIVERY_DATE.sub(r"\g<1>2000年1月2日", text)
             else:
@@ -819,7 +839,8 @@ def has_delivery_condition(field: str, selection: SourceAnchor, page: Recognitio
             )
             pair = page.model_copy(update={"lines": [prior_source, selected_source], "tables": []})
             if any(
-                item.field == field and prior_source in item.context for item in extract([pair])
+                item.field == target_field and prior_source in item.context
+                for item in extract([pair])
             ):
                 return True
     return False
@@ -930,6 +951,11 @@ def has_other_date_origin(field: str, selection: SourceAnchor, page: Recognition
         if 2 * (min(y2, bottom) - max(y1, top)) <= min(y2 - y1, bottom - top):
             continue
         text = normalized(line.text)
+        commercial = commercial_fact(CandidateLine(text, [line]))
+        if (
+            TITLE.fullmatch(text) or (commercial and commercial.value is not None)
+        ) and covers_field_box(selection, [line], x1, x2):
+            return True
         for start, end in date_sentences(text, DATE_COLUMN_BOUNDARY):
             label = re.sub(r"\s+", "", text[start:end]).rstrip(",，")
             if not (OTHER_DATE_LABEL.search(label) or other_label.search(label)):
@@ -1115,7 +1141,7 @@ def apply_decisions(
                     )
                     if original_page is not None:
                         if has_delivery_condition(current.field, selection, original_page):
-                            raise ValueError("所选日期仍有交货前提，请核对完整条款")
+                            raise ValueError("所选日期仍有前提，请核对完整条款")
                         if has_date_status(current.field, selection, original_page):
                             raise ValueError("所选日期仍待核实或已作废，请核对原件")
                         if len(selected_date_cells(selection, original_page)) > 1:

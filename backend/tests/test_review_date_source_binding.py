@@ -91,6 +91,22 @@ def test_wrong_date_source_rejects_the_entire_batch(
         x1, y1, x2, y2 = original["bbox"]
         wrong = {**original, "bbox": [x1, y1, x1 + (x2 - x1) * 0.24, y2]}
 
+    if wrong_origin in {"amount", "title"}:
+        app = case.client.app
+        assert isinstance(app, FastAPI)
+
+        class RereadMislabelsOtherCell:
+            def recognize_page(self, original: bytes, page_no: int, *, engine: str):
+                assert original == case.recognition.original and page_no == wrong["page_no"]
+                return [
+                    {
+                        **line("乙方应于2031年4月19日交货。", 48, 640),
+                        "bbox": wrong["bbox"],
+                    }
+                ]
+
+        app.state.ocr_provider = RereadMislabelsOtherCell()
+
     assert_status(
         decide(
             case,
@@ -302,6 +318,7 @@ def test_actual_arrival_has_its_own_date_source(review_case: ReviewCase, actual:
         "备注：如乙方已于2031年4月19日到货，请安排卸货。",
         "付款日期为2031年4月20日，如乙方已于2031年4月19日到货，请安排卸货。",
         "仅当甲方认定签收记录属实，才认定乙方已于2031年4月19日到货。",
+        "才认定乙方已于2031年4月19日到货。",
         "乙方已于2031年4月19日到货吗。",
         "乙方已于2031年4月19日到货了没有。",
         "乙方已于2031年4月19日到货的说法不实。",
@@ -335,7 +352,18 @@ def test_an_actual_arrival_date_requires_a_clause_recording_arrival(
     class MergedArrival:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str):
             lines = case.recognition.recognize_page(original, page_no, engine=engine)
-            return [*lines, line(actual_text, 48, 660)] if page_no == 2 else lines
+            if page_no != 2:
+                return lines
+            if actual_text.startswith("才认定"):
+                return [
+                    *lines,
+                    {
+                        **line("仅当甲方认定签收记录属实，", 48, 600),
+                        "bbox": [0.10, 0.75, 0.43, 0.79],
+                    },
+                    {**line(actual_text, 48, 640), "bbox": [0.10, 0.80, 0.70, 0.84]},
+                ]
+            return [*lines, line(actual_text, 48, 660)]
 
     app.state.ocr_provider = MergedArrival()
     recognize(case, force=True)
@@ -536,6 +564,12 @@ def test_an_actual_arrival_date_uses_its_own_cell_on_a_line_with_two_dates(
             204,
         ),
         (
+            "原合同约定交货日期已作废；乙方应于2031年4月20日交货。",
+            "delivery_date",
+            "2031-04-20",
+            204,
+        ),
+        (
             "原约定交货日期已作废，只有甲方同意，乙方应于2031年4月20日交货。",
             "delivery_date",
             "2031-04-20",
@@ -693,6 +727,8 @@ def test_a_specific_date_between_two_business_clauses_can_be_corrected(
         "blanks_before_comma",
         "only_comma",
         "next_signing_label",
+        "next_signing_label_space",
+        "next_signing_label_prefix",
     ],
 )
 def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
@@ -705,9 +741,13 @@ def test_a_date_reread_cannot_reassign_the_selected_payment_cell(
     x1, y1, x2, y2 = supplied["bbox"]
     first_cell = [x1, y1, (x1 + x2) / 2, y2]
     originals = [supplied]
-    if layout == "next_signing_label":
+    if layout.startswith("next_signing_label"):
+        signing_label = {
+            "next_signing_label_space": "签署 日期",
+            "next_signing_label_prefix": "合同签署日期",
+        }.get(layout, "签署日期")
         originals = [
-            {**supplied, "text": "付款日期为　　　　签署日期为2031年4月19日。"},
+            {**supplied, "text": f"付款日期为　　　　{signing_label}为2031年4月19日。"},
             line("实际到货日期为2031年4月19日。", 48, 700),
         ]
         first_cell = [x1 + (x2 - x1) * 0.23, y1, x1 + (x2 - x1) * 0.42, y2]
