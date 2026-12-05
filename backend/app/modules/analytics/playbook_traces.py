@@ -1,16 +1,19 @@
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.schemas import Order, WorkOrder
-from app.modules.analytics.warehouse import AnalyticsWarehouse
+from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
+from app.modules.knowledge.contract_router import identified_contracts
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Binding
@@ -25,8 +28,123 @@ class RawEvidence(BaseModel):
     source_system: str
     label: str
     object_code: str | None = Field(default=None, exclude=True)
+    contract_record_id: str | None = Field(default=None, exclude=True)
+    fact_row_index: int | None = None
     observed_date: date | None = None
     observed_quantity: Decimal | None = None
+    observed_amount: Decimal | None = None
+
+
+class ReceivablesWarehouse(AnalyticsWarehouse):
+    """让合同范围和到账读取沿用同一个业务日，并保留本次判定读取的原单。"""
+
+    def __init__(
+        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
+    ) -> None:
+        super().__init__(warehouse, context, mapping)
+        self.day = day
+        self.payment_rows: list[dict[str, object]] = []
+        self.batch_systems = {
+            batch_id: batch.source_system
+            for table in warehouse.tables.values()
+            for batch_id, batch in table.batches.items()
+        }
+
+    def scan(
+        self,
+        binding: Binding,
+        columns: Sequence[str],
+        *,
+        relation: tuple[str, Collection[str]] | None = None,
+        within_scope: bool = True,
+        identity: bool = False,
+        fingerprint: bool = False,
+        visible_batches: set[int] | None = None,
+    ) -> Iterator[tuple[object, ...]]:
+        # 正式合同标识仍使用完整的历史投影。日期只约束分析中的业务行与关联覆盖。
+        dated = not identity and binding.object == "contracts" and self.usable(binding, {"signed_date"})
+        if dated:
+            columns = (*columns, binding.fields["signed_date"])
+        rows = super().scan(
+            binding, columns, relation=relation, within_scope=within_scope, identity=identity,
+            fingerprint=fingerprint, visible_batches=visible_batches,
+        )
+        if not dated:
+            yield from rows
+            return
+        for row in rows:
+            if (signed := business_event_date(row[-1])) is None or signed <= self.day:
+                yield row[:-1]
+
+    def contracts(self, db: Session, number: str | None = None) -> list[ContractRow]:
+        rows = super().contracts(db, number)
+        counts = defaultdict(int)
+        for row in rows:
+            counts[text_value(row.values["contract_no"])] += 1
+        verified = self.related_keys("contracts", "contract_no", set(counts)) if counts else set()
+        return [
+            replace(row, unambiguous=contract_no in verified and counts[contract_no] == 1)
+            for row in rows
+            for contract_no in [text_value(row.values["contract_no"])]
+        ]
+
+    def rows(
+        self,
+        object_code: str,
+        fields: Sequence[str],
+        *,
+        selectors: Sequence[tuple[Binding, tuple[str, Collection[str]] | None]] | None = None,
+        include_source: bool = False,
+        respect_related_ownership: bool = False,
+    ) -> list[dict[str, object]]:
+        capture = object_code == "payments" and respect_related_ownership
+        rows = super().rows(
+            object_code, fields, selectors=selectors, include_source=include_source or capture,
+            respect_related_ownership=respect_related_ownership,
+        )
+        if capture:
+            self.payment_rows.extend(rows)
+        return rows
+
+    def contract_sources(self, db: Session, contracts: list[ContractRow]) -> list[RawEvidence]:
+        by_number: dict[str, set[str]] = defaultdict(set)
+        for row in contracts:
+            by_number[text_value(row.values["contract_no"])].add(row.id)
+        return [
+            RawEvidence(
+                raw_doc_no=source.source_no, business_no=number, batch_id=source.batch,
+                source_system=self.batch_systems[source.batch], label="合同台账",
+                object_code="contracts", contract_record_id=record_id,
+            )
+            for number, record_ids in by_number.items()
+            for source, record_id in identified_contracts(
+                db, self.warehouse, self.mapping, self.draft, number, read_rows=self.identity_rows
+            )
+            if record_id in record_ids and source.source_no
+        ]
+
+    def payment_sources(
+        self, contracts: list[ContractRow], totals: dict[str, Decimal | None]
+    ) -> list[RawEvidence]:
+        records = {text_value(row.values["contract_no"]): row.id for row in contracts if row.unambiguous}
+        result: dict[tuple[int, str, str, str, str], RawEvidence] = {}
+        for row in self.payment_rows:
+            number = text_value(row["contract_no"])
+            date_paid = business_event_date(row["payment_date"])
+            raw_number = text_value(row["raw_doc_no"])
+            if number not in records or not raw_number or (date_paid and date_paid > self.day):
+                continue
+            batch = int(text_value(row["ingest_batch_id"]))
+            payment_number = text_value(row["payment_no"]) or raw_number
+            amount = quantity(row["payment_amount"])
+            result[batch, raw_number, payment_number, str(date_paid), str(amount)] = RawEvidence(
+                raw_doc_no=raw_number, business_no=payment_number,
+                batch_id=batch, source_system=self.batch_systems[batch],
+                label="回款原单" if totals.get(number) is not None else "回款待核原单",
+                object_code="payments", contract_record_id=records[number], observed_date=date_paid,
+                observed_amount=amount,
+            )
+        return list(result.values())
 
 
 class FulfillmentWarehouse(AnalyticsWarehouse):
@@ -132,6 +250,10 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             for order in orders
             for shipment in order.shipments
         }
+        review_dispatch = {
+            (order.sales_order_no, shipment_no)
+            for order in orders for shipment_no in order.review_shipment_nos
+        }
         candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
         # 与履约引擎采用同一批已授权主单和独立明细，两类凭据可以互相冲突。
         for row in (*self.shipment_headers, *self.details["shipments"]):
@@ -204,4 +326,18 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
                             item.batch_id, item.raw_doc_no, item.business_no, label,
                             signed.isoformat(), str(amount),
                         ] = item
+        for row in self.shipment_headers:
+            number = text_value(row["shipment_no"])
+            shipped = business_event_date(row["shipped_date"])
+            if (text_value(row["sales_order_no"]), number) not in review_dispatch or (
+                shipped is not None and shipped > day
+            ):
+                continue
+            if (item := self.source(row, "出库待核原单", number, "shipments")) is not None:
+                item.observed_date = shipped
+                item.observed_quantity = quantity(row["shipped_quantity"])
+                evidence[
+                    item.batch_id, item.raw_doc_no, item.business_no, item.label,
+                    str(item.observed_date), str(item.observed_quantity),
+                ] = item
         return [evidence[key] for key in sorted(evidence)]

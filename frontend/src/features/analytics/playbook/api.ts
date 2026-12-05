@@ -7,7 +7,8 @@ export const scenes = {
 export type Scene = keyof typeof scenes;
 export type RawEvidence = {
   kind: 'raw'; raw_doc_no: string; business_no: string; source_system: string; label: string; batch_id: number;
-  observed_date?: string | null; observed_quantity?: string | null;
+  observed_date?: string | null; observed_quantity?: string | null; observed_amount?: string | null;
+  fact_row_index?: number | null;
 };
 export type DocumentEvidence = {
   kind: 'document'; document_id: number; evidence_id: number; filename: string; document_version: string;

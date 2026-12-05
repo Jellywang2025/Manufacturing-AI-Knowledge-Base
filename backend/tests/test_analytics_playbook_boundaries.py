@@ -22,6 +22,7 @@ from app.modules.analytics.playbook_service import (
     Chart,
     FactRow,
     attribution_options,
+    bind_raw_evidence,
 )
 from app.modules.analytics.playbook_traces import RawEvidence
 from tests.test_analytics_overview_contract import DAYS, checked, read
@@ -199,6 +200,77 @@ def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effect
     }
     assert "NEW-LATER" not in str(result) and "NEW-LATER" not in case.traffic.prompts[-1]
     assert any("NEW-UNKNOWN" in warning and "生效日期待核" in warning for warning in result["warnings"])
+    future_same_number = list(rows[-1])
+    future_same_number[list(fields).index("signed_date")] = (day + timedelta(days=1)).isoformat()
+    future_batch = land_sheet(
+        client, case.admin, "overview_contracts", list(fields.values()), [tuple(future_same_number)]
+    )
+    rerun = run()
+    assert rerun["metrics"] == result["metrics"]
+    assert future_batch not in rerun["batch_ids"]
+    assert all(item.get("batch_id") != future_batch for item in rerun["evidence"])
+
+
+def test_payment_sources_follow_the_contract_and_keep_unparseable_ledger_originals(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client = case.client
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    payment = next(binding for binding in draft["bindings"] if binding["object"] == "payments")
+    payment["source"] = {"table_name": payment["source"]["table_name"]}
+    publish_mapping_and_ruling(case, draft)
+    result = run_analysis(case, case.chair, COLLECTION)
+    prompt = loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"]
+    offered = loads(prompt)
+    row = next(item for item in offered["rows"] if item["number"] == "HT-LATE")
+    assert row["facts"]["未收金额"] == "450"
+    option = next(item for item in offered["归因候选"] if item["row_index"] == row["row_index"])
+    original = next(result["evidence"][i] for i in option["evidence_indices"]
+                    if result["evidence"][i].get("raw_doc_no") == "PAY-LATE")
+    assert original["observed_amount"] == "250" and original["fact_row_index"] == row["row_index"]
+
+    fields = payment["fields"]
+    values = {
+        "payment_no": "PAY-BAD", "contract_no": "HT-LATE",
+        "payment_date": case.today.isoformat(), "payment_amount": "待核金额",
+    }
+    batch = land_sheet(
+        client, case.admin, "overview_payments", list(fields.values()),
+        [tuple(values.get(field) for field in fields)],
+    )
+    pending = run_analysis(case, case.chair, COLLECTION)
+    assert any("HT-LATE" in warning and "到账流水待核" in warning for warning in pending["warnings"])
+    assert Decimal(pending["metrics"]["overdue_receivables"]) == 0
+    bad = next(item for item in pending["evidence"] if item.get("raw_doc_no") == "PAY-BAD")
+    assert bad["batch_id"] == batch and batch in pending["batch_ids"]
+    assert bad["label"] == "回款待核原单" and bad["observed_amount"] is None
+
+
+def test_dispatch_conflict_retains_each_permitted_original_and_batch(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client = case.client
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    shipment = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
+    shipment["source"] = {"table_name": shipment["source"]["table_name"]}
+    publish_mapping_and_ruling(case, draft)
+    fields = shipment["fields"]
+    data = {
+        "shipment_no": "SH-103", "sales_order_no": "0019", "shipped_quantity": 7,
+        "shipped_date": (case.today - timedelta(days=6)).isoformat(),
+    }
+    alternate_batch = land_sheet(
+        client, case.admin, "overview_shipments", list(fields.values()),
+        [tuple(data.get(field) for field in fields)],
+    )
+    result = run_analysis(case, case.chair, FULFILLMENT)
+    assert any("SH-103" in warning and "出库记录需核对" in warning for warning in result["warnings"])
+    records = [row for row in result["evidence"] if row.get("label") == "出库待核原单"]
+    assert {row["observed_quantity"] for row in records} == {"55", "7"}
+    assert {row["batch_id"] for row in records} == {case.shipment_batch, alternate_batch}
+    assert all(row["batch_id"] in result["batch_ids"] for row in records)
 
 
 @pytest.mark.parametrize("embedded_receipt", [False, True])
@@ -281,6 +353,13 @@ def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number()
         ],
     )
     assert attribution_options(result)[0].evidence_indices == [0]
+    bind_raw_evidence(result)
+    assert [item.model_dump()["fact_row_index"] for item in result.evidence] == [0, None]
+    result.rows.append(
+        FactRow(number="SO-01", category="框架合同", facts={"约定数量": "10"}, object_code="contracts")
+    )
+    bind_raw_evidence(result)
+    assert [item.model_dump()["fact_row_index"] for item in result.evidence] == [0, 1]
 
 
 def test_stale_manual_contract_link_follows_standard_reviewability(

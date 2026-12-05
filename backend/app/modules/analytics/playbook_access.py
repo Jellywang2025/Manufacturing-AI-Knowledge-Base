@@ -28,7 +28,7 @@ class ScopeEnvelope(BaseModel):
         )
 
 
-def verify_scope(db: Session, context: PermissionContext) -> None:
+def verify_scope(db: Session, context: PermissionContext) -> PermissionContext:
     """使用统一鉴权重新核对范围。岗位配置行锁持续至业务事务结束。"""
     workspace = context.selected_workspace()
     actor = context.user_id
@@ -56,3 +56,4 @@ def verify_scope(db: Session, context: PermissionContext) -> None:
         ScopeEnvelope.from_context(context)
     ):
         raise HTTPException(403, "当前账号的经营数据范围已变化，请重新运行")
+    return latest

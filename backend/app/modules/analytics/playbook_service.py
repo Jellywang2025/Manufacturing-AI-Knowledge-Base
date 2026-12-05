@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, localcontext
 from json import dumps
@@ -33,7 +33,11 @@ from app.modules.analytics.overview_service import (
 )
 from app.modules.analytics.playbook_access import verify_scope
 from app.modules.analytics.playbook_framework import FrameworkExecution, framework_execution
-from app.modules.analytics.playbook_traces import FulfillmentWarehouse, RawEvidence
+from app.modules.analytics.playbook_traces import (
+    FulfillmentWarehouse,
+    RawEvidence,
+    ReceivablesWarehouse,
+)
 from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import lock_mapping
@@ -200,12 +204,19 @@ def _model_body_guard(
 
     @contextmanager
     def guard() -> Iterator[None]:
+        scope = ExitStack()
         try:
-            with authorize(frozen, basis, expected_config):
-                yield
+            scope.enter_context(authorize(frozen, basis, expected_config))
         except Exception as error:
             # 授权方错误不能被模型不可用或响应校验的回退路径吸收。
             raise _ModelBodyRejected(error) from error
+        try:
+            yield
+        finally:
+            try:
+                scope.close()
+            except Exception as error:
+                raise _ModelBodyRejected(error) from error
 
     return guard
 
@@ -413,7 +424,7 @@ def fulfillment(
                 facts=facts,
                 object_code="sales_orders",
                 reason=reason,
-                shipments=frozenset(
+                shipments=frozenset(order.review_shipment_nos).union(
                     item.shipment_no for item in order.shipments
                     if item.difference_quantity not in (None, ZERO) or item.signed_quantity is None
                 ),
@@ -447,7 +458,12 @@ def fulfillment(
                     reason=reason,
                 )
             )
-        warnings.extend(f"{number} 出库记录需核对" for number in order.review_shipment_nos)
+        for number in order.review_shipment_nos:
+            warnings.append(f"{number} 出库记录需核对")
+            rows.append(FactRow(
+                number=number, category="出库待核", facts={"销售订单": order.sales_order_no},
+                object_code="shipments", reason="出库记录无法唯一核对",
+            ))
     for item in work:
         rows.append(
             FactRow(
@@ -481,7 +497,7 @@ def fulfillment(
     warnings.extend(
         f"{number} 存在相互冲突的签收单，签收量待核"
         for number in sorted(
-            {item.business_no for item in contributions if item.observed_quantity is not None}
+            {item.business_no for item in contributions if item.label == "冲突待核签收单"}
         )
     )
     evidence += contributions
@@ -569,7 +585,7 @@ def fulfillment(
 
 def receivables(
     db: Session,
-    warehouse: AnalyticsWarehouse,
+    warehouse: ReceivablesWarehouse,
     day: date,
     days: int,
     contracts: list[ContractRow],
@@ -590,19 +606,15 @@ def receivables(
     paid = payments(warehouse, signed, day)
     groups: dict[str, Decimal] = defaultdict(Decimal)
     recorded: dict[date, Decimal] = defaultdict(Decimal)
-    observed = set(paid)
-    payment_rows, _ = warehouse.related_rows(
-        "payments", "contracts", "contract_no", observed, {"payment_no", "payment_amount"}
-    )
-    payment_numbers = set()
-    for row in payment_rows:
+    for row in warehouse.payment_rows:
         paid_on = business_event_date(row["payment_date"])
         payment_no = text_value(row["payment_no"])
         amount = quantity(row["payment_amount"])
-        if paid_on and paid_on <= day and payment_no and amount is not None:
-            payment_numbers.add(payment_no)
-            if paid.get(text_value(row["contract_no"])) is not None:
-                recorded[paid_on] += amount
+        if (
+            paid_on and paid_on <= day and payment_no and amount is not None
+            and paid.get(text_value(row["contract_no"])) is not None
+        ):
+            recorded[paid_on] += amount
     warnings, rows, checks = [], [], []
     supplements: list[SettlementEvidence] = []
     for contract in contracts:
@@ -685,17 +697,8 @@ def receivables(
     overdue = groups["已确认逾期"]
     upcoming = groups["即将到期"]
     insufficient = groups["资料不足·待补依据"]
-    numbers = {text_value(row.values["contract_no"]) for row in contracts}
-    evidence = raw_sources(warehouse, "contracts", "合同台账", "contract_no", numbers)
-    evidence += raw_sources(
-        warehouse,
-        "payments",
-        "回款原单",
-        "payment_no",
-        payment_numbers,
-        parent=("contracts", "contract_no", observed),
-        event=("payment_date", day),
-    )
+    evidence = warehouse.contract_sources(db, contracts)
+    evidence += warehouse.payment_sources(signed, paid)
     return AnalysisResult(
         scene="receivables",
         business_date=day,
@@ -732,6 +735,24 @@ def receivables(
     )
 
 
+def bind_raw_evidence(result: AnalysisResult) -> None:
+    rows: dict[tuple[str, str], int | None] = {}
+    for index, row in enumerate(result.rows):
+        if row.object_code is not None:
+            key = (row.object_code, row.number)
+            rows[key] = None if key in rows else index
+    contract_rows = {
+        row.contract_record_id: index
+        for index, row in enumerate(result.rows) if row.contract_record_id is not None
+    }
+    for item in result.evidence:
+        if isinstance(item, RawEvidence) and item.object_code is not None:
+            item.fact_row_index = (
+                contract_rows.get(item.contract_record_id) if item.contract_record_id is not None
+                else rows.get((item.object_code, item.business_no))
+            )
+
+
 def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
     options = {}
     number_counts = Counter((row.object_code, row.number) for row in result.rows)
@@ -741,9 +762,11 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
         indices: list[tuple[int, int]] = []
         for evidence_index, item in enumerate(result.evidence):
             if isinstance(item, RawEvidence):
-                # 发收原单排在合同等背景资料前，方便直接核对差额。
-                priority = 0 if item.object_code == "shipments" else 2
-                matches = (
+                # 优先展示参与金额或数量核对的实际明细。
+                priority = 0 if item.object_code in {"shipments", "payments"} else 2
+                matches = item.contract_record_id == row.contract_record_id if (
+                    item.contract_record_id is not None
+                ) else (
                     item.object_code is not None
                     and number_counts[item.object_code, item.business_no] == 1
                     and (
@@ -863,8 +886,8 @@ def calculate_otc_facts(
     if business_date > utc_now().astimezone(BUSINESS_TZ).date():
         raise HTTPException(422, "业务日期不能晚于今天")
     lock_mapping(db, workspace_id)
-    verify_scope(db, context)
-    require_analysis(db, context, scene)
+    current = verify_scope(db, context)
+    require_analysis(db, current, scene)
     mapping = active_mapping(db, workspace_id)
     if mapping is None:
         raise HTTPException(409, "请先完成经营台账映射并确认生效口径")
@@ -881,12 +904,8 @@ def calculate_otc_facts(
                     warehouse, business_date, days, signed=ruling.method == "signed_quantity"
                 )
             else:
-                warehouse = AnalyticsWarehouse(raw, context, mapping)
-                contracts = [
-                    row for row in warehouse.contracts(db)
-                    if (signed_on := business_event_date(row.values.get("signed_date"))) is None
-                    or signed_on <= business_date
-                ]
+                warehouse = ReceivablesWarehouse(raw, context, mapping, business_date)
+                contracts = warehouse.contracts(db)
                 result = receivables(db, warehouse, business_date, days, contracts)
                 numbers = {text_value(row.values["contract_no"]) for row in contracts}
                 allowed_records = {row.id for row in contracts}
@@ -917,12 +936,13 @@ def calculate_otc_facts(
     result.ruling_version_id = ruling.id
     result.ruling_method = ruling.method
     result.evidence.extend(documents)
+    bind_raw_evidence(result)
     if first := next(iter(attribution_options(result).values()), None):
         result.attribution = first.model_copy(update={"evidence_indices": first.evidence_indices[:3]})
     result.evidence_notice = RESTRICTED_NOTICE if withheld else None
     if not result.rows:
         result.limitations.append("当前可查范围内没有符合场景的经营记录。")
-    require_analysis(db, context, scene)
+    require_analysis(db, current, scene)
     return result
 
 
@@ -948,5 +968,6 @@ def analyze_otc(
         context, scene, business_date, db=db, manager=manager, storage=storage
     )
     apply_guidance(result, db, context, gateway, cipher, authorize_model_body)
-    require_analysis(db, context, scene)
+    current = verify_scope(db, context) if authorize_model_body is not None else context
+    require_analysis(db, current, scene)
     return result
