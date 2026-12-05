@@ -32,7 +32,7 @@ from test_system_contract import (
     role_payload,
 )
 
-from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
+from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, landed_mapping
 
 qa_library = support.qa_library
 CONTRACT_COLUMNS = ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount"]
@@ -265,19 +265,49 @@ def test_ac06_changing_source_columns_cannot_reuse_another_rows_link(qa_library:
             ("HT-79", "C-01", "direct", "2026-05-06", 600, "2026-05-06"),
         ],
     )
-    activate(client, admin, mapping)
+    published = activate(client, admin, mapping)
+    assert published["draft"] == mapping
+    historical = client.get(f"{MAPPINGS}/versions/{published['id']}", headers=admin)
+    assert_status(historical, 200)
+    assert historical.json()["draft"] == mapping
+    assert historical.json()["yaml"] == published["yaml"]
+    assert "_contract_history" not in published["yaml"]
+    assert_status(
+        client.post(
+            f"{MAPPINGS}/versions", headers=admin, json={**mapping, "_contract_history": {}}
+        ),
+        422,
+    )
+    mapping = historical.json()["draft"]
+    # A 生效时这批还不存在，但在其结束前完成落仓并发出了旧式标识。
+    land_sheet(
+        client,
+        admin,
+        "contracts",
+        [*CONTRACT_COLUMNS, "other_signed_date"],
+        [
+            ("HT-80", "C-01", "direct", "2026-05-02", 400, "2026-05-03"),
+            ("HT-80", "C-01", "direct", "2026-05-03", 400, "2026-05-02"),
+        ],
+    )
     clerk = contract_clerk(client, admin, workspace)
     auth = clerk.auth
     space = create_space(client, admin, "列变更合同核对", [clerk])
     scope = {"scope_type": "USER", "user_grants": [user_access(clerk)]}
     document_id = upload_contract(client, auth, space, "HT-78", **scope)
+    rollback_doc = upload_contract(client, auth, space, "HT-78", **scope)
     unchanged_doc = upload_contract(client, auth, space, "HT-79", **scope)
     path = contract_link_path(document_id)
     old_rows = {row["signed_date"]: row for row in contract_records(client, auth, "HT-78")}
+    late_ids = {row["id"] for row in contract_records(client, auth, "HT-80")}
+    assert len(late_ids) == 2
     selected = old_rows["2026-05-02"]
     response = client.put(path, headers=auth, json={"record_id": selected["id"]})
     assert_status(response, 200)
     assert linked_document(client, auth, document_id)["record_id"] == selected["id"]
+    rollback_path = contract_link_path(rollback_doc)
+    old_for_rollback = client.put(rollback_path, headers=auth, json={"record_id": selected["id"]})
+    assert_status(old_for_rollback, 200)
     (unchanged,) = contract_records(client, auth, "HT-79")
     unchanged_path = contract_link_path(unchanged_doc)
     preserved = client.put(unchanged_path, headers=auth, json={"record_id": unchanged["id"]})
@@ -288,6 +318,7 @@ def test_ac06_changing_source_columns_cannot_reuse_another_rows_link(qa_library:
     )
     contract_binding["fields"]["signed_date"] = "other_signed_date"
     activate(client, admin, mapping)
+    assert late_ids.isdisjoint(row["id"] for row in contract_records(client, auth, "HT-80"))
     assert_pending(linked_document(client, auth, document_id))
     assert all(not row["documents"] for row in contract_records(client, auth, "HT-78"))
     stale = client.put(path, headers=auth, json={"record_id": selected["id"]})
@@ -326,3 +357,13 @@ def test_ac06_changing_source_columns_cannot_reuse_another_rows_link(qa_library:
         if entry["action"] == "knowledge.contract.confirm" and entry["resource_id"] == document_id
     ]
     assert len(confirmations) == 2
+
+    # 还原原列后，原标识仍应指向从未确认到其他行的资料。
+    contract_binding["fields"]["signed_date"] = "signed_date"
+    activate(client, admin, mapping)
+    assert linked_document(client, auth, rollback_doc) == old_for_rollback.json()
+    assert {row["id"] for row in contract_records(client, auth, "HT-80")} == late_ids
+    restored = {row["signed_date"]: row for row in contract_records(client, auth, "HT-78")}
+    assert [item["id"] for item in restored["2026-05-02"]["documents"]] == [rollback_doc]
+    assert not restored["2026-05-03"]["documents"]
+    assert_status(client.put(rollback_path, headers=auth, json={"record_id": selected["id"]}), 200)

@@ -4,9 +4,9 @@ from binascii import Error
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from itertools import pairwise
 from json import dumps
 from typing import Annotated
 
@@ -40,7 +40,7 @@ from app.modules.ontology.mapping_validation import CONTRACT_PATHS
 from app.modules.ontology.router_mapping import READ as MAPPING_READ
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
-from app.modules.system.models import DataScope, Role, UserRole, Workspace
+from app.modules.system.models import AuditLog, DataScope, Role, UserRole, Workspace
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
 
@@ -167,7 +167,7 @@ def raw_text(values: list[object], index: int | None) -> str | None:
 
 
 def projected_contracts(
-    warehouse: Warehouse, draft: Draft, number: str, *, landed_by: datetime | None = None
+    warehouse: Warehouse, draft: Draft, number: str, *, visible_batches: set[int] | None = None
 ) -> list[ProjectedContract]:
     records: list[ProjectedContract] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
@@ -191,7 +191,7 @@ def projected_contracts(
             number_column,
             [number],
             include_row_witness=True,
-            landed_by=landed_by,
+            visible_batches=visible_batches,
         ):
             assert isinstance(batch, int) and isinstance(source_no, str)
             assert isinstance(row_witness, (int, str))
@@ -227,6 +227,49 @@ def projected_contracts(
     return records
 
 
+MAPPING_ACTIVATED = "ontology.mapping.activate"
+BATCH_COMPLETED = "ingestion.batch.completed"
+
+
+def legacy_audit_order(
+    db: Session, workspace: int, batch_ids: set[int], publishers: set[int]
+) -> dict[tuple[str, int], int]:
+    if not publishers:
+        return {}
+    return {
+        (action, resource_id): audit_id
+        for action, resource_id, audit_id in db.execute(
+            select(AuditLog.action, AuditLog.resource_id, AuditLog.id)
+            .where(
+                AuditLog.workspace_id == workspace,
+                AuditLog.action.in_((MAPPING_ACTIVATED, BATCH_COMPLETED)),
+                AuditLog.resource_id.in_(batch_ids | publishers),
+            )
+            .order_by(AuditLog.id.desc())
+        )
+        if resource_id is not None
+    }
+
+
+def historical_batches(
+    prior: MappingVersion,
+    successor: MappingVersion,
+    batches: set[int],
+    audit_order: dict[tuple[str, int], int],
+) -> set[int]:
+    handoff = successor.contract_history
+    if handoff is not None and handoff.previous_version_id == prior.id:
+        return batches.intersection(handoff.completed_batch_ids)
+    publication = audit_order.get((MAPPING_ACTIVATED, successor.id))
+    if publication is None:
+        return batches
+    # 旧发布持有企业行锁至提交。排在发布之后的批次完成审计，其外键检查
+    # 必须等发布提交，故该批次无法由旧版本读到。缺少此证据时保留可能性。
+    return {
+        batch for batch in batches if audit_order.get((BATCH_COMPLETED, batch), 0) < publication
+    }
+
+
 def conflicting_digests(
     db: Session,
     warehouse: Warehouse,
@@ -235,43 +278,61 @@ def conflicting_digests(
     current: list[ProjectedContract],
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
-    layouts = {(row.table, row.columns) for row in current}
-    conflicts: set[str] = set()
-    history = db.execute(
-        select(MappingVersion.draft, MappingVersion.created_at)
-        .where(
-            MappingVersion.workspace_id == warehouse.workspace_id,
-            MappingVersion.id < version.id,
+    layouts = {(row.table, len(row.columns)) for row in current}
+    batches = {row.batch for row in current}
+    timeline = list(
+        db.scalars(
+            select(MappingVersion)
+            .where(
+                MappingVersion.workspace_id == warehouse.workspace_id,
+                MappingVersion.id < version.id,
+            )
+            .order_by(MappingVersion.id)
         )
-        .order_by(MappingVersion.id.desc())
     )
-    superseded_at = version.created_at
-    for snapshot, created_at in history:
-        # 后续版本开始生效之后才落仓的原始行不参与这段历史投影。
-        landed_by, superseded_at = superseded_at, created_at
-        prior = Draft.model_validate(snapshot)
-        # 旧算法包含来源表及有序值。只有等宽的换列投影可能把旧标识指向另一行。
+    timeline.append(version)
+    audit_order = legacy_audit_order(
+        db,
+        warehouse.workspace_id,
+        batches,
+        {successor.id for successor in timeline[1:] if successor.contract_history is None},
+    )
+    bare_owners: dict[str, int | str | None] = {}
+    for prior, successor in pairwise(timeline):
+        draft = Draft.model_validate(prior.public_draft)
+        # 原始键含来源表及投影宽度，其他布局不会产生当前标识。
         if not any(
-            binding.source.table_name == table and len(fields) == len(columns) and fields != columns
-            for binding, fields in contract_projections(prior)
-            for table, columns in layouts
+            (binding.source.table_name, len(fields)) in layouts
+            for binding, fields in contract_projections(draft)
         ):
             continue
-        previous = projected_contracts(warehouse, prior, number, landed_by=landed_by)
+        visible = historical_batches(prior, successor, batches, audit_order)
+        if not visible:
+            continue
+        previous = projected_contracts(warehouse, draft, number, visible_batches=visible)
         repetitions = Counter(row.key for row in previous)
+        uses_qualified_ids = prior.contract_history is not None
         for row in previous:
-            active = by_digest.get(row.digest)
-            if active is not None and (
-                row.row_witness != active.row_witness or repetitions[row.key] > 1
-            ):
-                conflicts.add(row.digest)
-    return conflicts
+            if row.digest not in by_digest:
+                continue
+            reuses_another_row = (
+                row.digest in bare_owners and bare_owners[row.digest] != row.row_witness
+            )
+            if uses_qualified_ids and reuses_another_row:
+                # 该版本实际可发出的是绑定列投影的新标识，不把未发出的旧式标识累入。
+                continue
+            bare_owners[row.digest] = (
+                None if reuses_another_row or repetitions[row.key] > 1 else row.row_witness
+            )
+    return {
+        digest for digest, owner in bare_owners.items() if owner != by_digest[digest].row_witness
+    }
 
 
 def contract_records(
     db: Session, warehouse: Warehouse, version: MappingVersion, number: str
 ) -> list[ContractRecord]:
-    draft = Draft.model_validate(version.draft)
+    draft = Draft.model_validate(version.public_draft)
     rows = projected_contracts(warehouse, draft, number)
     if not rows:
         return []
