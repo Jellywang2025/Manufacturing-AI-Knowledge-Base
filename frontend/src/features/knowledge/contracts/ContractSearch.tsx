@@ -36,12 +36,13 @@ export function ContractSearch({ api, initialNumber = '', revision = 0, disabled
 }
 
 export function ContractIdentity({ record }: { record: ContractRecord }) {
+  const row = record.source_row_no;
   return <span className="contract-identity">
     <span className="tabular">{record.contract_no}</span>
     <span>{record.customer_name || '客户名称不明'}</span>
     <small className="muted tabular">来源批次 {record.source_batch_id}
       {record.source_record_no && ` · 原始单号 ${record.source_record_no}`}
-      {record.source_row_no != null && ` · 第 ${record.source_row_no} 行`}
+      {typeof row === 'number' && ` · 第 ${row} 行`}
     </small>
   </span>;
 }

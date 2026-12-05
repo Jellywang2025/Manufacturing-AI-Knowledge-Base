@@ -5,7 +5,16 @@
 .contract-search-fields > .field { width: min(100%, 270px); }
 .contract-candidates { min-width: 0; }
 .contract-candidate { display: flex; align-items: start; gap: 8px; padding: 8px 0; cursor: pointer; }
-.contract-candidate input { margin-top: 4px; }
+.contract-candidate input[type="radio"] {
+  flex: none;
+  width: 16px;
+  min-height: 16px;
+  padding: 0;
+  margin-top: 3px;
+  appearance: auto;
+  accent-color: var(--accent-enterprise);
+}
+.contract-candidate-detail { min-width: 0; }
 .contract-identity { display: flex; flex-wrap: wrap; column-gap: 12px; overflow-wrap: anywhere; min-width: 0; }
 .contract-identity small { align-self: baseline; }
 .contract-candidate + .contract-candidate,

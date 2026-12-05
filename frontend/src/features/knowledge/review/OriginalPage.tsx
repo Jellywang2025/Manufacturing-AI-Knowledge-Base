@@ -5,11 +5,11 @@ import type { LibraryTransfer } from '../library/api';
 import type { SourceLine } from './api';
 
 export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor,
-  onLoaded, onAccessLost }: {
+  onLoading, onLoaded, onAccessLost }: {
   documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
   evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
   onAnchor?: (page: number, box: SourceLine['bbox']) => void;
-  onLoaded?: () => void; onAccessLost?: (message: string) => void;
+  onLoading?: () => void; onLoaded?: () => void; onAccessLost?: (message: string) => void;
 }) {
   const [page, setPage] = useState(initialPage);
   const [zoom, setZoom] = useState(100);
@@ -44,6 +44,7 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
     ...context.filter((line) => line.page_no === page).map((line) => ({ line, context: true })),
   ];
   function changePage(value: number) {
+    onLoading?.();
     setPage(value);
     onPage?.(value);
   }
@@ -68,7 +69,7 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
     </div>
     <div className="review-page-scroll">
       {visible?.error && <div><Feedback error={visible.error} />
-        <Button onClick={() => setRetry((value) => value + 1)}>重新加载原页</Button></div>}
+        <Button onClick={() => { onLoading?.(); setRetry((value) => value + 1); }}>重新加载原页</Button></div>}
       {!visible && <p role="status" className="muted">正在加载第 {page} 页…</p>}
       {visible?.url && <div className={onAnchor ? 'review-page-image selecting' : 'review-page-image'}
         style={{ width: `${zoom}%` }}

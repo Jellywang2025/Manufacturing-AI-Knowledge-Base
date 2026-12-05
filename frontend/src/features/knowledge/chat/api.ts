@@ -1,7 +1,7 @@
 import { spacesPath } from '../library/api';
 import type { SourceLine } from '../review/api';
 
-export type QuestionSummary = { id: number; question: string };
+export type QuestionSummary = { id: number; question: string; created_at?: string };
 export type Citation = {
   id: number;
   document_id: number;

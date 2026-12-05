@@ -48,11 +48,21 @@ export function ContractLinkPanel({ api, documentId, canManage }: {
           onSearch={() => setSelected(undefined)}>{(records) => <>
           <fieldset className="contract-candidates" disabled={mutation.pending}>
             <legend>选择与原件一致的合同记录</legend>
-            {records.map((record) => <label className="contract-candidate" key={record.id}>
-              <input type="radio" name={radioName} checked={selected?.id === record.id}
-                onChange={() => setSelected(record)} />
-              <ContractIdentity record={record} />
-            </label>)}
+            {records.map((record) => {
+              const indistinguishable = records.some((other) => other.id !== record.id
+                && (other.customer_name || '') === (record.customer_name || '')
+                && String(other.source_batch_id) === String(record.source_batch_id)
+                && (other.source_record_no || '') === (record.source_record_no || '')
+                && (other.source_row_no ?? null) === (record.source_row_no ?? null));
+              return <label className="contract-candidate" key={record.id}>
+                <input type="radio" name={radioName} checked={selected?.id === record.id}
+                  disabled={indistinguishable} onChange={() => setSelected(record)} />
+                <span className="contract-candidate-detail">
+                  <ContractIdentity record={record} />
+                  {indistinguishable && <small className="library-warning">与其他记录的来源信息相同，请核对原始台账。</small>}
+                </span>
+              </label>;
+            })}
           </fieldset>
           <Button disabled={!selected || mutation.pending}
             onClick={() => { if (selected) confirm(selected); }}>

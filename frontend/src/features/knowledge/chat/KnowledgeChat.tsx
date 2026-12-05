@@ -12,6 +12,8 @@ import '../review/review.css';
 type View = { kind: 'loading'; id?: number } | { kind: 'error'; message: string }
   | { kind: 'answer'; value: Answer; citation?: Citation };
 
+const historyTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+
 export function KnowledgeChat({ api, transfer, hasWorkspace, canRead }: {
   api: Api; transfer: LibraryTransfer; hasWorkspace: boolean; canRead: boolean;
 }) {
@@ -19,41 +21,55 @@ export function KnowledgeChat({ api, transfer, hasWorkspace, canRead }: {
   const spaces = useResource<Space[]>(api, hasWorkspace && canRead ? spacesPath : null);
   return <div className="page-stack">
     <div className="page-heading"><h1>知识空间问答</h1></div>
-    {!hasWorkspace ? <section className="panel empty-panel">请先选择企业工作空间。</section>
-      : !canRead ? <Feedback error="当前账号没有知识空间阅读权限。" />
-        : <ResourceState state={spaces}>{(items) => items.length ? <>
-          <section className="panel knowledge-space">
-            <Field label="知识空间"><select value={spaceId} onChange={(event) => setSpaceId(event.target.value)}>
-              <option value="">选择知识空间</option>
-              {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
-            </select></Field>
-          </section>
-          {items.some((space) => String(space.id) === spaceId) &&
-            <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api} transfer={transfer} />}
-        </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
+    {!hasWorkspace && <section className="panel empty-panel">请先选择企业工作空间。</section>}
+    {hasWorkspace && !canRead && <Feedback error="当前账号没有知识空间阅读权限。" />}
+    {hasWorkspace && canRead && <ResourceState state={spaces}>{(items) => items.length ? <>
+      <section className="panel knowledge-space">
+        <Field label="知识空间"><select value={spaceId} onChange={(event) => setSpaceId(event.target.value)}>
+          <option value="">选择知识空间</option>
+          {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
+        </select></Field>
+      </section>
+      {items.some((space) => String(space.id) === spaceId) &&
+        <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api} transfer={transfer} />}
+    </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
   </div>;
 }
 
 function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; transfer: LibraryTransfer }) {
+  const [revision, setRevision] = useState(0);
+  const refreshHistory = useCallback(() => setRevision((value) => value + 1), []);
+  const history = useResource<QuestionSummary[]>(api, path, revision);
+  if ([401, 403, 404].includes(history.errorStatus ?? 0)) {
+    return <Panel title="提问历史">
+      <Feedback error={history.error} />
+      <Button onClick={refreshHistory}>重试加载历史</Button>
+    </Panel>;
+  }
+  return <QuestionThread path={path} api={api} transfer={transfer} history={history} refreshHistory={refreshHistory} />;
+}
+
+function QuestionThread({ path, api, transfer, history, refreshHistory }: {
+  path: string; api: Api; transfer: LibraryTransfer;
+  history: { value?: QuestionSummary[]; error?: string }; refreshHistory: () => void;
+}) {
   const [question, setQuestion] = useState('');
   const [view, setView] = useState<View>();
   const [originalReady, setOriginalReady] = useState(false);
-  const [revision, setRevision] = useState(0);
   const request = useRef<AbortController>(null);
   const returnFocus = useRef<number>(null);
   const historyHeading = useRef<HTMLDivElement>(null);
   const answer = view?.kind === 'answer' ? view.value : undefined;
   const citation = view?.kind === 'answer' ? view.citation : undefined;
   const currentId = answer?.id ?? (view?.kind === 'loading' ? view.id : undefined);
-  const history = useResource<QuestionSummary[]>(api, path, revision);
 
   useEffect(() => () => request.current?.abort(), []);
 
   const accessLost = useCallback((message: string) => {
     setView({ kind: 'error', message });
-    setRevision((value) => value + 1);
+    refreshHistory();
     historyHeading.current?.focus();
-  }, []);
+  }, [refreshHistory]);
 
   const run = useCallback(async (load: (signal: AbortSignal) => Promise<{
     value: Answer; citation?: Citation;
@@ -81,7 +97,7 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
   useEffect(() => {
     function recheck() {
       if (document.visibilityState === 'hidden') return;
-      setRevision((value) => value + 1);
+      refreshHistory();
       if (currentId !== undefined) openHistory(currentId);
     }
     window.addEventListener('focus', recheck);
@@ -90,7 +106,7 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
       window.removeEventListener('focus', recheck);
       document.removeEventListener('visibilitychange', recheck);
     };
-  }, [currentId, openHistory]);
+  }, [currentId, openHistory, refreshHistory]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -100,7 +116,7 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
       const value = await api<Answer>(path, { method: 'POST', body: { question: text }, signal });
       if (!signal.aborted) {
         setQuestion((previous) => previous.trim() === text ? '' : previous);
-        setRevision((previous) => previous + 1);
+        refreshHistory();
       }
       return { value };
     });
@@ -110,19 +126,24 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
     const answerPath = `${path}/${id}`;
     returnFocus.current = citationId;
     void run(async (signal) => {
-      const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
       const value = await api<Answer>(answerPath, { signal });
-      if (!value.citations.some((item) => item.id === source.id)) {
+      const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
+      if (source.id !== citationId || !value.citations.some((item) =>
+        item.id === citationId && item.document_id === source.document_id)) {
         throw new ApiError(404, '资料不存在或无权访问');
       }
-      return { value, citation: source };
+      return {
+        value: { ...value, citations: value.citations.map((item) => item.id === citationId ? source : item) },
+        citation: source,
+      };
     }, id);
   }
 
   const sourceReady = useCallback(() => setOriginalReady(true), []);
+  const sourceLoading = useCallback(() => setOriginalReady(false), []);
 
   return <div className={citation ? 'knowledge-questions with-citation' : 'knowledge-questions'}>
-    <div className="page-stack knowledge-thread">
+    <div className="knowledge-thread">
       <Panel title="提问">
         <form className="form-stack" onSubmit={submit}>
           <Field label="问题"><textarea value={question} onChange={(event) => setQuestion(event.target.value)}
@@ -157,10 +178,18 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
       <Panel title="提问历史">
         <div className="knowledge-history" ref={historyHeading} tabIndex={-1}>
           <ResourceState state={history}>{(items) => items.length ? <ul>
-            {items.map((item) => <li key={item.id}><Button aria-pressed={currentId === item.id}
-              onClick={() => { returnFocus.current = null; openHistory(item.id); }}>{item.question}</Button></li>)}
+            {items.map((item) => {
+              const time = item.created_at ? Date.parse(item.created_at) : NaN;
+              const duplicate = items.some((other) => other.id !== item.id && other.question === item.question);
+              return <li key={item.id}><Button aria-pressed={currentId === item.id}
+                onClick={() => { returnFocus.current = null; openHistory(item.id); }}>
+                <span>{item.question}</span>
+                {Number.isFinite(time) ? <time className="muted tabular" dateTime={item.created_at}>{historyTime.format(time)}</time>
+                  : duplicate && <small className="muted tabular">记录 {item.id}</small>}
+              </Button></li>;
+            })}
           </ul> : <p className="muted">此空间暂无提问记录。</p>}</ResourceState>
-          {history.error && <Button onClick={() => setRevision((value) => value + 1)}>重试加载历史</Button>}
+          {history.error && <Button onClick={refreshHistory}>重试加载历史</Button>}
         </div>
       </Panel>
     </div>
@@ -168,6 +197,6 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
       onClose={() => {
         if (originalReady) setView({ kind: 'answer', value: answer });
         else openHistory(answer.id);
-      }} onLoaded={sourceReady} onAccessLost={accessLost} />}
+      }} onLoading={sourceLoading} onLoaded={sourceReady} onAccessLost={accessLost} />}
   </div>;
 }

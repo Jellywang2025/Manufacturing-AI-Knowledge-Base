@@ -10,14 +10,14 @@ import type { Citation } from './api';
 export function Correction({ citation }: { citation: Citation }) {
   if (!citation.corrected) return null;
   const current = citation.replacement;
-  return <span className="knowledge-correction tabular">
-    {current ? `已更正 · ${current.excerpt || `当前值 ${current.value}`}` : '已更正 · 当前依据暂不可用'}
-  </span>;
+  if (!current) return <span className="knowledge-correction">已更正 · 当前依据暂不可用</span>;
+  const value = current.excerpt || `当前值 ${current.value}`;
+  return <span className="knowledge-correction tabular">已更正 · {value}</span>;
 }
 
-export function CitationDrawer({ api, citation, transfer, onClose, onLoaded, onAccessLost }: {
+export function CitationDrawer({ api, citation, transfer, onClose, onLoading, onLoaded, onAccessLost }: {
   api: Api; citation: Citation; transfer: LibraryTransfer; onClose: () => void;
-  onLoaded: () => void; onAccessLost: (message: string) => void;
+  onLoading: () => void; onLoaded: () => void; onAccessLost: (message: string) => void;
 }) {
   const headingId = useId();
   const close = useRef<HTMLButtonElement>(null);
@@ -27,6 +27,10 @@ export function CitationDrawer({ api, citation, transfer, onClose, onLoaded, onA
   const page = controlledPreviewPage(citation.document_id, citation.preview_url);
   const evidence: SourceLine[] = citation.bbox
     ? [{ page_no: citation.page_no, bbox: citation.bbox, text: citation.excerpt }] : [];
+  const loading = useCallback(() => {
+    setReady(false);
+    onLoading();
+  }, [onLoading]);
   const loaded = useCallback(() => {
     setReady(true);
     onLoaded();
@@ -47,21 +51,25 @@ export function CitationDrawer({ api, citation, transfer, onClose, onLoaded, onA
       {ready && <div className="knowledge-source">
         <h3>{citation.filename}</h3>
         <Correction citation={citation} />
-        {citation.excerpt && <blockquote>{citation.excerpt}</blockquote>}
-        {citation.corrected && currentId !== undefined && <Button aria-expanded={showCurrent}
-          onClick={() => setShowCurrent(!showCurrent)}>{showCurrent ? '收起更正依据' : '查看更正依据'}</Button>}
+        {citation.excerpt && !showCurrent && <blockquote>{citation.excerpt}</blockquote>}
       </div>}
-      <OriginalPage documentId={citation.document_id} filename={ready ? citation.filename : '引用原件'}
-        initialPage={page} transfer={transfer} evidence={evidence} context={[]}
-        onLoaded={loaded} onAccessLost={onAccessLost} />
-      {showCurrent && currentId !== undefined && <CurrentSource api={api} citation={citation}
-        evidenceId={currentId} transfer={transfer} onAccessLost={onAccessLost} />}
+      {(ready || showCurrent) && citation.corrected && currentId !== undefined &&
+        <Button className="knowledge-source-switch" aria-pressed={showCurrent} onClick={() => {
+          loading();
+          setShowCurrent(!showCurrent);
+        }}>{showCurrent ? '查看历史依据' : '查看更正依据'}</Button>}
+      {showCurrent && currentId !== undefined ? <CurrentSource api={api} citation={citation}
+        evidenceId={currentId} transfer={transfer} onLoading={loading} onLoaded={loaded} onAccessLost={onAccessLost} />
+        : <OriginalPage documentId={citation.document_id} filename={ready ? citation.filename : '引用原件'}
+          initialPage={page} transfer={transfer} evidence={evidence} context={[]}
+          onLoading={loading} onLoaded={loaded} onAccessLost={onAccessLost} />}
     </> : <Feedback error="当前引用没有可打开的原页。" />}
   </aside>;
 }
 
-function CurrentSource({ api, citation, evidenceId, transfer, onAccessLost }: {
+function CurrentSource({ api, citation, evidenceId, transfer, onLoading, onLoaded, onAccessLost }: {
   api: Api; citation: Citation; evidenceId: number; transfer: LibraryTransfer;
+  onLoading: () => void; onLoaded: () => void;
   onAccessLost: (message: string) => void;
 }) {
   const path = `${documentPath(citation.document_id)}/formal-evidence/${evidenceId}`;
@@ -69,13 +77,14 @@ function CurrentSource({ api, citation, evidenceId, transfer, onAccessLost }: {
   useEffect(() => {
     if (current.error && [401, 403, 404].includes(current.errorStatus ?? 0)) onAccessLost(current.error);
   }, [current.error, current.errorStatus, onAccessLost]);
-  return <section className="knowledge-source" aria-label="更正依据">
+  return <section className="knowledge-current-source" aria-label="更正依据">
     <h3>更正依据</h3>
     <ResourceState state={current}>{(record) => {
       const evidence = record.evidence;
       return evidence.length ? <OriginalPage documentId={citation.document_id} filename={citation.filename}
         initialPage={evidence[0].page_no} transfer={transfer} evidence={evidence} context={[]}
-        onAccessLost={onAccessLost} /> : <p className="muted">当前依据暂无原文位置。</p>;
+        onLoading={onLoading} onLoaded={onLoaded} onAccessLost={onAccessLost} />
+        : <p className="muted">当前依据暂无原文位置。</p>;
     }}</ResourceState>
   </section>;
 }

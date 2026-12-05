@@ -36,6 +36,8 @@ test('合同经办人核对到已生效台账，从业务记录重新鉴权查�
     if (path === `/knowledge/contracts?contract_no=${contractNo}`) return Response.json([
       { id: 'record-other', contract_no: contractNo, customer_name: '长江配件', source_batch_id: 11,
         source_record_no: '181', documents: [] },
+      { id: 'record-duplicate', contract_no: contractNo, customer_name: '长江配件', source_batch_id: 11,
+        source_record_no: '181', documents: [] },
       { id: 'record-selected', contract_no: contractNo, customer_name: '永安机械', source_batch_id: 26,
         source_record_no: '208', documents: linked && !revoked ? [{ id: 41, filename, preview_url: preview }] : [] },
     ]);
@@ -58,6 +60,8 @@ test('合同经办人核对到已生效台账，从业务记录重新鉴权查�
   expect(await screen.findByText('待人工核对')).toBeVisible();
   await user.type(screen.getByLabelText('合同号'), contractNo);
   await user.click(screen.getByRole('button', { name: '查询合同' }));
+  expect(await screen.findAllByRole('radio', { name: /长江配件/ })).toHaveLength(2);
+  expect(screen.getAllByRole('radio', { name: /长江配件/ }).every((input) => (input as HTMLInputElement).disabled)).toBe(true);
   await user.click(await screen.findByRole('radio', { name: /永安机械/ }));
   await user.click(screen.getByRole('button', { name: '确认关联' }));
   expect(await screen.findByText('已关联合同台账')).toBeVisible();
