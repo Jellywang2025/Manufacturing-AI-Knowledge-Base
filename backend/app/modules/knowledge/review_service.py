@@ -1124,6 +1124,23 @@ def saved_date_source(
     return date_source(current.field, selection, page, expected=expected)
 
 
+def saved_date_differs(current: Fact, selection: SourceAnchor, expected: str) -> bool:
+    page = RecognitionPage(
+        page_no=selection.page_no,
+        source="LOCAL_CPU",
+        lines=[
+            line
+            for line in current.context
+            if line.page_no == selection.page_no and not line.manual
+        ],
+    )
+    for _, text, start, end in selected_date_cells(selection, page):
+        token = DATE_SPAN.fullmatch(text[start:end])
+        if token and (value := observed_date(token)) and value != expected:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class WrappedDeadlineOrigin:
     page_no: int
@@ -1334,11 +1351,27 @@ def apply_decisions(
                             original_page,
                             expected=updated.value,
                         )
+                        if (
+                            machine_lines
+                            and decision.action == "CORRECT"
+                            and row.manual
+                            and current.value != updated.value
+                            and (
+                                current.value is not None
+                                or saved_date_differs(current, selection, updated.value)
+                            )
+                        ):
+                            # 已人工核过的日期再改，首读值不能推翻之前的原页核验。
+                            first_machine_lines, machine_lines = machine_lines, []
                         if not machine_lines:
                             machine_lines = saved_date_source(
                                 current, selection, updated.value, original_page
                             )
-                        if not machine_lines and decision.action == "CORRECT":
+                        if (
+                            not machine_lines
+                            and not first_machine_lines
+                            and decision.action == "CORRECT"
+                        ):
                             # 首读的原格归属可保留，和人录值不同时须补读核对。
                             first_machine_lines = date_source(
                                 current.field, selection, original_page

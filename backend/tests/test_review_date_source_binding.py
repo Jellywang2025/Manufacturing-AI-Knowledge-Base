@@ -1102,6 +1102,8 @@ def test_condition_alignment_uses_selected_clause_not_the_whole_ocr_line(
 
     app.state.ocr_provider = WithSeparateFields()
     recognize(case, force=True)
+    # 同一选区首读缺一个日数字，补读读回冻结合成件的 18 日。
+    mixed = {**mixed, "text": "付款日期为2031年4月20日。乙方应于2031年4月18日交货。"}
     source = {"page_no": 2, "bbox": [0.62, 0.44, 0.81, 0.47], "text": "2031年4月18日"}
     change = {"item_id": item["id"], "action": "CORRECT", "value": "2031-04-18", "source": source}
     assert_status(decide(case, [change]), status)
@@ -1559,6 +1561,51 @@ def test_date_correction_without_new_box_uses_existing_field_origin(
     assert case.recognition.calls == [(2, "LOCAL_CPU")]
     assert_status(decide(case, [{"item_id": date["id"], "action": "KEEP_PENDING"}]), 204)
     assert "delivery_date" not in formal(case)
+
+
+@pytest.mark.parametrize("leave_pending", [False, True])
+def test_refuted_first_read_cannot_be_published_again(
+    review_case: ReviewCase, leave_pending: bool
+) -> None:
+    case = review_case
+    first_reads_wrong_delivery_date(case)
+    fields = review_items(case)
+    item_id = fields["delivery_date"]["id"]
+    correction = {"item_id": item_id, "action": "CORRECT", "value": "2031-04-18"}
+    assert_status(decide(case, [correction]), 204)
+    assert formal(case)["delivery_date"]["value"] == "2031-04-18"
+    if leave_pending:
+        assert_status(decide(case, [{"item_id": item_id, "action": "KEEP_PENDING"}]), 204)
+    before = formal(case)
+    fields = review_items(case)
+    logs = case.get("calibration-logs")
+    case.recognition.calls.clear()
+    bad = {**correction, "value": "2031-04-19"}
+    same_box = {
+        "page_no": 2,
+        "bbox": [0.30, 0.485, 0.68, 0.527],
+        "text": "2031年4月19日",
+    }
+
+    for change in (bad, {**bad, "source": same_box}):
+        assert_status(
+            decide(
+                case,
+                [
+                    {
+                        "item_id": fields["contract_total"]["id"],
+                        "action": "CORRECT",
+                        "value": "190000",
+                    },
+                    change,
+                ],
+            ),
+            422,
+        )
+        assert formal(case) == before
+        assert review_items(case) == fields
+        assert case.get("calibration-logs") == logs
+    assert case.recognition.calls == [(2, "LOCAL_CPU"), (2, "LOCAL_CPU")]
 
 
 def test_date_correction_without_new_box_rejects_an_unrelated_legacy_anchor(
