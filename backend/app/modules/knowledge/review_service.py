@@ -502,11 +502,15 @@ def separated_value(field: str, label: SourceLine, original: list[SourceLine]) -
 
 
 def numeric_source_candidates(
-    selection: SourceAnchor, page: RecognitionPage
+    selection: SourceAnchor, page: RecognitionPage, *, include_derived: bool = False
 ) -> Iterator[tuple[str, list[SourceLine]]]:
     for line in page_lines(page):
         fact = commercial_fact(line)
-        if fact is None or fact.dependencies or not numeric_field(fact.field):
+        if (
+            fact is None
+            or not numeric_field(fact.field)
+            or (fact.dependencies and not include_derived)
+        ):
             continue
         field = fact.field
         sources = line.sources
@@ -961,7 +965,8 @@ def selected_date_cells(
 
 
 def has_other_date_origin(field: str, selection: SourceAnchor, page: RecognitionPage) -> bool:
-    if next(numeric_source_candidates(selection, page), None) is not None:
+    # 印刷小计可证明此处是金额格。小计核准仍使用已复核依赖值计算。
+    if next(numeric_source_candidates(selection, page, include_derived=True), None) is not None:
         return True
     x1, y1, x2, y2 = selection.bbox
     other_labels = "|".join(label for name, label in DATE_ORIGIN_LABELS.items() if name != field)
