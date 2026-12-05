@@ -1,7 +1,7 @@
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.db import Database
-from app.modules.ingestion.quality_values import text_value
+from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document, Status
 from app.modules.knowledge.permissions import (
@@ -63,6 +63,17 @@ class ContractRecord:
     customer_name: str | None
     source_batch_id: int
     source_record_no: str
+    signed_date: str | None
+    contract_amount: str | None
+
+    def review_key(self) -> tuple[str | None, int, str, str | None, str | None]:
+        return (
+            self.customer_name,
+            self.source_batch_id,
+            self.source_record_no,
+            self.signed_date,
+            self.contract_amount,
+        )
 
 
 def require_contract_access(
@@ -116,7 +127,7 @@ def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, 
 
 
 def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[ContractRecord]:
-    records: list[tuple[str, int, str, str]] = []
+    records: list[tuple[str, int, str, str, str | None, str | None]] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
     enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
     contract_types = classifications(CONTRACT_PATHS, draft.path_values)
@@ -126,6 +137,10 @@ def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[Co
         customer_index = fields.index(binding.fields["customer_no"])
         type_column = binding.fields.get("contract_type")
         type_index = fields.index(type_column) if type_column else None
+        date_column = binding.fields.get("signed_date")
+        amount_column = binding.fields.get("contract_amount")
+        date_index = fields.index(date_column) if date_column else None
+        amount_index = fields.index(amount_column) if amount_column else None
         default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
@@ -148,12 +163,32 @@ def contract_records(warehouse: Warehouse, draft: Draft, number: str) -> list[Co
             counts[key] = occurrence
             digest = sha256(dumps([warehouse.workspace_id, key, occurrence]).encode()).hexdigest()
             code = str(values[customer_index] or "").strip()
-            records.append((digest, batch, source_no, code))
-    customer_names = customers(warehouse, draft, {code for _, _, _, code in records if code})
+            # 日期和金额仅用于展示、核对，保留源值及原有记录标识。
+            signed = text_value(values[date_index]) if date_index is not None else ""
+            amount = text_value(values[amount_index]) if amount_index is not None else ""
+            records.append(
+                (
+                    digest,
+                    batch,
+                    source_no,
+                    code,
+                    signed if date_value(signed) is not None else None,
+                    amount if decimal_value(amount) is not None else None,
+                )
+            )
+    customer_names = customers(warehouse, draft, {code for _, _, _, code, _, _ in records if code})
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     return [
-        ContractRecord(f"{encoded}.{digest}", number, customer_names.get(code), batch, source_no)
-        for digest, batch, source_no, code in records
+        ContractRecord(
+            f"{encoded}.{digest}",
+            number,
+            customer_names.get(code),
+            batch,
+            source_no,
+            signed,
+            amount,
+        )
+        for digest, batch, source_no, code, signed, amount in records
     ]
 
 
@@ -183,10 +218,16 @@ def original_contract(pages: Sequence[dict]) -> tuple[str, str] | None:
     return None
 
 
-def automatic(candidates: list[ContractRecord], customer: str) -> str | None:
+def automatic(candidates: list[ContractRecord], customer: str) -> ContractRecord | None:
     if len(candidates) == 1 and candidates[0].customer_name == customer:
-        return candidates[0].id
+        return candidates[0]
     return None
+
+
+def reviewable(records: list[ContractRecord]) -> dict[str, ContractRecord]:
+    # 同号记录必须能凭台账显示的业务信息区分。
+    counts = Counter(item.review_key() for item in records)
+    return {item.id: item for item in records if counts[item.review_key()] == 1}
 
 
 def link_number(record_id: str) -> str | None:
@@ -207,8 +248,10 @@ def verify_mapping(db: Session, workspace: int, version_id: int) -> None:
         raise HTTPException(409, "合同台账的生效映射已变化，请重新查询", headers=service.NO_STORE)
 
 
-def link_view(record_id: str | None) -> dict[str, str | None]:
-    return {"status": "LINKED" if record_id else "NEEDS_REVIEW", "record_id": record_id}
+def link_view(record: ContractRecord | None) -> dict[str, str | None]:
+    if record is None:
+        return {"status": "NEEDS_REVIEW", "record_id": None}
+    return {"status": "LINKED", "record_id": record.id, "contract_no": record.contract_no}
 
 
 @router.get("/documents/{document_id}/contract-link")
@@ -219,7 +262,7 @@ def get_link(
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
     version = active_mapping(db, workspace)
-    record_id = None
+    record = None
     original = None
     selected = None
     if version is not None and document.version and document.status == Status.ACTIVE:
@@ -228,24 +271,21 @@ def get_link(
         job = db.get(RecognitionJob, document_id)
         with ruling_warehouse(request, db, workspace) as warehouse:
             if selected is not None and (number := link_number(selected.record_id)):
-                if any(
-                    item.id == selected.record_id
-                    for item in contract_records(warehouse, draft, number)
-                ):
-                    record_id = selected.record_id
+                records = contract_records(warehouse, draft, number)
+                record = reviewable(records).get(selected.record_id)
             elif job and job.status == "READY" and (found := original_contract(job.pages)):
                 original = found
-                record_id = automatic(contract_records(warehouse, draft, found[0]), found[1])
+                record = automatic(contract_records(warehouse, draft, found[0]), found[1])
     require_contract_access(db, context, document_permission=READ)
     final = service.readable_document(db, context, document_id)
     if not final.version or final.status != Status.ACTIVE:
         return link_view(None)
     if version is not None:
         verify_mapping(db, workspace, version.id)
-    if record_id is not None:
+    if record is not None:
         latest = db.get(ContractLink, document_id, populate_existing=True)
         if selected is not None:
-            if latest is None or latest.record_id != record_id:
+            if latest is None or latest.record_id != record.id:
                 return link_view(None)
         else:
             job = db.get(RecognitionJob, document_id, populate_existing=True)
@@ -256,7 +296,7 @@ def get_link(
                 or original_contract(job.pages) != original
             ):
                 return link_view(None)
-    return link_view(record_id)
+    return link_view(record)
 
 
 @router.put("/documents/{document_id}/contract-link")
@@ -271,27 +311,28 @@ def set_link(
     document = service.editable_document(db, context, document_id, lock=True)
     version = active_mapping(db, workspace)
     number = link_number(form.record_id)
-    selected = False
+    selected = None
     if version is not None and number and document.version and document.status == Status.ACTIVE:
         with ruling_warehouse(request, db, workspace) as warehouse:
             draft = Draft.model_validate(version.draft)
-            selected = any(
-                item.id == form.record_id for item in contract_records(warehouse, draft, number)
-            )
-    if not selected:
-        raise HTTPException(422, "请选择本企业生效台账中的合同记录", headers=service.NO_STORE)
+            records = contract_records(warehouse, draft, number)
+            selected = reviewable(records).get(form.record_id)
+    if selected is None:
+        raise HTTPException(
+            422, "请选择本企业生效台账中可核对区分的合同记录", headers=service.NO_STORE
+        )
     require_contract_access(db, context, document_permission=MANAGE)
     service.readable_document(db, context, document_id)
     link = db.get(ContractLink, document_id)
     if link is None:
         db.add(ContractLink(document_id=document_id, record_id=form.record_id))
     elif link.record_id == form.record_id:
-        return link_view(form.record_id)
+        return link_view(selected)
     else:
         link.record_id = form.record_id
     audit(db, context.user_id, workspace, "knowledge.contract.confirm", document_id)
     db.commit()
-    return link_view(form.record_id)
+    return link_view(selected)
 
 
 @router.get("/contracts")
@@ -313,7 +354,7 @@ def list_contracts(
         return []
     eligible = readable_documents(context).where(formal_document_condition()).subquery()
     documents: dict[str, list[tuple[int, str, tuple[str, str] | None]]] = defaultdict(list)
-    keys = {record.id for record in records}
+    keys = reviewable(records)
     for document_id, filename, saved, status, pages in db.execute(
         select(
             eligible.c.id,
@@ -331,8 +372,9 @@ def list_contracts(
         if saved is None and status == "READY" and len(records) == 1:
             found = original_contract(pages)
             if found is not None and found[0] == number:
-                match = automatic(records, found[1])
-        if match in keys:
+                record = automatic(records, found[1])
+                match = record.id if record is not None else None
+        if match is not None and match in keys:
             documents[match].append((document_id, filename, found))
     require_contract_access(db, context)
     verify_mapping(db, workspace, version.id)
@@ -377,6 +419,8 @@ def list_contracts(
             "customer_name": record.customer_name,
             "source_batch_id": record.source_batch_id,
             "source_record_no": record.source_record_no,
+            "signed_date": record.signed_date,
+            "contract_amount": record.contract_amount,
             "documents": links[record.id],
         }
         for record in records
