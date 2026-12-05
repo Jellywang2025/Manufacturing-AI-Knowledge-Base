@@ -1,0 +1,680 @@
+from collections import defaultdict
+from collections.abc import Collection, Sequence
+from datetime import UTC, date, datetime, time
+from decimal import Decimal, localcontext
+from json import dumps
+from typing import Literal
+
+from duckdb import Error as DuckDBError
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.crypto import CredentialCipher
+from app.core.policy import PermissionContext
+from app.infra.duckdb_manager import DuckDBManager
+from app.infra.minio_client import StorageProvider
+from app.infra.model_gateway import ModelGateway, ModelUnavailable
+from app.modules.analytics import playbook_evidence
+from app.modules.analytics.models import SettlementRevision
+from app.modules.analytics.overview_service import (
+    BUSINESS_TZ,
+    OTC_METRICS,
+    ZERO,
+    business_event_date,
+    effective_ruling,
+    order_views,
+    payments,
+    receivable_view,
+    warning_days,
+    work_order_views,
+)
+from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
+from app.modules.ingestion.quality_values import text_value
+from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.permissions import current_operation_condition
+from app.modules.knowledge.review_types import SourceAnchor
+from app.modules.ontology.mapping_allocations import quantity
+from app.modules.ontology.mapping_sources import open_warehouse
+from app.modules.ontology.ruling_sources import active_mapping
+from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
+from app.modules.system.service import effective_model
+
+type Scene = Literal["fulfillment", "receivables"]
+PLAYBOOK_READ = "analytics:playbook:read"
+RECEIVABLES_DOMAIN = "analytics:metric:receivables"
+RESTRICTED_NOTICE = "另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款"
+ADVICE: dict[Scene, str] = {
+    "fulfillment": "建议先核对已确认延期订单，再跟进临期未发齐、发收差异与缺失签收凭据。",
+    "receivables": "建议优先跟进已确认逾期合同，再核实冲突金额及缺失的结算依据。",
+}
+RECOMMENDATIONS: dict[Scene, tuple[str, ...]] = {
+    "fulfillment": (
+        ADVICE["fulfillment"],
+        "建议按合同核对责任人和下次跟进日期。",
+        "建议请仓库与销售核对出库及签收记录，补齐缺失凭据。",
+    ),
+    "receivables": (
+        ADVICE["receivables"],
+        "建议按合同核对责任人和下次跟进日期。",
+        "建议请财务与销售核对实际付款触发日，并确认最新到账情况。",
+    ),
+}
+GUIDES: dict[Scene, str] = {
+    "fulfillment": (
+        "问数由应用按生效口径给出。问因依次区分已确认延期、临期未发齐、"
+        "发收差异、缺签收凭据和合产待分配。缺签收不能推定延期，未生效函件不能改交期。"
+    ),
+    "receivables": (
+        "问数由应用按生效口径给出。问因先核对逾期的金额、到期日、触发日期与到账，"
+        "再区分即将到期、已结清及待补依据。原文及人工补录均不可改写已算定金额。"
+    ),
+}
+MISSING = {
+    "payment_term": "缺付款节点或有效到期日",
+    "amount_conflict": "金额冲突",
+    "trigger_date": "缺有效付款触发日期",
+    "receivable_amount": "缺明确应收金额",
+    "payment_amount": "到账流水待核",
+}
+
+
+class RawEvidence(BaseModel):
+    kind: Literal["raw"] = "raw"
+    raw_doc_no: str
+    business_no: str
+    batch_id: int
+    source_system: str
+    label: str
+
+
+class DocumentEvidence(SourceAnchor):
+    kind: Literal["document"] = "document"
+    document_id: int
+    evidence_id: int
+    filename: str
+    document_version: str
+    contract_no: str
+    label: str
+    restricted: bool
+
+
+class Check(BaseModel):
+    label: str
+    passed: bool
+    detail: str
+
+
+class Series(BaseModel):
+    name: str
+    data: list[Decimal | None]
+
+
+class Chart(BaseModel):
+    title: str
+    unit: str
+    categories: list[str]
+    series: list[Series]
+
+
+class FactRow(BaseModel):
+    number: str
+    category: str
+    facts: dict[str, str]
+
+
+class AnalysisResult(BaseModel):
+    scene: Scene
+    business_date: date
+    generated_at: datetime
+    mapping_version_id: int | None = None
+    ruling_version_id: int | None = None
+    ruling_method: str | None = None
+    batch_ids: list[int] = Field(default_factory=list)
+    source_systems: list[str] = Field(default_factory=list)
+    data_updated_at: datetime | None = None
+    metrics: dict[str, Decimal | None]
+    metric_definitions: dict[str, str]
+    rows: list[FactRow] = Field(default_factory=list)
+    checks: list[Check] = Field(default_factory=list)
+    chart: Chart
+    trend: Chart
+    warnings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    narrative: str
+    evidence_notice: str | None = None
+    evidence: list[RawEvidence | DocumentEvidence] = Field(default_factory=list)
+
+
+def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
+    permissions = {PLAYBOOK_READ}
+    if scene == "receivables":
+        permissions.add(RECEIVABLES_DOMAIN)
+    if context.credential_type == "mcp" and context.user_id is None:
+        # 角色令牌可以查授权指标。原件阅读仍须有可核验的成员身份。
+        granted = set(
+            db.scalars(
+                select(RolePermission.permission_code)
+                .join(Role, Role.id == RolePermission.role_id)
+                .where(
+                    Role.workspace_id == context.selected_workspace(),
+                    Role.id.in_(context.role_ids),
+                    RolePermission.permission_code.in_(permissions),
+                )
+            )
+        )
+        allowed = permissions <= (granted & context.permissions)
+    else:
+        allowed = (
+            db.scalar(
+                select(1).where(
+                    *(
+                        current_operation_condition(context, permission)
+                        for permission in sorted(permissions)
+                    )
+                )
+            )
+            is not None
+        )
+    if not allowed:
+        raise HTTPException(403, "当前账号缺少场景查看权限或回款指标权限")
+
+
+def raw_sources(
+    warehouse: AnalyticsWarehouse,
+    obj: str,
+    label: str,
+    business_key: str,
+    keys: Collection[str],
+    *,
+    parent: tuple[str, str, Collection[str]] | None = None,
+    event: tuple[str, date] | None = None,
+) -> list[RawEvidence]:
+    if not keys:
+        return []
+    result: dict[tuple[int, str, str], RawEvidence] = {}
+    required = {business_key}
+    if event:
+        required.add(event[0])
+    for binding in warehouse.bindings(obj):
+        if not warehouse.usable(binding, required):
+            continue
+        physical = binding.fields[business_key]
+        selector = (physical, keys)
+        fields = [business_key]
+        if parent:
+            parent_object, parent_key, parent_numbers = parent
+            joined = {
+                text_value(value)
+                for target in warehouse.joins(binding, parent_key, parent_object)
+                if (target_key := target.fields.get(parent_key))
+                for (value,) in warehouse.scan(
+                    target, (target_key,), relation=(target_key, parent_numbers)
+                )
+            }
+            if not joined:
+                continue
+            selector = (binding.fields[parent_key], joined)
+        if event:
+            fields.append(event[0])
+        table = warehouse.warehouse.tables[binding.source.table_name]
+        for batch, raw, value, *event_date in warehouse.scan(
+            binding,
+            ("ingest_batch_id", "raw_doc_no", *(binding.fields[field] for field in fields)),
+            relation=selector,
+            within_scope=parent is None or bool(OWNERSHIP.intersection(binding.fields)),
+        ):
+            number = text_value(value)
+            if number not in keys or not (raw_number := text_value(raw)):
+                continue
+            if event and ((day := business_event_date(event_date[0])) is None or day > event[1]):
+                continue
+            batch_id = int(text_value(batch))
+            result[batch_id, raw_number, number] = RawEvidence(
+                raw_doc_no=raw_number,
+                business_no=number,
+                batch_id=batch_id,
+                source_system=table.batches[batch_id].source_system,
+                label=label,
+            )
+    return [result[key] for key in sorted(result)]
+
+
+def structure(title: str, unit: str, figures: dict[str, Decimal | None]) -> Chart:
+    return Chart(
+        title=title,
+        unit=unit,
+        categories=list(figures),
+        series=[Series(name=unit, data=list(figures.values()))],
+    )
+
+
+def timeline(title: str, unit: str, values: dict[str, dict[date, Decimal]]) -> Chart:
+    dates = sorted({day for series in values.values() for day in series})
+    return Chart(
+        title=title,
+        unit=unit,
+        categories=[day.isoformat() for day in dates],
+        series=[
+            Series(name=name, data=[series.get(day) for day in dates])
+            for name, series in values.items()
+        ],
+    )
+
+
+def fulfillment(
+    warehouse: AnalyticsWarehouse, day: date, days: int, *, signed: bool
+) -> tuple[AnalysisResult, set[str]]:
+    orders = order_views(warehouse, day, days)
+    historical = day < utc_now().astimezone(BUSINESS_TZ).date()
+    work = [] if historical else work_order_views(warehouse)
+    order_numbers = {row.sales_order_no for row in orders}
+    order_links = warehouse.rows("sales_orders", ("sales_order_no", "contract_no"))
+    contract_numbers = {
+        text_value(row["contract_no"])
+        for row in order_links
+        if text_value(row["sales_order_no"]) in order_numbers and row["contract_no"]
+    }
+    shipments = [shipment for order in orders for shipment in order.shipments]
+    dispatched: dict[date, Decimal] = defaultdict(Decimal)
+    received: dict[date, Decimal] = defaultdict(Decimal)
+    for row in shipments:
+        if row.shipped_date and row.shipped_quantity is not None:
+            dispatched[row.shipped_date] += row.shipped_quantity
+        if row.signed_date and row.signed_quantity is not None:
+            received[row.signed_date] += row.signed_quantity
+    orders_with_amount = [row for row in orders if row.unshipped_quantity is not None]
+    shipped_waiting = [
+        row.shipped_quantity
+        for row in shipments
+        if row.shipped_quantity is not None and row.signed_quantity is None
+    ]
+    differences = [
+        row.difference_quantity for row in shipments if row.difference_quantity is not None
+    ]
+    remaining = sum((row.unshipped_quantity or ZERO for row in orders_with_amount), ZERO)
+    difference = sum(differences, ZERO)
+    awaiting = sum(shipped_waiting, ZERO)
+    unallocated = sum((row.unallocated_quantity for row in work), ZERO) if work else None
+    dispatch_total = sum(dispatched.values(), ZERO)
+    receipt_total = sum(received.values(), ZERO)
+    delivered = receipt_total if signed else dispatch_total
+    limitations = [
+        "仅采用已落仓、可对齐且在所选业务日内发生的发收事实。",
+        "待发量仅汇总数量可以核实的订单，缺签收凭据不判定延期。",
+        "当前映射未提供框架合同约定数量，暂不计算框架合同执行率。",
+    ]
+    if warehouse.context.data_scope != DataScope.ALL:
+        limitations.append("合产分配涉及跨部门订单，当前范围不展示整张工单余量。")
+    elif historical:
+        limitations.append("合产分配未记录生效日期，历史业务日不展示整张工单余量。")
+    warnings = []
+    if shipments and dispatch_total != receipt_total:
+        warnings.append(
+            f"交付口径差异：有效发货 {dispatch_total} 件，有效签收 {receipt_total} 件，"
+            f"本次按{'签收' if signed else '发货'}口径计入交付量。"
+        )
+    rows = []
+    for order in orders:
+        facts = {}
+        if order.promised_date:
+            facts["约定交期"] = order.promised_date.isoformat()
+        if order.order_quantity is not None:
+            facts["订单数量"] = str(order.order_quantity)
+        if order.unshipped_quantity is not None:
+            facts["待发量"] = str(order.unshipped_quantity)
+        else:
+            warnings.append(f"{order.sales_order_no} 待发量缺少完整可核对依据")
+        for letter in order.reference_letters:
+            facts[letter.label] = letter.reference_no
+        rows.append(
+            FactRow(
+                number=order.sales_order_no,
+                category=" · ".join(order.labels) or "销售订单",
+                facts=facts,
+            )
+        )
+        for shipment in order.shipments:
+            facts = {"销售订单": order.sales_order_no}
+            for name, value in {
+                "已发量": shipment.shipped_quantity,
+                "已签收量": shipment.signed_quantity,
+                "发收差额": shipment.difference_quantity,
+                "出库日期": shipment.shipped_date,
+                "签收日期": shipment.signed_date,
+            }.items():
+                if value is not None:
+                    facts[name] = str(value)
+            rows.append(FactRow(number=shipment.shipment_no, category="发货与签收", facts=facts))
+        warnings.extend(f"{number} 出库记录需核对" for number in order.review_shipment_nos)
+    for item in work:
+        rows.append(
+            FactRow(
+                number=item.work_order_no,
+                category=item.unallocated_label or "合产工单",
+                facts={
+                    "总完工量": str(item.completed_quantity),
+                    "待分配量": str(item.unallocated_quantity),
+                },
+            )
+        )
+    evidence = raw_sources(warehouse, "sales_orders", "销售订单", "sales_order_no", order_numbers)
+    evidence += raw_sources(
+        warehouse,
+        "shipments",
+        "发货原单",
+        "shipment_no",
+        {row.shipment_no for row in shipments},
+        parent=("sales_orders", "sales_order_no", order_numbers),
+        event=("shipped_date", day),
+    )
+    evidence += raw_sources(
+        warehouse,
+        "work_orders",
+        "合产工单",
+        "work_order_no",
+        {row.work_order_no for row in work},
+    )
+    checks = [
+        Check(
+            label="订单与已发核对",
+            passed=all(
+                row.unshipped_quantity is None
+                or (
+                    row.order_quantity is not None
+                    and row.unshipped_quantity
+                    == max(
+                        row.order_quantity
+                        - sum(
+                            (shipment.shipped_quantity or ZERO for shipment in row.shipments), ZERO
+                        ),
+                        ZERO,
+                    )
+                )
+                for row in orders
+            ),
+            detail="逐单核对订单数量、有效出库量和待发数量。",
+        ),
+        Check(
+            label="发收差额核对",
+            passed=all(
+                row.difference_quantity is None
+                or (
+                    row.shipped_quantity is not None
+                    and row.signed_quantity is not None
+                    and row.difference_quantity == row.shipped_quantity - row.signed_quantity
+                )
+                for row in shipments
+            ),
+            detail="仅有有效签收量时才核算发收差额。",
+        ),
+        Check(
+            label="合产分配核对",
+            passed=all(
+                sum((line.allocated_quantity for line in item.allocations), ZERO)
+                + item.unallocated_quantity
+                == item.completed_quantity
+                for item in work
+            ),
+            detail="合产完工量按已明确分配与待分配核对。",
+        ),
+    ]
+    return AnalysisResult(
+        scene="fulfillment",
+        business_date=day,
+        generated_at=utc_now(),
+        metrics={
+            "unshipped_quantity": remaining,
+            "awaiting_receipt_quantity": awaiting,
+            "shipment_difference": difference,
+            "unallocated_quantity": unallocated,
+            "delivered_quantity": delivered,
+            "framework_execution_rate": None,
+        },
+        metric_definitions=OTC_METRICS,
+        rows=rows,
+        checks=checks,
+        chart=structure(
+            "履约数量结构",
+            "件",
+            {
+                "待发": remaining,
+                "已发待签收": awaiting,
+                "发收差额": difference,
+                "合产待分配": unallocated,
+            },
+        ),
+        trend=timeline("发货与签收趋势", "件", {"发货量": dispatched, "签收量": received}),
+        warnings=warnings,
+        limitations=limitations,
+        narrative=ADVICE["fulfillment"],
+        evidence=list(evidence),
+    ), contract_numbers
+
+
+def receivables(
+    db: Session,
+    warehouse: AnalyticsWarehouse,
+    day: date,
+    days: int,
+    contracts: list[ContractRow],
+) -> AnalysisResult:
+    cutoff = datetime.combine(day, time.max, BUSINESS_TZ).astimezone(UTC)
+    revisions = db.scalars(
+        select(SettlementRevision)
+        .where(
+            SettlementRevision.workspace_id == warehouse.context.selected_workspace(),
+            SettlementRevision.record_key.in_({row.settlement_key for row in contracts}),
+            SettlementRevision.created_at <= cutoff,
+        )
+        .order_by(SettlementRevision.version)
+    )
+    revised = {row.record_key: row for row in revisions}
+    paid = payments(warehouse, contracts, day)
+    groups: dict[str, Decimal] = defaultdict(Decimal)
+    recorded: dict[date, Decimal] = defaultdict(Decimal)
+    observed = set(paid)
+    payment_rows, _ = warehouse.related_rows(
+        "payments", "contracts", "contract_no", observed, {"payment_no", "payment_amount"}
+    )
+    payment_numbers = set()
+    for row in payment_rows:
+        paid_on = business_event_date(row["payment_date"])
+        payment_no = text_value(row["payment_no"])
+        amount = quantity(row["payment_amount"])
+        if paid_on and paid_on <= day and payment_no and amount is not None:
+            payment_numbers.add(payment_no)
+            if paid.get(text_value(row["contract_no"])) is not None:
+                recorded[paid_on] += amount
+    warnings, rows, checks = [], [], []
+    for contract in contracts:
+        number = text_value(contract.values["contract_no"])
+        revision = revised.get(contract.settlement_key)
+        row = receivable_view(contract, paid.get(number), revision, day, days, False)
+        if row is None:
+            continue
+        contract_amount = quantity(contract.values.get("contract_amount"))
+        ledger_amount = quantity(contract.values.get("receivable_amount"))
+        confirmed = revision.confirmed_amount if revision else None
+        facts: dict[str, str] = {}
+        for name, value in {
+            "合同台账金额": contract_amount,
+            "结算台账金额": ledger_amount,
+            "核准应收金额": confirmed,
+            "累计到账": row.paid_amount,
+            "未收金额": row.outstanding_amount,
+            "到期日期": row.due_date,
+            "付款触发日期": row.trigger_date,
+            "付款节点": row.payment_node,
+        }.items():
+            if value is not None:
+                facts[name] = str(value)
+        if row.source:
+            facts["结算依据"] = (
+                f"{row.source.label}（{row.source.username}，{row.source.created_at.date()}）"
+            )
+        if row.missing_items:
+            warnings.append(f"{number} · " + "、".join(MISSING[key] for key in row.missing_items))
+        if row.outstanding_amount is not None:
+            groups[row.status or "正常监测"] += row.outstanding_amount
+            checks.append(
+                row.paid_amount is not None
+                and (amount := confirmed if confirmed is not None else contract_amount) is not None
+                and row.outstanding_amount == max(amount - row.paid_amount, ZERO)
+            )
+        rows.append(FactRow(number=number, category=row.status or "正常监测", facts=facts))
+    overdue = groups["已确认逾期"]
+    upcoming = groups["即将到期"]
+    insufficient = groups["资料不足·待补依据"]
+    numbers = {text_value(row.values["contract_no"]) for row in contracts}
+    evidence = raw_sources(warehouse, "contracts", "合同台账", "contract_no", numbers)
+    evidence += raw_sources(
+        warehouse,
+        "payments",
+        "回款原单",
+        "payment_no",
+        payment_numbers,
+        parent=("contracts", "contract_no", observed),
+        event=("payment_date", day),
+    )
+    return AnalysisResult(
+        scene="receivables",
+        business_date=day,
+        generated_at=utc_now(),
+        metrics={
+            "overdue_receivables": overdue,
+            "upcoming_receivables": upcoming,
+            "insufficient_receivables": insufficient,
+        },
+        metric_definitions=OTC_METRICS,
+        rows=rows,
+        checks=[
+            Check(
+                label="应收与到账核对",
+                passed=all(checks),
+                detail="只将金额可核对、账期与触发日期有效且超期的未收款计入逾期。",
+            )
+        ],
+        chart=structure(
+            "应收状态结构",
+            "元",
+            {"已确认逾期": overdue, "即将到期": upcoming, "资料不足（已知金额）": insufficient},
+        ),
+        trend=timeline("已核对回款趋势", "元", {"到账金额": recorded}),
+        warnings=warnings,
+        limitations=[
+            "金额冲突或缺付款依据的记录单列核对，未知金额不纳入合计。",
+            "原文供核对依据，补录说明单独标记，经营数字沿用生效口径。",
+        ],
+        narrative=ADVICE["receivables"],
+        evidence=list(evidence),
+    )
+
+
+def apply_guidance(
+    result: AnalysisResult,
+    db: Session,
+    context: PermissionContext,
+    gateway: ModelGateway,
+    cipher: CredentialCipher,
+    documents: Sequence[DocumentEvidence],
+) -> None:
+    config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
+    if not result.rows:
+        return
+    if gateway.available(config):
+        payload = result.model_dump(
+            mode="json",
+            include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
+        )
+        # 正式核准值用于归因，原文框文字在依据区供授权人核对。
+        payload["合同依据"] = playbook_evidence.guidance_material(db, context, documents)
+        payload["rows"] = payload["rows"][:80]
+        try:
+            advice = gateway.answer(
+                config,
+                GUIDES[result.scene]
+                + " 问策从以下固定跟进动作中选择最适合的一句，原样返回："
+                + " / ".join(RECOMMENDATIONS[result.scene]),
+                dumps(payload, ensure_ascii=False),
+            )
+            if advice in RECOMMENDATIONS[result.scene]:
+                result.narrative = advice
+                return
+        except ModelUnavailable:
+            pass
+    result.limitations.append("本次采用场景指导书的标准跟进动作。")
+
+
+def analyze_otc(
+    context: PermissionContext,
+    scene: Scene,
+    business_date: date,
+    *,
+    db: Session,
+    manager: DuckDBManager,
+    storage: StorageProvider,
+    gateway: ModelGateway,
+    cipher: CredentialCipher,
+) -> AnalysisResult:
+    """Web 和企业消费面共用的只读场景分析。"""
+    workspace_id = context.selected_workspace()
+    require_analysis(db, context, scene)
+    if business_date > utc_now().astimezone(BUSINESS_TZ).date():
+        raise HTTPException(422, "业务日期不能晚于今天")
+    lock_mapping(db, workspace_id)
+    mapping = active_mapping(db, workspace_id)
+    if mapping is None:
+        raise HTTPException(409, "请先完成经营台账映射并确认生效口径")
+    ruling = effective_ruling(db, workspace_id, mapping.id, business_date)
+    if ruling is None:
+        raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
+    try:
+        with open_warehouse(db, manager, storage, workspace_id) as raw, localcontext(prec=90):
+            warehouse = AnalyticsWarehouse(raw, context, mapping)
+            days = warning_days(db, context)
+            allowed_records = None
+            if scene == "fulfillment":
+                result, numbers = fulfillment(
+                    warehouse, business_date, days, signed=ruling.method == "signed_quantity"
+                )
+            else:
+                contracts = warehouse.contracts(db)
+                result = receivables(db, warehouse, business_date, days, contracts)
+                numbers = {text_value(row.values["contract_no"]) for row in contracts}
+                allowed_records = {row.id for row in contracts}
+            linked, withheld = playbook_evidence.linked_evidence(
+                db,
+                context,
+                warehouse,
+                numbers,
+                scene,
+                allowed_records,
+            )
+            documents = [DocumentEvidence.model_validate(item) for item in linked]
+            batch_ids = {item.batch_id for item in result.evidence if isinstance(item, RawEvidence)}
+            batches = [
+                batch
+                for table in raw.tables.values()
+                for key, batch in table.batches.items()
+                if key in batch_ids
+            ]
+            result.batch_ids = sorted(batch_ids)
+            result.source_systems = sorted({batch.source_system for batch in batches})
+            result.data_updated_at = max(
+                (as_utc(batch.created_at) for batch in batches), default=None
+            )
+    except (DuckDBError, OSError, ValueError):
+        raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
+    result.mapping_version_id = mapping.id
+    result.ruling_version_id = ruling.id
+    result.ruling_method = ruling.method
+    result.evidence.extend(documents)
+    result.evidence_notice = RESTRICTED_NOTICE if withheld else None
+    if not result.rows:
+        result.limitations.append("当前可查范围内没有符合场景的经营记录。")
+    require_analysis(db, context, scene)
+    apply_guidance(result, db, context, gateway, cipher, documents)
+    require_analysis(db, context, scene)
+    return result

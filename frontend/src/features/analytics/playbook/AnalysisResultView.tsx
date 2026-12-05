@@ -1,0 +1,152 @@
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/ui';
+import type { Api } from '../../../lib/api';
+import { useResource } from '../../../lib/use-resource';
+import { documentPath, type LibraryTransfer } from '../../knowledge/library/api';
+import type { EvidenceReference } from '../../knowledge/review/api';
+import { OriginalPage } from '../../knowledge/review/OriginalPage';
+import { displayTime, type DocumentEvidence, type Evidence, type Snapshot } from './api';
+import './analysis.css';
+
+const Chart = lazy(() => import('./Charts'));
+const metrics: Record<string, [string, string]> = {
+  unshipped_quantity: ['待发量', '件'],
+  awaiting_receipt_quantity: ['已发待签收量', '件'],
+  shipment_difference: ['发收差额', '件'],
+  overdue_receivables: ['已确认逾期', '元'],
+  upcoming_receivables: ['即将到期', '元'],
+  insufficient_receivables: ['资料不足的已知金额', '元'],
+};
+const kpis = {
+  fulfillment: ['unshipped_quantity', 'awaiting_receipt_quantity', 'shipment_difference'],
+  receivables: ['overdue_receivables', 'upcoming_receivables', 'insufficient_receivables'],
+};
+
+function OriginalEvidence({ api, transfer, item }: {
+  api: Api; transfer: LibraryTransfer; item: DocumentEvidence;
+}) {
+  const [lost, setLost] = useState('');
+  const status = useResource<EvidenceReference>(
+    api, `${documentPath(item.document_id)}/formal-evidence/${item.evidence_id}`,
+  );
+  return lost ? <Feedback error={lost} /> : <ResourceState state={status}>{(reference) => <>
+    <dl className="analysis-detail-list">
+      <div><dt>关联合同</dt><dd>{item.contract_no}</dd></div>
+      <div><dt>留档原件版次</dt><dd>{item.document_version}</dd></div>
+      <div><dt>依据</dt><dd>{item.label}</dd></div>
+      <div><dt>引用位置</dt><dd>第 {item.page_no} 页</dd></div>
+    </dl>
+    {reference.corrected && <p className="analysis-warning">此依据已更正，下面保留分析时的原文位置。</p>}
+    <blockquote>{item.text}</blockquote>
+    {typeof URL.createObjectURL === 'function' ?
+      <OriginalPage documentId={item.document_id} filename={item.filename} transfer={transfer}
+        initialPage={item.page_no} evidence={[item]} context={[]} onAccessLost={setLost} />
+      : <p className="muted">当前环境暂无法打开整页原件。</p>}
+  </>}</ResourceState>;
+}
+
+export function AnalysisResultView({ result, api, transfer }: {
+  result: Snapshot; api: Api; transfer: LibraryTransfer;
+}) {
+  const [selected, setSelected] = useState<Evidence>();
+  const drawer = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!selected) return;
+    drawer.current?.focus();
+    if (window.matchMedia?.('(max-width: 1179px)').matches) {
+      drawer.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [selected]);
+  function closeEvidence() {
+    setSelected(undefined);
+    trigger.current?.focus();
+  }
+  return <div className={selected ? 'analysis-result analysis-with-evidence' : 'analysis-result'}>
+    <div className="analysis-result-main">
+      <dl className="analysis-meta">
+        <div><dt>业务日期</dt><dd>{result.business_date}</dd></div>
+        <div><dt>生效口径</dt><dd>{result.ruling_method === 'signed_quantity' ? '按签收量' : '按发货量'} · {result.ruling_version_id}</dd></div>
+        <div><dt>生成时间</dt><dd>{displayTime(result.generated_at)}</dd></div>
+        <div><dt>数据更新</dt><dd>{result.data_updated_at ? displayTime(result.data_updated_at) : '暂无记录'}</dd></div>
+        <div><dt>数据批次</dt><dd>{result.batch_ids.length ? result.batch_ids.join('、') : '暂无'}</dd></div>
+        <div><dt>源系统</dt><dd>{result.source_systems.length ? result.source_systems.join('、') : '暂无'}</dd></div>
+      </dl>
+      <div className="analysis-kpis">
+        {kpis[result.scene].map((code) => {
+          const [label, unit] = metrics[code];
+          const value = result.metrics[code];
+          return <section className="panel analysis-kpi" key={code} title={result.metric_definitions[code]}>
+            <h2>{label}</h2>
+            <p><strong>{value ?? '—'}</strong> {value != null && <span>{unit}</span>}</p>
+          </section>;
+        })}
+      </div>
+      <Panel title="归因结论与跟进">
+        <p className="analysis-conclusion">{result.narrative}</p>
+        <div className="analysis-charts" role="img" aria-label={`${result.chart.title}与${result.trend.title}`}>
+          <Suspense fallback={<p role="status" className="muted">正在绘制图表…</p>}>
+            <Chart data={result.chart} />
+            <Chart data={result.trend} trend />
+          </Suspense>
+        </div>
+        {result.rows.length ? <table className="analysis-facts">
+          <thead><tr><th scope="col">业务单号</th><th scope="col">状态</th><th scope="col">核对明细</th></tr></thead>
+          <tbody>{result.rows.map((row, index) => <tr key={`${row.number}-${index}`}>
+            <td>{row.number}</td><td>{row.category}</td>
+            <td><dl>{Object.entries(row.facts).map(([label, value]) => <div key={label}>
+              <dt>{label}</dt><dd>{value}</dd>
+            </div>)}</dl></td>
+          </tr>)}</tbody>
+        </table> : <p className="muted">当前范围暂无可核对单据。</p>}
+      </Panel>
+      <Panel title="数据自洽校验与口径告警">
+        <ul className="analysis-checks">{result.checks.map((check) => <li key={check.label}>
+          <span className={check.passed ? 'analysis-passed' : 'analysis-warning'}>{check.passed ? '通过' : '待核对'}</span>
+          <span>{check.label} · {check.detail}</span>
+        </li>)}</ul>
+        {result.warnings.length > 0 && <ul className="analysis-warnings">
+          {result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+        </ul>}
+      </Panel>
+      <details className="panel analysis-assumptions">
+        <summary>假设与限制</summary>
+        <ul>{result.limitations.map((limitation) => <li key={limitation}>{limitation}</li>)}</ul>
+      </details>
+      <Panel title="原始单据与合同依据">
+        {result.evidence_notice && <p className="analysis-warning">{result.evidence_notice}</p>}
+        <div className="analysis-evidence">
+          {result.evidence.map((item) => {
+            const document = item.kind === 'document';
+            const key = document ? item.evidence_id : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}`;
+            return <Button key={key} aria-expanded={selected === item} onClick={(event) => {
+              trigger.current = event.currentTarget;
+              setSelected(item);
+            }}>
+              {document ? item.filename : `${item.label} · ${item.raw_doc_no}`}
+            </Button>;
+          })}
+        </div>
+        {!result.evidence.length && !result.evidence_notice && <p className="muted">暂无可定位的原始依据。</p>}
+      </Panel>
+    </div>
+    {selected && <aside className="panel analysis-drawer" aria-label="原始依据" ref={drawer} tabIndex={-1}
+      onKeyDown={(event) => { if (event.key === 'Escape') closeEvidence(); }}>
+      <div className="panel-heading"><h2>{selected.kind === 'document' ? '合同原文定位' : '原始单据'}</h2>
+        <Button onClick={closeEvidence}>关闭依据</Button>
+      </div>
+      <div className="panel-body">{selected.kind === 'document' ? <OriginalEvidence
+        key={selected.evidence_id} api={api} transfer={transfer} item={selected} /> :
+        <dl className="analysis-detail-list">
+          <div><dt>原始单号</dt><dd>{selected.raw_doc_no}</dd></div>
+          <div><dt>业务单号</dt><dd>{selected.business_no}</dd></div>
+          <div><dt>来源</dt><dd>{selected.source_system}</dd></div>
+          <div><dt>落仓批次</dt><dd>{selected.batch_id}</dd></div>
+          {result.rows.filter((row) => row.number === selected.business_no).map((row, index) =>
+            <div key={index}><dt>{row.category}</dt>
+              {Object.entries(row.facts).map(([label, value]) => <dd key={label}>{label} · {value}</dd>)}</div>,
+          )}
+        </dl>}</div>
+    </aside>}
+  </div>;
+}
