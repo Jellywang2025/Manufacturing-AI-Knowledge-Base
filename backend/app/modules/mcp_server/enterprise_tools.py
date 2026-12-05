@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from functools import partial
+from importlib import import_module
 from itertools import batched
 from math import dist
 from typing import Any
@@ -24,10 +25,8 @@ from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
-from app.modules.knowledge.review_models import FormalEvidence
-from app.modules.knowledge.review_service import formal_evidence_query
+from app.modules.knowledge.qa_models import ContractLink
 from app.modules.mcp_server.schemas import TOOL_LABELS, AnalysisInput, SearchInput, ToolInput
 from app.modules.system.service import effective_model
 
@@ -95,6 +94,22 @@ def metrics(overview: Overview, context: PermissionContext) -> list[dict[str, st
     return [{"code": code, "value": value} for code, value in values.items()]
 
 
+def framework_metric(
+    facts: AnalyticsWarehouse, overview: Overview, today: date
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    traces = import_module("app.modules.analytics.playbook_traces")
+    calculation = import_module("app.modules.analytics.playbook_framework")
+    warehouse = traces.FulfillmentWarehouse(facts.warehouse, facts.context, facts.mapping)
+    with localcontext(prec=90):
+        execution, evidence = calculation.framework_execution(
+            warehouse,
+            overview.orders,
+            today,
+            signed=overview.delivered_quantity_method == "signed_quantity",
+        )
+    return execution.model_dump(mode="json"), [row.model_dump(mode="json") for row in evidence]
+
+
 def operating_data(
     db: Session, context: PermissionContext, facts: AnalyticsWarehouse, today: date, tool: str
 ) -> tuple[dict[str, Any], list[Order]]:
@@ -123,12 +138,24 @@ def operating_data(
             for row in (*overview.receivables, *overview.monitored_receivables)
         ]
     else:
-        result["metrics"] = metrics(overview, context)
+        execution, evidence = framework_metric(facts, overview, today)
+        result["metrics"] = [
+            *metrics(overview, context),
+            {
+                "code": "framework_execution_rate",
+                "value": execution["rate"],
+                "unit": execution["unit"],
+            },
+        ]
+        result["framework_execution"] = execution
+        result["evidence"] = evidence
+        result["batch_ids"] = sorted({*result["batch_ids"], *(row["batch_id"] for row in evidence)})
+        result["limitations"] = list(execution["reasons"])
         if context.allows(RECEIVABLE_METRICS) and any(
             row.status == "资料不足·待补依据" and row.outstanding_amount is None
             for row in overview.receivables
         ):
-            result["limitations"] = ["资料不足金额仅汇总已明确的未收金额，未知金额不纳入。"]
+            result["limitations"].append("资料不足金额仅汇总已明确的未收金额，未知金额不纳入。")
     return result, overview.orders
 
 
@@ -149,46 +176,53 @@ def citations(sources: Sequence[qa_material.Material]) -> dict[str, Any]:
     }
 
 
-def recheck_analysis_evidence(
-    db: Session, context: PermissionContext, result: dict[str, Any]
-) -> None:
-    expected = {
-        row["evidence_id"]: (
-            row["document_id"],
-            row["document_version"],
-            row["page_no"],
-            row["bbox"],
-        )
-        for row in result["evidence"]
-        if row["kind"] == "document"
-    }
-    if not expected:
-        return
-    ids = {item[0] for item in expected.values()}
-    spaces = db.execute(select(Document.id, Document.space_id).where(Document.id.in_(ids))).all()
-    for space_id in sorted({row.space_id for row in spaces}):
-        qa_material.lock_material(
-            db,
-            context.selected_workspace(),
-            space_id,
-            {row.id for row in spaces if row.space_id == space_id},
-        )
-    qa_material.lock_readers(db, context.selected_workspace(), {knowledge.actor_id(context)})
-    versions = {
-        row.id: row.version
-        for row in db.execute(select(Document.id, Document.version).where(Document.id.in_(ids)))
-    }
-    current = {}
-    for row in db.scalars(formal_evidence_query(context).where(FormalEvidence.id.in_(expected))):
-        if anchor := qa_material.formal_source(row):
-            current[row.id] = (
-                row.document_id,
-                versions[row.document_id],
-                anchor.page_no,
-                list(anchor.bbox),
+def analysis_links(db: Session, result: dict[str, Any]) -> dict[int, str]:
+    ids = {row["document_id"] for row in result["evidence"] if row["kind"] == "document"}
+    if not ids:
+        return {}
+    return {
+        row.document_id: row.record_id
+        for row in db.execute(
+            select(ContractLink.document_id, ContractLink.record_id).where(
+                ContractLink.document_id.in_(ids)
             )
-    if current != expected:
-        raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
+        )
+    }
+
+
+def recheck_analysis_evidence(
+    db: Session,
+    facts: AnalyticsWarehouse,
+    result: dict[str, Any],
+    links: dict[int, str],
+) -> None:
+    if analysis_links(db, result) != links:
+        raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
+    returned = [row for row in result["evidence"] if row["kind"] == "document"]
+    if not returned:
+        return
+    numbers = {row["contract_no"] for row in returned}
+    allowed_records = None
+    if result["scene"] == "receivables":
+        allowed_records = {row.id for number in numbers for row in facts.contracts(db, number)}
+    evidence = import_module("app.modules.analytics.playbook_evidence")
+    current, _ = evidence.linked_evidence(
+        db,
+        facts.context,
+        facts,
+        numbers,
+        result["scene"],
+        allowed_records,
+    )
+    service = import_module("app.modules.analytics.playbook_service")
+    # 沿用分析域的当前正式关联、可见权限和原文框，确认同一证据仍对应该合同。
+    confirmed = {
+        row["evidence_id"]: service.DocumentEvidence.model_validate(row).model_dump(mode="json")
+        for row in current
+    }
+    for row in returned:
+        if confirmed.get(row["evidence_id"]) != row:
+            raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
 
 
 @dataclass(frozen=True)

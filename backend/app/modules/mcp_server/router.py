@@ -30,7 +30,11 @@ def publication(form: PublicationInput, request: Request, db: Database, context:
             if gate.status == "red":
                 detail = "、".join(reason.message for reason in gate.blockers)
                 raise HTTPException(409, detail, headers=NO_STORE)
-            if gate.status == "yellow":
+            if (
+                gate.status == "yellow"
+                or form.confirm_warnings
+                or form.warning_revision is not None
+            ):
                 confirmed = gate.warning_revision
                 if (
                     not form.confirm_warnings

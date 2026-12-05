@@ -60,7 +60,9 @@ class ToolInput(BaseModel):
 class PublicationInput(ToolInput):
     published: Annotated[bool, Field(strict=True)]
     confirm_warnings: Annotated[bool, Field(strict=True)] = False
-    warning_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
+    warning_revision: Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{64})?$")] | None = (
+        None
+    )
 
 
 class SearchInput(ToolInput):

@@ -5,8 +5,12 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from sqlite3 import connect
+from urllib.parse import urljoin
 
+import anyio
+import httpx
 import pytest
+from httpx_sse import aconnect_sse
 from mcp.shared.exceptions import McpError
 
 from tests import test_mcp_enterprise_contract as contract
@@ -27,7 +31,7 @@ from tests.test_mcp_enterprise_contract import (
     serve_http,
 )
 from tests.test_ontology_mapping_contract import land_sheet
-from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status
+from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status, headers
 
 case = contract.case
 local_model = contract.local_model
@@ -65,11 +69,15 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
             assert_status(
                 case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
             )
-            await assert_tool_denied(session, ORDERS, {})
-            with pytest.raises(McpError):
-                await session.send_ping()
-            with pytest.raises(McpError):
-                await session.initialize()
+            try:
+                await assert_tool_denied(session, ORDERS, {})
+            except (anyio.EndOfStream, anyio.BrokenResourceError, httpx.HTTPStatusError):
+                assert transport == "http-sse"
+            if transport == "stdio":
+                with pytest.raises(McpError):
+                    await session.send_ping()
+                with pytest.raises(McpError):
+                    await session.initialize()
         return gap["id"], revision
 
     if transport == "http-sse":
@@ -104,6 +112,37 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
         ),
         409,
     )
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={"published": True, "confirm_warnings": True, "warning_revision": ""},
+        ),
+        409,
+    )
+    current_revision = current["warning_revision"]
+    assert_status(
+        case.client.patch(
+            f"{contract.GAPS}/{gap_id}",
+            headers=case.admin,
+            json={"status": "RESOLVED"},
+        ),
+        200,
+    )
+    assert readiness(case)["status"] == "green"
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={
+                "published": True,
+                "confirm_warnings": True,
+                "warning_revision": current_revision,
+            },
+        ),
+        409,
+    )
+    assert_status(publish(case), 204)
 
     duplicate_orders = [(*row[:4], 50, *row[5:]) for row in landed.order_rows]
     land_sheet(case.client, case.admin, "mcp_sales_orders", landed.order_columns, duplicate_orders)
@@ -130,11 +169,17 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
                     (expired.isoformat(sep=" "), token_id),
                 )
                 db.commit()
-            with pytest.raises(McpError):
-                await session.send_ping()
-            with pytest.raises(McpError):
-                await session.initialize()
-            await assert_tool_denied(session, ORDERS, {})
+            if transport == "http-sse":
+                try:
+                    await assert_tool_denied(session, ORDERS, {})
+                except (anyio.EndOfStream, anyio.BrokenResourceError, httpx.HTTPStatusError):
+                    pass
+            else:
+                with pytest.raises(McpError):
+                    await session.send_ping()
+                with pytest.raises(McpError):
+                    await session.initialize()
+                await assert_tool_denied(session, ORDERS, {})
 
     if transport == "http-sse":
         with serve_http() as origin:
@@ -146,4 +191,49 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
         for row in read_list(case.client, case.admin, AUDIT_LOGS)
         if row["mcp_token_id"] == token_id and row["action"].endswith(".denied")
     }
-    assert {"mcp.ping.denied", "mcp.initialize.denied", f"mcp.call.{ORDERS}.denied"} <= denied
+    assert f"mcp.call.{ORDERS}.denied" in denied
+    if transport == "stdio":
+        assert {"mcp.ping.denied", "mcp.initialize.denied"} <= denied
+
+
+def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+
+    async def verify(origin: str) -> None:
+        with anyio.fail_after(15):
+            async with (
+                httpx.AsyncClient(timeout=8) as client,
+                aconnect_sse(
+                    client, "GET", origin + contract.SSE, headers=headers(token)
+                ) as source,
+            ):
+                stream = source.aiter_sse()
+                endpoint = await anext(stream)
+                assert source.response.status_code == 200 and endpoint.event == "endpoint"
+                assert_status(
+                    case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
+                )
+                denied = await client.post(
+                    urljoin(origin, endpoint.data),
+                    headers=headers(token),
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": ORDERS, "arguments": {}},
+                    },
+                )
+                assert denied.status_code == 401
+                assert denied.headers["WWW-Authenticate"].startswith("Bearer")
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream)
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    calls = [
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+    ]
+    assert calls == [f"mcp.call.{ORDERS}.denied"]

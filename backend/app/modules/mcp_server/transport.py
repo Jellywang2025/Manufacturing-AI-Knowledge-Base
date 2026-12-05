@@ -1,6 +1,9 @@
 import asyncio
 import logging
 import os
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
 from json import dumps
@@ -10,6 +13,7 @@ from uuid import UUID
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from mcp import types
 from mcp.server import Server
@@ -17,6 +21,7 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.sse import SseServerTransport
 from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import ValidationError
@@ -29,8 +34,12 @@ from app.core.policy import PermissionContext, bearer, get_permission_context
 from app.core.security import TOKEN_PREFIX, hash_mcp_token
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelUnavailable
+from app.modules.analytics.warehouse import AnalyticsWarehouse
+from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
 from app.modules.mcp_server.readiness_service import (
+    UNPUBLISHED,
     Gate,
     evaluated_source,
     gate_warnings,
@@ -47,6 +56,21 @@ UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
 type Protocol = Server[dict[str, Any], Request]
+
+
+def tool_operation(name: object) -> str:
+    known = isinstance(name, str) and (name in tools.TOOL_ACCESS or name in REFUSED_TOOLS)
+    return f"call.{name if known else 'unknown'}"
+
+
+def message_operation(message: object) -> str:
+    if isinstance(message, types.JSONRPCRequest):
+        if message.method == "tools/call":
+            return tool_operation((message.params or {}).get("name"))
+        return {"initialize": "initialize", "ping": "ping", "tools/list": "list_tools"}.get(
+            message.method, "message"
+        )
+    return "message"
 
 
 def sdk_private_logging() -> None:
@@ -91,12 +115,19 @@ class EnterpriseRequest:
             raise HTTPException(403, FORBIDDEN)
         return context
 
-    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
+    def token(self, db: Session, *, lock: bool = False) -> McpToken | None:
         digest = credential_hash(self.credentials)
-        token = None
-        if digest is not None:
-            query = select(McpToken).where(McpToken.token_hash == digest)
-            token = db.scalar(query.with_for_update(read=True) if allowed else query)
+        if digest is None:
+            return None
+        query = (
+            select(McpToken)
+            .where(McpToken.token_hash == digest)
+            .execution_options(populate_existing=True)
+        )
+        return db.scalar(query.with_for_update(read=True) if lock else query)
+
+    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
+        token = self.token(db, lock=allowed)
         allowed = bool(
             allowed and token and token.revoked_at is None and as_utc(token.expires_at) > utc_now()
         )
@@ -122,7 +153,8 @@ class EnterpriseRequest:
         return context
 
     def operate(self, db: Session, name: str, operation: str) -> dict[str, Any] | None:
-        context = self.context(db, tools.TOOL_ACCESS[name][0])
+        permission = tools.TOOL_ACCESS[name][0]
+        context = self.locked_context(db, self.context(db, permission), permission)
         with evaluated_source(self.request, db, context) as (gate, facts, today):
             require_published(gate)
             assert facts is not None
@@ -135,9 +167,40 @@ class EnterpriseRequest:
             require_published(gate)
             return ApprovedScope(context, gate, gate_warnings(db, context, gate, facts, today))
 
-    def confirm_scope(self, db: Session, permission: str, expected: ApprovedScope) -> None:
-        if self.snapshot(db, permission) != expected:
+    def locked_context(
+        self, db: Session, expected: PermissionContext, permission: str
+    ) -> PermissionContext:
+        # 先锁令牌和组织授权，再取得工作空间独占锁。审计和最终结论共用外层事务。
+        token = self.token(db, lock=True)
+        if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
+            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+        workspace = expected.selected_workspace()
+        lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
+        lock_mapping(db, workspace, write=True)
+        # 同源鉴权在保存点提交自己的审计，外层的权限行锁和工作空间行锁继续持有。
+        with Session(bind=db.connection(), join_transaction_mode="create_savepoint") as auth:
+            current = self.context(auth, permission)
+        if current != expected:
             raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
+        return current
+
+    @contextmanager
+    def confirmed_source(
+        self,
+        db: Session,
+        permission: str,
+        expected: ApprovedScope,
+    ) -> Iterator[AnalyticsWarehouse]:
+        current = self.locked_context(db, expected.context, permission)
+        with evaluated_source(self.request, db, current) as (gate, facts, today):
+            require_published(gate)
+            if (
+                gate != expected.gate
+                or gate_warnings(db, current, gate, facts, today) != expected.warnings
+            ):
+                raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
+            assert facts is not None
+            yield facts
 
     def release_result(
         self,
@@ -153,7 +216,7 @@ class EnterpriseRequest:
 
     def analyze(
         self, db: Session, context: PermissionContext, form: AnalysisInput
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[int, str]]:
         # 场景实现由分析模块提供，企业消费只序列化同一个分析结果。
         service = import_module("app.modules.analytics.playbook_service")
         runtime = self.request.app.state
@@ -167,12 +230,38 @@ class EnterpriseRequest:
             gateway=runtime.model_gateway,
             cipher=runtime.credential_cipher,
         )
-        return result.model_dump(mode="json")
+        serialized = result.model_dump(mode="json")
+        return serialized, tools.analysis_links(db, serialized)
+
+    def release_analysis(
+        self,
+        db: Session,
+        operation: str,
+        permission: str,
+        scope: ApprovedScope,
+        analysis: tuple[dict[str, Any], dict[int, str]],
+    ) -> dict[str, Any] | None:
+        result, links = analysis
+        with self.confirmed_source(db, permission, scope) as facts:
+            tools.recheck_analysis_evidence(db, facts, result, links)
+            return self.release_result(db, operation, result, scope.warnings)
+
+    def release_documents(
+        self,
+        db: Session,
+        operation: str,
+        permission: str,
+        scope: ApprovedScope,
+        service: tools.DocumentSearch,
+        ranked: tools.RankedDocuments,
+    ) -> dict[str, Any] | None:
+        with self.confirmed_source(db, permission, scope):
+            result = service.confirm(db, scope.context, ranked)
+            return self.release_result(db, operation, result, scope.warnings)
 
     async def call(
         self, tool: str, arguments: dict[str, Any], operation: str
     ) -> dict[str, Any] | None:
-        analysis_result = None
         async with db_session(self.request) as db:
             if tool not in tools.TOOL_ACCESS:
                 await run_in_threadpool(self.context, db)
@@ -182,12 +271,6 @@ class EnterpriseRequest:
             if type(form) is tools.ToolInput:
                 return await run_in_threadpool(self.operate, db, tool, operation)
             scope = await run_in_threadpool(self.snapshot, db, permission)
-            if isinstance(form, AnalysisInput):
-                if form.scene == "receivables" and not scope.context.allows(
-                    tools.RECEIVABLE_METRICS
-                ):
-                    raise HTTPException(403, FORBIDDEN)
-                analysis_result = await run_in_threadpool(self.analyze, db, scope.context, form)
 
         if isinstance(form, SearchInput):
             service = tools.DocumentSearch(
@@ -195,20 +278,29 @@ class EnterpriseRequest:
             )
             ranked = await service.run()
             async with db_session(self.request) as db:
-                await run_in_threadpool(self.confirm_scope, db, permission, scope)
-                result = await run_in_threadpool(service.confirm, db, scope.context, ranked)
                 return await run_in_threadpool(
-                    self.release_result, db, operation, result, scope.warnings
+                    self.release_documents,
+                    db,
+                    operation,
+                    permission,
+                    scope,
+                    service,
+                    ranked,
                 )
 
-        assert analysis_result is not None
+        assert isinstance(form, AnalysisInput)
+        if form.scene == "receivables" and not scope.context.allows(tools.RECEIVABLE_METRICS):
+            raise HTTPException(403, FORBIDDEN)
         async with db_session(self.request) as db:
-            await run_in_threadpool(self.confirm_scope, db, permission, scope)
-            await run_in_threadpool(
-                tools.recheck_analysis_evidence, db, scope.context, analysis_result
-            )
+            analysis = await run_in_threadpool(self.analyze, db, scope.context, form)
+        async with db_session(self.request) as db:
             return await run_in_threadpool(
-                self.release_result, db, operation, analysis_result, scope.warnings
+                self.release_analysis,
+                db,
+                operation,
+                permission,
+                scope,
+                analysis,
             )
 
 
@@ -221,15 +313,23 @@ def failure(message: str) -> types.ServerResult:
     )
 
 
+def protocol_error(error: HTTPException) -> types.ErrorData:
+    if error.status_code == 401:
+        return types.ErrorData(code=-32001, message=UNAUTHORIZED)
+    if error.detail == UNPUBLISHED:
+        return types.ErrorData(code=-32003, message=UNPUBLISHED)
+    return types.ErrorData(code=-32002, message=FORBIDDEN)
+
+
 async def protocol_access(action: EnterpriseRequest, operation: str) -> PermissionContext:
     try:
         async with db_session(action.request) as db:
             context = await run_in_threadpool(action.published, db)
     except HTTPException as error:
         await action.record(operation, False)
-        raise McpError(types.ErrorData(code=-32001, message=FORBIDDEN)) from error
+        raise McpError(protocol_error(error)) from error
     if not await action.record(operation, True):
-        raise McpError(types.ErrorData(code=-32001, message=FORBIDDEN))
+        raise McpError(types.ErrorData(code=-32001, message=UNAUTHORIZED))
     return context
 
 
@@ -254,14 +354,13 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
         action = await incoming()
         name = request.params.name
-        known = name if name in tools.TOOL_ACCESS or name in REFUSED_TOOLS else "unknown"
-        operation = f"call.{known}"
+        operation = tool_operation(name)
         try:
             result = await action.call(name, request.params.arguments or {}, operation)
         except HTTPException as error:
             await action.record(operation, False)
             if error.status_code in {401, 403, 404}:
-                return failure(FORBIDDEN)
+                return failure(protocol_error(error).message)
             return failure("业务依据或配置已变化，请稍后重试")
         except ValidationError:
             await action.record(operation, False)
@@ -274,7 +373,7 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
             await action.record(operation, False)
             return failure("暂时无法完成调用，请稍后重试")
         if result is None:
-            return failure(FORBIDDEN)
+            return failure(UNAUTHORIZED)
         return types.ServerResult(
             types.CallToolResult(
                 content=[types.TextContent(type="text", text=dumps(result, ensure_ascii=False))],
@@ -297,29 +396,45 @@ async def run_protocol(
 ) -> None:
     send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
 
-    async def verify_handshake() -> None:
-        # SDK 自行处理 initialize，所以要在消息进入 SDK 的会话状态机前复核凭据。
+    async def verify_messages() -> None:
+        # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
         async with reader, send:
             async for envelope in reader:
-                message = envelope.message.root if isinstance(envelope, SessionMessage) else None
-                if isinstance(message, types.JSONRPCRequest) and message.method == "initialize":
-                    action = local_request
-                    if action is None:
-                        assert isinstance(envelope, SessionMessage)
-                        assert isinstance(envelope.metadata, ServerMessageMetadata)
-                        request = envelope.metadata.request_context
-                        assert isinstance(request, Request)
-                        action = EnterpriseRequest(request, await bearer(request))
-                    try:
+                if not isinstance(envelope, SessionMessage):
+                    if local_request is not None:
+                        await local_request.record("message", False)
+                    continue
+                message = envelope.message.root
+                action = local_request
+                if action is None:
+                    assert isinstance(envelope.metadata, ServerMessageMetadata)
+                    request = envelope.metadata.request_context
+                    assert isinstance(request, Request)
+                    action = EnterpriseRequest(request, await bearer(request))
+                try:
+                    if isinstance(message, types.JSONRPCRequest) and message.method == "initialize":
                         await protocol_access(action, "initialize")
-                    except McpError as error:
-                        denied = types.JSONRPCError(jsonrpc="2.0", id=message.id, error=error.error)
+                    else:
+                        async with db_session(action.request) as db:
+                            await run_in_threadpool(action.context, db)
+                except (HTTPException, McpError) as error:
+                    if isinstance(error, HTTPException):
+                        await action.record(message_operation(message), False)
+                        details = protocol_error(error)
+                    else:
+                        details = error.error
+                    if isinstance(message, types.JSONRPCRequest):
+                        denied = types.JSONRPCError(
+                            jsonrpc="2.0",
+                            id=message.id,
+                            error=details,
+                        )
                         await writer.send(SessionMessage(types.JSONRPCMessage(denied)))
-                        continue
+                    continue
                 await send.send(envelope)
 
     async with anyio.create_task_group() as tasks:
-        tasks.start_soon(verify_handshake)
+        tasks.start_soon(verify_messages)
         await server.run(receive, writer, server.create_initialization_options())
         tasks.cancel_scope.cancel()
 
@@ -341,19 +456,50 @@ def enterprise_router() -> APIRouter:
     router = APIRouter(prefix=SSE_PREFIX, include_in_schema=False)
     transport = SseServerTransport(SSE_PREFIX + MESSAGE_PATH)
     server = make_server()
+    connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
 
     async def connect(scope: Scope, receive: Receive, send: Send) -> None:
-        async with transport.connect_sse(scope, receive, send) as (reader, writer):
-            await run_protocol(server, reader, writer)
+        identity = scope["user"]
+        assert isinstance(identity, AuthenticatedUser)
+        digest = identity.access_token.client_id
+        started, completed = False, False
+
+        async def stream_send(message: Message) -> None:
+            nonlocal started, completed
+            await send(message)
+            if message["type"] == "http.response.start":
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                completed = True
+
+        with anyio.CancelScope() as connection:
+            registered = connections[digest]
+            registered.add(connection)
+            try:
+                async with transport.connect_sse(scope, receive, stream_send) as (reader, writer):
+                    await run_protocol(server, reader, writer)
+            finally:
+                registered.discard(connection)
+                if not registered:
+                    connections.pop(digest, None)
+        if connection.cancel_called:
+            if started and not completed:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            elif not started:
+                await JSONResponse(
+                    {"detail": UNAUTHORIZED},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
 
     @router.get("/sse")
     async def get_sse(request: Request) -> Response:
         credentials = await bearer(request)
         action = EnterpriseRequest(request, credentials)
         try:
-            enforce_origin(request)
             async with db_session(request) as db:
                 await run_in_threadpool(action.published, db)
+            enforce_origin(request)
         except HTTPException:
             await action.record("connect", False)
             raise
@@ -371,17 +517,44 @@ def enterprise_router() -> APIRouter:
         if digest is None:
             await action.record("message", False)
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
-        try:
-            enforce_origin(request)
-            UUID(hex=request.query_params.get("session_id", ""))
-        except HTTPException:
-            await action.record("message", False)
-            raise
-        except ValueError:
-            await action.record("message", False)
-            raise HTTPException(400, "会话标识无效") from None
 
         async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+            try:
+                async with db_session(request) as db:
+                    await run_in_threadpool(action.context, db)
+            except HTTPException as error:
+                # 仅识别有界消息的固定动作码，拒绝后不把该消息送入 SDK。
+                envelope = None
+                try:
+                    envelope = types.JSONRPCMessage.model_validate_json(
+                        await Request(scope, receive).body()
+                    ).root
+                except ValidationError:
+                    pass
+                await action.record(message_operation(envelope), False)
+                try:
+                    await JSONResponse(
+                        {"detail": UNAUTHORIZED if error.status_code == 401 else FORBIDDEN},
+                        status_code=error.status_code,
+                        headers=error.headers,
+                    )(scope, receive, send)
+                finally:
+                    if error.status_code == 401:
+                        for connection in tuple(connections.get(digest, ())):
+                            connection.cancel()
+                return
+
+            try:
+                enforce_origin(request)
+                UUID(hex=request.query_params.get("session_id", ""))
+            except (ValueError, HTTPException) as error:
+                await action.record("message", False)
+                detail = FORBIDDEN if isinstance(error, HTTPException) else "会话标识无效"
+                await JSONResponse(
+                    {"detail": detail}, status_code=403 if isinstance(error, HTTPException) else 400
+                )(scope, receive, send)
+                return
+
             async def audit_rejection(message: Message) -> None:
                 if message["type"] == "http.response.start" and message["status"] >= 400:
                     await action.record("message", False)
@@ -389,7 +562,9 @@ def enterprise_router() -> APIRouter:
 
             await transport.handle_post_message(scope, receive, audit_rejection)
 
-        return ProtocolResponse(dispatch, digest)
+        return ProtocolResponse(
+            RequestBodyLimitMiddleware(dispatch, DEFAULT_MAX_REQUEST_BODY_SIZE), digest
+        )
 
     return router
 

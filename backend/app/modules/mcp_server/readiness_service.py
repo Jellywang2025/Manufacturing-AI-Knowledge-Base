@@ -43,6 +43,7 @@ from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
 GAP_READ = "ingestion:gap:read"
+UNPUBLISHED = "当前企业 MCP 服务尚未发布或发布已暂停"
 GAP_MESSAGES: dict[GapType, tuple[str, str]] = {
     RECEIPT_GAP: ("部分出库记录缺少有效签收依据", "仅依据可查签收记录统计，出库不作为签收依据。"),
     "missing_production_allocation": (
@@ -282,4 +283,4 @@ def describe(request: Request, db: Session, context: PermissionContext) -> Readi
 
 def require_published(gate: Gate) -> None:
     if not gate.published:
-        raise HTTPException(403, "当前工作空间未发布企业 MCP 服务")
+        raise HTTPException(403, UNPUBLISHED)
