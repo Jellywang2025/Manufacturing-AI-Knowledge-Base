@@ -11,6 +11,7 @@ import anyio
 import httpx
 import pytest
 from httpx_sse import aconnect_sse
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
 
 from tests import test_mcp_enterprise_contract as contract
@@ -196,7 +197,8 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
         assert {"mcp.ping.denied", "mcp.initialize.denied"} <= denied
 
 
-def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case) -> None:
+@pytest.mark.parametrize("routing", ["standard", "invalid-workspace", "oversized-body"])
+def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")
 
@@ -214,16 +216,27 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case) -> None:
                 assert_status(
                     case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
                 )
-                denied = await client.post(
-                    urljoin(origin, endpoint.data),
-                    headers=headers(token),
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {"name": ORDERS, "arguments": {}},
-                    },
-                )
+                target = urljoin(origin, endpoint.data)
+                request_headers = headers(token)
+                if routing == "invalid-workspace":
+                    request_headers["X-Workspace-Id"] = "invalid"
+                if routing == "oversized-body":
+                    denied = await client.post(
+                        target,
+                        headers=request_headers,
+                        content=b" " * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1),
+                    )
+                else:
+                    denied = await client.post(
+                        target,
+                        headers=request_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": ORDERS, "arguments": {}},
+                        },
+                    )
                 assert denied.status_code == 401
                 assert denied.headers["WWW-Authenticate"].startswith("Bearer")
                 with pytest.raises(StopAsyncIteration):
@@ -234,6 +247,9 @@ def test_revoked_sse_post_returns_401_and_ends_bound_stream(case: Case) -> None:
     calls = [
         row["action"]
         for row in read_list(case.client, case.admin, AUDIT_LOGS)
-        if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+        if row["mcp_token_id"] == token_id
+        and (row["action"].startswith("mcp.call.") or row["action"] == "mcp.message.denied")
     ]
-    assert calls == [f"mcp.call.{ORDERS}.denied"]
+    assert calls == [
+        "mcp.message.denied" if routing == "oversized-body" else f"mcp.call.{ORDERS}.denied"
+    ]

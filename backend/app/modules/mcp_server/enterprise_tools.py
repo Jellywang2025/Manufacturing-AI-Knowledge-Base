@@ -25,6 +25,7 @@ from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
 from app.modules.knowledge import service as knowledge
+from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.mcp_server.schemas import TOOL_LABELS, AnalysisInput, SearchInput, ToolInput
@@ -196,9 +197,19 @@ def recheck_analysis_evidence(
     result: dict[str, Any],
     links: dict[int, str],
 ) -> None:
+    returned = [row for row in result["evidence"] if row["kind"] == "document"]
+    spaces: dict[int, set[int]] = {}
+    if returned:
+        for space_id, document_id in db.execute(
+            select(Document.space_id, Document.id).where(
+                Document.id.in_({row["document_id"] for row in returned})
+            )
+        ):
+            spaces.setdefault(space_id, set()).add(document_id)
+    for space_id, document_ids in sorted(spaces.items()):
+        qa_material.lock_material(db, facts.context.selected_workspace(), space_id, document_ids)
     if analysis_links(db, result) != links:
         raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
-    returned = [row for row in result["evidence"] if row["kind"] == "document"]
     if not returned:
         return
     numbers = {row["contract_no"] for row in returned}
@@ -290,7 +301,6 @@ class DocumentSearch:
         ids = {item.document_id for item in ranked.sources}
         workspace = context.selected_workspace()
         qa_material.lock_material(db, workspace, self.form.space_id, ids)
-        qa_material.lock_readers(db, workspace, {knowledge.actor_id(context)})
         _, config, current = self.current(db, context, ids)
         revision = self.gateway.embedding_revision(config)
         if config != ranked.config or any(

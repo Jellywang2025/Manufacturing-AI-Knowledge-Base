@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date
 from importlib import import_module
 from json import dumps
 from typing import Any
@@ -28,14 +29,15 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.policy import PermissionContext, bearer, get_permission_context
 from app.core.security import TOKEN_PREFIX, hash_mcp_token
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelUnavailable
+from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
-from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
 from app.modules.mcp_server.readiness_service import (
@@ -43,6 +45,7 @@ from app.modules.mcp_server.readiness_service import (
     Gate,
     evaluated_source,
     gate_warnings,
+    lock_publication_workspace,
     require_published,
     visible_warnings,
 )
@@ -71,6 +74,30 @@ def message_operation(message: object) -> str:
             message.method, "message"
         )
     return "message"
+
+
+async def rejected_operation(scope: Scope, receive: Receive) -> str:
+    operation = "message"
+
+    async def inspect_body(scope: Scope, receive: Receive, _send: Send) -> None:
+        nonlocal operation
+        try:
+            envelope = types.JSONRPCMessage.model_validate_json(
+                await Request(scope, receive).body()
+            ).root
+        except (ClientDisconnect, ValidationError):
+            return
+        operation = message_operation(envelope)
+
+    async def ignore_size_rejection(_message: Message) -> None:
+        pass
+
+    # 仅尝试识别已到达的有界消息。凭据拒绝和断流不能等候请求体传输。
+    with anyio.move_on_after(0.25):
+        await RequestBodyLimitMiddleware(inspect_body, DEFAULT_MAX_REQUEST_BODY_SIZE)(
+            scope, receive, ignore_size_rejection
+        )
+    return operation
 
 
 def sdk_private_logging() -> None:
@@ -108,7 +135,16 @@ class EnterpriseRequest:
     def context(self, db: Session, permission: str | None = None) -> PermissionContext:
         if credential_hash(self.credentials) is None:
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
-        context = get_permission_context(self.request, db, self.credentials)
+        try:
+            context = get_permission_context(self.request, db, self.credentials)
+        except HTTPException as error:
+            if error.status_code == 403:
+                # 工作空间选择错误时，仍优先拒绝已经失效的凭据。
+                neutral = Request(
+                    {"type": "http", "app": self.request.app, "headers": [], "query_string": b""}
+                )
+                get_permission_context(neutral, db, self.credentials)
+            raise
         if context.credential_type != "mcp" or context.is_fde_admin:
             raise HTTPException(403, FORBIDDEN)
         if permission is not None and not context.allows(permission):
@@ -155,7 +191,7 @@ class EnterpriseRequest:
     def operate(self, db: Session, name: str, operation: str) -> dict[str, Any] | None:
         permission = tools.TOOL_ACCESS[name][0]
         context = self.locked_context(db, self.context(db, permission), permission)
-        with evaluated_source(self.request, db, context) as (gate, facts, today):
+        with evaluated_source(self.request, db, context, write=True) as (gate, facts, today):
             require_published(gate)
             assert facts is not None
             result, orders = tools.operating_data(db, context, facts, today, name)
@@ -176,7 +212,7 @@ class EnterpriseRequest:
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         workspace = expected.selected_workspace()
         lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
-        lock_mapping(db, workspace, write=True)
+        lock_publication_workspace(db, workspace)
         # 同源鉴权在保存点提交自己的审计，外层的权限行锁和工作空间行锁继续持有。
         with Session(bind=db.connection(), join_transaction_mode="create_savepoint") as auth:
             current = self.context(auth, permission)
@@ -192,7 +228,7 @@ class EnterpriseRequest:
         expected: ApprovedScope,
     ) -> Iterator[AnalyticsWarehouse]:
         current = self.locked_context(db, expected.context, permission)
-        with evaluated_source(self.request, db, current) as (gate, facts, today):
+        with evaluated_source(self.request, db, current, write=True) as (gate, facts, today):
             require_published(gate)
             if (
                 gate != expected.gate
@@ -239,10 +275,20 @@ class EnterpriseRequest:
         operation: str,
         permission: str,
         scope: ApprovedScope,
+        business_day: date,
         analysis: tuple[dict[str, Any], dict[int, str]],
     ) -> dict[str, Any] | None:
         result, links = analysis
         with self.confirmed_source(db, permission, scope) as facts:
+            ruling = effective_ruling(
+                db, facts.context.selected_workspace(), facts.mapping.id, business_day
+            )
+            if (
+                result["mapping_version_id"] != facts.mapping.id
+                or ruling is None
+                or result["ruling_version_id"] != ruling.id
+            ):
+                raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
             tools.recheck_analysis_evidence(db, facts, result, links)
             return self.release_result(db, operation, result, scope.warnings)
 
@@ -300,6 +346,7 @@ class EnterpriseRequest:
                 operation,
                 permission,
                 scope,
+                form.business_date,
                 analysis,
             )
 
@@ -523,15 +570,7 @@ def enterprise_router() -> APIRouter:
                 async with db_session(request) as db:
                     await run_in_threadpool(action.context, db)
             except HTTPException as error:
-                # 仅识别有界消息的固定动作码，拒绝后不把该消息送入 SDK。
-                envelope = None
-                try:
-                    envelope = types.JSONRPCMessage.model_validate_json(
-                        await Request(scope, receive).body()
-                    ).root
-                except ValidationError:
-                    pass
-                await action.record(message_operation(envelope), False)
+                await action.record(await rejected_operation(scope, receive), False)
                 try:
                     await JSONResponse(
                         {"detail": UNAUTHORIZED if error.status_code == 401 else FORBIDDEN},
@@ -560,11 +599,11 @@ def enterprise_router() -> APIRouter:
                     await action.record("message", False)
                 await send(message)
 
-            await transport.handle_post_message(scope, receive, audit_rejection)
+            await RequestBodyLimitMiddleware(
+                transport.handle_post_message, DEFAULT_MAX_REQUEST_BODY_SIZE
+            )(scope, receive, audit_rejection)
 
-        return ProtocolResponse(
-            RequestBodyLimitMiddleware(dispatch, DEFAULT_MAX_REQUEST_BODY_SIZE), digest
-        )
+        return ProtocolResponse(dispatch, digest)
 
     return router
 

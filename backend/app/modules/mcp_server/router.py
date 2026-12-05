@@ -4,9 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.core.policy import PermissionContext, require_web_permission
 from app.infra.db import Database
-from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.mcp_server.models import Publication
-from app.modules.mcp_server.readiness_service import describe, evaluated_source
+from app.modules.mcp_server.readiness_service import (
+    describe,
+    evaluated_source,
+    lock_publication_workspace,
+)
 from app.modules.mcp_server.schemas import PUBLISH, PublicationInput, Readiness
 from app.modules.system.service import audit
 
@@ -45,7 +48,7 @@ def publication(form: PublicationInput, request: Request, db: Database, context:
                         409, "请重新查看并确认当前数据缺口及调用限制", headers=NO_STORE
                     )
     else:
-        lock_mapping(db, workspace, write=True)
+        lock_publication_workspace(db, workspace)
     db.merge(
         Publication(workspace_id=workspace, enabled=form.published, confirmed_warnings=confirmed)
     )

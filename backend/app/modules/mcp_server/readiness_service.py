@@ -39,7 +39,9 @@ from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import validate_mapping
+from app.modules.ontology.ruling_models import RulingCard
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.system.models import Workspace
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
 GAP_READ = "ingestion:gap:read"
@@ -204,12 +206,20 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
     )
 
 
+def lock_publication_workspace(db: Session, workspace: int) -> None:
+    # 独占发布变更，允许资料写入记录审计时获取外键所需的键共享锁。
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(key_share=True))
+
+
 @contextmanager
 def evaluated_source(
     request: Request, db: Session, context: PermissionContext, *, write: bool = False
 ) -> Iterator[tuple[Gate, AnalyticsWarehouse | None, date]]:
     workspace = context.selected_workspace()
-    lock_mapping(db, workspace, write=write)
+    if write:
+        lock_publication_workspace(db, workspace)
+    else:
+        lock_mapping(db, workspace)
     mapping = active_mapping(db, workspace)
     today = business_date()
     if mapping is None:
@@ -225,6 +235,14 @@ def evaluated_source(
             today,
         )
         return
+    if write:
+        # 口径确认锁定裁决卡。持有当前映射的裁决卡至放行结束，避免确认在复核后插入新版。
+        db.scalars(
+            select(RulingCard.id)
+            .where(RulingCard.workspace_id == workspace, RulingCard.mapping_version_id == mapping.id)
+            .order_by(RulingCard.id)
+            .with_for_update(read=True)
+        ).all()
     with ruling_warehouse(request, db, workspace) as warehouse:
         facts = AnalyticsWarehouse(warehouse, context, mapping)
         yield evaluate(db, workspace, facts, today), facts, today

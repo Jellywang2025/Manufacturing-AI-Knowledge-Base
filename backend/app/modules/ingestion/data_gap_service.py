@@ -74,7 +74,7 @@ def lock_gap_workspace(db: Session, workspace_id: int) -> None:
     db.scalar(
         select(Workspace.id)
         .where(Workspace.id == workspace_id)
-        .with_for_update(read=True, key_share=True)
+        .with_for_update(read=True)
     )
 
 
