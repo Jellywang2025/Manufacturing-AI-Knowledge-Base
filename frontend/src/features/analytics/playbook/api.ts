@@ -7,6 +7,7 @@ export const scenes = {
 export type Scene = keyof typeof scenes;
 export type RawEvidence = {
   kind: 'raw'; raw_doc_no: string; business_no: string; source_system: string; label: string; batch_id: number;
+  observed_date?: string | null; observed_quantity?: string | null;
 };
 export type DocumentEvidence = {
   kind: 'document'; document_id: number; evidence_id: number; filename: string; document_version: string;
@@ -33,6 +34,7 @@ export type Snapshot = {
   checks: { label: string; passed: boolean; detail: string }[];
   chart: ChartData; trend: ChartData; warnings: string[]; limitations: string[];
   narrative: string; evidence_notice: string | null; evidence: Evidence[];
+  attribution?: { row_index: number; reason: string; evidence_indices: number[] } | null;
 };
 export type AnalysisRun = Snapshot & { analysis_id: number };
 

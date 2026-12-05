@@ -196,11 +196,17 @@ def read_report(db: Session, context: PermissionContext, report_id: int) -> Repo
     lock_documents(db, context.selected_workspace(), ids)
     allowed = current_document_ids(db, context, ids)
     if ids - allowed:
-        result.evidence = [
-            row
-            for row in result.evidence
+        retained = [
+            (index, row)
+            for index, row in enumerate(result.evidence)
             if not isinstance(row, DocumentEvidence) or row.document_id in allowed
         ]
+        result.evidence = [row for _, row in retained]
+        if result.attribution is not None:
+            indices = {old: new for new, (old, _) in enumerate(retained)}
+            result.attribution.evidence_indices = [
+                indices[index] for index in result.attribution.evidence_indices if index in indices
+            ]
         result.evidence_notice = RESTRICTED_NOTICE
         # 历史归因可能关联已无权阅读的文档，统一回落到公开的场景跟进动作。
         result.narrative = ADVICE[result.scene]

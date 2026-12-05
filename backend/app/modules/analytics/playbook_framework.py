@@ -29,6 +29,7 @@ class FrameworkExecution(BaseModel):
 class ContractSource:
     table: str
     agreed: Decimal | None
+    signed_on: date | None
     evidence: RawEvidence | None
 
 
@@ -58,7 +59,9 @@ def framework_sources(
             if number and (signed_on is None or signed_on <= day):
                 agreed = quantity(row["contract_quantity"])
                 source = warehouse.source(row, "框架合同约定数量", number)
-                sources[number].append(ContractSource(binding.source.table_name, agreed, source))
+                sources[number].append(
+                    ContractSource(binding.source.table_name, agreed, signed_on, source)
+                )
     return sources
 
 
@@ -199,7 +202,9 @@ def framework_execution(
             reasons.add("部分框架合同的记录归属或订单范围无法完整核对。")
             continue
         agreed, record = rows[0].agreed, rows[0].evidence
-        if agreed is None or record is None:
+        if rows[0].signed_on is None:
+            reasons.add("部分框架合同缺少可核实的签订日期，无法确认在所选业务日生效。")
+        elif agreed is None or record is None:
             reasons.add("部分框架合同缺少可定位的约定数量。")
         elif agreed == ZERO:
             reasons.add("部分框架合同约定数量为零。")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, or_, select
@@ -9,10 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.modules.analytics.warehouse import AnalyticsWarehouse
-from app.modules.ingestion.quality_values import text_value
+from app.modules.ingestion.quality_values import date_value
 from app.modules.knowledge.contract_router import (
     ContractRecord,
     automatic,
+    displayed_amount,
     identified_contracts,
     original_contract,
     reviewable,
@@ -55,14 +56,15 @@ def contract_matches(
                 customers[str(customer or "").strip()].add(normalized(str(label or "")))
     return {
         number: [
+            # 沿用合同台账能显示的日期、金额及下游的同号判别规则。
             ContractRecord(
                 identity,
                 number,
                 next(iter(names)) if len(names) == 1 and "" not in names else None,
                 row.batch,
                 row.source_no,
-                row.signed_date,
-                row.amount,
+                row.signed_date if date_value(row.signed_date) is not None else None,
+                displayed_amount(row.amount),
             )
             for row, identity in rows
             for names in [customers[row.customer_code]]
@@ -142,7 +144,7 @@ def linked_evidence(
         return [], False
     records = contract_matches(db, warehouse, numbers)
     keys = {
-        key: record.contract_no
+        key: record
         for group in records.values()
         for key, record in reviewable(group).items()
         if allowed_records is None or key in allowed_records
@@ -150,7 +152,7 @@ def linked_evidence(
     if not keys:
         return [], False
     workspace = context.selected_workspace()
-    linked: dict[int, str] = {}
+    linked: dict[int, ContractRecord] = {}
     by_space: dict[int, set[int]] = defaultdict(set)
     inferred: dict[int, tuple[str, str]] = {}
     # 自动关联沿用原件合同号及客户校验。此通道仅判定是否存在关联，不输出被裁掉的资料。
@@ -239,7 +241,8 @@ def linked_evidence(
                 "evidence_id": row.id,
                 "filename": document.filename,
                 "document_version": document.version,
-                "contract_no": linked[document.id],
+                "contract_no": linked[document.id].contract_no,
+                "contract_record_id": linked[document.id].id,
                 "label": row.data["label"],
                 "restricted": document.scope_type != Scope.COMPANY
                 or not document.allow_download
@@ -250,9 +253,9 @@ def linked_evidence(
 
 
 def guidance_material(
-    db: Session, context: PermissionContext, evidence: Sequence[DocumentEvidence]
+    db: Session, context: PermissionContext, evidence: Mapping[int, DocumentEvidence]
 ) -> list[dict[str, str | int]]:
-    by_id = {item.evidence_id: item for item in evidence}
+    by_id = {item.evidence_id: (index, item) for index, item in evidence.items()}
     rows = db.scalars(
         formal_evidence_query(context)
         .join(RecognitionJob, RecognitionJob.document_id == FormalEvidence.document_id)
@@ -262,7 +265,8 @@ def guidance_material(
     )
     return [
         {
-            "合同号": by_id[row.id].contract_no,
+            "依据序号": by_id[row.id][0],
+            "合同号": by_id[row.id][1].contract_no,
             "原文页": source.page_no,
             "核准依据": source.excerpt,
         }

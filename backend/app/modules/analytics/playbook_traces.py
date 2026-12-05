@@ -1,5 +1,7 @@
 from collections import defaultdict
 from collections.abc import Collection, Sequence
+from datetime import date
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel
@@ -22,6 +24,8 @@ class RawEvidence(BaseModel):
     batch_id: int
     source_system: str
     label: str
+    observed_date: date | None = None
+    observed_quantity: Decimal | None = None
 
 
 class FulfillmentWarehouse(AnalyticsWarehouse):
@@ -95,7 +99,9 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             source_system=self.batches[batch],
         )
 
-    def contribution_sources(self, orders: list[Order], work: list[WorkOrder]) -> list[RawEvidence]:
+    def contribution_sources(
+        self, orders: list[Order], work: list[WorkOrder], day: date
+    ) -> list[RawEvidence]:
         order_details = {
             order.sales_order_no
             for order in orders
@@ -108,6 +114,19 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             for shipment in order.shipments
             if shipment.signed_date is not None
         }
+        dispatch_dates = {
+            shipment.shipment_no: shipment.shipped_date
+            for order in orders
+            for shipment in order.shipments
+        }
+        candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
+        for row in self.details["shipments"]:
+            number = text_value(row["shipment_no"])
+            shipped = dispatch_dates.get(number)
+            signed = business_event_date(row["customer_signed_at"])
+            amount = quantity(row["signed_quantity"])
+            if shipped and signed and amount is not None and shipped <= signed <= day:
+                candidates[number].append((signed, amount, row))
         allocations = {
             (item.work_order_no, allocation.sales_order_no, allocation.allocated_quantity)
             for item in work
@@ -148,9 +167,20 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             if (text_value(row["sales_order_no"]), text_value(row["product_code"]))
             in allocated_products
         )
-        evidence = {}
+        evidence: dict[tuple[int, str, str, str, str, str], RawEvidence] = {}
         for row, label, number in chosen:
             item = self.source(row, label, number)
             if item is not None:
-                evidence[item.batch_id, item.raw_doc_no, item.business_no, label] = item
+                evidence[item.batch_id, item.raw_doc_no, item.business_no, label, "", ""] = item
+        for number, rows in candidates.items():
+            if len({(signed, amount) for signed, amount, _ in rows}) > 1:
+                label = "冲突待核签收单"
+                for signed, amount, row in rows:
+                    if (item := self.source(row, label, number)) is not None:
+                        item.observed_date = signed
+                        item.observed_quantity = amount
+                        evidence[
+                            item.batch_id, item.raw_doc_no, item.business_no, label,
+                            signed.isoformat(), str(amount),
+                        ] = item
         return [evidence[key] for key in sorted(evidence)]

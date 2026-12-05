@@ -9,6 +9,8 @@ from test_analytics_playbook_contract import (
 )
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
+from test_analytics_reports_contract import REPORTS
+from test_contract_link_transfer_contract import contract_records
 from test_knowledge_library_contract import document_url
 
 from tests.test_analytics_overview_contract import DAYS, checked, read
@@ -130,6 +132,103 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     result = run_analysis(playbook_case, playbook_case.employee, COLLECTION)
     assert result["warnings"] and result["metrics"]["overdue_receivables"] == "0"
     assert result["checks"][0]["passed"] is False
+
+
+def test_conflicting_receipt_originals_are_retained_in_the_export(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client = case.client
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    main = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
+    fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    batches = set()
+    for name, amount in (("receipt_primary", 4), ("receipt_secondary", 7)):
+        table = f"raw_{name}"
+        batch = land_sheet(
+            client,
+            case.admin,
+            name,
+            ["receipt_no", *fields],
+            [(name, "SH-103", (case.today - timedelta(days=2)).isoformat(), amount)],
+        )
+        batches.add(batch)
+        draft["bindings"].append(
+            {"object": "shipments", "kind": "detail",
+             "source": {"batch_id": batch, "table_name": table, "sheet_name": name},
+             "fields": {field: field for field in fields}}
+        )
+        draft["joins"].append(
+            {"from_table": table, "from_column": "shipment_no",
+             "to_table": main["source"]["table_name"], "to_column": main["fields"]["shipment_no"]}
+        )
+    publish_mapping_and_ruling(case, draft)
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    assert any("SH-103" in warning and "相互冲突的签收单" in warning for warning in run["warnings"])
+    row = next(item for item in run["rows"] if item["number"] == "SH-103")
+    assert "已签收量" not in row["facts"]
+    saved = client.post(
+        REPORTS,
+        headers=case.chair.auth,
+        json={"analysis_id": run["analysis_id"], "title": "签收冲突留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, case.chair.auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    sources = [row for row in snapshot["evidence"] if row.get("label") == "冲突待核签收单"]
+    assert {row["raw_doc_no"] for row in sources} == {"receipt_primary", "receipt_secondary"}
+    assert {row["observed_quantity"] for row in sources} == {"4", "7"}
+    assert {row["batch_id"] for row in sources} == batches <= set(snapshot["batch_ids"])
+
+
+def test_stale_manual_contract_link_follows_standard_reviewability(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client = case.client
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    sources = {item["object"]: item for item in draft["bindings"]}
+    sources["customers"]["source"] = {"table_name": sources["customers"]["source"]["table_name"]}
+    contract = sources["contracts"]
+    fields = contract["fields"]
+    client_department = read(client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+    rows = []
+    for customer, amount in (("C-01", "坏金额甲"), ("C-22", "坏金额乙")):
+        contents = {
+            "contract_no": "HT-88", "customer_no": customer, "contract_type": "framework",
+            "contract_amount": amount, "signed_date": "日期待核",
+            "department_id": client_department, "owner_user_id": case.chair.id,
+        }
+        rows.append(tuple(contents.get(key) for key in fields))
+    contract["source"] = {"table_name": contract["source"]["table_name"]}
+    land_sheet(
+        client, case.admin, "overview_customers", ["customer_no", "customer_name"],
+        [("C-22", "合成客户甲")],
+    )
+    publish_mapping_and_ruling(case, draft)
+    # 生效后收到异常批次，既有映射仍可继续读取并标记歧义。
+    land_sheet(client, case.admin, "overview_contracts", list(fields.values()), rows)
+    choices = contract_records(client, case.chair.auth, "HT-88")
+    ambiguous_amounts = [item for item in choices if item["contract_amount"] is None]
+    assert len(ambiguous_amounts) == 2
+    selected = next(item for item in ambiguous_amounts if item["customer_name"] != "合成客户甲")
+    original = case.documents["public"]
+    href = document_url(original.id, "contract-link")
+    checked(client.put(href, headers=case.chair.auth, json={"record_id": selected["id"]}), 200)
+    assert any(row.get("document_id") == original.id for row in run_analysis(
+        case, case.chair, COLLECTION
+    )["evidence"])
+    land_sheet(
+        client, case.admin, "overview_customers", ["customer_no", "customer_name"],
+        [("C-22", selected["customer_name"])],
+    )
+    # 两个客户名称均不可确认，原始无效金额无法在正式台账区分记录。
+    land_sheet(
+        client, case.admin, "overview_customers", ["customer_no", "customer_name"],
+        [("C-01", None)],
+    )
+    assert read(client, case.chair.auth, href)["status"] == "NEEDS_REVIEW"
+    run = run_analysis(case, case.chair, COLLECTION)
+    assert all(row.get("document_id") != original.id for row in run["evidence"])
 
 
 def test_blank_customer_blocks_automatic_link_and_unknown_fulfillment_is_not_zero(

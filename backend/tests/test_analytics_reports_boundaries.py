@@ -1,11 +1,14 @@
 from datetime import timedelta
+from json import dumps, loads
 
 from test_analytics_playbook_contract import (
+    COLLECTION,
     PRIVATE_AMOUNT,
     PRIVATE_FILE,
     RESTRICTED_NOTICE,
     PlaybookCase,
     no_material,
+    run_analysis,
 )
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
@@ -21,8 +24,39 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
 ) -> None:
     case = playbook_case
     client = case.client
-    path, run = save_run(case)
     private_id = case.documents["private"].id
+    baseline = run_analysis(case, case.chair, COLLECTION)
+    payload = loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"]
+    offered = loads(payload)
+    private_index = next(
+        index for index, item in enumerate(baseline["evidence"]) if item.get("document_id") == private_id
+    )
+    public_index = next(
+        index for index, item in enumerate(baseline["evidence"])
+        if item.get("document_id") == case.documents["public"].id
+    )
+    pool = next(item for item in offered["归因候选"] if private_index in item["evidence_indices"])
+    trusted_row = pool["row_index"]
+    row = next(item for item in offered["rows"] if item["row_index"] == trusted_row)
+    assert row["number"] == "HT-88"
+    private_source = next(item for item in offered["合同依据"] if item["依据序号"] == private_index)
+    assert private_source["合同号"] == "HT-88"
+    case.traffic.answer = dumps(
+        {"row_index": trusted_row, "evidence_indices": [private_index, public_index], "action_index": 2}
+    )
+    path, run = save_run(case)
+    assert run["attribution"] == {
+        "row_index": trusted_row,
+        "reason": pool["reason"],
+        "evidence_indices": [private_index, public_index],
+    }
+    assert run["narrative"] == offered["跟进动作"][2]
+    case.traffic.answer = dumps(
+        {"row_index": trusted_row, "evidence_indices": [99999], "action_index": 2}
+    )
+    invalid = run_analysis(case, case.chair, COLLECTION)
+    assert invalid["attribution"] == baseline["attribution"]
+    assert invalid["narrative"] != offered["跟进动作"][2]
     owner_snapshot = read(client, case.chair.auth, path)["snapshot"]
     checked(
         client.post(
@@ -83,6 +117,8 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
         snapshot = response.json()["snapshot"]
         assert snapshot["evidence_notice"] == RESTRICTED_NOTICE
         assert snapshot["generated_at"] == run["generated_at"]
+        (retained_index,) = snapshot["attribution"]["evidence_indices"]
+        assert snapshot["evidence"][retained_index]["document_id"] == case.documents["public"].id
     assert read(client, case.chair.auth, path)["snapshot"] == owner_snapshot
     set_scope(case.chair, "SELF_ONLY")
     assert read(client, case.chair.auth, path)["snapshot"] is None

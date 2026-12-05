@@ -1,5 +1,5 @@
-from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Collection
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, localcontext
 from json import dumps
@@ -7,7 +7,7 @@ from typing import Literal
 
 from duckdb import Error as DuckDBError
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -90,6 +90,7 @@ class DocumentEvidence(SourceAnchor):
     filename: str
     document_version: str
     contract_no: str
+    contract_record_id: str | None = Field(default=None, exclude=True)
     label: str
     restricted: bool
 
@@ -127,6 +128,23 @@ class FactRow(BaseModel):
     number: str
     category: str
     facts: dict[str, str]
+    reason: str | None = Field(default=None, exclude=True)
+    contract_no: str | None = Field(default=None, exclude=True)
+    contract_record_id: str | None = Field(default=None, exclude=True)
+
+
+class Attribution(BaseModel):
+    row_index: int
+    reason: str
+    evidence_indices: list[int]
+
+
+class GuidanceChoice(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    row_index: int
+    evidence_indices: list[int] = Field(max_length=3)
+    action_index: int
 
 
 class AnalysisResult(BaseModel):
@@ -149,6 +167,7 @@ class AnalysisResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     narrative: str
+    attribution: Attribution | None = None
     evidence_notice: str | None = None
     evidence: list[RawEvidence | DocumentEvidence | SettlementEvidence] = Field(
         default_factory=list
@@ -279,11 +298,12 @@ def fulfillment(
     work = [] if historical else work_order_views(warehouse)
     order_numbers = {row.sales_order_no for row in orders}
     order_links = warehouse.rows("sales_orders", ("sales_order_no", "contract_no"))
-    contract_numbers = {
-        text_value(row["contract_no"])
-        for row in order_links
-        if text_value(row["sales_order_no"]) in order_numbers and row["contract_no"]
-    }
+    contracts_by_order: dict[str, set[str]] = defaultdict(set)
+    for row in order_links:
+        order_no = text_value(row["sales_order_no"])
+        if order_no in order_numbers and (contract_no := text_value(row["contract_no"])):
+            contracts_by_order[order_no].add(contract_no)
+    contract_numbers = {number for group in contracts_by_order.values() for number in group}
     shipments = [shipment for order in orders for shipment in order.shipments]
     dispatched: dict[date, Decimal] = defaultdict(Decimal)
     received: dict[date, Decimal] = defaultdict(Decimal)
@@ -345,11 +365,19 @@ def fulfillment(
             warnings.append(f"{order.sales_order_no} 待发量缺少完整可核对依据")
         for letter in order.reference_letters:
             facts[letter.label] = letter.reference_no
+        linked = contracts_by_order[order.sales_order_no]
+        reason = "、".join(order.labels) or None
+        if order.unshipped_quantity is None and not reason:
+            reason = "待发量缺少完整可核对依据"
         rows.append(
             FactRow(
                 number=order.sales_order_no,
                 category=" · ".join(order.labels) or "销售订单",
                 facts=facts,
+                reason=reason,
+                contract_no=(
+                    next(iter(linked)) if not order.review_sources and len(linked) == 1 else None
+                ),
             )
         )
         for shipment in order.shipments:
@@ -363,7 +391,14 @@ def fulfillment(
             }.items():
                 if value is not None:
                     facts[name] = str(value)
-            rows.append(FactRow(number=shipment.shipment_no, category="发货与签收", facts=facts))
+            rows.append(
+                FactRow(
+                    number=shipment.shipment_no,
+                    category="发货与签收",
+                    facts=facts,
+                    reason="签收量缺少唯一可核对依据" if shipment.signed_quantity is None else None,
+                )
+            )
         warnings.extend(f"{number} 出库记录需核对" for number in order.review_shipment_nos)
     for item in work:
         rows.append(
@@ -393,7 +428,14 @@ def fulfillment(
         "work_order_no",
         {row.work_order_no for row in work},
     )
-    evidence += warehouse.contribution_sources(orders, work)
+    contributions = warehouse.contribution_sources(orders, work, day)
+    warnings.extend(
+        f"{number} 存在相互冲突的签收单，签收量待核"
+        for number in sorted(
+            {item.business_no for item in contributions if item.observed_quantity is not None}
+        )
+    )
+    evidence += contributions
     evidence += framework_evidence
     checks = [
         Check(
@@ -549,8 +591,14 @@ def receivables(
                     explanation=revision.explanation,
                 )
             )
+        reason = None
         if row.missing_items:
-            warnings.append(f"{number} · " + "、".join(MISSING[key] for key in row.missing_items))
+            reason = "、".join(MISSING[key] for key in row.missing_items)
+            warnings.append(f"{number} · {reason}")
+        elif row.status == "已确认逾期":
+            reason = "应收与到账已核对，剩余应收已超过有效到期日"
+        elif row.status == "即将到期":
+            reason = "剩余应收已进入催收预警期"
         if row.outstanding_amount is not None:
             groups[row.status or "正常监测"] += row.outstanding_amount
             checks.append(
@@ -558,7 +606,15 @@ def receivables(
                 and (amount := confirmed if confirmed is not None else contract_amount) is not None
                 and row.outstanding_amount == max(amount - row.paid_amount, ZERO)
             )
-        rows.append(FactRow(number=number, category=row.status or "正常监测", facts=facts))
+        rows.append(
+            FactRow(
+                number=number,
+                category=row.status or "正常监测",
+                facts=facts,
+                reason=reason,
+                contract_record_id=contract.id,
+            )
+        )
     overdue = groups["已确认逾期"]
     upcoming = groups["即将到期"]
     insufficient = groups["资料不足·待补依据"]
@@ -608,13 +664,41 @@ def receivables(
     )
 
 
+def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
+    options = {}
+    number_counts = Counter(row.number for row in result.rows)
+    for index, row in enumerate(result.rows):
+        if row.reason is None:
+            continue
+        indices = []
+        for evidence_index, item in enumerate(result.evidence):
+            if isinstance(item, RawEvidence):
+                matches = (
+                    item.business_no == row.number
+                    and number_counts[row.number] == 1
+                    and (row.contract_record_id is None or item.label == "合同台账")
+                )
+            elif isinstance(item, SettlementEvidence):
+                matches = item.record_id == row.contract_record_id
+            elif row.contract_record_id is not None:
+                matches = item.contract_record_id == row.contract_record_id
+            else:
+                matches = item.contract_no == row.contract_no
+            if matches:
+                indices.append(evidence_index)
+        indices.sort(key=lambda i: isinstance(result.evidence[i], RawEvidence))
+        options[index] = Attribution(row_index=index, reason=row.reason, evidence_indices=indices[:6])
+        if len(options) == 80:
+            break
+    return options
+
+
 def apply_guidance(
     result: AnalysisResult,
     db: Session,
     context: PermissionContext,
     gateway: ModelGateway,
     cipher: CredentialCipher,
-    documents: Sequence[DocumentEvidence],
 ) -> None:
     config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
     if not result.rows:
@@ -625,20 +709,52 @@ def apply_guidance(
             include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
         )
         # 正式核准值用于归因，原文框文字在依据区供授权人核对。
-        payload["合同依据"] = playbook_evidence.guidance_material(db, context, documents)
-        payload["rows"] = payload["rows"][:80]
+        payload["合同依据"] = playbook_evidence.guidance_material(
+            db,
+            context,
+            {i: item for i, item in enumerate(result.evidence) if isinstance(item, DocumentEvidence)},
+        )
+        options = attribution_options(result)
+        rows = payload["rows"]
+        payload["rows"] = (
+            [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
+        )
+        payload["归因候选"] = [option.model_dump() for option in options.values()]
+        relevant = {index for option in options.values() for index in option.evidence_indices}
+        payload["单据依据"] = [
+            {
+                "依据序号": index,
+                "依据类别": item.label if isinstance(item, RawEvidence) else "核准结算补录",
+            }
+            for index in sorted(relevant)
+            if not isinstance((item := result.evidence[index]), DocumentEvidence)
+        ]
+        payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
         try:
             advice = gateway.answer(
                 config,
                 GUIDES[result.scene]
-                + " 问策从以下固定跟进动作中选择最适合的一句，原样返回："
-                + " / ".join(RECOMMENDATIONS[result.scene]),
+                + " 从归因候选中选出最值得跟进的一项，依据序号限选该候选列出的依据，最多三个。"
+                + ' 只返回 JSON {"row_index": 行序号, "evidence_indices": [依据序号],'
+                + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
+                + " 没有归因候选时，从跟进动作中原样返回一句。",
                 dumps(payload, ensure_ascii=False),
             )
             if advice in RECOMMENDATIONS[result.scene]:
                 result.narrative = advice
                 return
-        except ModelUnavailable:
+            choice = GuidanceChoice.model_validate_json(advice)
+            option = options.get(choice.row_index)
+            if (
+                option is not None
+                and set(choice.evidence_indices) <= set(option.evidence_indices)
+                and 0 <= choice.action_index < len(RECOMMENDATIONS[result.scene])
+            ):
+                selected = list(dict.fromkeys(choice.evidence_indices)) or option.evidence_indices[:3]
+                result.attribution = option.model_copy(update={"evidence_indices": selected})
+                result.narrative = RECOMMENDATIONS[result.scene][choice.action_index]
+                return
+        except (ModelUnavailable, ValidationError):
             pass
     result.limitations.append("本次采用场景指导书的标准跟进动作。")
 
@@ -708,6 +824,8 @@ def calculate_otc_facts(
     result.ruling_version_id = ruling.id
     result.ruling_method = ruling.method
     result.evidence.extend(documents)
+    if first := next(iter(attribution_options(result).values()), None):
+        result.attribution = first.model_copy(update={"evidence_indices": first.evidence_indices[:3]})
     result.evidence_notice = RESTRICTED_NOTICE if withheld else None
     if not result.rows:
         result.limitations.append("当前可查范围内没有符合场景的经营记录。")
@@ -726,11 +844,10 @@ def analyze_otc(
     gateway: ModelGateway,
     cipher: CredentialCipher,
 ) -> AnalysisResult:
-    """共用的业务归因，模型只从既定建议中选择。"""
+    """共用的业务归因，模型只选择已核实的事实、依据和跟进动作。"""
     result = calculate_otc_facts(
         context, scene, business_date, db=db, manager=manager, storage=storage
     )
-    documents = [item for item in result.evidence if isinstance(item, DocumentEvidence)]
-    apply_guidance(result, db, context, gateway, cipher, documents)
+    apply_guidance(result, db, context, gateway, cipher)
     require_analysis(db, context, scene)
     return result

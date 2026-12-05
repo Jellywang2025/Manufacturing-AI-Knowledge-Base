@@ -7,7 +7,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
 from starlette.requests import Request
-from test_analytics_playbook_contract import FULFILLMENT, PlaybookCase, active_version, run_analysis
+from test_analytics_playbook_contract import (
+    FULFILLMENT,
+    RUNS,
+    PlaybookCase,
+    active_version,
+    run_analysis,
+)
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_analytics_playbook_live_ui import test_live_otc_workbench as run_live_workbench
@@ -20,7 +26,9 @@ from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet,
 from tests.test_system_contract import API
 
 
-def prepare_contract_quantity(case: PlaybookCase, agreed: int) -> tuple[str, int | str]:
+def prepare_contract_quantity(
+    case: PlaybookCase, agreed: int, *, dated: bool = True
+) -> tuple[str, int | str]:
     client, admin = case.client, case.admin
     draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
     draft["enabled_paths"].append("direct")
@@ -49,7 +57,16 @@ def prepare_contract_quantity(case: PlaybookCase, agreed: int) -> tuple[str, int
         list(contract_fields),
         [
             ("HT-01", "C-01", "framework", day(-30), 1000, agreed, case.employee.id, employee_dept),
-            ("HT-31", "C-01", "framework", day(-30), 900, 50, case.chair.id, chair_dept),
+            (
+                "HT-31",
+                "C-01",
+                "framework",
+                day(-30) if dated else None,
+                900,
+                50,
+                case.chair.id,
+                chair_dept,
+            ),
             *(
                 (key, "C-01", "direct", day(-30), 800, 1000, case.chair.id, chair_dept)
                 for key in names
@@ -235,6 +252,22 @@ def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     result = run_analysis(case, case.chair, FULFILLMENT)
     assert result["metrics"]["framework_execution_rate"] is None
     assert "约定数量为零" in str(result["framework_execution"]["reasons"])
+
+
+def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_business_day(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    prepare_contract_quantity(case, 200, dated=False)
+    response = case.client.post(
+        RUNS,
+        headers=case.chair.auth,
+        json={"scene": FULFILLMENT, "business_date": (case.today - timedelta(days=1)).isoformat()},
+    )
+    checked(response, 201)
+    result = response.json()["framework_execution"]
+    assert result["rate"] is None and result["agreed_quantity"] is None
+    assert "缺少可核实的签订日期" in str(result["reasons"])
 
 
 @pytest.mark.skipif(

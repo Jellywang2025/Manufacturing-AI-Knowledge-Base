@@ -63,6 +63,8 @@ export function AnalysisResultView({ result, api, transfer }: {
     setSelected(undefined);
     trigger.current?.focus();
   }
+  const attribution = result.attribution;
+  const attributedRow = attribution ? result.rows[attribution.row_index] : undefined;
   return <div className={selected ? 'analysis-result analysis-with-evidence' : 'analysis-result'}>
     <div className="analysis-result-main">
       <dl className="analysis-meta">
@@ -84,6 +86,20 @@ export function AnalysisResultView({ result, api, transfer }: {
         })}
       </div>
       <Panel title="归因结论与跟进">
+        {attribution && attributedRow && <div className="analysis-attribution">
+          <p><strong>{attributedRow.number}</strong> · {attribution.reason}</p>
+          <dl className="analysis-detail-list">{Object.entries(attributedRow.facts).map(([label, value]) =>
+            <div key={label}><dt>{label}</dt><dd>{value}</dd></div>,
+          )}</dl>
+          <div className="analysis-evidence">{attribution.evidence_indices.map((index) => {
+            const item = result.evidence[index];
+            return item && <Button key={index} aria-expanded={selected === item} onClick={(event) => {
+              trigger.current = event.currentTarget;
+              setSelected(item);
+            }}>核对{item.kind === 'document' ? `合同依据 · ${item.label}`
+              : item.kind === 'settlement' ? '人工补录' : item.label}</Button>;
+          })}</div>
+        </div>}
         <p className="analysis-conclusion">{result.narrative}</p>
         {result.framework_execution && <dl className="analysis-framework">
           <div>
@@ -134,7 +150,7 @@ export function AnalysisResultView({ result, api, transfer }: {
           {result.evidence.map((item) => {
             const key = item.kind === 'document' ? `document/${item.evidence_id}`
               : item.kind === 'settlement' ? `settlement/${item.revision_id}`
-                : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}`;
+              : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}/${item.observed_date}/${item.observed_quantity}`;
             const label = item.kind === 'document' ? item.filename
               : item.kind === 'settlement' ? `人工补录说明 · ${item.contract_no}`
                 : `${item.label} · ${item.raw_doc_no}`;
@@ -169,6 +185,8 @@ export function AnalysisResultView({ result, api, transfer }: {
           <div><dt>业务单号</dt><dd>{selected.business_no}</dd></div>
           <div><dt>来源</dt><dd>{selected.source_system}</dd></div>
           <div><dt>落仓批次</dt><dd>{selected.batch_id}</dd></div>
+          {selected.observed_date && <div><dt>原单日期</dt><dd>{selected.observed_date}</dd></div>}
+          {selected.observed_quantity != null && <div><dt>原单签收量</dt><dd>{selected.observed_quantity} 件</dd></div>}
           {result.rows.filter((row) => row.number === selected.business_no).map((row, index) =>
             <div key={index}><dt>{row.category}</dt>
               {Object.entries(row.facts).map(([label, value]) => <dd key={label}>{label} · {value}</dd>)}</div>,
