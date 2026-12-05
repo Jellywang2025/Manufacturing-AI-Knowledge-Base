@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -194,4 +194,87 @@ test('再次校准后从原引用打开最新更正依据和原页位置', async
   expect(await within(drawer).findByLabelText('原文高亮')).toHaveStyle({ left: '30%', top: '33%' });
   expect(await within(drawer).findByRole('img', { name: /第 2 页/ })).toBeVisible();
   expect(screen.queryByText(/310000/)).not.toBeInTheDocument();
+});
+
+test.each([
+  { name: '更正依据退回待核后恢复可读历史', withdrawn: true, switchHistory: false, notice: '当前无有效取材依据。' },
+  { name: '更正依据没有原文位置时恢复可读历史', withdrawn: false, switchHistory: false, notice: '当前依据暂无原文位置。' },
+  { name: '待核确认在途时切换历史以取消旧请求', withdrawn: true, switchHistory: true, notice: '当前无有效取材依据。' },
+])('$name', async ({ withdrawn, switchHistory, notice }) => {
+  const questions = '/knowledge/spaces/4/questions';
+  const historyPath = `${questions}/9`;
+  const citationPath = `${historyPath}/citations/8`;
+  const evidencePath = '/knowledge/documents/46/formal-evidence/61';
+  const previewPath = '/knowledge/documents/46/preview?page=1';
+  const question = { id: 9, question: '采购款原来是多少？' };
+  const otherQuestion = { id: 10, question: '售后安排是什么？' };
+  const file = '检测设备合同.pdf';
+  const former = { id: 61, value: '310000', label: '采购款', evidence: [] };
+  const quote = (replacement: typeof former | null) => ({
+    id: 8, document_id: 46, filename: file, excerpt: '历史采购款', page_no: 1, bbox: [0.1, 0.2, 0.3, 0.4],
+    preview_url: `/api/v1${previewPath}`, corrected: true, replacement,
+  });
+  const other = { ...quote(null), id: 10, document_id: 47, filename: '采购谈判记录.pdf' };
+  let changed = false;
+  let historySignal: AbortSignal | null | undefined;
+  let resolveHistory!: (response: Response) => void;
+  const pendingHistory = new Promise<Response>((resolve) => { resolveHistory = resolve; });
+  const requests: string[] = [];
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:pending-calibration'; }
+    static revokeObjectURL() {}
+  });
+  const user = startChat(async (path, options) => {
+    requests.push(path);
+    if (path === questions) return Response.json([question, otherQuestion]);
+    if (path === `${questions}/10`) return Response.json({ ...otherQuestion, answer: '售后已有专人接手。', citations: [] });
+    if (path === historyPath) {
+      if (changed) {
+        historySignal = options?.signal;
+        return pendingHistory;
+      }
+      return Response.json({ ...question, answer: '当时列示采购款 40 万元和谈判折扣。', citations: [quote(former), other] });
+    }
+    if (path === citationPath) return Response.json(quote(changed && withdrawn ? null : former));
+    if (path === evidencePath) return Response.json({ ...former, corrected: withdrawn, replacement: null });
+    if (path === previewPath) {
+      return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } });
+    }
+    throw new Error(`未预期的请求 ${path}`);
+  });
+
+  await user.selectOptions(await screen.findByLabelText('知识空间'), '4');
+  await user.click(await screen.findByRole('button', { name: question.question }));
+  await user.click(await screen.findByRole('button', { name: /检测设备合同\.pdf/ }));
+  const drawer = await screen.findByRole('dialog', { name: '引用证据' });
+  expect(await within(drawer).findByText('已更正 · 当前值 310000')).toBeVisible();
+  expect(screen.getByRole('button', { name: /采购谈判记录\.pdf/ })).toBeVisible();
+
+  requests.length = 0;
+  changed = true;
+  await user.click(within(drawer).getByRole('button', { name: '查看更正依据' }));
+  expect(await within(drawer).findByText(notice)).toBeVisible();
+  expect(screen.queryByText(/谈判折扣|310000/)).not.toBeInTheDocument();
+  expect(within(drawer).queryByRole('img')).not.toBeInTheDocument();
+  await waitFor(() => expect(requests).toEqual([evidencePath, historyPath]));
+  if (switchHistory) {
+    await user.click(screen.getByRole('button', { name: otherQuestion.question }));
+    expect(await screen.findByText('售后已有专人接手。')).toBeVisible();
+    expect(historySignal?.aborted).toBe(true);
+  }
+  await act(() => resolveHistory(Response.json({
+    ...question, answer: '当时列示采购款 40 万元。', citations: [quote(withdrawn ? null : former)],
+  })));
+  if (switchHistory) {
+    expect(drawer).not.toBeInTheDocument();
+    expect(screen.queryByText('当时列示采购款 40 万元。')).not.toBeInTheDocument();
+    expect(requests).toEqual([evidencePath, historyPath, `${questions}/10`]);
+    return;
+  }
+
+  expect(await screen.findByText('当时列示采购款 40 万元。')).toBeVisible();
+  expect(drawer).toBeVisible();
+  expect(within(drawer).getByText(notice)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /采购谈判记录\.pdf/ })).not.toBeInTheDocument();
+  expect(requests).toEqual([evidencePath, historyPath, citationPath]);
 });

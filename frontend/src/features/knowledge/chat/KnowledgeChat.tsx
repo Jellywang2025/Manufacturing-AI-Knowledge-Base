@@ -126,6 +126,7 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
   const readCitation = useCallback(async (id: number, citationId: number, signal: AbortSignal) => {
     const answerPath = `${path}/${id}`;
     const value = await api<Answer>(answerPath, { signal });
+    signal.throwIfAborted();
     const source = await api<Citation>(`${answerPath}/citations/${citationId}`, { signal });
     if (source.id !== citationId || !value.citations.some((item) =>
       item.id === citationId && item.document_id === source.document_id)) {

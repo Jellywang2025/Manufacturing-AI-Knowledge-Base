@@ -68,13 +68,18 @@ function CurrentSource({ api, citation, evidenceId, transfer, ready, onLoading, 
 }) {
   const path = `${documentPath(citation.document_id)}/formal-evidence/${evidenceId}`;
   const current = useResource<EvidenceReference>(api, path);
+  const record = current.value;
+  const selected = record?.corrected ? record.replacement : record;
+  const settledWithoutPage = record !== undefined && !selected?.evidence.length;
   useEffect(() => {
     if (current.error && [401, 403, 404].includes(current.errorStatus ?? 0)) onAccessLost(current.error);
   }, [current.error, current.errorStatus, onAccessLost]);
+  useEffect(() => {
+    if (settledWithoutPage) onLoaded();
+  }, [settledWithoutPage, onLoaded]);
   return <section className="knowledge-current-source" aria-label="更正依据">
     <h3>更正依据</h3>
-    <ResourceState state={current}>{(record) => {
-      const selected = record.corrected ? record.replacement : record;
+    <ResourceState state={current}>{() => {
       if (!selected) return <p className="muted">当前无有效取材依据。</p>;
       const evidence = selected.evidence;
       return evidence.length ? <OriginalPage key={selected.id} documentId={citation.document_id} filename={citation.filename}
