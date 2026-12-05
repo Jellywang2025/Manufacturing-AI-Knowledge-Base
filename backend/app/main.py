@@ -23,7 +23,9 @@ from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIO
 from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
 from app.modules.ingestion.router_quality import router as quality_router
+from app.modules.knowledge.contract_router import router as contract_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
+from app.modules.knowledge.qa_router import router as knowledge_qa_router
 from app.modules.knowledge.recognition import OfflineOcr
 from app.modules.knowledge.recognition_queue import run_one
 from app.modules.knowledge.review_router import router as review_router
@@ -121,6 +123,8 @@ def create_app(
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
     app.include_router(knowledge_router, prefix="/api/v1")
+    app.include_router(knowledge_qa_router, prefix="/api/v1")
+    app.include_router(contract_router, prefix="/api/v1")
     app.include_router(review_router, prefix="/api/v1")
     app.include_router(mapping_router, prefix="/api/v1")
     app.include_router(ruling_router, prefix="/api/v1")

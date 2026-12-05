@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator, Iterator
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -27,6 +27,8 @@ from app.modules.fde_checklist.service import (
     attachment_filename,
     attachment_media_type,
 )
+from app.modules.knowledge.attachment_transfer import TransferInput, transfer
+from app.modules.knowledge.service import NO_STORE
 from app.modules.system.schemas import Id
 
 router = APIRouter(prefix="/fde", tags=["FDE 入企治理"])
@@ -161,6 +163,14 @@ def download_attachment(attachment_id: Id, checklist: Checklist) -> StreamingRes
 @router.delete("/checklists/attachments/{attachment_id}", status_code=204)
 def delete_attachment(attachment_id: Id, checklist: Checklist) -> None:
     checklist.delete_attachment(attachment_id)
+
+
+@router.post("/checklists/attachments/{attachment_id}/transfer", status_code=201)
+def transfer_attachment(
+    attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist
+) -> dict[str, int]:
+    response.headers.update(NO_STORE)
+    return {"id": transfer(checklist, context, attachment_id, form)}
 
 
 @router.get("/archive")

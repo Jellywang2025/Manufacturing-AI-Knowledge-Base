@@ -97,14 +97,14 @@ def test_scan_history_refuses_destructive_downgrade(
         seed_document(db)
         seed_scan(db, tables)
         before = scan_rows(db)
-        assert revisions(db) == {"0010"}
+        assert revisions(db) == {"0011"}
         assert not db.execute(sa.text("SELECT 1 FROM ontology_ruling_card")).first()
 
     with pytest.raises(RuntimeError, match="扫描复核历史"), engine.begin() as db:
         migrate(db, "0008", downgrade=True)
 
     with engine.begin() as db:
-        assert revisions(db) == {"0010"}
+        assert revisions(db) == {"0011"}
         assert scan_rows(db) == before
         if tables == SCAN_TABLES:
             assert [row["data"]["value"] for row in before[EVIDENCE]] == ["780000", "180000"]
@@ -125,7 +125,7 @@ def test_empty_scan_tables_downgrade_and_upgrade(request: pytest.FixtureRequest)
         assert revisions(db) == {"0008"}
         assert not set(SCAN_TABLES).intersection(sa.inspect(db).get_table_names())
         migrate(db, "head")
-        assert revisions(db) == {"0010"}
+        assert revisions(db) == {"0011"}
         assert scan_rows(db) == {name: [] for name in SCAN_TABLES}
 
 
@@ -185,7 +185,8 @@ def test_postgres_downgrade_refuses_snapshot_older_than_committed_scan_history(
     if engine.dialect.name != "postgresql":
         pytest.skip("需 PostgreSQL 的可重复读旧快照")
     with engine.begin() as db:
-        migrate(db, "head")
+        # 固定扫描分支行为，避免下游迁移自己的隔离检查掩盖这一条断言。
+        migrate(db, "0010")
         seed_document(db)
 
     with (

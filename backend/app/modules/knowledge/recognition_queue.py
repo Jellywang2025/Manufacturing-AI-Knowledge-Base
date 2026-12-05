@@ -1,21 +1,34 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
+from itertools import islice
 from logging import getLogger
 from threading import Lock
 from typing import cast
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.modules.knowledge.models import Document, Space
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.modules.knowledge.models import Document, Space, SpaceMember
+from app.modules.knowledge.qa_material import (
+    MODEL_BATCH,
+    eligible_for_index,
+    lock_material,
+    lock_readers,
+    recognized_material,
+    store_vectors,
+)
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError, recognize
 from app.modules.knowledge.review_extraction import extract
-from app.modules.knowledge.review_models import RecognitionJob
+from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import publish_scan
+from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.service import NAMESPACE
+from app.modules.system.service import effective_model
 
 QUEUE_LOCK_ID = 73572014
 local_queue_lock = Lock()
@@ -60,6 +73,79 @@ def enqueue(db: Session, document_id: int, *, force: bool) -> RecognitionJob:
         job.force_ocr = force
         job.error = None
     return job
+
+
+def index_recognized_pages(
+    app: FastAPI,
+    factory: sessionmaker[Session],
+    document: Document,
+    workspace_id: int,
+    pages: list[RecognitionPage],
+) -> None:
+    gateway: ModelGateway = app.state.model_gateway
+    cipher = app.state.credential_cipher
+    published = [page.model_dump(mode="json") for page in pages]
+
+    def is_current(db: Session) -> bool:
+        job = db.get(RecognitionJob, document.id, populate_existing=True)
+        return bool(
+            job
+            and job.status == "READY"
+            and job.pages == published
+            and eligible_for_index(db, document, workspace_id)
+            and db.scalar(
+                select(ReviewFact.id).where(ReviewFact.document_id == document.id).limit(1)
+            )
+            is None
+        )
+
+    def lock_current(db: Session) -> None:
+        lock_material(db, workspace_id, document.space_id, {document.id})
+        lock_readers(
+            db,
+            workspace_id,
+            select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id),
+        )
+
+    @contextmanager
+    def outbound(config: ModelConfig) -> Iterator[None]:
+        with factory() as db:
+            lock_current(db)
+            if effective_model(db, workspace_id, cipher, gateway)[0] != config or not is_current(
+                db
+            ):
+                raise ModelUnavailable()
+            yield
+
+    try:
+        with factory() as db:
+            config, _ = effective_model(db, workspace_id, cipher, gateway)
+            if not gateway.available(config) or not is_current(db):
+                return
+        revision = gateway.embedding_revision(config)
+        chunks = list(
+            islice(recognized_material(document.id, document.filename, pages), MODEL_BATCH)
+        )
+        if not chunks:
+            return
+        # 最多预生成一批，后续切片按发问者权限惰性补齐，避免长期占用识别槽。
+        vectors = gateway.embeddings(
+            config, [item.text for item in chunks], authorize=partial(outbound, config)
+        )
+        with factory() as db:
+            lock_current(db)
+            if effective_model(db, workspace_id, cipher, gateway)[0] == config and is_current(db):
+                store_vectors(
+                    db,
+                    (
+                        (item.digest(revision), item, vector)
+                        for item, vector in zip(chunks, vectors, strict=True)
+                    ),
+                )
+                db.commit()
+    except (HTTPException, ModelUnavailable, SQLAlchemyError):
+        # 接入或索引故障不影响识别、原文查阅与复核，问答会按当前身份重建缺少的向量。
+        logger.info("资料问答向量暂未预生成 document_id=%d", document.id)
 
 
 def run_one(app: FastAPI, engine: Engine, factory: sessionmaker[Session]) -> bool:
@@ -117,4 +203,6 @@ def run_one(app: FastAPI, engine: Engine, factory: sessionmaker[Session]) -> boo
                 job.status = "FAILED"
                 job.error = error
             db.commit()
+        if result is not None and not result[1]:
+            index_recognized_pages(app, factory, document, space_id, result[0])
         return True
