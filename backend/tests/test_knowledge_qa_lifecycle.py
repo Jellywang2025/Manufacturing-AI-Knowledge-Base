@@ -222,6 +222,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     pending = "合同总价：5000元"
     continuation = "暂按人民币5000元（含税）计列"
     uppercase = "暂按人民币伍仟元整计列"
+    payable = "暂按人民币5000元计入本期应付款"
     other = "人民币5000元支付运输保费"
     delivery = "2027年1月18日交货"
 
@@ -230,7 +231,9 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
         if page_no != 2 or engine != "LOCAL_CPU":
             return original_lines
         return [
-            line(f"{pending}，{continuation}，{uppercase}，{other}。{delivery}。", 48, 478)
+            line(
+                f"{pending}，{continuation}，{uppercase}，{payable}，{other}。{delivery}。", 48, 478
+            )
             if entry["text"] == AMOUNT
             else entry
             for entry in original_lines
@@ -246,6 +249,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     assert pending not in model_traffic.prompts[-1]
     assert continuation not in model_traffic.prompts[-1]
     assert uppercase not in model_traffic.prompts[-1]
+    assert payable not in model_traffic.prompts[-1]
     assert other in model_traffic.prompts[-1]
     assert delivery in model_traffic.prompts[-1] or "2027-01-18" in model_traffic.prompts[-1]
 
