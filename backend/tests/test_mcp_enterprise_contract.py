@@ -1017,6 +1017,120 @@ def yellow_documents(case: Case) -> Documents:
     return documents
 
 
+SCENARIO_CONTRACT = f"{CON}3"
+SCENARIO_PRIVATE_FILE = "合同核价保密页.pdf"
+SCENARIO_PRIVATE_AMOUNT = "37.45"
+SCENARIO_PRIVATE_CLAUSE = f"预付款金额：{SCENARIO_PRIVATE_AMOUNT}元"
+SCENARIO_PRIVATE_MATERIAL = (
+    SCENARIO_PRIVATE_FILE,
+    SCENARIO_PRIVATE_CLAUSE,
+    SCENARIO_PRIVATE_AMOUNT,
+)
+
+
+def receivables_contract_pdf(clause: str) -> bytes:
+    """与 #21 原件采用相同的电子正文构造，独立于 #21 测试模块。"""
+    lines = ("设备销售合同", f"合同编号：{SCENARIO_CONTRACT}", f"甲方（买方）：{CUSTOMER}", clause)
+    words = b" T* ".join(
+        b"<" + line.encode("utf-16-be").hex().encode("ascii") + b"> Tj" for line in lines
+    )
+    stream = b"BT /F1 16 Tf 30 520 Td 28 TL " + words + b" ET\n"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>"
+        ),
+        (
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light "
+            b"/Encoding /UniGB-UCS2-H /DescendantFonts [5 0 R] >>"
+        ),
+        (
+            b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light "
+            b"/CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /DW 1000 >>"
+        ),
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream",
+    )
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for index, obj in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(b"%d 0 obj\n%s\nendobj\n" % (index, obj))
+    xref = len(pdf)
+    pdf.extend(b"xref\n0 7\n0000000000 65535 f \n")
+    for offset in offsets:
+        pdf.extend(b"%010d 00000 n \n" % offset)
+    pdf.extend(b"trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref)
+    return bytes(pdf)
+
+
+@pytest.fixture
+def yellow_receivables_evidence(case: Case) -> dict[str, dict[ObjectId, JsonObject]]:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    register_gap(case)
+    chair, worker = case.users["ALL"], case.users["SELF_ONLY"]
+    space = create_space(
+        case.client,
+        case.admin,
+        "AC05 回款合同原件",
+        [Member(actor.id, actor.username, actor.auth) for actor in (chair, worker)],
+    )
+    admin_id = read(case.client, case.admin, f"{API}/auth/me")["user_id"]
+    (record,) = contract_records(case.client, case.admin, SCENARIO_CONTRACT)
+
+    def upload(filename: str, clause: str, scope_type: str, *reader_ids: ObjectId) -> ObjectId:
+        doc = upload_original(
+            case.client,
+            case.admin,
+            space,
+            filename,
+            receivables_contract_pdf(clause),
+            scope_type=scope_type,
+            user_grants=[{"user_id": user_id, "access": "READ"} for user_id in reader_ids],
+        )
+        assert clause in serialized(recognized(case.client, chair.auth, doc))
+        response = case.client.put(
+            document_url(doc, "contract-link"), headers=case.admin, json={"record_id": record["id"]}
+        )
+        assert_status(response, 200)
+        assert linked_document(case.client, chair.auth, doc)["record_id"] == record["id"]
+        return doc
+
+    public_clause = "合同总金额：103元"
+    company = upload("公司回款合同.pdf", public_clause, "COMPANY", admin_id)
+    secret = upload(SCENARIO_PRIVATE_FILE, SCENARIO_PRIVATE_CLAUSE, "USER", admin_id, chair.id)
+
+    def formal(actor: Account, doc: ObjectId, field: str, clause: str) -> JsonObject:
+        path = document_url(doc, "formal-evidence")
+        formal_rows = read_list(case.client, actor.auth, path)
+        assert formal_rows, f"合同原件 {doc} 未生成可供归因的正式依据"
+        (item,) = formal_rows
+        assert item["document_id"] == doc and item["field"] == field
+        reference = read(case.client, actor.auth, f"{path}/{item['id']}")
+        assert reference["eligible_for_formal"] and reference["document_id"] == doc
+        (source,) = reference["evidence"]
+        assert source["page_no"] == 1 and clause in source["text"]
+        left, top, right, bottom = source["bbox"]
+        assert 0 <= left < right <= 1 and 0 <= top < bottom <= 1
+        return {**source, "evidence_id": item["id"]}
+
+    company_chair = formal(chair, company, "contract_total", public_clause)
+    company_worker = formal(worker, company, "contract_total", public_clause)
+    assert company_chair == company_worker
+    secret_chair = formal(chair, secret, "advance_payment", SCENARIO_PRIVATE_CLAUSE)
+    for route in (
+        document_url(secret, "contract-link"),
+        document_url(secret, "formal-evidence"),
+        document_url(secret, f"formal-evidence/{secret_chair['evidence_id']}"),
+    ):
+        assert_status(case.client.get(route, headers=worker.auth), 403, 404)
+    return {
+        "ALL": {company: company_chair, secret: secret_chair},
+        "SELF_ONLY": {company: company_worker},
+    }
+
+
 def warning_terms(value: object) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -1092,49 +1206,64 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
 
 def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_evidence(
     case: Case,
-    yellow_documents: Documents,
+    yellow_receivables_evidence: dict[str, dict[ObjectId, JsonObject]],
     local_model: list[str],
 ) -> None:
     assert_status(publish(case, confirm=True), 200, 204)
     # #21 必须真实联测，模型替身仅提供确定性文本和向量。
     scene = {"scene": "receivables", "business_date": case.day(0)}
 
-    def scenario_anchors(value: JsonObject) -> set[Anchor]:
-        return anchor_locations(
-            {"citations": [item for item in value["evidence"] if item.get("document_id")]}
-        )
+    def scenario_anchors(value: JsonObject, scope: str) -> set[Anchor]:
+        expected = yellow_receivables_evidence[scope]
+        citations = [item for item in value["evidence"] if item.get("document_id")]
+        assert {item["document_id"] for item in citations} == set(expected)
+        assert len(citations) == len(expected)
+        for item in citations:
+            source = expected[item["document_id"]]
+            assert item["contract_no"] == SCENARIO_CONTRACT
+            assert item["evidence_id"] == source["evidence_id"]
+            assert source["text"] in item["text"]
+            assert item["page_no"] == source["page_no"]
+            assert item["bbox"] == pytest.approx(source["bbox"], abs=1e-5)
+        return anchor_locations({"citations": citations})
 
     async def call() -> None:
         for scope in ("ALL", "SELF_ONLY"):
             _, token = issue(case, scope)
             local_model.clear()
             async with mcp_session("http-sse", http_origin, token) as session:
-                value = yellow_call_data(await session.call_tool(ANALYZE, scene), scope)
+                result = await session.call_tool(ANALYZE, scene)
+                value = yellow_call_data(result, scope)
+            mcp_prompts = serialized(local_model)
+            assert "合同总金额 103元" in mcp_prompts
             if scope == "SELF_ONLY":
                 assert_no_hidden_gap_material(local_model)
+            local_model.clear()
             response = case.client.post(PLAYBOOK, headers=case.users[scope].auth, json=scene)
             assert_status(response, 200, 201)
             web = response.json()
+            web_prompts = serialized(local_model)
+            assert "合同总金额 103元" in web_prompts
             # 拟定 metrics、checks、evidence、evidence_notice，与 #21 同一业务结果。
             assert value["metrics"] == web["metrics"] and value["metrics"]
             assert value["checks"] == web["checks"] and value["checks"]
             assert value["mapping_version_id"] == web["mapping_version_id"]
             assert value["ruling_version_id"] == web["ruling_version_id"]
-            assert scenario_anchors(value) == scenario_anchors(web)
-            documents = {doc for doc, _, _ in scenario_anchors(web)}
-            assert yellow_documents.company_id in documents
+            assert scenario_anchors(value, scope) == scenario_anchors(web, scope)
             if scope == "ALL":
-                assert yellow_documents.secret_id in documents
+                assert SCENARIO_PRIVATE_AMOUNT in mcp_prompts
+                assert SCENARIO_PRIVATE_AMOUNT in web_prompts
                 assert Decimal(web["metrics"]["overdue_receivables"]) == 330
             else:
                 assert_no_hidden_gap_material(web, local_model)
-                surfaces = serialized(value) + serialized(web) + serialized(local_model)
+                surfaces = serialized(
+                    (result.model_dump(mode="json", by_alias=True), web, mcp_prompts, web_prompts)
+                )
+                normalized = surfaces.replace(",", "").replace("，", "")
                 assert value["evidence_notice"] == web["evidence_notice"] == RESTRICTED
                 assert Decimal(web["metrics"]["overdue_receivables"]) == 83
                 assert any(item.get("raw_doc_no") == "AC05-PAY-3" for item in value["evidence"])
-                assert all(
-                    text not in surfaces for text in yellow_documents.forbidden_filenames[scope]
-                )
+                assert all(text not in normalized for text in SCENARIO_PRIVATE_MATERIAL)
 
     with serve_http() as http_origin:
         asyncio.run(call())
