@@ -1,6 +1,8 @@
 from collections import Counter
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
+from json import dumps
 
 from sqlalchemy.orm import Session
 from sqlglot import exp
@@ -15,7 +17,6 @@ from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_templates import OBJECTS
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
-from app.modules.system.models import DataScope
 
 TRACE = ("ingest_batch_id", "raw_doc_no")
 
@@ -23,6 +24,7 @@ TRACE = ("ingest_batch_id", "raw_doc_no")
 @dataclass(frozen=True)
 class ContractRow:
     id: str
+    settlement_key: str
     values: dict[str, object]
     unambiguous: bool
 
@@ -198,8 +200,6 @@ class AnalyticsWarehouse:
         return self.rows(child, self.object_fields(child), selectors=selectors), covered
 
     def related_keys(self, object_code: str, key: str, keys: set[str]) -> set[str]:
-        if self.context.data_scope == DataScope.ALL:
-            return keys
         counts: Counter[str] = Counter()
         for binding in self.bindings(object_code):
             if field := binding.fields.get(key):
@@ -211,6 +211,41 @@ class AnalyticsWarehouse:
                     )
                 )
         return {key for key, count in counts.items() if count == 1}
+
+    def enabled_order_contracts(self, keys: set[str]) -> set[str]:
+        enabled = CONTRACT_PATHS.intersection(self.draft.enabled_paths)
+        default_path = next(iter(enabled)) if len(enabled) == 1 else None
+        types = classifications(CONTRACT_PATHS, self.draft.path_values)
+        candidates: dict[str, list[str | None]] = {}
+        for order_binding in self.bindings("sales_orders"):
+            for contract in self.joins(order_binding, "contract_no", "contracts"):
+                number_column = contract.fields["contract_no"]
+                type_column = contract.fields.get("contract_type")
+                fields = (number_column, type_column) if type_column else (number_column,)
+                for number, *value in self.scan(
+                    contract, fields, relation=(number_column, keys), within_scope=False
+                ):
+                    # 只核对授权订单所引用的业务路径。关联客户、金额及归属不随订单返回。
+                    kind = (
+                        types.get(text_value(value[0]))
+                        if value
+                        else contract.declared_path or default_path
+                    )
+                    candidates.setdefault(text_value(number), []).append(kind)
+        return {key for key, kinds in candidates.items() if len(kinds) == 1 and kinds[0] in enabled}
+
+    def detail_rows(
+        self, object_code: str, key: str, keys: Collection[str], fields: Sequence[str]
+    ) -> list[dict[str, object]]:
+        selectors = [
+            (binding, (binding.fields[key], keys))
+            for binding in self.draft.bindings
+            if binding.object == object_code
+            and binding.kind == "detail"
+            and self.usable(binding, {key})
+            and self.joins(binding, key, object_code)
+        ]
+        return self.rows(object_code, fields, selectors=selectors)
 
     def identity_rows(
         self,
@@ -256,6 +291,8 @@ class AnalyticsWarehouse:
                     ] = values
 
         result = []
+        # 同号流水可能关联实际存在但未参与本次裁决的合同，仍要阻断歧义归集。
+        unique = self.related_keys("contracts", "contract_no", set(visible))
         for key, items in visible.items():
             # 共享合同台账的身份解析含旧映射冲突消解。业务字段始终来自已裁剪的行。
             identities = identified_contracts(
@@ -263,7 +300,22 @@ class AnalyticsWarehouse:
             )
             for original, record_id in identities:
                 if (values := items.get(original.key)) is not None:
-                    result.append(ContractRow(record_id, values, len(identities) == 1))
+                    source_key = sha256(
+                        dumps(
+                            [
+                                original.table,
+                                original.batch,
+                                original.source_no,
+                                original.row_witness,
+                                key,
+                            ]
+                        ).encode()
+                    ).hexdigest()
+                    result.append(
+                        ContractRow(
+                            record_id, source_key, values, key in unique and len(identities) == 1
+                        )
+                    )
         return result
 
     def object_fields(self, object_code: str) -> tuple[str, ...]:

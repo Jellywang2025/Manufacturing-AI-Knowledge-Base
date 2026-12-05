@@ -1,5 +1,5 @@
 import { CalendarClock, ChevronRight, Package, Wallet } from 'lucide-react';
-import { useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
 import { type Api, errorMessage } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
@@ -19,13 +19,15 @@ const missingLabel = {
   trigger_date: '缺已发生的付款触发日期', receivable_amount: '缺确认应收金额',
   payment_amount: '缺可核对的回款金额',
 };
-const number = (value: Amount | null | undefined) => value == null ? '—' : String(value);
-const amount = (value: Amount | null | undefined) => value == null ? '—' : `${number(value)} 元`;
-const quantity = (value: Amount | null | undefined) => value == null ? '—' : `${number(value)} 件`;
-const supplementDate = (iso: string) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date(iso));
-const tableDate = (iso: string | null) => iso ? new Intl.DateTimeFormat('zh-CN', {
+const number = (value: Amount | null | undefined) => String(value ?? '—');
+const amount = (value: Amount | null | undefined) => value === null || value === undefined ? '—' : `${number(value)} 元`;
+const quantity = (value: Amount | null | undefined) => value === null || value === undefined ? '—' : `${number(value)} 件`;
+const sourceDateFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
+const listDateFormat = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC',
-}).format(new Date(iso)) : '—';
+});
+const supplementDate = (iso: string) => sourceDateFormat.format(new Date(iso));
+const tableDate = (iso: string | null) => iso ? listDateFormat.format(new Date(iso)) : '—';
 
 function StateLabel({ status }: { status: string }) {
   return <span className={`overview-state overview-state-${stateTone[status] ?? 'blue'}`}>{status}</span>;
@@ -44,6 +46,7 @@ export function OverviewPage({ api, token, workspaceId, logout, canRead, canConf
   const [selection, select] = useState<Selection>();
   const [settings, setSettings] = useState(false);
   const [pendingPriority, setPriority] = useState<Priority>();
+  const detailRef = useRef<HTMLElement>(null);
   const data = state.value;
   const priority = pendingPriority ?? data?.priority;
 
@@ -67,6 +70,12 @@ export function OverviewPage({ api, token, workspaceId, logout, canRead, canConf
     ? [...data.receivables, ...(data.monitored_receivables ?? [])].find((row) => row.id === selection.key)
     : null;
   const showDetail = Boolean(order || work || receivable);
+  useEffect(() => {
+    if (showDetail && selection) {
+      const narrow = window.matchMedia?.('(width < 1180px)').matches ?? false;
+      detailRef.current?.focus({ preventScroll: !narrow });
+    }
+  }, [selection, showDetail]);
 
   return <div className="page-stack overview">
     <div className="page-heading overview-heading">
@@ -91,7 +100,7 @@ export function OverviewPage({ api, token, workspaceId, logout, canRead, canConf
               <div className="overview-lists">
                 {priority === 'receivables_first' ? [receivableList, orderList] : [orderList, receivableList]}
               </div>
-              {showDetail && <aside className="panel overview-detail" aria-label="经营单据明细">
+              {showDetail && <aside ref={detailRef} tabIndex={-1} className="panel overview-detail" aria-label="经营单据明细">
                 <div className="panel-heading overview-detail-heading">
                   <h2>{order ? `订单 ${order.sales_order_no}` : work ? `工单 ${work.work_order_no}` : `合同 ${receivable?.contract_no}`}</h2>
                   <Button onClick={() => select(undefined)}>关闭</Button>
@@ -212,15 +221,21 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
   const [historyOpen, setHistory] = useState(false);
   const [revision, setRevision] = useState(0);
   const [downloadError, setDownloadError] = useState<string>();
+  const downloadController = useRef<AbortController>(null);
+  useEffect(() => () => downloadController.current?.abort(), []);
   const load = useResource<SupplementRevision[]>(api, historyOpen || (editing && item.source)
-    ? `${supplementPath(item.id)}/history` : null, revision, true);
+    ? `${supplementPath(item.id)}/history` : null, revision);
+  const readyToEdit = !item.source || Boolean(load.value?.length);
 
   async function download(attachment: SupplementAttachment) {
+    downloadController.current?.abort();
+    const controller = new AbortController();
+    downloadController.current = controller;
     setDownloadError(undefined);
     try {
-      await transfer.download(item.id, attachment, new AbortController().signal);
+      await transfer.download(item.id, attachment, controller.signal);
     } catch (error) {
-      setDownloadError(errorMessage(error));
+      if (!controller.signal.aborted) setDownloadError(errorMessage(error));
     }
   }
 
@@ -234,7 +249,10 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
     </ul></section>}
     {item.source && <p className="overview-note">{item.source.label} · {item.source.username} · {supplementDate(item.source.created_at)}</p>}
     <div className="overview-actions">
-      {item.can_supplement && <Button variant="primary" onClick={() => setEditing(true)}>补充结算依据</Button>}
+      {item.can_supplement && <Button variant="primary" onClick={() => {
+        setRevision((value) => value + 1);
+        setEditing(true);
+      }}>补充结算依据</Button>}
       {item.source && <Button aria-expanded={historyOpen} onClick={() => setHistory(!historyOpen)}>补录历史</Button>}
     </div>
     {historyOpen && <ResourceState state={load}>{(revisions) => <section className="overview-history">
@@ -248,21 +266,29 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
           <Button key={attachment.id} onClick={() => void download(attachment)}>{attachment.filename}</Button>)}
       </div>)}
     </section>}</ResourceState>}
-    {editing && <SupplementForm item={item} saved={load.value?.[0]} transfer={transfer}
-      loadingAttachments={Boolean(item.source && !load.value && !load.error)}
-      attachmentError={load.error} close={() => setEditing(false)}
-      onSaved={async () => { setEditing(false); setRevision((value) => value + 1); await refresh(); }} />}
+    {editing && (readyToEdit
+      ? <SupplementForm item={item} saved={load.value?.[0]} transfer={transfer}
+        close={() => setEditing(false)}
+        onSaved={async () => { setEditing(false); setRevision((value) => value + 1); await refresh(); }} />
+      : <Modal title="补充结算依据" className="overview-modal" onDismiss={() => setEditing(false)}>
+        {load.error || load.value
+          ? <Feedback error={load.error ?? '补录记录已更新，请重新打开合同。'} />
+          : <p className="muted" role="status">正在读取最新补录依据…</p>}
+        <div className="form-actions"><Button onClick={() => setEditing(false)}>关闭</Button></div>
+      </Modal>)}
   </div>;
 }
 
-function SupplementForm({ item, saved, transfer, loadingAttachments, attachmentError, close, onSaved }: {
-  item: Receivable; saved?: SupplementRevision; transfer: AnalyticsApi; loadingAttachments: boolean;
-  attachmentError?: string; close: () => void; onSaved: () => Promise<void>;
+function SupplementForm({ item, saved, transfer, close, onSaved }: {
+  item: Receivable; saved?: SupplementRevision; transfer: AnalyticsApi;
+  close: () => void; onSaved: () => Promise<void>;
 }) {
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [removed, setRemoved] = useState<number[]>([]);
   const filesRef = useRef<HTMLInputElement>(null);
+  const saveController = useRef<AbortController>(null);
+  useEffect(() => () => saveController.current?.abort(), []);
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
@@ -271,17 +297,20 @@ function SupplementForm({ item, saved, transfer, loadingAttachments, attachmentE
     if (!explanation) return setError('请填写一句话情况说明');
     const retained = saved?.attachments.filter(({ id }) => !removed.includes(id)).map(({ id }) => id);
     const basis: SupplementInput = {
+      base_version: saved?.version ?? 0,
       due_date: text('due_date'), trigger_date: text('trigger_date'), payment_node: text('payment_node'),
       confirmed_amount: text('confirmed_amount'), explanation, attachment_ids: retained,
     };
     const files = Array.from(filesRef.current?.files ?? []);
     setSaving(true);
     setError(undefined);
+    const controller = new AbortController();
+    saveController.current = controller;
     try {
-      await transfer.save(item.id, basis, files, new AbortController().signal);
-      await onSaved();
+      await transfer.save(item.id, basis, files, controller.signal);
+      if (!controller.signal.aborted) await onSaved();
     } catch (error) {
-      setError(errorMessage(error));
+      if (!controller.signal.aborted) setError(errorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -290,25 +319,24 @@ function SupplementForm({ item, saved, transfer, loadingAttachments, attachmentE
     <form onSubmit={(event) => void save(event)} className="overview-form">
       <p className="muted">合同 {item.contract_no}</p>
       <div className="overview-form-grid">
-        <Field label="到期日"><input name="due_date" type="date" defaultValue={item.due_date ?? ''} /></Field>
-        <Field label="实际触发日期"><input name="trigger_date" type="date" defaultValue={item.trigger_date ?? ''} /></Field>
-        <Field label="付款节点"><input name="payment_node" defaultValue={item.payment_node ?? ''} maxLength={240} /></Field>
+        <Field label="到期日"><input name="due_date" type="date" defaultValue={saved?.due_date ?? item.due_date ?? ''} /></Field>
+        <Field label="实际触发日期"><input name="trigger_date" type="date" defaultValue={saved?.trigger_date ?? item.trigger_date ?? ''} /></Field>
+        <Field label="付款节点"><input name="payment_node" defaultValue={saved?.payment_node ?? item.payment_node ?? ''} maxLength={240} /></Field>
         <Field label="确认应收金额（元）"><input name="confirmed_amount" inputMode="decimal" /></Field>
       </div>
       <Field label="一句话情况说明"><input name="explanation" required maxLength={500} /></Field>
       <Field label="附件（选填）" hint="支持 Word、PDF、截图及扫描件，单份最多 5 MB。">
         <input ref={filesRef} type="file" accept=".doc,.docx,.pdf,.png,.jpg,.jpeg,.tif,.tiff,.webp" multiple />
       </Field>
-      {loadingAttachments && <p className="muted" role="status">正在加载已有附件…</p>}
       {saved?.attachments.filter(({ id }) => !removed.includes(id)).map((attachment) =>
         <div key={attachment.id} className="overview-attachment">
           <span>{attachment.filename}</span>
           <Button onClick={() => setRemoved([...removed, attachment.id])}>从本次补录移除</Button>
         </div>)}
-      <Feedback error={error ?? attachmentError} />
+      <Feedback error={error} />
       <div className="form-actions">
         <Button onClick={close} disabled={saving}>取消</Button>
-        <Button variant="primary" type="submit" disabled={saving || loadingAttachments || Boolean(attachmentError)}>保存</Button>
+        <Button variant="primary" type="submit" disabled={saving}>保存</Button>
       </div>
     </form>
   </Modal>;

@@ -40,6 +40,7 @@ class SettingsInput(Input):
 
 
 class SupplementInput(Input):
+    base_version: int | None = Field(default=None, ge=0, strict=True)
     due_date: date | None = None
     trigger_date: date | None = None
     payment_node: Annotated[str, StringConstraints(min_length=1, max_length=240)] | None = None

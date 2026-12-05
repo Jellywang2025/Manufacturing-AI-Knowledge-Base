@@ -30,7 +30,7 @@ def upgrade() -> None:
         "analytics_settlement_revision",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
-        sa.Column("record_id", sa.String(720), nullable=False),
+        sa.Column("record_key", sa.String(64), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("due_date", sa.Date()),
         sa.Column("trigger_date", sa.Date()),
@@ -41,13 +41,13 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
         sa.Column("username", sa.String(80), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("workspace_id", "record_id", "version"),
+        sa.UniqueConstraint("workspace_id", "record_key", "version"),
     )
     op.create_table(
         "analytics_settlement_attachment",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
-        sa.Column("record_id", sa.String(720), nullable=False),
+        sa.Column("record_key", sa.String(64), nullable=False),
         sa.Column("filename", sa.String(240), nullable=False),
         sa.Column("object_key", sa.String(120), nullable=False),
     )

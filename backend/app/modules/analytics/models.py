@@ -25,11 +25,11 @@ class OverviewSettings(Base):
 
 class SettlementRevision(Base):
     __tablename__ = "analytics_settlement_revision"
-    __table_args__ = (UniqueConstraint("workspace_id", "record_id", "version"),)
+    __table_args__ = (UniqueConstraint("workspace_id", "record_key", "version"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
-    record_id: Mapped[str] = mapped_column(String(720))
+    record_key: Mapped[str] = mapped_column(String(64))
     version: Mapped[int]
     due_date: Mapped[date | None]
     trigger_date: Mapped[date | None]
@@ -53,6 +53,6 @@ class SettlementAttachment(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
-    record_id: Mapped[str] = mapped_column(String(720))
+    record_key: Mapped[str] = mapped_column(String(64))
     filename: Mapped[str] = mapped_column(String(240))
     object_key: Mapped[str] = mapped_column(String(120))

@@ -59,6 +59,7 @@ export type Overview = {
 };
 
 export type SupplementInput = {
+  base_version?: number;
   due_date?: string;
   trigger_date?: string;
   payment_node?: string;
@@ -100,7 +101,9 @@ export function createAnalyticsApi(api: Api, token: string, workspaceId: number 
     },
     async download(id: string, attachment: SupplementAttachment, signal: AbortSignal) {
       const response = await transfer(`${supplementPath(id)}/attachments/${attachment.id}`, signal);
-      const url = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      signal.throwIfAborted();
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = attachment.filename;

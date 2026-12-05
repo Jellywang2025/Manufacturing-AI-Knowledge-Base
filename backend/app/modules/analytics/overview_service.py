@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import date, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -120,10 +120,21 @@ def shipment_totals(
 
 
 def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[Order]:
+    orders_in_scope = warehouse.rows("sales_orders", warehouse.object_fields("sales_orders"))
+    active_contracts = warehouse.enabled_order_contracts(
+        {text_value(row["contract_no"]) for row in orders_in_scope}
+    )
     source = group_by(
-        warehouse.rows("sales_orders", warehouse.object_fields("sales_orders")), "sales_order_no"
+        [row for row in orders_in_scope if text_value(row["contract_no"]) in active_contracts],
+        "sales_order_no",
     )
     keys = warehouse.related_keys("sales_orders", "sales_order_no", set(source))
+    details = group_by(
+        warehouse.detail_rows(
+            "sales_orders", "sales_order_no", keys, ("sales_order_no", "order_quantity")
+        ),
+        "sales_order_no",
+    )
     shipment_rows, shipment_keys = warehouse.related_rows(
         "shipments", "sales_orders", "sales_order_no", keys, {"shipment_no", "shipped_quantity"}
     )
@@ -133,6 +144,8 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
         promises = {date_value(row["promised_date"]) for row in rows}
         promised = next(iter(promises)) if len(promises) == 1 else None
         amounts = [quantity(row["order_quantity"]) for row in rows]
+        if amounts == [None] and (lines := details.get(number)):
+            amounts = [quantity(line["order_quantity"]) for line in lines]
         ordered = (
             None if None in amounts else sum((item for item in amounts if item is not None), ZERO)
         )
@@ -208,41 +221,67 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
     rows = group_by(
         warehouse.rows("work_orders", warehouse.object_fields("work_orders")), "work_order_no"
     )
+    production_paths = {"merged", "make_to_order"}.intersection(warehouse.draft.enabled_paths)
+    work_binding = next(iter(warehouse.bindings("work_orders")), None)
+    bridge = next(iter(warehouse.bindings("production_allocations")), None)
+    if work_binding is None or bridge is None:
+        return []
+    mode_mapped = "production_mode" in work_binding.fields
+    default_mode = work_binding.declared_path or (
+        next(iter(production_paths)) if len(production_paths) == 1 else None
+    )
     modes = classifications({"merged", "make_to_order"}, warehouse.draft.path_values)
     unique = {
         number: entries[0]
         for number, entries in rows.items()
-        if len(entries) == 1 and modes.get(text_value(entries[0]["production_mode"])) == "merged"
+        if len(entries) == 1
+        and (modes.get(text_value(entries[0]["production_mode"])) if mode_mapped else default_mode)
+        == "merged"
     }
     assigned, allocatable = warehouse.related_rows(
         "production_allocations",
         "work_orders",
         "work_order_no",
         unique.keys(),
-        {"allocation_no", "allocated_quantity", "sales_order_no"},
+        {"allocated_quantity", "sales_order_no"},
         other_relation=("sales_order_no", "sales_orders"),
     )
     allocations = group_by(assigned, "work_order_no")
-    sales = group_by(warehouse.rows("sales_orders", ("sales_order_no",)), "sales_order_no")
+    order_fields = ("sales_order_no", "product_code")
+    joined_orders = warehouse.rows("sales_orders", (*order_fields, "contract_no"))
+    active_contracts = warehouse.enabled_order_contracts(
+        {text_value(row["contract_no"]) for row in joined_orders}
+    )
+    sales_headers = [
+        row for row in joined_orders if text_value(row["contract_no"]) in active_contracts
+    ]
+    sales_keys = {text_value(row["sales_order_no"]) for row in sales_headers}
+    sale_details = warehouse.detail_rows("sales_orders", "sales_order_no", sales_keys, order_fields)
+    sales = group_by(
+        sales_headers + sale_details,
+        "sales_order_no",
+    )
+    allocation_counts = Counter(
+        text_value(row["allocation_no"]) for row in assigned if text_value(row["allocation_no"])
+    )
     result = []
     for number, work in sorted(unique.items()):
         completed = quantity(work["completed_quantity"])
-        if completed is None or number not in allocatable:
+        product = text_value(work["product_code"])
+        if completed is None or number not in allocatable or not product:
             continue
         found = []
-        allocation_ids: set[str] = set()
         for row in allocations.get(number, []):
             order_no = text_value(row["sales_order_no"])
             allocation_no = text_value(row["allocation_no"])
             amount = quantity(row["allocated_quantity"])
             if (
-                not allocation_no
-                or allocation_no in allocation_ids
-                or order_no not in sales
+                ("allocation_no" in bridge.fields and allocation_counts[allocation_no] != 1)
+                or product
+                not in {text_value(order["product_code"]) for order in sales.get(order_no, [])}
                 or amount is None
             ):
                 break
-            allocation_ids.add(allocation_no)
             found.append(AllocationView(sales_order_no=order_no, allocated_quantity=amount))
         else:
             allocated = sum((row.allocated_quantity for row in found), ZERO)
@@ -260,19 +299,19 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
 
 
 def latest_revisions(
-    db: Session, context: PermissionContext, record_ids: set[str]
+    db: Session, context: PermissionContext, record_keys: set[str]
 ) -> dict[str, SettlementRevision]:
-    if not record_ids:
+    if not record_keys:
         return {}
     rows = db.scalars(
         select(SettlementRevision)
         .where(
             SettlementRevision.workspace_id == context.selected_workspace(),
-            SettlementRevision.record_id.in_(record_ids),
+            SettlementRevision.record_key.in_(record_keys),
         )
         .order_by(SettlementRevision.version)
     )
-    return {row.record_id: row for row in rows}
+    return {row.record_key: row for row in rows}
 
 
 def payments(
@@ -283,6 +322,9 @@ def payments(
         "payments", "contracts", "contract_no", numbers, {"payment_no", "payment_amount"}
     )
     grouped = group_by(rows, "contract_no")
+    require_payment_date = any(
+        "payment_date" in binding.fields for binding in warehouse.bindings("payments")
+    )
     result: dict[str, Decimal | None] = {}
     for number in covered:
         total = ZERO
@@ -295,7 +337,7 @@ def payments(
                 not payment_no
                 or payment_no in seen
                 or amount is None
-                or (row["payment_date"] and paid_on is None)
+                or (require_payment_date and paid_on is None)
             ):
                 result[number] = None
                 break
@@ -334,12 +376,15 @@ def receivable_view(
     # 显式补录到期日和说明可以佐证账期，实际触发日仍须独立提供。
     manual_due = revision is not None and revision.due_date is not None
     contract_amount = quantity(values.get("contract_amount"))
-    ledger_amount = quantity(values.get("receivable_amount"))
+    ledger_raw = text_value(values.get("receivable_amount"))
+    ledger_amount = quantity(ledger_raw)
     confirmed = revision.confirmed_amount if revision else None
     amount = confirmed if confirmed is not None else contract_amount
     missing: list[MissingItem] = []
     if not row.unambiguous or (
-        confirmed is None and ledger_amount is not None and contract_amount != ledger_amount
+        confirmed is None
+        and ledger_raw
+        and (ledger_amount is None or contract_amount != ledger_amount)
     ):
         missing.append("amount_conflict")
         amount = None
@@ -408,7 +453,7 @@ def build_overview(
     ruling = effective_ruling(db, workspace, warehouse.mapping.id, today)
     with localcontext(prec=90):
         contracts = warehouse.contracts(db)
-        revisions = latest_revisions(db, context, {row.id for row in contracts})
+        revisions = latest_revisions(db, context, {row.settlement_key for row in contracts})
         paid = payments(warehouse, contracts, today)
         receivables = [
             entry
@@ -417,7 +462,7 @@ def build_overview(
                 entry := receivable_view(
                     row,
                     paid.get(text_value(row.values["contract_no"])),
-                    revisions.get(row.id),
+                    revisions.get(row.settlement_key),
                     today,
                     days,
                     writable,

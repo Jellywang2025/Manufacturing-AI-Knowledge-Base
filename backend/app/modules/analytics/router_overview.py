@@ -117,7 +117,9 @@ def apply_supplement(
         assert warehouse is not None
         if not contract.unambiguous:
             raise HTTPException(409, "存在同号合同，请先核对合同台账", headers=NO_STORE)
-        previous = next(iter(supplement_service.revisions_for(db, context, record_id)), None)
+        previous = next(
+            iter(supplement_service.revisions_for(db, context, contract.settlement_key)), None
+        )
         if previous is None:
             today = business_date()
             paid = payments(warehouse, [contract], today).get(
@@ -127,7 +129,13 @@ def apply_supplement(
             if current is None or current.status != "资料不足·待补依据":
                 raise HTTPException(409, "当前合同无需补录结算依据", headers=NO_STORE)
         supplement_service.save_revision(
-            db, context, request.app.state.storage_provider, record_id, form, files, previous
+            db,
+            context,
+            request.app.state.storage_provider,
+            contract.settlement_key,
+            form,
+            files,
+            previous,
         )
 
 
@@ -167,8 +175,8 @@ def supplement_history(
 ) -> list[SupplementView]:
     response.headers.update(NO_STORE)
     with source(request, db, context) as warehouse:
-        visible_record(db, warehouse, record_id)
-        return supplement_service.history(db, context, record_id)
+        contract = visible_record(db, warehouse, record_id)
+        return supplement_service.history(db, context, contract.settlement_key)
 
 
 @router.get("/receivables/{record_id}/supplement/attachments/{attachment_id}")
@@ -176,12 +184,12 @@ def supplement_attachment(
     record_id: str, attachment_id: Id, request: Request, db: Database, context: Read
 ) -> Response:
     with source(request, db, context) as warehouse:
-        visible_record(db, warehouse, record_id)
-        revisions = supplement_service.revisions_for(db, context, record_id)
+        contract = visible_record(db, warehouse, record_id)
+        revisions = supplement_service.revisions_for(db, context, contract.settlement_key)
         if not any(attachment_id in row.attachment_ids for row in revisions):
             raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
         attachment = supplement_service.attachment_rows(
-            db, context, record_id, {attachment_id}
+            db, context, contract.settlement_key, {attachment_id}
         ).get(attachment_id)
         if attachment is None:
             raise HTTPException(404, "补录附件不存在", headers=NO_STORE)

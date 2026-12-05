@@ -50,14 +50,14 @@ def read_uploads(uploads: Sequence[UploadFile], existing_count: int) -> list[Att
 
 
 def revisions_for(
-    db: Session, context: PermissionContext, record_id: str
+    db: Session, context: PermissionContext, record_key: str
 ) -> list[SettlementRevision]:
     return list(
         db.scalars(
             select(SettlementRevision)
             .where(
                 SettlementRevision.workspace_id == context.selected_workspace(),
-                SettlementRevision.record_id == record_id,
+                SettlementRevision.record_key == record_key,
             )
             .order_by(SettlementRevision.version.desc())
         )
@@ -65,7 +65,7 @@ def revisions_for(
 
 
 def attachment_rows(
-    db: Session, context: PermissionContext, record_id: str, ids: set[int]
+    db: Session, context: PermissionContext, record_key: str, ids: set[int]
 ) -> dict[int, SettlementAttachment]:
     if not ids:
         return {}
@@ -74,17 +74,17 @@ def attachment_rows(
         for row in db.scalars(
             select(SettlementAttachment).where(
                 SettlementAttachment.workspace_id == context.selected_workspace(),
-                SettlementAttachment.record_id == record_id,
+                SettlementAttachment.record_key == record_key,
                 SettlementAttachment.id.in_(ids),
             )
         )
     }
 
 
-def history(db: Session, context: PermissionContext, record_id: str) -> list[SupplementView]:
-    rows = revisions_for(db, context, record_id)
+def history(db: Session, context: PermissionContext, record_key: str) -> list[SupplementView]:
+    rows = revisions_for(db, context, record_key)
     attachments = attachment_rows(
-        db, context, record_id, {item for row in rows for item in row.attachment_ids}
+        db, context, record_key, {item for row in rows for item in row.attachment_ids}
     )
     return [
         SupplementView(
@@ -113,7 +113,7 @@ def save_revision(
     db: Session,
     context: PermissionContext,
     storage: StorageProvider,
-    record_id: str,
+    record_key: str,
     form: SupplementInput,
     files: list[AttachmentContent],
     previous: SettlementRevision | None,
@@ -122,8 +122,18 @@ def save_revision(
     actor = db.get(User, context.user_id) if context.user_id is not None else None
     if actor is None:
         raise HTTPException(403, "当前账号无权补录")
-    retained = list(dict.fromkeys(form.attachment_ids))
-    if set(retained) != set(attachment_rows(db, context, record_id, set(retained))):
+    version = previous.version if previous else 0
+    if form.base_version is not None and form.base_version != version:
+        raise HTTPException(409, "结算依据已更新，请关闭后重新打开补录")
+    existing_ids = previous.attachment_ids if previous else []
+    retained = list(
+        dict.fromkeys(
+            form.attachment_ids if "attachment_ids" in form.model_fields_set else existing_ids
+        )
+    )
+    if len(retained) + len(files) > MAX_ATTACHMENTS:
+        raise HTTPException(422, "每次最多保留 8 份附件")
+    if set(retained) != set(attachment_rows(db, context, record_key, set(retained))):
         raise HTTPException(422, "附件不属于当前结算记录")
     basis = {
         name: getattr(form, name)
@@ -139,7 +149,7 @@ def save_revision(
             storage.put(NAMESPACE, workspace, key, entry.content)
             attachment = SettlementAttachment(
                 workspace_id=workspace,
-                record_id=record_id,
+                record_key=record_key,
                 filename=entry.filename,
                 object_key=key,
             )
@@ -148,8 +158,8 @@ def save_revision(
             retained.append(attachment.id)
         saved = SettlementRevision(
             workspace_id=workspace,
-            record_id=record_id,
-            version=previous.version + 1 if previous else 1,
+            record_key=record_key,
+            version=version + 1,
             due_date=basis["due_date"],
             trigger_date=basis["trigger_date"],
             payment_node=basis["payment_node"],
