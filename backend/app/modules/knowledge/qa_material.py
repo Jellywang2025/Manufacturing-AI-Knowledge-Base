@@ -18,7 +18,14 @@ from app.infra.pgvector import Vector, quoted_schema, vector_schema
 from app.modules.knowledge.models import Access, Document, Space, SpaceMember
 from app.modules.knowledge.permissions import formal_document_condition, readable_document_ids
 from app.modules.knowledge.qa_models import Embedding
-from app.modules.knowledge.review_extraction import AMOUNT_FIELDS, NUMBER, normalized, quality_issue
+from app.modules.knowledge.review_extraction import (
+    AMOUNT_FIELDS,
+    NUMBER,
+    UPPER_DIGITS,
+    normalized,
+    quality_issue,
+    upper_yuan,
+)
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.review_types import RecognitionPage, SourceAnchor
@@ -51,11 +58,15 @@ AMOUNT_PREFIX = re.compile(
     r"^(?:暂(?:按|以|为|计|列|定)|折合|折算(?:后)?|即(?:为)?|"
     r"合计|计为|含税(?:为)?|不含税(?:为)?|按|约(?:为)?|为)\s*"
 )
-AMOUNT_ACTION = re.compile(r"^(?:计列|计取|计算|结算|支付|计入|为准|暂估|暂定|暂列|执行)")
+AMOUNT_ACTION = re.compile(
+    r"(?:计列|计取|计算|结算|支付|计入|为准|暂估|暂定|暂列|执行)(?:入账|处理|办理|待核)?"
+)
+MONEY_QUALIFIER = re.compile(r"\(\s*(?:含税|不含税|暂估)\s*\)")
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
 )
+UPPER_MONEY = re.compile(rf"(?P<upper>[{UPPER_DIGITS}拾佰仟万]+)元(?:整|正)?")
 AMOUNT_SCALE = {
     None: 0,
     "元": 0,
@@ -82,11 +93,12 @@ class ReviewedRegion(NamedTuple):
 
 def continues_amount(text: str) -> bool:
     value = AMOUNT_PREFIX.sub("", text, count=1).removeprefix("人民币").lstrip(" ￥¥")
-    token = NUMBER_TOKEN.match(value)
+    token = NUMBER_TOKEN.match(value) or UPPER_MONEY.match(value)
     if token is None:
         return False
-    remainder = value[token.end() :].strip()
-    return remainder in {"", "整", "正"} or bool(AMOUNT_ACTION.match(remainder))
+    remainder = MONEY_QUALIFIER.sub("", value[token.end() :]).strip()
+    # 动作后出现完整的另一个业务宾语时，仍保留该条款。
+    return remainder in {"", "整", "正"} or bool(AMOUNT_ACTION.fullmatch(remainder))
 
 
 @dataclass(frozen=True)
@@ -203,7 +215,8 @@ class ReviewExclusions:
 
     def repeats_reviewed_value(self, text: str) -> bool:
         # 仅匹配对应业务字段或无标签的数值单元。独立条款可使用相同的金额。
-        bare_value = NUMBER_TOKEN.fullmatch(text.removeprefix("人民币").lstrip(" ￥¥"))
+        unlabelled = text.removeprefix("人民币").lstrip(" ￥¥")
+        bare_value = NUMBER_TOKEN.fullmatch(unlabelled) or UPPER_MONEY.fullmatch(unlabelled)
         for field_name, values in self.values.items():
             if not bare_value and not self.refers_to_field(field_name, text):
                 continue
@@ -221,6 +234,10 @@ class ReviewExclusions:
                     and Decimal(f"{token['value'].replace(',', '')}e{scale}") in values
                 ):
                     return True
+            if field_name != "advance_rate" and any(
+                upper_yuan(token["upper"]) in values for token in UPPER_MONEY.finditer(text)
+            ):
+                return True
         return False
 
 
