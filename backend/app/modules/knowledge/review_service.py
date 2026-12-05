@@ -1142,6 +1142,13 @@ class WrappedDeadlineOrigin:
     goods: str
     date_parts: list[tuple[SourceLine, tuple[float, float]]]
 
+    def date_anchors(self) -> Iterator[SourceAnchor]:
+        for source, (left, right) in self.date_parts:
+            _, top, _, bottom = source.bbox
+            yield SourceAnchor(
+                page_no=self.page_no, text=source.text, bbox=(left, top, right, bottom)
+            )
+
 
 def wrapped_deadline_origin(fact: Fact) -> WrappedDeadlineOrigin | None:
     sources = [line for line in fact.evidence if not line.manual]
@@ -1183,30 +1190,38 @@ def wrapped_deadline_fact(
         ):
             continue
         # 同货同文也可能重复印在一页。用日期所在原框的重叠位置锁定这一处。
-        for source, (left, right) in original.date_parts:
-            _, top, _, bottom = source.bbox
-            anchor = SourceAnchor(
-                page_no=origin.page_no, text=source.text, bbox=(left, top, right, bottom)
-            )
+        for anchor in original.date_anchors():
             if any(covers_field_box(anchor, [line], *span) for line, span in origin.date_parts):
                 return fact, origin
     raise ValueError("无法核验交付义务与原日期框，请核对原件或保留待核对")
 
 
-def select_wrapped_deadline(
-    selection: SourceAnchor, origin: WrappedDeadlineOrigin, page: RecognitionPage
+def verify_wrapped_deadline_selection(
+    field: str,
+    origin: WrappedDeadlineOrigin,
+    page: RecognitionPage,
+    selection: SourceAnchor | None,
 ) -> None:
-    if selection.page_no != origin.page_no or not any(
-        covers_field_box(selection, [line], *span) for line, span in origin.date_parts
-    ):
-        raise ValueError("请选择该交付义务的日期原框")
-    # 日期本身可能拆成两行。只允许框内其他可识别日期属于本条款的日期位置。
-    for left, top, right, bottom in selected_date_cells(selection, page).values():
-        anchor = SourceAnchor(
-            page_no=page.page_no, text=selection.text, bbox=(left, top, right, bottom)
-        )
-        if not any(covers_field_box(anchor, [line], *span) for line, span in origin.date_parts):
-            raise ValueError("所选区域包含其他日期，请重新框选对应日期")
+    anchors = list(origin.date_anchors())
+    if selection is not None:
+        if selection.page_no != origin.page_no or not any(
+            covers_field_box(selection, [line], *span) for line, span in origin.date_parts
+        ):
+            raise ValueError("请选择该交付义务的日期原框")
+        # 日期本身可能拆成两行。只允许框内可识别日期属于本条款的日期位置。
+        for left, top, right, bottom in selected_date_cells(selection, page).values():
+            anchor = SourceAnchor(
+                page_no=page.page_no, text=selection.text, bbox=(left, top, right, bottom)
+            )
+            if not any(covers_field_box(anchor, [line], *span) for line, span in origin.date_parts):
+                raise ValueError("所选区域包含其他日期，请重新框选对应日期")
+        anchors.append(selection)
+    # 小框可能只圈住日期的一部分，确认也可能没有人工框。仍检查整个日期原格的状态。
+    for anchor in anchors:
+        if has_delivery_condition(field, anchor, page):
+            raise ValueError("所选日期仍有前提，请核对完整条款")
+        if has_date_status(field, anchor, page):
+            raise ValueError("所选日期仍待核实或已作废，请核对原件")
 
 
 def review_wrapped_deadline(
@@ -1222,8 +1237,9 @@ def review_wrapped_deadline(
     }
     original, recognized = wrapped_deadline_fact(origin, original_pages)
     selection = decision.source
-    if selection is not None:
-        select_wrapped_deadline(selection, recognized, original_pages[origin.page_no])
+    verify_wrapped_deadline_selection(
+        current.field, recognized, original_pages[origin.page_no], selection
+    )
     verified = original
     if original.value != updated.value or current.value != updated.value:
         if decision.action != "CORRECT" or selection is None:
@@ -1236,7 +1252,7 @@ def review_wrapped_deadline(
         verified, verified_origin = wrapped_deadline_fact(
             recognized, {**original_pages, origin.page_no: checked}
         )
-        select_wrapped_deadline(selection, verified_origin, checked)
+        verify_wrapped_deadline_selection(current.field, verified_origin, checked, selection)
         if verified.value != updated.value:
             raise ValueError("补读日期与核准值不一致，请核对原件")
     if decision.action != "CORRECT" or selection is None:

@@ -274,6 +274,73 @@ def test_ac07_wrapped_deadline_rejects_unrelated_boxes_and_preserves_the_batch(
 
 
 @pytest.mark.parametrize(
+    "phase, marker",
+    [
+        ("confirm", "作废"),
+        ("correction", "待确认"),
+        ("reread", "作废"),
+    ],
+)
+def test_ac07_wrapped_deadline_respects_the_original_date_status(
+    request: pytest.FixtureRequest, phase: str, marker: str
+) -> None:
+    initial: ReviewCase = request.getfixturevalue("review_case")
+    status = SourceLine(
+        page_no=2,
+        text=f"交付截止日期：{marker}",
+        bbox=(0.432, 0.118, 0.62, 0.136),
+        confidence=0.999,
+    )
+    clause = source_lines(DEADLINE, RATE, LOCATION, REQUIREMENT)
+    amount = source_lines("预付款比例：20%", top=0.6)
+    if phase == "reread":
+        misread = clause[0].model_copy(update={"text": DEADLINE.replace("7日前", "9日前")})
+        initial_lines = [misread, *clause[1:], *amount]
+    else:
+        initial_lines = [*clause, status, *amount]
+    case, provider = wrapped_review_case(initial, initial_lines)
+    before = formal(case)
+    items = review_items(case)
+    item = items["completion_deadline"]
+    logs = case.get("calibration-logs")
+    assert item["status"] == "READY"
+    correction = {"item_id": item["id"], "revision": item["revision"], "action": "CONFIRM"}
+    if phase != "confirm":
+        correction.update(
+            action="CORRECT",
+            value="2041-12-07",
+            source={"page_no": 2, "bbox": [0.24, 0.118, 0.43, 0.14], "text": "2041年12月7日"},
+        )
+    provider.lines = [*clause, status, *amount]
+    provider.calls.clear()
+
+    response = decide(
+        case,
+        [
+            {"item_id": items["advance_rate"]["id"], "action": "CORRECT", "value": "0.30"},
+            correction,
+        ],
+    )
+
+    assert_status(response, 422)
+    assert "待核实或已作废" in response.json()["detail"]
+    assert provider.calls == ([(2, "LOCAL_CPU")] if phase == "reread" else [])
+    assert formal(case) == before
+    assert review_items(case) == items
+    assert case.get("calibration-logs") == logs
+    if phase == "confirm":
+        assert_status(
+            decide(
+                case,
+                [{"item_id": item["id"], "revision": item["revision"], "action": "KEEP_PENDING"}],
+            ),
+            204,
+        )
+        assert review_items(case)["completion_deadline"]["status"] == "PENDING"
+        assert "completion_deadline" not in formal(case)
+
+
+@pytest.mark.parametrize(
     "original_goods,other_goods",
     [("过滤装置", "抽气装置"), ("AB 12过滤装置", "A B12过滤装置")],
     ids=["different-goods", "different-model-segments"],
