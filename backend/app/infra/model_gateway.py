@@ -140,8 +140,17 @@ class ModelGateway:
                     finally:
                         permission.close()
 
+                def before_response(event: str, _details: dict[str, Any]) -> None:
+                    # HTTPCore 在对端提前拒写时仍可能读响应，此时正文迭代未正常结束。
+                    if event == "http11.receive_response_headers.started":
+                        permission.close()
+
                 with client.stream(
-                    "POST", config.base_url.rstrip("/") + path, headers=headers, content=send_body()
+                    "POST",
+                    config.base_url.rstrip("/") + path,
+                    headers=headers,
+                    content=send_body(),
+                    extensions={"trace": before_response},
                 ) as response:
                     response.raise_for_status()
                     data = bytearray()

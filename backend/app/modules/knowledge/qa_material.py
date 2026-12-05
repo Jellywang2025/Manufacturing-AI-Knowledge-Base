@@ -28,8 +28,25 @@ from app.modules.system.models import Role, User, Workspace
 CHUNK_CHARS = 1200
 RESULT_LIMIT = 8
 MODEL_BATCH = 16
-CONTRACT_AMOUNT = re.compile(r"合同(?:.{0,12})(?:金额|总价|总额|价款|汇总)|预付|人民币|价税合计")
-NUMBER_TOKEN = re.compile(rf"(?<![0-9A-Za-z]){NUMBER}(?![0-9A-Za-z])")
+FINANCIAL_FIELDS = {
+    "contract_total": re.compile(r"合同.{0,12}(?:金额|总价|总额|价款|汇总)|价税合计"),
+    "advance_payment": re.compile(r"预付(?:款|金额)|首付款|首笔(?:打款|支付|货款)"),
+    "advance_rate": re.compile(r"预付(?:款)?(?:比例|比率)|首付(?:款)?(?:比例|比率)"),
+}
+NUMBER_TOKEN = re.compile(
+    rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
+    r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
+)
+AMOUNT_SCALE = {
+    None: 0,
+    "元": 0,
+    "百元": 2,
+    "千元": 3,
+    "万": 4,
+    "万元": 4,
+    "十万元": 5,
+    "百万元": 6,
+}
 
 
 class Source(NamedTuple):
@@ -59,17 +76,17 @@ class ReviewExclusions:
     anchors: dict[int, list[SourceAnchor]] = field(default_factory=lambda: defaultdict(list))
     phrases: set[str] = field(default_factory=set)
     short_phrases: set[str] = field(default_factory=set)
-    amounts: set[Decimal] = field(default_factory=set)
+    values: dict[str, set[Decimal]] = field(default_factory=lambda: defaultdict(set))
 
     def add(self, fact_field: str, record: dict[str, Any]) -> None:
         monetary = fact_field in AMOUNT_FIELDS or fact_field.endswith(
             ("_unit_price", "_subtotal", "_amount")
         )
-        if monetary and fact_field != "advance_rate":
+        if monetary:
             for key in ("value", "printed_value"):
                 text = str(record.get(key, ""))
                 if re.fullmatch(NUMBER, text):
-                    self.amounts.add(Decimal(text.replace(",", "")))
+                    self.values[fact_field].add(Decimal(text.replace(",", "")))
         for key in ("evidence", "context", "calculation_source"):
             for source in record.get(key, ()):
                 anchor = SourceAnchor.model_validate(source)
@@ -79,11 +96,8 @@ class ReviewExclusions:
 
     def excludes(self, line: SourceAnchor) -> bool:
         text = normalized(line.text)
-        # 同一金额可能在另一页采用无单位、千分位或小数尾零写法。
-        if self.amounts and (CONTRACT_AMOUNT.search(text) or re.fullmatch(NUMBER, text)):
-            for token in NUMBER_TOKEN.finditer(text):
-                if Decimal(token.group().replace(",", "")) in self.amounts:
-                    return True
+        if self.values and self.repeats_reviewed_value(text):
+            return True
         compact = "".join(text.split())
         if compact in self.short_phrases or any(phrase in compact for phrase in self.phrases):
             return True
@@ -93,6 +107,26 @@ class ReviewExclusions:
             for anchor in self.anchors.get(line.page_no, ())
             for left, top, right, bottom in (anchor.bbox,)
         )
+
+    def repeats_reviewed_value(self, text: str) -> bool:
+        # 仅匹配对应业务字段或无标签的数值单元。独立条款可使用相同的金额。
+        bare_value = NUMBER_TOKEN.fullmatch(text.removeprefix("人民币").lstrip(" ￥¥"))
+        for field_name, values in self.values.items():
+            label = FINANCIAL_FIELDS.get(field_name)
+            if not bare_value and (label is None or not label.search(text)):
+                continue
+            for token in NUMBER_TOKEN.finditer(text):
+                unit = token["unit"]
+                if field_name == "advance_rate":
+                    scale = -2 if unit == "%" else 0 if unit is None else None
+                else:
+                    scale = AMOUNT_SCALE.get(unit)
+                if (
+                    scale is not None
+                    and Decimal(f"{token['value'].replace(',', '')}e{scale}") in values
+                ):
+                    return True
+        return False
 
 
 def recognized_material(

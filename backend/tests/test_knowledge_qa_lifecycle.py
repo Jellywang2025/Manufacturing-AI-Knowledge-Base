@@ -161,7 +161,9 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     case = qa_review_case
     original_provider = case.recognition.recognize_page
     paraphrase = "合同汇总：人民币 780,000.00"
+    wan = "合同汇总折合 78万元"
     notice = "门禁卡押金为50元，交回时退还"
+    unrelated = "运输保费另付人民币780000元"
     tail = "长行末尾另有交接注意事项"
 
     def reads_duplicate_amount(original: bytes, page_no: int, *, engine: str):
@@ -170,7 +172,9 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
             recognized_lines.extend(
                 [
                     line(paraphrase, 48, 699),
+                    line(wan, 48, 662),
                     line(notice, 48, 732),
+                    line(unrelated, 48, 585),
                     line("交接说明" + "文" * 1200 + tail, 48, 768),
                 ]
             )
@@ -191,8 +195,10 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
     assert_status(decide(case, correction(review_items(case))), 204)
     ask(case.client, case.reader.auth, case.space_id, "合同总金额是多少？")
     assert "180000" in model_traffic.prompts[-1]
-    assert "780000" not in model_traffic.prompts[-1]
+    assert "合同总金额 780000" not in model_traffic.prompts[-1]
     assert paraphrase not in model_traffic.prompts[-1]
+    assert wan not in model_traffic.prompts[-1]
+    assert unrelated in model_traffic.prompts[-1]
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(
