@@ -221,7 +221,7 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     original_provider = case.recognition.recognize_page
     pending = "合同总价：5000元"
     continuation = "暂按人民币5000元计列"
-    other = "运输保费另付人民币5000元"
+    other = "人民币5000元为另付运输保费"
     delivery = "2027年1月18日交货"
 
     def reads_a_combined_source(original: bytes, page_no: int, *, engine: str):

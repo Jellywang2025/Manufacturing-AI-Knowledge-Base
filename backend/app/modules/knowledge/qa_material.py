@@ -51,7 +51,7 @@ AMOUNT_PREFIX = re.compile(
     r"^(?:暂(?:按|以|为|计|列|定)|折合|折算(?:后)?|即(?:为)?|"
     r"合计|计为|含税(?:为)?|不含税(?:为)?|按|约(?:为)?|为)\s*"
 )
-AMOUNT_ACTION = re.compile(r"^(?:计列|计取|计算|结算|支付|计入)")
+AMOUNT_ACTION = re.compile(r"^(?:计列|计取|计算|结算|支付|计入|为准|暂估|暂定|暂列|执行)")
 NUMBER_TOKEN = re.compile(
     rf"(?<![0-9A-Za-z])(?P<value>{NUMBER})\s*"
     r"(?P<unit>百万元|十万元|万元|千元|百元|元|万|%)?(?![0-9A-Za-z])"
@@ -86,7 +86,7 @@ def continues_amount(text: str) -> bool:
     if token is None:
         return False
     remainder = value[token.end() :].strip()
-    return bool(token["unit"] or not remainder or AMOUNT_ACTION.match(remainder))
+    return remainder in {"", "整", "正"} or bool(AMOUNT_ACTION.match(remainder))
 
 
 @dataclass(frozen=True)
