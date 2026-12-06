@@ -7,7 +7,6 @@ import type { EvidenceReference } from '../../knowledge/review/api';
 import { OriginalPage } from '../../knowledge/review/OriginalPage';
 import Chart from './Charts';
 import { displayTime, type DocumentEvidence, type Evidence, type Snapshot } from './api';
-import './analysis.css';
 
 const metrics: Record<string, [string, string]> = {
   unshipped_quantity: ['待发量', '件'],

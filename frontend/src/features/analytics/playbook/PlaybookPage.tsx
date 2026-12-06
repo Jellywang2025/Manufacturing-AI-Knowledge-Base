@@ -3,6 +3,7 @@ import { Button, Feedback, Field, Modal } from '../../../components/ui';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { scenes, todayInChina, type AnalysisRun, type Scene } from './api';
+import './analysis.css';
 
 const AnalysisResultView = lazy(() => import('./AnalysisResultView'));
 

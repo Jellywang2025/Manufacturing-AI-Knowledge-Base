@@ -5,6 +5,7 @@ import { useMutation, useResource } from '../../../lib/use-resource';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { displayTime, scenes } from '../playbook/api';
 import { reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
+import '../playbook/analysis.css';
 
 const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
 
