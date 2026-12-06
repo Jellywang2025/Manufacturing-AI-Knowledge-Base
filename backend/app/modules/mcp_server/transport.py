@@ -2,11 +2,11 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from functools import partial
 from importlib import import_module
 from json import dumps
@@ -65,6 +65,7 @@ UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
 type ToolInterruption = Literal["cancelled", "aborted"]
+type ToolResult = Callable[[Session], dict[str, Any]]
 
 
 def tool_operation(name: object) -> str:
@@ -140,6 +141,7 @@ class ToolCallAudit:
     denied: bool = False
     handed_off: bool = False
     cancelled: Event = field(default_factory=Event)
+    prepare_result: ToolResult | None = field(default=None, repr=False)
 
     def require_running(self) -> None:
         if self.cancelled.is_set():
@@ -181,10 +183,11 @@ class EnterpriseRequest:
         )
         return db.scalar(query.with_for_update(read=True) if lock else query)
 
-    def require_active_token(self, db: Session) -> None:
+    def require_active_token(self, db: Session) -> McpToken:
         token = self.token(db, lock=True)
         if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+        return token
 
     def require_active_tool(self, db: Session, call: ToolCallAudit) -> None:
         call.require_running()
@@ -217,7 +220,9 @@ class EnterpriseRequest:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
-    def audit_interruption(self, db: Session, call: ToolCallAudit, outcome: ToolInterruption) -> None:
+    def update_tool_audit(
+        self, db: Session, call: ToolCallAudit, outcome: ToolInterruption | Literal["denied"]
+    ) -> None:
         entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
         if entry is None:
             db.add(self.audit_entry(self.token(db), call.operation, outcome))
@@ -231,9 +236,21 @@ class EnterpriseRequest:
         try:
             with anyio.CancelScope(shield=True):
                 async with db_session(self.request) as db:
-                    await run_in_threadpool(self.audit_interruption, db, call, outcome)
+                    await run_in_threadpool(self.update_tool_audit, db, call, outcome)
         except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
             logger.warning("企业 MCP 中断审计写入失败 kind=%s", type(error).__name__)
+
+    def prepare_delivery(
+        self, db: Session, call: ToolCallAudit
+    ) -> tuple[dict[str, Any], datetime, int]:
+        call.require_running()
+        assert call.prepare_result is not None
+        payload = call.prepare_result(db)
+        token = self.require_active_token(db)
+        entry = self.audit_entry(token, call.operation, "allowed")
+        db.add(entry)
+        db.flush()
+        return payload, as_utc(token.expires_at), entry.id
 
     def authorize_protocol(
         self, db: Session, operation: str, *, check_origin: bool = False
@@ -248,15 +265,16 @@ class EnterpriseRequest:
                 raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         return context
 
-    def operate(self, db: Session, name: str, operation: ToolCallAudit) -> dict[str, Any] | None:
-        permission = tools.TOOL_ACCESS[name][0]
-        context = self.locked_context(db, self.context(db, permission), permission)
+    def operate(
+        self, db: Session, *, name: str, permission: str, expected: PermissionContext
+    ) -> dict[str, Any]:
+        context = self.locked_context(db, expected, permission)
         with evaluated_source(self.request, db, context, write=True) as (gate, facts, today):
             require_published(gate)
             assert facts is not None
             result, orders = tools.operating_data(db, context, facts, today, name)
-            return self.release_result(
-                db, operation, result, visible_warnings(gate, context, orders)
+            return tools.response_with_warnings(
+                name, result, visible_warnings(gate, context, orders)
             )
 
     def snapshot(self, db: Session, permission: str) -> ApprovedScope:
@@ -300,20 +318,6 @@ class EnterpriseRequest:
                 raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
             assert facts is not None
             yield facts
-
-    def release_result(
-        self,
-        db: Session,
-        operation: ToolCallAudit,
-        result: dict[str, Any],
-        warnings: list[Warning],
-    ) -> dict[str, Any] | None:
-        payload = tools.response_with_warnings(
-            operation.operation.removeprefix("call."), result, warnings
-        )
-        if self.audit(db, operation, True):
-            return payload
-        return None
 
     def analyze(
         self, scope: ApprovedScope, permission: str, form: AnalysisInput, call: ToolCallAudit
@@ -399,33 +403,33 @@ class EnterpriseRequest:
     def release_analysis(
         self,
         db: Session,
-        operation: ToolCallAudit,
+        *,
         permission: str,
         scope: ApprovedScope,
         business_day: date,
         analysis: tuple[dict[str, Any], dict[int, str | None]],
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         result, records = analysis
         with self.confirmed_source(db, permission, scope) as facts:
             self.recheck_analysis(db, facts, business_day, result, records)
-            return self.release_result(db, operation, result, scope.warnings)
+            return tools.response_with_warnings("analyze_otc", result, scope.warnings)
 
     def release_documents(
         self,
         db: Session,
-        operation: ToolCallAudit,
+        *,
         permission: str,
         scope: ApprovedScope,
         service: tools.DocumentSearch,
         ranked: tools.RankedDocuments,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         with self.confirmed_source(db, permission, scope):
             result = service.confirm(db, scope.context, ranked)
-            return self.release_result(db, operation, result, scope.warnings)
+            return tools.response_with_warnings("search_documents", result, scope.warnings)
 
     async def call(
         self, tool: str, arguments: dict[str, Any], operation: ToolCallAudit
-    ) -> dict[str, Any] | None:
+    ) -> ToolResult:
         async with db_session(self.request) as db:
             if tool not in tools.TOOL_ACCESS:
                 await run_in_threadpool(self.context, db)
@@ -433,7 +437,8 @@ class EnterpriseRequest:
             permission, schema = tools.TOOL_ACCESS[tool]
             form = schema.model_validate(arguments)
             if type(form) is tools.ToolInput:
-                return await run_in_threadpool(self.operate, db, tool, operation)
+                expected = await run_in_threadpool(self.context, db, permission)
+                return partial(self.operate, name=tool, permission=permission, expected=expected)
             scope = await run_in_threadpool(self.snapshot, db, permission)
 
         if isinstance(form, SearchInput):
@@ -445,32 +450,26 @@ class EnterpriseRequest:
                 partial(self.require_active_tool, call=operation),
             )
             ranked = await service.run()
-            async with db_session(self.request) as db:
-                return await run_in_threadpool(
-                    self.release_documents,
-                    db,
-                    operation,
-                    permission,
-                    scope,
-                    service,
-                    ranked,
-                )
+            return partial(
+                self.release_documents,
+                permission=permission,
+                scope=scope,
+                service=service,
+                ranked=ranked,
+            )
 
         assert isinstance(form, AnalysisInput)
         if form.scene == "receivables" and not scope.context.allows(tools.RECEIVABLE_METRICS):
             raise HTTPException(403, FORBIDDEN)
         # 分析线程自持只读会话，取消后不等候模型回包，也不会进入业务结果放行。
         analysis = await asyncio.to_thread(self.analyze, scope, permission, form, operation)
-        async with db_session(self.request) as db:
-            return await run_in_threadpool(
-                self.release_analysis,
-                db,
-                operation,
-                permission,
-                scope,
-                form.business_date,
-                analysis,
-            )
+        return partial(
+            self.release_analysis,
+            permission=permission,
+            scope=scope,
+            business_day=form.business_date,
+            analysis=analysis,
+        )
 
 
 def failure(message: str) -> types.ServerResult:
@@ -480,6 +479,33 @@ def failure(message: str) -> types.ServerResult:
             isError=True,
         )
     )
+
+
+TOOL_FAILURE = "暂时无法完成调用，请稍后重试"
+
+
+def tool_denial(error: HTTPException) -> types.ServerResult:
+    if error.status_code in {401, 403, 404}:
+        return failure(protocol_error(error).message)
+    return failure("业务依据或配置已变化，请稍后重试")
+
+
+def tool_success(payload: dict[str, Any]) -> types.ServerResult:
+    return types.ServerResult(
+        types.CallToolResult(
+            content=[types.TextContent(type="text", text=dumps(payload, ensure_ascii=False))],
+            structuredContent=payload,
+        )
+    )
+
+
+def tool_response(original: types.JSONRPCResponse, result: types.ServerResult) -> SessionMessage:
+    response = types.JSONRPCResponse(
+        jsonrpc="2.0",
+        id=original.id,
+        result=result.model_dump(mode="json", by_alias=True, exclude_none=True),
+    )
+    return SessionMessage(types.JSONRPCMessage(response))
 
 
 def protocol_error(error: HTTPException) -> types.ErrorData:
@@ -567,12 +593,20 @@ class EnterpriseServer(Server[dict[str, Any], Request]):
                 self.tool_calls.pop(message.request_id, None)
 
 
+@dataclass
+class AcceptedResponse:
+    message: SessionMessage
+    audited: anyio.Event = field(default_factory=anyio.Event)
+
+
 class ProtocolOutbox(ObjectSendStream[SessionMessage]):
     def __init__(self, server: EnterpriseServer, tasks: TaskGroup) -> None:
         self.server = server
         self.tasks = tasks
         self.slot = anyio.Semaphore(1)
-        self.send_stream, self.receive_stream = anyio.create_memory_object_stream[SessionMessage](1)
+        self.send_stream, self.receive_stream = anyio.create_memory_object_stream[
+            SessionMessage | AcceptedResponse
+        ](1)
 
     async def send(self, item: SessionMessage) -> None:
         message = item.message.root
@@ -597,8 +631,16 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
     async def enqueue(
         self, item: SessionMessage, active: tuple[ToolResponder, ToolCallAudit] | None
     ) -> None:
-        await self.slot.acquire()
         message = item.message.root
+        if (
+            isinstance(message, types.JSONRPCResponse)
+            and active is not None
+            and active[1].prepare_result is not None
+        ):
+            await self.enqueue_result(message, *active)
+            return
+
+        await self.slot.acquire()
         if isinstance(message, types.JSONRPCResponse) and active is not None and active[0].cancelled:
             # 容量释放可能先于取消异常唤醒发送任务。终态已经选为取消，撤下正常响应。
             self.slot.release()
@@ -612,12 +654,86 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
         if active is not None and not active[0].cancelled:
             active[1].handed_off = True
 
+    async def enqueue_result(
+        self, response: types.JSONRPCResponse, responder: ToolResponder, call: ToolCallAudit
+    ) -> None:
+        action, _ = self.server.active_call.get()
+        # 只有拿到容量才开启最终权限事务，排队期间不持有令牌、权限或工作空间锁。
+        await self.slot.acquire()
+        accepted = False
+        try:
+            if responder.cancelled:
+                return
+            async with db_session(action.request) as db:
+                try:
+                    payload, expires_at, entry_id = await run_in_threadpool(
+                        action.prepare_delivery, db, call
+                    )
+                    outbound = tool_response(response, tool_success(payload))
+                    pending = AcceptedResponse(tool_response(response, failure(TOOL_FAILURE)))
+                    if expires_at <= utc_now():
+                        raise HTTPException(401, UNAUTHORIZED)
+                except HTTPException as error:
+                    refusal = tool_denial(error)
+                except Exception as error:  # noqa: BLE001 - 出口不回显业务资料或内部异常。
+                    logger.warning("企业 MCP 出口复核失败 kind=%s", type(error).__name__)
+                    refusal = failure(TOOL_FAILURE)
+                else:
+                    if responder.cancelled:
+                        return
+                    # 仍持有当前授权的事务锁。标记交接后也须等成功审计提交才转发正文。
+                    self.send_stream.send_nowait(pending)
+                    call.handed_off = accepted = True
+                    call.entry_id = entry_id
+                    with anyio.CancelScope(shield=True):
+                        await self.commit_result(db, action, call, pending, outbound)
+                    return
+
+                await run_in_threadpool(db.rollback)
+                if responder.cancelled:
+                    return
+                try:
+                    await run_in_threadpool(action.audit, db, call, False)
+                except Exception as audit_error:  # noqa: BLE001 - 数据库故障不回显内部异常。
+                    logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(audit_error).__name__)
+                if not responder.cancelled:
+                    self.send_stream.send_nowait(tool_response(response, refusal))
+                    call.handed_off = accepted = True
+        finally:
+            if not accepted:
+                self.slot.release()
+
+    async def commit_result(
+        self,
+        db: Session,
+        action: EnterpriseRequest,
+        call: ToolCallAudit,
+        pending: AcceptedResponse,
+        outbound: SessionMessage,
+    ) -> None:
+        try:
+            await run_in_threadpool(db.commit)
+        except Exception as error:  # noqa: BLE001 - 审计未确认时撤下业务正文。
+            logger.warning("企业 MCP 出口审计提交失败 kind=%s", type(error).__name__)
+            try:
+                await run_in_threadpool(db.rollback)
+                await run_in_threadpool(action.update_tool_audit, db, call, "denied")
+            except Exception as audit_error:  # noqa: BLE001 - 数据库故障仍只交付受控错误。
+                logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(audit_error).__name__)
+        else:
+            pending.message = outbound
+        finally:
+            pending.audited.set()
+
     async def aclose(self) -> None:
         await self.send_stream.aclose()
 
     async def forward(self, writer: MemoryObjectSendStream[SessionMessage]) -> None:
         async with self.receive_stream:
             async for item in self.receive_stream:
+                if isinstance(item, AcceptedResponse):
+                    await item.audited.wait()
+                    item = item.message
                 await writer.send(item)
                 self.slot.release()
 
@@ -640,14 +756,12 @@ def make_server(local_request: EnterpriseRequest | None = None) -> EnterpriseSer
         action: EnterpriseRequest, request: types.CallToolRequest, operation: ToolCallAudit
     ) -> types.ServerResult:
         try:
-            result = await action.call(
+            operation.prepare_result = await action.call(
                 request.params.name, request.params.arguments or {}, operation
             )
         except HTTPException as error:
             await action.record(operation, False)
-            if error.status_code in {401, 403, 404}:
-                return failure(protocol_error(error).message)
-            return failure("业务依据或配置已变化，请稍后重试")
+            return tool_denial(error)
         except ValidationError:
             await action.record(operation, False)
             return failure("调用参数格式不正确")
@@ -657,15 +771,8 @@ def make_server(local_request: EnterpriseRequest | None = None) -> EnterpriseSer
         except Exception as error:  # noqa: BLE001 - 协议返回和日志均不得暴露业务载荷
             logger.warning("企业 MCP 调用失败 kind=%s", type(error).__name__)
             await action.record(operation, False)
-            return failure("暂时无法完成调用，请稍后重试")
-        if result is None:
-            return failure(UNAUTHORIZED)
-        return types.ServerResult(
-            types.CallToolResult(
-                content=[types.TextContent(type="text", text=dumps(result, ensure_ascii=False))],
-                structuredContent=result,
-            )
-        )
+        # 成功载荷只由已经取得出口容量的最终权限事务填充。
+        return failure(TOOL_FAILURE)
 
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
         action, call = server.active_call.get()
