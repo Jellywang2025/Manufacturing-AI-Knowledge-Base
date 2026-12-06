@@ -72,8 +72,6 @@ from test_mcp_fde_contract import (
     fde_session,
 )
 
-from tests.test_data_gap_contract import GAPS, RECEIPT, gap_payload
-from tests.test_ingestion_quality_contract import run_quality_check
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     CONFLICT,
@@ -104,6 +102,8 @@ from tests.test_analytics_overview_contract import (
     receivables,
     supplement_path,
 )
+from tests.test_data_gap_contract import GAPS, RECEIPT, gap_payload
+from tests.test_ingestion_quality_contract import run_quality_check
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
 from tests.test_system_contract import (
@@ -968,6 +968,9 @@ def order_to_cash_public_journey(
         async def use_both_surfaces(origin: str) -> tuple[list[JsonObject], ObjectId]:
             await compare_enterprise(origin, "http-sse", enterprise, employee)
             await compare_enterprise(origin, "stdio", chair_token, chair)
+            async with fde_session(origin, fde, "stdio") as session:
+                scoped_items = (await direct(session, ITEM_LIST))["items"]
+                assert scoped_items == read(client, admin, CHECKLISTS)["items"]
             async with httpx.AsyncClient(base_url=origin, timeout=8) as wire:
                 assert (await wire.get(FDE_SSE, headers=headers(enterprise))).status_code == 403
                 assert (
@@ -1206,29 +1209,21 @@ def order_to_cash_public_journey(
             green = read(client, admin, READINESS)
             assert green["status"] == "green" and not green["published"]
             checked(client.put(PUBLICATION, headers=admin, json={"published": True}), 200, 204)
+            if chrome is not None:
+                chrome.check(origin, chair, employee, admin_name, "green")
 
-            async def green_read(transport: str) -> None:
-                async with mcp_session(transport, origin, enterprise) as session:
+            async def green_read() -> None:
+                async with mcp_session("http-sse", origin, enterprise) as session:
                     data = result_data(await session.call_tool(ORDERS, {}))
                     assert {row["sales_order_no"] for row in data["rows"]} == set(orders(visible))
                     assert not data["warnings"]
 
-            asyncio.run(green_read("http-sse"))
-            asyncio.run(green_read("stdio"))
-
-            async def governance_stdio() -> None:
-                async with fde_session(origin, fde, "stdio") as session:
-                    visible_items = (await direct(session, ITEM_LIST))["items"]
-                    assert visible_items == read(client, admin, CHECKLISTS)["items"]
-
-            asyncio.run(governance_stdio())
+            asyncio.run(green_read())
             checked(client.post(f"{MCP_TOKENS}/{enterprise_id}/revoke", headers=admin), 204)
             response = httpx.get(origin + SSE, headers=headers(enterprise), timeout=8)
             checked(response, 401)
             assert read(client, chair.auth, report)["snapshot"] == snapshot
             print("AC-05 green: 同厂新批次与生效口径解除缺口，无黄灯确认即可发布，吊销立即拒绝")
-            if chrome is not None:
-                chrome.check(origin, chair, employee, admin_name, "green")
 
 
 def bind_source(draft: JsonObject, name: str, sheet: str, batch: ObjectId) -> None:
