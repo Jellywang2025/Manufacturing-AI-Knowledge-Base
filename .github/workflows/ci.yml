@@ -24,6 +24,11 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run pyright
+      - name: Prepare Chinese PDF font support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+          PYTHONPATH="$PWD" uv run python -B ../deploy/tests/check_pdf_cjk.py
       - run: uv run pytest
       - name: Check backup and restore script syntax
         working-directory: .
