@@ -112,7 +112,7 @@ def framework_metric(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     traces = import_module("app.modules.analytics.playbook_traces")
     calculation = import_module("app.modules.analytics.playbook_framework")
-    warehouse = traces.FulfillmentWarehouse(facts.warehouse, facts.context, facts.mapping)
+    warehouse = traces.FulfillmentWarehouse(facts.warehouse, facts.context, facts.mapping, today)
     with localcontext(prec=90):
         execution, evidence = calculation.framework_execution(
             warehouse,
