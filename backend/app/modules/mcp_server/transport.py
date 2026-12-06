@@ -4,6 +4,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
@@ -22,11 +23,13 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
+from mcp.server.session import ServerSession
 from mcp.server.sse import SseServerTransport
 from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
+from mcp.shared.session import RequestResponder
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -218,6 +221,15 @@ class EnterpriseRequest:
             # 在线程提交结果期间到达的取消沿用原调用的审计行和身份。
             entry.action = f"mcp.{call.operation}.cancelled"
         db.commit()
+
+    async def record_cancellation(self, call: ToolCallAudit) -> None:
+        call.cancelled.set()
+        try:
+            with anyio.CancelScope(shield=True):
+                async with db_session(self.request) as db:
+                    await run_in_threadpool(self.audit_cancellation, db, call)
+        except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
+            logger.warning("企业 MCP 取消审计写入失败 kind=%s", type(error).__name__)
 
     def authorize_protocol(
         self, db: Session, operation: str, *, check_origin: bool = False
@@ -483,15 +495,56 @@ async def protocol_access(action: EnterpriseRequest, operation: str) -> Permissi
         raise McpError(protocol_error(error)) from error
 
 
+class EnterpriseServer(Server[dict[str, Any], Request]):
+    def __init__(self, local_request: EnterpriseRequest | None) -> None:
+        super().__init__("制造业 AI 知识中心 · 企业消费")
+        self.local_request = local_request
+        self.active_call: ContextVar[tuple[EnterpriseRequest, ToolCallAudit]] = ContextVar(
+            "enterprise_mcp_tool_call"
+        )
+
+    async def action_for(self, request: object) -> EnterpriseRequest:
+        if self.local_request is not None:
+            return self.local_request
+        assert isinstance(request, Request)
+        return EnterpriseRequest(request, await bearer(request))
+
+    async def _handle_request(
+        self,
+        message: RequestResponder[types.ClientRequest, types.ServerResult],
+        req: types.ClientRequestType,
+        session: ServerSession,
+        lifespan_context: dict[str, Any],
+        raise_exceptions: bool,
+    ) -> None:
+        if not isinstance(req, types.CallToolRequest):
+            await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
+            return
+
+        # MCP SDK 1.30 在线程结果返回后仍可能取消正在等待传输层接收的响应。
+        # 只扩展这段请求生命周期，响应、错误和取消消息均由 SDK 自己发送。
+        metadata = message.message_metadata
+        request = metadata.request_context if isinstance(metadata, ServerMessageMetadata) else None
+        action = await self.action_for(request)
+        call = ToolCallAudit(tool_operation(req.params.name))
+        binding = self.active_call.set((action, call))
+        try:
+            await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
+        except anyio.get_cancelled_exc_class():
+            call.cancelled.set()
+            raise
+        finally:
+            self.active_call.reset(binding)
+            # SDK 已发送取消错误时会在处理方法内吸收取消，用 responder 识别同一终态。
+            if message.cancelled or call.cancelled.is_set():
+                await action.record_cancellation(call)
+
+
 def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
-    server = Server[dict[str, Any], Request]("制造业 AI 知识中心 · 企业消费")
+    server = EnterpriseServer(local_request)
 
     async def incoming() -> EnterpriseRequest:
-        if local_request is not None:
-            return local_request
-        request = server.request_context.request
-        assert request is not None
-        return EnterpriseRequest(request, await bearer(request))
+        return await server.action_for(server.request_context.request)
 
     async def list_tools(_request: types.ListToolsRequest) -> types.ServerResult:
         context = await protocol_access(await incoming(), "list_tools")
@@ -533,21 +586,10 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
         )
 
     async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
-        action = await incoming()
-        call = ToolCallAudit(tool_operation(request.params.name))
-        try:
-            result = await tool_result(action, request, call)
-            await anyio.lowlevel.checkpoint_if_cancelled()
-            return result
-        except anyio.get_cancelled_exc_class():
-            call.cancelled.set()
-            try:
-                with anyio.CancelScope(shield=True):
-                    async with db_session(action.request) as db:
-                        await run_in_threadpool(action.audit_cancellation, db, call)
-            except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
-                logger.warning("企业 MCP 取消审计写入失败 kind=%s", type(error).__name__)
-            raise
+        action, call = server.active_call.get()
+        result = await tool_result(action, request, call)
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        return result
 
     # 直接注册 SDK 请求处理器，避免工具名缓存跨身份，并在参数校验前保留拒绝审计。
     server.request_handlers[types.ListToolsRequest] = list_tools
