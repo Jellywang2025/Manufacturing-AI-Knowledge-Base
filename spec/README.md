@@ -16,14 +16,16 @@
 本项目按语义化迭代版本与 Spec 一一对应，并与 GitHub Milestone / Issue / PR 同步维护：
 - `Spec-01` = **`0.0.1`**（已验收归档）
 - `Spec-02` = **`0.0.2`**（已验收归档）
-- `Spec-03` = **`0.0.3`**（当前实施中）
+- `Spec-03` = **`0.0.3`**（已验收归档）
 
 ### 当前实施中的规格（`implement/`）
 
-3. [Spec-03（版本 `0.0.3`）：OTC 经营分析工作台、场景指导书与双面受控 MCP 出口](implement/03-otc-analysis-playbook-and-mcp-server.md)
+当前无实施中的规格。
 
 ### 已归档的规格（`archived/`）
 
 1. [Spec-01（版本 `0.0.1`）：共性底座骨架、FDE 入企里程碑核对表与 OTC 落仓体检](archived/01-core-fde-checklist-and-otc-ingestion.md)
 
 2. [Spec-02（版本 `0.0.2`）业务对象与表格映射、统计口径裁决、企业文档权限与扫描识别](archived/02-ontology-mapping-ruling-and-document-acl.md)
+
+3. [Spec-03（版本 `0.0.3`）OTC 经营分析工作台、场景指导书与双面受控 MCP 出口](archived/03-otc-analysis-playbook-and-mcp-server.md)

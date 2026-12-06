@@ -2,7 +2,7 @@
 
 - 名称：`otc-analysis-playbook-and-mcp-server`
 - 版本：`0.0.3`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：老板于 2026-12-06 结合青禾泵业与海川装备案例，逐项确认 8 项核心业务决定（首页灵活视角、订单跟进 4 类状态与后台可配预警天数、回款催收 4 档状态与严判逾期红线、受控在线补录结算依据口子、归因详情中性受限提示、分析报告库默认仅生成人可见与分享预警、MCP 发布红绿灯黄灯带告警可发、双面隔离 MCP 含 FDE 治理草案边界），正式定版 `Spec-03 = 0.0.3` 移入 `spec/implement/`，并选定 `Codex · gpt-6.2-astra (xhigh)` 与「全流程临时授权」交由独立「0.0.3 父会话统筹」交付。
 
 ## 目标和范围
@@ -69,3 +69,13 @@
 ## 切片与证据
 
 版本 `0.0.3` 已正式移入 `spec/implement/`，由独立父编排会话「0.0.3 父会话统筹」（`Codex · gpt-6.2-astra xhigh`，全流程临时授权）基于 `main` 固定提交 SHA 与 GitHub Milestone `0.0.3` 下拆出的切片 Issue 推进 8 阶段编排交付（单一集成 PR 合入 `main` 后归档至 `spec/archived/`）。
+
+## 交付与实测
+
+2026-12-07，工单 #20 至 #24 完成独立验收。跨模块终审在固定候选 `8b7d280a3e7a90031a7379b8cf02df58be297f2c` 核对全部 99 个变更文件，AC-01 至 AC-07 全部通过。合入 `main` 的提交为 `8cd40c9710488aaf97488646b1ee441ca38485df`，文件树与终审候选一致。[集成 PR #25](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/25) · [五张切片工单](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/milestone/3)
+
+首次终审发现，同一业务日查数比归因多计 600 元，凌晨补录的来源日期早一天。修复后，在同一组合同上，首页、企业回款明细、企业指标、网页归因和企业归因五个入口得到一致结果。全域确认逾期 570 元，仅本人范围 120 元。签订日期缺失的合同列为待核，未来签订的合同排除在当日明细与合计之外。新报告采用北京时间显示补录日期，原始 UTC 时刻和既有快照均经核验。[固定回归测试](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/blob/8b7d280a3e7a90031a7379b8cf02df58be297f2c/backend/tests/test_analytics_receivables_consistency.py)
+
+Windows 独立全量和线上 Ubuntu 全量均收集 851 个主用例，各有 830 个通过、21 个按条件跳过，零失败、零错误。最终 Windows 复验中，新增回归的 39 个子项全部通过。21 个条件项中，7 个在最终提交专项补跑，14 个经 Git 对象核对后沿用已通过的专项。线上前端和治理检查、中文 PDF 烟测、备份与恢复脚本语法、Compose 配置全部通过。[后端检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/47709405675/job/146271334090) · [前端检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/47709405675/job/146271333725) · [治理检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/47709405677/job/146271333904)
+
+同厂合成案例通过 PostgreSQL、MinIO、DuckDB、正式 Web 与企业协议的两种传输验证。在真实 Chrome 的 1440、960 和 760 像素视口下核对了红、黄、绿发布阶段及报告分享、文档权限和原文锚点。模型回复使用本地确定性替身。真实企业源系统、外部模型和生产数据恢复未在本次验收中运行。
