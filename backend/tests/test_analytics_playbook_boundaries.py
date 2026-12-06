@@ -252,6 +252,15 @@ def test_payment_sources_follow_the_contract_and_keep_unparseable_ledger_origina
     assert {same_numbers["rows"][item["fact_row_index"]]["number"] for item in links} == {
         "HT-LATE", "HT-SOON"
     }
+    repeated_values = {**twins[0], "payment_no": "PAY-REPEATED"}
+    repeat_batch = land_sheet(
+        client, case.admin, "overview_payments", list(fields.values()),
+        [tuple(repeated_values.get(field) for field in fields)] * 2,
+    )
+    repeated = run_analysis(case, case.chair, COLLECTION)
+    assert Decimal(repeated["metrics"]["overdue_receivables"]) == 0
+    (group,) = [item for item in repeated["evidence"] if item.get("batch_id") == repeat_batch]
+    assert group["observed_repetitions"] == 2 and group["label"] == "回款待核原单"
     values = {
         "payment_no": "PAY-BAD", "contract_no": "HT-LATE",
         "payment_date": case.today.isoformat(), "payment_amount": "待核金额",
@@ -294,15 +303,28 @@ def test_dispatch_conflict_retains_each_permitted_original_and_batch(
         client, case.admin, "overview_shipments", list(fields.values()),
         [tuple(bad_date.get(field) for field in fields)],
     )
+    twin_dispatch = [
+        {**data, "shipment_no": "SH-SAME", "sales_order_no": order_no}
+        for order_no in ("0007", "0012")
+    ]
+    same_batch = land_sheet(
+        client, case.admin, "overview_shipments", list(fields.values()),
+        [tuple(item.get(field) for field in fields) for item in twin_dispatch],
+    )
     result = run_analysis(case, case.chair, FULFILLMENT)
     assert any("SH-103" in warning and "出库记录需核对" in warning for warning in result["warnings"])
     records = [row for row in result["evidence"] if row.get("label") == "出库待核原单"]
     assert {row["observed_quantity"] for row in records} == {"55", "7", "12"}
-    assert {row["batch_id"] for row in records} == {case.shipment_batch, alternate_batch, incomplete_batch}
+    assert {row["batch_id"] for row in records} == {
+        case.shipment_batch, alternate_batch, incomplete_batch, same_batch
+    }
     assert all(row["batch_id"] in result["batch_ids"] for row in records)
     pending = next(row for row in records if row["batch_id"] == incomplete_batch)
     assert pending["observed_date"] is None
     assert result["rows"][pending["fact_row_index"]]["number"] == "0012"
+    twins = [row for row in records if row["batch_id"] == same_batch]
+    assert len(twins) == 2 and {row["raw_doc_no"] for row in twins} == {"SH-SAME"}
+    assert {result["rows"][row["fact_row_index"]]["facts"]["销售订单"] for row in twins} == {"0007", "0012"}
 
 
 @pytest.mark.parametrize("embedded_receipt", [False, True])
@@ -409,7 +431,7 @@ def test_stale_manual_contract_link_follows_standard_reviewability(
     for customer, amount in (("C-01", "坏金额甲"), ("C-22", "坏金额乙")):
         contents = {
             "contract_no": "HT-88", "customer_no": customer, "contract_type": "framework",
-            "contract_amount": amount, "signed_date": "日期待核",
+            "contract_amount": amount, "signed_date": (case.today - timedelta(days=15)).isoformat(),
             "department_id": client_department, "owner_user_id": case.chair.id,
         }
         rows.append(tuple(contents.get(key) for key in fields))

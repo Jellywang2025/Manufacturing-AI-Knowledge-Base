@@ -138,6 +138,7 @@ class FactRow(BaseModel):
     contract_no: str | None = Field(default=None, exclude=True)
     contract_record_id: str | None = Field(default=None, exclude=True)
     shipments: frozenset[str] = Field(default_factory=frozenset, exclude=True)
+    parent_order_no: str | None = Field(default=None, exclude=True)
 
 
 class Attribution(BaseModel):
@@ -455,6 +456,7 @@ def fulfillment(
                     category="发货与签收",
                     facts=facts,
                     object_code="shipments",
+                    parent_order_no=order.sales_order_no,
                     reason=reason,
                 )
             )
@@ -462,7 +464,7 @@ def fulfillment(
             warnings.append(f"{number} 出库记录需核对")
             rows.append(FactRow(
                 number=number, category="出库待核", facts={"销售订单": order.sales_order_no},
-                object_code="shipments", reason="出库记录无法唯一核对",
+                object_code="shipments", parent_order_no=order.sales_order_no, reason="出库记录无法唯一核对",
             ))
     for item in work:
         rows.append(
@@ -745,14 +747,20 @@ def bind_raw_evidence(result: AnalysisResult) -> None:
         row.contract_record_id: index
         for index, row in enumerate(result.rows) if row.contract_record_id is not None
     }
+    dispatch_rows = {
+        (row.number, row.parent_order_no): index
+        for index, row in enumerate(result.rows) if row.parent_order_no is not None
+    }
     for item in result.evidence:
         if isinstance(item, RawEvidence) and item.object_code is not None:
-            item.fact_row_index = (
-                contract_rows.get(item.contract_record_id) if item.contract_record_id is not None
-                else rows.get((item.object_code, item.business_no))
-            )
-            if item.fact_row_index is None and item.parent_order_no is not None:
-                item.fact_row_index = rows.get(("sales_orders", item.parent_order_no))
+            if item.contract_record_id is not None:
+                item.fact_row_index = contract_rows.get(item.contract_record_id)
+            elif item.parent_order_no is not None:
+                item.fact_row_index = dispatch_rows.get(
+                    (item.business_no, item.parent_order_no), rows.get(("sales_orders", item.parent_order_no))
+                )
+            else:
+                item.fact_row_index = rows.get((item.object_code, item.business_no))
 
 
 def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
@@ -770,6 +778,8 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
                     matches = True
                 elif item.contract_record_id is not None:
                     matches = item.contract_record_id == row.contract_record_id
+                elif item.parent_order_no is not None:
+                    matches = row.object_code == "sales_orders" and row.number == item.parent_order_no
                 else:
                     matches = (
                         item.object_code is not None
@@ -787,7 +797,7 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
                 matches = item.contract_record_id == row.contract_record_id
             else:
                 priority = 1
-                matches = item.contract_no == row.contract_no
+                matches = False
             if matches:
                 indices.append((priority, evidence_index))
         options[index] = Attribution(
@@ -913,15 +923,21 @@ def calculate_otc_facts(
                 contracts = warehouse.contracts(db)
                 result = receivables(db, warehouse, business_date, days, contracts)
                 numbers = {text_value(row.values["contract_no"]) for row in contracts}
-                allowed_records = {row.id for row in contracts}
-            linked, withheld = playbook_evidence.linked_evidence(
+                allowed_records = {
+                    row.id for row in contracts if business_event_date(row.values.get("signed_date"))
+                }
+            linked, withheld, fulfillment_records = playbook_evidence.linked_evidence(
                 db,
                 context,
                 warehouse,
                 numbers,
                 scene,
                 allowed_records,
+                business_date,
             )
+            for row in result.rows:
+                if row.contract_no is not None:
+                    row.contract_record_id = fulfillment_records.get(row.contract_no)
             documents = [DocumentEvidence.model_validate(item) for item in linked]
             batch_ids = {item.batch_id for item in result.evidence if isinstance(item, RawEvidence)}
             batches = [

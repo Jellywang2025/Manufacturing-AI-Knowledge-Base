@@ -34,6 +34,7 @@ class RawEvidence(BaseModel):
     observed_date: date | None = None
     observed_quantity: Decimal | None = None
     observed_amount: Decimal | None = None
+    observed_repetitions: int = 1
 
 
 class BusinessDateWarehouse(AnalyticsWarehouse):
@@ -145,7 +146,11 @@ class ReceivablesWarehouse(BusinessDateWarehouse):
             batch = int(text_value(row["ingest_batch_id"]))
             payment_number = text_value(row["payment_no"]) or raw_number
             amount = quantity(row["payment_amount"])
-            result[records[number], batch, raw_number, payment_number, str(date_paid), str(amount)] = RawEvidence(
+            key = (records[number], batch, raw_number, payment_number, str(date_paid), str(amount))
+            if key in result:
+                result[key].observed_repetitions += 1
+                continue
+            result[key] = RawEvidence(
                 raw_doc_no=raw_number, business_no=payment_number,
                 batch_id=batch, source_system=self.batch_systems[batch],
                 label="回款原单" if totals.get(number) is not None else "回款待核原单",
@@ -321,11 +326,11 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             if (text_value(row["sales_order_no"]), text_value(row["product_code"]))
             in allocated_products
         )
-        evidence: dict[tuple[int, str, str, str, str, str], RawEvidence] = {}
+        evidence: dict[tuple[int, str, str, str, str, str, str], RawEvidence] = {}
         for row, label, number, object_code in chosen:
             item = self.source(row, label, number, object_code)
             if item is not None:
-                evidence[item.batch_id, item.raw_doc_no, item.business_no, label, "", ""] = item
+                evidence[item.batch_id, item.raw_doc_no, item.business_no, label, "", "", ""] = item
         for number, rows in candidates.items():
             if len({(signed, amount) for signed, amount, _ in rows}) > 1:
                 label = "冲突待核签收单"
@@ -335,7 +340,7 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                         item.observed_quantity = amount
                         evidence[
                             item.batch_id, item.raw_doc_no, item.business_no, label,
-                            signed.isoformat(), str(amount),
+                            signed.isoformat(), str(amount), "",
                         ] = item
         for row in self.shipment_headers:
             number = text_value(row["shipment_no"])
@@ -350,8 +355,12 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 item.observed_date = shipped
                 item.observed_quantity = amount
                 item.parent_order_no = order_no
-                evidence[
+                key = (
                     item.batch_id, item.raw_doc_no, item.business_no, item.label,
-                    str(item.observed_date), str(item.observed_quantity),
-                ] = item
+                    str(item.observed_date), str(item.observed_quantity), order_no,
+                )
+                if key in evidence:
+                    evidence[key].observed_repetitions += 1
+                else:
+                    evidence[key] = item
         return [evidence[key] for key in sorted(evidence)]

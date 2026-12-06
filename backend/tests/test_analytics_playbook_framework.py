@@ -1,6 +1,7 @@
 import os
 from datetime import timedelta
 from decimal import Decimal
+from json import loads
 from typing import cast
 
 import pytest
@@ -13,10 +14,13 @@ from test_analytics_playbook_contract import (
     PlaybookCase,
     active_version,
     run_analysis,
+    upload_evidence,
 )
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_analytics_playbook_live_ui import test_live_otc_workbench as run_live_workbench
+from test_contract_link_transfer_contract import contract_records
+from test_knowledge_library_contract import Member, create_space, document_url
 
 from app.core.policy import get_permission_context
 from app.modules.analytics.playbook_service import calculate_otc_facts
@@ -290,18 +294,45 @@ def test_later_same_number_contract_does_not_change_historical_framework_executi
     checked(result, 201)
     initial = result.json()
     assert initial["framework_execution"]["rate"] == "0.6"
+    auth = case.chair.auth
+    owner = Member(case.chair.id, case.chair.username, auth)
+    space = create_space(case.client, case.admin, "测试合同引用归属", [owner])
+    due = case.today + timedelta(days=45)
+    late_doc = upload_evidence(
+        case.client, owner, space, "HT-01", "晚签流转交货依据.pdf",
+        (f"应于{due.year}年{due.month}月{due.day}日交货。",), "delivery_date",
+    )
+    (former,) = contract_records(case.client, auth, "HT-01")
+    id_before = case.documents["delivery"].id
+    checked(case.client.put(
+        document_url(id_before, "contract-link"), headers=auth, json={"record_id": former["id"]}
+    ), 200)
     department = read(case.client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+    # 源系统仍显示昨日，折算业务时区后是次日签订。
+    late_signed = f"{query['business_date']}T23:30:00-05:00"
     late = land_sheet(
         case.client, case.admin, "framework_execution_contracts",
         ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
          "contract_quantity", "owner_user_id", "department_id"],
-        [("HT-31", "C-01", "framework", case.today.isoformat(), 900, 500, case.chair.id, department)],
+        [("HT-01", "C-01", "framework", late_signed, 900, 500, case.chair.id, department)],
     )
+    new_record = next(
+        item for item in contract_records(case.client, auth, "HT-01")
+        if item["signed_date"] == late_signed
+    )
+    checked(case.client.put(
+        document_url(late_doc.id, "contract-link"), headers=auth,
+        json={"record_id": new_record["id"]},
+    ), 200)
     repeated = case.client.post(RUNS, headers=case.chair.auth, json=query)
     checked(repeated, 201)
     snapshot = repeated.json()
     assert snapshot["framework_execution"] == initial["framework_execution"]
     assert original in snapshot["batch_ids"] and late not in snapshot["batch_ids"]
+    assert {item["document_id"] for item in snapshot["evidence"] if item["kind"] == "document"} == {id_before}
+    prompt = loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"]
+    basis = loads(prompt)["合同依据"]
+    assert len(basis) == 1 and basis[0]["合同号"] == "HT-01"
 
 
 @pytest.mark.skipif(

@@ -8,6 +8,7 @@ export type Scene = keyof typeof scenes;
 export type RawEvidence = {
   kind: 'raw'; raw_doc_no: string; business_no: string; source_system: string; label: string; batch_id: number;
   observed_date?: string | null; observed_quantity?: string | null; observed_amount?: string | null;
+  observed_repetitions?: number;
   fact_row_index?: number | null;
 };
 export type DocumentEvidence = {

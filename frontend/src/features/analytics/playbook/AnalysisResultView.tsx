@@ -158,9 +158,13 @@ export function AnalysisResultView({ result, api, transfer }: {
             const key = item.kind === 'document' ? `document/${item.evidence_id}`
               : item.kind === 'settlement' ? `settlement/${item.revision_id}`
               : `raw/${index}`;
+            const row = item.kind === 'raw' && item.fact_row_index != null ? result.rows[item.fact_row_index] : undefined;
+            const related = item.kind === 'raw' && row
+              ? row.facts['销售订单'] ?? (row.number !== item.business_no ? row.number : undefined)
+              : undefined;
             const label = item.kind === 'document' ? item.filename
               : item.kind === 'settlement' ? `人工补录说明 · ${item.contract_no}`
-                : `${item.label} · ${item.raw_doc_no}`;
+                : `${item.label} · ${item.raw_doc_no}${related ? ` · ${related}` : ''}`;
             return <Button key={key} aria-expanded={selected === item} onClick={(event) => {
               trigger.current = event.currentTarget;
               setSelected(item);
@@ -198,6 +202,8 @@ export function AnalysisResultView({ result, api, transfer }: {
             <dd>{selected.observed_quantity} 件</dd>
           </div>}
           {selected.observed_amount != null && <div><dt>原单到账金额</dt><dd>{selected.observed_amount} 元</dd></div>}
+          {(selected.observed_repetitions ?? 1) > 1 &&
+            <div><dt>同批原始记录出现次数</dt><dd>{selected.observed_repetitions}</dd></div>}
           {sourceRow && <>
             <div><dt>关联业务单号</dt><dd>{sourceRow.number}</dd></div>
             <div><dt>{sourceRow.category}</dt>

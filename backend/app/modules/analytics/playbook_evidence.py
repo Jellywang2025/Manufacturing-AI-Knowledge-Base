@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.ingestion.quality_values import date_value
 from app.modules.knowledge.contract_router import (
@@ -140,10 +142,24 @@ def linked_evidence(
     numbers: set[str],
     scene: Scene,
     allowed_records: set[str] | None,
-) -> tuple[list[dict[str, Any]], bool]:
+    business_date: date,
+) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     if not numbers:
-        return [], False
+        return [], False, {}
     records = contract_matches(db, warehouse, numbers)
+    fulfillment_records: dict[str, str] = {}
+    if scene == "fulfillment":
+        unique = warehouse.related_keys("contracts", "contract_no", numbers)
+        for number in sorted(unique):
+            current = [
+                (candidate.id, signed)
+                for candidate in records.get(number, [])
+                if (signed := business_event_date(candidate.signed_date)) is None
+                or signed <= business_date
+            ]
+            if len(current) == 1 and current[0][1] is not None:
+                fulfillment_records[number] = current[0][0]
+        allowed_records = set(fulfillment_records.values())
     keys = {
         key: record
         for group in records.values()
@@ -151,7 +167,7 @@ def linked_evidence(
         if allowed_records is None or key in allowed_records
     }
     if not keys:
-        return [], False
+        return [], False, fulfillment_records
     workspace = context.selected_workspace()
     linked: dict[int, ContractRecord] = {}
     by_space: dict[int, set[int]] = defaultdict(set)
@@ -250,7 +266,7 @@ def linked_evidence(
                 or document.id in explicit_exclusions,
             }
         )
-    return result, bool(formally_active - accessible.keys())
+    return result, bool(formally_active - accessible.keys()), fulfillment_records
 
 
 @dataclass(frozen=True)
