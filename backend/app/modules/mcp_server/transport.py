@@ -581,6 +581,10 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
             if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)) and message.id is not None
             else None
         )
+        if isinstance(message, types.JSONRPCResponse) and active is not None and active[0].cancelled:
+            # 容量释放可能先于取消异常唤醒发送任务。终态已经选为取消，撤下正常响应。
+            self.slot.release()
+            return
         try:
             # 取得仍可用的出口前可取消。入队和标记交接之间不让出事件循环。
             self.send_stream.send_nowait(item)
