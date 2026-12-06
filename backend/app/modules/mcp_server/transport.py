@@ -15,7 +15,7 @@ from typing import Any, Literal, cast
 from uuid import UUID
 
 import anyio
-from anyio.abc import ObjectSendStream
+from anyio.abc import ObjectSendStream, TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -568,19 +568,37 @@ class EnterpriseServer(Server[dict[str, Any], Request]):
 
 
 class ProtocolOutbox(ObjectSendStream[SessionMessage]):
-    def __init__(self, server: EnterpriseServer) -> None:
+    def __init__(self, server: EnterpriseServer, tasks: TaskGroup) -> None:
         self.server = server
+        self.tasks = tasks
         self.slot = anyio.Semaphore(1)
         self.send_stream, self.receive_stream = anyio.create_memory_object_stream[SessionMessage](1)
 
     async def send(self, item: SessionMessage) -> None:
-        await self.slot.acquire()
         message = item.message.root
         active = (
             self.server.tool_calls.get(message.id)
             if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)) and message.id is not None
             else None
         )
+        if isinstance(message, types.JSONRPCError) and active is not None and active[0].cancelled:
+            # SDK 在处理通知的任务内发送取消错误，容量不足时也要继续读取后续通知。
+            self.tasks.start_soon(self.send_cancellation, item)
+            return
+        await self.enqueue(item, active)
+
+    async def send_cancellation(self, item: SessionMessage) -> None:
+        try:
+            await self.enqueue(item, None)
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+            # 客户端已断开时不能交付协议错误，明确取消的审计仍由请求任务写入。
+            pass
+
+    async def enqueue(
+        self, item: SessionMessage, active: tuple[ToolResponder, ToolCallAudit] | None
+    ) -> None:
+        await self.slot.acquire()
+        message = item.message.root
         if isinstance(message, types.JSONRPCResponse) and active is not None and active[0].cancelled:
             # 容量释放可能先于取消异常唤醒发送任务。终态已经选为取消，撤下正常响应。
             self.slot.release()
@@ -669,7 +687,6 @@ async def run_protocol(
     local_request: EnterpriseRequest | None = None,
 ) -> None:
     send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
-    outbox = ProtocolOutbox(server)
 
     async def verify_messages() -> None:
         # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
@@ -713,6 +730,8 @@ async def run_protocol(
                 await send.send(envelope)
 
     async with anyio.create_task_group() as tasks:
+        outbox = ProtocolOutbox(server, tasks)
+
         async def deliver() -> None:
             try:
                 await outbox.forward(writer)
