@@ -91,31 +91,35 @@ def has_overprint_stroke(image: Image.Image) -> bool:
     width, height = image.size
     if width < 96 or height < 16:
         return False
-    pixels = image.convert("L").tobytes()
+    dark_pixels = image.convert("L").point([1] * 160 + [0] * 96).tobytes()
     # 查找贯穿多个字符的斜向连续笔迹。常规印刷横画与表格边线不触发。
     span = int(width * 0.32)
     for slope in (direction * tilt / 100 for direction in (-1, 1) for tilt in range(16, 33, 2)):
         rises = [(offset, round(slope * offset)) for offset in range(0, span, 2)]
-        for start in range(0, width - span + 1, 8):
-            for top in range(3, height - 2, 2):
-                columns = [
-                    (start + offset, top + delta)
-                    for offset, delta in rises
-                    if 1 <= top + delta < height - 1
-                ]
-                if len(columns) < len(rises) * 0.93:
-                    continue
-                hits = sum(
-                    1
-                    for x, y in columns
-                    if min(
-                        pixels[(y - 1) * width + x],
-                        pixels[y * width + x],
-                        pixels[(y + 1) * width + x],
-                    )
-                    < 160
-                )
-                if hits >= len(columns) * 0.92:
+        for top in range(3, height - 2, 2):
+            # 纵向裁切只取决于起始行，横向移动时复用采样位置。
+            positions = [
+                (top + delta) * width + offset
+                for offset, delta in rises
+                if 1 <= top + delta < height - 1
+            ]
+            if len(positions) < len(rises) * 0.93:
+                continue
+            misses_allowed = len(positions) - ceil(len(positions) * 0.92)
+            for start in range(0, width - span + 1, 8):
+                misses = 0
+                for position in positions:
+                    center = position + start
+                    if (
+                        dark_pixels[center - width]
+                        or dark_pixels[center]
+                        or dark_pixels[center + width]
+                    ):
+                        continue
+                    misses += 1
+                    if misses > misses_allowed:
+                        break
+                else:
                     return True
     return False
 
