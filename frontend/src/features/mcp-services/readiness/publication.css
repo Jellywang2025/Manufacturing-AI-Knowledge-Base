@@ -8,12 +8,13 @@
 .mcp-publication-grid > *, .mcp-page .panel-body { min-width: 0; }
 .mcp-page .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .mcp-summary { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
-.mcp-published { font-weight: 600; }
+.mcp-published { font-weight: 400; }
 .mcp-light { display: inline-flex; align-items: center; gap: 7px; font-weight: 400; }
 .mcp-light::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
 .mcp-light-green { color: #059669; }
 .mcp-light-yellow { color: #b45309; }
 .mcp-light-red { color: #b91c1c; }
+.mcp-light-muted { color: #64748b; }
 .mcp-findings, .mcp-tools { list-style: none; padding: 0; margin: 12px 0; }
 .mcp-findings li { border-left: 2px solid #e2e8f0; padding-left: 12px; margin: 9px 0; overflow-wrap: anywhere; }
 .mcp-findings p { margin: 4px 0; }
@@ -29,7 +30,7 @@
 .mcp-link { color: #4338ca; font-weight: 500; }
 .mcp-audit-table { width: 100%; }
 .mcp-audit-table th, .mcp-audit-table td { white-space: normal; }
-.mcp-audit-table th { font-weight: 500; }
+.mcp-audit-table th { font-weight: 400; }
 
 @media (max-width: 859px) {
   .mcp-publication-grid { grid-template-columns: minmax(0, 1fr); }

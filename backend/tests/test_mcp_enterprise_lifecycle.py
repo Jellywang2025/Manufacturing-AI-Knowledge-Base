@@ -1,20 +1,26 @@
 """发布条件实时变化时，已连接的客户端也必须服从当前门禁。"""
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import closing
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from sqlite3 import connect
+from threading import Event, Thread
 from urllib.parse import urljoin
 
 import anyio
 import httpx
 import pytest
 from httpx_sse import aconnect_sse
+from mcp import types
+from mcp.server.session import ServerSession
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
 
+from app.modules.system.models import AuditLog
 from tests import test_mcp_enterprise_contract as contract
 from tests.test_mcp_enterprise_contract import (
     ORDERS,
@@ -37,6 +43,282 @@ from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status, he
 
 case = contract.case
 local_model = contract.local_model
+
+
+@pytest.fixture
+def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Event, Event, Event]]:
+    received, respond, unavailable = Event(), Event(), Event()
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.set()
+            respond.wait(12)
+            if unavailable.is_set():
+                self.send_error(503)
+                return
+            answer = {
+                "data": [
+                    {"index": index, "embedding": [1.0, 0.0]}
+                    for index, _ in enumerate(request["input"])
+                ]
+            }
+            body = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as model:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"http://127.0.0.1:{model.server_port}/v1")
+        monkeypatch.setenv("DEFAULT_LLM_API_KEY", "")
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield received, respond, unavailable
+        finally:
+            respond.set()
+            model.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+def test_sdk_cancelled_tool_has_one_terminal_audit(
+    case: Case, waiting_model: tuple[Event, Event, Event], transport: str
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, _ = waiting_model
+    private_input = "不应进入工具审计的合成检索词"
+    private_reason = "不应进入工具审计的合成取消备注"
+
+    def audited_calls() -> list[dict]:
+        return [
+            row
+            for row in read_list(case.client, case.admin, AUDIT_LOGS)
+            if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session(transport, origin, token) as session:
+            # SDK 1.30 的初始化请求使用编号 0，这是该会话随后发出的第一条请求。
+            pending = asyncio.create_task(
+                session.call_tool(
+                    contract.SEARCH, {"space_id": documents.space, "query": private_input}
+                )
+            )
+            try:
+                assert await asyncio.to_thread(received.wait, 12)
+                await session.send_notification(
+                    types.ClientNotification(
+                        types.CancelledNotification(
+                            params=types.CancelledNotificationParams(
+                                requestId=1, reason=private_reason
+                            )
+                        )
+                    )
+                )
+                with pytest.raises(McpError) as error:
+                    await asyncio.wait_for(pending, 5)
+                assert error.value.error.message == "Request cancelled"
+                # SDK 可先回取消错误。等独立审计事务提交后再从另一连接撤权，
+                # 此时仍扣住模型响应，检查调用结束没有遗留业务锁。
+                with anyio.fail_after(5):
+                    while not await asyncio.to_thread(audited_calls):
+                        await anyio.sleep(0.02)
+                revoked = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        case.client.post, f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin
+                    ),
+                    5,
+                )
+                assert_status(revoked, 204)
+            finally:
+                respond.set()
+
+    if transport == "http-sse":
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    else:
+        asyncio.run(use_session(""))
+
+    visible = read_list(case.client, case.admin, AUDIT_LOGS)
+    calls = audited_calls()
+    assert [row["action"] for row in calls] == ["mcp.call.search_documents.cancelled"]
+    assert calls[0]["user_id"] == case.users["ALL"].id
+    assert calls[0]["resource_id"] is None
+    assert not any(
+        row["mcp_token_id"] == token_id
+        for row in read_list(case.client, case.other_admin, AUDIT_LOGS)
+    )
+    response = contract.serialized(visible)
+    assert all(marker not in response for marker in (private_input, private_reason, token))
+
+
+def test_sdk_cancellation_while_sending_replaces_terminal_audit(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    sending = Event()
+    send_response = ServerSession._send_response
+
+    async def paused_response(
+        session: ServerSession, request_id: types.RequestId,
+        response: types.ServerResult | types.ErrorData,
+    ) -> None:
+        if request_id == 1 and isinstance(response, types.ServerResult) and isinstance(
+            response.root, types.CallToolResult
+        ):
+            sending.set()
+            await anyio.sleep_forever()
+        await send_response(session, request_id, response)
+
+    monkeypatch.setattr(ServerSession, "_send_response", paused_response)
+
+    def audited_call() -> list[dict]:
+        return [
+            row
+            for row in read_list(case.client, case.admin, AUDIT_LOGS)
+            if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+        ]
+
+    async def use_session(origin: str) -> int:
+        async with mcp_session("http-sse", origin, token) as session:
+            pending = asyncio.create_task(session.call_tool(ORDERS, {}))
+            assert await asyncio.to_thread(sending.wait, 10)
+            [before] = await asyncio.to_thread(audited_call)
+            assert before["action"] == "mcp.call.query_orders.allowed"
+            await session.send_notification(
+                types.ClientNotification(
+                    types.CancelledNotification(params=types.CancelledNotificationParams(requestId=1))
+                )
+            )
+            with pytest.raises(McpError) as error:
+                await asyncio.wait_for(pending, 5)
+            assert error.value.error.message == "Request cancelled"
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            # 已完成的第二次请求收到迟到取消后，仍可在同一会话正常发出请求。
+            late_cancel = types.CancelledNotificationParams(requestId=2)
+            await session.send_notification(
+                types.ClientNotification(types.CancelledNotification(params=late_cancel))
+            )
+            await session.send_ping()
+            return before["id"]
+
+    with serve_http() as origin:
+        entry_id = asyncio.run(use_session(origin))
+    [delivered, after] = audited_call()
+    assert (after["id"], after["action"]) == (entry_id, "mcp.call.query_orders.cancelled")
+    assert delivered["id"] != entry_id and delivered["action"] == "mcp.call.query_orders.allowed"
+
+
+def test_closed_connection_marks_undelivered_call_aborted(
+    case: Case, waiting_model: tuple[Event, Event, Event]
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, _ = waiting_model
+
+    def audited_calls() -> list[dict]:
+        return [
+            row for row in read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+            if row["mcp_token_id"] == token_id
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            pending = asyncio.create_task(
+                session.call_tool(contract.SEARCH, {"space_id": documents.space, "query": "合成检索"})
+            )
+            try:
+                assert await asyncio.to_thread(received.wait, 10)
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+        with anyio.move_on_after(3):
+            while len(await asyncio.to_thread(audited_calls)) != 2:
+                await asyncio.sleep(0.02)
+
+    try:
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    finally:
+        respond.set()
+    calls = audited_calls()
+    assert {row["action"] for row in calls} == {
+        "mcp.call.query_orders.allowed", "mcp.call.search_documents.aborted"
+    }
+    assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
+
+
+def test_model_exception_keeps_one_denied_tool_audit(
+    case: Case, waiting_model: tuple[Event, Event, Event]
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, unavailable = waiting_model
+    unavailable.set()
+    respond.set()
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            result = await session.call_tool(
+                contract.SEARCH, {"space_id": documents.space, "query": "验收检索"}
+            )
+            assert result.isError and result.structuredContent is None
+
+    with serve_http() as origin:
+        asyncio.run(use_session(origin))
+    assert received.is_set()
+    calls = [
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+    ]
+    assert calls == ["mcp.call.search_documents.denied"]
+
+
+def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissions(
+    case: Case,
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+
+    async def query_orders(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+
+    with serve_http() as origin:
+        asyncio.run(query_orders(origin))
+
+    with case.client.app.state.session_factory() as db:
+        db.add_all(
+            AuditLog(workspace_id=case.workspace, action="review.sample") for _ in range(199)
+        )
+        db.add(AuditLog(workspace_id=case.workspace, action="mcp.call.query_orders.other_job"))
+        db.commit()
+
+    latest = read_list(case.client, case.admin, f"{AUDIT_LOGS}?limit=200")
+    assert len(latest) == 200 and all(row["mcp_token_id"] is None for row in latest)
+
+    calls_path = f"{AUDIT_LOGS}?category=enterprise_mcp_calls&limit=1"
+    calls = read_list(case.client, case.admin, calls_path)
+    assert [(row["action"], row["mcp_token_id"]) for row in calls] == [
+        ("mcp.call.query_orders.allowed", token_id)
+    ]
+    assert read_list(case.client, case.other_admin, calls_path) == []
+    assert_status(case.client.get(calls_path, headers=case.users["ALL"].auth), 403)
 
 
 @pytest.mark.parametrize("transport", ["http-sse", "stdio"])

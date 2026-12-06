@@ -2,7 +2,7 @@ import type { Api } from '../../lib/api';
 
 export const publishPermission = 'mcp:publish';
 export const readinessPath = '/services/mcp/readiness';
-export const auditPath = '/system/audit-logs?limit=200';
+export const auditPath = '/system/audit-logs?category=enterprise_mcp_calls&limit=200';
 export const enterpriseSsePath = '/mcp/enterprise/sse';
 
 export type Light = 'red' | 'yellow' | 'green';
