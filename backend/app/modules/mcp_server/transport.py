@@ -729,7 +729,8 @@ async def run_protocol(
                     continue
                 await send.send(envelope)
 
-    async with anyio.create_task_group() as tasks:
+    # SDK 只关闭内部队列，协议会话还要关闭实际写端，让传输层收到 EOF。
+    async with writer, anyio.create_task_group() as tasks:
         outbox = ProtocolOutbox(server, tasks)
 
         async def deliver() -> None:

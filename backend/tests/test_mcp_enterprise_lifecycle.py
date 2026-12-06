@@ -19,7 +19,9 @@ from mcp import types
 from mcp.server.session import ServerSession
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
 
+from app.modules.mcp_server.transport import make_server, run_protocol
 from app.modules.system.models import AuditLog
 from tests import test_mcp_enterprise_contract as contract
 from tests.test_mcp_enterprise_contract import (
@@ -43,6 +45,19 @@ from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status, he
 
 case = contract.case
 local_model = contract.local_model
+
+
+def test_protocol_closes_transport_writer_after_input_eof() -> None:
+    async def close_session() -> None:
+        client_writer, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        writer, client_reader = anyio.create_memory_object_stream[SessionMessage](0)
+        async with writer, client_reader:
+            await client_writer.aclose()
+            await run_protocol(make_server(), reader, writer)
+            with pytest.raises(anyio.EndOfStream):
+                client_reader.receive_nowait()
+
+    asyncio.run(close_session())
 
 
 @pytest.fixture
