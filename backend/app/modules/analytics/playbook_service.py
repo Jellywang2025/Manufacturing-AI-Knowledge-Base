@@ -1,7 +1,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal, localcontext
 from json import dumps
 from typing import Literal
@@ -18,15 +18,15 @@ from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
-from app.modules.analytics.models import SettlementRevision
 from app.modules.analytics.overview_service import (
-    BUSINESS_TZ,
     OTC_METRICS,
     ZERO,
     business_event_date,
     effective_ruling,
+    latest_revisions,
     order_views,
     payments,
+    receivable_totals,
     receivable_view,
     warning_days,
     work_order_views,
@@ -38,7 +38,8 @@ from app.modules.analytics.playbook_traces import (
     RawEvidence,
     ReceivablesWarehouse,
 )
-from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
+from app.modules.analytics.schemas import Receivable
+from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
@@ -80,6 +81,7 @@ GUIDES: dict[Scene, str] = {
     ),
 }
 MISSING = {
+    "contract_signed_date": "合同生效日期待核，当前无法确认应收状态",
     "payment_term": "缺付款节点或有效到期日",
     "amount_conflict": "金额冲突",
     "trigger_date": "缺有效付款触发日期",
@@ -613,21 +615,11 @@ def receivables(
     days: int,
     contracts: list[ContractRow],
 ) -> AnalysisResult:
-    cutoff = datetime.combine(day, time.max, BUSINESS_TZ).astimezone(UTC)
-    revisions = db.scalars(
-        select(SettlementRevision)
-        .where(
-            SettlementRevision.workspace_id == warehouse.context.selected_workspace(),
-            SettlementRevision.record_key.in_({row.settlement_key for row in contracts}),
-            SettlementRevision.created_at <= cutoff,
-        )
-        .order_by(SettlementRevision.version)
+    revised = latest_revisions(
+        db, warehouse.context, {row.settlement_key for row in contracts}, day
     )
-    revised = {row.record_key: row for row in revisions}
-    signed = [row for row in contracts if business_event_date(row.values.get("signed_date"))]
-    lifecycles = {row.id for row in signed}
-    paid = payments(warehouse, signed, day)
-    groups: dict[str, Decimal] = defaultdict(Decimal)
+    paid, ambiguous_payments = payments(warehouse, contracts, day)
+    calculated: list[Receivable] = []
     recorded: dict[date, Decimal] = defaultdict(Decimal)
     for row in warehouse.payment_rows:
         paid_on = business_event_date(row["payment_date"])
@@ -642,24 +634,25 @@ def receivables(
     supplements: list[SettlementEvidence] = []
     for contract in contracts:
         number = text_value(contract.values["contract_no"])
-        if contract.id not in lifecycles:
-            reason = "合同生效日期待核，当前无法确认应收状态"
+        revision = revised.get(contract.settlement_key)
+        row = receivable_view(contract, paid.get(number), revision, day, days, False)
+        if row is None:
+            continue
+        calculated.append(row)
+        if "contract_signed_date" in row.missing_items:
+            reason = MISSING["contract_signed_date"]
             warnings.append(f"{number} · {reason}")
             amount = quantity(contract.values.get("contract_amount"))
             rows.append(
                 FactRow(
                     number=number,
-                    category="资料不足·待补依据",
+                    category=row.status or "正常监测",
                     facts={"合同台账金额": str(amount)} if amount is not None else {},
                     reason=reason,
                     object_code="contracts",
                     contract_record_id=contract.id,
                 )
             )
-            continue
-        revision = revised.get(contract.settlement_key)
-        row = receivable_view(contract, paid.get(number), revision, day, days, False)
-        if row is None:
             continue
         contract_amount = quantity(contract.values.get("contract_amount"))
         ledger_amount = quantity(contract.values.get("receivable_amount"))
@@ -679,7 +672,8 @@ def receivables(
                 facts[name] = str(value)
         if row.source and revision is not None:
             facts["结算依据"] = (
-                f"{row.source.label}（{row.source.username}，{row.source.created_at.date()}）"
+                f"{row.source.label}（{row.source.username}，"
+                f"{as_utc(row.source.created_at).astimezone(BUSINESS_TZ).date()}）"
             )
             supplements.append(
                 SettlementEvidence(
@@ -701,7 +695,6 @@ def receivables(
         elif row.status == "即将到期":
             reason = "剩余应收已进入催收预警期"
         if row.outstanding_amount is not None:
-            groups[row.status or "正常监测"] += row.outstanding_amount
             checks.append(
                 row.paid_amount is not None
                 and (amount := confirmed if confirmed is not None else contract_amount) is not None
@@ -717,20 +710,14 @@ def receivables(
                 contract_record_id=contract.id,
             )
         )
-    overdue = groups["已确认逾期"]
-    upcoming = groups["即将到期"]
-    insufficient = groups["资料不足·待补依据"]
+    totals = receivable_totals(calculated)
     evidence = warehouse.contract_sources(db, contracts)
-    evidence += warehouse.payment_sources(signed, paid)
+    evidence += warehouse.payment_sources(contracts, paid, day, ambiguous_payments)
     return AnalysisResult(
         scene="receivables",
         business_date=day,
         generated_at=utc_now(),
-        metrics={
-            "overdue_receivables": overdue,
-            "upcoming_receivables": upcoming,
-            "insufficient_receivables": insufficient,
-        },
+        metrics=totals,
         metric_definitions=OTC_METRICS,
         rows=rows,
         checks=[
@@ -744,7 +731,11 @@ def receivables(
         chart=structure(
             "应收状态结构",
             "元",
-            {"已确认逾期": overdue, "即将到期": upcoming, "资料不足（已知金额）": insufficient},
+            {
+                "已确认逾期": totals["overdue_receivables"],
+                "即将到期": totals["upcoming_receivables"],
+                "资料不足（已知金额）": totals["insufficient_receivables"],
+            },
         ),
         trend=timeline("已核对回款趋势", "元", {"到账金额": recorded}),
         warnings=warnings,
@@ -958,9 +949,7 @@ def calculate_otc_facts(
                 contracts = warehouse.contracts(db)
                 result = receivables(db, warehouse, business_date, days, contracts)
                 numbers = {text_value(row.values["contract_no"]) for row in contracts}
-                allowed_records = {
-                    row.id for row in contracts if business_event_date(row.values.get("signed_date"))
-                }
+                allowed_records = {row.id for row in contracts if row.signed_on is not None}
             linked, withheld, fulfillment_records = playbook_evidence.linked_evidence(
                 db,
                 context,

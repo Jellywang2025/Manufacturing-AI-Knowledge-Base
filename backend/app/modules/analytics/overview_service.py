@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, time
 from decimal import Decimal, localcontext
 from typing import Literal
 
@@ -25,14 +25,18 @@ from app.modules.analytics.schemas import (
     SupplementSource,
     WorkOrder,
 )
-from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
+from app.modules.analytics.warehouse import (
+    BUSINESS_TZ,
+    AnalyticsWarehouse,
+    ContractRow,
+    business_event_date,
+)
 from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.ontology.mapping_allocations import classifications, quantity
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.system.models import DataScope, utc_now
 
 ZERO = Decimal(0)
-BUSINESS_TZ = timezone(timedelta(hours=8))
 DEFAULT_WARNING_DAYS = 7
 
 
@@ -62,6 +66,12 @@ OTC_METRICS = {
     "insufficient_receivables": "资料不足记录中已明确的未收齐金额",
 }
 
+RECEIVABLE_METRIC_STATUSES: dict[str, ReceivableStatus] = {
+    "overdue_receivables": "已确认逾期",
+    "upcoming_receivables": "即将到期",
+    "insufficient_receivables": "资料不足·待补依据",
+}
+
 
 def effective_ruling(
     db: Session, workspace_id: int, mapping_id: int, today: date
@@ -77,20 +87,6 @@ def effective_ruling(
         .order_by(RulingVersion.effective_on.desc(), RulingVersion.id.desc())
         .limit(1)
     )
-
-
-def business_event_date(value: object) -> date | None:
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    try:
-        timestamp = (
-            value if isinstance(value, datetime) else datetime.fromisoformat(text_value(value))
-        )
-        if timestamp.utcoffset() is not None:
-            timestamp = timestamp.astimezone(BUSINESS_TZ)
-        return timestamp.date()
-    except (ValueError, OverflowError):
-        return None
 
 
 def shipment_view(
@@ -437,15 +433,17 @@ def work_order_views(warehouse: AnalyticsWarehouse) -> list[WorkOrder]:
 
 
 def latest_revisions(
-    db: Session, context: PermissionContext, record_keys: set[str]
+    db: Session, context: PermissionContext, record_keys: set[str], day: date
 ) -> dict[str, SettlementRevision]:
     if not record_keys:
         return {}
+    cutoff = datetime.combine(day, time.max, BUSINESS_TZ).astimezone(UTC)
     rows = db.scalars(
         select(SettlementRevision)
         .where(
             SettlementRevision.workspace_id == context.selected_workspace(),
             SettlementRevision.record_key.in_(record_keys),
+            SettlementRevision.created_at <= cutoff,
         )
         .order_by(SettlementRevision.version)
     )
@@ -454,11 +452,17 @@ def latest_revisions(
 
 def payments(
     warehouse: AnalyticsWarehouse, contracts: list[ContractRow], today: date
-) -> dict[str, Decimal | None]:
+) -> tuple[dict[str, Decimal | None], set[str]]:
     def in_payment_window(paid_on: date | None) -> bool:
         return paid_on is None or paid_on <= today
 
-    numbers = {text_value(row.values["contract_no"]) for row in contracts if row.unambiguous}
+    numbers = {
+        text_value(row.values["contract_no"])
+        for row in contracts
+        if row.unambiguous and row.signed_on is not None
+    }
+    if not numbers:
+        return {}, set()
     rows, covered = warehouse.related_rows(
         "payments",
         "contracts",
@@ -470,15 +474,29 @@ def payments(
             lambda _number, value: in_payment_window(business_event_date(value)),
         ),
     )
-    grouped = group_by(rows, "contract_no")
+    grouped = group_by(
+        [row for row in rows if in_payment_window(business_event_date(row["payment_date"]))],
+        "contract_no",
+    )
+    # 未来合同可能已有预付款。同号的现行流水暂不归单，避免跨部门归集。
+    with_payments = numbers.intersection(grouped)
+    ambiguous = (
+        with_payments
+        - warehouse.related_keys(
+            "contracts", "contract_no", with_payments, include_future_contracts=True
+        )
+        if with_payments
+        else set()
+    )
     result: dict[str, Decimal | None] = {}
     for number in covered:
+        if number in ambiguous:
+            result[number] = None
+            continue
         total = ZERO
         seen: set[str] = set()
         for row in grouped.get(number, []):
             paid_on = business_event_date(row["payment_date"])
-            if not in_payment_window(paid_on):
-                continue
             payment_no = text_value(row["payment_no"])
             amount = quantity(row["payment_amount"])
             if paid_on is None or not payment_no or payment_no in seen or amount is None:
@@ -488,7 +506,7 @@ def payments(
             total += amount
         else:
             result[number] = total
-    return result
+    return result, ambiguous
 
 
 def receivable_view(
@@ -500,15 +518,37 @@ def receivable_view(
     writable: bool,
 ) -> Receivable | None:
     values = row.values
+    source = (
+        SupplementSource(
+            user_id=revision.user_id, username=revision.username, created_at=revision.created_at
+        )
+        if revision
+        else None
+    )
+    if row.signed_on is None:
+        return Receivable(
+            id=row.id,
+            contract_no=text_value(values["contract_no"]),
+            status="资料不足·待补依据",
+            due_date=None,
+            trigger_date=None,
+            payment_node=None,
+            missing_items=["contract_signed_date"],
+            paid_amount=None,
+            outstanding_amount=None,
+            prepayment_status=None,
+            can_supplement=False,
+            source=source,
+        )
     due = (
         revision.due_date
         if revision and revision.due_date
-        else date_value(values.get("payment_due_date"))
+        else business_event_date(values.get("payment_due_date"))
     )
     trigger = (
         revision.trigger_date
         if revision and revision.trigger_date
-        else date_value(values.get("payment_trigger_date"))
+        else business_event_date(values.get("payment_trigger_date"))
     )
     node = (
         revision.payment_node
@@ -572,14 +612,22 @@ def receivable_view(
         outstanding_amount=balance,
         prepayment_status=prepayment_status,
         can_supplement=writable and row.unambiguous and (missing_basis or revision is not None),
-        source=(
-            SupplementSource(
-                user_id=revision.user_id, username=revision.username, created_at=revision.created_at
-            )
-            if revision
-            else None
-        ),
+        source=source,
     )
+
+
+def receivable_totals(rows: Sequence[Receivable]) -> dict[str, Decimal | None]:
+    amounts: dict[ReceivableStatus, list[Decimal | None]] = defaultdict(list)
+    for row in rows:
+        if row.status is not None:
+            amounts[row.status].append(row.outstanding_amount)
+    totals = {}
+    with localcontext(prec=90):
+        for code, status in RECEIVABLE_METRIC_STATUSES.items():
+            values = amounts[status]
+            known = [value for value in values if value is not None]
+            totals[code] = None if values and not known else sum(known, ZERO)
+    return totals
 
 
 def build_overview(
@@ -593,10 +641,13 @@ def build_overview(
     workspace = context.selected_workspace()
     days = warning_days(db, context)
     ruling = effective_ruling(db, workspace, warehouse.mapping.id, today)
+    receivables_warehouse = AnalyticsWarehouse(
+        warehouse.warehouse, context, warehouse.mapping, day=today
+    )
     with localcontext(prec=90):
-        contracts = warehouse.contracts(db)
-        revisions = latest_revisions(db, context, {row.settlement_key for row in contracts})
-        paid = payments(warehouse, contracts, today)
+        contracts = receivables_warehouse.contracts(db)
+        revisions = latest_revisions(db, context, {row.settlement_key for row in contracts}, today)
+        paid, _ = payments(receivables_warehouse, contracts, today)
         receivables = [
             entry
             for row in contracts

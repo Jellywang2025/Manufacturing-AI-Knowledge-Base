@@ -8,7 +8,7 @@ export type Priority = 'order_first' | 'receivables_first';
 export type Amount = string | number;
 export type OrderLabel = '已确认延期' | '临期未发齐' | '发收有差异' | '缺签收凭据';
 export type ReceivableStatus = '已确认逾期' | '即将到期' | '资料不足·待补依据' | '已结清';
-export type MissingItem = 'payment_term' | 'amount_conflict' | 'trigger_date' | 'receivable_amount' | 'payment_amount';
+export type MissingItem = 'payment_term' | 'amount_conflict' | 'trigger_date' | 'receivable_amount' | 'payment_amount' | 'contract_signed_date';
 
 export type Order = {
   sales_order_no: string;

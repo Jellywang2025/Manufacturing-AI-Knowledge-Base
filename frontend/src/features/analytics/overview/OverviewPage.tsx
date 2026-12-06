@@ -17,7 +17,7 @@ const stateTone: Record<string, string> = {
 const missingLabel = {
   payment_term: '缺付款节点或有效账期', amount_conflict: '金额冲突，待核对',
   trigger_date: '缺已发生的付款触发日期', receivable_amount: '缺确认应收金额',
-  payment_amount: '缺可核对的回款金额',
+  payment_amount: '缺可核对的回款金额', contract_signed_date: '合同签订日期待核对',
 };
 const number = (value: Amount | null | undefined) => String(value ?? '—');
 const amount = (value: Amount | null | undefined) => value === null || value === undefined ? '—' : `${number(value)} 元`;
@@ -273,7 +273,10 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
     {!!item.missing_items.length && <section><h3>待补依据</h3><ul className="overview-missing">
       {item.missing_items.map((missing) => <li key={missing}>{missingLabel[missing]}</li>)}
     </ul></section>}
-    {item.source && <p className="overview-note">{item.source.label} · {item.source.username} · {supplementDate(item.source.created_at)}</p>}
+    {item.source && <p className="overview-note">
+      {item.missing_items.includes('contract_signed_date') ? '历史补录' : item.source.label}
+      {' · '}{item.source.username}{' · '}{supplementDate(item.source.created_at)}
+    </p>}
     <div className="overview-actions">
       {item.can_supplement && <Button variant="primary" onClick={() => {
         setRevision((value) => value + 1);

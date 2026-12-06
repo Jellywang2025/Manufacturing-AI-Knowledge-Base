@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.policy import DataScope, PermissionContext
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.modules.analytics.overview_service import build_overview, business_event_date
+from app.modules.analytics.overview_service import build_overview, receivable_totals
 from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
@@ -95,15 +95,10 @@ def metrics(overview: Overview, context: PermissionContext) -> list[dict[str, st
         ),
     }
     if context.allows(RECEIVABLE_METRICS):
-        for code, status in (
-            ("overdue_receivables", "已确认逾期"),
-            ("upcoming_receivables", "即将到期"),
-            ("insufficient_receivables", "资料不足·待补依据"),
-        ):
-            values[code] = amount_total(
-                [row.outstanding_amount for row in overview.receivables if row.status == status],
-                partial=code == "insufficient_receivables",
-            )
+        values.update(
+            (code, str(amount) if amount is not None else None)
+            for code, amount in receivable_totals(overview.receivables).items()
+        )
     return [{"code": code, "value": value} for code, value in values.items()]
 
 
@@ -230,9 +225,7 @@ def recheck_analysis_evidence(
     warehouse = warehouse_type(facts.warehouse, facts.context, facts.mapping, business_day)
     allowed_records = None
     if scene == "receivables":
-        allowed_records = {
-            row.id for row in warehouse.contracts(db) if business_event_date(row.values.get("signed_date"))
-        }
+        allowed_records = {row.id for row in warehouse.contracts(db) if row.signed_on is not None}
     evidence = import_module("app.modules.analytics.playbook_evidence")
     current, _, fulfillment_records = evidence.linked_evidence(
         db,

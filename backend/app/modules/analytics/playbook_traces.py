@@ -1,6 +1,5 @@
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterator, Sequence
-from dataclasses import replace
+from collections.abc import Collection, Sequence
 from datetime import date
 from decimal import Decimal
 from typing import Literal
@@ -9,9 +8,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.schemas import Order, WorkOrder
-from app.modules.analytics.warehouse import ActivityWindow, AnalyticsWarehouse, ContractRow
+from app.modules.analytics.warehouse import (
+    ActivityWindow,
+    AnalyticsWarehouse,
+    ContractRow,
+    business_event_date,
+)
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import identified_contracts
 from app.modules.ontology.mapping_allocations import quantity
@@ -38,65 +41,19 @@ class RawEvidence(BaseModel):
     review_reason: str | None = None
 
 
-class BusinessDateWarehouse(AnalyticsWarehouse):
-    def __init__(
-        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
-    ) -> None:
-        super().__init__(warehouse, context, mapping)
-        self.day = day
-
-    def scan(
-        self,
-        binding: Binding,
-        columns: Sequence[str],
-        *,
-        relation: tuple[str, Collection[str]] | None = None,
-        within_scope: bool = True,
-        identity: bool = False,
-        fingerprint: bool = False,
-        visible_batches: set[int] | None = None,
-    ) -> Iterator[tuple[object, ...]]:
-        # 正式合同标识仍使用完整的历史投影。日期只约束分析中的业务行与关联覆盖。
-        dated = not identity and binding.object == "contracts" and self.usable(binding, {"signed_date"})
-        if dated:
-            columns = (*columns, binding.fields["signed_date"])
-        rows = super().scan(
-            binding, columns, relation=relation, within_scope=within_scope, identity=identity,
-            fingerprint=fingerprint, visible_batches=visible_batches,
-        )
-        if not dated:
-            yield from rows
-            return
-        for row in rows:
-            if (signed := business_event_date(row[-1])) is None or signed <= self.day:
-                yield row[:-1]
-
-
-class ReceivablesWarehouse(BusinessDateWarehouse):
+class ReceivablesWarehouse(AnalyticsWarehouse):
     """保留业务日内回款核对采用的实际流水。"""
 
     def __init__(
         self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
     ) -> None:
-        super().__init__(warehouse, context, mapping, day)
+        super().__init__(warehouse, context, mapping, day=day)
         self.payment_rows: list[dict[str, object]] = []
         self.batch_systems = {
             batch_id: batch.source_system
             for table in warehouse.tables.values()
             for batch_id, batch in table.batches.items()
         }
-
-    def contracts(self, db: Session, number: str | None = None) -> list[ContractRow]:
-        rows = super().contracts(db, number)
-        counts = defaultdict(int)
-        for row in rows:
-            counts[text_value(row.values["contract_no"])] += 1
-        verified = self.related_keys("contracts", "contract_no", set(counts)) if counts else set()
-        return [
-            replace(row, unambiguous=contract_no in verified and counts[contract_no] == 1)
-            for row in rows
-            for contract_no in [text_value(row.values["contract_no"])]
-        ]
 
     def rows(
         self,
@@ -134,15 +91,25 @@ class ReceivablesWarehouse(BusinessDateWarehouse):
         ]
 
     def payment_sources(
-        self, contracts: list[ContractRow], totals: dict[str, Decimal | None]
+        self,
+        contracts: list[ContractRow],
+        totals: dict[str, Decimal | None],
+        day: date,
+        ambiguous_payments: set[str],
     ) -> list[RawEvidence]:
-        records = {text_value(row.values["contract_no"]): row.id for row in contracts if row.unambiguous}
+        records = {
+            text_value(row.values["contract_no"]): row.id
+            for row in contracts
+            if row.unambiguous
+            and row.signed_on is not None
+            and text_value(row.values["contract_no"]) not in ambiguous_payments
+        }
         result: dict[tuple[str, int, str, str, str, str], RawEvidence] = {}
         for row in self.payment_rows:
             number = text_value(row["contract_no"])
             date_paid = business_event_date(row["payment_date"])
             raw_number = text_value(row["raw_doc_no"])
-            if number not in records or not raw_number or (date_paid and date_paid > self.day):
+            if number not in records or not raw_number or (date_paid and date_paid > day):
                 continue
             batch = int(text_value(row["ingest_batch_id"]))
             payment_number = text_value(row["payment_no"]) or raw_number
@@ -161,13 +128,13 @@ class ReceivablesWarehouse(BusinessDateWarehouse):
         return list(result.values())
 
 
-class FulfillmentWarehouse(BusinessDateWarehouse):
+class FulfillmentWarehouse(AnalyticsWarehouse):
     """保留既有履约计算读取的来源，并由最终采用的事实筛选证据。"""
 
     def __init__(
         self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
     ) -> None:
-        super().__init__(warehouse, context, mapping, day)
+        super().__init__(warehouse, context, mapping, day=day)
         self.headers: dict[str, object] = {}
         self.work_products: dict[str, str] = {}
         self.details: dict[str, list[dict[str, object]]] = defaultdict(list)

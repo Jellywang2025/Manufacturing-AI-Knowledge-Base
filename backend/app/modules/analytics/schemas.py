@@ -18,7 +18,12 @@ type Priority = Literal["order_first", "receivables_first"]
 type OrderLabel = Literal["已确认延期", "临期未发齐", "发收有差异", "缺签收凭据"]
 type ReceivableStatus = Literal["已确认逾期", "即将到期", "资料不足·待补依据", "已结清"]
 type MissingItem = Literal[
-    "payment_term", "amount_conflict", "trigger_date", "receivable_amount", "payment_amount"
+    "payment_term",
+    "amount_conflict",
+    "trigger_date",
+    "receivable_amount",
+    "payment_amount",
+    "contract_signed_date",
 ]
 
 READ = "analytics:overview:read"

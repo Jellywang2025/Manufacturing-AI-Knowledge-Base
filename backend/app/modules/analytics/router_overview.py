@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from typing import Annotated
 from urllib.parse import quote
 
@@ -45,7 +46,12 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 @contextmanager
 def source(
-    request: Request, db: Database, context: PermissionContext, *, write: bool = False
+    request: Request,
+    db: Database,
+    context: PermissionContext,
+    *,
+    write: bool = False,
+    day: date | None = None,
 ) -> Iterator[AnalyticsWarehouse | None]:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace, write=write)
@@ -54,7 +60,7 @@ def source(
         yield None
         return
     with ruling_warehouse(request, db, workspace) as warehouse:
-        yield AnalyticsWarehouse(warehouse, context, mapping)
+        yield AnalyticsWarehouse(warehouse, context, mapping, day=day)
 
 
 @router.get("")
@@ -112,20 +118,23 @@ def apply_supplement(
 ) -> None:
     if not context.allows(READ):
         raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
-    with source(request, db, context, write=True) as warehouse:
+    today = business_date()
+    with source(request, db, context, write=True, day=today) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         assert warehouse is not None
+        if contract.signed_on is None:
+            raise HTTPException(409, "请先核对合同签订日期", headers=NO_STORE)
         if not contract.unambiguous:
             raise HTTPException(409, "存在同号合同，请先核对合同台账", headers=NO_STORE)
         previous = next(
             iter(supplement_service.revisions_for(db, context, contract.settlement_key)), None
         )
         if previous is None:
-            today = business_date()
-            paid = payments(warehouse, [contract], today).get(
-                text_value(contract.values["contract_no"])
+            paid, _ = payments(warehouse, [contract], today)
+            number = text_value(contract.values["contract_no"])
+            current = receivable_view(
+                contract, paid.get(number), None, today, warning_days(db, context), True
             )
-            current = receivable_view(contract, paid, None, today, warning_days(db, context), True)
             if current is None or not current.can_supplement:
                 raise HTTPException(409, "当前合同无需补录结算依据", headers=NO_STORE)
         supplement_service.save_revision(
@@ -174,7 +183,7 @@ def supplement_history(
     record_id: str, request: Request, db: Database, context: Read, response: Response
 ) -> list[SupplementView]:
     response.headers.update(NO_STORE)
-    with source(request, db, context) as warehouse:
+    with source(request, db, context, day=business_date()) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         return supplement_service.history(db, context, contract.settlement_key)
 
@@ -183,7 +192,7 @@ def supplement_history(
 def supplement_attachment(
     record_id: str, attachment_id: Id, request: Request, db: Database, context: Read
 ) -> Response:
-    with source(request, db, context) as warehouse:
+    with source(request, db, context, day=business_date()) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         revisions = supplement_service.revisions_for(db, context, contract.settlement_key)
         if not any(attachment_id in row.attachment_ids for row in revisions):

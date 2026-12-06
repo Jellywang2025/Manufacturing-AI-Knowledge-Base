@@ -1,6 +1,7 @@
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from json import dumps
 
@@ -22,6 +23,21 @@ from app.modules.system.models import DataScope
 TRACE = ("ingest_batch_id", "raw_doc_no")
 OWNERSHIP = {"department_id", "owner_user_id"}
 type ActivityWindow = tuple[str, Callable[[str, object], bool]]
+BUSINESS_TZ = timezone(timedelta(hours=8))
+
+
+def business_event_date(value: object) -> date | None:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        timestamp = (
+            value if isinstance(value, datetime) else datetime.fromisoformat(text_value(value))
+        )
+        if timestamp.utcoffset() is not None:
+            timestamp = timestamp.astimezone(BUSINESS_TZ)
+        return timestamp.date()
+    except (ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -31,13 +47,25 @@ class ContractRow:
     values: dict[str, object]
     unambiguous: bool
 
+    @property
+    def signed_on(self) -> date | None:
+        return business_event_date(self.values.get("signed_date"))
+
 
 class AnalyticsWarehouse:
-    def __init__(self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion):
+    def __init__(
+        self,
+        warehouse: Warehouse,
+        context: PermissionContext,
+        mapping: MappingVersion,
+        *,
+        day: date | None = None,
+    ):
         self.warehouse = warehouse
         self.context = context
         self.mapping = mapping
         self.draft = Draft.model_validate(mapping.public_draft)
+        self.day = day
 
     def bindings(self, object_code: str) -> list[Binding]:
         return [
@@ -58,6 +86,7 @@ class AnalyticsWarehouse:
         identity: bool = False,
         fingerprint: bool = False,
         visible_batches: set[int] | None = None,
+        include_future_contracts: bool = False,
     ) -> Iterator[tuple[object, ...]]:
         warehouse = self.warehouse
         table = warehouse.tables.get(binding.source.table_name)
@@ -77,6 +106,20 @@ class AnalyticsWarehouse:
         relation_column, keys = relation or (None, None)
         if relation_column is not None and relation_column not in fields:
             return
+        # 正式合同标识使用完整历史；业务记录和流水关联只采用业务日内的合同。
+        day = self.day
+        signed_column = (
+            binding.fields.get("signed_date")
+            if day is not None
+            and not identity
+            and not include_future_contracts
+            and binding.object == "contracts"
+            else None
+        )
+        if signed_column is not None and signed_column in fields:
+            columns = (*columns, signed_column)
+        else:
+            signed_column = None
         projection = exp.select(*(column(name) for name in columns)).from_(
             exp.Table(
                 this=exp.to_identifier(binding.source.table_name, quoted=True),
@@ -110,7 +153,12 @@ class AnalyticsWarehouse:
             checked_select(projection.sql("duckdb"), access, self.context)
         )
         while page := result.fetchmany(2048):
-            yield from page
+            if day is None or signed_column is None:
+                yield from page
+            else:
+                for row in page:
+                    if (signed := business_event_date(row[-1])) is None or signed <= day:
+                        yield row[:-1]
 
     def rows(
         self,
@@ -223,7 +271,9 @@ class AnalyticsWarehouse:
             covered,
         )
 
-    def related_keys(self, object_code: str, key: str, keys: set[str]) -> set[str]:
+    def related_keys(
+        self, object_code: str, key: str, keys: set[str], *, include_future_contracts: bool = False
+    ) -> set[str]:
         counts: Counter[str] = Counter()
         for binding in self.bindings(object_code):
             if field := binding.fields.get(key):
@@ -231,7 +281,11 @@ class AnalyticsWarehouse:
                 counts.update(
                     text_value(value)
                     for (value,) in self.scan(
-                        binding, (field,), relation=(field, keys), within_scope=False
+                        binding,
+                        (field,),
+                        relation=(field, keys),
+                        within_scope=False,
+                        include_future_contracts=include_future_contracts,
                     )
                 )
         return {key for key, count in counts.items() if count == 1}
@@ -381,6 +435,10 @@ class AnalyticsWarehouse:
             identities = identified_contracts(
                 db, self.warehouse, self.mapping, self.draft, key, read_rows=self.identity_rows
             )
+            if self.day is not None:
+                identities = [
+                    (original, ident) for original, ident in identities if original.key in items
+                ]
             for original, record_id in identities:
                 if (visible_row := items.get(original.key)) is not None:
                     values, witness = visible_row
