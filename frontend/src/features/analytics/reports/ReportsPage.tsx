@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Button, Feedback, Modal, Panel, ResourceState } from '../../../components/ui';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { LibraryTransfer } from '../../knowledge/library/api';
-import { AnalysisResultView } from '../playbook/AnalysisResultView';
 import { displayTime, scenes } from '../playbook/api';
 import { reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
+
+const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
 
 export function ReportsPage({ api, transfer, download, available, canRead }: {
   api: Api; transfer: LibraryTransfer; download: (report: Report) => Promise<void>;
@@ -53,7 +54,9 @@ function ReportLibrary({ api, transfer, download }: {
       </div>
       <Feedback {...action.result} message={notice || action.result.message} />
       <ResourceState state={detail}>{(report) => report.snapshot
-        ? <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
+        ? <Suspense fallback={<p role="status" className="muted">正在读取报告内容…</p>}>
+          <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
+        </Suspense>
         : <Panel title="报告内容"><p className="muted">{report.data_notice}</p></Panel>
       }</ResourceState>
       {share && <ShareReport key={selection.id} api={api} report={selection} onClose={() => setShare(false)}

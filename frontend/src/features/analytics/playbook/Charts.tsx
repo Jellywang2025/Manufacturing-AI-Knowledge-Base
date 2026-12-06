@@ -4,7 +4,7 @@ import { init, use as registerCharts, type ComposeOption } from 'echarts/core';
 import type { BarSeriesOption, LineSeriesOption } from 'echarts/charts';
 import type { GridComponentOption, LegendComponentOption, TooltipComponentOption } from 'echarts/components';
 import { SVGRenderer } from 'echarts/renderers';
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import type { ChartData } from './api';
 
 registerCharts([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, SVGRenderer]);
@@ -12,7 +12,7 @@ type Option = ComposeOption<BarSeriesOption | LineSeriesOption | GridComponentOp
 
 export default function Chart({ data, trend = false }: { data: ChartData; trend?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = ref.current;
     if (!element || !data.categories.length) return;
     const chart = init(element, undefined, {

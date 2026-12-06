@@ -1,6 +1,6 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from json import loads
+from json import dumps, loads
 
 import pytest
 from test_analytics_playbook_contract import (
@@ -508,6 +508,55 @@ def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number()
     )
     bind_raw_evidence(result)
     assert [item.model_dump()["fact_row_index"] for item in result.evidence] == [0, 1]
+
+
+def test_many_payment_originals_leave_room_for_the_authorized_contract_anchor(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.employee.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    payment = next(binding for binding in draft["bindings"] if binding["object"] == "payments")
+    payment["source"] = {"table_name": payment["source"]["table_name"]}
+    publish_mapping_and_ruling(case, draft)
+    fields = payment["fields"]
+    transactions = [
+        {
+            "payment_no": f"PAY-EVIDENCE-{index}", "contract_no": "HT-88",
+            "payment_date": case.today.isoformat(), "payment_amount": 5,
+        }
+        for index in range(6)
+    ]
+    land_sheet(
+        client, case.admin, "overview_payments", list(fields.values()),
+        [tuple(values.get(field) for field in fields) for values in transactions],
+    )
+    result = run_analysis(case, case.employee, COLLECTION)
+    row_index = next(i for i, row in enumerate(result["rows"]) if row["number"] == "HT-88")
+    prompt = loads(loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"])
+    option = next(item for item in prompt["归因候选"] if item["row_index"] == row_index)
+    authorized = next(
+        index for index, item in enumerate(result["evidence"])
+        if item.get("document_id") == case.documents["public"].id
+    )
+    assert authorized in option["evidence_indices"][:3]
+    assert result["attribution"]["row_index"] == row_index
+    assert authorized in result["attribution"]["evidence_indices"]
+    raw = next(i for i in option["evidence_indices"] if result["evidence"][i]["label"] == "回款原单")
+    assert all(item.get("document_id") != case.documents["private"].id for item in result["evidence"])
+
+    case.traffic.answer = dumps({
+        "row_index": row_index, "evidence_indices": [raw, authorized], "action_index": 2,
+    })
+    chosen = run_analysis(case, case.employee, COLLECTION)
+    assert chosen["attribution"]["evidence_indices"] == [raw, authorized]
+    saved = client.post(
+        REPORTS, headers=auth,
+        json={"analysis_id": chosen["analysis_id"], "title": "到账与合同原文归因留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    assert snapshot["attribution"]["evidence_indices"] == [raw, authorized]
 
 
 def test_stale_manual_contract_link_follows_standard_reviewability(

@@ -197,20 +197,27 @@ def framework_execution(
     reasons = set()
     evidence = []
     agreed_total = delivered_total = ZERO
+    delivery_gap = "部分框架合同缺少当前口径所需的完整发收依据。"
     for number, rows in source.items():
         complete = len(rows) == 1 and number in unique and number in covered
+        verified_deliveries = order_groups[number] <= deliveries.keys()
+        visible_agreed = complete and (
+            verified_deliveries or warehouse.context.data_scope == DataScope.ALL
+        )
         agreed = rows[0].agreed
         reason = None
         if not complete:
             reason = "部分框架合同的记录归属或订单范围无法完整核对。"
+        elif not visible_agreed:
+            reason = delivery_gap
         elif rows[0].signed_on is None:
             reason = "部分框架合同缺少可核实的签订日期，无法确认在所选业务日生效。"
         elif agreed is None or rows[0].evidence is None:
             reason = "部分框架合同缺少可定位的约定数量。"
         elif agreed == ZERO:
             reason = "部分框架合同约定数量为零。"
-        elif not order_groups[number] <= deliveries.keys():
-            reason = "部分框架合同缺少当前口径所需的完整发收依据。"
+        elif not verified_deliveries:
+            reason = delivery_gap
         else:
             agreed_total += agreed
             delivered_total += sum((deliveries[key] for key in order_groups[number]), ZERO)
@@ -219,7 +226,7 @@ def framework_execution(
         for row in rows:
             if (record := row.evidence) is not None:
                 record.observed_date = row.signed_on
-                record.observed_quantity = row.agreed if complete else None
+                record.observed_quantity = row.agreed if visible_agreed else None
                 if reason is not None:
                     record.label = "框架合同约定数量待核"
                     record.review_reason = reason

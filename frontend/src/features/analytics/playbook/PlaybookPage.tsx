@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Button, Feedback, Field, Modal } from '../../../components/ui';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { LibraryTransfer } from '../../knowledge/library/api';
-import { AnalysisResultView } from './AnalysisResultView';
 import { scenes, todayInChina, type AnalysisRun, type Scene } from './api';
+
+const AnalysisResultView = lazy(() => import('./AnalysisResultView'));
 
 export function PlaybookPage({ api, transfer, available, canRead, canReadReceivables, canSave }: {
   api: Api; transfer: LibraryTransfer; available: boolean; canRead: boolean;
@@ -54,7 +55,9 @@ export function PlaybookPage({ api, transfer, available, canRead, canReadReceiva
           <div className="analysis-result-heading"><h2>{scenes[result.scene]}</h2>
             {canSave && <Button onClick={() => setSaveOpen(true)}>保存报告</Button>}
           </div>
-          <AnalysisResultView key={result.analysis_id} result={result} api={api} transfer={transfer} />
+          <Suspense fallback={<p role="status" className="muted">正在准备分析结果…</p>}>
+            <AnalysisResultView key={result.analysis_id} result={result} api={api} transfer={transfer} />
+          </Suspense>
         </>}
         {result && saveOpen && <SaveReport api={api} result={result} onClose={() => setSaveOpen(false)}
           onSaved={() => { setSaveOpen(false); setSaved(true); }} />}

@@ -27,12 +27,17 @@ from app.core.policy import get_permission_context
 from app.modules.analytics.playbook_service import calculate_otc_facts
 from tests.test_analytics_overview_contract import checked, read
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
-from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
+from tests.test_ontology_mapping_contract import MAPPINGS, Rows, activate, land_sheet, validate
 from tests.test_system_contract import API
 
 
 def prepare_contract_quantity(
-    case: PlaybookCase, agreed: int, *, dated: bool = True, future_batches: bool = False
+    case: PlaybookCase,
+    agreed: int,
+    *,
+    dated: bool = True,
+    future_batches: bool = False,
+    scoped_shipments: bool = False,
 ) -> tuple[str, int | str]:
     client, admin = case.client, case.admin
     draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
@@ -40,6 +45,9 @@ def prepare_contract_quantity(
     bindings = {item["object"]: item for item in draft["bindings"]}
     employee_dept = read(client, case.employee.auth, f"{API}/auth/me")["dept_id"]
     chair_dept = read(client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+    framework_owner, framework_dept = (
+        (case.dept_reader.id, case.sales) if scoped_shipments else (case.chair.id, chair_dept)
+    )
 
     def day(offset: int) -> str:
         return (case.today + timedelta(days=offset)).isoformat()
@@ -70,8 +78,8 @@ def prepare_contract_quantity(
                 day(-30) if dated else None,
                 900,
                 50,
-                case.chair.id,
-                chair_dept,
+                framework_owner,
+                framework_dept,
             ),
             *(
                 (key, "C-01", "direct", day(-30), 800, 1000, case.chair.id, chair_dept)
@@ -114,35 +122,35 @@ def prepare_contract_quantity(
                     "order_quantity": 100,
                     "order_amount": 500,
                     "promised_date": day(1),
-                    "owner_user_id": case.chair.id,
-                    "department_id": chair_dept,
+                    "owner_user_id": owner,
+                    "department_id": department,
                 }.get(key)
                 for key in sales_fields
             )
-            for order, contract, opportunity in (
-                ("OTC-DIRECT", "HT-77", "CRM-DIRECT"),
-                ("OTC-FRAME", "HT-31", "CRM-FRAME"),
+            for order, contract, opportunity, owner, department in (
+                ("OTC-DIRECT", "HT-77", "CRM-DIRECT", case.chair.id, chair_dept),
+                ("OTC-FRAME", "HT-31", "CRM-FRAME", framework_owner, framework_dept),
             )
         ],
     )
     bindings["sales_orders"]["source"] = {"table_name": "raw_overview_sales_orders"}
-    land_sheet(
-        client,
-        admin,
-        "overview_shipments",
-        [
-            "shipment_no",
-            "sales_order_no",
-            "shipped_quantity",
-            "shipped_date",
-            "customer_signed_at",
-            "signed_quantity",
-        ],
-        [
-            ("SH-DIRECT", "OTC-DIRECT", 80, day(-1), day(0), 78),
-            ("SH-FRAME", "OTC-FRAME", 20, day(-1), day(0), 10),
-        ],
-    )
+    shipment_fields = [
+        "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+        "customer_signed_at", "signed_quantity",
+    ]
+    shipments: Rows = [
+        ("SH-DIRECT", "OTC-DIRECT", 80, day(-1), day(0), 78),
+        ("SH-FRAME", "OTC-FRAME", 20, day(-1), day(0), 10),
+    ]
+    if scoped_shipments:
+        shipment_fields.append("department_id")
+        shipments = [
+            (*shipments[0], chair_dept),
+            (*shipments[1], framework_dept),
+            ("SH-FRAME-RESTRICTED", "OTC-FRAME", 40, day(-1), day(0), 35, chair_dept),
+        ]
+        bindings["shipments"]["fields"]["department_id"] = "department_id"
+    land_sheet(client, admin, "overview_shipments", shipment_fields, shipments)
     bindings["shipments"]["source"] = {"table_name": "raw_overview_shipments"}
     source_name = "playbook_framework_receipts"
     source_table = f"raw_{source_name}"
@@ -304,6 +312,35 @@ def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_bus
     result = response.json()["framework_execution"]
     assert result["rate"] is None and result["agreed_quantity"] is None
     assert "缺少可核实的签订日期" in str(result["reasons"])
+
+
+def test_missing_shipment_scope_keeps_the_contract_reference_without_the_denominator(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    _, batch = prepare_contract_quantity(case, 200, scoped_shipments=True)
+    full = run_analysis(case, case.chair, FULFILLMENT)
+    assert full["framework_execution"]["rate"] == "0.76"
+    assert any(row.get("raw_doc_no") == "SH-FRAME-RESTRICTED" for row in full["evidence"])
+    auth = case.dept_reader.auth
+    scoped = run_analysis(case, case.dept_reader, FULFILLMENT)
+    assert scoped["framework_execution"]["rate"] is None
+    assert scoped["framework_execution"]["agreed_quantity"] is None
+    assert "完整发收依据" in str(scoped["framework_execution"]["reasons"])
+    assert "SH-FRAME-RESTRICTED" not in str(scoped)
+
+    saved = case.client.post(
+        REPORTS, headers=auth,
+        json={"analysis_id": scoped["analysis_id"], "title": "本部门发收待核留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(case.client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    (original,) = [
+        row for row in snapshot["evidence"] if row.get("label") == "框架合同约定数量待核"
+    ]
+    assert original["raw_doc_no"] == "HT-31" and original["batch_id"] == batch
+    assert original["observed_quantity"] is None and original["observed_date"]
+    assert "SH-FRAME-RESTRICTED" not in str(snapshot)
 
 
 def test_later_same_number_contract_does_not_change_historical_framework_execution(

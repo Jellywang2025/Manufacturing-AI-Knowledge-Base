@@ -1,14 +1,14 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/ui';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { documentPath, type LibraryTransfer } from '../../knowledge/library/api';
 import type { EvidenceReference } from '../../knowledge/review/api';
 import { OriginalPage } from '../../knowledge/review/OriginalPage';
+import Chart from './Charts';
 import { displayTime, type DocumentEvidence, type Evidence, type Snapshot } from './api';
 import './analysis.css';
 
-const Chart = lazy(() => import('./Charts'));
 const metrics: Record<string, [string, string]> = {
   unshipped_quantity: ['待发量', '件'],
   awaiting_receipt_quantity: ['已发待签收量', '件'],
@@ -65,7 +65,7 @@ function OriginalEvidence({ api, transfer, item }: {
   </>}</ResourceState>;
 }
 
-export function AnalysisResultView({ result, api, transfer }: {
+export default function AnalysisResultView({ result, api, transfer }: {
   result: Snapshot; api: Api; transfer: LibraryTransfer;
 }) {
   const [selected, setSelected] = useState<Evidence>();
@@ -137,10 +137,8 @@ export function AnalysisResultView({ result, api, transfer }: {
           </div>
         </dl>}
         <div className="analysis-charts" role="img" aria-label={`${result.chart.title}与${result.trend.title}`}>
-          <Suspense fallback={<p role="status" className="muted">正在绘制图表…</p>}>
-            <Chart data={result.chart} />
-            <Chart data={result.trend} trend />
-          </Suspense>
+          <Chart data={result.chart} />
+          <Chart data={result.trend} trend />
         </div>
         {result.rows.length ? <table className="analysis-facts">
           <thead><tr><th scope="col">业务单号</th><th scope="col">状态</th><th scope="col">核对明细</th></tr></thead>

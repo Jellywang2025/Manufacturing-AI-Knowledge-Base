@@ -784,7 +784,9 @@ def bind_raw_evidence(result: AnalysisResult) -> None:
                 item.fact_row_index = rows.get((item.object_code, item.business_no))
 
 
-def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
+def attribution_options(
+    result: AnalysisResult, *, sent_document_indices: set[int] | None = None
+) -> dict[int, Attribution]:
     options = {}
     number_counts = Counter((row.object_code, row.number) for row in result.rows)
     for index, row in enumerate(result.rows):
@@ -815,16 +817,24 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
                 matches = item.record_id == row.contract_record_id
             elif row.contract_record_id is not None:
                 priority = 1
-                matches = item.contract_record_id == row.contract_record_id
+                matches = item.contract_record_id == row.contract_record_id and (
+                    sent_document_indices is None or evidence_index in sent_document_indices
+                )
             else:
                 priority = 1
                 matches = False
             if matches:
                 indices.append((priority, evidence_index))
+        ordered = [evidence_index for _, evidence_index in sorted(indices)]
+        # 默认归因只展示三项，优先保留每种有据可查的证据。
+        first_by_kind: dict[str, int] = {}
+        for evidence_index in ordered:
+            first_by_kind.setdefault(result.evidence[evidence_index].kind, evidence_index)
+        ordered = list(dict.fromkeys((*first_by_kind.values(), *ordered)))
         options[index] = Attribution(
             row_index=index,
             reason=row.reason,
-            evidence_indices=[evidence_index for _, evidence_index in sorted(indices)[:6]],
+            evidence_indices=ordered[:6],
         )
         if len(options) == 80:
             break
@@ -854,7 +864,9 @@ def apply_guidance(
             {i: item for i, item in enumerate(result.evidence) if isinstance(item, DocumentEvidence)},
         )
         payload["合同依据"] = [item.model_fields() for item in basis]
-        options = attribution_options(result)
+        options = attribution_options(
+            result, sent_document_indices={item.evidence_index for item in basis}
+        )
         rows = payload["rows"]
         payload["rows"] = (
             [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
