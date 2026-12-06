@@ -794,8 +794,10 @@ async def run_protocol(
     local_request: EnterpriseRequest | None = None,
 ) -> None:
     send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    input_eof = False
 
     async def verify_messages() -> None:
+        nonlocal input_eof
         # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
         async with reader, send:
             async for envelope in reader:
@@ -835,6 +837,7 @@ async def run_protocol(
                 ):
                     continue
                 await send.send(envelope)
+            input_eof = True
 
     # SDK 只关闭内部队列，协议会话还要关闭实际写端，让传输层收到 EOF。
     async with writer, anyio.create_task_group() as tasks:
@@ -851,7 +854,9 @@ async def run_protocol(
         # SDK 1.30 的会话出口仅使用异步资源和 send，具体注解为内存流。
         sdk_writer = cast(MemoryObjectSendStream[SessionMessage], outbox)
         await server.run(receive, sdk_writer, server.create_initialization_options())
-        tasks.cancel_scope.cancel()
+        # 正常半关闭输入后，SDK 已关闭队列入口。先让已接管的响应写完再关闭输出。
+        if not input_eof:
+            tasks.cancel_scope.cancel()
 
 
 class ProtocolResponse(Response):

@@ -16,6 +16,8 @@ import anyio
 import httpx
 import pytest
 from anyio.streams.memory import MemoryObjectSendStream
+from fastapi import Request
+from fastapi.security import HTTPAuthorizationCredentials
 from httpx_sse import aconnect_sse
 from mcp import ClientSession, types
 from mcp.server.session import ServerSession
@@ -24,6 +26,7 @@ from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 
 from app.modules.mcp_server.transport import (
+    EnterpriseRequest,
     ProtocolOutbox,
     ToolCallAudit,
     ToolResponder,
@@ -66,6 +69,66 @@ def test_protocol_closes_transport_writer_after_input_eof() -> None:
                 client_reader.receive_nowait()
 
     asyncio.run(close_session())
+
+
+def test_input_eof_drains_the_last_accepted_business_response(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.main import create_app
+
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+
+    async def close_input() -> None:
+        action = EnterpriseRequest(
+            Request({"type": "http", "app": create_app(), "headers": [], "query_string": b""}),
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+        )
+        server = make_server(action)
+        sdk_done = anyio.Event()
+        run_sdk = server.run
+
+        async def observe_sdk_close(*args, **kwargs) -> None:
+            await run_sdk(*args, **kwargs)
+            sdk_done.set()
+
+        monkeypatch.setattr(server, "run", observe_sdk_close)
+        send, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        writer, receive = anyio.create_memory_object_stream[SessionMessage](0)
+
+        async def send_message(message: dict) -> None:
+            await send.send(SessionMessage(types.JSONRPCMessage.model_validate(message)))
+
+        with anyio.fail_after(10):
+            async with send, receive, anyio.create_task_group() as tasks:
+                tasks.start_soon(run_protocol, server, reader, writer, action)
+                await send_message({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "会话退出回归", "version": "1"},
+                    },
+                })
+                initialized = (await receive.receive()).message.root
+                assert isinstance(initialized, types.JSONRPCResponse) and initialized.id == 0
+                await send_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                await send_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": ORDERS, "arguments": {}},
+                })
+                # 先让最后一条响应抵达实际传输写端，再半关闭输入，输出继续读取。
+                while not writer.statistics().tasks_waiting_send:
+                    await anyio.sleep(0.01)
+                await send.aclose()
+                await sdk_done.wait()
+                await anyio.wait_all_tasks_blocked()
+                last = (await receive.receive()).message.root
+                assert isinstance(last, types.JSONRPCResponse) and last.id == 1
+                assert result_data(types.CallToolResult.model_validate(last.result))["rows"]
+                with pytest.raises(anyio.EndOfStream):
+                    await receive.receive()
+
+    asyncio.run(close_input())
 
 
 @pytest.mark.parametrize("change", ["revoke", "unpublish"])
