@@ -179,6 +179,7 @@ def save_proposal(
             db, workspace, context.user_id, request.app.state.storage_provider
         )
         attachment = checklist.locked_attachment(form.attachment_id)
+        form.allow_download = form.allow_download is True
         form = ReviewedTransfer(
             **form.model_dump(),
             source_object_id=attachment.object_id,

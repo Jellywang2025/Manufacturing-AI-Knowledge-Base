@@ -1,6 +1,8 @@
+import sys
 from base64 import b64decode
 from binascii import Error as Base64Error
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from json import dumps
 from typing import Any
@@ -14,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.infra.duckdb_manager import DuckDBManager, validate_workspace_segment
 from app.modules.fde_checklist.schemas import ItemInput, ItemPatch, NoteInput
 from app.modules.fde_checklist.service import WorkspaceChecklist
 from app.modules.ingestion import loader_raw, router_quality
@@ -124,6 +127,29 @@ def quality_result(db: Session, workspace: int, form: QualityQuery) -> dict[str,
     return router_quality._view(run, issues).model_dump(mode="json")
 
 
+@contextmanager
+def lock_landing(manager: DuckDBManager, workspace: int) -> Iterator[None]:
+    # HTTP 和 stdio 进程共用同厂落仓目录，进程退出时由操作系统释放锁。
+    manager.data_dir.mkdir(parents=True, exist_ok=True)
+    path = manager.data_dir / f"{validate_workspace_segment(workspace)}.fde-landing.lock"
+    if path.is_symlink():
+        raise HTTPException(409, "当前工作空间的落仓锁文件不可用")
+    with path.open("a+b") as stream:
+        stream.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise HTTPException(409, "当前工作空间有落仓请求正在处理，请稍后重试") from None
+        yield
+
+
 def load_files(
     request: Request,
     db: Session,
@@ -177,21 +203,30 @@ def load_files(
             ensure_ascii=False,
         )
         request_key = sha256(fingerprint.encode()).hexdigest()
-        existing = select(IngestionBatch).where(
-            IngestionBatch.workspace_id == workspace,
-            IngestionBatch.fde_request_key == request_key,
+        existing = (
+            select(IngestionBatch)
+            .where(
+                IngestionBatch.workspace_id == workspace,
+                IngestionBatch.fde_request_key == request_key,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         saved = None
         try:
             saved = db.scalar(existing)
-            if saved is None:
-                batch = IngestionBatch(
-                    workspace_id=workspace,
-                    source_system=item.source_system,
-                    target_table=target,
-                    filename=archive.filename,
-                    sheet_name=item.sheet_name,
-                    fde_request_key=request_key,
+            if saved is None or saved.status == "processing":
+                batch = (
+                    saved
+                    if saved is not None
+                    else IngestionBatch(
+                        workspace_id=workspace,
+                        source_system=item.source_system,
+                        target_table=target,
+                        filename=archive.filename,
+                        sheet_name=item.sheet_name,
+                        fde_request_key=request_key,
+                    )
                 )
                 saved = loader_raw.land_batch(
                     db,
@@ -204,6 +239,7 @@ def load_files(
                     archive,
                     authorize_write=authorize_write,
                     record_completed=record_completed,
+                    resume_processing=saved is not None,
                 )
         except (HTTPException, SQLAlchemyError):
             # 并发重试可能已经登记批次，提交结果未知也可以按工作空间和请求键回查。
@@ -248,7 +284,8 @@ def execute(
             "items": [gap.model_dump(mode="json") for gap in register_gaps(db, context, form.items)]
         }
     if isinstance(form, RawBatch):
-        return load_files(request, db, context, form, authorize_write, record_completed)
+        with lock_landing(request.app.state.duckdb_manager, workspace):
+            return load_files(request, db, context, form, authorize_write, record_completed)
 
     checklist = WorkspaceChecklist(
         db, workspace, context.user_id, request.app.state.storage_provider, commit_on_save=False

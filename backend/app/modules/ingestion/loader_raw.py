@@ -205,6 +205,8 @@ def _insert_raw(
     columns: list[str],
     batch: IngestionBatch,
     rows: list[NormalizedRow],
+    *,
+    replace_batch: bool = False,
 ) -> None:
     table = f"main.{_quote(target)}"
     db.execute(
@@ -220,6 +222,8 @@ def _insert_raw(
     for column in columns:
         if column.casefold() not in present:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {_quote(column)} VARCHAR")
+    if replace_batch:
+        db.execute(f"DELETE FROM {table} WHERE ingest_batch_id = ?", [batch.id])
     if rows:
         names = ", ".join(_quote(column) for column in (*columns, *_TRACE_COLUMNS))
         parameters = ", ".join("?" for _ in (*columns, *_TRACE_COLUMNS))
@@ -242,6 +246,7 @@ def land_batch(
     *,
     authorize_write: Callable[[], None] | None = None,
     record_completed: Callable[[int], None] | None = None,
+    resume_processing: bool = False,
 ) -> IngestionBatch:
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
@@ -276,7 +281,9 @@ def land_batch(
             )
             with warehouse.connect(batch.workspace_id) as raw:
                 raw.begin()
-                _insert_raw(raw, batch.target_table, columns, batch, rows)
+                _insert_raw(
+                    raw, batch.target_table, columns, batch, rows, replace_batch=resume_processing
+                )
                 batch.status = "completed"
                 batch.row_count = len(rows)
                 batch.storage_key = storage_key

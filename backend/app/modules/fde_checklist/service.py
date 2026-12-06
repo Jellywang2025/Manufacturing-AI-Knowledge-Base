@@ -208,6 +208,7 @@ class WorkspaceChecklist:
             mode="json", exclude_unset=True, exclude={"status"}
         ).items():
             setattr(item, name, value)
+        self.db.flush()
         view = self.item(item.id)
         self._save("item.update", item.id)
         return view

@@ -213,7 +213,7 @@ function DraftReview({ api, id, workspaceId }: { api: Api; id: string; workspace
         {current.summary && <p>{current.summary}</p>}
         {current.arguments && <ProposalFields values={current.arguments} />}
         {current.applied_document_id && <Link className="governance-link"
-          to={`${paths.library}/${current.applied_document_id}`}>打开已转存的企业资料</Link>}
+          to={`${paths.library}/${current.applied_document_id}?workspace=${workspaceId}`}>打开已转存的企业资料</Link>}
         {current.kind === 'ruling' && <p className="muted">裁决卡建立后，由指定的数据所有者在指标口径裁决中确认口径。</p>}
         {gateNotice}
         {!decision && <Feedback error={mutation.result.error} />}

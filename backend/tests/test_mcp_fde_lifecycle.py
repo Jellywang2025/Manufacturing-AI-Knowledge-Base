@@ -4,10 +4,16 @@ import asyncio
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from typing import cast
 
+import anyio
 import test_mcp_fde_contract as contract
+from fastapi import FastAPI
+from mcp import ClientSession
+from mcp.client.sse import sse_client
 from test_mcp_enterprise_contract import Case, serve_http
 
+from app.modules.ingestion.models import IngestionBatch
 from tests.test_system_contract import assert_status
 
 case = contract.case
@@ -152,15 +158,66 @@ def test_large_http_raw_batch_replay_returns_the_original_receipt(case: Case) ->
     token = contract.issue_fde(case)
 
     async def verify(origin: str) -> None:
-        async with contract.fde_session(origin, token) as session:
-            first = await contract.direct(session, contract.LOAD_BATCH, payload)
-            second = await contract.direct(session, contract.LOAD_BATCH, payload)
-            assert first == second
-            assert not first["failed"]
-            (receipt,) = first["items"]
-            assert receipt["row_count"] == 80
+        with anyio.fail_after(90):
+            # 此用例实际跨对象存储写入大文件，沿用官方客户端并给予独立的传输时限。
+            async with (
+                sse_client(
+                    origin + contract.FDE_SSE, headers=token.auth(), timeout=30, sse_read_timeout=60
+                ) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                first = await contract.direct(session, contract.LOAD_BATCH, payload)
+                second = await contract.direct(session, contract.LOAD_BATCH, payload)
+                assert first == second
+                assert not first["failed"]
+                (receipt,) = first["items"]
+                assert receipt["row_count"] == 80
 
     with serve_http() as origin:
         asyncio.run(verify(origin))
     stored = contract.read_list(case.client, case.admin, contract.BATCHES)
     assert len([row for row in stored if row["target_table"] == "raw_fde_large_receipt"]) == 1
+
+
+def test_raw_receipt_resumes_after_warehouse_commit_without_duplicate_rows(case: Case) -> None:
+    api = cast(FastAPI, case.client.app)
+    target = "raw_fde_resumed"
+    content = b64encode(b"raw_no,quantity\nR-1,7\nR-2,11\n").decode()
+    payload = {
+        "items": [
+            {
+                "filename": "recovered-ledger.csv",
+                "source_system": "合成离线台账",
+                "target_table": target,
+                "doc_no_column": "raw_no",
+                "content_base64": content,
+            }
+        ]
+    }
+    token = contract.issue_fde(case)
+
+    async def verify(origin: str) -> int:
+        async with contract.fde_session(origin, token) as session:
+            first = await contract.direct(session, contract.LOAD_BATCH, payload)
+            batch_id = first["items"][0]["batch_id"]
+            # 保留归档和 DuckDB 原始行，仅模拟元数据库未确认完成的现场。
+            with api.state.session_factory() as db:
+                row = db.get(IngestionBatch, batch_id)
+                assert row is not None
+                row.status = "processing"
+                row.row_count = 0
+                row.storage_key = None
+                db.commit()
+            resumed = await contract.direct(session, contract.LOAD_BATCH, payload)
+            assert resumed == first
+            return batch_id
+
+    with serve_http() as origin:
+        batch_id = asyncio.run(verify(origin))
+    receipt = contract.read(case.client, case.admin, f"{contract.BATCHES}/{batch_id}")
+    assert receipt["status"] == "completed" and receipt["row_count"] == 2
+    with api.state.duckdb_manager.connect(case.workspace, read_only=True) as duck:
+        assert duck.execute(
+            "SELECT count(*) FROM raw_fde_resumed WHERE ingest_batch_id = ?", [batch_id]
+        ).fetchone() == (2,)
