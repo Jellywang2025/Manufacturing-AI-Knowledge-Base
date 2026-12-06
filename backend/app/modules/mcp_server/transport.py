@@ -398,7 +398,7 @@ class EnterpriseRequest:
             or result["ruling_version_id"] != ruling.id
         ):
             raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
-        tools.recheck_analysis_evidence(db, facts, result, records)
+        tools.recheck_analysis_evidence(db, facts, business_day, result, records)
 
     def release_analysis(
         self,
