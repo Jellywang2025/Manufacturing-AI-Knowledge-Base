@@ -1,0 +1,225 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from json import dumps, loads
+from threading import Event, Thread
+from typing import cast
+
+import httpcore
+import httpx
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+from httpcore._sync.http11 import HTTP11Connection
+from pydantic import SecretStr
+from sqlalchemy import text
+from starlette.requests import Request
+from test_analytics_playbook_contract import COLLECTION, PlaybookCase
+from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
+from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
+
+from app.core.config import Settings
+from app.core.policy import get_permission_context
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.modules.analytics import playbook_service
+from app.modules.analytics.playbook_evidence import ModelContractBasis
+from app.modules.analytics.playbook_service import AnalysisResult, analyze_otc, calculate_otc_facts
+
+
+def test_gateway_holds_the_guard_only_across_the_real_http_body(
+    isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers_written = Event()
+    released = Event()
+    expired = False
+    expire_during_connection = False
+    config_changed = False
+    header_released = Event()
+    bodies: list[bytes] = []
+    received = Event()
+    send_headers = HTTP11Connection._send_request_headers  # pyright: ignore[reportPrivateUsage]
+
+    def write_headers(connection: HTTP11Connection, request: httpcore.Request) -> None:
+        nonlocal expired
+        send_headers(connection, request)
+        if expire_during_connection:
+            expired = True
+        headers_written.set()
+
+    monkeypatch.setattr(HTTP11Connection, "_send_request_headers", write_headers)
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            bodies.append(body)
+            received.set()
+            if body and released.wait(5):
+                data = dumps({"choices": [{"message": {"content": "已核对"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+    @contextmanager
+    def authorize_headers() -> Iterator[None]:
+        if config_changed:
+            raise HTTPException(409, "模型配置已变化")
+        try:
+            yield
+        finally:
+            header_released.set()
+
+    @contextmanager
+    def authorize() -> Iterator[None]:
+        assert headers_written.is_set()
+        assert header_released.is_set()
+        if expired:
+            raise HTTPException(401, "授权已到期")
+        try:
+            yield
+        finally:
+            released.set()
+
+    gateway = ModelGateway(Settings(
+        database_url=SecretStr(isolated_env["DATABASE_URL"]),
+        app_secret_encryption_key=SecretStr(isolated_env["APP_SECRET_ENCRYPTION_KEY"]),
+        llm_mock_mode=False,
+    ))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        config = ModelConfig(
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", model_name="synthetic",
+            api_key=SecretStr("mock-service-header"),
+        )
+        try:
+            assert gateway.answer(
+                config, "合成问题", "合成正文", authorize=authorize_headers, authorize_body=authorize
+            ) == "已核对"
+            assert received.is_set() and bodies[0]
+            expire_during_connection = True
+            headers_written.clear()
+            received.clear()
+            with pytest.raises(HTTPException, match="授权已到期"):
+                gateway.answer(
+                    config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=authorize
+                )
+            assert received.wait(5) and bodies[1] == b""
+            config_changed = True
+            headers_written.clear()
+            received.clear()
+            for body_guard in (None, authorize):
+                with pytest.raises(HTTPException, match="模型配置已变化"):
+                    gateway.answer(
+                        config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=body_guard
+                    )
+                assert not headers_written.is_set() and not received.is_set()
+        finally:
+            server.shutdown()
+            thread.join(5)
+
+
+def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_read_transaction(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    auth = case.chair.auth["Authorization"].removeprefix("Bearer ")
+    request = Request({
+        "type": "http", "app": case.client.app,
+        "headers": [(b"x-workspace-id", str(case.chair.workspace).encode())],
+        "query_string": b"",
+    })
+    events: list[str] = []
+    used: list[ModelContractBasis] = []
+    failure = ModelUnavailable()
+    deny = False
+    fail_on_write = False
+    handle = httpx.HTTPTransport.handle_request
+
+    def transport(transport: httpx.HTTPTransport, outbound: httpx.Request) -> httpx.Response:
+        events.append("transport")
+        assert not used
+        chunks: list[bytes] = []
+        assert isinstance(outbound.stream, httpx.SyncByteStream)
+        for block in outbound.stream:
+            assert events[-1] == "authorized"
+            if fail_on_write:
+                raise httpx.WriteError("测试传输未完成", request=outbound)
+            chunks.append(block)
+        assert events[-1] == "released"
+        data = b"".join(chunks)
+        payload = loads(loads(loads(data)["messages"][1]["content"])["资料"])
+        assert payload["合同依据"] == [reference.model_fields() for reference in used]
+        assert "document_id" not in data.decode() and "contract_record_id" not in data.decode()
+        events.append("response")
+        replay = httpx.Request(outbound.method, outbound.url, headers=outbound.headers, content=data)
+        return handle(transport, replay)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    with state.session_factory() as db:
+        context = get_permission_context(
+            request, db, HTTPAuthorizationCredentials(scheme="Bearer", credentials=auth)
+        )
+
+        @contextmanager
+        def approve(
+            result: AnalysisResult, basis: tuple[ModelContractBasis, ...], config: ModelConfig
+        ) -> Iterator[None]:
+            assert events[-1] == "transport"
+            assert not db.in_transaction()
+            with state.session_factory() as verification:
+                assert verification.scalar(text("SELECT 1")) == 1
+                assert result.metrics["overdue_receivables"] == 450
+                assert {item.document_id for item in basis} >= {case.documents["private"].id}
+                assert all(item.contract_record_id and item.page_no and item.bbox for item in basis)
+                assert config == state.model_gateway.default
+                if deny:
+                    raise failure
+                used.extend(basis)
+                events.append("authorized")
+                try:
+                    yield
+                finally:
+                    events.append("released")
+
+        def run() -> AnalysisResult:
+            return analyze_otc(
+                context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+                storage=state.storage_provider, gateway=state.model_gateway,
+                cipher=state.credential_cipher, authorize_model_body=approve,
+            )
+
+        calculate_otc_facts(
+            context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+            storage=state.storage_provider,
+        )
+        assert events == []
+        assert run().metrics["overdue_receivables"] == 450
+        assert events == ["transport", "authorized", "released", "response"]
+        events.clear()
+        used.clear()
+        deny = True
+        traffic_before = len(case.traffic.prompts)
+        with pytest.raises(ModelUnavailable) as denied:
+            run()
+        assert denied.value is failure and events == ["transport"]
+        assert len(case.traffic.prompts) == traffic_before
+        events.clear()
+        deny = False
+        fail_on_write = True
+        result = run()
+        assert "本次采用场景指导书的标准跟进动作。" in result.limitations
+        assert events == ["transport", "authorized", "released"]
+        events.clear()
+        configs = iter((state.model_gateway.default, ModelConfig(
+            base_url="http://new-synthetic.invalid/v1", model_name="synthetic",
+        )))
+        with monkeypatch.context() as stale:
+            stale.setattr(playbook_service, "effective_model", lambda *_: (next(configs), "environment"))
+            with pytest.raises(HTTPException, match="模型配置已变化"):
+                run()
+            assert events == []
+        monkeypatch.setattr(state.model_gateway, "available", lambda _config: False)
+        assert run().metrics["overdue_receivables"] == 450
+        assert events == []

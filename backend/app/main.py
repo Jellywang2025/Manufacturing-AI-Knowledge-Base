@@ -18,6 +18,8 @@ from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
 from app.modules.analytics.router_overview import router as overview_router
+from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMISSIONS
+from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
@@ -65,6 +67,7 @@ def create_app(
         | MAPPING_PERMISSIONS
         | RULING_PERMISSIONS
         | ANALYTICS_PERMISSIONS
+        | PLAYBOOK_PERMISSIONS
         | MCP_PERMISSIONS
     )
 
@@ -136,6 +139,7 @@ def create_app(
     app.include_router(mapping_router, prefix="/api/v1")
     app.include_router(ruling_router, prefix="/api/v1")
     app.include_router(overview_router, prefix="/api/v1")
+    app.include_router(playbook_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
     app.include_router(mcp_router, prefix="/api/v1")

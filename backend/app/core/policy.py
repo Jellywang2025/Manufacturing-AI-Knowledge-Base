@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
@@ -41,6 +41,7 @@ class PermissionContext:
     include_self: bool
     credential_type: Literal["web", "mcp"]
     role_names: tuple[str, ...] = ()
+    web_auth_version: int | None = field(default=None, repr=False, compare=False)
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions
@@ -84,7 +85,7 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
 
 
-def _web_user(db: Session, request: Request, token: str) -> User:
+def _web_user(db: Session, request: Request, token: str) -> tuple[User, int]:
     session_tokens: SessionTokens = request.app.state.session_tokens
     try:
         user_id, version = session_tokens.verify(token)
@@ -93,7 +94,7 @@ def _web_user(db: Session, request: Request, token: str) -> User:
     user = db.get(User, user_id)
     if user is None or user.auth_version != version:
         raise _unauthorized()
-    return user
+    return user, version
 
 
 def get_web_user(
@@ -103,7 +104,7 @@ def get_web_user(
 ) -> User:
     if credentials is None or len(credentials.credentials) > 4096:
         raise _unauthorized()
-    return _web_user(db, request, credentials.credentials)
+    return _web_user(db, request, credentials.credentials)[0]
 
 
 def _build_context(
@@ -111,6 +112,8 @@ def _build_context(
     workspace_id: int | None,
     user: User | None,
     token: McpToken | None,
+    *,
+    web_auth_version: int | None = None,
 ) -> PermissionContext:
     admin = bool(user and user.is_fde_admin and token is None)
     user_id = user.id if user else None
@@ -179,6 +182,7 @@ def _build_context(
         user_id is not None and DataScope.SELF_ONLY in scopes,
         "mcp" if token else "web",
         role_names=tuple(role.name for role in roles),
+        web_auth_version=web_auth_version,
     )
 
 
@@ -217,16 +221,25 @@ def get_permission_context(
         db.commit()
         return context
 
-    user = _web_user(db, request, credential)
+    user, version = _web_user(db, request, credential)
     if user.must_change_password:
         raise HTTPException(403, "请先修改初始密码")
     if user.is_fde_admin:
         if target is not None and db.get(Workspace, target) is None:
             raise HTTPException(404, "工作空间不存在")
-        return _build_context(db, target, user, None)
+        return _build_context(db, target, user, None, web_auth_version=version)
     if user.workspace_id is None or (target is not None and target != user.workspace_id):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(db, user.workspace_id, user, None)
+    return _build_context(db, user.workspace_id, user, None, web_auth_version=version)
+
+
+def require_current_web_session(context: PermissionContext, user: User | None) -> None:
+    if context.credential_type == "web" and (
+        user is None
+        or context.web_auth_version is None
+        or user.auth_version != context.web_auth_version
+    ):
+        raise _unauthorized()
 
 
 Context = Annotated[PermissionContext, Depends(get_permission_context)]

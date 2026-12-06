@@ -3,6 +3,10 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import { Brand, Button, Feedback } from '../components/ui';
 import { configureOverview, readOverview } from '../features/analytics/api';
 import { OverviewPage } from '../features/analytics/overview/OverviewPage';
+import { playbookRead, receivablesRead } from '../features/analytics/playbook/api';
+import { PlaybookPage } from '../features/analytics/playbook/PlaybookPage';
+import { createReportDownload, reportRead } from '../features/analytics/reports/api';
+import { ReportsPage } from '../features/analytics/reports/ReportsPage';
 import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth/Login';
 import { createAttachmentTransfer } from '../features/fde-checklist/api';
 import { ArchivePage } from '../features/fde-checklist/ArchivePage';
@@ -76,6 +80,7 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const scopedApi = useMemo(() => createApi(token, workspaceId, logout), [token, workspaceId, logout]);
   const attachmentTransfer = useMemo(() => createAttachmentTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
   const libraryTransfer = useMemo(() => createLibraryTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
+  const reportDownload = useMemo(() => createReportDownload(token, workspaceId, logout), [token, workspaceId, logout]);
 
   const error = profile.error ?? workspaceResource.error;
   if (error) return <main className="login-page"><div className="login-card">
@@ -93,6 +98,14 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
       <Route path={paths.overview} element={<OverviewPage key={knowledgeContext} api={scopedApi} token={token}
         workspaceId={workspaceId} logout={logout} canRead={user.is_fde_admin || user.permissions?.includes(readOverview) === true}
         canConfigure={user.is_fde_admin || user.permissions?.includes(configureOverview) === true} />} />
+      <Route path={paths.playbook} element={<PlaybookPage key={knowledgeContext} api={scopedApi}
+        transfer={libraryTransfer} available={workspaceId !== null}
+        canRead={user.is_fde_admin || user.permissions?.includes(playbookRead) === true}
+        canReadReceivables={user.is_fde_admin || user.permissions?.includes(receivablesRead) === true}
+        canSave={user.is_fde_admin || user.permissions?.includes(reportRead) === true} />} />
+      <Route path={paths.reports} element={<ReportsPage key={knowledgeContext} api={scopedApi}
+        transfer={libraryTransfer} download={reportDownload} available={workspaceId !== null}
+        canRead={user.is_fde_admin || user.permissions?.includes(reportRead) === true} />} />
       <Route path={paths.organization} element={<Organization api={scopedApi} profile={user} workspace={activeWorkspace}
         workspaces={workspaces} onWorkspaceCreated={(workspace) => {
           setCreatedWorkspaces((current) => [...current, workspace]);

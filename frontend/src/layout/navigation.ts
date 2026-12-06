@@ -5,6 +5,7 @@ type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; l
 
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
+  playbook: '/analysis/otc', reports: '/analysis/reports',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
@@ -14,8 +15,8 @@ export const paths = {
 const navigation: NavigationGroup[] = [
   { title: '经营分析', icon: BarChart3, links: [
     { to: paths.overview, label: '经营预警概览' },
-    { to: '/analysis/otc', label: 'OTC 场景分析', empty: '归集产销履约与合同回款数据后，可开展场景分析。' },
-    { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
+    { to: paths.playbook, label: 'OTC 场景分析' },
+    { to: paths.reports, label: '分析报告库' },
   ] },
   { title: '文档知识', icon: BookOpen, links: [
     { to: paths.knowledgeChat, label: '知识空间问答' },

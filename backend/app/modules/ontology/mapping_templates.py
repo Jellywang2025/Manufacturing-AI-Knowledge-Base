@@ -35,6 +35,7 @@ TEMPLATE = Template(
                     ("contract_type", "合同类型"),
                     ("signed_date", "签订日期"),
                     ("contract_amount", "合同金额"),
+                    ("contract_quantity", "合同约定数量"),
                     ("owner_user_id", "负责人账号编号"),
                     ("department_id", "归属部门编号"),
                     ("payment_node", "付款节点"),
