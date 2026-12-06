@@ -33,6 +33,7 @@ from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from mcp.shared.session import RequestResponder
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -221,7 +222,7 @@ class EnterpriseRequest:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
     def update_tool_audit(
-        self, db: Session, call: ToolCallAudit, outcome: ToolInterruption | Literal["denied"]
+        self, db: Session, call: ToolCallAudit, outcome: ToolInterruption
     ) -> None:
         entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
         if entry is None:
@@ -242,15 +243,14 @@ class EnterpriseRequest:
 
     def prepare_delivery(
         self, db: Session, call: ToolCallAudit
-    ) -> tuple[dict[str, Any], datetime, int]:
+    ) -> tuple[dict[str, Any], datetime, AuditLog]:
         call.require_running()
         assert call.prepare_result is not None
         payload = call.prepare_result(db)
         token = self.require_active_token(db)
         entry = self.audit_entry(token, call.operation, "allowed")
         db.add(entry)
-        db.flush()
-        return payload, as_utc(token.expires_at), entry.id
+        return payload, as_utc(token.expires_at), entry
 
     def authorize_protocol(
         self, db: Session, operation: str, *, check_origin: bool = False
@@ -666,7 +666,7 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
                 return
             async with db_session(action.request) as db:
                 try:
-                    payload, expires_at, entry_id = await run_in_threadpool(
+                    payload, expires_at, entry = await run_in_threadpool(
                         action.prepare_delivery, db, call
                     )
                     outbound = tool_response(response, tool_success(payload))
@@ -684,9 +684,8 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
                     # 仍持有当前授权的事务锁。标记交接后也须等成功审计提交才转发正文。
                     self.send_stream.send_nowait(pending)
                     call.handed_off = accepted = True
-                    call.entry_id = entry_id
                     with anyio.CancelScope(shield=True):
-                        await self.commit_result(db, action, call, pending, outbound)
+                        await self.commit_result(db, action, call, entry, pending, outbound)
                     return
 
                 await run_in_threadpool(db.rollback)
@@ -708,6 +707,7 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
         db: Session,
         action: EnterpriseRequest,
         call: ToolCallAudit,
+        entry: AuditLog,
         pending: AcceptedResponse,
         outbound: SessionMessage,
     ) -> None:
@@ -717,10 +717,13 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
             logger.warning("企业 MCP 出口审计提交失败 kind=%s", type(error).__name__)
             try:
                 await run_in_threadpool(db.rollback)
-                await run_in_threadpool(action.update_tool_audit, db, call, "denied")
+                # 提交结果未知时保留数据库原状。未提交行的编号可能已被其他调用重用。
+                if not (isinstance(error, DBAPIError) and error.connection_invalidated):
+                    await run_in_threadpool(action.audit, db, call, False)
             except Exception as audit_error:  # noqa: BLE001 - 数据库故障仍只交付受控错误。
                 logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(audit_error).__name__)
         else:
+            call.entry_id = entry.id
             pending.message = outbound
         finally:
             pending.audited.set()

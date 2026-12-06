@@ -24,6 +24,7 @@ from mcp.server.session import ServerSession
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
+from sqlalchemy.orm import Session
 
 from app.modules.mcp_server.transport import (
     EnterpriseRequest,
@@ -213,6 +214,45 @@ def test_queued_business_response_rechecks_authority_at_handoff(
         "mcp.call.query_orders.denied", "mcp.call.query_orders.allowed"
     ]
     assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
+
+
+def test_failed_delivery_audit_withholds_response_and_records_denial(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    allowed = "mcp.call.query_orders.allowed"
+    failed = False
+    commit = Session.commit
+
+    def fail_once(db: Session) -> None:
+        nonlocal failed
+        if not failed and any(
+            isinstance(row, AuditLog) and row.action == allowed for row in db.new
+        ):
+            failed = True
+            raise RuntimeError("模拟审计事务在提交前失败")
+        commit(db)
+
+    monkeypatch.setattr(Session, "commit", fail_once)
+
+    async def probe(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            refused = await session.call_tool(ORDERS, {})
+            if not refused.isError or refused.structuredContent is not None:
+                pytest.fail("审计未提交的调用不应交付业务响应")
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+
+    with serve_http() as origin:
+        asyncio.run(probe(origin))
+
+    calls = [
+        row for row in read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+        if row["mcp_token_id"] == token_id
+    ]
+    assert failed
+    assert [row["action"] for row in calls] == [allowed, "mcp.call.query_orders.denied"]
+    assert len({row["id"] for row in calls}) == 2
 
 
 @pytest.fixture
