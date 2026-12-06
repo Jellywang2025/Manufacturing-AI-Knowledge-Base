@@ -18,8 +18,8 @@
 .analysis-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .analysis-kpi { padding: 12px; }
 .analysis-kpi h2, .analysis-kpi span { color: var(--text-secondary); }
-.analysis-kpi strong { font-size: clamp(16px, 2vw, 22px); font-weight: 600; font-variant-numeric: tabular-nums; }
-.analysis-conclusion { font-weight: 600; line-height: 1.65; }
+.analysis-kpi strong { font-size: clamp(20px, 2vw, 22px); font-weight: 600; font-variant-numeric: tabular-nums; }
+.analysis-conclusion { font-size: 14px; font-weight: 600; line-height: 1.65; }
 .analysis-attribution { padding: 10px; margin-bottom: 8px; background: var(--bg-sidebar); }
 .analysis-attribution strong { font-weight: 600; }
 .analysis-attribution .analysis-detail-list { grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr)); }
@@ -64,6 +64,9 @@
   .analysis-with-evidence .analysis-charts { grid-template-columns: minmax(0, 1fr); }
 }
 @media (min-width: 860px) and (max-width: 1179px) {
+  .analysis-drawer .panel-body > .analysis-detail-list:only-child {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .analysis-drawer .panel-body:has(.review-original) {
     display: grid;
     grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr);
