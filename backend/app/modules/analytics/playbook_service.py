@@ -498,7 +498,8 @@ def fulfillment(
                 },
             )
         )
-    evidence = raw_sources(warehouse, "sales_orders", "销售订单", "sales_order_no", order_numbers)
+    confirmed_originals = {order.sales_order_no for order in orders if not order.review_sources}
+    evidence = raw_sources(warehouse, "sales_orders", "销售订单", "sales_order_no", confirmed_originals)
     evidence += raw_sources(
         warehouse,
         "shipments",

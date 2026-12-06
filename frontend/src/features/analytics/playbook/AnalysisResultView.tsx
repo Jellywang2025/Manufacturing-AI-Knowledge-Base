@@ -24,7 +24,16 @@ const kpis = {
 const sourceQuantities: Record<string, string> = {
   出库待核原单: '原单发货量',
   订单数量明细: '原单订单数量',
+  订单数量待核明细: '原单订单数量',
+  订单待核原单: '原单订单数量',
+  框架合同约定数量: '原单约定数量',
+  框架合同约定数量待核: '原单约定数量',
   合产分配: '原单分配数量',
+};
+const sourceDates: Record<string, string> = {
+  订单待核原单: '原单约定交期',
+  框架合同约定数量: '原单签订日期',
+  框架合同约定数量待核: '原单签订日期',
 };
 
 function OriginalEvidence({ api, transfer, item }: {
@@ -201,12 +210,14 @@ export function AnalysisResultView({ result, api, transfer }: {
           <div><dt>业务单号</dt><dd>{selected.business_no}</dd></div>
           <div><dt>来源</dt><dd>{selected.source_system}</dd></div>
           <div><dt>落仓批次</dt><dd>{selected.batch_id}</dd></div>
-          {selected.observed_date && <div><dt>原单日期</dt><dd>{selected.observed_date}</dd></div>}
+          {selected.observed_date &&
+            <div><dt>{sourceDates[selected.label] ?? '原单日期'}</dt><dd>{selected.observed_date}</dd></div>}
           {selected.observed_quantity != null && <div>
             <dt>{sourceQuantities[selected.label] ?? '原单签收量'}</dt>
             <dd>{selected.observed_quantity} 件</dd>
           </div>}
           {selected.observed_amount != null && <div><dt>原单到账金额</dt><dd>{selected.observed_amount} 元</dd></div>}
+          {selected.review_reason && <div><dt>待核原因</dt><dd>{selected.review_reason}</dd></div>}
           {(selected.observed_repetitions ?? 1) > 1 &&
             <div><dt>同批原始记录出现次数</dt><dd>{selected.observed_repetitions}</dd></div>}
           {sourceRow && <>

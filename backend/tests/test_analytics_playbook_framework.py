@@ -19,6 +19,7 @@ from test_analytics_playbook_contract import (
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_analytics_playbook_live_ui import test_live_otc_workbench as run_live_workbench
+from test_analytics_reports_contract import REPORTS
 from test_contract_link_transfer_contract import contract_records
 from test_knowledge_library_contract import Member, create_space, document_url
 
@@ -222,6 +223,11 @@ def test_framework_contract_rate_uses_scoped_orders_and_current_delivery_ruling(
     assert employee["metrics"]["framework_execution_rate"] is None
     assert "范围无法完整核对" in str(employee["framework_execution"]["reasons"])
     assert employee["framework_execution"]["agreed_quantity"] is None
+    (visible,) = [
+        item for item in employee["evidence"]
+        if item.get("label") == "框架合同约定数量待核"
+    ]
+    assert visible["raw_doc_no"] == "HT-01" and visible["observed_quantity"] is None
 
     active_version(case.client, case.chair.auth, card, SIGN, case.today)
     signed = run_analysis(case, case.chair, FULFILLMENT)
@@ -262,10 +268,26 @@ def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     playbook_case: PlaybookCase,
 ) -> None:
     case = playbook_case
-    prepare_contract_quantity(case, 0)
+    _, batch = prepare_contract_quantity(case, 0)
     result = run_analysis(case, case.chair, FULFILLMENT)
     assert result["metrics"]["framework_execution_rate"] is None
     assert "约定数量为零" in str(result["framework_execution"]["reasons"])
+    saved = case.client.post(
+        REPORTS, headers=case.chair.auth,
+        json={"analysis_id": result["analysis_id"], "title": "约定数待核留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(case.client, case.chair.auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    originals = {
+        item["raw_doc_no"]: item for item in snapshot["evidence"]
+        if item.get("label") in {"框架合同约定数量", "框架合同约定数量待核"}
+    }
+    assert set(originals) == {"HT-01", "HT-31"}
+    assert all(item["batch_id"] == batch and item["observed_date"] for item in originals.values())
+    assert originals["HT-31"]["observed_quantity"] == "50"
+    assert originals["HT-01"]["observed_quantity"] == "0"
+    assert originals["HT-01"]["review_reason"] in snapshot["framework_execution"]["reasons"]
+    assert batch in snapshot["batch_ids"]
 
 
 def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_business_day(
@@ -341,5 +363,6 @@ def test_later_same_number_contract_does_not_change_historical_framework_executi
 )
 def test_chrome_framework_contract_execution_rate(playbook_case: PlaybookCase) -> None:
     assert os.environ.get("MAKB_S2_CHROME_SCRIPT")
-    prepare_contract_quantity(playbook_case, 200)
+    agreed = 0 if os.environ["MAKB_S2_UI_FRAMEWORK"] == "zero" else 200
+    prepare_contract_quantity(playbook_case, agreed)
     run_live_workbench(playbook_case)

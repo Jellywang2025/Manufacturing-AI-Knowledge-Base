@@ -198,25 +198,35 @@ def framework_execution(
     evidence = []
     agreed_total = delivered_total = ZERO
     for number, rows in source.items():
-        if len(rows) != 1 or number not in unique or number not in covered:
-            reasons.add("部分框架合同的记录归属或订单范围无法完整核对。")
-            continue
-        agreed, record = rows[0].agreed, rows[0].evidence
-        if rows[0].signed_on is None:
-            reasons.add("部分框架合同缺少可核实的签订日期，无法确认在所选业务日生效。")
-        elif agreed is None or record is None:
-            reasons.add("部分框架合同缺少可定位的约定数量。")
+        complete = len(rows) == 1 and number in unique and number in covered
+        agreed = rows[0].agreed
+        reason = None
+        if not complete:
+            reason = "部分框架合同的记录归属或订单范围无法完整核对。"
+        elif rows[0].signed_on is None:
+            reason = "部分框架合同缺少可核实的签订日期，无法确认在所选业务日生效。"
+        elif agreed is None or rows[0].evidence is None:
+            reason = "部分框架合同缺少可定位的约定数量。"
         elif agreed == ZERO:
-            reasons.add("部分框架合同约定数量为零。")
+            reason = "部分框架合同约定数量为零。"
         elif not order_groups[number] <= deliveries.keys():
-            reasons.add("部分框架合同缺少当前口径所需的完整发收依据。")
+            reason = "部分框架合同缺少当前口径所需的完整发收依据。"
         else:
             agreed_total += agreed
             delivered_total += sum((deliveries[key] for key in order_groups[number]), ZERO)
-            evidence.append(record)
+        if reason is not None:
+            reasons.add(reason)
+        for row in rows:
+            if (record := row.evidence) is not None:
+                record.observed_date = row.signed_on
+                record.observed_quantity = row.agreed if complete else None
+                if reason is not None:
+                    record.label = "框架合同约定数量待核"
+                    record.review_reason = reason
+                evidence.append(record)
     if reasons:
         # 任何合同无法核算时，当前范围的汇总比率仍为未知。
-        return FrameworkExecution(reasons=sorted(reasons)), []
+        return FrameworkExecution(reasons=sorted(reasons)), evidence
     with localcontext(prec=28):
         rate = delivered_total / agreed_total
     return FrameworkExecution(

@@ -10,6 +10,7 @@ export type RawEvidence = {
   observed_date?: string | null; observed_quantity?: string | null; observed_amount?: string | null;
   observed_repetitions?: number;
   fact_row_index?: number | null;
+  review_reason?: string | null;
 };
 export type DocumentEvidence = {
   kind: 'document'; document_id: number; evidence_id: number; filename: string; document_version: string;

@@ -35,6 +35,7 @@ class RawEvidence(BaseModel):
     observed_quantity: Decimal | None = None
     observed_amount: Decimal | None = None
     observed_repetitions: int = 1
+    review_reason: str | None = None
 
 
 class BusinessDateWarehouse(AnalyticsWarehouse):
@@ -249,10 +250,9 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         self, orders: list[Order], work: list[WorkOrder], day: date
     ) -> list[RawEvidence]:
         order_details = {
-            order.sales_order_no
+            order.sales_order_no: order.order_quantity is None
             for order in orders
-            if order.order_quantity is not None
-            and quantity(self.headers.get(order.sales_order_no)) is None
+            if not order.review_sources and quantity(self.headers.get(order.sales_order_no)) is None
         }
         receipts = {
             (shipment.shipment_no, shipment.signed_date, shipment.signed_quantity)
@@ -295,10 +295,9 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             (order_no, self.work_products[work_no]) for work_no, order_no, _ in allocations
         }
         chosen = [
-            (row, "订单数量明细", text_value(row["sales_order_no"]), "sales_orders")
+            (row, "订单数量待核明细" if order_details[number] else "订单数量明细", number, "sales_orders")
             for row in self.details["sales_orders"]
-            if text_value(row["sales_order_no"]) in order_details
-            and quantity(row["order_quantity"]) is not None
+            if (number := text_value(row["sales_order_no"])) in order_details
         ]
         chosen.extend(
             (row, "签收明细", text_value(row["shipment_no"]), "shipments")
@@ -327,12 +326,33 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             in allocated_products
         )
         evidence: dict[tuple[int, str, str, str, str, str, str], RawEvidence] = {}
+        for order in orders:
+            for original in order.review_sources:
+                if not original.raw_doc_no:
+                    continue
+                item = RawEvidence(
+                    raw_doc_no=original.raw_doc_no, business_no=order.sales_order_no,
+                    batch_id=original.batch_id, source_system=self.batches[original.batch_id],
+                    label="订单待核原单", object_code="sales_orders",
+                    observed_date=original.promised_date, observed_quantity=original.order_quantity,
+                    review_reason="同号订单的主记录或归属待核。",
+                )
+                key = (
+                    item.batch_id, item.raw_doc_no, item.business_no, item.label,
+                    str(item.observed_date), str(item.observed_quantity), "",
+                )
+                if key in evidence:
+                    evidence[key].observed_repetitions += 1
+                else:
+                    evidence[key] = item
         for row, label, number, object_code in chosen:
             item = self.source(row, label, number, object_code)
             if item is None:
                 continue
-            if label == "订单数量明细":
+            if label in {"订单数量明细", "订单数量待核明细"}:
                 item.observed_quantity = quantity(row["order_quantity"])
+                if item.observed_quantity is None:
+                    item.review_reason = "原单数量缺失或无法解析。"
             elif label == "合产分配":
                 item.observed_quantity = quantity(row["allocated_quantity"])
             linked_order = text_value(row.get("sales_order_no"))
@@ -340,7 +360,9 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 item.batch_id, item.raw_doc_no, item.business_no, label,
                 "", str(item.observed_quantity), linked_order,
             )
-            if key in evidence and item.observed_quantity is not None:
+            if key in evidence and (
+                item.observed_quantity is not None or item.review_reason is not None
+            ):
                 evidence[key].observed_repetitions += 1
             else:
                 evidence[key] = item

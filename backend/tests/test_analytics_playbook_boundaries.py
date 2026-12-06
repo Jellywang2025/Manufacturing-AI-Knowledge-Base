@@ -158,8 +158,10 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     assert result["checks"][0]["passed"] is False
 
 
-def test_order_quantity_detail_export_keeps_both_numbers_from_the_same_original(
+@pytest.mark.parametrize("invalid_quantity", [False, True])
+def test_order_quantity_detail_export_keeps_lines_from_the_same_original(
     playbook_case: PlaybookCase,
+    invalid_quantity: bool,
 ) -> None:
     case = playbook_case
     client = case.client
@@ -169,7 +171,8 @@ def test_order_quantity_detail_export_keeps_both_numbers_from_the_same_original(
     name = "audit_quantity_lines"
     table = f"raw_{name}"
     values: Rows = [
-        ("0007", 60), ("0012", 50), ("0019", 55), ("0030", 10), ("ORD-15", 4), ("ORD-15", 7)
+        ("0007", 60), ("0012", 50), ("0019", 55), ("0030", 10),
+        ("ORD-15", 4), ("ORD-15", "数量待核" if invalid_quantity else 7),
     ]
     values.extend((f"ORD-{day:02}", 10) for day in DAYS if day != 15)
     batch = land_sheet(client, case.admin, name, ["sales_order_no", "order_quantity"], values)
@@ -185,18 +188,68 @@ def test_order_quantity_detail_export_keeps_both_numbers_from_the_same_original(
     publish_mapping_and_ruling(case, draft)
     run = run_analysis(case, case.chair, FULFILLMENT)
     order = next(row for row in run["rows"] if row["number"] == "ORD-15")
-    assert order["facts"]["订单数量"] == "11"
+    if invalid_quantity:
+        assert "订单数量" not in order["facts"] and "待发量" not in order["facts"]
+    else:
+        assert order["facts"]["订单数量"] == "11"
     saved = client.post(
         REPORTS, headers=case.chair.auth,
         json={"analysis_id": run["analysis_id"], "title": "订单数量明细回溯"},
     )
     checked(saved, 201)
     snapshot = read(client, case.chair.auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    label = "订单数量待核明细" if invalid_quantity else "订单数量明细"
     originals = [row for row in snapshot["evidence"]
-                 if row.get("label") == "订单数量明细" and row["business_no"] == "ORD-15"]
-    assert {row["observed_quantity"] for row in originals} == {"4", "7"}
+                 if row.get("label") == label and row["business_no"] == "ORD-15"]
+    assert {row["observed_quantity"] for row in originals} == {"4", None if invalid_quantity else "7"}
     assert {row["raw_doc_no"] for row in originals} == {"ORD-15"}
     assert all(row["batch_id"] == batch for row in originals) and batch in snapshot["batch_ids"]
+    if invalid_quantity:
+        assert next(row for row in originals if row["observed_quantity"] is None)["review_reason"]
+
+
+def test_order_quantity_conflicts_keep_each_authorized_original_in_the_export(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    sales = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+    sales["source"] = {"table_name": sales["source"]["table_name"]}
+    publish_mapping_and_ruling(case, draft)
+    department = read(client, auth, f"{API}/auth/me")["dept_id"]
+    fields = sales["fields"]
+
+    def source(order: str, amount: int, promised: str) -> tuple:
+        values = {
+            "sales_order_no": order, "contract_no": "HT-01", "opportunity_no": "CRM-01",
+            "customer_no": "C-01", "product_code": "P-01", "order_quantity": amount,
+            "order_amount": 100, "promised_date": promised,
+            "department_id": department, "owner_user_id": case.chair.id,
+        }
+        return tuple(values.get(field) for field in fields)
+
+    promised = [(case.today + timedelta(days=offset)).isoformat() for offset in (1, 2)]
+    batch = land_sheet(
+        client, case.admin, "overview_sales_orders", list(fields.values()),
+        [source("ORD-AUDIT", 4, promised[0]), source("ORD-AUDIT", 7, promised[1]),
+         source("ORD-AUDIT", 7, promised[1])],
+    )
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    index = next(i for i, row in enumerate(run["rows"]) if row["number"] == "ORD-AUDIT")
+    assert "待发量" not in run["rows"][index]["facts"]
+    saved = client.post(
+        REPORTS, headers=auth, json={"analysis_id": run["analysis_id"], "title": "订单待核来源"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    originals = [item for item in snapshot["evidence"] if item.get("raw_doc_no") == "ORD-AUDIT"]
+    assert {
+        (item["observed_quantity"], item["observed_date"], item["observed_repetitions"])
+        for item in originals
+    } == {("4", promised[0], 1), ("7", promised[1], 2)}
+    assert all(item["batch_id"] == batch and item["fact_row_index"] == index for item in originals)
+    assert batch in snapshot["batch_ids"]
 
 
 def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effectivity(
