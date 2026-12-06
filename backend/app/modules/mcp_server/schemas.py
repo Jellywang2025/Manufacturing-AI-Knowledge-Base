@@ -15,6 +15,12 @@ TOOL_LABELS = {
     "search_documents": "企业资料检索",
     "analyze_otc": "场景归因",
 }
+REFUSED_TOOLS = frozenset({"fde_checklist_update", "supplement_settlement"})
+TOOL_AUDIT_ACTIONS = tuple(
+    f"mcp.call.{tool}.{result}"
+    for tool in sorted(TOOL_LABELS.keys() | REFUSED_TOOLS | {"unknown"})
+    for result in ("allowed", "denied", "cancelled")
+)
 
 type Status = Literal["red", "yellow", "green"]
 type Scene = Literal["fulfillment", "receivables"]

@@ -9,6 +9,7 @@ from datetime import date
 from functools import partial
 from importlib import import_module
 from json import dumps
+from threading import Event
 from typing import Any
 from uuid import UUID
 
@@ -50,13 +51,12 @@ from app.modules.mcp_server.readiness_service import (
     require_published,
     visible_warnings,
 )
-from app.modules.mcp_server.schemas import AnalysisInput, SearchInput, Warning
+from app.modules.mcp_server.schemas import REFUSED_TOOLS, AnalysisInput, SearchInput, Warning
 from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
 from app.modules.system.service import effective_model
 
 SSE_PREFIX = "/mcp/enterprise"
 MESSAGE_PATH = "/messages"
-REFUSED_TOOLS = {"fde_checklist_update", "supplement_settlement"}
 UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
@@ -129,6 +129,17 @@ class ApprovedScope:
     warnings: list[Warning]
 
 
+@dataclass
+class ToolCallAudit:
+    operation: str
+    entry_id: int | None = None
+    cancelled: Event = field(default_factory=Event)
+
+    def require_running(self) -> None:
+        if self.cancelled.is_set():
+            raise HTTPException(409, "企业工具调用已取消")
+
+
 @dataclass(frozen=True)
 class EnterpriseRequest:
     request: Request
@@ -169,25 +180,44 @@ class EnterpriseRequest:
         if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
             raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
 
-    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
+    def require_active_tool(self, db: Session, call: ToolCallAudit) -> None:
+        call.require_running()
+        self.require_active_token(db)
+
+    @staticmethod
+    def audit_entry(token: McpToken | None, operation: str, result: str) -> AuditLog:
+        return AuditLog(
+            workspace_id=token.workspace_id if token else None,
+            user_id=token.bound_user_id if token else None,
+            mcp_token_id=token.id if token else None,
+            action=f"mcp.{operation}.{result}",
+        )
+
+    def audit(self, db: Session, operation: str | ToolCallAudit, allowed: bool) -> bool:
         token = self.token(db, lock=allowed)
         allowed = bool(
             allowed and token and token.revoked_at is None and as_utc(token.expires_at) > utc_now()
         )
-        db.add(
-            AuditLog(
-                workspace_id=token.workspace_id if token else None,
-                user_id=token.bound_user_id if token else None,
-                mcp_token_id=token.id if token else None,
-                action=f"mcp.{operation}.{'allowed' if allowed else 'denied'}",
-            )
-        )
+        name = operation.operation if isinstance(operation, ToolCallAudit) else operation
+        entry = self.audit_entry(token, name, "allowed" if allowed else "denied")
+        db.add(entry)
         db.commit()
+        if isinstance(operation, ToolCallAudit):
+            operation.entry_id = entry.id
         return allowed
 
-    async def record(self, operation: str, allowed: bool) -> bool:
+    async def record(self, operation: str | ToolCallAudit, allowed: bool) -> bool:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
+
+    def audit_cancellation(self, db: Session, call: ToolCallAudit) -> None:
+        entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
+        if entry is None:
+            db.add(self.audit_entry(self.token(db), call.operation, "cancelled"))
+        else:
+            # 在线程提交结果期间到达的取消沿用原调用的审计行和身份。
+            entry.action = f"mcp.{call.operation}.cancelled"
+        db.commit()
 
     def authorize_protocol(
         self, db: Session, operation: str, *, check_origin: bool = False
@@ -202,7 +232,7 @@ class EnterpriseRequest:
                 raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
         return context
 
-    def operate(self, db: Session, name: str, operation: str) -> dict[str, Any] | None:
+    def operate(self, db: Session, name: str, operation: ToolCallAudit) -> dict[str, Any] | None:
         permission = tools.TOOL_ACCESS[name][0]
         context = self.locked_context(db, self.context(db, permission), permission)
         with evaluated_source(self.request, db, context, write=True) as (gate, facts, today):
@@ -258,17 +288,19 @@ class EnterpriseRequest:
     def release_result(
         self,
         db: Session,
-        operation: str,
+        operation: ToolCallAudit,
         result: dict[str, Any],
         warnings: list[Warning],
     ) -> dict[str, Any] | None:
-        payload = tools.response_with_warnings(operation.removeprefix("call."), result, warnings)
+        payload = tools.response_with_warnings(
+            operation.operation.removeprefix("call."), result, warnings
+        )
         if self.audit(db, operation, True):
             return payload
         return None
 
     def analyze(
-        self, scope: ApprovedScope, permission: str, form: AnalysisInput
+        self, scope: ApprovedScope, permission: str, form: AnalysisInput, call: ToolCallAudit
     ) -> tuple[dict[str, Any], dict[int, str | None]]:
         # 场景实现由分析模块提供，企业消费只序列化同一个分析结果。
         service = import_module("app.modules.analytics.playbook_service")
@@ -284,7 +316,7 @@ class EnterpriseRequest:
                 gateway=runtime.model_gateway,
                 cipher=runtime.credential_cipher,
                 authorize_model_body=partial(
-                    self.authorize_analysis_body, scope, permission, form.business_date
+                    self.authorize_analysis_body, scope, permission, form.business_date, call
                 ),
             )
         serialized = result.model_dump(mode="json")
@@ -296,6 +328,7 @@ class EnterpriseRequest:
         scope: ApprovedScope,
         permission: str,
         business_day: date,
+        call: ToolCallAudit,
         result: Any,
         basis: tuple[object, ...],
         config: ModelConfig,
@@ -325,7 +358,7 @@ class EnterpriseRequest:
                 or evidence.guidance_material(db, facts.context, documents) != basis
             ):
                 raise HTTPException(409, "归因依据或模型配置已变化，请重新分析")
-            self.require_active_token(db)
+            self.require_active_tool(db, call)
             yield
 
     def recheck_analysis(
@@ -350,7 +383,7 @@ class EnterpriseRequest:
     def release_analysis(
         self,
         db: Session,
-        operation: str,
+        operation: ToolCallAudit,
         permission: str,
         scope: ApprovedScope,
         business_day: date,
@@ -364,7 +397,7 @@ class EnterpriseRequest:
     def release_documents(
         self,
         db: Session,
-        operation: str,
+        operation: ToolCallAudit,
         permission: str,
         scope: ApprovedScope,
         service: tools.DocumentSearch,
@@ -375,7 +408,7 @@ class EnterpriseRequest:
             return self.release_result(db, operation, result, scope.warnings)
 
     async def call(
-        self, tool: str, arguments: dict[str, Any], operation: str
+        self, tool: str, arguments: dict[str, Any], operation: ToolCallAudit
     ) -> dict[str, Any] | None:
         async with db_session(self.request) as db:
             if tool not in tools.TOOL_ACCESS:
@@ -393,7 +426,7 @@ class EnterpriseRequest:
                 form,
                 lambda db: self.context(db, permission),
                 lambda db: self.confirmed_source(db, permission, scope),
-                self.require_active_token,
+                partial(self.require_active_tool, call=operation),
             )
             ranked = await service.run()
             async with db_session(self.request) as db:
@@ -410,7 +443,8 @@ class EnterpriseRequest:
         assert isinstance(form, AnalysisInput)
         if form.scene == "receivables" and not scope.context.allows(tools.RECEIVABLE_METRICS):
             raise HTTPException(403, FORBIDDEN)
-        analysis = await run_in_threadpool(self.analyze, scope, permission, form)
+        # 分析线程自持只读会话，取消后不等候模型回包，也不会进入业务结果放行。
+        analysis = await asyncio.to_thread(self.analyze, scope, permission, form, operation)
         async with db_session(self.request) as db:
             return await run_in_threadpool(
                 self.release_analysis,
@@ -467,12 +501,13 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
         await protocol_access(await incoming(), "ping")
         return types.ServerResult(types.EmptyResult())
 
-    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
-        action = await incoming()
-        name = request.params.name
-        operation = tool_operation(name)
+    async def tool_result(
+        action: EnterpriseRequest, request: types.CallToolRequest, operation: ToolCallAudit
+    ) -> types.ServerResult:
         try:
-            result = await action.call(name, request.params.arguments or {}, operation)
+            result = await action.call(
+                request.params.name, request.params.arguments or {}, operation
+            )
         except HTTPException as error:
             await action.record(operation, False)
             if error.status_code in {401, 403, 404}:
@@ -496,6 +531,23 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
                 structuredContent=result,
             )
         )
+
+    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
+        action = await incoming()
+        call = ToolCallAudit(tool_operation(request.params.name))
+        try:
+            result = await tool_result(action, request, call)
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            return result
+        except anyio.get_cancelled_exc_class():
+            call.cancelled.set()
+            try:
+                with anyio.CancelScope(shield=True):
+                    async with db_session(action.request) as db:
+                        await run_in_threadpool(action.audit_cancellation, db, call)
+            except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
+                logger.warning("企业 MCP 取消审计写入失败 kind=%s", type(error).__name__)
+            raise
 
     # 直接注册 SDK 请求处理器，避免工具名缓存跨身份，并在参数校验前保留拒绝审计。
     server.request_handlers[types.ListToolsRequest] = list_tools
