@@ -1,10 +1,12 @@
 import csv
 import io
+from _thread import LockType
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import PurePath
 from threading import Lock
+from weakref import WeakValueDictionary
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
@@ -21,7 +23,7 @@ from app.infra.minio_client import StorageProvider
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
 from app.modules.ingestion.connectors_db import MAX_ROWS
 from app.modules.ingestion.models import IngestionBatch
-from app.modules.system.models import utc_now
+from app.modules.system.models import Workspace, utc_now
 from app.modules.system.service import audit
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -29,7 +31,8 @@ MAX_COLUMNS = 256
 _TRACE_COLUMNS = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 _DOC_COLUMNS = ("doc_no", "单号", "编号")
 _CUSTOMER_COLUMNS = frozenset({"customer_no", "客户编号", "客户单号"})
-_WRITE_LOCKS = tuple(Lock() for _ in range(32))
+_WRITE_LOCKS: WeakValueDictionary[int, LockType] = WeakValueDictionary()
+_WRITE_LOCKS_GUARD = Lock()
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
 type NormalizedRow = tuple[tuple[str | None, ...], str]
@@ -246,7 +249,10 @@ def land_batch(
     db.commit()
     storage_key = None
     raw_committed = False
-    lock = _WRITE_LOCKS[batch.workspace_id % len(_WRITE_LOCKS)]
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(batch.workspace_id)
+        if lock is None:
+            lock = _WRITE_LOCKS[batch.workspace_id] = Lock()
     with lock:
         try:
             if archive:
@@ -257,6 +263,12 @@ def land_batch(
                     archive.content,
                     content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
                 )
+            # 归档完成后才获取锁，正式可见顺序统一为工作空间、DuckDB、批次提交。
+            db.scalar(
+                select(Workspace.id)
+                .where(Workspace.id == batch.workspace_id)
+                .with_for_update(read=True)
+            )
             with warehouse.connect(batch.workspace_id) as raw:
                 raw.begin()
                 _insert_raw(raw, batch.target_table, columns, batch, rows)

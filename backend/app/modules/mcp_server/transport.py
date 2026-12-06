@@ -1,0 +1,736 @@
+import asyncio
+import logging
+import os
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import date
+from functools import partial
+from importlib import import_module
+from json import dumps
+from typing import Any
+from uuid import UUID
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials
+from mcp import types
+from mcp.server import Server
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
+from mcp.server.sse import SseServerTransport
+from mcp.server.stdio import stdio_server
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import ServerMessageMetadata, SessionMessage
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.core.policy import PermissionContext, bearer, get_permission_context
+from app.core.security import TOKEN_PREFIX, hash_mcp_token
+from app.infra.db import db_session
+from app.infra.model_gateway import ModelConfig, ModelUnavailable
+from app.modules.analytics.overview_service import effective_ruling
+from app.modules.analytics.warehouse import AnalyticsWarehouse
+from app.modules.knowledge.qa_material import lock_readers
+from app.modules.mcp_server import enterprise_tools as tools
+from app.modules.mcp_server.readiness_service import (
+    UNPUBLISHED,
+    Gate,
+    evaluated_source,
+    gate_warnings,
+    lock_publication_workspace,
+    require_published,
+    visible_warnings,
+)
+from app.modules.mcp_server.schemas import AnalysisInput, SearchInput, Warning
+from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
+from app.modules.system.service import effective_model
+
+SSE_PREFIX = "/mcp/enterprise"
+MESSAGE_PATH = "/messages"
+REFUSED_TOOLS = {"fde_checklist_update", "supplement_settlement"}
+UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
+FORBIDDEN = "当前权限或发布状态不允许此操作"
+logger = logging.getLogger(__name__)
+type Protocol = Server[dict[str, Any], Request]
+
+
+def tool_operation(name: object) -> str:
+    known = isinstance(name, str) and (name in tools.TOOL_ACCESS or name in REFUSED_TOOLS)
+    return f"call.{name if known else 'unknown'}"
+
+
+def message_operation(message: object) -> str:
+    if isinstance(message, types.JSONRPCRequest):
+        if message.method == "tools/call":
+            return tool_operation((message.params or {}).get("name"))
+        return {"initialize": "initialize", "ping": "ping", "tools/list": "list_tools"}.get(
+            message.method, "message"
+        )
+    return "message"
+
+
+async def rejected_operation(scope: Scope, receive: Receive) -> str:
+    operation = "message"
+
+    async def inspect_body(scope: Scope, receive: Receive, _send: Send) -> None:
+        nonlocal operation
+        try:
+            envelope = types.JSONRPCMessage.model_validate_json(
+                await Request(scope, receive).body()
+            ).root
+        except (ClientDisconnect, ValidationError):
+            return
+        operation = message_operation(envelope)
+
+    async def ignore_size_rejection(_message: Message) -> None:
+        pass
+
+    # 仅尝试识别已到达的有界消息。凭据拒绝和断流不能等候请求体传输。
+    with anyio.move_on_after(0.25):
+        await RequestBodyLimitMiddleware(inspect_body, DEFAULT_MAX_REQUEST_BODY_SIZE)(
+            scope, receive, ignore_size_rejection
+        )
+    return operation
+
+
+def sdk_private_logging() -> None:
+    # SDK 的调试消息及解析异常可能含客户请求或业务返回。应用审计只记录稳定动作码。
+    for name in (
+        "mcp.server.sse",
+        "mcp.server.stdio",
+        "mcp.server.lowlevel.server",
+        "mcp.shared.session",
+    ):
+        logging.getLogger(name).disabled = True
+
+
+def credential_hash(credentials: HTTPAuthorizationCredentials | None) -> str | None:
+    if credentials is None:
+        return None
+    value = credentials.credentials
+    if not value.startswith(TOKEN_PREFIX) or len(value) > 4096:
+        return None
+    return hash_mcp_token(value)
+
+
+@dataclass(frozen=True)
+class ApprovedScope:
+    context: PermissionContext
+    gate: Gate
+    warnings: list[Warning]
+
+
+@dataclass(frozen=True)
+class EnterpriseRequest:
+    request: Request
+    credentials: HTTPAuthorizationCredentials | None = field(repr=False)
+
+    def context(self, db: Session, permission: str | None = None) -> PermissionContext:
+        if credential_hash(self.credentials) is None:
+            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+        try:
+            context = get_permission_context(self.request, db, self.credentials)
+        except HTTPException as error:
+            if error.status_code == 403:
+                # 工作空间选择错误时，仍优先拒绝已经失效的凭据。
+                neutral = Request(
+                    {"type": "http", "app": self.request.app, "headers": [], "query_string": b""}
+                )
+                get_permission_context(neutral, db, self.credentials)
+            raise
+        if context.credential_type != "mcp" or context.is_fde_admin:
+            raise HTTPException(403, FORBIDDEN)
+        if permission is not None and not context.allows(permission):
+            raise HTTPException(403, FORBIDDEN)
+        return context
+
+    def token(self, db: Session, *, lock: bool = False) -> McpToken | None:
+        digest = credential_hash(self.credentials)
+        if digest is None:
+            return None
+        query = (
+            select(McpToken)
+            .where(McpToken.token_hash == digest)
+            .execution_options(populate_existing=True)
+        )
+        return db.scalar(query.with_for_update(read=True) if lock else query)
+
+    def require_active_token(self, db: Session) -> None:
+        token = self.token(db, lock=True)
+        if not token or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
+            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+
+    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
+        token = self.token(db, lock=allowed)
+        allowed = bool(
+            allowed and token and token.revoked_at is None and as_utc(token.expires_at) > utc_now()
+        )
+        db.add(
+            AuditLog(
+                workspace_id=token.workspace_id if token else None,
+                user_id=token.bound_user_id if token else None,
+                mcp_token_id=token.id if token else None,
+                action=f"mcp.{operation}.{'allowed' if allowed else 'denied'}",
+            )
+        )
+        db.commit()
+        return allowed
+
+    async def record(self, operation: str, allowed: bool) -> bool:
+        async with db_session(self.request) as db:
+            return await run_in_threadpool(self.audit, db, operation, allowed)
+
+    def authorize_protocol(
+        self, db: Session, operation: str, *, check_origin: bool = False
+    ) -> PermissionContext:
+        context = self.context(db)
+        if check_origin:
+            enforce_origin(self.request)
+        context = self.locked_context(db, context)
+        with evaluated_source(self.request, db, context, write=True) as (gate, _, _):
+            require_published(gate)
+            if not self.audit(db, operation, True):
+                raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+        return context
+
+    def operate(self, db: Session, name: str, operation: str) -> dict[str, Any] | None:
+        permission = tools.TOOL_ACCESS[name][0]
+        context = self.locked_context(db, self.context(db, permission), permission)
+        with evaluated_source(self.request, db, context, write=True) as (gate, facts, today):
+            require_published(gate)
+            assert facts is not None
+            result, orders = tools.operating_data(db, context, facts, today, name)
+            return self.release_result(
+                db, operation, result, visible_warnings(gate, context, orders)
+            )
+
+    def snapshot(self, db: Session, permission: str) -> ApprovedScope:
+        context = self.context(db, permission)
+        with evaluated_source(self.request, db, context) as (gate, facts, today):
+            require_published(gate)
+            return ApprovedScope(context, gate, gate_warnings(db, context, gate, facts, today))
+
+    def locked_context(
+        self,
+        db: Session,
+        expected: PermissionContext,
+        permission: str | None = None,
+    ) -> PermissionContext:
+        # 先锁令牌和组织授权，再取得工作空间锁。审计和最终结论共用外层事务。
+        self.require_active_token(db)
+        workspace = expected.selected_workspace()
+        lock_readers(db, workspace, {expected.user_id} if expected.user_id is not None else set())
+        lock_publication_workspace(db, workspace)
+        # 同源鉴权在保存点提交自己的审计，外层的权限行锁和工作空间行锁继续持有。
+        with Session(bind=db.connection(), join_transaction_mode="create_savepoint") as auth:
+            current = self.context(auth, permission)
+        if current != expected:
+            raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
+        return current
+
+    @contextmanager
+    def confirmed_source(
+        self,
+        db: Session,
+        permission: str,
+        expected: ApprovedScope,
+    ) -> Iterator[AnalyticsWarehouse]:
+        current = self.locked_context(db, expected.context, permission)
+        with evaluated_source(self.request, db, current, write=True) as (gate, facts, today):
+            require_published(gate)
+            if (
+                gate != expected.gate
+                or gate_warnings(db, current, gate, facts, today) != expected.warnings
+            ):
+                raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
+            assert facts is not None
+            yield facts
+
+    def release_result(
+        self,
+        db: Session,
+        operation: str,
+        result: dict[str, Any],
+        warnings: list[Warning],
+    ) -> dict[str, Any] | None:
+        payload = tools.response_with_warnings(operation.removeprefix("call."), result, warnings)
+        if self.audit(db, operation, True):
+            return payload
+        return None
+
+    def analyze(
+        self, scope: ApprovedScope, permission: str, form: AnalysisInput
+    ) -> tuple[dict[str, Any], dict[int, str | None]]:
+        # 场景实现由分析模块提供，企业消费只序列化同一个分析结果。
+        service = import_module("app.modules.analytics.playbook_service")
+        runtime = self.request.app.state
+        with runtime.session_factory() as db:
+            result = service.analyze_otc(
+                scope.context,
+                form.scene,
+                form.business_date,
+                db=db,
+                manager=runtime.duckdb_manager,
+                storage=runtime.storage_provider,
+                gateway=runtime.model_gateway,
+                cipher=runtime.credential_cipher,
+                authorize_model_body=partial(
+                    self.authorize_analysis_body, scope, permission, form.business_date
+                ),
+            )
+        serialized = result.model_dump(mode="json")
+        return serialized, tools.analysis_records(tools.analysis_documents(result))
+
+    @contextmanager
+    def authorize_analysis_body(
+        self,
+        scope: ApprovedScope,
+        permission: str,
+        business_day: date,
+        result: Any,
+        basis: tuple[object, ...],
+        config: ModelConfig,
+    ) -> Iterator[None]:
+        runtime = self.request.app.state
+        evidence = import_module("app.modules.analytics.playbook_evidence")
+        documents = tools.analysis_documents(result)
+        with (
+            runtime.session_factory() as db,
+            self.confirmed_source(db, permission, scope) as facts,
+        ):
+            self.recheck_analysis(
+                db,
+                facts,
+                business_day,
+                result.model_dump(mode="json"),
+                tools.analysis_records(documents),
+            )
+            current_config, _ = effective_model(
+                db,
+                scope.context.selected_workspace(),
+                runtime.credential_cipher,
+                runtime.model_gateway,
+            )
+            if (
+                current_config != config
+                or evidence.guidance_material(db, facts.context, documents) != basis
+            ):
+                raise HTTPException(409, "归因依据或模型配置已变化，请重新分析")
+            self.require_active_token(db)
+            yield
+
+    def recheck_analysis(
+        self,
+        db: Session,
+        facts: AnalyticsWarehouse,
+        business_day: date,
+        result: dict[str, Any],
+        records: dict[int, str | None],
+    ) -> None:
+        ruling = effective_ruling(
+            db, facts.context.selected_workspace(), facts.mapping.id, business_day
+        )
+        if (
+            result["mapping_version_id"] != facts.mapping.id
+            or ruling is None
+            or result["ruling_version_id"] != ruling.id
+        ):
+            raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
+        tools.recheck_analysis_evidence(db, facts, result, records)
+
+    def release_analysis(
+        self,
+        db: Session,
+        operation: str,
+        permission: str,
+        scope: ApprovedScope,
+        business_day: date,
+        analysis: tuple[dict[str, Any], dict[int, str | None]],
+    ) -> dict[str, Any] | None:
+        result, records = analysis
+        with self.confirmed_source(db, permission, scope) as facts:
+            self.recheck_analysis(db, facts, business_day, result, records)
+            return self.release_result(db, operation, result, scope.warnings)
+
+    def release_documents(
+        self,
+        db: Session,
+        operation: str,
+        permission: str,
+        scope: ApprovedScope,
+        service: tools.DocumentSearch,
+        ranked: tools.RankedDocuments,
+    ) -> dict[str, Any] | None:
+        with self.confirmed_source(db, permission, scope):
+            result = service.confirm(db, scope.context, ranked)
+            return self.release_result(db, operation, result, scope.warnings)
+
+    async def call(
+        self, tool: str, arguments: dict[str, Any], operation: str
+    ) -> dict[str, Any] | None:
+        async with db_session(self.request) as db:
+            if tool not in tools.TOOL_ACCESS:
+                await run_in_threadpool(self.context, db)
+                raise HTTPException(403, FORBIDDEN)
+            permission, schema = tools.TOOL_ACCESS[tool]
+            form = schema.model_validate(arguments)
+            if type(form) is tools.ToolInput:
+                return await run_in_threadpool(self.operate, db, tool, operation)
+            scope = await run_in_threadpool(self.snapshot, db, permission)
+
+        if isinstance(form, SearchInput):
+            service = tools.DocumentSearch(
+                self.request,
+                form,
+                lambda db: self.context(db, permission),
+                lambda db: self.confirmed_source(db, permission, scope),
+                self.require_active_token,
+            )
+            ranked = await service.run()
+            async with db_session(self.request) as db:
+                return await run_in_threadpool(
+                    self.release_documents,
+                    db,
+                    operation,
+                    permission,
+                    scope,
+                    service,
+                    ranked,
+                )
+
+        assert isinstance(form, AnalysisInput)
+        if form.scene == "receivables" and not scope.context.allows(tools.RECEIVABLE_METRICS):
+            raise HTTPException(403, FORBIDDEN)
+        analysis = await run_in_threadpool(self.analyze, scope, permission, form)
+        async with db_session(self.request) as db:
+            return await run_in_threadpool(
+                self.release_analysis,
+                db,
+                operation,
+                permission,
+                scope,
+                form.business_date,
+                analysis,
+            )
+
+
+def failure(message: str) -> types.ServerResult:
+    return types.ServerResult(
+        types.CallToolResult(
+            content=[types.TextContent(type="text", text=message)],
+            isError=True,
+        )
+    )
+
+
+def protocol_error(error: HTTPException) -> types.ErrorData:
+    if error.status_code == 401:
+        return types.ErrorData(code=-32001, message=UNAUTHORIZED)
+    if error.detail == UNPUBLISHED:
+        return types.ErrorData(code=-32003, message=UNPUBLISHED)
+    return types.ErrorData(code=-32002, message=FORBIDDEN)
+
+
+async def protocol_access(action: EnterpriseRequest, operation: str) -> PermissionContext:
+    try:
+        async with db_session(action.request) as db:
+            return await run_in_threadpool(action.authorize_protocol, db, operation)
+    except HTTPException as error:
+        await action.record(operation, False)
+        raise McpError(protocol_error(error)) from error
+
+
+def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
+    server = Server[dict[str, Any], Request]("制造业 AI 知识中心 · 企业消费")
+
+    async def incoming() -> EnterpriseRequest:
+        if local_request is not None:
+            return local_request
+        request = server.request_context.request
+        assert request is not None
+        return EnterpriseRequest(request, await bearer(request))
+
+    async def list_tools(_request: types.ListToolsRequest) -> types.ServerResult:
+        context = await protocol_access(await incoming(), "list_tools")
+        return types.ServerResult(types.ListToolsResult(tools=tools.list_tools(context)))
+
+    async def ping(_request: types.PingRequest) -> types.ServerResult:
+        await protocol_access(await incoming(), "ping")
+        return types.ServerResult(types.EmptyResult())
+
+    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
+        action = await incoming()
+        name = request.params.name
+        operation = tool_operation(name)
+        try:
+            result = await action.call(name, request.params.arguments or {}, operation)
+        except HTTPException as error:
+            await action.record(operation, False)
+            if error.status_code in {401, 403, 404}:
+                return failure(protocol_error(error).message)
+            return failure("业务依据或配置已变化，请稍后重试")
+        except ValidationError:
+            await action.record(operation, False)
+            return failure("调用参数格式不正确")
+        except ModelUnavailable:
+            await action.record(operation, False)
+            return failure("模型暂不可用，请稍后重试")
+        except Exception as error:  # noqa: BLE001 - 协议返回和日志均不得暴露业务载荷
+            logger.warning("企业 MCP 调用失败 kind=%s", type(error).__name__)
+            await action.record(operation, False)
+            return failure("暂时无法完成调用，请稍后重试")
+        if result is None:
+            return failure(UNAUTHORIZED)
+        return types.ServerResult(
+            types.CallToolResult(
+                content=[types.TextContent(type="text", text=dumps(result, ensure_ascii=False))],
+                structuredContent=result,
+            )
+        )
+
+    # 直接注册 SDK 请求处理器，避免工具名缓存跨身份，并在参数校验前保留拒绝审计。
+    server.request_handlers[types.ListToolsRequest] = list_tools
+    server.request_handlers[types.CallToolRequest] = call_tool
+    server.request_handlers[types.PingRequest] = ping
+    return server
+
+
+async def run_protocol(
+    server: Protocol,
+    reader: MemoryObjectReceiveStream[SessionMessage | Exception],
+    writer: MemoryObjectSendStream[SessionMessage],
+    local_request: EnterpriseRequest | None = None,
+) -> None:
+    send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+
+    async def verify_messages() -> None:
+        # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
+        async with reader, send:
+            async for envelope in reader:
+                if not isinstance(envelope, SessionMessage):
+                    if local_request is not None:
+                        await local_request.record("message", False)
+                    continue
+                message = envelope.message.root
+                action = local_request
+                if action is None:
+                    assert isinstance(envelope.metadata, ServerMessageMetadata)
+                    request = envelope.metadata.request_context
+                    assert isinstance(request, Request)
+                    action = EnterpriseRequest(request, await bearer(request))
+                try:
+                    if isinstance(message, types.JSONRPCRequest) and message.method == "initialize":
+                        await protocol_access(action, "initialize")
+                    else:
+                        async with db_session(action.request) as db:
+                            await run_in_threadpool(action.context, db)
+                except (HTTPException, McpError) as error:
+                    if isinstance(error, HTTPException):
+                        await action.record(message_operation(message), False)
+                        details = protocol_error(error)
+                    else:
+                        details = error.error
+                    if isinstance(message, types.JSONRPCRequest):
+                        denied = types.JSONRPCError(
+                            jsonrpc="2.0",
+                            id=message.id,
+                            error=details,
+                        )
+                        await writer.send(SessionMessage(types.JSONRPCMessage(denied)))
+                    continue
+                await send.send(envelope)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(verify_messages)
+        await server.run(receive, writer, server.create_initialization_options())
+        tasks.cancel_scope.cancel()
+
+
+class ProtocolResponse(Response):
+    def __init__(self, handler: ASGIApp, digest: str) -> None:
+        super().__init__()
+        self.handler = handler
+        self.digest = digest
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # SDK 把 SSE 会话绑定到精确的凭据身份。用于绑定的摘要不进入协议和应用审计。
+        scope["user"] = AuthenticatedUser(AccessToken(token="", client_id=self.digest, scopes=[]))
+        await self.handler(scope, receive, send)
+
+
+def enterprise_router() -> APIRouter:
+    sdk_private_logging()
+    router = APIRouter(prefix=SSE_PREFIX, include_in_schema=False)
+    transport = SseServerTransport(SSE_PREFIX + MESSAGE_PATH)
+    server = make_server()
+    connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
+
+    def close_credential_streams(digest: str | None) -> None:
+        if digest is not None:
+            for connection in tuple(connections.get(digest, ())):
+                connection.cancel()
+
+    async def connect(scope: Scope, receive: Receive, send: Send) -> None:
+        identity = scope["user"]
+        assert isinstance(identity, AuthenticatedUser)
+        digest = identity.access_token.client_id
+        started, completed = False, False
+
+        async def stream_send(message: Message) -> None:
+            nonlocal started, completed
+            await send(message)
+            if message["type"] == "http.response.start":
+                started = True
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                completed = True
+
+        with anyio.CancelScope() as connection:
+            registered = connections[digest]
+            registered.add(connection)
+            try:
+                async with transport.connect_sse(scope, receive, stream_send) as (reader, writer):
+                    await run_protocol(server, reader, writer)
+            finally:
+                registered.discard(connection)
+                if not registered:
+                    connections.pop(digest, None)
+        if connection.cancel_called:
+            if started and not completed:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            elif not started:
+                await JSONResponse(
+                    {"detail": UNAUTHORIZED},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
+
+    @router.get("/sse")
+    async def get_sse(request: Request) -> Response:
+        credentials = await bearer(request)
+        action = EnterpriseRequest(request, credentials)
+        digest = credential_hash(credentials)
+        try:
+            async with db_session(request) as db:
+                await run_in_threadpool(action.authorize_protocol, db, "connect", check_origin=True)
+        except HTTPException as error:
+            await action.record("connect", False)
+            if error.status_code == 401:
+                close_credential_streams(digest)
+            raise
+        assert digest is not None
+        return ProtocolResponse(connect, digest)
+
+    @router.post(MESSAGE_PATH)
+    async def post_message(request: Request) -> Response:
+        credentials = await bearer(request)
+        action = EnterpriseRequest(request, credentials)
+        digest = credential_hash(credentials)
+        if digest is None:
+            await action.record("message", False)
+            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+
+        async def authenticate_message(
+            scope: Scope, receive: Receive, send: Send, *, inspect_body: bool = True
+        ) -> bool:
+            try:
+                async with db_session(request) as db:
+                    await run_in_threadpool(action.context, db)
+            except HTTPException as error:
+                operation = await rejected_operation(scope, receive) if inspect_body else "message"
+                await action.record(operation, False)
+                try:
+                    await JSONResponse(
+                        {"detail": UNAUTHORIZED if error.status_code == 401 else FORBIDDEN},
+                        status_code=error.status_code,
+                        headers=error.headers,
+                    )(scope, receive, send)
+                finally:
+                    if error.status_code == 401:
+                        close_credential_streams(digest)
+                return False
+            return True
+
+        async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+            if not await authenticate_message(scope, receive, send):
+                return
+
+            try:
+                enforce_origin(request)
+                UUID(hex=request.query_params.get("session_id", ""))
+            except (ValueError, HTTPException) as error:
+                await action.record("message", False)
+                detail = FORBIDDEN if isinstance(error, HTTPException) else "会话标识无效"
+                await JSONResponse(
+                    {"detail": detail}, status_code=403 if isinstance(error, HTTPException) else 400
+                )(scope, receive, send)
+                return
+
+            async def audit_rejection(message: Message) -> None:
+                if message["type"] == "http.response.start" and message["status"] >= 400:
+                    await action.record("message", False)
+                await send(message)
+
+            replaced_size_response = False
+
+            async def reject_oversize(message: Message) -> None:
+                nonlocal replaced_size_response
+                if message["type"] == "http.response.start" and message["status"] == 413:
+                    replaced_size_response = not await authenticate_message(
+                        scope, receive, send, inspect_body=False
+                    )
+                if not replaced_size_response:
+                    await audit_rejection(message)
+
+            async def forward(scope: Scope, receive: Receive, _send: Send) -> None:
+                # 凭据可能在等待有界请求体时吊销。验证通过后才进入官方 SDK。
+                if await authenticate_message(scope, receive, send):
+                    await transport.handle_post_message(scope, receive, audit_rejection)
+
+            await RequestBodyLimitMiddleware(forward, DEFAULT_MAX_REQUEST_BODY_SIZE)(
+                scope, receive, reject_oversize
+            )
+
+        return ProtocolResponse(dispatch, digest)
+
+    return router
+
+
+def enforce_origin(request: Request) -> None:
+    origins = request.headers.getlist("Origin")
+    if origins and origins != [f"{request.url.scheme}://{request.url.netloc}"]:
+        raise HTTPException(403, FORBIDDEN)
+
+
+async def run_stdio() -> None:
+    from app.main import create_app
+
+    sdk_private_logging()
+    app = create_app()
+    token = os.environ.get("MAKB_MCP_TOKEN")
+    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
+    credentials = (
+        HTTPAuthorizationCredentials(scheme="Bearer", credentials=token) if token else None
+    )
+    action = EnterpriseRequest(request, credentials)
+    try:
+        async with db_session(request) as db:
+            await run_in_threadpool(action.authorize_protocol, db, "connect")
+    except HTTPException:
+        await action.record("connect", False)
+        return
+    server = make_server(action)
+    async with stdio_server() as (reader, writer):
+        await run_protocol(server, reader, writer, action)
+
+
+if __name__ == "__main__":
+    asyncio.run(run_stdio())

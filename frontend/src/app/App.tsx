@@ -13,6 +13,8 @@ import { KnowledgeChat } from '../features/knowledge/chat/KnowledgeChat';
 import { ContractLedger } from '../features/knowledge/contracts/ContractLedger';
 import { createLibraryTransfer } from '../features/knowledge/library/api';
 import { Library } from '../features/knowledge/library/Library';
+import { publishPermission } from '../features/mcp-services/api';
+import { McpPublication } from '../features/mcp-services/readiness/McpPublication';
 import { MappingPage } from '../features/ontology/mapping/MappingPage';
 import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
 import { RulingPage } from '../features/ontology/rulings/RulingPage';
@@ -119,6 +121,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
       <Route path={paths.dataMetrics} element={canReadRulings(user)
         ? <RulingPage key={workspaceId} api={scopedApi} profile={user} hasWorkspace={workspaceId !== null} />
         : <Navigate to={target} replace />} />
+      <Route path={paths.mcpServices} element={<McpPublication key={workspaceId} api={scopedApi}
+        hasWorkspace={workspaceId !== null} canPublish={user.is_fde_admin || user.permissions?.includes(publishPermission) === true}
+        canAudit={user.is_fde_admin || user.permissions?.includes('system:audit:read') === true}
+        canManageTokens={user.is_fde_admin} />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>

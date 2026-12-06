@@ -18,7 +18,7 @@ from app.modules.ingestion.loader_raw import MAX_UPLOAD_BYTES, Archive, RawGrid,
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
 from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
-from app.modules.system.models import utc_now
+from app.modules.system.models import Workspace, utc_now
 from app.modules.system.service import audit
 
 RECEIPT = "missing_receipt_date"
@@ -55,17 +55,27 @@ SUPPLEMENTS = {
 }
 
 
-def get_gap(db: Session, workspace_id: int, gap_id: int) -> DataGap:
-    gap = db.scalar(
-        select(DataGap).where(
-            DataGap.workspace_id == workspace_id,
-            DataGap.id == gap_id,
-            DataGap.deleted_at.is_(None),
-        )
+def get_gap(db: Session, workspace_id: int, gap_id: int, *, for_update: bool = False) -> DataGap:
+    query = select(DataGap).where(
+        DataGap.workspace_id == workspace_id,
+        DataGap.id == gap_id,
+        DataGap.deleted_at.is_(None),
     )
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    gap = db.scalar(query)
     if gap is None:
         raise HTTPException(404, "数据缺口不存在")
     return gap
+
+
+def lock_gap_workspace(db: Session, workspace_id: int) -> None:
+    # 与发布和最终放行的工作空间独占锁互斥，保留场景取材期间的共享读取。
+    db.scalar(
+        select(Workspace.id)
+        .where(Workspace.id == workspace_id)
+        .with_for_update(read=True)
+    )
 
 
 def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[GapView]:
@@ -109,6 +119,7 @@ def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
 
 def create_gap(db: Session, context: PermissionContext, payload: GapInput) -> GapView:
     workspace_id = context.selected_workspace()
+    lock_gap_workspace(db, workspace_id)
     gap = DataGap(workspace_id=workspace_id, **payload.model_dump())
     db.add(gap)
     db.flush()
@@ -121,6 +132,9 @@ def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: Gap
     changes = patch.model_dump(exclude_unset=True)
     if any(value is None for value in changes.values()):
         raise HTTPException(422, "缺口信息和状态不能为空")
+    workspace_id = context.selected_workspace()
+    lock_gap_workspace(db, workspace_id)
+    gap = get_gap(db, workspace_id, gap.id, for_update=True)
     for key, value in changes.items():
         setattr(gap, key, value)
     audit(db, context.user_id, gap.workspace_id, "ingestion.gap.update", gap.id)
@@ -129,6 +143,9 @@ def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: Gap
 
 
 def delete_gap(db: Session, context: PermissionContext, gap: DataGap) -> None:
+    workspace_id = context.selected_workspace()
+    lock_gap_workspace(db, workspace_id)
+    gap = get_gap(db, workspace_id, gap.id, for_update=True)
     # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
     gap.deleted_at = utc_now()
     audit(db, context.user_id, gap.workspace_id, "ingestion.gap.delete", gap.id)
