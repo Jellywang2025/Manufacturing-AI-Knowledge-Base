@@ -1,12 +1,16 @@
 from base64 import b64decode
 from binascii import Error as Base64Error
 from collections.abc import Callable
+from hashlib import sha256
+from json import dumps
 from typing import Any
+from uuid import UUID
 
 from fastapi import HTTPException, Request
 from mcp.types import Tool
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
@@ -20,6 +24,8 @@ from app.modules.ingestion.quality_schemas import GapInput
 from app.modules.ingestion.schemas import BatchView
 from app.modules.mcp_server.draft_service import DRAFT_TOOLS, PROPOSALS, save_proposal
 from app.modules.system.schemas import Id, Input, Label
+
+MAX_ENCODED_UPLOAD_BYTES = 4 * ((loader_raw.MAX_UPLOAD_BYTES + 2) // 3)
 
 
 class QualityQuery(Input):
@@ -49,9 +55,7 @@ class RawFile(Input):
     target_table: str = Field(min_length=1, max_length=128)
     doc_no_column: str | None = Field(default=None, max_length=128)
     sheet_name: str | None = Field(default=None, max_length=31)
-    content_base64: str = Field(
-        min_length=1, max_length=4 * ((loader_raw.MAX_UPLOAD_BYTES + 2) // 3), repr=False
-    )
+    content_base64: str = Field(min_length=1, max_length=MAX_ENCODED_UPLOAD_BYTES, repr=False)
 
     @field_validator("source_system")
     @classmethod
@@ -63,6 +67,9 @@ class RawFile(Input):
 
 class RawBatch(Input):
     items: list[RawFile] = Field(min_length=1, max_length=20)
+    request_id: UUID | None = Field(
+        default=None, description="确需重新导入同一份台账时使用新的请求编号"
+    )
 
 
 QUALITY = "fde_quality_query"
@@ -86,7 +93,7 @@ CATALOG: dict[str, tuple[type[BaseModel], str]] = {
     GAP_BATCH: (GapBatch, "批量登记数据缺口"),
     RAW_BATCH: (
         RawBatch,
-        "批量落仓 CSV 或 Excel 文件，每份台账独立记批次，返回已完成和待核对的文件序号",
+        "批量落仓 CSV 或 Excel 文件，返回各文件批次。重试同一请求可查询原批次状态",
     ),
     **{
         name: (PROPOSALS[kind][0], f"提出「{PROPOSALS[kind][1]}」草案，返回网页确认入口")
@@ -123,11 +130,10 @@ def load_files(
     context: PermissionContext,
     form: RawBatch,
     authorize_write: Callable[[], None],
+    record_completed: Callable[[int], None],
 ) -> dict[str, Any]:
     inputs: list[tuple[RawFile, loader_raw.Archive, str, list[loader_raw.RawGrid]]] = []
-    if sum(len(item.content_base64) for item in form.items) > 4 * (
-        (loader_raw.MAX_UPLOAD_BYTES + 2) // 3
-    ):
+    if sum(len(item.content_base64) for item in form.items) > MAX_ENCODED_UPLOAD_BYTES:
         raise HTTPException(413, "单次落仓提交的文件总量不能超过 25 MiB")
     try:
         for item in form.items:
@@ -139,45 +145,84 @@ def load_files(
             inputs.append((item, archive, target, grids))
     except (Base64Error, ValueError):
         raise HTTPException(422, "请检查台账格式、表名和原始单号列") from None
+    if sum(len(archive.content) for _, archive, _, _ in inputs) > loader_raw.MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "单次落仓提交的文件总量不能超过 25 MiB")
 
     completed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     state = request.app.state
+    workspace = context.selected_workspace()
     for index, (item, archive, target, grids) in enumerate(inputs, start=1):
         try:
             authorize_write()
-        except HTTPException:
+        except (HTTPException, SQLAlchemyError):
             if not completed and not failures:
                 raise
+            db.rollback()
             failures.extend(
-                {"index": item_index, "batch_id": None}
+                {"index": item_index, "batch_id": None, "status": "not_started"}
                 for item_index in range(index, len(inputs) + 1)
             )
             break
-        batch = IngestionBatch(
-            workspace_id=context.selected_workspace(),
-            source_system=item.source_system,
-            target_table=target,
-            filename=archive.filename,
-            sheet_name=item.sheet_name,
-        )
-        try:
-            saved = loader_raw.land_batch(
-                db,
-                context,
-                state.duckdb_manager,
-                state.storage_provider,
-                batch,
-                grids,
+        fingerprint = dumps(
+            [
+                str(form.request_id) if form.request_id else None,
+                archive.filename,
+                item.source_system,
+                target,
                 item.doc_no_column,
-                archive,
-                authorize_write=authorize_write,
-            )
-        except HTTPException:
-            failures.append({"index": index, "batch_id": batch.id})
-        else:
+                item.sheet_name,
+                sha256(archive.content).hexdigest(),
+            ],
+            ensure_ascii=False,
+        )
+        request_key = sha256(fingerprint.encode()).hexdigest()
+        existing = select(IngestionBatch).where(
+            IngestionBatch.workspace_id == workspace,
+            IngestionBatch.fde_request_key == request_key,
+        )
+        saved = None
+        try:
+            saved = db.scalar(existing)
+            if saved is None:
+                batch = IngestionBatch(
+                    workspace_id=workspace,
+                    source_system=item.source_system,
+                    target_table=target,
+                    filename=archive.filename,
+                    sheet_name=item.sheet_name,
+                    fde_request_key=request_key,
+                )
+                saved = loader_raw.land_batch(
+                    db,
+                    context,
+                    state.duckdb_manager,
+                    state.storage_provider,
+                    batch,
+                    grids,
+                    item.doc_no_column,
+                    archive,
+                    authorize_write=authorize_write,
+                    record_completed=record_completed,
+                )
+        except (HTTPException, SQLAlchemyError):
+            # 并发重试可能已经登记批次，提交结果未知也可以按工作空间和请求键回查。
+            db.rollback()
+            try:
+                saved = db.scalar(existing)
+            except SQLAlchemyError:
+                db.rollback()
+        if saved is not None and saved.status == "completed":
             completed.append(
                 {"index": index, **BatchView.model_validate(saved).model_dump(mode="json")}
+            )
+        else:
+            failures.append(
+                {
+                    "index": index,
+                    "batch_id": saved.id if saved else None,
+                    "status": saved.status if saved else "needs_review",
+                }
             )
     return {"items": completed, "failed": failures}
 
@@ -190,6 +235,7 @@ def execute(
     name: str,
     form: BaseModel,
     authorize_write: Callable[[], None],
+    record_completed: Callable[[int], None],
 ) -> dict[str, Any]:
     workspace = context.selected_workspace()
     if name in DRAFT_TOOLS:
@@ -202,10 +248,10 @@ def execute(
             "items": [gap.model_dump(mode="json") for gap in register_gaps(db, context, form.items)]
         }
     if isinstance(form, RawBatch):
-        return load_files(request, db, context, form, authorize_write)
+        return load_files(request, db, context, form, authorize_write, record_completed)
 
     checklist = WorkspaceChecklist(
-        db, workspace, context.user_id, request.app.state.storage_provider
+        db, workspace, context.user_id, request.app.state.storage_provider, commit_on_save=False
     )
     if name == ITEM_LIST:
         return checklist.checklist().model_dump(mode="json")

@@ -5,7 +5,7 @@ import { Brand, Button, Field, Modal } from '../components/ui';
 import { canReadMapping } from '../features/ontology/mapping/types';
 import { canReadRulings } from '../features/ontology/rulings/types';
 import type { Profile, Workspace } from '../features/system/types';
-import { visibleNavigation } from './navigation';
+import { paths, visibleNavigation } from './navigation';
 
 export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLogout }: {
   profile: Profile; workspaces: Workspace[]; workspaceId: number | null;
@@ -61,7 +61,7 @@ export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLog
         {groups.map((group) => <section key={group.title} className={group.adminOnly ? 'nav-group nav-fde' : 'nav-group'}>
           <h2><group.icon size={15} aria-hidden="true" />{group.title}</h2>
           <ul>{group.links.map((link) => <li key={link.to}>
-            <NavLink to={link.to}>{link.label}</NavLink>
+            <NavLink to={link.to} end={link.to === paths.mcpServices}>{link.label}</NavLink>
           </li>)}</ul>
         </section>)}
       </nav>

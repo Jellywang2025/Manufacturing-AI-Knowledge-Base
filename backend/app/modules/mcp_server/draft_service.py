@@ -15,6 +15,8 @@ from app.modules.knowledge import router as knowledge_router
 from app.modules.knowledge import service as knowledge
 from app.modules.knowledge.attachment_transfer import TransferInput, transfer
 from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.permissions import UPLOAD
+from app.modules.knowledge.qa_models import AttachmentTransfer
 from app.modules.knowledge.schemas import AccessInput
 from app.modules.mcp_server import router as enterprise
 from app.modules.mcp_server.models import GovernanceDraft
@@ -50,8 +52,18 @@ class AccessProposal(Input):
     acl: AccessInput
 
 
+class ReviewedAccess(AccessProposal):
+    filename: str
+
+
 class TransferProposal(TransferInput):
     attachment_id: Id
+
+
+class ReviewedTransfer(TransferProposal):
+    source_object_id: str
+    filename: str
+    space_name: str
 
 
 class PublicationProposal(Input):
@@ -66,7 +78,12 @@ PROPOSALS = {
     "transfer": (TransferProposal, "转存过程附件到企业空间"),
     "publication": (PublicationProposal, "调整企业 MCP 发布状态"),
 }
-DRAFT_SCHEMA = {**{kind: item[0] for kind, item in PROPOSALS.items()}, "mapping": ReviewedMapping}
+DRAFT_SCHEMA = {
+    **{kind: item[0] for kind, item in PROPOSALS.items()},
+    "mapping": ReviewedMapping,
+    "acl": ReviewedAccess,
+    "transfer": ReviewedTransfer,
+}
 DRAFT_TOOLS = {
     "fde_draft_mapping": "mapping",
     "fde_draft_ruling": "ruling",
@@ -89,6 +106,7 @@ class DraftSummary(BaseModel):
 class DraftDetail(DraftSummary):
     arguments: dict[str, Any]
     decided_at: datetime | None
+    applied_document_id: int | None = None
 
 
 def summary(draft: GovernanceDraft) -> DraftSummary:
@@ -102,11 +120,24 @@ def summary(draft: GovernanceDraft) -> DraftSummary:
     )
 
 
-def detail(draft: GovernanceDraft) -> DraftDetail:
+def detail(db: Session, draft: GovernanceDraft) -> DraftDetail:
+    arguments = {key: value for key, value in draft.arguments.items() if key != "source_object_id"}
+    if draft.kind == "acl":
+        arguments["acl"] = {
+            key: value for key, value in arguments["acl"].items() if key != "revision"
+        }
+    elif draft.kind == "transfer":
+        arguments.pop("revision", None)
+    applied_document_id = None
+    if draft.kind == "transfer" and draft.status == "CONFIRMED":
+        receipt = db.get(AttachmentTransfer, (arguments["attachment_id"], arguments["space_id"]))
+        if receipt is not None:
+            applied_document_id = receipt.document_id
     return DraftDetail(
         **summary(draft).model_dump(),
-        arguments=draft.arguments,
+        arguments=arguments,
         decided_at=as_utc(draft.decided_at) if draft.decided_at else None,
+        applied_document_id=applied_document_id,
     )
 
 
@@ -138,11 +169,29 @@ def save_proposal(
         knowledge.verify_targets(db, context, form.acl)
         if form.acl.revision is None:
             form.acl.revision = knowledge.read_acl(db, document).revision
+        form = ReviewedAccess(
+            document_id=form.document_id, acl=form.acl, filename=document.filename
+        )
+    elif isinstance(form, TransferProposal):
+        space = knowledge.space_for(db, context, form.space_id, operation=UPLOAD)
+        knowledge.verify_targets(db, context, form)
+        checklist = WorkspaceChecklist(
+            db, workspace, context.user_id, request.app.state.storage_provider
+        )
+        attachment = checklist.locked_attachment(form.attachment_id)
+        form = ReviewedTransfer(
+            **form.model_dump(),
+            source_object_id=attachment.object_id,
+            filename=attachment.filename,
+            space_name=space.name,
+        )
     draft = GovernanceDraft(
         workspace_id=workspace,
         token_id=token_id,
         kind=kind,
-        arguments=form.model_dump(mode="json", exclude_unset=True),
+        arguments=form.model_dump(
+            mode="json", exclude_unset=not isinstance(form, (AccessProposal, TransferProposal))
+        ),
     )
     db.add(draft)
     db.flush()
@@ -164,6 +213,8 @@ def find_draft(
 
 
 def require_current_admin(db: Session, context: PermissionContext) -> User:
+    if context.credential_type != "web":
+        raise HTTPException(403, "此操作需要使用工作台账号登录")
     user = db.scalar(
         select(User)
         .where(User.id == context.user_id)
@@ -189,7 +240,7 @@ def decide(
     target_status = "CONFIRMED" if decision == "confirm" else "REJECTED"
     draft = find_draft(db, workspace, draft_id)
     if draft.status == target_status:
-        return detail(draft)
+        return detail(db, draft)
     form = DRAFT_SCHEMA[draft.kind].model_validate(draft.arguments)
 
     def stage_decision() -> None:
@@ -210,20 +261,29 @@ def decide(
             )
         )
 
-    if decision == "confirm" and isinstance(form, TransferProposal):
+    if decision == "confirm" and isinstance(form, ReviewedTransfer):
         checklist = WorkspaceChecklist(
             db, workspace, context.user_id, request.app.state.storage_provider
         )
         settings = TransferInput.model_validate(
-            form.model_dump(exclude={"attachment_id"}, exclude_unset=True)
+            form.model_dump(exclude={"attachment_id", "source_object_id", "filename", "space_name"})
         )
-        transfer(checklist, context, form.attachment_id, settings, before_transfer=stage_decision)
+        transfer(
+            checklist,
+            context,
+            form.attachment_id,
+            settings,
+            before_transfer=stage_decision,
+            expected_object_id=form.source_object_id,
+        )
     else:
         stage_decision()
         if decision == "confirm":
-            apply_proposal(request, db, context, credentials, form, warning_revision)
+            # 正式入口的空间写锁先于草案审计的外键键锁，避免两个事务同时升级锁。
+            with db.no_autoflush:
+                apply_proposal(request, db, context, credentials, form, warning_revision)
         db.commit()
-    return detail(draft)
+    return detail(db, draft)
 
 
 def apply_proposal(

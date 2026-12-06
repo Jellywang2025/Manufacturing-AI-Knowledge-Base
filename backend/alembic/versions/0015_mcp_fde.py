@@ -47,9 +47,18 @@ def upgrade() -> None:
             ["fde_mcp_token_id"],
             ["id"],
         )
+    op.add_column("ingestion_batch", sa.Column("fde_request_key", sa.String(64), nullable=True))
+    op.create_index(
+        "ix_ingestion_batch_fde_request",
+        "ingestion_batch",
+        ["workspace_id", "fde_request_key"],
+        unique=True,
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("ix_ingestion_batch_fde_request", table_name="ingestion_batch")
+    op.drop_column("ingestion_batch", "fde_request_key")
     with op.batch_alter_table("sys_audit_log") as batch:
         batch.drop_constraint("fk_sys_audit_log_fde_mcp_token_id", type_="foreignkey")
         batch.drop_column("fde_mcp_token_id")

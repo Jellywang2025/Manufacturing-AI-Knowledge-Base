@@ -241,6 +241,7 @@ def land_batch(
     archive: Archive | None = None,
     *,
     authorize_write: Callable[[], None] | None = None,
+    record_completed: Callable[[int], None] | None = None,
 ) -> IngestionBatch:
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
@@ -282,6 +283,8 @@ def land_batch(
                 audit(
                     db, context.user_id, batch.workspace_id, "ingestion.batch.completed", batch.id
                 )
+                if record_completed is not None:
+                    record_completed(batch.id)
                 db.flush()
                 raw.commit()
                 raw_committed = True

@@ -16,6 +16,7 @@ from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -181,7 +182,7 @@ def drafts(db: Database, context: Admin) -> list[draft_service.DraftSummary]:
 @router.get("/drafts/{draft_id}")
 def read_draft(draft_id: Id, db: Database, context: Admin) -> draft_service.DraftDetail:
     return draft_service.detail(
-        draft_service.find_draft(db, context.selected_workspace(), draft_id)
+        db, draft_service.find_draft(db, context.selected_workspace(), draft_id)
     )
 
 
@@ -317,18 +318,46 @@ class FdeRequest:
             raise denied()
         form = fde_tools.CATALOG[name][0].model_validate(arguments)
         operation = call_operation(name)
+        token_id = token.id
         # 可独立提交的原业务操作也有调用起点可追溯，日志只保存稳定动作名。
         db.add(audit_entry(token, operation, "started"))
 
         def authorize_write() -> None:
             self.binding(db, lock=True)
 
-        response = fde_tools.execute(
-            self.request, db, context, token.id, name, form, authorize_write
-        )
+        def record_completed(batch_id: int) -> None:
+            db.add(
+                AuditLog(
+                    workspace_id=context.workspace_id,
+                    user_id=context.user_id,
+                    fde_mcp_token_id=token_id,
+                    action=f"mcp.fde.{operation}.allowed",
+                    resource_id=batch_id,
+                )
+            )
+
+        # 业务入口先取得其工作空间写锁，避免审计外键提前取得共享键锁。
+        with db.no_autoflush:
+            response = fde_tools.execute(
+                self.request, db, context, token_id, name, form, authorize_write, record_completed
+            )
         outcome = "partial" if response.get("failed") else "allowed"
-        db.add(audit_entry(token, operation, outcome))
-        db.commit()
+        db.add(
+            AuditLog(
+                workspace_id=context.workspace_id,
+                user_id=context.user_id,
+                fde_mcp_token_id=token_id,
+                action=f"mcp.fde.{operation}.{outcome}",
+            )
+        )
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            if name != fde_tools.RAW_BATCH:
+                raise
+            db.rollback()
+            # 文件批次已有同事务审计及可回查的请求键，汇总写入失败不丢掉这些回执。
+            logger.warning("治理落仓汇总审计写入暂无法确认")
         return response
 
 
@@ -416,7 +445,7 @@ async def run_fde_protocol(
                 message = envelope.message.root
                 operation = operation_for(message)
                 try:
-                    if operation == "initialize":
+                    if operation in {"initialize", "message"}:
                         await authorize(action, operation)
                     else:
                         async with db_session(action.request) as db:
@@ -448,6 +477,7 @@ def fde_protocol_router() -> APIRouter:
         identify=operation_for,
         unauthorized=UNAUTHORIZED,
         forbidden=FORBIDDEN,
+        message_limit=fde_tools.MAX_ENCODED_UPLOAD_BYTES + 128 * 1024,
     )
 
 

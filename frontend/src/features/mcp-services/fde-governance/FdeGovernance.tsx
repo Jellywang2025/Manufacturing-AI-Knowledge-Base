@@ -1,11 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
 import { paths } from '../../../layout/navigation';
-import type { Api } from '../../../lib/api';
+import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Workspace } from '../../system/types';
-import { readinessPath, type Readiness } from '../api';
+import { readinessPath, type GapWarning, type Readiness } from '../api';
 import { ProposalFields } from './ProposalFields';
 import './governance.css';
 
@@ -22,6 +22,7 @@ type Draft = {
   arguments?: Record<string, unknown>;
   created_at: string;
   decided_at?: string | null;
+  applied_document_id?: number | null;
   review_url: string;
 };
 type Credential = {
@@ -47,6 +48,18 @@ function TokenPanel({ api }: { api: Api }) {
   const [revoking, setRevoking] = useState<Credential>();
   const mutation = useMutation();
   const tokens = useResource<Credential[]>(api, endpoint + '/tokens', mutation.revision, true);
+  const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    const expiresNext = Math.min(...(tokens.value ?? []).flatMap((token) => {
+      const expiry = Date.parse(token.expires_at);
+      return token.status === 'ACTIVE' && expiry > now ? [expiry] : [];
+    }));
+    if (Number.isFinite(expiresNext)) {
+      const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, expiresNext - Date.now()));
+      return () => window.clearTimeout(timer);
+    }
+  }, [tokens.value, now]);
 
   function issue() {
     void mutation.run(async () => {
@@ -89,7 +102,9 @@ function TokenPanel({ api }: { api: Api }) {
         <thead><tr><th scope="col">名称</th><th scope="col">到期时间</th>
           <th scope="col">状态</th><th scope="col">操作</th></tr></thead>
         <tbody>{entries.map((token) => {
-          const label = token.revoked_at ? '已吊销' : token.status === 'EXPIRED' ? '已过期' : '有效';
+          const expired = token.status === 'EXPIRED'
+            || (token.status === 'ACTIVE' && Date.parse(token.expires_at) <= now);
+          const label = token.revoked_at ? '已吊销' : expired ? '已过期' : '有效';
           return <tr key={token.id}><td>{token.name}<small>{token.token_mask}</small></td>
             <td><LocalTime value={token.expires_at} /></td><td>{label}</td>
             <td>{label === '有效' && <Button onClick={() => setRevoking(token)}>吊销</Button>}</td></tr>;
@@ -136,17 +151,18 @@ function DraftQueue({ api, revision }: { api: Api; revision: number }) {
   const queue = useResource<Draft[]>(api, endpoint + '/drafts', revision, true);
   return <Panel title="待确认草案"><ResourceState state={queue}>{(items) => items.length > 0
     ? <ul className="governance-queue">{items.map((draft) => <li key={draft.id}>
-      <div><Link className="governance-link" to={draft.review_url}>{draft.title}</Link>
-        <small><LocalTime value={draft.created_at} /></small></div>
-      <Link className="governance-link" aria-label={`审阅${draft.title}`} to={draft.review_url}>审阅</Link>
+      <Link className="governance-link" to={draft.review_url}>{draft.title}</Link>
+      <small>草案号 {draft.id} · <LocalTime value={draft.created_at} /></small>
     </li>)}</ul> : <p className="muted">当前没有待确认的草案。</p>}</ResourceState></Panel>;
 }
 
-function DraftReview({ api, id }: { api: Api; id: string }) {
+function DraftReview({ api, id, workspaceId }: { api: Api; id: string; workspaceId: number }) {
   const path = endpoint + '/drafts/' + id;
   const resource = useResource<Draft>(api, path);
   const [resolved, setResolved] = useState<Draft>();
-  const [decision, setDecision] = useState<Decision>();
+  const [decision, setDecision] = useState<{
+    choice: Decision; warningRevision?: string; warnings?: GapWarning[];
+  }>();
   const [inspection, setInspection] = useState(0);
   const mutation = useMutation();
   const draft = resolved ?? resource.value;
@@ -155,17 +171,25 @@ function DraftReview({ api, id }: { api: Api; id: string }) {
   const blocked = needsGate && (!gate.value || gate.value.status === 'red'
     || (gate.value.status === 'yellow' && !gate.value.warning_revision));
 
-  function submit(chosen: Decision) {
+  function reviewDecision(choice: Decision) {
+    const snapshot = choice === 'confirm' && gate.value?.status === 'yellow' ? gate.value : null;
+    setDecision({
+      choice, warningRevision: snapshot?.warning_revision ?? undefined, warnings: snapshot?.warnings,
+    });
+  }
+
+  function submit({ choice, warningRevision }: NonNullable<typeof decision>) {
     void mutation.run(async () => {
       try {
-        const warningRevision = chosen === 'confirm' && gate.value?.status === 'yellow'
-          ? gate.value.warning_revision : undefined;
-        setResolved(await api<Draft>(path + '/' + chosen, {
+        setResolved(await api<Draft>(path + '/' + choice, {
           method: 'POST', body: warningRevision ? { warning_revision: warningRevision } : undefined,
         }));
         setDecision(undefined);
       } catch (error) {
-        if (needsGate) setInspection((value) => value + 1);
+        if (needsGate && error instanceof ApiError && error.status === 409) {
+          setDecision(undefined);
+          setInspection((value) => value + 1);
+        }
         throw error;
       }
     }, '');
@@ -181,28 +205,34 @@ function DraftReview({ api, id }: { api: Api; id: string }) {
     </div>}</ResourceState>;
   }
   return <>
-    <Link className="governance-link governance-back" to={paths.fdeGovernance}>返回待确认草案</Link>
+    <Link className="governance-link governance-back" to={`${paths.fdeGovernance}?workspace=${workspaceId}`}>返回待确认草案</Link>
     <ResourceState state={{ error: resource.error, value: draft }}>{(current) =>
       <Panel title={current.title}>
         <div className="governance-toolbar"><span className="governance-state" role="status">{outcomes[current.status]}</span>
           <LocalTime value={current.decided_at ?? current.created_at} /></div>
         {current.summary && <p>{current.summary}</p>}
         {current.arguments && <ProposalFields values={current.arguments} />}
+        {current.applied_document_id && <Link className="governance-link"
+          to={`${paths.library}/${current.applied_document_id}`}>打开已转存的企业资料</Link>}
         {current.kind === 'ruling' && <p className="muted">裁决卡建立后，由指定的数据所有者在指标口径裁决中确认口径。</p>}
         {gateNotice}
+        {!decision && <Feedback error={mutation.result.error} />}
         {current.status === 'PENDING' && <div className="form-actions">
-          <Button onClick={() => setDecision('reject')}>驳回</Button>
-          <Button variant="primary" disabled={blocked} onClick={() => setDecision('confirm')}>确认生效</Button>
+          <Button onClick={() => reviewDecision('reject')}>驳回</Button>
+          <Button variant="primary" disabled={blocked} onClick={() => reviewDecision('confirm')}>确认生效</Button>
         </div>}
       </Panel>}</ResourceState>
-    {decision && <Modal title={decision === 'confirm' ? '确认草案' : '驳回草案'}
+    {decision && <Modal title={decision.choice === 'confirm' ? '确认草案' : '驳回草案'}
       onDismiss={() => { if (!mutation.pending) setDecision(undefined); }}>
-      <p>{decision === 'reject' ? '驳回后，此草案将结束审阅。' : '请核对上方变更内容，确认后系统将应用草案。'}</p>
+      <p>{decision.choice === 'reject' ? '驳回后，此草案将结束审阅。' : '请核对上方变更内容，确认后系统将应用草案。'}</p>
+      {decision.warnings && <ul className="governance-gate">{decision.warnings.map((warning) => (
+        <li key={warning.code}>{warning.message}<small>{warning.limitation}</small></li>
+      ))}</ul>}
       <Feedback error={mutation.result.error} />
       <div className="form-actions"><Button disabled={mutation.pending} onClick={() => setDecision(undefined)}>取消</Button>
-        <Button variant={decision === 'confirm' ? 'primary' : 'danger'}
-          disabled={mutation.pending || (decision === 'confirm' && blocked)}
-          onClick={() => submit(decision)}>{decisions[decision]}</Button></div>
+        <Button variant={decision.choice === 'confirm' ? 'primary' : 'danger'}
+          disabled={mutation.pending || (decision.choice === 'confirm' && blocked)}
+          onClick={() => submit(decision)}>{decisions[decision.choice]}</Button></div>
     </Modal>}
   </>;
 }
@@ -220,8 +250,8 @@ export function FdeGovernance({ api, workspace, wrongWorkspace }: {
     </div>
     {wrongWorkspace ? <Feedback error="无法打开该草案，请检查是否有权访问对应的企业工作空间。" />
       : !workspace ? <p className="muted">请选择要管理的企业工作空间。</p>
-        : id ? validId ? <DraftReview key={id} id={id} api={api} /> : <Feedback error="草案入口无效。" />
-          : <div className="governance-grid"><TokenPanel api={api} /><div className="page-stack">
+        : id ? validId ? <DraftReview key={id} id={id} api={api} workspaceId={workspace.id} /> : <Feedback error="草案入口无效。" />
+          : <div className="governance-grid"><TokenPanel api={api} /><div className="governance-queue-stack">
             <div className="governance-refresh"><Button onClick={() => setRevision((value) => value + 1)}>刷新待确认草案</Button></div>
             <DraftQueue api={api} revision={revision} />
           </div></div>}

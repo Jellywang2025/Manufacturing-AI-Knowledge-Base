@@ -920,10 +920,11 @@ def sse_router(
     identify: Callable[[object], str] = message_operation,
     unauthorized: str = UNAUTHORIZED,
     forbidden: str = FORBIDDEN,
+    message_limit: int = DEFAULT_MAX_REQUEST_BODY_SIZE,
 ) -> APIRouter:
     sdk_private_logging()
     router = APIRouter(prefix=prefix, include_in_schema=False)
-    transport = SseServerTransport(prefix + MESSAGE_PATH)
+    transport = SseServerTransport(prefix + MESSAGE_PATH, max_request_body_size=message_limit)
     connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
 
     def close_credential_streams(digest: str | None) -> None:
@@ -1051,7 +1052,7 @@ def sse_router(
                 if await authenticate_message(scope, receive, send):
                     await transport.handle_post_message(scope, receive, audit_rejection)
 
-            await RequestBodyLimitMiddleware(forward, DEFAULT_MAX_REQUEST_BODY_SIZE)(
+            await RequestBodyLimitMiddleware(forward, message_limit)(
                 scope, receive, reject_oversize
             )
 

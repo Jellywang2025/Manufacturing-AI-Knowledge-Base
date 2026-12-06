@@ -5,7 +5,10 @@
   align-items: start;
 }
 
-.governance-page :is(.panel, .panel-body, .page-stack, td, dd) { min-width: 0; overflow-wrap: anywhere; }
+.governance-page :is(.panel, .panel-body, .governance-queue-stack, td, dd) { min-width: 0; overflow-wrap: anywhere; }
+.governance-page .button-primary { background: var(--accent-fde); border-color: var(--accent-fde); }
+.governance-page .button-primary:hover:not(:disabled) { background: #3730a3; }
+.governance-queue-stack { display: grid; gap: 10px; }
 .governance-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .governance-refresh { display: flex; justify-content: flex-end; }
 .governance-table { width: 100%; }
