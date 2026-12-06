@@ -57,6 +57,8 @@ def migrate(engine: Engine) -> None:
     backend_dir = Path(__file__).resolve().parents[2]
     config = Config(str(backend_dir / "alembic.ini"))
     config.set_main_option("script_location", str(backend_dir / "alembic"))
+    # 应用已经导入 app，避免 Alembic 在每次启动时重复添加模块搜索路径。
+    config.set_main_option("prepend_sys_path", "")
     with engine.begin() as connection:
         if engine.dialect.name == "postgresql":
             connection.exec_driver_sql("SELECT pg_advisory_xact_lock(73572001)")
