@@ -11,10 +11,11 @@ from functools import partial
 from importlib import import_module
 from json import dumps
 from threading import Event
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import anyio
+from anyio.abc import ObjectSendStream
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -63,7 +64,7 @@ MESSAGE_PATH = "/messages"
 UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
-type Protocol = Server[dict[str, Any], Request]
+type ToolInterruption = Literal["cancelled", "aborted"]
 
 
 def tool_operation(name: object) -> str:
@@ -136,6 +137,8 @@ class ApprovedScope:
 class ToolCallAudit:
     operation: str
     entry_id: int | None = None
+    denied: bool = False
+    handed_off: bool = False
     cancelled: Event = field(default_factory=Event)
 
     def require_running(self) -> None:
@@ -207,29 +210,30 @@ class EnterpriseRequest:
         db.commit()
         if isinstance(operation, ToolCallAudit):
             operation.entry_id = entry.id
+            operation.denied = not allowed
         return allowed
 
     async def record(self, operation: str | ToolCallAudit, allowed: bool) -> bool:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
-    def audit_cancellation(self, db: Session, call: ToolCallAudit) -> None:
+    def audit_interruption(self, db: Session, call: ToolCallAudit, outcome: ToolInterruption) -> None:
         entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
         if entry is None:
-            db.add(self.audit_entry(self.token(db), call.operation, "cancelled"))
+            db.add(self.audit_entry(self.token(db), call.operation, outcome))
         else:
-            # 在线程提交结果期间到达的取消沿用原调用的审计行和身份。
-            entry.action = f"mcp.{call.operation}.cancelled"
+            # 在线程提交结果期间到达的中断沿用原调用的审计行和身份。
+            entry.action = f"mcp.{call.operation}.{outcome}"
         db.commit()
 
-    async def record_cancellation(self, call: ToolCallAudit) -> None:
+    async def record_interruption(self, call: ToolCallAudit, outcome: ToolInterruption) -> None:
         call.cancelled.set()
         try:
             with anyio.CancelScope(shield=True):
                 async with db_session(self.request) as db:
-                    await run_in_threadpool(self.audit_cancellation, db, call)
+                    await run_in_threadpool(self.audit_interruption, db, call, outcome)
         except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
-            logger.warning("企业 MCP 取消审计写入失败 kind=%s", type(error).__name__)
+            logger.warning("企业 MCP 中断审计写入失败 kind=%s", type(error).__name__)
 
     def authorize_protocol(
         self, db: Session, operation: str, *, check_origin: bool = False
@@ -495,6 +499,9 @@ async def protocol_access(action: EnterpriseRequest, operation: str) -> Permissi
         raise McpError(protocol_error(error)) from error
 
 
+type ToolResponder = RequestResponder[types.ClientRequest, types.ServerResult]
+
+
 class EnterpriseServer(Server[dict[str, Any], Request]):
     def __init__(self, local_request: EnterpriseRequest | None) -> None:
         super().__init__("制造业 AI 知识中心 · 企业消费")
@@ -502,6 +509,7 @@ class EnterpriseServer(Server[dict[str, Any], Request]):
         self.active_call: ContextVar[tuple[EnterpriseRequest, ToolCallAudit]] = ContextVar(
             "enterprise_mcp_tool_call"
         )
+        self.tool_calls: dict[types.RequestId, tuple[ToolResponder, ToolCallAudit]] = {}
 
     async def action_for(self, request: object) -> EnterpriseRequest:
         if self.local_request is not None:
@@ -509,9 +517,24 @@ class EnterpriseServer(Server[dict[str, Any], Request]):
         assert isinstance(request, Request)
         return EnterpriseRequest(request, await bearer(request))
 
+    async def cancel_tool(self, message: types.JSONRPCNotification) -> bool:
+        try:
+            notice = types.CancelledNotification.model_validate(message.model_dump())
+        except ValidationError:
+            return False
+        request_id = notice.params.requestId
+        active = self.tool_calls.get(request_id) if request_id is not None else None
+        if active is None:
+            return False
+        responder, call = active
+        if not (call.handed_off or call.denied or call.cancelled.is_set()):
+            call.cancelled.set()
+            await responder.cancel()
+        return True
+
     async def _handle_request(
         self,
-        message: RequestResponder[types.ClientRequest, types.ServerResult],
+        message: ToolResponder,
         req: types.ClientRequestType,
         session: ServerSession,
         lifespan_context: dict[str, Any],
@@ -521,26 +544,63 @@ class EnterpriseServer(Server[dict[str, Any], Request]):
             await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
             return
 
-        # MCP SDK 1.30 在线程结果返回后仍可能取消正在等待传输层接收的响应。
-        # 只扩展这段请求生命周期，响应、错误和取消消息均由 SDK 自己发送。
         metadata = message.message_metadata
         request = metadata.request_context if isinstance(metadata, ServerMessageMetadata) else None
         action = await self.action_for(request)
         call = ToolCallAudit(tool_operation(req.params.name))
+        self.tool_calls[message.request_id] = (message, call)
         binding = self.active_call.set((action, call))
         try:
             await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
         except anyio.get_cancelled_exc_class():
-            call.cancelled.set()
-            raise
+            # SDK 在工具执行阶段会收束主动取消。响应阶段也只结束对应请求。
+            if not message.cancelled:
+                raise
         finally:
             self.active_call.reset(binding)
-            # SDK 已发送取消错误时会在处理方法内吸收取消，用 responder 识别同一终态。
-            if message.cancelled or call.cancelled.is_set():
-                await action.record_cancellation(call)
+            try:
+                if message.cancelled:
+                    await action.record_interruption(call, "cancelled")
+                elif not (call.handed_off or call.denied):
+                    await action.record_interruption(call, "aborted")
+            finally:
+                self.tool_calls.pop(message.request_id, None)
 
 
-def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
+class ProtocolOutbox(ObjectSendStream[SessionMessage]):
+    def __init__(self, server: EnterpriseServer) -> None:
+        self.server = server
+        self.slot = anyio.Semaphore(1)
+        self.send_stream, self.receive_stream = anyio.create_memory_object_stream[SessionMessage](1)
+
+    async def send(self, item: SessionMessage) -> None:
+        await self.slot.acquire()
+        message = item.message.root
+        active = (
+            self.server.tool_calls.get(message.id)
+            if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)) and message.id is not None
+            else None
+        )
+        try:
+            # 取得仍可用的出口前可取消。入队和标记交接之间不让出事件循环。
+            self.send_stream.send_nowait(item)
+        except BaseException:
+            self.slot.release()
+            raise
+        if active is not None and not active[0].cancelled:
+            active[1].handed_off = True
+
+    async def aclose(self) -> None:
+        await self.send_stream.aclose()
+
+    async def forward(self, writer: MemoryObjectSendStream[SessionMessage]) -> None:
+        async with self.receive_stream:
+            async for item in self.receive_stream:
+                await writer.send(item)
+                self.slot.release()
+
+
+def make_server(local_request: EnterpriseRequest | None = None) -> EnterpriseServer:
     server = EnterpriseServer(local_request)
 
     async def incoming() -> EnterpriseRequest:
@@ -599,12 +659,13 @@ def make_server(local_request: EnterpriseRequest | None = None) -> Protocol:
 
 
 async def run_protocol(
-    server: Protocol,
+    server: EnterpriseServer,
     reader: MemoryObjectReceiveStream[SessionMessage | Exception],
     writer: MemoryObjectSendStream[SessionMessage],
     local_request: EnterpriseRequest | None = None,
 ) -> None:
     send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    outbox = ProtocolOutbox(server)
 
     async def verify_messages() -> None:
         # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
@@ -639,13 +700,26 @@ async def run_protocol(
                             id=message.id,
                             error=details,
                         )
-                        await writer.send(SessionMessage(types.JSONRPCMessage(denied)))
+                        await outbox.send(SessionMessage(types.JSONRPCMessage(denied)))
+                    continue
+                if isinstance(message, types.JSONRPCNotification) and (
+                    message.method == "notifications/cancelled" and await server.cancel_tool(message)
+                ):
                     continue
                 await send.send(envelope)
 
     async with anyio.create_task_group() as tasks:
+        async def deliver() -> None:
+            try:
+                await outbox.forward(writer)
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                tasks.cancel_scope.cancel()
+
         tasks.start_soon(verify_messages)
-        await server.run(receive, writer, server.create_initialization_options())
+        tasks.start_soon(deliver)
+        # SDK 1.30 的会话出口仅使用异步资源和 send，具体注解为内存流。
+        sdk_writer = cast(MemoryObjectSendStream[SessionMessage], outbox)
+        await server.run(receive, sdk_writer, server.create_initialization_options())
         tasks.cancel_scope.cancel()
 
 
@@ -665,7 +739,6 @@ def enterprise_router() -> APIRouter:
     sdk_private_logging()
     router = APIRouter(prefix=SSE_PREFIX, include_in_schema=False)
     transport = SseServerTransport(SSE_PREFIX + MESSAGE_PATH)
-    server = make_server()
     connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
 
     def close_credential_streams(digest: str | None) -> None:
@@ -692,7 +765,7 @@ def enterprise_router() -> APIRouter:
             registered.add(connection)
             try:
                 async with transport.connect_sse(scope, receive, stream_send) as (reader, writer):
-                    await run_protocol(server, reader, writer)
+                    await run_protocol(make_server(), reader, writer)
             finally:
                 registered.discard(connection)
                 if not registered:

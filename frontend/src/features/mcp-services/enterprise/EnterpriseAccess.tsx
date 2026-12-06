@@ -33,6 +33,7 @@ const outcomes: Record<string, { label: string; color: string }> = {
   allowed: { label: '成功', color: 'green' },
   denied: { label: '拒绝', color: 'red' },
   cancelled: { label: '已取消', color: 'muted' },
+  aborted: { label: '连接已中断', color: 'muted' },
 };
 
 export function CallAudit({ api, revision }: { api: Api; revision: number }) {
@@ -40,7 +41,7 @@ export function CallAudit({ api, revision }: { api: Api; revision: number }) {
   return <Panel title="调用审计">
     <ResourceState state={audit}>{(entries) => {
       const calls = entries.flatMap((entry) => {
-        const match = /^mcp\.call\.([a-z_]+)\.(allowed|denied|cancelled)$/.exec(entry.action);
+        const match = /^mcp\.call\.([a-z_]+)\.(allowed|denied|cancelled|aborted)$/.exec(entry.action);
         return match ? [{ ...entry, tool: labels[match[1]] ?? labels.unknown, outcome: outcomes[match[2]] }] : [];
       });
       if (!calls.length) return <p className="muted">暂无企业服务调用记录。</p>;

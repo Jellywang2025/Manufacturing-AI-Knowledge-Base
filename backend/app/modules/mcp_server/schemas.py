@@ -19,7 +19,7 @@ REFUSED_TOOLS = frozenset({"fde_checklist_update", "supplement_settlement"})
 TOOL_AUDIT_ACTIONS = tuple(
     f"mcp.call.{tool}.{result}"
     for tool in sorted(TOOL_LABELS.keys() | REFUSED_TOOLS | {"unknown"})
-    for result in ("allowed", "denied", "cancelled")
+    for result in ("allowed", "denied", "cancelled", "aborted")
 )
 
 type Status = Literal["red", "yellow", "green"]

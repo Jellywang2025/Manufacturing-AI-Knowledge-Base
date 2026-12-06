@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -173,7 +173,7 @@ def test_sdk_cancellation_while_sending_replaces_terminal_audit(
         session: ServerSession, request_id: types.RequestId,
         response: types.ServerResult | types.ErrorData,
     ) -> None:
-        if isinstance(response, types.ServerResult) and isinstance(
+        if request_id == 1 and isinstance(response, types.ServerResult) and isinstance(
             response.root, types.CallToolResult
         ):
             sending.set()
@@ -203,12 +203,62 @@ def test_sdk_cancellation_while_sending_replaces_terminal_audit(
             with pytest.raises(McpError) as error:
                 await asyncio.wait_for(pending, 5)
             assert error.value.error.message == "Request cancelled"
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            # 已完成的第二次请求收到迟到取消后，仍可在同一会话正常发出请求。
+            late_cancel = types.CancelledNotificationParams(requestId=2)
+            await session.send_notification(
+                types.ClientNotification(types.CancelledNotification(params=late_cancel))
+            )
+            await session.send_ping()
             return before["id"]
 
     with serve_http() as origin:
         entry_id = asyncio.run(use_session(origin))
-    [after] = audited_call()
+    [delivered, after] = audited_call()
     assert (after["id"], after["action"]) == (entry_id, "mcp.call.query_orders.cancelled")
+    assert delivered["id"] != entry_id and delivered["action"] == "mcp.call.query_orders.allowed"
+
+
+def test_closed_connection_marks_undelivered_call_aborted(
+    case: Case, waiting_model: tuple[Event, Event, Event]
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, _ = waiting_model
+
+    def audited_calls() -> list[dict]:
+        return [
+            row for row in read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+            if row["mcp_token_id"] == token_id
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            pending = asyncio.create_task(
+                session.call_tool(contract.SEARCH, {"space_id": documents.space, "query": "合成检索"})
+            )
+            try:
+                assert await asyncio.to_thread(received.wait, 10)
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+        with anyio.move_on_after(3):
+            while len(await asyncio.to_thread(audited_calls)) != 2:
+                await asyncio.sleep(0.02)
+
+    try:
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    finally:
+        respond.set()
+    calls = audited_calls()
+    assert {row["action"] for row in calls} == {
+        "mcp.call.query_orders.allowed", "mcp.call.search_documents.aborted"
+    }
+    assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
 
 
 def test_model_exception_keeps_one_denied_tool_audit(
