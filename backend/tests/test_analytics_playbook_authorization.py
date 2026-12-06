@@ -21,6 +21,7 @@ from test_analytics_playbook_contract import playbook_case as playbook_case  # n
 from app.core.config import Settings
 from app.core.policy import get_permission_context
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
 from app.modules.analytics.playbook_service import AnalysisResult, analyze_otc, calculate_otc_facts
 
@@ -32,6 +33,8 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
     released = Event()
     expired = False
     expire_during_connection = False
+    config_changed = False
+    header_released = Event()
     bodies: list[bytes] = []
     received = Event()
     send_headers = HTTP11Connection._send_request_headers  # pyright: ignore[reportPrivateUsage]
@@ -58,8 +61,18 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
                 self.wfile.write(data)
 
     @contextmanager
+    def authorize_headers() -> Iterator[None]:
+        if config_changed:
+            raise HTTPException(409, "模型配置已变化")
+        try:
+            yield
+        finally:
+            header_released.set()
+
+    @contextmanager
     def authorize() -> Iterator[None]:
         assert headers_written.is_set()
+        assert header_released.is_set()
         if expired:
             raise HTTPException(401, "授权已到期")
         try:
@@ -76,17 +89,31 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         config = ModelConfig(
-            base_url=f"http://127.0.0.1:{server.server_port}/v1", model_name="synthetic"
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", model_name="synthetic",
+            api_key=SecretStr("mock-service-header"),
         )
         try:
-            assert gateway.answer(config, "合成问题", "合成正文", authorize=authorize) == "已核对"
+            assert gateway.answer(
+                config, "合成问题", "合成正文", authorize=authorize_headers, authorize_body=authorize
+            ) == "已核对"
             assert received.is_set() and bodies[0]
             expire_during_connection = True
             headers_written.clear()
             received.clear()
             with pytest.raises(HTTPException, match="授权已到期"):
-                gateway.answer(config, "合成问题", "不可发送", authorize=authorize)
+                gateway.answer(
+                    config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=authorize
+                )
             assert received.wait(5) and bodies[1] == b""
+            config_changed = True
+            headers_written.clear()
+            received.clear()
+            for body_guard in (None, authorize):
+                with pytest.raises(HTTPException, match="模型配置已变化"):
+                    gateway.answer(
+                        config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=body_guard
+                    )
+                assert not headers_written.is_set() and not received.is_set()
         finally:
             server.shutdown()
             thread.join(5)
@@ -185,6 +212,14 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
         assert "本次采用场景指导书的标准跟进动作。" in result.limitations
         assert events == ["transport", "authorized", "released"]
         events.clear()
+        configs = iter((state.model_gateway.default, ModelConfig(
+            base_url="http://new-synthetic.invalid/v1", model_name="synthetic",
+        )))
+        with monkeypatch.context() as stale:
+            stale.setattr(playbook_service, "effective_model", lambda *_: (next(configs), "environment"))
+            with pytest.raises(HTTPException, match="模型配置已变化"):
+                run()
+            assert events == []
         monkeypatch.setattr(state.model_gateway, "available", lambda _config: False)
         assert run().metrics["overdue_receivables"] == 450
         assert events == []

@@ -222,6 +222,26 @@ def _model_body_guard(
     return guard
 
 
+def _model_header_guard(
+    db: Session,
+    workspace: int,
+    cipher: CredentialCipher,
+    gateway: ModelGateway,
+    expected: ModelConfig,
+) -> AuthorizeBody:
+    @contextmanager
+    def guard() -> Iterator[None]:
+        try:
+            lock_mapping(db, workspace)
+            if effective_model(db, workspace, cipher, gateway)[0] != expected:
+                raise HTTPException(409, "模型配置已变化，请重新运行分析")
+            yield
+        finally:
+            db.rollback()
+
+    return guard
+
+
 def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
     permissions = {PLAYBOOK_READ}
     if scene == "receivables":
@@ -849,9 +869,10 @@ def apply_guidance(
             if not isinstance((item := result.evidence[index]), DocumentEvidence)
         ]
         payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
-        guard = None
+        header_guard = body_guard = None
         if authorize_model_body is not None:
-            guard = _model_body_guard(authorize_model_body, result, basis, config)
+            header_guard = _model_header_guard(db, context.selected_workspace(), cipher, gateway, config)
+            body_guard = _model_body_guard(authorize_model_body, result, basis, config)
             # 受控调用的计算事务为只读。交还连接和事务锁后，授权方才能用独立事务核验。
             db.rollback()
         try:
@@ -863,7 +884,8 @@ def apply_guidance(
                 + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
                 + " 没有归因候选时，从跟进动作中原样返回一句。",
                 dumps(payload, ensure_ascii=False),
-                authorize=guard,
+                authorize=header_guard,
+                authorize_body=body_guard,
             )
             if advice in RECOMMENDATIONS[result.scene]:
                 result.narrative = advice

@@ -27,7 +27,7 @@ from app.modules.analytics.playbook_service import (
 from app.modules.analytics.playbook_traces import RawEvidence
 from tests.test_analytics_overview_contract import DAYS, checked, read
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
-from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
+from tests.test_ontology_mapping_contract import MAPPINGS, Rows, activate, land_sheet, validate
 from tests.test_system_contract import API, JsonObject
 
 
@@ -156,6 +156,47 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     result = run_analysis(playbook_case, playbook_case.employee, COLLECTION)
     assert result["warnings"] and result["metrics"]["overdue_receivables"] == "0"
     assert result["checks"][0]["passed"] is False
+
+
+def test_order_quantity_detail_export_keeps_both_numbers_from_the_same_original(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client = case.client
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    sales = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+    sales["fields"].pop("order_quantity")
+    name = "audit_quantity_lines"
+    table = f"raw_{name}"
+    values: Rows = [
+        ("0007", 60), ("0012", 50), ("0019", 55), ("0030", 10), ("ORD-15", 4), ("ORD-15", 7)
+    ]
+    values.extend((f"ORD-{day:02}", 10) for day in DAYS if day != 15)
+    batch = land_sheet(client, case.admin, name, ["sales_order_no", "order_quantity"], values)
+    draft["bindings"].append({
+        "object": "sales_orders", "kind": "detail",
+        "source": {"table_name": table, "batch_id": batch, "sheet_name": name},
+        "fields": {"sales_order_no": "sales_order_no", "order_quantity": "order_quantity"},
+    })
+    draft["joins"].append({
+        "from_table": table, "from_column": "sales_order_no",
+        "to_table": sales["source"]["table_name"], "to_column": sales["fields"]["sales_order_no"],
+    })
+    publish_mapping_and_ruling(case, draft)
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    order = next(row for row in run["rows"] if row["number"] == "ORD-15")
+    assert order["facts"]["订单数量"] == "11"
+    saved = client.post(
+        REPORTS, headers=case.chair.auth,
+        json={"analysis_id": run["analysis_id"], "title": "订单数量明细回溯"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, case.chair.auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    originals = [row for row in snapshot["evidence"]
+                 if row.get("label") == "订单数量明细" and row["business_no"] == "ORD-15"]
+    assert {row["observed_quantity"] for row in originals} == {"4", "7"}
+    assert {row["raw_doc_no"] for row in originals} == {"ORD-15"}
+    assert all(row["batch_id"] == batch for row in originals) and batch in snapshot["batch_ids"]
 
 
 def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effectivity(

@@ -329,8 +329,21 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         evidence: dict[tuple[int, str, str, str, str, str, str], RawEvidence] = {}
         for row, label, number, object_code in chosen:
             item = self.source(row, label, number, object_code)
-            if item is not None:
-                evidence[item.batch_id, item.raw_doc_no, item.business_no, label, "", "", ""] = item
+            if item is None:
+                continue
+            if label == "订单数量明细":
+                item.observed_quantity = quantity(row["order_quantity"])
+            elif label == "合产分配":
+                item.observed_quantity = quantity(row["allocated_quantity"])
+            linked_order = text_value(row.get("sales_order_no"))
+            key = (
+                item.batch_id, item.raw_doc_no, item.business_no, label,
+                "", str(item.observed_quantity), linked_order,
+            )
+            if key in evidence and item.observed_quantity is not None:
+                evidence[key].observed_repetitions += 1
+            else:
+                evidence[key] = item
         for number, rows in candidates.items():
             if len({(signed, amount) for signed, amount, _ in rows}) > 1:
                 label = "冲突待核签收单"

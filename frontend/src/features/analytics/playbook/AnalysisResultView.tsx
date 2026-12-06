@@ -21,6 +21,11 @@ const kpis = {
   fulfillment: ['unshipped_quantity', 'awaiting_receipt_quantity', 'shipment_difference'],
   receivables: ['overdue_receivables', 'upcoming_receivables', 'insufficient_receivables'],
 };
+const sourceQuantities: Record<string, string> = {
+  出库待核原单: '原单发货量',
+  订单数量明细: '原单订单数量',
+  合产分配: '原单分配数量',
+};
 
 function OriginalEvidence({ api, transfer, item }: {
   api: Api; transfer: LibraryTransfer; item: DocumentEvidence;
@@ -198,7 +203,7 @@ export function AnalysisResultView({ result, api, transfer }: {
           <div><dt>落仓批次</dt><dd>{selected.batch_id}</dd></div>
           {selected.observed_date && <div><dt>原单日期</dt><dd>{selected.observed_date}</dd></div>}
           {selected.observed_quantity != null && <div>
-            <dt>{selected.label === '出库待核原单' ? '原单发货量' : '原单签收量'}</dt>
+            <dt>{sourceQuantities[selected.label] ?? '原单签收量'}</dt>
             <dd>{selected.observed_quantity} 件</dd>
           </div>}
           {selected.observed_amount != null && <div><dt>原单到账金额</dt><dd>{selected.observed_amount} 元</dd></div>}
