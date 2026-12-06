@@ -35,6 +35,8 @@ from app.modules.knowledge.recognition_queue import run_one
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.mcp_server.router import router as mcp_router
+from app.modules.mcp_server.router_fde import fde_protocol_router
+from app.modules.mcp_server.router_fde import router as fde_mcp_router
 from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
 from app.modules.mcp_server.transport import enterprise_router
 from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
@@ -143,7 +145,9 @@ def create_app(
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
     app.include_router(mcp_router, prefix="/api/v1")
+    app.include_router(fde_mcp_router, prefix="/api/v1")
     app.include_router(enterprise_router())
+    app.include_router(fde_protocol_router())
 
     dist = settings.frontend_dist_dir.resolve()
     if (dist / "index.html").is_file():

@@ -9,6 +9,7 @@ export const paths = {
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  fdeGovernance: '/services/mcp/fde',
   knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
@@ -37,6 +38,7 @@ const navigation: NavigationGroup[] = [
   { title: 'FDE 入企治理', icon: Workflow, adminOnly: true, links: [
     { to: paths.fdeChecklist, label: '入企里程碑核对表' },
     { to: paths.fdeArchive, label: '内部过程档案' },
+    { to: paths.fdeGovernance, label: '治理令牌与待确认草案' },
   ] },
 ];
 

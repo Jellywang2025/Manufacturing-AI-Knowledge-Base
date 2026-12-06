@@ -146,6 +146,7 @@ class AuditLog(Base):
     workspace_id: Mapped[int | None] = mapped_column(ForeignKey("sys_workspace.id"), index=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     mcp_token_id: Mapped[int | None] = mapped_column(ForeignKey("sys_mcp_token.id"))
+    fde_mcp_token_id: Mapped[int | None] = mapped_column(ForeignKey("mcp_fde_token.id"))
     action: Mapped[str] = mapped_column(String(80))
     resource_id: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

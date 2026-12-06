@@ -1,7 +1,7 @@
 import csv
 import io
 from _thread import LockType
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import PurePath
@@ -239,6 +239,8 @@ def land_batch(
     grids: list[RawGrid],
     doc_no_column: str | None,
     archive: Archive | None = None,
+    *,
+    authorize_write: Callable[[], None] | None = None,
 ) -> IngestionBatch:
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
@@ -255,6 +257,8 @@ def land_batch(
             lock = _WRITE_LOCKS[batch.workspace_id] = Lock()
     with lock:
         try:
+            if authorize_write is not None:
+                authorize_write()
             if archive:
                 storage_key = storage.put(
                     "raw-uploads",

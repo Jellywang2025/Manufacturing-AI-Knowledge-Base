@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Brand, Button, Feedback } from '../components/ui';
 import { configureOverview, readOverview } from '../features/analytics/api';
 import { OverviewPage } from '../features/analytics/overview/OverviewPage';
@@ -18,6 +18,7 @@ import { ContractLedger } from '../features/knowledge/contracts/ContractLedger';
 import { createLibraryTransfer } from '../features/knowledge/library/api';
 import { Library } from '../features/knowledge/library/Library';
 import { publishPermission } from '../features/mcp-services/api';
+import { FdeGovernance } from '../features/mcp-services/fde-governance/FdeGovernance';
 import { McpPublication } from '../features/mcp-services/readiness/McpPublication';
 import { MappingPage } from '../features/ontology/mapping/MappingPage';
 import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
@@ -65,6 +66,8 @@ export function App() {
 }
 
 function Authenticated({ token, logout }: { token: string; logout: () => void }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [preferredWorkspace, setWorkspace] = useState<number | null>(null);
   const [createdWorkspaces, setCreatedWorkspaces] = useState<Workspace[]>([]);
   const [retry, setRetry] = useState(0);
@@ -73,7 +76,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const workspaceResource = useResource<Workspace[]>(api, profile.value ? '/workspaces' : null, retry);
   const workspaces = [...workspaceResource.value ?? [], ...createdWorkspaces.filter((item) =>
     !workspaceResource.value?.some((workspace) => workspace.id === item.id))];
-  const activeWorkspace = workspaces.find((workspace) => workspace.id === preferredWorkspace)
+  const reviewing = profile.value?.is_fde_admin && location.pathname === paths.fdeGovernance;
+  const draftWorkspace = reviewing ? new URLSearchParams(location.search).get('workspace') : null;
+  const activeWorkspace = workspaces.find((workspace) => String(workspace.id) === draftWorkspace)
+    ?? workspaces.find((workspace) => workspace.id === preferredWorkspace)
     ?? workspaces.find((workspace) => workspace.id === profile.value?.workspace_id)
     ?? workspaces[0];
   const workspaceId = activeWorkspace?.id ?? null;
@@ -93,7 +99,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const knowledgeContext = `${user.user_id}/${workspaceId}`;
   const target = user.is_fde_admin ? paths.organization : paths.overview;
   return <Routes>
-    <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
+    <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={(id) => {
+      if (reviewing && location.search) navigate(paths.fdeGovernance, { replace: true });
+      setWorkspace(id);
+    }} onLogout={logout} />}>
       <Route index element={<Navigate to={target} replace />} />
       <Route path={paths.overview} element={<OverviewPage key={knowledgeContext} api={scopedApi} token={token}
         workspaceId={workspaceId} logout={logout} canRead={user.is_fde_admin || user.permissions?.includes(readOverview) === true}
@@ -117,6 +126,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
         ? <ChecklistPage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
       <Route path={paths.fdeArchive} element={user.is_fde_admin
         ? <ArchivePage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
+      <Route path={paths.fdeGovernance} element={user.is_fde_admin
+        ? <FdeGovernance key={workspaceId} api={scopedApi} workspace={activeWorkspace}
+          wrongWorkspace={draftWorkspace !== null && draftWorkspace !== String(workspaceId)} />
+        : <Navigate to={target} replace />} />
       <Route path={paths.sources} element={<ExtractAndLoad key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={paths.dataQuality} element={<QualityAndGap key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={`${paths.library}/:documentId?`} element={<Library key={workspaceId}

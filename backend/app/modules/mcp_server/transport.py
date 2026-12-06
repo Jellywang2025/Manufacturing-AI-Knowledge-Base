@@ -1,8 +1,9 @@
+import argparse
 import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from functools import partial
 from importlib import import_module
 from json import dumps
 from threading import Event
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
 import anyio
@@ -84,7 +85,11 @@ def message_operation(message: object) -> str:
     return "message"
 
 
-async def rejected_operation(scope: Scope, receive: Receive) -> str:
+async def rejected_operation(
+    scope: Scope,
+    receive: Receive,
+    identify: Callable[[object], str] = message_operation,
+) -> str:
     operation = "message"
 
     async def inspect_body(scope: Scope, receive: Receive, _send: Send) -> None:
@@ -95,7 +100,7 @@ async def rejected_operation(scope: Scope, receive: Receive) -> str:
             ).root
         except (ClientDisconnect, ValidationError):
             return
-        operation = message_operation(envelope)
+        operation = identify(envelope)
 
     async def ignore_size_rejection(_message: Message) -> None:
         pass
@@ -612,7 +617,8 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
         message = item.message.root
         active = (
             self.server.tool_calls.get(message.id)
-            if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError)) and message.id is not None
+            if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError))
+            and message.id is not None
             else None
         )
         if isinstance(message, types.JSONRPCError) and active is not None and active[0].cancelled:
@@ -641,7 +647,11 @@ class ProtocolOutbox(ObjectSendStream[SessionMessage]):
             return
 
         await self.slot.acquire()
-        if isinstance(message, types.JSONRPCResponse) and active is not None and active[0].cancelled:
+        if (
+            isinstance(message, types.JSONRPCResponse)
+            and active is not None
+            and active[0].cancelled
+        ):
             # 容量释放可能先于取消异常唤醒发送任务。终态已经选为取消，撤下正常响应。
             self.slot.release()
             return
@@ -836,7 +846,8 @@ async def run_protocol(
                         await outbox.send(SessionMessage(types.JSONRPCMessage(denied)))
                     continue
                 if isinstance(message, types.JSONRPCNotification) and (
-                    message.method == "notifications/cancelled" and await server.cancel_tool(message)
+                    message.method == "notifications/cancelled"
+                    and await server.cancel_tool(message)
                 ):
                     continue
                 await send.send(envelope)
@@ -874,10 +885,45 @@ class ProtocolResponse(Response):
         await self.handler(scope, receive, send)
 
 
+class ProtocolAction(Protocol):
+    def context(self, db: Session) -> PermissionContext: ...
+
+    def authorize_protocol(
+        self, db: Session, operation: str, *, check_origin: bool = False
+    ) -> PermissionContext: ...
+
+    async def record(self, operation: str, allowed: bool) -> bool: ...
+
+
 def enterprise_router() -> APIRouter:
+    async def run(
+        reader: MemoryObjectReceiveStream[SessionMessage | Exception],
+        writer: MemoryObjectSendStream[SessionMessage],
+    ) -> None:
+        await run_protocol(make_server(), reader, writer)
+
+    return sse_router(SSE_PREFIX, EnterpriseRequest, credential_hash, run)
+
+
+def sse_router(
+    prefix: str,
+    action_for: Callable[[Request, HTTPAuthorizationCredentials | None], ProtocolAction],
+    digest_for: Callable[[HTTPAuthorizationCredentials | None], str | None],
+    run: Callable[
+        [
+            MemoryObjectReceiveStream[SessionMessage | Exception],
+            MemoryObjectSendStream[SessionMessage],
+        ],
+        Awaitable[None],
+    ],
+    *,
+    identify: Callable[[object], str] = message_operation,
+    unauthorized: str = UNAUTHORIZED,
+    forbidden: str = FORBIDDEN,
+) -> APIRouter:
     sdk_private_logging()
-    router = APIRouter(prefix=SSE_PREFIX, include_in_schema=False)
-    transport = SseServerTransport(SSE_PREFIX + MESSAGE_PATH)
+    router = APIRouter(prefix=prefix, include_in_schema=False)
+    transport = SseServerTransport(prefix + MESSAGE_PATH)
     connections: dict[str, set[anyio.CancelScope]] = defaultdict(set)
 
     def close_credential_streams(digest: str | None) -> None:
@@ -904,7 +950,7 @@ def enterprise_router() -> APIRouter:
             registered.add(connection)
             try:
                 async with transport.connect_sse(scope, receive, stream_send) as (reader, writer):
-                    await run_protocol(make_server(), reader, writer)
+                    await run(reader, writer)
             finally:
                 registered.discard(connection)
                 if not registered:
@@ -914,7 +960,7 @@ def enterprise_router() -> APIRouter:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
             elif not started:
                 await JSONResponse(
-                    {"detail": UNAUTHORIZED},
+                    {"detail": unauthorized},
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )(scope, receive, send)
@@ -922,8 +968,8 @@ def enterprise_router() -> APIRouter:
     @router.get("/sse")
     async def get_sse(request: Request) -> Response:
         credentials = await bearer(request)
-        action = EnterpriseRequest(request, credentials)
-        digest = credential_hash(credentials)
+        action = action_for(request, credentials)
+        digest = digest_for(credentials)
         try:
             async with db_session(request) as db:
                 await run_in_threadpool(action.authorize_protocol, db, "connect", check_origin=True)
@@ -938,11 +984,11 @@ def enterprise_router() -> APIRouter:
     @router.post(MESSAGE_PATH)
     async def post_message(request: Request) -> Response:
         credentials = await bearer(request)
-        action = EnterpriseRequest(request, credentials)
-        digest = credential_hash(credentials)
+        action = action_for(request, credentials)
+        digest = digest_for(credentials)
         if digest is None:
             await action.record("message", False)
-            raise HTTPException(401, UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
+            raise HTTPException(401, unauthorized, headers={"WWW-Authenticate": "Bearer"})
 
         async def authenticate_message(
             scope: Scope, receive: Receive, send: Send, *, inspect_body: bool = True
@@ -951,11 +997,15 @@ def enterprise_router() -> APIRouter:
                 async with db_session(request) as db:
                     await run_in_threadpool(action.context, db)
             except HTTPException as error:
-                operation = await rejected_operation(scope, receive) if inspect_body else "message"
+                operation = (
+                    await rejected_operation(scope, receive, identify)
+                    if inspect_body
+                    else "message"
+                )
                 await action.record(operation, False)
                 try:
                     await JSONResponse(
-                        {"detail": UNAUTHORIZED if error.status_code == 401 else FORBIDDEN},
+                        {"detail": unauthorized if error.status_code == 401 else forbidden},
                         status_code=error.status_code,
                         headers=error.headers,
                     )(scope, receive, send)
@@ -974,7 +1024,7 @@ def enterprise_router() -> APIRouter:
                 UUID(hex=request.query_params.get("session_id", ""))
             except (ValueError, HTTPException) as error:
                 await action.record("message", False)
-                detail = FORBIDDEN if isinstance(error, HTTPException) else "会话标识无效"
+                detail = forbidden if isinstance(error, HTTPException) else "会话标识无效"
                 await JSONResponse(
                     {"detail": detail}, status_code=403 if isinstance(error, HTTPException) else 400
                 )(scope, receive, send)
@@ -1039,4 +1089,11 @@ async def run_stdio() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_stdio())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--surface", choices=("enterprise", "fde"), default="enterprise")
+    if parser.parse_args().surface == "fde":
+        from app.modules.mcp_server.router_fde import run_fde_stdio
+
+        asyncio.run(run_fde_stdio())
+    else:
+        asyncio.run(run_stdio())

@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
@@ -39,7 +39,7 @@ class PermissionContext:
     permissions: frozenset[str]
     allowed_dept_ids: frozenset[int]
     include_self: bool
-    credential_type: Literal["web", "mcp"]
+    credential_type: Literal["web", "mcp", "fde_mcp"]
     role_names: tuple[str, ...] = ()
     web_auth_version: int | None = field(default=None, repr=False, compare=False)
 
@@ -66,7 +66,7 @@ def descendants(db: Session, workspace_id: int, dept_id: int) -> Sequence[Depart
     ).all()
 
 
-def _workspace_target(request: Request) -> int | None:
+def workspace_target(request: Request) -> int | None:
     values = [
         *request.headers.getlist("X-Workspace-Id"),
         *request.query_params.getlist("workspace_id"),
@@ -194,7 +194,7 @@ def get_permission_context(
     if credentials is None or len(credentials.credentials) > 4096:
         raise _unauthorized()
     credential = credentials.credentials
-    target = _workspace_target(request)
+    target = workspace_target(request)
     if credential.startswith(TOKEN_PREFIX):
         token = db.scalar(select(McpToken).where(McpToken.token_hash == hash_mcp_token(credential)))
         if token is None or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
@@ -231,6 +231,11 @@ def get_permission_context(
     if user.workspace_id is None or (target is not None and target != user.workspace_id):
         raise HTTPException(403, "无权访问所选工作空间")
     return _build_context(db, user.workspace_id, user, None, web_auth_version=version)
+
+
+def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
+    # 治理凭据的专用入口先复核绑定人的超管状态，再使用同一上下文构建规则。
+    return replace(_build_context(db, workspace_id, user, None), credential_type="fde_mcp")
 
 
 def require_current_web_session(context: PermissionContext, user: User | None) -> None:

@@ -286,9 +286,18 @@ def list_audit_logs(
     query = select(AuditLog).where(AuditLog.workspace_id == context.selected_workspace())
     if category == "enterprise_mcp_calls":
         query = query.where(AuditLog.action.in_(TOOL_AUDIT_ACTIONS))
+    if not context.is_fde_admin:
+        query = query.where(
+            ~AuditLog.action.startswith("mcp.fde."), ~AuditLog.action.startswith("fde.")
+        )
     rows = db.scalars(query.order_by(AuditLog.id.desc()).limit(limit)).all()
     return [
-        AuditView.model_validate(row).model_copy(update={"created_at": as_utc(row.created_at)})
+        AuditView.model_validate(row).model_copy(
+            update={
+                "created_at": as_utc(row.created_at),
+                "mcp_token_id": row.fde_mcp_token_id or row.mcp_token_id,
+            }
+        )
         for row in rows
     ]
 

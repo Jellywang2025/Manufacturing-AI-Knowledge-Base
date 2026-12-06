@@ -71,11 +71,7 @@ def get_gap(db: Session, workspace_id: int, gap_id: int, *, for_update: bool = F
 
 def lock_gap_workspace(db: Session, workspace_id: int) -> None:
     # 与发布和最终放行的工作空间独占锁互斥，保留场景取材期间的共享读取。
-    db.scalar(
-        select(Workspace.id)
-        .where(Workspace.id == workspace_id)
-        .with_for_update(read=True)
-    )
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
 
 
 def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[GapView]:
@@ -118,14 +114,22 @@ def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
 
 
 def create_gap(db: Session, context: PermissionContext, payload: GapInput) -> GapView:
+    result = register_gaps(db, context, [payload])[0]
+    db.commit()
+    return result
+
+
+def register_gaps(
+    db: Session, context: PermissionContext, payloads: list[GapInput]
+) -> list[GapView]:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
-    gap = DataGap(workspace_id=workspace_id, **payload.model_dump())
-    db.add(gap)
+    records = [DataGap(workspace_id=workspace_id, **payload.model_dump()) for payload in payloads]
+    db.add_all(records)
     db.flush()
-    audit(db, context.user_id, workspace_id, "ingestion.gap.create", gap.id)
-    db.commit()
-    return gap_views(db, workspace_id, [gap])[0]
+    for gap in records:
+        audit(db, context.user_id, workspace_id, "ingestion.gap.create", gap.id)
+    return gap_views(db, workspace_id, records)
 
 
 def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch) -> GapView:

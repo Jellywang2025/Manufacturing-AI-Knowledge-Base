@@ -1,0 +1,48 @@
+.governance-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.governance-page :is(.panel, .panel-body, .page-stack, td, dd) { min-width: 0; overflow-wrap: anywhere; }
+.governance-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.governance-refresh { display: flex; justify-content: flex-end; }
+.governance-table { width: 100%; }
+.governance-table :is(th, td) { white-space: normal; font-weight: 400; }
+.governance-table small, .governance-queue small, .governance-gate small { display: block; color: var(--text-muted); }
+.governance-link { color: #4338ca; font-weight: 500; }
+.governance-back { width: fit-content; }
+.governance-state { color: var(--text-secondary); font-weight: 400; }
+.governance-queue, .governance-values { margin: 0; padding: 0; list-style: none; }
+.governance-queue > li {
+  display: flex; align-items: center; gap: 12px; justify-content: space-between;
+  border-bottom: 1px solid var(--border-subtle); padding: 10px 0;
+}
+.governance-connect { border-top: 1px solid var(--border-subtle); padding-top: 10px; margin-top: 12px; }
+.governance-connect > summary { cursor: pointer; font-weight: 500; }
+.governance-connect dt { margin-top: 8px; font-weight: 500; }
+.governance-connect dd { margin: 0; }
+.governance-form { display: grid; gap: 12px; }
+.governance-secret {
+  display: block; max-width: 100%; overflow-wrap: anywhere; user-select: all;
+  padding: 10px; margin: 12px 0; border: 1px solid var(--border-default); border-radius: 4px;
+}
+.governance-fields { margin: 0 0 12px; }
+.governance-fields > div { border-bottom: 1px solid var(--border-subtle); padding: 7px 0; }
+.governance-fields dt { font-weight: 500; color: var(--text-secondary); }
+.governance-fields dd { margin: 3px 0 0; }
+.governance-fields-nested { margin: 0; }
+.governance-fields-nested > div {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: 8px;
+}
+.governance-values > li + li { margin-top: 8px; }
+.governance-gate { border-left: 2px solid var(--border-default); padding: 4px 12px; margin: 12px 0; }
+.governance-gate ul { padding-left: 18px; }
+
+@media (max-width: 1179px) {
+  .governance-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 859px) {
+  .governance-fields-nested > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}

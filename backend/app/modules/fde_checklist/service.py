@@ -204,9 +204,11 @@ class WorkspaceChecklist:
         self._save("item.update", item.id)
         return view
 
-    def delete_item(self, item_id: int) -> None:
+    def delete_item(self, item_id: int, *, allow_attachments: bool = True) -> None:
         item = self._find(ChecklistItem, item_id, lock=True)
         attachments = self._attachment_rows(item_id)
+        if attachments and not allow_attachments:
+            raise HTTPException(409, "此核对项含过程附件，请在网页核对并删除")
         if attachments and not item.deletion_pending:
             # 保存清理状态后再操作对象存储，部分失败时可安全重试。
             item.deletion_pending = True

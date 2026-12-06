@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from hashlib import sha256
 from json import dumps
 
@@ -26,6 +27,8 @@ def transfer(
     context: PermissionContext,
     attachment_id: int,
     form: TransferInput,
+    *,
+    before_transfer: Callable[[], None] | None = None,
 ) -> int:
     db = checklist.db
     storage = checklist.storage
@@ -51,11 +54,23 @@ def transfer(
     space = target()
     checklist.locked_attachment(attachment_id)
     if existing := prior():
+        if before_transfer is not None:
+            # 以与首次转存相同的顺序加锁，避免已转存的重试与新审批互相等待。
+            db.rollback()
+            before_transfer()
+            target()
+            checklist.locked_attachment(attachment_id)
+            if prior() != existing:
+                raise HTTPException(409, "原转存资料已变化，请重新核对", headers=service.NO_STORE)
+            db.commit()
         return existing
     service.verify_targets(db, context, form)
     workspace_id = space.workspace_id
     key = service.reserve_upload(db, storage, space)
     try:
+        # 预留对象键会提交事务，草案的终态锁必须在该提交之后取得。
+        if before_transfer is not None:
+            before_transfer()
         space = target()
         attachment = checklist.locked_attachment(attachment_id)
         if existing := prior():
