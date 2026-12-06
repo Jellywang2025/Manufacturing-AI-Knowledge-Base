@@ -34,7 +34,7 @@ from test_analytics_playbook_contract import (
 from test_analytics_reports_contract import REPORTS, SHARE_ACTION
 from test_contract_link_transfer_contract import contract_records
 from test_fde_checklist_contract import ARCHIVE, CHECKLISTS, ITEMS
-from test_knowledge_library_contract import Member, create_space
+from test_knowledge_library_contract import Member, create_space, document_url, user_access
 from test_mcp_enterprise_contract import (
     ANALYZE,
     GOVERNANCE_TOOL,
@@ -1224,6 +1224,110 @@ def order_to_cash_public_journey(
             checked(response, 401)
             assert read(client, chair.auth, report)["snapshot"] == snapshot
             print("AC-05 green: 同厂新批次与生效口径解除缺口，无黄灯确认即可发布，吊销立即拒绝")
+
+            # 原件的分享、检索、归因和浏览器断言已完成，此时单独验证阅读授权的审批。
+            acl_path = document_url(private.id, "acl")
+            before_acl = read(client, chair.auth, acl_path)
+            assert before_acl["scope_type"] == "USER"
+            assert before_acl["user_grants"] == [user_access(full)]
+            assert before_acl["allow_download"] is False
+            before_audit = {
+                row["id"] for row in read_list(client, admin, f"{AUDIT_LOGS}?limit=200")
+            }
+            expected_grants = [user_access(full), user_access(staff)]
+            proposed_acl = {
+                "scope_type": "USER",
+                "user_grants": expected_grants,
+                "allow_download": False,
+            }
+            web_reader = employee.sign_in(client)
+            checked(client.get(private.url, headers=web_reader), 403, 404)
+
+            async def propose_read_access() -> JsonObject:
+                async with fde_session(origin, fde) as session:
+                    return await direct(
+                        session,
+                        DRAFT_TOOLS["acl"],
+                        {"document_id": private.id, "acl": proposed_acl},
+                    )
+
+            acl_draft = asyncio.run(propose_read_access())
+            acl_draft_id = acl_draft["id"]
+            draft_path = f"{DRAFTS}/{acl_draft_id}"
+            assert acl_draft["status"] == "PENDING"
+            assert (
+                acl_draft["review_url"]
+                == f"/services/mcp/fde?workspace={workspace}&draft={acl_draft_id}"
+            )
+            pending = read(client, admin, draft_path)
+            assert (pending["kind"], pending["status"], pending["decided_at"]) == (
+                "acl",
+                "PENDING",
+                None,
+            )
+            assert pending["arguments"]["document_id"] == private.id
+            assert pending["arguments"]["filename"] == PRIVATE_FILE
+            assert {key: pending["arguments"]["acl"][key] for key in proposed_acl} == proposed_acl
+
+            def acl_audit_rows() -> tuple[list[JsonObject], list[JsonObject]]:
+                audit = [
+                    row
+                    for row in read_list(client, admin, f"{AUDIT_LOGS}?limit=200")
+                    if row["id"] not in before_audit
+                ]
+                approvals = [
+                    row
+                    for row in audit
+                    if row["action"] == "mcp.fde.draft.confirm"
+                    and row["resource_id"] == acl_draft_id
+                ]
+                updates = [
+                    row
+                    for row in audit
+                    if row["action"] == "knowledge.document.acl"
+                    and row["resource_id"] == private.id
+                ]
+                return approvals, updates
+
+            with httpx.Client(base_url=origin, timeout=8, trust_env=False) as web:
+                decision = f"{draft_path}/confirm"
+                checked(web.post(decision, headers=fde.auth()), 401, 403)
+                checked(web.post(decision, headers=chair.auth), 403, 404)
+                checked(web.post(decision, headers=web_reader), 403, 404)
+                assert read(client, admin, draft_path) == pending
+                assert read(client, chair.auth, acl_path) == before_acl
+                checked(client.get(private.url, headers=web_reader), 403, 404)
+                assert acl_audit_rows() == ([], [])
+                checked(web.post(decision, headers=admin), 200, 204)
+
+                confirmed = read(client, admin, draft_path)
+                assert confirmed["status"] == "CONFIRMED" and confirmed["decided_at"]
+                after_acl = read(client, chair.auth, acl_path)
+                assert {key: after_acl[key] for key in proposed_acl} == proposed_acl
+                assert after_acl["revision"] != before_acl["revision"]
+                document = read(client, web_reader, document_url(private.id))
+                assert (document["id"], document["filename"]) == (private.id, PRIVATE_FILE)
+                assert document["can_read"] is True and document["can_download"] is False
+                evidence = read(client, web_reader, private.url)
+                assert evidence["document_id"] == private.id and evidence["eligible_for_formal"]
+                assert evidence["evidence"][0] == private.source
+                checked(client.get(private.url, headers=manager.auth), 403, 404)
+                checked(client.get(acl_path, headers=web_reader), 403, 404)
+                checked(
+                    client.get(document_url(private.id, "download"), headers=web_reader), 403, 404
+                )
+
+                checked(web.post(decision, headers=admin), 200, 204, 409)
+                assert read(client, admin, draft_path) == confirmed
+                assert read(client, chair.auth, acl_path) == after_acl
+
+            (approval,), (update,) = acl_audit_rows()
+            approver = read(client, admin, f"{API}/auth/me")["user_id"]
+            assert (approval["user_id"], approval["fde_mcp_token_id"]) == (approver, fde.id)
+            assert update["user_id"] == approver
+            print(
+                "AC-06 ACL: 治理 MCP 草案待审且员工仍拒绝；授权 Web 确认后仅新增员工阅读，审批审计唯一"
+            )
 
 
 def bind_source(draft: JsonObject, name: str, sheet: str, batch: ObjectId) -> None:
