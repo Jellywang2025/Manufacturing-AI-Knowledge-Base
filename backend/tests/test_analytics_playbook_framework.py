@@ -272,6 +272,38 @@ def test_framework_contract_rate_uses_scoped_orders_and_current_delivery_ruling(
         assert len(case.traffic.prompts) == sent
 
 
+def test_legacy_mapping_without_denominator_still_snapshots_visible_framework_originals(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    contract = next(binding for binding in draft["bindings"] if binding["object"] == "contracts")
+    assert "contract_quantity" not in contract["fields"]
+    batch = contract["source"]["batch_id"]
+
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    assert run["framework_execution"]["rate"] is None
+    reason = "当前生效映射缺少框架合同约定数量。"
+    assert run["framework_execution"]["reasons"] == [reason]
+    saved = client.post(
+        REPORTS, headers=auth, json={"analysis_id": run["analysis_id"], "title": "旧映射框架原单"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    original = next(
+        item for item in snapshot["evidence"]
+        if item.get("label") == "框架合同约定数量待核" and item["raw_doc_no"] == "HT-01"
+    )
+    assert original["observed_quantity"] is None and original["review_reason"] == reason
+    assert original["observed_date"] and original["batch_id"] == batch and batch in snapshot["batch_ids"]
+    employee = run_analysis(case, case.employee, FULFILLMENT)
+    assert {
+        item["raw_doc_no"] for item in employee["evidence"]
+        if item.get("label") == "框架合同约定数量待核"
+    } == {"HT-88"}
+
+
 def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     playbook_case: PlaybookCase,
 ) -> None:

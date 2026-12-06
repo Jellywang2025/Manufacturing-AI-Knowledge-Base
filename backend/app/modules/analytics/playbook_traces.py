@@ -271,6 +271,7 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         }
         unresolved_orders = {order.sales_order_no for order in orders if order.unshipped_quantity is None}
         candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
+        pending_receipts: list[tuple[str, str, date | None, Decimal | None, str, dict[str, object]]] = []
         # 与履约引擎采用同一批已授权主单和独立明细，两类凭据可以互相冲突。
         for row in (*self.shipment_headers, *self.details["shipments"]):
             number = text_value(row["shipment_no"])
@@ -284,8 +285,20 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 continue
             signed = business_event_date(row["customer_signed_at"])
             amount = quantity(row["signed_quantity"])
-            if shipped and signed and amount is not None and shipped <= signed <= day:
+            if shipped is None or (signed is not None and signed > day):
+                continue
+            if signed is not None and amount is not None and shipped <= signed:
                 candidates[number].append((signed, amount, row))
+            elif "sales_order_no" not in row or any(
+                text_value(row[key]) for key in ("customer_signed_at", "signed_quantity")
+            ):
+                if signed is None:
+                    reason = "原单签收日期缺失或无法解析。"
+                elif signed < shipped:
+                    reason = "原单签收日期早于出库日期。"
+                else:
+                    reason = "原单签收数量缺失或无法解析。"
+                pending_receipts.append((number, order_no, signed, amount, reason, row))
         allocations = {
             (item.work_order_no, allocation.sales_order_no, allocation.allocated_quantity)
             for item in work
@@ -353,12 +366,16 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 item.observed_quantity = quantity(row["order_quantity"])
                 if item.observed_quantity is None:
                     item.review_reason = "原单数量缺失或无法解析。"
+            elif label == "签收明细":
+                item.observed_date = business_event_date(row["customer_signed_at"])
+                item.observed_quantity = quantity(row["signed_quantity"])
+                item.parent_order_no = dispatch[number][0]
             elif label == "合产分配":
                 item.observed_quantity = quantity(row["allocated_quantity"])
             linked_order = text_value(row.get("sales_order_no"))
             key = (
                 item.batch_id, item.raw_doc_no, item.business_no, label,
-                "", str(item.observed_quantity), linked_order,
+                str(item.observed_date), str(item.observed_quantity), item.parent_order_no or linked_order,
             )
             if key in evidence and (
                 item.observed_quantity is not None or item.review_reason is not None
@@ -366,6 +383,18 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 evidence[key].observed_repetitions += 1
             else:
                 evidence[key] = item
+        for number, order_no, signed, amount, reason, row in pending_receipts:
+            label = "签收待核原单" if "sales_order_no" in row else "签收待核明细"
+            if (item := self.source(row, label, number, "shipments")) is not None:
+                item.observed_date = signed
+                item.observed_quantity = amount
+                item.parent_order_no = order_no
+                item.review_reason = reason
+                key = (item.batch_id, item.raw_doc_no, number, label, str(signed), str(amount), order_no)
+                if key in evidence:
+                    evidence[key].observed_repetitions += 1
+                else:
+                    evidence[key] = item
         for number, rows in candidates.items():
             if len({(signed, amount) for signed, amount, _ in rows}) > 1:
                 label = "冲突待核签收单"

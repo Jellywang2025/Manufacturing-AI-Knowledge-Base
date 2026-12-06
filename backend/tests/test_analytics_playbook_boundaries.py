@@ -474,6 +474,62 @@ def test_conflicting_receipt_originals_are_retained_in_the_export(
     assert {row["batch_id"] for row in sources} == batches <= set(snapshot["batch_ids"])
 
 
+def test_unparseable_receipt_details_are_retained_without_claiming_signed_quantity(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    main = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
+    table = "raw_pending_receipts"
+    fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    received = (case.today - timedelta(days=2)).isoformat()
+    before_dispatch = (case.today - timedelta(days=10)).isoformat()
+    batch = land_sheet(
+        client, case.admin, "pending_receipts", ["receipt_no", *fields],
+        [
+            ("RECEIPT-QTY-PENDING", "SH-103", received, "数量待核"),
+            ("RECEIPT-DATE-PENDING", "SH-103", "日期待核", 10),
+            ("RECEIPT-BEFORE-DISPATCH", "SH-103", before_dispatch, 15),
+            ("RECEIPT-LATER", "SH-103", (case.today + timedelta(days=1)).isoformat(), "数量待核"),
+        ],
+    )
+    draft["bindings"].append({
+        "object": "shipments", "kind": "detail",
+        "source": {"table_name": table, "batch_id": batch, "sheet_name": "pending_receipts"},
+        "fields": {field: field for field in fields},
+    })
+    draft["joins"].append({
+        "from_table": table, "from_column": "shipment_no",
+        "to_table": main["source"]["table_name"], "to_column": main["fields"]["shipment_no"],
+    })
+    publish_mapping_and_ruling(case, draft)
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    assert run["metrics"]["awaiting_receipt_quantity"] == "55"
+    index = next(i for i, row in enumerate(run["rows"]) if row["number"] == "SH-103")
+    assert "已签收量" not in run["rows"][index]["facts"]
+    saved = client.post(
+        REPORTS, headers=auth, json={"analysis_id": run["analysis_id"], "title": "签收待核留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    originals = {
+        row["raw_doc_no"]: row for row in snapshot["evidence"] if row.get("label") == "签收待核明细"
+    }
+    assert set(originals) == {
+        "RECEIPT-QTY-PENDING", "RECEIPT-DATE-PENDING", "RECEIPT-BEFORE-DISPATCH",
+    }
+    missing_quantity = originals["RECEIPT-QTY-PENDING"]
+    missing_date = originals["RECEIPT-DATE-PENDING"]
+    contradictory_date = originals["RECEIPT-BEFORE-DISPATCH"]
+    assert missing_quantity["observed_date"] == received and missing_quantity["observed_quantity"] is None
+    assert missing_date["observed_date"] is None and missing_date["observed_quantity"] == "10"
+    assert contradictory_date["observed_date"] == before_dispatch and "早于出库" in contradictory_date["review_reason"]
+    assert all(row["batch_id"] == batch and row["fact_row_index"] == index for row in originals.values())
+    assert all(row["review_reason"] for row in originals.values()) and batch in snapshot["batch_ids"]
+    assert "RECEIPT-LATER" not in str(snapshot)
+
+
 def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number() -> None:
     chart = Chart(title="数量", unit="件", categories=[], series=[])
     result = AnalysisResult(

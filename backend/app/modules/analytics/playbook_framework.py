@@ -172,12 +172,21 @@ def framework_execution(
 ) -> tuple[FrameworkExecution, list[RawEvidence]]:
     if "framework" not in warehouse.draft.enabled_paths:
         return FrameworkExecution(reasons=["当前生效映射未启用框架合同。"]), []
+    source = framework_sources(warehouse, day)
     if not any(
         warehouse.usable(binding, {"contract_quantity"})
         for binding in warehouse.bindings("contracts")
     ):
-        return FrameworkExecution(reasons=["当前生效映射缺少框架合同约定数量。"]), []
-    source = framework_sources(warehouse, day)
+        reason = "当前生效映射缺少框架合同约定数量。"
+        pending = [
+            record.model_copy(update={
+                "label": "框架合同约定数量待核", "observed_date": row.signed_on, "review_reason": reason,
+            })
+            for rows in source.values()
+            for row in rows
+            if (record := row.evidence) is not None
+        ]
+        return FrameworkExecution(reasons=[reason]), pending
     if not source:
         return FrameworkExecution(reasons=["当前可查范围内没有已生效的框架合同。"]), []
     numbers = set(source)
