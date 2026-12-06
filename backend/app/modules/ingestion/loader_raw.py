@@ -255,6 +255,7 @@ def land_batch(
     db.add(batch)
     # 首先登记批次，进程中断后仍可按批次定位已生成的归档或原始行。
     db.commit()
+    can_resume = batch.fde_request_key is not None
     storage_key = None
     raw_committed = False
     with _WRITE_LOCKS_GUARD:
@@ -309,16 +310,28 @@ def land_batch(
                 )
                 if current is not None and current.status == "completed":
                     return current
-                if raw_committed:
-                    with warehouse.connect(batch.workspace_id) as raw:
-                        raw.execute(
-                            f"DELETE FROM main.{_quote(batch.target_table)} WHERE ingest_batch_id = ?",
-                            [batch.id],
-                        )
-                batch.status = "failed"
-                batch.storage_key = storage_key
-                batch.row_count = 0
-                audit(db, context.user_id, batch.workspace_id, "ingestion.batch.failed", batch.id)
+                if can_resume:
+                    # 保留处理中状态。再次重放会用同一批次事务替换未完成的原始行。
+                    audit(
+                        db,
+                        context.user_id,
+                        batch.workspace_id,
+                        "ingestion.batch.interrupted",
+                        batch.id,
+                    )
+                else:
+                    if raw_committed:
+                        with warehouse.connect(batch.workspace_id) as raw:
+                            raw.execute(
+                                f"DELETE FROM main.{_quote(batch.target_table)} WHERE ingest_batch_id = ?",
+                                [batch.id],
+                            )
+                    batch.status = "failed"
+                    batch.storage_key = storage_key
+                    batch.row_count = 0
+                    audit(
+                        db, context.user_id, batch.workspace_id, "ingestion.batch.failed", batch.id
+                    )
                 db.commit()
             except Exception:  # noqa: BLE001  补偿失败仍保留已登记批次供定位。
                 db.rollback()

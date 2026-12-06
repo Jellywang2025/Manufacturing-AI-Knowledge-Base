@@ -3,10 +3,13 @@
 import asyncio
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
-from typing import cast
+from hashlib import sha256
+from json import dumps
+from threading import Barrier, Event
+from typing import Any, cast
 
 import anyio
+import pytest
 import test_mcp_fde_contract as contract
 from fastapi import FastAPI
 from mcp import ClientSession
@@ -14,6 +17,8 @@ from mcp.client.sse import sse_client
 from test_mcp_enterprise_contract import Case, serve_http
 
 from app.modules.ingestion.models import IngestionBatch
+from app.modules.knowledge.attachment_transfer import TransferInput
+from app.modules.knowledge.qa_models import AttachmentTransfer
 from tests.test_system_contract import assert_status
 
 case = contract.case
@@ -180,8 +185,21 @@ def test_large_http_raw_batch_replay_returns_the_original_receipt(case: Case) ->
     assert len([row for row in stored if row["target_table"] == "raw_fde_large_receipt"]) == 1
 
 
-def test_raw_receipt_resumes_after_warehouse_commit_without_duplicate_rows(case: Case) -> None:
+def test_raw_receipt_resumes_after_a_transient_archive_failure(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
     api = cast(FastAPI, case.client.app)
+    storage = type(api.state.storage_provider)
+    real_put = storage.put
+    interrupted = Event()
+
+    def put_once(provider: Any, namespace: str, *args: Any, **kwargs: Any) -> str:
+        if namespace == "raw-uploads" and interrupted.is_set():
+            interrupted.clear()
+            raise OSError("合成对象存储短时不可用")
+        return real_put(provider, namespace, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "put", put_once)
     target = "raw_fde_resumed"
     content = b64encode(b"raw_no,quantity\nR-1,7\nR-2,11\n").decode()
     payload = {
@@ -209,6 +227,10 @@ def test_raw_receipt_resumes_after_warehouse_commit_without_duplicate_rows(case:
                 row.row_count = 0
                 row.storage_key = None
                 db.commit()
+            interrupted.set()
+            failed = await contract.direct(session, contract.LOAD_BATCH, payload)
+            assert failed["items"] == []
+            assert failed["failed"] == [{"index": 1, "batch_id": batch_id, "status": "processing"}]
             resumed = await contract.direct(session, contract.LOAD_BATCH, payload)
             assert resumed == first
             return batch_id
@@ -221,3 +243,32 @@ def test_raw_receipt_resumes_after_warehouse_commit_without_duplicate_rows(case:
         assert duck.execute(
             "SELECT count(*) FROM raw_fde_resumed WHERE ingest_batch_id = ?", [batch_id]
         ).fetchone() == (2,)
+
+
+def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(case: Case) -> None:
+    scenario = contract.transfer_draft(case)
+    attachment_id = scenario.arguments["attachment_id"]
+    space_id = scenario.arguments["space_id"]
+    settings = {key: value for key, value in scenario.arguments.items() if key != "attachment_id"}
+    settings["allow_download"] = None
+    original = case.client.post(
+        f"{contract.ATTACHMENTS}/{attachment_id}/transfer", headers=case.admin, json=settings
+    )
+    assert_status(original, 201)
+    document_id = original.json()["id"]
+    api = cast(FastAPI, case.client.app)
+    with api.state.session_factory() as db:
+        receipt = db.get(AttachmentTransfer, (attachment_id, space_id))
+        assert receipt is not None
+        legacy = TransferInput.model_validate(settings).model_dump(
+            mode="json", exclude={"revision"}
+        )
+        receipt.settings_digest = sha256(dumps(legacy, sort_keys=True).encode()).hexdigest()
+        db.commit()
+    draft = submit_proposal(case, "transfer", {"attachment_id": attachment_id, **settings})
+    result = case.client.post(f"{contract.DRAFTS}/{draft['id']}/confirm", headers=case.admin)
+    assert_status(result, 200)
+    assert result.json()["applied_document_id"] == document_id
+    assert not contract.read(case.client, case.admin, contract.document_url(document_id, "acl"))[
+        "allow_download"
+    ]

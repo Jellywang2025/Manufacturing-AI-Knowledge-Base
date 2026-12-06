@@ -37,7 +37,13 @@ def transfer(
     metadata = form.model_dump(mode="json", exclude={"revision"})
     metadata["user_grants"].sort(key=lambda item: item["user_id"])
     metadata["department_grants"].sort(key=lambda item: item["dept_id"])
+    metadata["allow_download"] = form.allow_download is True
     digest = sha256(dumps(metadata, sort_keys=True).encode()).hexdigest()
+    compatible_digests = {digest}
+    if not metadata["allow_download"]:
+        # 旧回执可能保留 null，上传服务历来将它与 false 都保存为禁止下载。
+        legacy = dict(metadata, allow_download=None)
+        compatible_digests.add(sha256(dumps(legacy, sort_keys=True).encode()).hexdigest())
     acl_fields = {"scope_type", "user_grants", "department_grants", "allow_download"}
 
     def target() -> Space:
@@ -53,7 +59,7 @@ def transfer(
         record = db.get(AttachmentTransfer, (attachment_id, form.space_id), populate_existing=True)
         if record is None:
             return None
-        if record.settings_digest != digest:
+        if record.settings_digest not in compatible_digests:
             raise HTTPException(
                 409, "附件已转存到此空间，可在企业资料库调整授权", headers=service.NO_STORE
             )
@@ -61,7 +67,6 @@ def transfer(
             document = service.editable_document(db, context, record.document_id, lock=True)
             access = service.read_acl(db, document).model_dump(mode="json", include=acl_fields)
             wanted = {field: metadata[field] for field in acl_fields}
-            wanted["allow_download"] = form.allow_download is True
             if (
                 document.version != form.version
                 or document.status != form.status

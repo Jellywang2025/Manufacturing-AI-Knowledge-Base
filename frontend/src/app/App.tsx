@@ -77,9 +77,9 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const workspaces = [...workspaceResource.value ?? [], ...createdWorkspaces.filter((item) =>
     !workspaceResource.value?.some((workspace) => workspace.id === item.id))];
   const reviewing = profile.value?.is_fde_admin && location.pathname === paths.fdeGovernance;
-  const linkedDocument = profile.value?.is_fde_admin
-    && location.pathname.startsWith(`${paths.library}/`);
-  const workspaceFromLink = reviewing || linkedDocument
+  const linkedLibrary = profile.value?.is_fde_admin
+    && (location.pathname === paths.library || location.pathname.startsWith(`${paths.library}/`));
+  const workspaceFromLink = reviewing || linkedLibrary
     ? new URLSearchParams(location.search).get('workspace') : null;
   const activeWorkspace = workspaces.find((workspace) => String(workspace.id) === workspaceFromLink)
     ?? workspaces.find((workspace) => workspace.id === preferredWorkspace)
@@ -104,7 +104,7 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   return <Routes>
     <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={(id) => {
       if (reviewing && location.search) navigate(paths.fdeGovernance, { replace: true });
-      if (linkedDocument && workspaceFromLink !== null) navigate(paths.library, { replace: true });
+      if (linkedLibrary && workspaceFromLink !== null) navigate(paths.library, { replace: true });
       setWorkspace(id);
     }} onLogout={logout} />}>
       <Route index element={<Navigate to={target} replace />} />
