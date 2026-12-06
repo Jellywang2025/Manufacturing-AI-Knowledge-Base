@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import replace
 from datetime import date
@@ -172,6 +172,7 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         self.work_products: dict[str, str] = {}
         self.details: dict[str, list[dict[str, object]]] = defaultdict(list)
         self.shipment_headers: list[dict[str, object]] = []
+        self.shipment_date_rows: list[dict[str, object]] = []
         self.batches = {
             key: batch.source_system
             for table in warehouse.tables.values()
@@ -230,6 +231,10 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             )
         return rows
 
+    def shipment_dates(self, numbers: set[str]) -> list[dict[str, object]]:
+        self.shipment_date_rows = super().shipment_dates(numbers)
+        return self.shipment_date_rows
+
     def source(
         self, row: dict[str, object], label: str, number: str, object_code: str
     ) -> RawEvidence | None:
@@ -270,6 +275,20 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             for order in orders for shipment_no in order.review_shipment_nos
         }
         unresolved_orders = {order.sales_order_no for order in orders if order.unshipped_quantity is None}
+        date_counts = Counter(
+            text_value(row["shipment_no"])
+            for row in self.shipment_date_rows
+            if (shipped := business_event_date(row["shipped_date"])) is None or shipped <= day
+        )
+        # 仅凭已读取的关联和履约引擎所用的唯一性投影保留待核签收来源。
+        for row in self.shipment_headers:
+            number = text_value(row["shipment_no"])
+            order_no = text_value(row["sales_order_no"])
+            if (
+                number not in dispatch and date_counts[number] == 1
+                and order_no in unresolved_orders and business_event_date(row["shipped_date"]) is None
+            ):
+                dispatch[number] = (order_no, None)
         candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
         pending_receipts: list[tuple[str, str, date | None, Decimal | None, str, dict[str, object]]] = []
         # 与履约引擎采用同一批已授权主单和独立明细，两类凭据可以互相冲突。
@@ -285,14 +304,16 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
                 continue
             signed = business_event_date(row["customer_signed_at"])
             amount = quantity(row["signed_quantity"])
-            if shipped is None or (signed is not None and signed > day):
+            if signed is not None and signed > day:
                 continue
-            if signed is not None and amount is not None and shipped <= signed:
+            if shipped is not None and signed is not None and amount is not None and shipped <= signed:
                 candidates[number].append((signed, amount, row))
             elif "sales_order_no" not in row or any(
                 text_value(row[key]) for key in ("customer_signed_at", "signed_quantity")
             ):
-                if signed is None:
+                if shipped is None:
+                    reason = "出库日期待核，无法核对发收先后。"
+                elif signed is None:
                     reason = "原单签收日期缺失或无法解析。"
                 elif signed < shipped:
                     reason = "原单签收日期早于出库日期。"

@@ -530,6 +530,81 @@ def test_unparseable_receipt_details_are_retained_without_claiming_signed_quanti
     assert "RECEIPT-LATER" not in str(snapshot)
 
 
+def test_receipt_originals_are_retained_when_the_dispatch_date_cannot_be_verified(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.chair.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    shipment = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
+    shipment["source"] = {"table_name": shipment["source"]["table_name"]}
+    receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    receipts = "receipts_pending_dispatch"
+    table = f"raw_{receipts}"
+    columns = ["receipt_no", *receipt_fields]
+    land_sheet(
+        client, case.admin, receipts, columns,
+        [("CONFIRMED", "SH-101", (case.today - timedelta(days=5)).isoformat(), 25)],
+    )
+    draft["bindings"].append({
+        "object": "shipments", "kind": "detail", "source": {"table_name": table},
+        "fields": {field: field for field in receipt_fields},
+    })
+    draft["joins"].append({
+        "from_table": table, "from_column": "shipment_no",
+        "to_table": shipment["source"]["table_name"], "to_column": shipment["fields"]["shipment_no"],
+    })
+    publish_mapping_and_ruling(case, draft)
+    day = (case.today - timedelta(days=2)).isoformat()
+    future = (case.today + timedelta(days=1)).isoformat()
+    fields = shipment["fields"]
+    name = "SH-PENDING-DISPATCH"
+    values = {
+        "shipment_no": name, "sales_order_no": "0012", "shipped_quantity": 10,
+        "shipped_date": "待核出库日期", "customer_signed_at": day, "signed_quantity": 9,
+    }
+    dispatch_batch = land_sheet(
+        client, case.admin, "overview_shipments", list(fields.values()),
+        [tuple(values.get(field) for field in fields)],
+    )
+    batch = land_sheet(
+        client, case.admin, receipts, columns,
+        [("RECEIPT-FOR-PENDING-DISPATCH", name, day, 8), ("RECEIPT-IN-FUTURE", name, future, 11)],
+    )
+    run = run_analysis(case, case.chair, FULFILLMENT)
+    assert run["metrics"]["delivered_quantity"] == "130"
+    assert all(row["number"] != name for row in run["rows"])
+    saved = client.post(
+        REPORTS, headers=auth, json={"analysis_id": run["analysis_id"], "title": "出库日期待核留档"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    sources = {
+        item["label"]: item for item in snapshot["evidence"]
+        if item.get("business_no") == name
+    }
+    assert set(sources) == {"出库待核原单", "签收待核原单", "签收待核明细"}
+    assert sources["出库待核原单"]["batch_id"] == dispatch_batch
+    assert sources["签收待核原单"]["observed_quantity"] == "9"
+    detail = sources["签收待核明细"]
+    assert detail["raw_doc_no"] == "RECEIPT-FOR-PENDING-DISPATCH" and detail["batch_id"] == batch
+    assert detail["observed_date"] == day and detail["observed_quantity"] == "8"
+    assert "出库日期待核" in detail["review_reason"]
+    assert snapshot["rows"][detail["fact_row_index"]]["number"] == "0012"
+    assert batch in snapshot["batch_ids"] and "RECEIPT-IN-FUTURE" not in str(snapshot)
+    scoped = run_analysis(case, case.dept_reader, FULFILLMENT)
+    assert name not in str(scoped) and batch not in scoped["batch_ids"]
+
+    duplicate = {**values, "sales_order_no": "0007"}
+    land_sheet(
+        client, case.admin, "overview_shipments", list(fields.values()),
+        [tuple(duplicate.get(field) for field in fields)],
+    )
+    ambiguous = run_analysis(case, case.chair, FULFILLMENT)
+    assert "RECEIPT-FOR-PENDING-DISPATCH" not in str(ambiguous)
+    assert batch not in ambiguous["batch_ids"]
+
+
 def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number() -> None:
     chart = Chart(title="数量", unit="件", categories=[], series=[])
     result = AnalysisResult(
