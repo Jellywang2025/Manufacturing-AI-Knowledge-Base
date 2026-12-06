@@ -427,6 +427,17 @@ def test_ac07_rejects_wrong_browser_evidence(key: str, replacement: object, reas
         validate_browser_evidence({**evidence, key: replacement}, "current-run", build, "red", 1440)
 
 
+@pytest.fixture
+def bypass_loopback_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 官方 MCP HTTP/SSE 工厂读取环境代理。只在本票用例内补充实际回环地址。
+    names = [name for name in os.environ if name.lower() == "no_proxy"] or ["NO_PROXY"]
+    for name in names:
+        existing = os.environ.get(name, "")
+        if {"*", "127.0.0.1"}.isdisjoint(entry.strip() for entry in existing.split(",")):
+            monkeypatch.setenv(name, f"{existing},127.0.0.1" if existing else "127.0.0.1")
+
+
+@pytest.mark.usefixtures("bypass_loopback_proxy")
 def test_ac01_through_ac06_order_to_cash_public_journey(
     open_client: OpenClient, isolated_env: dict[str, str], local_model: list[str]
 ) -> None:
@@ -434,6 +445,7 @@ def test_ac01_through_ac06_order_to_cash_public_journey(
 
 
 @pytest.mark.skipif("MAKB_E2E_MODE" not in os.environ, reason="普通模式未启用正式 Chrome 验收")
+@pytest.mark.usefixtures("bypass_loopback_proxy")
 def test_ac07_chrome_order_to_cash_public_journey(
     open_client: OpenClient,
     isolated_env: dict[str, str],
@@ -971,7 +983,7 @@ def order_to_cash_public_journey(
             async with fde_session(origin, fde, "stdio") as session:
                 scoped_items = (await direct(session, ITEM_LIST))["items"]
                 assert scoped_items == read(client, admin, CHECKLISTS)["items"]
-            async with httpx.AsyncClient(base_url=origin, timeout=8) as wire:
+            async with httpx.AsyncClient(base_url=origin, timeout=8, trust_env=False) as wire:
                 assert (await wire.get(FDE_SSE, headers=headers(enterprise))).status_code == 403
                 assert (
                     await wire.post(
@@ -1220,7 +1232,9 @@ def order_to_cash_public_journey(
 
             asyncio.run(green_read())
             checked(client.post(f"{MCP_TOKENS}/{enterprise_id}/revoke", headers=admin), 204)
-            response = httpx.get(origin + SSE, headers=headers(enterprise), timeout=8)
+            response = httpx.get(
+                origin + SSE, headers=headers(enterprise), timeout=8, trust_env=False
+            )
             checked(response, 401)
             assert read(client, chair.auth, report)["snapshot"] == snapshot
             print("AC-05 green: 同厂新批次与生效口径解除缺口，无黄灯确认即可发布，吊销立即拒绝")
