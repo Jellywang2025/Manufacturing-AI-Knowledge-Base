@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.schemas import Order, WorkOrder
-from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
+from app.modules.analytics.warehouse import ActivityWindow, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import identified_contracts
 from app.modules.ontology.mapping_allocations import quantity
@@ -173,6 +173,8 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         self.details: dict[str, list[dict[str, object]]] = defaultdict(list)
         self.shipment_headers: list[dict[str, object]] = []
         self.shipment_date_rows: list[dict[str, object]] = []
+        self.incomplete_receipt_numbers: set[str] = set()
+        self.partial_receipts: list[dict[str, object]] = []
         self.batches = {
             key: batch.source_system
             for table in warehouse.tables.values()
@@ -235,6 +237,41 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
         self.shipment_date_rows = super().shipment_dates(numbers)
         return self.shipment_date_rows
 
+    def detail_rows(
+        self,
+        object_code: str,
+        key: str,
+        keys: set[str],
+        fields: Sequence[str],
+        *,
+        activity: ActivityWindow | None = None,
+    ) -> tuple[list[dict[str, object]], set[str]]:
+        rows, incomplete = super().detail_rows(object_code, key, keys, fields, activity=activity)
+        receipt = object_code == "shipments" and key == "shipment_no" and "signed_quantity" in fields
+        order_quantity = (
+            object_code == "sales_orders" and key == "sales_order_no" and "order_quantity" in fields
+        )
+        if not incomplete or not (receipt or order_quantity):
+            return rows, incomplete
+        # 只补读现有归属过滤准许的明细，履约引擎仍接收原来的完整性判定。
+        needed = set(fields) | {key}
+        selectors = [
+            (binding, (binding.fields[key], incomplete))
+            for binding in self.draft.bindings
+            if binding.object == object_code and binding.kind == "detail"
+            and self.usable(binding, needed) and self.joins(binding, key, object_code)
+        ]
+        available = super().rows(
+            object_code, fields, selectors=selectors, include_source=True,
+            respect_related_ownership=True,
+        )
+        if receipt:
+            self.incomplete_receipt_numbers.update(incomplete)
+            self.partial_receipts.extend(available)
+        else:
+            self.details["sales_orders"].extend(available)
+        return rows, incomplete
+
     def source(
         self, row: dict[str, object], label: str, number: str, object_code: str
     ) -> RawEvidence | None:
@@ -275,9 +312,13 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             for order in orders for shipment_no in order.review_shipment_nos
         }
         unresolved_orders = {order.sales_order_no for order in orders if order.unshipped_quantity is None}
-        date_counts = Counter(
+        current_dates: dict[str, list[date | None]] = defaultdict(list)
+        for row in self.shipment_date_rows:
+            if (shipped := business_event_date(row["shipped_date"])) is None or shipped <= day:
+                current_dates[text_value(row["shipment_no"])].append(shipped)
+        header_counts = Counter(
             text_value(row["shipment_no"])
-            for row in self.shipment_date_rows
+            for row in self.shipment_headers
             if (shipped := business_event_date(row["shipped_date"])) is None or shipped <= day
         )
         # 仅凭已读取的关联和履约引擎所用的唯一性投影保留待核签收来源。
@@ -285,14 +326,14 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             number = text_value(row["shipment_no"])
             order_no = text_value(row["sales_order_no"])
             if (
-                number not in dispatch and date_counts[number] == 1
+                number not in dispatch and current_dates.get(number) == [None] and header_counts[number] == 1
                 and order_no in unresolved_orders and business_event_date(row["shipped_date"]) is None
             ):
                 dispatch[number] = (order_no, None)
         candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
         pending_receipts: list[tuple[str, str, date | None, Decimal | None, str, dict[str, object]]] = []
         # 与履约引擎采用同一批已授权主单和独立明细，两类凭据可以互相冲突。
-        for row in (*self.shipment_headers, *self.details["shipments"]):
+        for row in (*self.shipment_headers, *self.details["shipments"], *self.partial_receipts):
             number = text_value(row["shipment_no"])
             if number not in dispatch:
                 continue
@@ -306,13 +347,19 @@ class FulfillmentWarehouse(BusinessDateWarehouse):
             amount = quantity(row["signed_quantity"])
             if signed is not None and signed > day:
                 continue
-            if shipped is not None and signed is not None and amount is not None and shipped <= signed:
+            incomplete = number in self.incomplete_receipt_numbers
+            if (
+                not incomplete and shipped is not None and signed is not None
+                and amount is not None and shipped <= signed
+            ):
                 candidates[number].append((signed, amount, row))
             elif "sales_order_no" not in row or any(
                 text_value(row[key]) for key in ("customer_signed_at", "signed_quantity")
             ):
                 if shipped is None:
                     reason = "出库日期待核，无法核对发收先后。"
+                elif incomplete:
+                    reason = "当前可查签收依据不完整，签收量待核。"
                 elif signed is None:
                     reason = "原单签收日期缺失或无法解析。"
                 elif signed < shipped:

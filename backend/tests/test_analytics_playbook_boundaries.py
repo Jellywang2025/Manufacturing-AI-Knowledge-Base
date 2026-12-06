@@ -252,6 +252,46 @@ def test_order_quantity_conflicts_keep_each_authorized_original_in_the_export(
     assert batch in snapshot["batch_ids"]
 
 
+def test_partial_order_quantity_keeps_readable_lines_without_a_partial_total(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    client, auth = case.client, case.dept_reader.auth
+    draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
+    sales = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+    sales["fields"].pop("order_quantity")
+    name = "department_order_quantity"
+    table = f"raw_{name}"
+    fields = ("sales_order_no", "order_quantity", "department_id")
+    columns = ["line_no", *fields]
+    batch = land_sheet(client, case.admin, name, columns, [("LINE-READABLE", "0007", 4, case.sales)])
+    other_department = read(client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+    restricted = land_sheet(
+        client, case.admin, name, columns, [("LINE-OTHER-DEPARTMENT", "0007", 7, other_department)],
+    )
+    draft["bindings"].append({
+        "object": "sales_orders", "kind": "detail", "source": {"table_name": table},
+        "fields": {field: field for field in fields},
+    })
+    draft["joins"].append({
+        "from_table": table, "from_column": "sales_order_no",
+        "to_table": sales["source"]["table_name"], "to_column": sales["fields"]["sales_order_no"],
+    })
+    publish_mapping_and_ruling(case, draft)
+    run = run_analysis(case, case.dept_reader, FULFILLMENT)
+    order = next(row for row in run["rows"] if row["number"] == "0007")
+    assert "订单数量" not in order["facts"] and "待发量" not in order["facts"]
+    saved = client.post(
+        REPORTS, headers=auth, json={"analysis_id": run["analysis_id"], "title": "部门订单数量待核"},
+    )
+    checked(saved, 201)
+    snapshot = read(client, auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    (visible,) = [item for item in snapshot["evidence"] if item.get("label") == "订单数量待核明细"]
+    assert visible["raw_doc_no"] == "LINE-READABLE" and visible["observed_quantity"] == "4"
+    assert batch in snapshot["batch_ids"] and restricted not in snapshot["batch_ids"]
+    assert "LINE-OTHER-DEPARTMENT" not in str(snapshot)
+
+
 def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effectivity(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -538,13 +578,13 @@ def test_receipt_originals_are_retained_when_the_dispatch_date_cannot_be_verifie
     draft = read(client, case.admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
     shipment = next(binding for binding in draft["bindings"] if binding["object"] == "shipments")
     shipment["source"] = {"table_name": shipment["source"]["table_name"]}
-    receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity")
+    receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity", "department_id")
     receipts = "receipts_pending_dispatch"
     table = f"raw_{receipts}"
     columns = ["receipt_no", *receipt_fields]
     land_sheet(
         client, case.admin, receipts, columns,
-        [("CONFIRMED", "SH-101", (case.today - timedelta(days=5)).isoformat(), 25)],
+        [("CONFIRMED", "SH-101", (case.today - timedelta(days=5)).isoformat(), 25, case.sales)],
     )
     draft["bindings"].append({
         "object": "shipments", "kind": "detail", "source": {"table_name": table},
@@ -569,7 +609,8 @@ def test_receipt_originals_are_retained_when_the_dispatch_date_cannot_be_verifie
     )
     batch = land_sheet(
         client, case.admin, receipts, columns,
-        [("RECEIPT-FOR-PENDING-DISPATCH", name, day, 8), ("RECEIPT-IN-FUTURE", name, future, 11)],
+        [("RECEIPT-FOR-PENDING-DISPATCH", name, day, 8, case.sales),
+         ("RECEIPT-IN-FUTURE", name, future, 11, case.sales)],
     )
     run = run_analysis(case, case.chair, FULFILLMENT)
     assert run["metrics"]["delivered_quantity"] == "130"
@@ -594,6 +635,36 @@ def test_receipt_originals_are_retained_when_the_dispatch_date_cannot_be_verifie
     assert batch in snapshot["batch_ids"] and "RECEIPT-IN-FUTURE" not in str(snapshot)
     scoped = run_analysis(case, case.dept_reader, FULFILLMENT)
     assert name not in str(scoped) and batch not in scoped["batch_ids"]
+
+    other_department = read(client, auth, f"{API}/auth/me")["dept_id"]
+    restricted_batch = land_sheet(
+        client, case.admin, receipts, columns,
+        [("RECEIPT-OTHER-DEPARTMENT", name, day, 91, other_department),
+         ("RECEIPT-PROTECTED-SH-101", "SH-101", day, 93, other_department)],
+    )
+    manager_auth = case.manager.auth
+    partial = run_analysis(case, case.manager, FULFILLMENT)
+    assert all(row["number"] != name for row in partial["rows"])
+    known_dispatch = next(row for row in partial["rows"] if row["number"] == "SH-101")
+    assert "已签收量" not in known_dispatch["facts"]
+    known_receipt = next(item for item in partial["evidence"] if item.get("raw_doc_no") == "CONFIRMED")
+    assert known_receipt["label"] == "签收待核明细" and known_receipt["observed_quantity"] == "25"
+    assert "RECEIPT-FOR-PENDING-DISPATCH" in str(partial)
+    assert "RECEIPT-OTHER-DEPARTMENT" not in str(partial)
+    assert "RECEIPT-PROTECTED-SH-101" not in str(partial)
+    saved = client.post(
+        REPORTS, headers=manager_auth,
+        json={"analysis_id": partial["analysis_id"], "title": "部门范围签收待核"},
+    )
+    checked(saved, 201)
+    exported = read(client, manager_auth, f"{REPORTS}/{saved.json()['id']}/export")["snapshot"]
+    (visible,) = [
+        item for item in exported["evidence"] if item.get("label") == "签收待核明细"
+        and item.get("business_no") == name
+    ]
+    assert visible["raw_doc_no"] == "RECEIPT-FOR-PENDING-DISPATCH" and visible["observed_quantity"] == "8"
+    assert batch in exported["batch_ids"] and restricted_batch not in exported["batch_ids"]
+    assert "RECEIPT-OTHER-DEPARTMENT" not in str(exported)
 
     duplicate = {**values, "sales_order_no": "0007"}
     land_sheet(
