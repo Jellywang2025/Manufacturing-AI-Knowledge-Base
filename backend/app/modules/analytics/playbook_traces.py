@@ -29,26 +29,19 @@ class RawEvidence(BaseModel):
     label: str
     object_code: str | None = Field(default=None, exclude=True)
     contract_record_id: str | None = Field(default=None, exclude=True)
+    parent_order_no: str | None = Field(default=None, exclude=True)
     fact_row_index: int | None = None
     observed_date: date | None = None
     observed_quantity: Decimal | None = None
     observed_amount: Decimal | None = None
 
 
-class ReceivablesWarehouse(AnalyticsWarehouse):
-    """让合同范围和到账读取沿用同一个业务日，并保留本次判定读取的原单。"""
-
+class BusinessDateWarehouse(AnalyticsWarehouse):
     def __init__(
         self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
     ) -> None:
         super().__init__(warehouse, context, mapping)
         self.day = day
-        self.payment_rows: list[dict[str, object]] = []
-        self.batch_systems = {
-            batch_id: batch.source_system
-            for table in warehouse.tables.values()
-            for batch_id, batch in table.batches.items()
-        }
 
     def scan(
         self,
@@ -75,6 +68,21 @@ class ReceivablesWarehouse(AnalyticsWarehouse):
         for row in rows:
             if (signed := business_event_date(row[-1])) is None or signed <= self.day:
                 yield row[:-1]
+
+
+class ReceivablesWarehouse(BusinessDateWarehouse):
+    """保留业务日内回款核对采用的实际流水。"""
+
+    def __init__(
+        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
+    ) -> None:
+        super().__init__(warehouse, context, mapping, day)
+        self.payment_rows: list[dict[str, object]] = []
+        self.batch_systems = {
+            batch_id: batch.source_system
+            for table in warehouse.tables.values()
+            for batch_id, batch in table.batches.items()
+        }
 
     def contracts(self, db: Session, number: str | None = None) -> list[ContractRow]:
         rows = super().contracts(db, number)
@@ -127,7 +135,7 @@ class ReceivablesWarehouse(AnalyticsWarehouse):
         self, contracts: list[ContractRow], totals: dict[str, Decimal | None]
     ) -> list[RawEvidence]:
         records = {text_value(row.values["contract_no"]): row.id for row in contracts if row.unambiguous}
-        result: dict[tuple[int, str, str, str, str], RawEvidence] = {}
+        result: dict[tuple[str, int, str, str, str, str], RawEvidence] = {}
         for row in self.payment_rows:
             number = text_value(row["contract_no"])
             date_paid = business_event_date(row["payment_date"])
@@ -137,7 +145,7 @@ class ReceivablesWarehouse(AnalyticsWarehouse):
             batch = int(text_value(row["ingest_batch_id"]))
             payment_number = text_value(row["payment_no"]) or raw_number
             amount = quantity(row["payment_amount"])
-            result[batch, raw_number, payment_number, str(date_paid), str(amount)] = RawEvidence(
+            result[records[number], batch, raw_number, payment_number, str(date_paid), str(amount)] = RawEvidence(
                 raw_doc_no=raw_number, business_no=payment_number,
                 batch_id=batch, source_system=self.batch_systems[batch],
                 label="回款原单" if totals.get(number) is not None else "回款待核原单",
@@ -147,11 +155,13 @@ class ReceivablesWarehouse(AnalyticsWarehouse):
         return list(result.values())
 
 
-class FulfillmentWarehouse(AnalyticsWarehouse):
+class FulfillmentWarehouse(BusinessDateWarehouse):
     """保留既有履约计算读取的来源，并由最终采用的事实筛选证据。"""
 
-    def __init__(self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion):
-        super().__init__(warehouse, context, mapping)
+    def __init__(
+        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
+    ) -> None:
+        super().__init__(warehouse, context, mapping, day)
         self.headers: dict[str, object] = {}
         self.work_products: dict[str, str] = {}
         self.details: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -254,6 +264,7 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
             (order.sales_order_no, shipment_no)
             for order in orders for shipment_no in order.review_shipment_nos
         }
+        unresolved_orders = {order.sales_order_no for order in orders if order.unshipped_quantity is None}
         candidates: dict[str, list[tuple[date, Decimal, dict[str, object]]]] = defaultdict(list)
         # 与履约引擎采用同一批已授权主单和独立明细，两类凭据可以互相冲突。
         for row in (*self.shipment_headers, *self.details["shipments"]):
@@ -328,14 +339,17 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
                         ] = item
         for row in self.shipment_headers:
             number = text_value(row["shipment_no"])
+            order_no = text_value(row["sales_order_no"])
             shipped = business_event_date(row["shipped_date"])
-            if (text_value(row["sales_order_no"]), number) not in review_dispatch or (
-                shipped is not None and shipped > day
-            ):
+            amount = quantity(row["shipped_quantity"])
+            incomplete = order_no in unresolved_orders and (shipped is None or not number or amount is None)
+            if ((order_no, number) not in review_dispatch and not incomplete) or (shipped and shipped > day):
                 continue
+            number = number or text_value(row["raw_doc_no"])
             if (item := self.source(row, "出库待核原单", number, "shipments")) is not None:
                 item.observed_date = shipped
-                item.observed_quantity = quantity(row["shipped_quantity"])
+                item.observed_quantity = amount
+                item.parent_order_no = order_no
                 evidence[
                     item.batch_id, item.raw_doc_no, item.business_no, item.label,
                     str(item.observed_date), str(item.observed_quantity),

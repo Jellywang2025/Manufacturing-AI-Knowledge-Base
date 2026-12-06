@@ -751,6 +751,8 @@ def bind_raw_evidence(result: AnalysisResult) -> None:
                 contract_rows.get(item.contract_record_id) if item.contract_record_id is not None
                 else rows.get((item.object_code, item.business_no))
             )
+            if item.fact_row_index is None and item.parent_order_no is not None:
+                item.fact_row_index = rows.get(("sales_orders", item.parent_order_no))
 
 
 def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
@@ -764,16 +766,19 @@ def attribution_options(result: AnalysisResult) -> dict[int, Attribution]:
             if isinstance(item, RawEvidence):
                 # 优先展示参与金额或数量核对的实际明细。
                 priority = 0 if item.object_code in {"shipments", "payments"} else 2
-                matches = item.contract_record_id == row.contract_record_id if (
-                    item.contract_record_id is not None
-                ) else (
-                    item.object_code is not None
-                    and number_counts[item.object_code, item.business_no] == 1
-                    and (
-                        (item.object_code == row.object_code and item.business_no == row.number)
-                        or (item.object_code == "shipments" and item.business_no in row.shipments)
+                if item.fact_row_index == index:
+                    matches = True
+                elif item.contract_record_id is not None:
+                    matches = item.contract_record_id == row.contract_record_id
+                else:
+                    matches = (
+                        item.object_code is not None
+                        and number_counts[item.object_code, item.business_no] == 1
+                        and (
+                            (item.object_code == row.object_code and item.business_no == row.number)
+                            or (item.object_code == "shipments" and item.business_no in row.shipments)
+                        )
                     )
-                )
             elif isinstance(item, SettlementEvidence):
                 priority = 1
                 matches = item.record_id == row.contract_record_id
@@ -899,7 +904,7 @@ def calculate_otc_facts(
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":
-                warehouse = FulfillmentWarehouse(raw, context, mapping)
+                warehouse = FulfillmentWarehouse(raw, context, mapping, business_date)
                 result, numbers = fulfillment(
                     warehouse, business_date, days, signed=ruling.method == "signed_quantity"
                 )

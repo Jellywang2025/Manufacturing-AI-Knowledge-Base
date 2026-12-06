@@ -231,6 +231,27 @@ def test_payment_sources_follow_the_contract_and_keep_unparseable_ledger_origina
     assert original["observed_amount"] == "250" and original["fact_row_index"] == row["row_index"]
 
     fields = payment["fields"]
+    twins = [
+        {
+            "payment_no": "PAY-SHARED", "contract_no": contract,
+            "payment_date": case.today.isoformat(), "payment_amount": 30,
+        }
+        for contract in ("HT-LATE", "HT-SOON")
+    ]
+    duplicate_batch = land_sheet(
+        client, case.admin, "overview_payments", list(fields.values()),
+        [tuple(values.get(field) for field in fields) for values in twins],
+    )
+    same_numbers = run_analysis(case, case.chair, COLLECTION)
+    links = [item for item in same_numbers["evidence"] if item.get("batch_id") == duplicate_batch]
+    assert len(links) == 2 and {item["raw_doc_no"] for item in links} == {"PAY-SHARED"}
+    prompt = loads(loads(case.traffic.prompts[-1])[-1]["content"])["资料"]
+    offered = {item["row_index"]: item["evidence_indices"] for item in loads(prompt)["归因候选"]}
+    for item in links:
+        assert offered[item["fact_row_index"]].count(same_numbers["evidence"].index(item)) == 1
+    assert {same_numbers["rows"][item["fact_row_index"]]["number"] for item in links} == {
+        "HT-LATE", "HT-SOON"
+    }
     values = {
         "payment_no": "PAY-BAD", "contract_no": "HT-LATE",
         "payment_date": case.today.isoformat(), "payment_amount": "待核金额",
@@ -265,12 +286,23 @@ def test_dispatch_conflict_retains_each_permitted_original_and_batch(
         client, case.admin, "overview_shipments", list(fields.values()),
         [tuple(data.get(field) for field in fields)],
     )
+    bad_date = {
+        "shipment_no": "SH-DATE-PENDING", "sales_order_no": "0012", "shipped_quantity": 12,
+        "shipped_date": "日期待核",
+    }
+    incomplete_batch = land_sheet(
+        client, case.admin, "overview_shipments", list(fields.values()),
+        [tuple(bad_date.get(field) for field in fields)],
+    )
     result = run_analysis(case, case.chair, FULFILLMENT)
     assert any("SH-103" in warning and "出库记录需核对" in warning for warning in result["warnings"])
     records = [row for row in result["evidence"] if row.get("label") == "出库待核原单"]
-    assert {row["observed_quantity"] for row in records} == {"55", "7"}
-    assert {row["batch_id"] for row in records} == {case.shipment_batch, alternate_batch}
+    assert {row["observed_quantity"] for row in records} == {"55", "7", "12"}
+    assert {row["batch_id"] for row in records} == {case.shipment_batch, alternate_batch, incomplete_batch}
     assert all(row["batch_id"] in result["batch_ids"] for row in records)
+    pending = next(row for row in records if row["batch_id"] == incomplete_batch)
+    assert pending["observed_date"] is None
+    assert result["rows"][pending["fact_row_index"]]["number"] == "0012"
 
 
 @pytest.mark.parametrize("embedded_receipt", [False, True])

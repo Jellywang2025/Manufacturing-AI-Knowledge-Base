@@ -154,10 +154,10 @@ export function AnalysisResultView({ result, api, transfer }: {
       <Panel title="原始单据与合同依据">
         {result.evidence_notice && <p className="analysis-warning">{result.evidence_notice}</p>}
         <div className="analysis-evidence">
-          {result.evidence.map((item) => {
+          {result.evidence.map((item, index) => {
             const key = item.kind === 'document' ? `document/${item.evidence_id}`
               : item.kind === 'settlement' ? `settlement/${item.revision_id}`
-              : `${item.label}/${item.batch_id}/${item.raw_doc_no}/${item.business_no}/${item.observed_date}/${item.observed_quantity}/${item.observed_amount}`;
+              : `raw/${index}`;
             const label = item.kind === 'document' ? item.filename
               : item.kind === 'settlement' ? `人工补录说明 · ${item.contract_no}`
                 : `${item.label} · ${item.raw_doc_no}`;
@@ -198,9 +198,12 @@ export function AnalysisResultView({ result, api, transfer }: {
             <dd>{selected.observed_quantity} 件</dd>
           </div>}
           {selected.observed_amount != null && <div><dt>原单到账金额</dt><dd>{selected.observed_amount} 元</dd></div>}
-          {sourceRow && <div><dt>{sourceRow.category}</dt>
-            {Object.entries(sourceRow.facts).map(([label, value]) => <dd key={label}>{label} · {value}</dd>)}
-          </div>}
+          {sourceRow && <>
+            <div><dt>关联业务单号</dt><dd>{sourceRow.number}</dd></div>
+            <div><dt>{sourceRow.category}</dt>
+              {Object.entries(sourceRow.facts).map(([label, value]) => <dd key={label}>{label} · {value}</dd>)}
+            </div>
+          </>}
         </dl>}</div>
     </aside>}
   </div>;

@@ -27,7 +27,7 @@ from tests.test_system_contract import API
 
 
 def prepare_contract_quantity(
-    case: PlaybookCase, agreed: int, *, dated: bool = True
+    case: PlaybookCase, agreed: int, *, dated: bool = True, future_batches: bool = False
 ) -> tuple[str, int | str]:
     client, admin = case.client, case.admin
     draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping}")["draft"]
@@ -50,10 +50,11 @@ def prepare_contract_quantity(
         "department_id",
     )
     names = ("HT-77", "HT-88", "HT-TODAY", "HT-LATE", "HT-SOON", "HT-TRIGGER", "HT-PAID")
+    contract_table = "framework_execution_contracts" if future_batches else "overview_contracts"
     contract_batch = land_sheet(
         client,
         admin,
-        "overview_contracts",
+        contract_table,
         list(contract_fields),
         [
             ("HT-01", "C-01", "framework", day(-30), 1000, agreed, case.employee.id, employee_dept),
@@ -74,7 +75,16 @@ def prepare_contract_quantity(
         ],
     )
     bindings["contracts"]["fields"] = {key: key for key in contract_fields}
-    bindings["contracts"]["source"]["batch_id"] = contract_batch
+    if future_batches:
+        source = bindings["contracts"]["source"]["table_name"]
+        table = f"raw_{contract_table}"
+        bindings["contracts"]["source"] = {"table_name": table}
+        for join in draft["joins"]:
+            for key in ("from_table", "to_table"):
+                if join[key] == source:
+                    join[key] = table
+    else:
+        bindings["contracts"]["source"]["batch_id"] = contract_batch
     land_sheet(
         client,
         admin,
@@ -268,6 +278,30 @@ def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_bus
     result = response.json()["framework_execution"]
     assert result["rate"] is None and result["agreed_quantity"] is None
     assert "缺少可核实的签订日期" in str(result["reasons"])
+
+
+def test_later_same_number_contract_does_not_change_historical_framework_execution(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    _, original = prepare_contract_quantity(case, 200, future_batches=True)
+    query = {"scene": FULFILLMENT, "business_date": (case.today - timedelta(days=1)).isoformat()}
+    result = case.client.post(RUNS, headers=case.chair.auth, json=query)
+    checked(result, 201)
+    initial = result.json()
+    assert initial["framework_execution"]["rate"] == "0.6"
+    department = read(case.client, case.chair.auth, f"{API}/auth/me")["dept_id"]
+    late = land_sheet(
+        case.client, case.admin, "framework_execution_contracts",
+        ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+         "contract_quantity", "owner_user_id", "department_id"],
+        [("HT-31", "C-01", "framework", case.today.isoformat(), 900, 500, case.chair.id, department)],
+    )
+    repeated = case.client.post(RUNS, headers=case.chair.auth, json=query)
+    checked(repeated, 201)
+    snapshot = repeated.json()
+    assert snapshot["framework_execution"] == initial["framework_execution"]
+    assert original in snapshot["batch_ids"] and late not in snapshot["batch_ids"]
 
 
 @pytest.mark.skipif(
