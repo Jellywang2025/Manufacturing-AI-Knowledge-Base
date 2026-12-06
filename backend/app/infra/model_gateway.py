@@ -109,6 +109,8 @@ class ModelGateway:
         payload: dict[str, Any],
         limit: int,
         authorize: AuthorizeBody | None,
+        *,
+        authorize_body: AuthorizeBody | None = None,
     ) -> Any:
         try:
             if not self.available(config):
@@ -123,7 +125,8 @@ class ModelGateway:
                 headers["Authorization"] = f"Bearer {key}"
             deadline = monotonic() + 20
             with (
-                ExitStack() as permission,
+                ExitStack() as header_permission,
+                ExitStack() as body_permission,
                 httpx.Client(
                     timeout=httpx.Timeout(12, connect=4, write=4),
                     follow_redirects=False,
@@ -131,14 +134,22 @@ class ModelGateway:
                 ) as client,
             ):
                 if authorize is not None:
-                    permission.enter_context(authorize())
+                    header_permission.enter_context(authorize())
+
+                def release() -> None:
+                    body_permission.close()
+                    header_permission.close()
 
                 def send_body() -> Iterator[bytes]:
-                    # 传输层发送这一块之后继续迭代。只保护外发，响应等待期间允许撤权。
+                    if authorize_body is not None:
+                        # 请求头已写出，释放配置锁，正文授权使用独立事务再核验。
+                        header_permission.close()
+                        body_permission.enter_context(authorize_body())
+                    # 传输层发送这一块之后继续迭代。响应等待期间允许撤权。
                     try:
                         yield body
                     finally:
-                        permission.close()
+                        release()
 
                 send_failed = False
 
@@ -149,10 +160,10 @@ class ModelGateway:
                         "http11.send_request_body.failed",
                     }:
                         send_failed = True
-                        permission.close()
+                        release()
                     elif event == "http11.receive_response_headers.started":
                         # 对端提前拒写时，正文迭代可能没有正常结束。
-                        permission.close()
+                        release()
 
                 with client.stream(
                     "POST",
@@ -213,6 +224,7 @@ class ModelGateway:
         evidence: str,
         *,
         authorize: AuthorizeBody | None = None,
+        authorize_body: AuthorizeBody | None = None,
     ) -> str:
         response = self._post(
             config,
@@ -239,6 +251,7 @@ class ModelGateway:
             },
             100_000,
             authorize,
+            authorize_body=authorize_body,
         )
         try:
             answer = response["choices"][0]["message"]["content"]

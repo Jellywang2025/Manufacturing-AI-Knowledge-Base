@@ -1,0 +1,81 @@
+from datetime import date
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.modules.system.schemas import Id
+
+PUBLISH = "mcp:publish"
+PERMISSIONS = {PUBLISH: "发布企业 MCP 服务"}
+
+TOOL_LABELS = {
+    "query_orders": "订单跟进",
+    "query_receivables": "回款催收",
+    "query_metrics": "经营指标",
+    "search_documents": "企业资料检索",
+    "analyze_otc": "场景归因",
+}
+REFUSED_TOOLS = frozenset({"fde_checklist_update", "supplement_settlement"})
+TOOL_AUDIT_ACTIONS = tuple(
+    f"mcp.call.{tool}.{result}"
+    for tool in sorted(TOOL_LABELS.keys() | REFUSED_TOOLS | {"unknown"})
+    for result in ("allowed", "denied", "cancelled", "aborted")
+)
+
+type Status = Literal["red", "yellow", "green"]
+type Scene = Literal["fulfillment", "receivables"]
+
+
+class Finding(BaseModel):
+    code: str
+    message: str
+
+
+class Warning(Finding):
+    limitation: str
+
+
+class GapBasis(BaseModel):
+    id: int
+    title: str
+    affected_scope: str
+    degradation_strategy: str
+
+
+class ToolStatus(BaseModel):
+    name: str
+    label: str
+    status: Status
+
+
+class Readiness(BaseModel):
+    status: Status
+    published: bool
+    enabled: bool
+    blockers: list[Finding]
+    warnings: list[Warning]
+    tools: list[ToolStatus]
+    warning_revision: str | None
+    gap_basis: list[GapBasis]
+
+
+class ToolInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PublicationInput(ToolInput):
+    published: Annotated[bool, Field(strict=True)]
+    confirm_warnings: Annotated[bool, Field(strict=True)] = False
+    warning_revision: Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{64})?$")] | None = (
+        None
+    )
+
+
+class SearchInput(ToolInput):
+    space_id: Id
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class AnalysisInput(ToolInput):
+    scene: Scene
+    business_date: date

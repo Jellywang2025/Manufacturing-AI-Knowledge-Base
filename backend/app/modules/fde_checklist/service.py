@@ -82,12 +82,19 @@ def attachment_media_type(value: str | None) -> str:
 
 class WorkspaceChecklist:
     def __init__(
-        self, db: Session, workspace_id: int, actor_id: int | None, storage: StorageProvider
+        self,
+        db: Session,
+        workspace_id: int,
+        actor_id: int | None,
+        storage: StorageProvider,
+        *,
+        commit_on_save: bool = True,
     ):
         self.db = db
         self.workspace_id = workspace_id
         self.actor_id = actor_id
         self.storage = storage
+        self.commit_on_save = commit_on_save
 
     def _find[T: (ChecklistItem, ArchiveNote, ArchiveAttachment)](
         self, model: type[T], resource_id: int, *, lock: bool = False
@@ -113,7 +120,8 @@ class WorkspaceChecklist:
 
     def _save(self, action: str, resource_id: int) -> None:
         self._record(action, resource_id)
-        self.db.commit()
+        if self.commit_on_save:
+            self.db.commit()
 
     def _items(self, item_id: int | None = None) -> list[ItemView]:
         notes = (
@@ -200,13 +208,16 @@ class WorkspaceChecklist:
             mode="json", exclude_unset=True, exclude={"status"}
         ).items():
             setattr(item, name, value)
+        self.db.flush()
         view = self.item(item.id)
         self._save("item.update", item.id)
         return view
 
-    def delete_item(self, item_id: int) -> None:
+    def delete_item(self, item_id: int, *, allow_attachments: bool = True) -> None:
         item = self._find(ChecklistItem, item_id, lock=True)
         attachments = self._attachment_rows(item_id)
+        if attachments and not allow_attachments:
+            raise HTTPException(409, "此核对项含过程附件，请在网页核对并删除")
         if attachments and not item.deletion_pending:
             # 保存清理状态后再操作对象存储，部分失败时可安全重试。
             item.deletion_pending = True

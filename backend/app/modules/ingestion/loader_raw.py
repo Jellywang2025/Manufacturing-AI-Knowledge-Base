@@ -1,10 +1,12 @@
 import csv
 import io
-from collections.abc import Iterable, Sequence
+from _thread import LockType
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import PurePath
 from threading import Lock
+from weakref import WeakValueDictionary
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
@@ -21,7 +23,7 @@ from app.infra.minio_client import StorageProvider
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
 from app.modules.ingestion.connectors_db import MAX_ROWS
 from app.modules.ingestion.models import IngestionBatch
-from app.modules.system.models import utc_now
+from app.modules.system.models import Workspace, utc_now
 from app.modules.system.service import audit
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -29,7 +31,8 @@ MAX_COLUMNS = 256
 _TRACE_COLUMNS = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 _DOC_COLUMNS = ("doc_no", "单号", "编号")
 _CUSTOMER_COLUMNS = frozenset({"customer_no", "客户编号", "客户单号"})
-_WRITE_LOCKS = tuple(Lock() for _ in range(32))
+_WRITE_LOCKS: WeakValueDictionary[int, LockType] = WeakValueDictionary()
+_WRITE_LOCKS_GUARD = Lock()
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
 type NormalizedRow = tuple[tuple[str | None, ...], str]
@@ -202,6 +205,8 @@ def _insert_raw(
     columns: list[str],
     batch: IngestionBatch,
     rows: list[NormalizedRow],
+    *,
+    replace_batch: bool = False,
 ) -> None:
     table = f"main.{_quote(target)}"
     db.execute(
@@ -217,6 +222,8 @@ def _insert_raw(
     for column in columns:
         if column.casefold() not in present:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {_quote(column)} VARCHAR")
+    if replace_batch:
+        db.execute(f"DELETE FROM {table} WHERE ingest_batch_id = ?", [batch.id])
     if rows:
         names = ", ".join(_quote(column) for column in (*columns, *_TRACE_COLUMNS))
         parameters = ", ".join("?" for _ in (*columns, *_TRACE_COLUMNS))
@@ -236,6 +243,10 @@ def land_batch(
     grids: list[RawGrid],
     doc_no_column: str | None,
     archive: Archive | None = None,
+    *,
+    authorize_write: Callable[[], None] | None = None,
+    record_completed: Callable[[int], None] | None = None,
+    resume_processing: bool = False,
 ) -> IngestionBatch:
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
@@ -244,11 +255,17 @@ def land_batch(
     db.add(batch)
     # 首先登记批次，进程中断后仍可按批次定位已生成的归档或原始行。
     db.commit()
+    can_resume = batch.fde_request_key is not None
     storage_key = None
     raw_committed = False
-    lock = _WRITE_LOCKS[batch.workspace_id % len(_WRITE_LOCKS)]
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(batch.workspace_id)
+        if lock is None:
+            lock = _WRITE_LOCKS[batch.workspace_id] = Lock()
     with lock:
         try:
+            if authorize_write is not None:
+                authorize_write()
             if archive:
                 storage_key = storage.put(
                     "raw-uploads",
@@ -257,19 +274,30 @@ def land_batch(
                     archive.content,
                     content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
                 )
+            # 归档完成后才获取锁，正式可见顺序统一为工作空间、DuckDB、批次提交。
+            db.scalar(
+                select(Workspace.id)
+                .where(Workspace.id == batch.workspace_id)
+                .with_for_update(read=True)
+            )
             with warehouse.connect(batch.workspace_id) as raw:
                 raw.begin()
-                _insert_raw(raw, batch.target_table, columns, batch, rows)
+                _insert_raw(
+                    raw, batch.target_table, columns, batch, rows, replace_batch=resume_processing
+                )
                 batch.status = "completed"
                 batch.row_count = len(rows)
                 batch.storage_key = storage_key
                 audit(
                     db, context.user_id, batch.workspace_id, "ingestion.batch.completed", batch.id
                 )
+                if record_completed is not None:
+                    record_completed(batch.id)
                 db.flush()
                 raw.commit()
                 raw_committed = True
-                db.commit()
+            # 发布拿到工作空间锁时，完成批次的 DuckDB 写连接须已关闭。
+            db.commit()
         except Exception:  # noqa: BLE001  落仓跨三种存储，任何故障都应补偿并返回脱敏错误。
             db.rollback()
             # 只有元数据确实未完成时才补偿，避免丢失已确认提交的批次。
@@ -282,16 +310,28 @@ def land_batch(
                 )
                 if current is not None and current.status == "completed":
                     return current
-                if raw_committed:
-                    with warehouse.connect(batch.workspace_id) as raw:
-                        raw.execute(
-                            f"DELETE FROM main.{_quote(batch.target_table)} WHERE ingest_batch_id = ?",
-                            [batch.id],
-                        )
-                batch.status = "failed"
-                batch.storage_key = storage_key
-                batch.row_count = 0
-                audit(db, context.user_id, batch.workspace_id, "ingestion.batch.failed", batch.id)
+                if can_resume:
+                    # 保留处理中状态。再次重放会用同一批次事务替换未完成的原始行。
+                    audit(
+                        db,
+                        context.user_id,
+                        batch.workspace_id,
+                        "ingestion.batch.interrupted",
+                        batch.id,
+                    )
+                else:
+                    if raw_committed:
+                        with warehouse.connect(batch.workspace_id) as raw:
+                            raw.execute(
+                                f"DELETE FROM main.{_quote(batch.target_table)} WHERE ingest_batch_id = ?",
+                                [batch.id],
+                            )
+                    batch.status = "failed"
+                    batch.storage_key = storage_key
+                    batch.row_count = 0
+                    audit(
+                        db, context.user_id, batch.workspace_id, "ingestion.batch.failed", batch.id
+                    )
                 db.commit()
             except Exception:  # noqa: BLE001  补偿失败仍保留已登记批次供定位。
                 db.rollback()

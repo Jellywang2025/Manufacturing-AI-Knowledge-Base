@@ -113,6 +113,7 @@ class AuditView(ORMView):
     id: int
     user_id: int | None
     mcp_token_id: int | None
+    fde_mcp_token_id: int | None
     action: str
     resource_id: int | None
     created_at: datetime

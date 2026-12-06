@@ -35,7 +35,15 @@ export function Library({ api, profile, workspace, token, logout }: {
     ? documentPath(documentId) : null, revision);
   const selectedId = detail.value?.space_id ?? Number(search.get('space'));
   const active = spaces.value?.find((space) => space.id === selectedId) ?? spaces.value?.[0];
-  const spaceQuery = active ? `?space=${active.id}` : '';
+  function libraryQuery(spaceId?: string | number) {
+    const params = new URLSearchParams();
+    if (spaceId !== undefined) params.set('space', String(spaceId));
+    if (profile.is_fde_admin && workspace && search.get('workspace') === String(workspace.id)) {
+      params.set('workspace', String(workspace.id));
+    }
+    return params.size ? `?${params.toString()}` : '';
+  }
+  const spaceQuery = libraryQuery(active?.id);
   const documents = useResource<LibraryDocument[]>(api, active && (canRead || canManage)
     ? `${spacesPath}/${active.id}/documents` : null, revision);
   const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout), [token, workspace?.id, logout]);
@@ -56,7 +64,7 @@ export function Library({ api, profile, workspace, token, logout }: {
           <select value={active?.id} onChange={(event) => {
             setNotice(undefined);
             setReviewScope(undefined);
-            navigate(`${libraryPath}?space=${event.target.value}`);
+            navigate(`${libraryPath}${libraryQuery(event.target.value)}`);
           }}>
             {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
           </select>
@@ -108,7 +116,7 @@ export function Library({ api, profile, workspace, token, logout }: {
         onClose={() => setDialog(undefined)} onSaved={() => refresh('文件已上传')} />}
       {(dialog === 'create' || dialog === 'edit') && <SpaceForm api={api} space={dialog === 'edit' ? active : undefined}
         onClose={() => setDialog(undefined)} onSaved={(space) => {
-          navigate(`${libraryPath}?space=${space.id}`);
+          navigate(`${libraryPath}${libraryQuery(space.id)}`);
           refresh('资料空间已保存');
         }} />}
     </>}

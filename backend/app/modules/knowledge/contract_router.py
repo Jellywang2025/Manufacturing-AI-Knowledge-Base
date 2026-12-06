@@ -2,7 +2,7 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -166,8 +166,18 @@ def raw_text(values: list[object], index: int | None) -> str | None:
     return str(value) if value is not None else None
 
 
+type ContractRowReader = Callable[
+    [Binding, tuple[str, ...], str, str, set[int] | None], Iterable[tuple[object, ...]]
+]
+
+
 def projected_contracts(
-    warehouse: Warehouse, draft: Draft, number: str, *, visible_batches: set[int] | None = None
+    warehouse: Warehouse,
+    draft: Draft,
+    number: str,
+    *,
+    visible_batches: set[int] | None = None,
+    read_rows: ContractRowReader | None = None,
 ) -> list[ProjectedContract]:
     records: list[ProjectedContract] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
@@ -185,14 +195,19 @@ def projected_contracts(
         default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
-        for batch, source_no, row_witness, *values in warehouse.matching_rows(
-            binding.source,
-            fields,
-            number_column,
-            [number],
-            include_row_witness=True,
-            visible_batches=visible_batches,
-        ):
+        rows = (
+            read_rows(binding, fields, number_column, number, visible_batches)
+            if read_rows is not None
+            else warehouse.matching_rows(
+                binding.source,
+                fields,
+                number_column,
+                [number],
+                include_row_witness=True,
+                visible_batches=visible_batches,
+            )
+        )
+        for batch, source_no, row_witness, *values in rows:
             assert isinstance(batch, int) and isinstance(source_no, str)
             assert isinstance(row_witness, (int, str))
             path = (
@@ -276,6 +291,7 @@ def conflicting_digests(
     version: MappingVersion,
     number: str,
     current: list[ProjectedContract],
+    read_rows: ContractRowReader | None = None,
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, len(row.columns)) for row in current}
@@ -309,7 +325,9 @@ def conflicting_digests(
         visible = historical_batches(prior, successor, batches, audit_order)
         if not visible:
             continue
-        previous = projected_contracts(warehouse, draft, number, visible_batches=visible)
+        previous = projected_contracts(
+            warehouse, draft, number, visible_batches=visible, read_rows=read_rows
+        )
         repetitions = Counter(row.key for row in previous)
         uses_qualified_ids = prior.contract_history is not None
         for row in previous:
@@ -333,13 +351,39 @@ def contract_records(
     db: Session, warehouse: Warehouse, version: MappingVersion, number: str
 ) -> list[ContractRecord]:
     draft = Draft.model_validate(version.public_draft)
-    rows = projected_contracts(warehouse, draft, number)
+    rows = identified_contracts(db, warehouse, version, draft, number)
     if not rows:
         return []
-    conflicts = conflicting_digests(db, warehouse, version, number, rows)
     customer_names = customers(
-        warehouse, draft, {row.customer_code for row in rows if row.customer_code}
+        warehouse, draft, {row.customer_code for row, _ in rows if row.customer_code}
     )
+    return [
+        ContractRecord(
+            record_id,
+            number,
+            customer_names.get(row.customer_code),
+            row.batch,
+            row.source_no,
+            row.signed_date if date_value(row.signed_date) is not None else None,
+            displayed_amount(row.amount),
+        )
+        for row, record_id in rows
+    ]
+
+
+def identified_contracts(
+    db: Session,
+    warehouse: Warehouse,
+    version: MappingVersion,
+    draft: Draft,
+    number: str,
+    *,
+    read_rows: ContractRowReader | None = None,
+) -> list[tuple[ProjectedContract, str]]:
+    rows = projected_contracts(warehouse, draft, number, read_rows=read_rows)
+    if not rows:
+        return []
+    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows)
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     records = []
     for row in rows:
@@ -349,17 +393,7 @@ def contract_records(
             digest = sha256(
                 dumps(["contract-projection", digest, row.columns]).encode()
             ).hexdigest()
-        records.append(
-            ContractRecord(
-                f"{encoded}.{digest}",
-                number,
-                customer_names.get(row.customer_code),
-                row.batch,
-                row.source_no,
-                row.signed_date if date_value(row.signed_date) is not None else None,
-                displayed_amount(row.amount),
-            )
-        )
+        records.append((row, f"{encoded}.{digest}"))
     return records
 
 

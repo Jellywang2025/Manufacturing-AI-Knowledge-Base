@@ -5,17 +5,19 @@ type NavigationGroup = { title: string; icon: LucideIcon; adminOnly?: boolean; l
 
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
+  playbook: '/analysis/otc', reports: '/analysis/reports',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  fdeGovernance: '/services/mcp/fde',
   knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
 const navigation: NavigationGroup[] = [
   { title: '经营分析', icon: BarChart3, links: [
-    { to: paths.overview, label: '经营预警概览', empty: '完成数据落仓后，可查看企业经营风险。' },
-    { to: '/analysis/otc', label: 'OTC 场景分析', empty: '归集产销履约与合同回款数据后，可开展场景分析。' },
-    { to: '/analysis/reports', label: '分析报告库', empty: '这里汇集工作空间已生成的经营分析报告。' },
+    { to: paths.overview, label: '经营预警概览' },
+    { to: paths.playbook, label: 'OTC 场景分析' },
+    { to: paths.reports, label: '分析报告库' },
   ] },
   { title: '文档知识', icon: BookOpen, links: [
     { to: paths.knowledgeChat, label: '知识空间问答' },
@@ -29,13 +31,14 @@ const navigation: NavigationGroup[] = [
     { to: paths.dataMetrics, label: '指标口径裁决' },
   ] },
   { title: '服务与权限', icon: ShieldCheck, links: [
-    { to: paths.mcpServices, label: 'MCP 服务发布', empty: '核对数据和指标口径后，为已授权的外部应用开放服务。' },
+    { to: paths.mcpServices, label: 'MCP 服务发布' },
     { to: paths.organization, label: '组织与权限' },
     { to: paths.settings, label: '系统设置', adminOnly: true },
   ] },
   { title: 'FDE 入企治理', icon: Workflow, adminOnly: true, links: [
     { to: paths.fdeChecklist, label: '入企里程碑核对表' },
     { to: paths.fdeArchive, label: '内部过程档案' },
+    { to: paths.fdeGovernance, label: '治理令牌与待确认草案' },
   ] },
 ];
 

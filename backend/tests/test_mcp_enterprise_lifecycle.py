@@ -1,0 +1,875 @@
+"""发布条件实时变化时，已连接的客户端也必须服从当前门禁。"""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import closing, suppress
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from sqlite3 import connect
+from threading import Event, Thread
+from typing import cast
+from urllib.parse import urljoin
+
+import anyio
+import httpx
+import pytest
+from anyio.streams.memory import MemoryObjectSendStream
+from duckdb import ConnectionException, DuckDBPyConnection
+from fastapi import Request
+from fastapi.security import HTTPAuthorizationCredentials
+from httpx_sse import aconnect_sse
+from mcp import ClientSession, types
+from mcp.server.session import ServerSession
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+
+from app.modules.ingestion.models import IngestionBatch
+from app.modules.mcp_server.transport import (
+    EnterpriseRequest,
+    ProtocolOutbox,
+    ToolCallAudit,
+    ToolResponder,
+    make_server,
+    run_protocol,
+)
+from app.modules.system.models import AuditLog
+from tests import test_mcp_enterprise_contract as contract
+from tests.test_mcp_enterprise_contract import (
+    ORDERS,
+    PUBLICATION,
+    Case,
+    assert_tool_denied,
+    confirm_ruling,
+    issue,
+    land_warehouse,
+    mcp_session,
+    publish,
+    read_list,
+    readiness,
+    register_gap,
+    result_data,
+    serve_http,
+)
+from tests.test_ontology_mapping_contract import land_sheet
+from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status, headers
+
+case = contract.case
+local_model = contract.local_model
+
+
+def test_batch_releases_warehouse_before_publication_can_see_completion(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    old_revision = contract.warning_revision(readiness(case))
+    applied = contract.publication_audit_ids(case)
+    app = case.client.app
+    manager = app.state.duckdb_manager
+    factory = app.state.session_factory
+    open_connection = manager.connect
+    writers: list[DuckDBPyConnection] = []
+    release_observations: list[bool] = []
+
+    def observe_open(workspace: int | str, *, read_only: bool = False) -> DuckDBPyConnection:
+        connection = open_connection(workspace, read_only=read_only)
+        if workspace == case.workspace and not read_only:
+            writers.append(connection)
+        return connection
+
+    def observe_completed_batch(db: Session) -> None:
+        if not any(
+            isinstance(batch, IngestionBatch)
+            and batch.workspace_id == case.workspace
+            and batch.target_table == "raw_mcp_shipments"
+            and batch.status == "completed"
+            for batch in db.identity_map.values()
+        ):
+            return
+        try:
+            writers[-1].execute("SELECT 1")
+        except ConnectionException:
+            release_observations.append(True)
+        else:
+            release_observations.append(False)
+
+    marker = "AC05-发布前刚落仓的出库单"
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "connect", observe_open)
+        event.listen(factory, "after_commit", observe_completed_batch)
+        try:
+            batch_id = land_sheet(
+                case.client,
+                case.admin,
+                "mcp_shipments",
+                [
+                    "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+                    "customer_signed_at", "signed_quantity",
+                ],
+                [(marker, f"{contract.ORD}1", 3, case.day(-2), None, None)],
+            )
+        finally:
+            event.remove(factory, "after_commit", observe_completed_batch)
+
+    refused = case.client.put(PUBLICATION, headers=case.admin, json={
+        "published": True, "confirm_warnings": True, "warning_revision": old_revision,
+    })
+    assert_status(refused, 409)
+    assert "重新查看" in refused.json()["detail"]
+    current = readiness(case)
+    assert not current["published"]
+    assert contract.warning_revision(current) != old_revision
+    assert marker in contract.serialized(current["warnings"])
+    assert contract.publication_audit_ids(case) == applied
+    assert_status(publish(case, confirm=True), 204)
+    assert readiness(case)["published"]
+    assert len(contract.publication_audit_ids(case) - applied) == 1
+    completion = [
+        row for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["action"] == "ingestion.batch.completed" and row["resource_id"] == batch_id
+    ]
+    assert len(completion) == 1
+    assert release_observations == [True], "批次提交释放空间锁时，DuckDB 写连接仍打开"
+
+
+def test_protocol_closes_transport_writer_after_input_eof() -> None:
+    async def close_session() -> None:
+        client_writer, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        writer, client_reader = anyio.create_memory_object_stream[SessionMessage](0)
+        async with writer, client_reader:
+            await client_writer.aclose()
+            await run_protocol(make_server(), reader, writer)
+            with pytest.raises(anyio.EndOfStream):
+                client_reader.receive_nowait()
+
+    asyncio.run(close_session())
+
+
+def test_input_eof_drains_the_last_accepted_business_response(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.main import create_app
+
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+
+    async def close_input() -> None:
+        action = EnterpriseRequest(
+            Request({"type": "http", "app": create_app(), "headers": [], "query_string": b""}),
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+        )
+        server = make_server(action)
+        sdk_done = anyio.Event()
+        run_sdk = server.run
+
+        async def observe_sdk_close(*args, **kwargs) -> None:
+            await run_sdk(*args, **kwargs)
+            sdk_done.set()
+
+        monkeypatch.setattr(server, "run", observe_sdk_close)
+        send, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        writer, receive = anyio.create_memory_object_stream[SessionMessage](0)
+
+        async def send_message(message: dict) -> None:
+            await send.send(SessionMessage(types.JSONRPCMessage.model_validate(message)))
+
+        with anyio.fail_after(10):
+            async with send, receive, anyio.create_task_group() as tasks:
+                tasks.start_soon(run_protocol, server, reader, writer, action)
+                await send_message({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "会话退出回归", "version": "1"},
+                    },
+                })
+                initialized = (await receive.receive()).message.root
+                assert isinstance(initialized, types.JSONRPCResponse) and initialized.id == 0
+                await send_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                await send_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": ORDERS, "arguments": {}},
+                })
+                # 先让最后一条响应抵达实际传输写端，再半关闭输入，输出继续读取。
+                while not writer.statistics().tasks_waiting_send:
+                    await anyio.sleep(0.01)
+                await send.aclose()
+                await sdk_done.wait()
+                await anyio.wait_all_tasks_blocked()
+                last = (await receive.receive()).message.root
+                assert isinstance(last, types.JSONRPCResponse) and last.id == 1
+                assert result_data(types.CallToolResult.model_validate(last.result))["rows"]
+                with pytest.raises(anyio.EndOfStream):
+                    await receive.receive()
+
+    asyncio.run(close_input())
+
+
+@pytest.mark.parametrize("change", ["revoke", "unpublish"])
+def test_queued_business_response_rechecks_authority_at_handoff(
+    case: Case, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    first_handed_off, pending_handoff, resume = Event(), Event(), Event()
+    forward, enqueue = ProtocolOutbox.forward, ProtocolOutbox.enqueue
+
+    async def hold_first(
+        outbox: ProtocolOutbox, writer: MemoryObjectSendStream[SessionMessage]
+    ) -> None:
+        class PausedWriter:
+            async def send(self, item: SessionMessage) -> None:
+                message = item.message.root
+                if isinstance(message, types.JSONRPCResponse) and message.id == 1:
+                    first_handed_off.set()
+                    assert await asyncio.to_thread(resume.wait, 7)
+                await writer.send(item)
+
+        await forward(outbox, cast(MemoryObjectSendStream[SessionMessage], PausedWriter()))
+
+    async def observe_waiter(
+        outbox: ProtocolOutbox,
+        item: SessionMessage,
+        active: tuple[ToolResponder, ToolCallAudit] | None,
+    ) -> None:
+        message = item.message.root
+        if isinstance(message, types.JSONRPCResponse) and message.id == 2:
+            assert not outbox.slot.value
+            pending_handoff.set()
+        await enqueue(outbox, item, active)
+
+    monkeypatch.setattr(ProtocolOutbox, "forward", hold_first)
+    monkeypatch.setattr(ProtocolOutbox, "enqueue", observe_waiter)
+
+    def recorded_calls() -> list[dict]:
+        path = f"{AUDIT_LOGS}?category=enterprise_mcp_calls"
+        return [
+            row for row in read_list(case.client, case.admin, path) if row["mcp_token_id"] == token_id
+        ]
+
+    async def orders(session: ClientSession) -> types.CallToolResult:
+        request = types.CallToolRequest(params=types.CallToolRequestParams(name=ORDERS, arguments={}))
+        return await session.send_request(types.ClientRequest(request), types.CallToolResult)
+
+    async def probe(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            first = asyncio.create_task(orders(session))
+            try:
+                assert await asyncio.to_thread(first_handed_off.wait, 5)
+                pending = asyncio.create_task(orders(session))
+                assert await asyncio.to_thread(pending_handoff.wait, 5)
+                before = await asyncio.to_thread(recorded_calls)
+                async with httpx.AsyncClient() as client:
+                    if change == "revoke":
+                        response = await client.post(
+                            f"{origin}{MCP_TOKENS}/{token_id}/revoke", headers=case.admin, timeout=5
+                        )
+                    else:
+                        response = await client.put(
+                            f"{origin}{PUBLICATION}", headers=case.admin, timeout=5,
+                            json={"published": False},
+                        )
+                assert_status(response, 204)
+                assert not pending.done()
+            finally:
+                resume.set()
+            assert result_data(await first)["rows"]
+            refused = await asyncio.wait_for(pending, 5)
+            if not refused.isError or refused.structuredContent is not None:
+                pytest.fail("排队后授权或发布状态变化的调用没有返回不含业务数据的拒绝结果")
+            assert [row["action"] for row in before] == ["mcp.call.query_orders.allowed"]
+
+    with serve_http() as origin:
+        asyncio.run(probe(origin))
+
+    calls = recorded_calls()
+    assert [row["action"] for row in calls] == [
+        "mcp.call.query_orders.denied", "mcp.call.query_orders.allowed"
+    ]
+    assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
+
+
+def test_failed_delivery_audit_withholds_response_and_records_denial(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    allowed = "mcp.call.query_orders.allowed"
+    failed = False
+    commit = Session.commit
+
+    def fail_once(db: Session) -> None:
+        nonlocal failed
+        if not failed and any(
+            isinstance(row, AuditLog) and row.action == allowed for row in db.new
+        ):
+            failed = True
+            raise RuntimeError("模拟审计事务在提交前失败")
+        commit(db)
+
+    monkeypatch.setattr(Session, "commit", fail_once)
+
+    async def probe(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            refused = await session.call_tool(ORDERS, {})
+            if not refused.isError or refused.structuredContent is not None:
+                pytest.fail("审计未提交的调用不应交付业务响应")
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+
+    with serve_http() as origin:
+        asyncio.run(probe(origin))
+
+    calls = [
+        row for row in read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+        if row["mcp_token_id"] == token_id
+    ]
+    assert failed
+    assert [row["action"] for row in calls] == [allowed, "mcp.call.query_orders.denied"]
+    assert len({row["id"] for row in calls}) == 2
+
+
+@pytest.fixture
+def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Event, Event, Event]]:
+    received, respond, unavailable = Event(), Event(), Event()
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.set()
+            respond.wait(12)
+            if unavailable.is_set():
+                self.send_error(503)
+                return
+            answer = {
+                "data": [
+                    {"index": index, "embedding": [1.0, 0.0]}
+                    for index, _ in enumerate(request["input"])
+                ]
+            }
+            body = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as model:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"http://127.0.0.1:{model.server_port}/v1")
+        monkeypatch.setenv("DEFAULT_LLM_API_KEY", "")
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield received, respond, unavailable
+        finally:
+            respond.set()
+            model.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+def test_sdk_cancelled_tool_has_one_terminal_audit(
+    case: Case, waiting_model: tuple[Event, Event, Event], transport: str
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, _ = waiting_model
+    private_input = "不应进入工具审计的合成检索词"
+    private_reason = "不应进入工具审计的合成取消备注"
+
+    def audited_calls() -> list[dict]:
+        return [
+            row
+            for row in read_list(case.client, case.admin, AUDIT_LOGS)
+            if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session(transport, origin, token) as session:
+            # SDK 1.30 的初始化请求使用编号 0，这是该会话随后发出的第一条请求。
+            pending = asyncio.create_task(
+                session.call_tool(
+                    contract.SEARCH, {"space_id": documents.space, "query": private_input}
+                )
+            )
+            try:
+                assert await asyncio.to_thread(received.wait, 12)
+                await session.send_notification(
+                    types.ClientNotification(
+                        types.CancelledNotification(
+                            params=types.CancelledNotificationParams(
+                                requestId=1, reason=private_reason
+                            )
+                        )
+                    )
+                )
+                with pytest.raises(McpError) as error:
+                    await asyncio.wait_for(pending, 5)
+                assert error.value.error.message == "Request cancelled"
+                # SDK 可先回取消错误。等独立审计事务提交后再从另一连接撤权，
+                # 此时仍扣住模型响应，检查调用结束没有遗留业务锁。
+                with anyio.fail_after(5):
+                    while not await asyncio.to_thread(audited_calls):
+                        await anyio.sleep(0.02)
+                revoked = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        case.client.post, f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin
+                    ),
+                    5,
+                )
+                assert_status(revoked, 204)
+            finally:
+                respond.set()
+
+    if transport == "http-sse":
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    else:
+        asyncio.run(use_session(""))
+
+    visible = read_list(case.client, case.admin, AUDIT_LOGS)
+    calls = audited_calls()
+    assert [row["action"] for row in calls] == ["mcp.call.search_documents.cancelled"]
+    assert calls[0]["user_id"] == case.users["ALL"].id
+    assert calls[0]["resource_id"] is None
+    assert not any(
+        row["mcp_token_id"] == token_id
+        for row in read_list(case.client, case.other_admin, AUDIT_LOGS)
+    )
+    response = contract.serialized(visible)
+    assert all(marker not in response for marker in (private_input, private_reason, token))
+
+
+def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    sending = Event()
+    send_response = ServerSession._send_response
+
+    async def paused_response(
+        session: ServerSession, request_id: types.RequestId,
+        response: types.ServerResult | types.ErrorData,
+    ) -> None:
+        if request_id == 1 and isinstance(response, types.ServerResult) and isinstance(
+            response.root, types.CallToolResult
+        ):
+            sending.set()
+            await anyio.sleep_forever()
+        await send_response(session, request_id, response)
+
+    monkeypatch.setattr(ServerSession, "_send_response", paused_response)
+
+    def audited_call() -> list[dict]:
+        return [
+            row
+            for row in read_list(case.client, case.admin, AUDIT_LOGS)
+            if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            pending = asyncio.create_task(session.call_tool(ORDERS, {}))
+            assert await asyncio.to_thread(sending.wait, 10)
+            assert await asyncio.to_thread(audited_call) == []
+            await session.send_notification(
+                types.ClientNotification(
+                    types.CancelledNotification(params=types.CancelledNotificationParams(requestId=1))
+                )
+            )
+            with pytest.raises(McpError) as error:
+                await asyncio.wait_for(pending, 5)
+            assert error.value.error.message == "Request cancelled"
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            # 已完成的第二次请求收到迟到取消后，仍可在同一会话正常发出请求。
+            late_cancel = types.CancelledNotificationParams(requestId=2)
+            await session.send_notification(
+                types.ClientNotification(types.CancelledNotification(params=late_cancel))
+            )
+            await session.send_ping()
+
+    with serve_http() as origin:
+        asyncio.run(use_session(origin))
+    [delivered, after] = audited_call()
+    assert after["action"] == "mcp.call.query_orders.cancelled"
+    assert delivered["id"] != after["id"] and delivered["action"] == "mcp.call.query_orders.allowed"
+
+
+def test_closed_connection_marks_undelivered_call_aborted(
+    case: Case, waiting_model: tuple[Event, Event, Event]
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, _ = waiting_model
+
+    def audited_calls() -> list[dict]:
+        return [
+            row for row in read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+            if row["mcp_token_id"] == token_id
+        ]
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            pending = asyncio.create_task(
+                session.call_tool(contract.SEARCH, {"space_id": documents.space, "query": "合成检索"})
+            )
+            try:
+                assert await asyncio.to_thread(received.wait, 10)
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+        with anyio.move_on_after(3):
+            while len(await asyncio.to_thread(audited_calls)) != 2:
+                await asyncio.sleep(0.02)
+
+    try:
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    finally:
+        respond.set()
+    calls = audited_calls()
+    assert {row["action"] for row in calls} == {
+        "mcp.call.query_orders.allowed", "mcp.call.search_documents.aborted"
+    }
+    assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
+
+
+def test_model_exception_keeps_one_denied_tool_audit(
+    case: Case, waiting_model: tuple[Event, Event, Event]
+) -> None:
+    contract.ready_green(case)
+    documents = contract.create_documents(case)
+    token_id, token = issue(case, "ALL")
+    received, respond, unavailable = waiting_model
+    unavailable.set()
+    respond.set()
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            result = await session.call_tool(
+                contract.SEARCH, {"space_id": documents.space, "query": "验收检索"}
+            )
+            assert result.isError and result.structuredContent is None
+
+    with serve_http() as origin:
+        asyncio.run(use_session(origin))
+    assert received.is_set()
+    calls = [
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+    ]
+    assert calls == ["mcp.call.search_documents.denied"]
+
+
+def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissions(
+    case: Case,
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+
+    async def query_orders(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+
+    with serve_http() as origin:
+        asyncio.run(query_orders(origin))
+
+    with case.client.app.state.session_factory() as db:
+        db.add_all(
+            AuditLog(workspace_id=case.workspace, action="review.sample") for _ in range(199)
+        )
+        db.add(AuditLog(workspace_id=case.workspace, action="mcp.call.query_orders.other_job"))
+        db.commit()
+
+    latest = read_list(case.client, case.admin, f"{AUDIT_LOGS}?limit=200")
+    assert len(latest) == 200 and all(row["mcp_token_id"] is None for row in latest)
+
+    calls_path = f"{AUDIT_LOGS}?category=enterprise_mcp_calls&limit=1"
+    calls = read_list(case.client, case.admin, calls_path)
+    assert [(row["action"], row["mcp_token_id"]) for row in calls] == [
+        ("mcp.call.query_orders.allowed", token_id)
+    ]
+    assert read_list(case.client, case.other_admin, calls_path) == []
+    assert_status(case.client.get(calls_path, headers=case.users["ALL"].auth), 403)
+
+
+@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+def test_open_session_revalidates_publication_and_token(case: Case, transport: str) -> None:
+    landed = land_warehouse(case)
+    confirm_ruling(case, landed)
+    assert_status(publish(case), 204)
+    token_id, token = issue(case, "ALL")
+
+    async def use_session(origin: str) -> tuple[int, str]:
+        async with mcp_session(transport, origin, token) as session:
+            await session.send_ping()
+            assert ORDERS in {tool.name for tool in (await session.list_tools()).tools}
+            assert result_data(await session.call_tool(ORDERS, {}))["rows"]
+            gap = register_gap(case)
+            state = readiness(case)
+            revision = state["warning_revision"]
+            assert not state["published"] and revision
+            assert state["gap_basis"][0]["title"] == gap["title"]
+            await assert_tool_denied(session, ORDERS, {})
+            confirmation = {"published": True, "confirm_warnings": True}
+            assert_status(case.client.put(PUBLICATION, headers=case.admin, json=confirmation), 409)
+            assert_status(
+                case.client.put(
+                    PUBLICATION,
+                    headers=case.admin,
+                    json=confirmation | {"warning_revision": revision},
+                ),
+                204,
+            )
+            assert result_data(await session.call_tool(ORDERS, {}))["limitations"]
+            assert_status(
+                case.client.post(f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin), 204
+            )
+            try:
+                await assert_tool_denied(session, ORDERS, {})
+            except (anyio.EndOfStream, anyio.BrokenResourceError, httpx.HTTPStatusError):
+                assert transport == "http-sse"
+            if transport == "stdio":
+                with pytest.raises(McpError):
+                    await session.send_ping()
+                with pytest.raises(McpError):
+                    await session.initialize()
+        return gap["id"], revision
+
+    if transport == "http-sse":
+        with serve_http() as origin:
+            gap_id, revision = asyncio.run(use_session(origin))
+    else:
+        gap_id, revision = asyncio.run(use_session(""))
+
+    calls = [
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id and row["action"].startswith("mcp.call.")
+    ]
+    assert calls.count(f"mcp.call.{ORDERS}.allowed") == 2
+    assert calls.count(f"mcp.call.{ORDERS}.denied") == 2
+
+    assert_status(
+        case.client.patch(
+            f"{contract.GAPS}/{gap_id}",
+            headers=case.admin,
+            json={"degradation_strategy": "按重新核对后的有效签收统计"},
+        ),
+        200,
+    )
+    current = readiness(case)
+    assert not current["published"] and current["warning_revision"] != revision
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={"published": True, "confirm_warnings": True, "warning_revision": revision},
+        ),
+        409,
+    )
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={"published": True, "confirm_warnings": True, "warning_revision": ""},
+        ),
+        409,
+    )
+    current_revision = current["warning_revision"]
+    assert_status(
+        case.client.patch(
+            f"{contract.GAPS}/{gap_id}",
+            headers=case.admin,
+            json={"status": "RESOLVED"},
+        ),
+        200,
+    )
+    assert readiness(case)["status"] == "green"
+    assert_status(
+        case.client.put(
+            PUBLICATION,
+            headers=case.admin,
+            json={
+                "published": True,
+                "confirm_warnings": True,
+                "warning_revision": current_revision,
+            },
+        ),
+        409,
+    )
+    assert_status(publish(case), 204)
+
+    duplicate_orders = [(*row[:4], 50, *row[5:]) for row in landed.order_rows]
+    land_sheet(case.client, case.admin, "mcp_sales_orders", landed.order_columns, duplicate_orders)
+    assert readiness(case)["status"] == "red"
+    assert_status(case.client.put(PUBLICATION, headers=case.admin, json={"published": False}), 204)
+    assert not readiness(case)["enabled"]
+
+
+@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+def test_expired_credential_is_rejected_by_existing_sdk_session(
+    case: Case, tmp_path: Path, transport: str
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+
+    async def use_session(origin: str) -> None:
+        async with mcp_session(transport, origin, token) as session:
+            await session.send_ping()
+            # 只推进隔离夹具的失效时间。两种传输仍由真实 SDK、凭据校验及审计处理。
+            expired = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None)
+            with closing(connect(tmp_path / "test.db")) as db:
+                db.execute(
+                    "UPDATE sys_mcp_token SET expires_at = ? WHERE id = ?",
+                    (expired.isoformat(sep=" "), token_id),
+                )
+                db.commit()
+            if transport == "http-sse":
+                try:
+                    await assert_tool_denied(session, ORDERS, {})
+                except (anyio.EndOfStream, anyio.BrokenResourceError, httpx.HTTPStatusError):
+                    pass
+            else:
+                with pytest.raises(McpError):
+                    await session.send_ping()
+                with pytest.raises(McpError):
+                    await session.initialize()
+                await assert_tool_denied(session, ORDERS, {})
+
+    if transport == "http-sse":
+        with serve_http() as origin:
+            asyncio.run(use_session(origin))
+    else:
+        asyncio.run(use_session(""))
+    denied = {
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id and row["action"].endswith(".denied")
+    }
+    assert f"mcp.call.{ORDERS}.denied" in denied
+    if transport == "stdio":
+        assert {"mcp.ping.denied", "mcp.initialize.denied"} <= denied
+
+
+@pytest.mark.parametrize(
+    "routing",
+    ["standard", "invalid-workspace", "oversized-body", "revoke-during-body", "reopen-sse"],
+)
+def test_revoked_sse_request_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+
+    async def verify(origin: str) -> None:
+        with anyio.fail_after(15):
+            async with (
+                httpx.AsyncClient(timeout=8) as client,
+                aconnect_sse(
+                    client, "GET", origin + contract.SSE, headers=headers(token)
+                ) as source,
+            ):
+                stream = source.aiter_sse()
+                endpoint = await anext(stream)
+                assert source.response.status_code == 200 and endpoint.event == "endpoint"
+                target = urljoin(origin, endpoint.data)
+                request_headers = headers(token)
+                message = {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": ORDERS, "arguments": {}},
+                }
+
+                def revoke() -> None:
+                    response = case.client.post(
+                        f"{MCP_TOKENS}/{token_id}/revoke", headers=case.admin
+                    )
+                    assert_status(response, 204)
+
+                if routing != "revoke-during-body":
+                    revoke()
+                if routing == "invalid-workspace":
+                    request_headers["X-Workspace-Id"] = "invalid"
+                if routing == "reopen-sse":
+                    denied = await client.get(origin + contract.SSE, headers=request_headers)
+                elif routing == "oversized-body":
+                    denied = await client.post(
+                        target,
+                        headers=request_headers,
+                        content=b" " * (DEFAULT_MAX_REQUEST_BODY_SIZE + 1),
+                    )
+                elif routing == "revoke-during-body":
+                    entered = anyio.Event()
+                    resume = anyio.Event()
+                    results: list[httpx.Response] = []
+
+                    async def body() -> AsyncIterator[bytes]:
+                        encoded = contract.serialized(message).encode()
+                        yield encoded[:10]
+                        entered.set()
+                        await resume.wait()
+                        yield encoded[10:]
+
+                    async def post() -> None:
+                        results.append(
+                            await client.post(
+                                target,
+                                headers=request_headers | {"Content-Type": "application/json"},
+                                content=body(),
+                            )
+                        )
+
+                    async with anyio.create_task_group() as tasks:
+                        tasks.start_soon(post)
+                        await entered.wait()
+                        # 确认服务已完成首轮鉴权，再吊销并放行剩余请求体。
+                        while True:
+                            audits = read_list(case.client, case.admin, AUDIT_LOGS)
+                            if sum(
+                                row["action"] == "mcp.authenticate"
+                                and row["mcp_token_id"] == token_id
+                                for row in audits
+                            ) >= 3:
+                                break
+                            await anyio.sleep(0.02)
+                        revoke()
+                        resume.set()
+                    (denied,) = results
+                else:
+                    denied = await client.post(
+                        target,
+                        headers=request_headers,
+                        json=message,
+                    )
+                assert denied.status_code == 401
+                assert denied.headers["WWW-Authenticate"].startswith("Bearer")
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream)
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    recognized = {"mcp.message.denied", "mcp.connect.denied", f"mcp.call.{ORDERS}.denied"}
+    calls = [
+        row["action"]
+        for row in read_list(case.client, case.admin, AUDIT_LOGS)
+        if row["mcp_token_id"] == token_id
+        and (row["action"].startswith("mcp.call.") or row["action"] in recognized)
+    ]
+    expected = {
+        "oversized-body": "mcp.message.denied",
+        "reopen-sse": "mcp.connect.denied",
+    }
+    assert calls == [expected.get(routing, f"mcp.call.{ORDERS}.denied")]

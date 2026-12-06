@@ -1,0 +1,484 @@
+import json
+
+import duckdb
+import pytest
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext
+from app.infra.duckdb_manager import DuckDBManager
+from app.modules.analytics.sql_guard import QueryAccess, checked_select
+from app.modules.system.models import AuditLog, DataScope
+from tests.test_analytics_overview_contract import (
+    LETTER,
+    OVERVIEW,
+    OWNERSHIP,
+    SETTINGS,
+    TERMS,
+    Case,
+    case,  # noqa: F401 - 注册共享业务夹具
+    checked,
+    read,
+    read_list,
+    record,
+    supplement_path,
+)
+from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
+
+
+@pytest.mark.parametrize(
+    ("scope", "departments", "include_self", "expected"),
+    [
+        (DataScope.ALL, set(), False, [1, 2, 3, 4]),
+        (DataScope.CUSTOM_DEPT, {2}, False, [3]),
+        (DataScope.DEPT_AND_CHILD, {1, 2}, False, [1, 2, 3]),
+        (DataScope.DEPT_ONLY, {1}, False, [1, 2]),
+        (DataScope.SELF_ONLY, set(), True, [1, 4]),
+        (DataScope.CUSTOM_DEPT, {2}, True, [1, 3, 4]),
+        (DataScope.SELF_ONLY, set(), False, []),
+    ],
+)
+def test_business_scope_pre_filters_duckdb(
+    scope: DataScope, departments: set[int], include_self: bool, expected: list[int]
+) -> None:
+    context = PermissionContext(
+        1,
+        11,
+        False,
+        (),
+        1,
+        frozenset({2}),
+        scope,
+        frozenset(),
+        frozenset(departments),
+        include_self,
+        "web",
+    )
+    with duckdb.connect() as warehouse:
+        warehouse.execute(
+            "CREATE TABLE facts (id INT, dept VARCHAR, actor VARCHAR, ingest_batch_id INT)"
+        )
+        warehouse.execute(
+            "INSERT INTO facts VALUES (1,'1','11',7),(2,'1','12',7),"
+            "(3,'2','12',7),(4,'3','11',7),(5,'1','11',8)"
+        )
+        access = QueryAccess(1, "facts", frozenset({"id"}), (7,), "dept", "actor")
+        sql = checked_select("SELECT id FROM main.facts", access, context)
+        assert sorted(value for (value,) in warehouse.execute(sql).fetchall()) == expected
+        for statement in (
+            "CREATE TABLE example (id INT)",
+            "SELECT * FROM main.facts",
+            "SELECT actor FROM main.facts",
+            "SELECT id FROM main.other_table",
+            "SELECT id FROM main.facts; SELECT id FROM main.facts",
+        ):
+            with pytest.raises(ValueError):
+                checked_select(statement, access, context)
+
+
+def test_settings_history_and_attachment_use_current_record_scope(case: Case) -> None:  # noqa: F811
+    client = case.client
+    checked(client.put(SETTINGS, headers=case.reader.auth, json={"warning_days": 15}), 403)
+    assert read(client, case.reader.auth, OVERVIEW)["warning_days"] == 7
+    hidden_work = read(client, case.scoped.auth, OVERVIEW)["work_orders"]
+    assert hidden_work == []
+
+    target = supplement_path(record(case, "HT-88"))
+    body = {
+        "due_date": case.day(30),
+        "confirmed_amount": "1200",
+        "payment_node": "验收后付款",
+        "explanation": "已核对双方结算日。",
+    }
+    content = b"%PDF-1.4\n% Test document\n%%EOF"
+    checked(
+        client.post(
+            target,
+            headers=case.editor.auth,
+            data={"basis": json.dumps(body)},
+            files=[("attachments", ("结算单.pdf", content, "application/pdf"))],
+        ),
+        204,
+    )
+    (saved,) = read_list(client, case.reader.auth, f"{target}/history")
+    (attachment,) = saved["attachments"]
+    assert attachment["filename"] == "结算单.pdf"
+    url = f"{target}/attachments/{attachment['id']}"
+    downloaded = client.get(url, headers=case.reader.auth)
+    checked(downloaded, 200)
+    assert downloaded.content == content
+    assert downloaded.headers["cache-control"] == "no-store"
+    for auth in (case.scoped.auth, case.outsider.auth):
+        checked(client.get(f"{target}/history", headers=auth), 404)
+        checked(client.get(url, headers=auth), 404)
+
+    other_record = supplement_path(record(case, "HT-77"))
+    checked(
+        client.put(
+            other_record,
+            headers=case.editor.auth,
+            json={**body, "attachment_ids": [attachment["id"]]},
+        ),
+        422,
+    )
+    checked(
+        client.put(
+            target,
+            headers=case.editor.auth,
+            json={
+                "base_version": 1,
+                "attachment_ids": [],
+                "trigger_date": case.day(-21),
+                "explanation": "已核对实际验收日。",
+            },
+        ),
+        204,
+    )
+    checked(
+        client.put(
+            target,
+            headers=case.editor.auth,
+            json={**body, "base_version": 1},
+        ),
+        409,
+    )
+    latest, before = read_list(client, case.reader.auth, f"{target}/history")
+    assert latest["attachment_ids"] == []
+    assert latest["confirmed_amount"] == "1200" and latest["due_date"] == body["due_date"]
+    assert before["attachment_ids"] == [attachment["id"]]
+    assert client.get(url, headers=case.reader.auth).content == content
+    overview = read(client, case.editor.auth, OVERVIEW)
+    assert all(row["contract_no"] != "HT-88" for row in overview["receivables"])
+    (monitored,) = overview["monitored_receivables"]
+    assert monitored["contract_no"] == "HT-88" and monitored["can_supplement"]
+    assert overview["delivered_quantity_method"] == "shipped_quantity"
+    assert {entry["ruling_version_id"] for entry in overview["metric_dictionary"]} == {
+        case.ruling_id
+    }
+    draft = read(case.client, case.admin, f"{MAPPINGS}/versions/{case.mapping_id}")["draft"]
+    for binding in draft["bindings"]:
+        if binding["object"] == "contracts":
+            binding["fields"].pop("prepayment_amount")
+    activate(case.client, case.admin, draft)
+    remapped = supplement_path(record(case, "HT-88"))
+    assert remapped != target
+    assert read_list(client, case.reader.auth, f"{remapped}/history") == [latest, before]
+    assert (
+        client.get(f"{remapped}/attachments/{attachment['id']}", headers=case.reader.auth).content
+        == content
+    )
+    checked(client.get(f"{remapped}/history", headers=case.scoped.auth), 404)
+
+
+def test_merged_allocation_supports_legacy_optional_fields(case: Case) -> None:  # noqa: F811
+    assert case.mapping_id is not None
+    mapping = read(case.client, case.admin, f"{MAPPINGS}/versions/{case.mapping_id}")
+    draft = mapping["draft"]
+    batch = land_sheet(
+        case.client,
+        case.admin,
+        "overview_legacy_work",
+        ["work_order_no", "product_code", "completed_quantity"],
+        [("WO-01", "P-01", 100)],
+    )
+    for binding in draft["bindings"]:
+        if binding["object"] == "work_orders":
+            binding["fields"].pop("production_mode")
+            binding["fields"].pop("completed_date")
+            binding["declared_path"] = "merged"
+            binding["source"] = {
+                "table_name": "raw_overview_legacy_work",
+                "sheet_name": "overview_legacy_work",
+                "batch_id": batch,
+            }
+        if binding["object"] == "production_allocations":
+            binding["fields"].pop("allocation_no")
+    for join in draft["joins"]:
+        if join["to_table"] == "raw_overview_work_orders":
+            join["to_table"] = "raw_overview_legacy_work"
+    preview = validate(case.client, case.admin, draft)
+    assert preview["valid"], preview["issues"]
+    current = activate(case.client, case.admin, draft)
+    overview = read(case.client, case.admin, OVERVIEW)
+    (work,) = overview["work_orders"]
+    assert work["unallocated_quantity"] == "10"
+    assert work["unallocated_label"] == "分配待定"
+    assert overview["mapping_version_id"] == current["id"]
+    assert overview["metric_dictionary"] == []
+
+
+def test_disabled_contract_paths_and_uncertain_receipts_stay_out_of_totals(case: Case) -> None:  # noqa: F811
+    client, admin = case.client, case.admin
+    draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping_id}")["draft"]
+    for binding in draft["bindings"]:
+        if binding["object"] in {"contracts", "sales_orders", "payments"}:
+            binding["source"] = {"table_name": binding["source"]["table_name"]}
+    activate(client, admin, draft)
+    hidden_dept = read(client, case.editor.auth, "/api/v1/auth/me")["dept_id"]
+    owner = (case.editor.id, hidden_dept)
+    land_sheet(
+        client,
+        admin,
+        "overview_contracts",
+        ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount"]
+        + list(TERMS.values())
+        + list(OWNERSHIP.values()),
+        [
+            ("HT-77", "C-01", "direct", case.day(-22), 800, None, None, None, None, None, *owner),
+            (
+                "HT-INACTIVE",
+                "C-01",
+                "direct",
+                case.day(-20),
+                800,
+                None,
+                None,
+                None,
+                None,
+                None,
+                *owner,
+            ),
+            (
+                "HT-BAD-AMOUNT",
+                "C-01",
+                "framework",
+                case.day(-20),
+                1000,
+                "余款",
+                case.day(-8),
+                case.day(-2),
+                "待确认",
+                None,
+                *owner,
+            ),
+            (
+                "HT-BAD-RECEIPT",
+                "C-01",
+                "framework",
+                case.day(-20),
+                1000,
+                "余款",
+                case.day(-8),
+                case.day(-2),
+                1000,
+                None,
+                *owner,
+            ),
+        ],
+    )
+    land_sheet(
+        client,
+        admin,
+        "overview_sales_orders",
+        [
+            "sales_order_no",
+            "contract_no",
+            "opportunity_no",
+            "product_code",
+            "order_quantity",
+            "order_amount",
+            "promised_date",
+        ]
+        + list(OWNERSHIP.values())
+        + list(LETTER.values()),
+        [
+            (
+                "ORDER-INACTIVE",
+                "HT-INACTIVE",
+                "CRM-01",
+                "P-01",
+                20,
+                200,
+                case.day(-1),
+                *owner,
+                None,
+                None,
+                None,
+            ),
+        ],
+    )
+    land_sheet(
+        client,
+        admin,
+        "overview_payments",
+        ["payment_no", "invoice_no", "contract_no", "payment_date", "payment_amount"],
+        [
+            ("PAY-OTHER", None, "HT-77", case.day(-5), 800),
+            ("PAY-NO-DATE", None, "HT-BAD-RECEIPT", None, 1000),
+        ],
+    )
+    scoped = read(client, case.scoped.auth, OVERVIEW)
+    (contract,) = [row for row in scoped["receivables"] if row["contract_no"] == "HT-77"]
+    assert contract["paid_amount"] is None and "amount_conflict" in contract["missing_items"]
+    data = read(client, case.admin, OVERVIEW)
+    assert all(row["sales_order_no"] != "ORDER-INACTIVE" for row in data["orders"])
+    receivables = {row["contract_no"]: row for row in data["receivables"]}
+    assert receivables["HT-BAD-AMOUNT"]["missing_items"] == ["amount_conflict"]
+    assert receivables["HT-BAD-RECEIPT"]["missing_items"] == ["payment_amount"]
+
+
+def test_commit_response_loss_preserves_the_committed_attachment(
+    case: Case,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commit = Session.commit
+
+    def lose_receipt(db: Session) -> None:
+        is_supplement = any(
+            isinstance(row, AuditLog) and row.action == "analytics.settlement.supplement"
+            for row in db.new
+        )
+        commit(db)
+        if is_supplement:
+            raise OperationalError(None, None, ConnectionError("测试提交回执丢失"))
+
+    monkeypatch.setattr(Session, "commit", lose_receipt)
+    target = supplement_path(record(case, "HT-77"))
+    content = b"%PDF-1.4\n% Test document\n%%EOF"
+    checked(
+        case.client.post(
+            target,
+            headers=case.editor.auth,
+            data={
+                "basis": json.dumps(
+                    {
+                        "base_version": 0,
+                        "due_date": case.day(-2),
+                        "explanation": "已核对余款截止日。",
+                    }
+                )
+            },
+            files=[("attachments", ("结算单.pdf", content, "application/pdf"))],
+        ),
+        204,
+    )
+    (saved,) = read_list(case.client, case.editor.auth, f"{target}/history")
+    (attachment,) = saved["attachments"]
+    downloaded = case.client.get(
+        f"{target}/attachments/{attachment['id']}", headers=case.editor.auth
+    )
+    checked(downloaded, 200)
+    assert downloaded.content == content
+
+
+@pytest.mark.parametrize("initial_rowid", [False, True])
+def test_attachment_history_survives_warehouse_schema_extension(
+    case: Case,  # noqa: F811
+    isolated_env: dict[str, str],
+    initial_rowid: bool,
+) -> None:
+    client, admin = case.client, case.admin
+    manager = DuckDBManager(isolated_env["DUCKDB_DATA_DIR"])
+    with manager.connect(case.editor.workspace, read_only=True) as warehouse:
+        cursor = warehouse.execute(
+            "SELECT * EXCLUDE (source_system, raw_doc_no, ingest_batch_id, ingested_at) "
+            "FROM main.raw_overview_contracts"
+        )
+        columns = [column[0] for column in cursor.description]
+        original = cursor.fetchall()
+    target_table = "overview_contract_identity"
+    land_sheet(
+        client,
+        admin,
+        target_table,
+        [*columns, "rowid"] if initial_rowid else columns,
+        [(*row, f"原表行-{index}") for index, row in enumerate(original)]
+        if initial_rowid
+        else original,
+    )
+    draft = read(client, admin, f"{MAPPINGS}/versions/{case.mapping_id}")["draft"]
+    for binding in draft["bindings"]:
+        if binding["object"] == "contracts":
+            binding["source"] = {"table_name": f"raw_{target_table}"}
+    for join in draft["joins"]:
+        if join["to_table"] == "raw_overview_contracts":
+            join["to_table"] = f"raw_{target_table}"
+    activate(client, admin, draft)
+    target = supplement_path(record(case, "HT-77"))
+    content = b"%PDF-1.4\n% Test document\n%%EOF"
+    checked(
+        client.post(
+            target,
+            headers=case.editor.auth,
+            data={
+                "basis": json.dumps(
+                    {
+                        "due_date": case.day(-2),
+                        "explanation": "已核对余款到期日。",
+                        "base_version": 0,
+                    }
+                )
+            },
+            files=[("attachments", ("结算单.pdf", content, "application/pdf"))],
+        ),
+        204,
+    )
+    (saved,) = read_list(client, case.editor.auth, f"{target}/history")
+    (attachment,) = saved["attachments"]
+    land_sheet(
+        client,
+        admin,
+        target_table,
+        [*columns, "rowid", "后续备注"],
+        [
+            tuple(
+                "HT-NEW-ROW" if name == "contract_no" else value
+                for name, value in zip(columns, original[0], strict=True)
+            )
+            + ("新批次行", "新增的一列只包含新批数据"),
+        ],
+    )
+    assert supplement_path(record(case, "HT-77")) == target
+    assert read_list(client, case.editor.auth, f"{target}/history") == [saved]
+    data = client.get(f"{target}/attachments/{attachment['id']}", headers=case.editor.auth)
+    checked(data, 200)
+    assert data.content == content
+
+
+def test_order_amount_can_come_from_a_separate_detail_table(case: Case) -> None:  # noqa: F811
+    quantities = land_sheet(
+        case.client,
+        case.admin,
+        "overview_order_quantities",
+        ["sales_order_no", "order_quantity"],
+        [("0007", 60), ("0012", 50)],
+    )
+    products = land_sheet(
+        case.client,
+        case.admin,
+        "overview_order_products",
+        ["sales_order_no", "product_code"],
+        [("0007", "P-01"), ("0012", "P-01")],
+    )
+    draft = read(case.client, case.admin, f"{MAPPINGS}/versions/{case.mapping_id}")["draft"]
+    for binding in draft["bindings"]:
+        if binding["object"] == "sales_orders":
+            binding["fields"].pop("product_code")
+            binding["fields"].pop("order_quantity")
+    for source, batch, field in (
+        ("overview_order_quantities", quantities, "order_quantity"),
+        ("overview_order_products", products, "product_code"),
+    ):
+        draft["bindings"].append(
+            {
+                "object": "sales_orders",
+                "kind": "detail",
+                "source": {"table_name": f"raw_{source}", "batch_id": batch, "sheet_name": source},
+                "fields": {"sales_order_no": "sales_order_no", field: field},
+            }
+        )
+        draft["joins"].append(
+            {
+                "from_table": f"raw_{source}",
+                "from_column": "sales_order_no",
+                "to_table": "raw_overview_sales_orders",
+                "to_column": "sales_order_no",
+            }
+        )
+    preview = validate(case.client, case.admin, draft)
+    assert preview["valid"], preview["issues"]
+    activate(case.client, case.admin, draft)
+    overview = read(case.client, case.scoped.auth, OVERVIEW)
+    (order,) = [row for row in overview["orders"] if row["sales_order_no"] == "0007"]
+    assert order["unshipped_quantity"] == "30"
+    assert set(order["labels"]) == {"已确认延期", "发收有差异"}

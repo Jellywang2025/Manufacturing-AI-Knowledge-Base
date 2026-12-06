@@ -17,6 +17,10 @@ from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
+from app.modules.analytics.router_overview import router as overview_router
+from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMISSIONS
+from app.modules.analytics.router_playbook import router as playbook_router
+from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
 from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
@@ -30,6 +34,11 @@ from app.modules.knowledge.recognition import OfflineOcr
 from app.modules.knowledge.recognition_queue import run_one
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.mcp_server.router import router as mcp_router
+from app.modules.mcp_server.router_fde import fde_protocol_router
+from app.modules.mcp_server.router_fde import router as fde_mcp_router
+from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
+from app.modules.mcp_server.transport import enterprise_router
 from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
 from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
@@ -59,6 +68,9 @@ def create_app(
         | KNOWLEDGE_PERMISSIONS
         | MAPPING_PERMISSIONS
         | RULING_PERMISSIONS
+        | ANALYTICS_PERMISSIONS
+        | PLAYBOOK_PERMISSIONS
+        | MCP_PERMISSIONS
     )
 
     def prepare_database() -> None:
@@ -128,8 +140,14 @@ def create_app(
     app.include_router(review_router, prefix="/api/v1")
     app.include_router(mapping_router, prefix="/api/v1")
     app.include_router(ruling_router, prefix="/api/v1")
+    app.include_router(overview_router, prefix="/api/v1")
+    app.include_router(playbook_router, prefix="/api/v1")
     for router in module_routers:
         app.include_router(router, prefix="/api/v1")
+    app.include_router(mcp_router, prefix="/api/v1")
+    app.include_router(fde_mcp_router, prefix="/api/v1")
+    app.include_router(enterprise_router())
+    app.include_router(fde_protocol_router())
 
     dist = settings.frontend_dist_dir.resolve()
     if (dist / "index.html").is_file():

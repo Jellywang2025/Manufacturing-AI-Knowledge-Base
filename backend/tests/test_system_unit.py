@@ -1,7 +1,11 @@
 import logging
+import sys
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
+from sqlalchemy import inspect, text
 from test_system_contract import (
     API,
     DEPARTMENTS,
@@ -22,8 +26,36 @@ from test_system_contract import (
     role_payload,
 )
 
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine, migrate
 from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import LocalFsStorageProvider
+
+
+def test_repeated_programmatic_migrations_keep_backend_import_path_stable(
+    isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    engine = make_engine(DatabaseSettings(database_url=SecretStr(isolated_env["DATABASE_URL"])))
+    revision = text("SELECT version_num FROM alembic_version")
+
+    def backend_entries() -> int:
+        return sum(Path(entry).absolute() == backend for entry in sys.path if entry)
+
+    try:
+        migrate(engine)
+        with engine.connect() as db:
+            initial_revision = db.execute(revision).scalar_one()
+        initial_count = backend_entries()
+
+        migrate(engine)
+        with engine.connect() as db:
+            assert db.execute(revision).scalar_one() == initial_revision
+            assert inspect(db).has_table("sys_workspace")
+        assert backend_entries() == initial_count
+    finally:
+        engine.dispose()
 
 
 def test_initial_credential_cannot_manage_workspaces_and_is_invalidated(

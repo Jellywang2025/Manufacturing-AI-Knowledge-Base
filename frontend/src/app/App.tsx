@@ -1,6 +1,12 @@
 import { useCallback, useMemo, useState } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Brand, Button, Feedback } from '../components/ui';
+import { configureOverview, readOverview } from '../features/analytics/api';
+import { OverviewPage } from '../features/analytics/overview/OverviewPage';
+import { playbookRead, receivablesRead } from '../features/analytics/playbook/api';
+import { PlaybookPage } from '../features/analytics/playbook/PlaybookPage';
+import { createReportDownload, reportRead } from '../features/analytics/reports/api';
+import { ReportsPage } from '../features/analytics/reports/ReportsPage';
 import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth/Login';
 import { createAttachmentTransfer } from '../features/fde-checklist/api';
 import { ArchivePage } from '../features/fde-checklist/ArchivePage';
@@ -11,6 +17,9 @@ import { KnowledgeChat } from '../features/knowledge/chat/KnowledgeChat';
 import { ContractLedger } from '../features/knowledge/contracts/ContractLedger';
 import { createLibraryTransfer } from '../features/knowledge/library/api';
 import { Library } from '../features/knowledge/library/Library';
+import { publishPermission } from '../features/mcp-services/api';
+import { FdeGovernance } from '../features/mcp-services/fde-governance/FdeGovernance';
+import { McpPublication } from '../features/mcp-services/readiness/McpPublication';
 import { MappingPage } from '../features/ontology/mapping/MappingPage';
 import { activatePermission, canReadMapping } from '../features/ontology/mapping/types';
 import { RulingPage } from '../features/ontology/rulings/RulingPage';
@@ -57,6 +66,8 @@ export function App() {
 }
 
 function Authenticated({ token, logout }: { token: string; logout: () => void }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [preferredWorkspace, setWorkspace] = useState<number | null>(null);
   const [createdWorkspaces, setCreatedWorkspaces] = useState<Workspace[]>([]);
   const [retry, setRetry] = useState(0);
@@ -65,13 +76,20 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const workspaceResource = useResource<Workspace[]>(api, profile.value ? '/workspaces' : null, retry);
   const workspaces = [...workspaceResource.value ?? [], ...createdWorkspaces.filter((item) =>
     !workspaceResource.value?.some((workspace) => workspace.id === item.id))];
-  const activeWorkspace = workspaces.find((workspace) => workspace.id === preferredWorkspace)
+  const reviewing = profile.value?.is_fde_admin && location.pathname === paths.fdeGovernance;
+  const linkedLibrary = profile.value?.is_fde_admin
+    && (location.pathname === paths.library || location.pathname.startsWith(`${paths.library}/`));
+  const workspaceFromLink = reviewing || linkedLibrary
+    ? new URLSearchParams(location.search).get('workspace') : null;
+  const activeWorkspace = workspaces.find((workspace) => String(workspace.id) === workspaceFromLink)
+    ?? workspaces.find((workspace) => workspace.id === preferredWorkspace)
     ?? workspaces.find((workspace) => workspace.id === profile.value?.workspace_id)
     ?? workspaces[0];
   const workspaceId = activeWorkspace?.id ?? null;
   const scopedApi = useMemo(() => createApi(token, workspaceId, logout), [token, workspaceId, logout]);
   const attachmentTransfer = useMemo(() => createAttachmentTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
   const libraryTransfer = useMemo(() => createLibraryTransfer(token, workspaceId, logout), [token, workspaceId, logout]);
+  const reportDownload = useMemo(() => createReportDownload(token, workspaceId, logout), [token, workspaceId, logout]);
 
   const error = profile.error ?? workspaceResource.error;
   if (error) return <main className="login-page"><div className="login-card">
@@ -84,8 +102,23 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
   const knowledgeContext = `${user.user_id}/${workspaceId}`;
   const target = user.is_fde_admin ? paths.organization : paths.overview;
   return <Routes>
-    <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={setWorkspace} onLogout={logout} />}>
+    <Route element={<Workbench profile={user} workspaces={workspaces} workspaceId={workspaceId} onWorkspace={(id) => {
+      if (reviewing && location.search) navigate(paths.fdeGovernance, { replace: true });
+      if (linkedLibrary && workspaceFromLink !== null) navigate(paths.library, { replace: true });
+      setWorkspace(id);
+    }} onLogout={logout} />}>
       <Route index element={<Navigate to={target} replace />} />
+      <Route path={paths.overview} element={<OverviewPage key={knowledgeContext} api={scopedApi} token={token}
+        workspaceId={workspaceId} logout={logout} canRead={user.is_fde_admin || user.permissions?.includes(readOverview) === true}
+        canConfigure={user.is_fde_admin || user.permissions?.includes(configureOverview) === true} />} />
+      <Route path={paths.playbook} element={<PlaybookPage key={knowledgeContext} api={scopedApi}
+        transfer={libraryTransfer} available={workspaceId !== null}
+        canRead={user.is_fde_admin || user.permissions?.includes(playbookRead) === true}
+        canReadReceivables={user.is_fde_admin || user.permissions?.includes(receivablesRead) === true}
+        canSave={user.is_fde_admin || user.permissions?.includes(reportRead) === true} />} />
+      <Route path={paths.reports} element={<ReportsPage key={knowledgeContext} api={scopedApi}
+        transfer={libraryTransfer} download={reportDownload} available={workspaceId !== null}
+        canRead={user.is_fde_admin || user.permissions?.includes(reportRead) === true} />} />
       <Route path={paths.organization} element={<Organization api={scopedApi} profile={user} workspace={activeWorkspace}
         workspaces={workspaces} onWorkspaceCreated={(workspace) => {
           setCreatedWorkspaces((current) => [...current, workspace]);
@@ -97,6 +130,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
         ? <ChecklistPage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
       <Route path={paths.fdeArchive} element={user.is_fde_admin
         ? <ArchivePage key={workspaceId} api={scopedApi} transfer={attachmentTransfer} workspace={activeWorkspace} /> : <Navigate to={target} replace />} />
+      <Route path={paths.fdeGovernance} element={user.is_fde_admin
+        ? <FdeGovernance key={workspaceId} api={scopedApi} workspace={activeWorkspace}
+          wrongWorkspace={workspaceFromLink !== null && workspaceFromLink !== String(workspaceId)} />
+        : <Navigate to={target} replace />} />
       <Route path={paths.sources} element={<ExtractAndLoad key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={paths.dataQuality} element={<QualityAndGap key={workspaceId} api={scopedApi} profile={user} workspace={activeWorkspace} token={token} logout={logout} />} />
       <Route path={`${paths.library}/:documentId?`} element={<Library key={workspaceId}
@@ -114,6 +151,10 @@ function Authenticated({ token, logout }: { token: string; logout: () => void })
       <Route path={paths.dataMetrics} element={canReadRulings(user)
         ? <RulingPage key={workspaceId} api={scopedApi} profile={user} hasWorkspace={workspaceId !== null} />
         : <Navigate to={target} replace />} />
+      <Route path={paths.mcpServices} element={<McpPublication key={workspaceId} api={scopedApi}
+        hasWorkspace={workspaceId !== null} canPublish={user.is_fde_admin || user.permissions?.includes(publishPermission) === true}
+        canAudit={user.is_fde_admin || user.permissions?.includes('system:audit:read') === true}
+        canManageTokens={user.is_fde_admin} />} />
       {visibleNavigation(user.is_fde_admin).flatMap((group) => group.links.filter((link) => link.empty).map((link) =>
         <Route key={link.to} path={link.to} element={<div className="page-stack">
           <div className="page-heading"><h1>{link.label}</h1></div>

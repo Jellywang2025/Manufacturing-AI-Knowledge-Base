@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select
@@ -17,6 +17,7 @@ from app.core.policy import (
 from app.core.security import SessionTokens, verify_password
 from app.infra.db import Database
 from app.infra.model_gateway import ModelGateway
+from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.system import service
 from app.modules.system.models import (
     AuditLog,
@@ -280,15 +281,23 @@ def list_audit_logs(
     context: Annotated[PermissionContext, Depends(require_web_permission("system:audit:read"))],
     db: Database,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    category: Literal["enterprise_mcp_calls"] | None = None,
 ) -> list[AuditView]:
-    rows = db.scalars(
-        select(AuditLog)
-        .where(AuditLog.workspace_id == context.selected_workspace())
-        .order_by(AuditLog.id.desc())
-        .limit(limit)
-    ).all()
+    query = select(AuditLog).where(AuditLog.workspace_id == context.selected_workspace())
+    if category == "enterprise_mcp_calls":
+        query = query.where(AuditLog.action.in_(TOOL_AUDIT_ACTIONS))
+    if not context.is_fde_admin:
+        query = query.where(
+            ~AuditLog.action.startswith("mcp.fde."), ~AuditLog.action.startswith("fde.")
+        )
+    rows = db.scalars(query.order_by(AuditLog.id.desc()).limit(limit)).all()
     return [
-        AuditView.model_validate(row).model_copy(update={"created_at": as_utc(row.created_at)})
+        AuditView.model_validate(row).model_copy(
+            update={
+                "created_at": as_utc(row.created_at),
+                "mcp_token_id": row.fde_mcp_token_id or row.mcp_token_id,
+            }
+        )
         for row in rows
     ]
 
