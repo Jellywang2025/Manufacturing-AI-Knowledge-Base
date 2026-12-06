@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.policy import DataScope, PermissionContext
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.modules.analytics.overview_service import build_overview
+from app.modules.analytics.overview_service import build_overview, business_event_date
 from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
@@ -112,7 +112,7 @@ def framework_metric(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     traces = import_module("app.modules.analytics.playbook_traces")
     calculation = import_module("app.modules.analytics.playbook_framework")
-    warehouse = traces.FulfillmentWarehouse(facts.warehouse, facts.context, facts.mapping)
+    warehouse = traces.FulfillmentWarehouse(facts.warehouse, facts.context, facts.mapping, today)
     with localcontext(prec=90):
         execution, evidence = calculation.framework_execution(
             warehouse,
@@ -204,6 +204,7 @@ def analysis_records(documents: dict[int, Any]) -> dict[int, str | None]:
 def recheck_analysis_evidence(
     db: Session,
     facts: AnalyticsWarehouse,
+    business_day: date,
     result: dict[str, Any],
     records: dict[int, str | None],
 ) -> None:
@@ -221,17 +222,26 @@ def recheck_analysis_evidence(
     if not returned:
         return
     numbers = {row["contract_no"] for row in returned}
+    scene = result["scene"]
+    traces = import_module("app.modules.analytics.playbook_traces")
+    warehouse_type = (
+        traces.ReceivablesWarehouse if scene == "receivables" else traces.FulfillmentWarehouse
+    )
+    warehouse = warehouse_type(facts.warehouse, facts.context, facts.mapping, business_day)
     allowed_records = None
-    if result["scene"] == "receivables":
-        allowed_records = {row.id for number in numbers for row in facts.contracts(db, number)}
+    if scene == "receivables":
+        allowed_records = {
+            row.id for row in warehouse.contracts(db) if business_event_date(row.values.get("signed_date"))
+        }
     evidence = import_module("app.modules.analytics.playbook_evidence")
-    current, _ = evidence.linked_evidence(
+    current, _, fulfillment_records = evidence.linked_evidence(
         db,
         facts.context,
-        facts,
+        warehouse,
         numbers,
-        result["scene"],
+        scene,
         allowed_records,
+        business_day,
     )
     service = import_module("app.modules.analytics.playbook_service")
     # 沿用分析域的当前正式关联、可见权限和原文框，确认同一证据仍对应该合同。
@@ -242,7 +252,10 @@ def recheck_analysis_evidence(
         current_row = confirmed.get(row["evidence_id"])
         if current_row is None or current_row.model_dump(mode="json") != row:
             raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
-        if current_row.contract_record_id != records.get(row["evidence_id"]):
+        original_record = records.get(row["evidence_id"])
+        if current_row.contract_record_id != original_record or (
+            scene == "fulfillment" and fulfillment_records.get(row["contract_no"]) != original_record
+        ):
             raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
 
 
