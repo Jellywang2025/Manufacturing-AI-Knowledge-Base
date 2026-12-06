@@ -281,7 +281,8 @@ def land_batch(
                 db.flush()
                 raw.commit()
                 raw_committed = True
-                db.commit()
+            # 发布拿到工作空间锁时，完成批次的 DuckDB 写连接须已关闭。
+            db.commit()
         except Exception:  # noqa: BLE001  落仓跨三种存储，任何故障都应补偿并返回脱敏错误。
             db.rollback()
             # 只有元数据确实未完成时才补偿，避免丢失已确认提交的批次。
