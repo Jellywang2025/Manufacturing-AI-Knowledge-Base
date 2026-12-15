@@ -1,6 +1,8 @@
 # 项目文档
 
 - [领域术语表](../GLOSSARY.md)统一本项目的业务与治理语言。
+- [V2 完整产品需求文档（三中心 + 开放式 HITL）](PRD-v2.md)按 `awesome-copilot@prd` 五章标准定义 V2 三中心融合、`[ENHANCE FR-01~12]` + `[NEW FR-13~18]` 验收标准、4 套 AI 评测门槛、风险缓解与 `Spec-04~07` 路线图。
+- [V2 全量决议 × Spec 追踪勾销总账](review/02-v2-traceability-ledger.md)将 7 桌 33 项决议、专家会诊 8 项合约与 `PRD-v2` 18 项模块 100% 绑定至 `Spec-04 ~ 07`（0 悬空）。
 - [V1 现状沉淀 PRD](PRD.md)基于 `Spec-01~03` 与真实代码反向核查形成的事实基线需求文档（`FR-01` ~ `FR-12`）。
 - [V1 复盘与演进总控地图](review/00-review-index.md)记录 2026-12-15 全部 7 张专题桌已锁定决议及 [V1 事实账本](review/01-v1-fact-audit.md)。
 - [强制开源组件锁定清单（Tech Lock）](tech-lock.md)锁定禁止手搓的开源白名单、轻量化负面清单与严禁外包的自研护城河。

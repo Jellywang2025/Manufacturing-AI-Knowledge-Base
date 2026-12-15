@@ -27,6 +27,7 @@
 | 文档 | 专题桌定位 | 来源 | 核心议题（只聊什么） | 严禁混入什么 | 决策卡数 | 当前状态 |
 | :--- | :--- | :---: | :--- | :--- | :---: | :---: |
 | [01-v1-fact-audit.md](01-v1-fact-audit.md) | **V1 事实账本（只读依据）** | 源码核查 | 历史文档漂移、3 版 Spec & `FR-01~12` 实核状态、种子与夹具全量盘点 | 不做主观架构发散 | 0（纯事实） | 已核实 |
+| [02-v2-traceability-ledger.md](02-v2-traceability-ledger.md) | **V2 全量决议 × Spec 勾销总账** | 防丢项卡扣 | 7 桌 33 项决议 + 2 场专家会诊 8 项 + `PRD-v2` 18 项需求 100% 映射 `Spec-04 ~ 07` | 每期归档强制勾销 | 59 项追踪 | ✅ 0 悬空 |
 | [table-01-product-and-hitl.md](table-01-product-and-hitl.md) | **桌 1 · 产品价值与业务闭环** | 老板原提 | 有效量化、降低信息差、从 Pull 到 HITL 事件驱动、STOP 闸门、ABC 组织验收指标、商业形态取舍 | 禁谈表名、框架、API | 5 项 (`D1.1~1.5`) | ✅ 已锁定 |
 | [table-02-architecture-and-ontology.md](table-02-architecture-and-ontology.md) | **桌 2 · 本体内核与系统分层** | 老板原提 | 按 Palantir 九检四原则解耦 `ontology_core`（32 文件改造）、独立 Harness 层、轻量事件总线、消循环依赖 | 禁谈具体第三方开源库 | 5 项 (`D2.1~2.5`) | ✅ 已锁定 |
 | [table-03-tech-stack-and-oss.md](table-03-tech-stack-and-oss.md) | **桌 3 · 去手搓与开源生态锁定** | 老板原提 | 纠偏“已装未用”、开源替换 vs 自研护城河清单、改造成本评估、强制 `Tech Lock` 白名单 | 禁谈具体业务流程细节 | 5 项 (`D3.1~3.5`) | ✅ 已锁定 |
