@@ -92,7 +92,7 @@
 
 为避免一口吃成胖子，V1 拆分为 3 份有序递进的 Spec（每份对应独立集成分支与单一集成 PR）：
 
-1. **[Spec-01：共性底座骨架 + FDE 里程碑核对表 + OTC 落仓与体检](../spec/planned/01-core-fde-checklist-and-otc-ingestion.md)**
+1. **[Spec-01：共性底座骨架 + FDE 里程碑核对表 + OTC 落仓与体检](../spec/archived/01-core-fde-checklist-and-otc-ingestion.md)**
    - 多工作空间隔离、基础 RBAC 角色权限（超管/FDE 视角 vs 企业角色视角）、FDE 入企里程碑核对表（模板克隆、CRUD、指引、备注与过程附件隔离留痕）、OTC 最小取数清单、Excel/CSV/关系库只读落仓原始层、自动数据体检与白话核对单、Data Gap 登记与补录模板导出。
 2. **[Spec-02：可视化本体映射 + 口径裁决 + 文档知识空间与原文挂接](../spec/archived/02-ontology-mapping-ruling-and-document-acl.md)**
    - OTC 业务对象与物理表/Excel 可视化映射（主从表与多对多分配桥梁，实时同步版本化 YAML）、轻量口径裁决卡、企业文档知识空间完整权限与状态规则落地、文档挂接到业务对象与原文定位核对。

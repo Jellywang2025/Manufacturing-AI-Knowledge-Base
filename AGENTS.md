@@ -11,8 +11,19 @@
 
 相关入口：
 
-- [协作约定](spec/governance/working-agreement.md)定义 8 阶段交接、混合红灯节奏与交付门禁。
+- [协作约定](spec/governance/working-agreement.md)定义 8 阶段交接、混合红灯节奏、交付门禁与 6 条仓库级新协作铁律。
+- [开源组件锁定清单](docs/tech-lock.md)定义强制复用白名单（违规手搓一票否决）、轻量化负面清单与严禁外包的自研护城河。
+- [V1 复盘与演进总控地图](docs/review/00-review-index.md)沉淀 7 张专题桌已锁定决议，对应 [ADR-0006](docs/adr/0006-ontology-core-harness-and-event-driven-hitl.md) 与 [ADR-0007](docs/adr/0007-four-container-worker-tech-lock-and-eval-governance.md)。
 - [Orca 编排规范](docs/agents/orchestration.md)定义 7 类会话路由、双选择题派发规范、权威上下文、审批红线与失败四分类。
 - [工单约定](docs/agents/issue-tracker.md)和[分诊标签](docs/agents/triage-labels.md)定义状态与交付入口。
 - [技能索引](.agents/skills/README.md)指向父编排入口 `implement-spec` 与子会话入口 `implement`（须显式读取本检出的文件）。
 - [测试约定](tests/README.md)和[OCR 审查](docs/agents/open-code-review.md)提供验证与零 DeepSeek 代码审查入口。
+
+## 强制研发交付铁律（自 `Spec-04` 起全域生效）
+
+1. **专题分桌解耦先行**：业务功能（What/Why）→ 架构边界（分层/本体/Harness）→ 技术选型（Tech Lock）依次冻结，单份规格或讨论不混谈跨层细节。
+2. **强制 `Tech Lock` 一票否决**：所有编码子会话须严格遵循[开源组件锁定清单](docs/tech-lock.md)，跳过白名单私自手搓薄轮子在 OCR 审查与 `ultra` 独立验收阶段直接打回。
+3. **「机制 + 双异构实例」反硬编码**：凡声称可复用的引擎机制（本体对象/接口、多指标裁决、HITL 提案卡、数据体检等），验收必须同时跑通至少 2 个不同结构的实例。
+4. **全局基础生命周期、全站历史可查与列表 DoD**：凡实体管理页默认必含完整 CRUD + 停用/逻辑删除 + 搜索筛选分页 + 权限回收验证；凡产生版本、批次、体检、审批草案、人工补录/校准或审计记录的模块，默认必含完整历史列表、时间/状态筛选分页与详情/Diff 表单；严禁模块间循环依赖与跨层直接调用 HTTP 路由函数。
+5. **黄金沙箱同步验收**：每次 Spec 交付须同步维护一键实景演示工作空间与跨页业务导流，验收须覆盖真实沙箱端到端业务旅程，而非仅靠临时内存无头单测。
+6. **先还底座债、再叠新业务 + AI 评测门禁**：优先完成底座解耦与生态替换再叠加大型新业务；凡换模型、改 Prompt、改检索或上新分析场景，须跑通 Golden Eval 回归回放集并留档对比。
