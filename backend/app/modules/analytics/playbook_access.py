@@ -1,8 +1,14 @@
 from fastapi import HTTPException
 from pydantic import BaseModel
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, _build_context, require_current_web_session
+from app.core.policy import (
+    PermissionContext,
+    _build_context,
+    active_user,
+    require_current_web_session,
+)
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.system.models import DataScope, McpToken, User
 
@@ -28,16 +34,22 @@ class ScopeEnvelope(BaseModel):
         )
 
 
-def verify_scope(db: Session, context: PermissionContext) -> PermissionContext:
+def verify_scope(
+    db: Session, context: PermissionContext, *, recipient_ids: set[int] | None = None
+) -> PermissionContext:
     """使用统一鉴权重新核对范围。岗位配置行锁持续至业务事务结束。"""
     workspace = context.selected_workspace()
     actor = context.user_id
-    lock_readers(db, workspace, {actor} if actor is not None else set())
+    parties = select(User.id).where(
+        or_(User.id == actor, (User.workspace_id == workspace) & User.id.in_(recipient_ids or ()))
+    )
+    lock_readers(db, workspace, parties)
     db.expire_all()
     user = db.get(User, actor) if actor is not None else None
     require_current_web_session(context, user)
     if actor is not None and (
         user is None
+        or not active_user(db, user)
         or user.must_change_password
         or (not user.is_fde_admin and user.workspace_id != workspace)
         or (context.credential_type == "mcp" and user.is_fde_admin)
@@ -51,7 +63,7 @@ def verify_scope(db: Session, context: PermissionContext) -> PermissionContext:
         binding = McpToken(bound_role_id=context.role_ids[0] if user is None else None)
     elif user is None:
         raise HTTPException(403, "请使用工作台账号")
-    latest = _build_context(db, workspace, user, binding)
+    latest = _build_context(db, workspace, user, binding, web_auth_version=context.web_auth_version)
     if context.is_fde_admin != latest.is_fde_admin or not ScopeEnvelope.from_context(latest).covers(
         ScopeEnvelope.from_context(context)
     ):

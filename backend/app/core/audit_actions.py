@@ -123,6 +123,7 @@ _MCP_OPERATIONS = {
 }
 _OUTCOMES = {
     "started": "开始",
+    "partial": "部分成功",
     "allowed": "通过",
     "denied": "拒绝",
     "cancelled": "取消",

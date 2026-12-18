@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator, Iterator
+from functools import partial
 from typing import Annotated
 from urllib.parse import quote
 
@@ -8,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.core.policy import PermissionContext, require_fde_admin
+from app.core.policy import PermissionContext, require_fde_admin, require_fresh_web_authority
 from app.infra.db import Database
 from app.modules.fde_checklist.schemas import (
     ArchiveView,
@@ -37,7 +38,11 @@ Admin = Annotated[PermissionContext, Depends(require_fde_admin)]
 
 def workspace_checklist(context: Admin, request: Request, db: Database) -> WorkspaceChecklist:
     return WorkspaceChecklist(
-        db, context.selected_workspace(), context.user_id, request.app.state.storage_provider
+        db,
+        context.selected_workspace(),
+        context.user_id,
+        request.app.state.storage_provider,
+        authorize_write=partial(require_fresh_web_authority, db, context),
     )
 
 

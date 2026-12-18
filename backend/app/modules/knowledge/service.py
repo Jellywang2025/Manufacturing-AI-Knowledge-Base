@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, active_user_condition, require_fresh_web_authority
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge.models import (
     Access,
@@ -117,6 +117,9 @@ def save_space(
     db: Session, context: PermissionContext, form: SpaceInput, space: Space | None = None
 ) -> Space:
     workspace_id = context.selected_workspace()
+    require_fresh_web_authority(db, context, MANAGE)
+    if space is not None:
+        space_for(db, context, space.id, operation=MANAGE)
     members = set(form.member_ids)
     if not context.is_fde_admin:
         members.add(actor_id(context))
@@ -414,10 +417,16 @@ def read_eligible_user_ids(
             select(UserRole.user_id)
             .join(Role, Role.id == UserRole.role_id)
             .join(RolePermission, RolePermission.role_id == Role.id)
+            .join(User, User.id == UserRole.user_id)
             .where(
                 UserRole.user_id.in_(candidates),
                 Role.workspace_id == workspace_id,
+                Role.is_active,
+                Role.deleted_at.is_(None),
                 RolePermission.permission_code == READ,
+                User.workspace_id == workspace_id,
+                ~User.is_fde_admin,
+                active_user_condition(),
             )
         )
     )
@@ -497,6 +506,8 @@ def department_grant_logs(
 def update_acl(
     db: Session, context: PermissionContext, document: Document, form: AccessInput
 ) -> None:
+    require_fresh_web_authority(db, context, MANAGE)
+    editable_document(db, context, document.id)
     verify_targets(db, context, form)
     old = read_acl(db, document)
     if form.revision is not None and form.revision != old.revision:

@@ -118,12 +118,18 @@ class WorkspaceChecklist:
         storage: StorageProvider,
         *,
         commit_on_save: bool = True,
+        authorize_write: Callable[[], object] | None = None,
     ):
         self.db = db
         self.workspace_id = workspace_id
         self.actor_id = actor_id
         self.storage = storage
         self.commit_on_save = commit_on_save
+        self.authorize_write = authorize_write
+
+    def _check_actor(self) -> None:
+        if self.authorize_write is not None:
+            self.authorize_write()
 
     def _find[T: (ChecklistItem, ArchiveNote, ArchiveAttachment)](
         self, model: type[T], resource_id: int, *, lock: bool = False
@@ -170,6 +176,7 @@ class WorkspaceChecklist:
         before: Mapping[str, JsonValue] | None = None,
         after: Mapping[str, JsonValue] | None = None,
     ) -> None:
+        self._check_actor()
         self._record(action, resource_id, before=before, after=after)
         if self.commit_on_save:
             self.db.commit()
@@ -278,16 +285,22 @@ class WorkspaceChecklist:
         attachments = self._attachment_rows(item_id)
         if attachments and not allow_attachments:
             raise HTTPException(409, "此核对项含过程附件，请在网页核对并删除")
-        if attachments and not item.deletion_pending:
-            # 保存清理状态后再操作对象存储，部分失败时可安全重试。
-            before = item_audit(item)
-            item.deletion_pending = True
-            self._record("item.delete_pending", item.id, before=before, after=item_audit(item))
-            self.db.commit()
+        if attachments:
+            object_ids = [attachment.object_id for attachment, _, _ in attachments]
+            self._check_actor()
+            if not item.deletion_pending:
+                # 保存清理状态后释放行锁，存储失败时保留可重试记录。
+                before = item_audit(item)
+                item.deletion_pending = True
+                self._record("item.delete_pending", item.id, before=before, after=item_audit(item))
+                self.db.commit()
+            else:
+                self.db.rollback()
+            for object_id in object_ids:
+                self._delete_object(object_id)
             item = self._find(ChecklistItem, item_id, lock=True)
             attachments = self._attachment_rows(item_id)
         for attachment, _, _ in attachments:
-            self._delete_object(attachment)
             self._record("attachment.delete", attachment.id, before=attachment_audit(attachment))
         for note in self.db.scalars(
             select(ArchiveNote).where(
@@ -419,30 +432,33 @@ class WorkspaceChecklist:
         return ArchiveView(notes=self.notes(), attachments=self.attachments())
 
     def upload(self, item_id: int, filename: str, content_type: str, data: bytes) -> AttachmentView:
-        item = self.writable_item(item_id)
+        self.writable_item(item_id)
+        self._check_actor()
         object_id = uuid4().hex
-        attachment = ArchiveAttachment(
-            workspace_id=self.workspace_id,
-            item_id=item_id,
-            filename=filename,
-            content_type=content_type,
-            size_bytes=len(data),
-            object_id=object_id,
-            created_by=self.actor_id,
-        )
-        self.db.add(attachment)
-        self.db.flush()
+        self.db.rollback()
         try:
             self._storage_call(
                 lambda: self.storage.put(
                     ARCHIVE_NAMESPACE, self.workspace_id, object_id, data, content_type=content_type
                 )
             )
+            item = self.writable_item(item_id)
+            attachment = ArchiveAttachment(
+                workspace_id=self.workspace_id,
+                item_id=item_id,
+                filename=filename,
+                content_type=content_type,
+                size_bytes=len(data),
+                object_id=object_id,
+                created_by=self.actor_id,
+            )
+            self.db.add(attachment)
+            self.db.flush()
             self._save("attachment.upload", attachment.id, after=attachment_audit(attachment))
         except (HTTPException, SQLAlchemyError):
             self.db.rollback()
             try:
-                self._delete_object(attachment)
+                self._delete_object(object_id)
             except HTTPException:
                 logger.warning(
                     "未提交的 FDE 附件未能完成清理",
@@ -466,13 +482,22 @@ class WorkspaceChecklist:
 
     def download(self, attachment_id: int) -> tuple[ArchiveAttachment, bytes]:
         attachment = self.locked_attachment(attachment_id)
-        data = self.attachment_data(attachment)
+        object_id = attachment.object_id
+        self._check_actor()
+        self.db.rollback()
+        data = self._storage_call(
+            lambda: self.storage.get(ARCHIVE_NAMESPACE, self.workspace_id, object_id)
+        )
+        attachment = self.locked_attachment(attachment_id)
         self._save("attachment.download", attachment_id)
         return attachment, data
 
     def delete_attachment(self, attachment_id: int) -> None:
         item = self.writable_item(self._find(ArchiveAttachment, attachment_id).item_id)
+        item_id = item.id
         attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
+        object_id = attachment.object_id
+        self._check_actor()
         if not attachment.deletion_pending:
             before = attachment_audit(attachment)
             attachment.deletion_pending = True
@@ -483,16 +508,18 @@ class WorkspaceChecklist:
                 after=attachment_audit(attachment),
             )
             self.db.commit()
-            self.writable_item(item.id)
-            attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
-        self._delete_object(attachment)
+        else:
+            self.db.rollback()
+        self._delete_object(object_id)
+        self.writable_item(item_id)
+        attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
         before = attachment_audit(attachment)
         self.db.delete(attachment)
         self._save("attachment.delete", attachment_id, before=before)
 
-    def _delete_object(self, attachment: ArchiveAttachment) -> None:
+    def _delete_object(self, object_id: str) -> None:
         self._storage_call(
-            lambda: self.storage.delete(ARCHIVE_NAMESPACE, self.workspace_id, attachment.object_id)
+            lambda: self.storage.delete(ARCHIVE_NAMESPACE, self.workspace_id, object_id)
         )
 
     @staticmethod

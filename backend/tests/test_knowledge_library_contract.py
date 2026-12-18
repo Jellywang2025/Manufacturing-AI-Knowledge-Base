@@ -518,6 +518,9 @@ def test_ac03_database_read_condition_filters_before_rank_limit(library: Library
         allowed_dept_ids=frozenset(),
         include_self=True,
         credential_type="web",
+        web_auth_version=client.app.state.session_tokens.verify(
+            users.parent.auth["Authorization"].removeprefix("Bearer ")
+        )[1],
     )
     contenders = (
         values(column("document_id", Integer), column("score", Integer))

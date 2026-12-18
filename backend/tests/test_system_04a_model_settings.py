@@ -2,9 +2,10 @@
 
 import json
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from knowledge_qa_support import ask, recognized, upload_original
@@ -18,6 +19,7 @@ from test_knowledge_library_contract import (
     user_access,
 )
 
+from app.modules.knowledge import preview
 from tests.test_analytics_overview_contract import account
 from tests.test_system_contract import (
     API,
@@ -214,3 +216,72 @@ def test_ac01_candidate_test_and_per_workspace_model_consumption(
             audit = client.get(AUDIT_LOGS, headers=auth)
             assert all(key not in audit.text for key in synthetic_keys)
             assert_status(client.get(f"{API}/auth/me", headers=reader.auth), 200)
+
+
+def test_ac01_visual_config_changed_during_render_prevents_outbound_request(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    loopback_model: tuple[str, list[tuple[str, str, str]]],
+) -> None:
+    base, traffic = loopback_model
+    monkeypatch.setenv("LLM_MOCK_MODE", "false")
+    monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"{base}/fixture/v1")
+    with open_client() as client:
+        login = admin_token(client, isolated_env)
+        workspace = create_workspace(client, login, "visual-revision", "视觉配置更新")["id"]
+        admin = headers(login, workspace)
+        actor = Member(
+            client.get(f"{API}/auth/me", headers=admin).json()["user_id"], "治理操作者", admin
+        )
+        space = create_space(client, admin, "渲染后重检", [])
+        document = upload_original(
+            client,
+            admin,
+            space,
+            "授权验证.pdf",
+            ORIGINAL,
+            scope_type="USER",
+            user_grants=[user_access(actor)],
+        )
+
+        def vision(name: str) -> None:
+            assert_status(
+                client.put(
+                    MODEL_SETTINGS,
+                    headers=admin,
+                    params={"kind": "vision"},
+                    json={
+                        "base_url": f"{base}/{name}/vision/v1",
+                        "model_name": name,
+                        "api_key": token_urlsafe(23),
+                    },
+                ),
+                204,
+            )
+
+        vision("old")
+        rendered, proceed = Event(), Event()
+        render = preview.render_page
+
+        def stop_before_outbound(*args, **kwargs):
+            raster = render(*args, **kwargs)
+            rendered.set()
+            assert proceed.wait(8)
+            return raster
+
+        monkeypatch.setattr(preview, "render_page", stop_before_outbound)
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            result = requests.submit(
+                client.post,
+                document_url(document, "recognition/visual-review"),
+                headers=admin,
+                json={"page_no": 1, "engine": "LOCAL"},
+            )
+            try:
+                assert rendered.wait(6)
+                vision("new")
+            finally:
+                proceed.set()
+            assert_status(result.result(timeout=6), 409)
+        assert not any("/vision/" in path for path, _, _ in traffic)

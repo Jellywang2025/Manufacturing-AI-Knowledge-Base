@@ -10,6 +10,8 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
+    _build_context,
+    active_user,
     bearer,
     get_permission_context,
     get_web_context,
@@ -81,20 +83,42 @@ def visual_source(
     return context, document, watermark, config
 
 
-def visual_hints(
+def current_visual_source(
+    db: Session,
     request: Request,
-    context: PermissionContext,
-    document: Document,
-    watermark: tuple[int, str | None] | None,
-    provider: OfflineOcr | OcrProvider,
-    page_no: int,
+    credentials: HTTPAuthorizationCredentials | None,
+    document_id: int,
+    form: VisualInput,
+    render_locally: bool,
+    original_context: PermissionContext,
+) -> tuple[PermissionContext, Document, tuple[int, str | None] | None, ModelConfig | None]:
+    try:
+        return visual_source(db, request, credentials, document_id, form, render_locally)
+    except HTTPException as error:
+        if (
+            error.status_code != 401
+            or original_context.is_fde_admin
+            or original_context.user_id is None
+        ):
+            raise
+        # 进入复核后岗位权限被收回，沿用资料不可访问的响应。已作废会话始终拒绝。
+        user = db.get(User, original_context.user_id, populate_existing=True)
+        if user is not None and active_user(db, user) and not user.must_change_password:
+            workspace = original_context.selected_workspace()
+            if user.workspace_id == workspace:
+                latest = _build_context(
+                    db, workspace, user, None, web_auth_version=user.auth_version
+                )
+                if not (latest.allows(READ) and latest.allows(MANAGE)):
+                    raise service.unavailable() from None
+        raise
+
+
+def visual_hints(
+    gateway: ModelGateway,
+    raster: bytes,
     config: ModelConfig | None,
 ) -> list[dict[str, Any]]:
-    data = original(request, context, document)
-    if not isinstance(provider, OfflineOcr):
-        return provider.recognize_page(data, page_no, engine="LOCAL_VISION")
-    gateway: ModelGateway = request.app.state.model_gateway
-    raster, _, _ = preview.render_page(data, document.media_type, page_no, watermark, max_edge=1152)
     try:
         return (
             gateway.local_visual_hints(raster)
@@ -153,18 +177,56 @@ async def visual_review(
             isinstance(provider, OfflineOcr),
         )
 
-    # 原件读取、渲染与模型等待期间均不持有数据库会话。
+    async def check_current_source() -> None:
+        async with db_session(request) as db:
+            _, current, current_watermark, current_config = await run_in_threadpool(
+                current_visual_source,
+                db,
+                request,
+                credentials,
+                document_id,
+                form,
+                isinstance(provider, OfflineOcr),
+                context,
+            )
+            if (
+                current.object_key != document.object_key
+                or current.media_type != document.media_type
+                or current.allow_download != document.allow_download
+                or current_watermark != watermark
+                or current_config != config
+            ):
+                raise HTTPException(
+                    409, "资料授权或视觉配置已更新，请重试", headers=service.NO_STORE
+                )
+
+    # 原件读取、渲染与网络调用期间均不持有数据库会话。
     failure = None
     try:
-        suggestions = await to_thread(
-            visual_hints, request, context, document, watermark, provider, form.page_no, config
-        )
+        data = await to_thread(original, request, context, document)
+        if isinstance(provider, OfflineOcr):
+            raster, _, _ = await to_thread(
+                preview.render_page,
+                data,
+                document.media_type,
+                form.page_no,
+                watermark,
+                max_edge=1152,
+            )
+            await check_current_source()
+            suggestions = await to_thread(
+                visual_hints, request.app.state.model_gateway, raster, config
+            )
+        else:
+            await check_current_source()
+            suggestions = await to_thread(
+                provider.recognize_page, data, form.page_no, engine="LOCAL_VISION"
+            )
     except HTTPException as error:
         suggestions = []
         failure = error
     # 已撤权的会话不应收到本次视觉调用的结果或错误。
-    async with db_session(request) as db:
-        await run_in_threadpool(visual_document, db, request, credentials, document_id)
+    await check_current_source()
     if failure is not None:
         raise failure
     return {"page_no": form.page_no, "suggestions": suggestions}

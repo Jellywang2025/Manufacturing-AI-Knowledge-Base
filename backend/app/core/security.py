@@ -170,7 +170,8 @@ class LoginGuard:
                 self._buckets = {
                     key: value
                     for key, value in self._buckets.items()
-                    if value.in_flight or now - max(value.last_seen, value.locked_until) <= 900
+                    if value.in_flight
+                    or now - max(value.last_seen, value.locked_until) <= max(self.window, 900)
                 }
                 self._sweep_after = now + min(self.window, 30)
             retry = 0

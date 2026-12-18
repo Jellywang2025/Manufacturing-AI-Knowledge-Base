@@ -4,8 +4,9 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import String, and_, cast, literal, or_, select
+from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
 from app.core.security import TOKEN_PREFIX, SessionTokens, hash_mcp_token
 from app.infra.db import Database
@@ -99,6 +100,47 @@ def active_user(db: Session, user: User) -> bool:
                 and active_department(db, user.workspace_id, user.dept_id)
             )
         )
+    )
+
+
+def active_department_condition(
+    workspace: int | None | SQLCoreOperations[int | None],
+    department_id: int | None | SQLCoreOperations[int | None],
+) -> ColumnElement[bool]:
+    department = aliased(Department)
+    ancestor = aliased(Department)
+    inactive_ancestor = (
+        select(ancestor.id)
+        .where(
+            ancestor.workspace_id == department.workspace_id,
+            (literal(",") + department.ancestors + literal(",")).like(
+                literal("%,") + cast(ancestor.id, String) + literal(",%")
+            ),
+            or_(~ancestor.is_active, ancestor.deleted_at.is_not(None)),
+        )
+        .correlate(department)
+        .exists()
+    )
+    return (
+        select(department.id)
+        .where(
+            department.workspace_id == workspace,
+            department.id == department_id,
+            department.is_active,
+            department.deleted_at.is_(None),
+            ~inactive_ancestor,
+        )
+        .correlate_except(department)
+        .exists()
+    )
+
+
+def active_user_condition() -> ColumnElement[bool]:
+    return and_(
+        User.is_active,
+        User.deleted_at.is_(None),
+        ~User.must_change_password,
+        or_(User.dept_id.is_(None), active_department_condition(User.workspace_id, User.dept_id)),
     )
 
 
@@ -294,7 +336,10 @@ def get_permission_context(
 
 def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
     # 治理凭据的专用入口先复核绑定人的超管状态，再使用同一上下文构建规则。
-    return replace(_build_context(db, workspace_id, user, None), credential_type="fde_mcp")
+    return replace(
+        _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version),
+        credential_type="fde_mcp",
+    )
 
 
 def require_current_web_session(context: PermissionContext, user: User | None) -> None:
@@ -311,6 +356,8 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
 def require_fresh_web_authority(
     db: Session, context: PermissionContext, permission: str | None = None
 ) -> User:
+    if context.credential_type != "web":
+        raise HTTPException(403, "此操作需要使用工作台账号登录")
     user = db.scalar(
         select(User)
         .where(User.id == context.user_id)

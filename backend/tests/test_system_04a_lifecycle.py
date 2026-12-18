@@ -3,6 +3,7 @@
 import csv
 import io
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -11,10 +12,14 @@ from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine, make_url
 
+from app.core import security
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.main import create_app
+from app.modules.knowledge.service import read_eligible_user_ids
 from tests.test_analytics_overview_contract import account
+from tests.test_fde_checklist_contract import CHECKLISTS, ITEMS
+from tests.test_knowledge_library_contract import ORIGINAL, create_space, document_url
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
@@ -49,6 +54,27 @@ def issue(client: TestClient, auth: dict[str, str], user_id: ObjectId) -> dict[s
     issued = client.post(MCP_TOKENS, headers=auth, json=mcp_token_payload(user_id))
     assert_status(issued, 201)
     return headers(issued.json()["plain_token"])
+
+
+def test_ac01_configured_login_window_outlives_the_idle_backoff_expiry(
+    open_client: OpenClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 10.0
+
+    def clock() -> float:
+        return now
+
+    monkeypatch.setattr(security, "monotonic", clock)
+    monkeypatch.setenv("LOGIN_WINDOW_SECONDS", "1800")
+    monkeypatch.setenv("LOGIN_ACCOUNT_LIMIT", "3")
+    with open_client() as client:
+        login = {"username": "synthetic-probe", "password": "incorrect-synthetic"}
+        for _ in range(2):
+            assert_status(client.post(f"{API}/auth/login", json=login), 401)
+        now += 901
+        assert_status(client.post(f"{API}/auth/login", json=login), 401)
+        assert_status(client.post(f"{API}/auth/login", json=login), 429)
 
 
 def test_ac01_moving_and_disabling_department_reclaims_old_sessions_and_keeps_the_tree_consistent(
@@ -245,3 +271,166 @@ def test_ac01_concurrent_employee_token_issuance_is_covered_by_account_kick(
             event.remove(engine, "before_cursor_execute", observe_kick)
             event.remove(engine, "after_cursor_execute", pause_issue)
         assert_status(client.get(ME, headers=issue(client, admin, employee.id)), 200)
+
+
+@pytest.mark.parametrize("target", ["acl", "checklist"])
+def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
+    isolated_env: dict[str, str],
+    target: str,
+) -> None:
+    if make_url(isolated_env["DATABASE_URL"]).get_backend_name() != "postgresql":
+        pytest.skip("用 PostgreSQL 锁住真实业务记录后，在另一请求中撤权")
+    control = make_engine(DatabaseSettings(database_url=SecretStr(isolated_env["DATABASE_URL"])))
+    app = create_app()
+    try:
+        with TestClient(app) as client:
+            admin, workspace = setup(client, isolated_env)
+            if target == "acl":
+                space = create_space(client, admin, "ACL 事务验证", [])
+                created = client.post(
+                    f"{API}/knowledge/spaces/{space}/documents",
+                    headers=admin,
+                    data={"metadata": '{"scope_type":"COMPANY"}'},
+                    files={"file": ("synthetic.pdf", ORIGINAL, "application/pdf")},
+                )
+                assert_status(created, 201)
+                row_id = created.json()["id"]
+                path, method = document_url(row_id, "acl"), "PUT"
+                payload, action, table = (
+                    {"scope_type": "USER"},
+                    "knowledge.document.acl",
+                    "kb_document",
+                )
+            else:
+                item = client.get(CHECKLISTS, headers=admin).json()["items"][0]
+                row_id = item["id"]
+                path, method = f"{ITEMS}/{row_id}", "PATCH"
+                payload, action, table = (
+                    {"status": "COMPLETED"},
+                    "fde.item.update",
+                    "fde_checklist_item",
+                )
+
+            app_engine: Engine = app.state.session_factory.kw["bind"]
+            waiting = Event()
+
+            def observe(_conn, _cursor, statement, _params, _context, _many) -> None:
+                if table in statement and "FOR UPDATE" in statement:
+                    waiting.set()
+
+            event.listen(app_engine, "before_cursor_execute", observe)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    with control.begin() as blocked:
+                        lock = (
+                            "SELECT id FROM kb_document WHERE id=:row FOR UPDATE"
+                            if target == "acl"
+                            else "SELECT id FROM fde_checklist_item WHERE id=:row FOR UPDATE"
+                        )
+                        blocked.execute(text(lock), {"row": row_id})
+                        change = executor.submit(
+                            client.request, method, path, headers=admin, json=payload
+                        )
+                        assert waiting.wait(6)
+                        assert_status(
+                            client.post(
+                                f"{API}/auth/logout",
+                                headers={"Authorization": admin["Authorization"]},
+                            ),
+                            204,
+                        )
+                    assert_status(change.result(timeout=6), 401, 403, 404)
+            finally:
+                event.remove(app_engine, "before_cursor_execute", observe)
+
+            with control.connect() as conn:
+                verify = (
+                    "SELECT scope_type FROM kb_document WHERE id=:row"
+                    if target == "acl"
+                    else "SELECT status FROM fde_checklist_item WHERE id=:row"
+                )
+                assert conn.scalar(text(verify), {"row": row_id}) == (
+                    "COMPANY" if target == "acl" else "PENDING"
+                )
+                assert (
+                    conn.scalar(
+                        text("""
+                    SELECT count(*) FROM sys_audit_log WHERE workspace_id=:workspace AND action=:action
+                """),
+                        {"workspace": workspace, "action": action},
+                    )
+                    == 0
+                )
+    finally:
+        control.dispose()
+
+
+def test_ac01_fde_attachment_upload_releases_db_locks_and_cleans_up_after_revocation(
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if make_url(isolated_env["DATABASE_URL"]).get_backend_name() != "postgresql":
+        pytest.skip("通过 PostgreSQL 并行请求验证对象存储期间可撤销网页会话")
+    app = create_app()
+    with TestClient(app) as client:
+        admin, _ = setup(client, isolated_env)
+        item = client.get(CHECKLISTS, headers=admin).json()["items"][0]["id"]
+        storage = app.state.storage_provider
+        put = storage.put
+        stored, proceed = Event(), Event()
+
+        def pause_after_store(*args, **kwargs):
+            result = put(*args, **kwargs)
+            stored.set()
+            assert proceed.wait(8)
+            return result
+
+        monkeypatch.setattr(storage, "put", pause_after_store)
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            upload = requests.submit(
+                client.post,
+                f"{ITEMS}/{item}/attachments",
+                headers=admin,
+                files={"file": ("synthetic.txt", b"synthetic", "text/plain")},
+            )
+            try:
+                assert stored.wait(6)
+                logout = requests.submit(
+                    client.post,
+                    f"{API}/auth/logout",
+                    headers={"Authorization": admin["Authorization"]},
+                )
+                assert_status(logout.result(timeout=4), 204)
+            finally:
+                proceed.set()
+            assert_status(upload.result(timeout=6), 401)
+        assert not any(
+            path.is_file() for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*")
+        )
+
+
+@pytest.mark.parametrize("inactive", ["account", "role", "ancestor"])
+def test_ac01_preindex_reader_query_excludes_disabled_auth_subjects(
+    isolated_env: dict[str, str],
+    inactive: str,
+) -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        admin, workspace = setup(client, isolated_env)
+        parent = create_department(client, admin, "资料访问上级")["id"]
+        child = create_department(client, admin, "资料访问基层", parent)["id"]
+        role = create_role(
+            client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read"])
+        )["id"]
+        reader = account(client, admin, "sole_reader", child, [role])
+        candidates = {int(reader.id)}
+        with app.state.session_factory() as db:
+            assert read_eligible_user_ids(db, workspace, candidates) == candidates
+        target = {
+            "account": f"{USERS}/{reader.id}",
+            "role": f"{ROLES}/{role}",
+            "ancestor": f"{DEPARTMENTS}/{parent}",
+        }
+        assert_status(client.post(f"{target[inactive]}/disable", headers=admin), 204)
+        with app.state.session_factory() as db:
+            assert read_eligible_user_ids(db, workspace, candidates) == set()
