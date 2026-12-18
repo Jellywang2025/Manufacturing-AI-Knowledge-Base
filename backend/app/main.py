@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
+from app.core.audit_actions import AuditActionRegistry
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
 from app.core.security import SessionTokens
@@ -38,6 +39,7 @@ from app.modules.mcp_server.router import router as mcp_router
 from app.modules.mcp_server.router_fde import fde_protocol_router
 from app.modules.mcp_server.router_fde import router as fde_mcp_router
 from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
+from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.mcp_server.transport import enterprise_router
 from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
@@ -116,6 +118,7 @@ def create_app(
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
+    app.state.audit_actions = AuditActionRegistry(enterprise_mcp_calls=TOOL_AUDIT_ACTIONS)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:

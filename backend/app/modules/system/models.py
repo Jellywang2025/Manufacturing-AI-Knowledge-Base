@@ -96,27 +96,6 @@ class UserRole(Base):
     role_id: Mapped[int] = mapped_column(ForeignKey("sys_role.id"), primary_key=True)
 
 
-class DictType(Base):
-    __tablename__ = "sys_dict_type"
-    __table_args__ = (UniqueConstraint("workspace_id", "code"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
-    code: Mapped[str] = mapped_column(String(80))
-    name: Mapped[str] = mapped_column(String(120))
-
-
-class DictData(Base):
-    __tablename__ = "sys_dict_data"
-    __table_args__ = (UniqueConstraint("dict_type_id", "value"),)
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    dict_type_id: Mapped[int] = mapped_column(ForeignKey("sys_dict_type.id"))
-    label: Mapped[str] = mapped_column(String(120))
-    value: Mapped[str] = mapped_column(String(120))
-    sort_order: Mapped[int] = mapped_column(default=0)
-
-
 class SystemConfig(Base):
     __tablename__ = "sys_config"
 
@@ -146,7 +125,8 @@ class AuditLog(Base):
     workspace_id: Mapped[int | None] = mapped_column(ForeignKey("sys_workspace.id"), index=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     mcp_token_id: Mapped[int | None] = mapped_column(ForeignKey("sys_mcp_token.id"))
-    fde_mcp_token_id: Mapped[int | None] = mapped_column(ForeignKey("mcp_fde_token.id"))
+    # 审计保留当时的令牌编号，包括不再存在的历史治理令牌。
+    fde_mcp_token_id: Mapped[int | None]
     action: Mapped[str] = mapped_column(String(80))
     resource_id: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select
 
+from app.core.audit_actions import AuditActionRegistry
 from app.core.crypto import CredentialCipher
 from app.core.policy import (
     Context,
@@ -17,7 +18,6 @@ from app.core.policy import (
 from app.core.security import SessionTokens, verify_password
 from app.infra.db import Database
 from app.infra.model_gateway import ModelGateway
-from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.system import service
 from app.modules.system.models import (
     AuditLog,
@@ -278,6 +278,7 @@ def revoke_token(token_id: Id, context: Admin, db: Database) -> None:
 
 @organization.get("/audit-logs", response_model=list[AuditView])
 def list_audit_logs(
+    request: Request,
     context: Annotated[PermissionContext, Depends(require_web_permission("system:audit:read"))],
     db: Database,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
@@ -285,7 +286,8 @@ def list_audit_logs(
 ) -> list[AuditView]:
     query = select(AuditLog).where(AuditLog.workspace_id == context.selected_workspace())
     if category == "enterprise_mcp_calls":
-        query = query.where(AuditLog.action.in_(TOOL_AUDIT_ACTIONS))
+        registry: AuditActionRegistry = request.app.state.audit_actions
+        query = query.where(AuditLog.action.in_(registry.enterprise_mcp_calls))
     if not context.is_fde_admin:
         query = query.where(
             ~AuditLog.action.startswith("mcp.fde."), ~AuditLog.action.startswith("fde.")

@@ -1,0 +1,115 @@
+"""验证移除系统反向依赖时保留历史审计，并保护存量字典。"""
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.engine import Connection, Engine
+
+from tests.test_knowledge_audit_migration import (
+    TIME,
+    assert_current_head,
+    history_db,  # noqa: F401 - 复用独立 SQLite/PG 迁移夹具
+    migrate,
+    revisions,
+)
+
+OLD_HEAD = "0015_mcp_fde"
+
+
+def seed_workspace(db: Connection) -> None:
+    db.execute(sa.text("INSERT INTO sys_workspace (id, code, name) VALUES (1, 'sample', '工厂')"))
+    db.execute(
+        sa.text("""
+        INSERT INTO sys_user
+        (id, workspace_id, username, password_hash, is_fde_admin, must_change_password, auth_version)
+        VALUES (1, 1, 'actor', 'fixture-hash', TRUE, FALSE, 0)
+    """)
+    )
+
+
+def assert_system_schema(db: Connection) -> None:
+    schema = sa.inspect(db)
+    assert not schema.has_table("sys_dict_data")
+    assert not schema.has_table("sys_dict_type")
+    foreign_keys = schema.get_foreign_keys("sys_audit_log")
+    assert {fk["referred_table"] for fk in foreign_keys} == {
+        "sys_workspace",
+        "sys_user",
+        "sys_mcp_token",
+    }
+    assert_current_head(db)
+
+
+def test_empty_install_has_single_head_without_dead_system_tables(
+    request: pytest.FixtureRequest,
+) -> None:
+    engine: Engine = request.getfixturevalue("history_db")
+    with engine.begin() as db:
+        migrate(db, "head")
+        assert_system_schema(db)
+    with engine.begin() as db:
+        migrate(db, OLD_HEAD, downgrade=True)
+        assert revisions(db) == {OLD_HEAD}
+    with engine.begin() as db:
+        migrate(db, "head")
+        assert_system_schema(db)
+
+
+def test_upgrade_preserves_fde_audit_after_token_is_removed(request: pytest.FixtureRequest) -> None:
+    engine: Engine = request.getfixturevalue("history_db")
+    with engine.begin() as db:
+        migrate(db, OLD_HEAD)
+        seed_workspace(db)
+        db.execute(
+            sa.text("""
+            INSERT INTO mcp_fde_token
+            (id, workspace_id, user_id, auth_version, name, token_hash, token_mask, expires_at)
+            VALUES (23, 1, 1, 0, '治理历史', 'fixture-hash', 'fixture-mask', :time)
+        """),
+            {"time": TIME},
+        )
+        db.execute(
+            sa.text("""
+            INSERT INTO sys_audit_log
+            (id, workspace_id, user_id, fde_mcp_token_id, action, created_at)
+            VALUES (12, 1, 1, 23, 'mcp.fde.audit', :time)
+        """),
+            {"time": TIME},
+        )
+    with engine.begin() as db:
+        migrate(db, "head")
+        assert_system_schema(db)
+        db.execute(sa.text("DELETE FROM mcp_fde_token WHERE id = 23"))
+        assert db.execute(
+            sa.text("""
+            SELECT user_id, workspace_id, fde_mcp_token_id, action FROM sys_audit_log WHERE id = 12
+        """)
+        ).one() == (1, 1, 23, "mcp.fde.audit")
+    with pytest.raises(RuntimeError, match="历史治理令牌"), engine.begin() as db:
+        migrate(db, OLD_HEAD, downgrade=True)
+    with engine.begin() as db:
+        assert_system_schema(db)
+
+
+def test_upgrade_refuses_nonempty_legacy_dictionary(request: pytest.FixtureRequest) -> None:
+    engine: Engine = request.getfixturevalue("history_db")
+    with engine.begin() as db:
+        migrate(db, OLD_HEAD)
+        seed_workspace(db)
+        db.execute(
+            sa.text("""
+            INSERT INTO sys_dict_type (id, workspace_id, code, name)
+            VALUES (1, 1, 'fixture', '保留字典')
+        """)
+        )
+        db.execute(
+            sa.text("""
+            INSERT INTO sys_dict_data (id, dict_type_id, label, value, sort_order)
+            VALUES (1, 1, '保留条目', 'fixture', 0)
+        """)
+        )
+    with pytest.raises(RuntimeError, match="sys_dict"), engine.begin() as db:
+        migrate(db, "head")
+    with engine.begin() as db:
+        assert revisions(db) == {OLD_HEAD}
+        assert db.scalar(sa.text("SELECT name FROM sys_dict_type")) == "保留字典"
+        assert db.scalar(sa.text("SELECT label FROM sys_dict_data")) == "保留条目"
