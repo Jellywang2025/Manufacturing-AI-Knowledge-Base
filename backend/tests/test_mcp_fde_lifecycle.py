@@ -1,6 +1,7 @@
 """确认后端正式入口的草案冲突与并发效果。"""
 
 import asyncio
+import os
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -17,9 +18,11 @@ from mcp.client.sse import sse_client
 from test_mcp_enterprise_contract import Case, serve_http
 
 from app.infra.raw_warehouse import RawWorkspace
+from app.modules.fde_checklist.service import ARCHIVE_NAMESPACE
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.qa_models import AttachmentTransfer
+from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import assert_status
 
 case = contract.case
@@ -109,6 +112,44 @@ def test_transfer_draft_never_reuses_a_deleted_attachment(case: Case) -> None:
     assert_status(case.client.post(f"{path}/confirm", headers=case.admin), 404, 409)
     assert contract.read(case.client, case.admin, path)["status"] == "PENDING"
     assert contract.read_list(case.client, case.admin, f"{contract.SPACES}/{space}/documents") == []
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PG 事务确认草案竞争",
+)
+def test_transfer_draft_rejected_during_source_read_never_writes_target(
+    case: Case, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scenario = contract.transfer_draft(case)
+    draft = submit_proposal(case, "transfer", scenario.arguments)
+    path = f"{contract.DRAFTS}/{draft['id']}"
+    storage = cast(FastAPI, case.client.app).state.storage_provider
+    get, put = storage.get, storage.put
+    writes: list[str] = []
+
+    def reject_during_read(namespace: str, workspace: str | int, key: str) -> bytes:
+        original = get(namespace, workspace, key)
+        if namespace == ARCHIVE_NAMESPACE:
+            rejected = case.client.post(f"{path}/reject", headers=case.admin)
+            assert_status(rejected, 200)
+        return original
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        writes.append(key)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "get", reject_during_read)
+    monkeypatch.setattr(storage, "put", observe_put)
+    assert_status(case.client.post(f"{path}/confirm", headers=case.admin), 409)
+    assert writes == []
+    assert contract.read(case.client, case.admin, path)["status"] == "REJECTED"
+    space = scenario.arguments["space_id"]
+    assert contract.read_list(case.client, case.admin, f"{contract.SPACES}/{space}/documents") == []
+    assert [
+        row["action"] for row in contract.audit(case)
+        if row["resource_id"] == draft["id"] and row["action"].startswith("mcp.fde.draft.")
+    ].count("mcp.fde.draft.reject") == 1
 
 
 def test_parallel_distinct_mapping_drafts_respect_the_same_active_version(case: Case) -> None:

@@ -246,11 +246,15 @@ def decide(
         return detail(db, draft)
     form = DRAFT_SCHEMA[draft.kind].model_validate(draft.arguments)
 
-    def stage_decision() -> None:
+    def pending_decision() -> tuple[User, GovernanceDraft]:
         user = require_current_admin(db, context)
         current = find_draft(db, workspace, draft_id, lock=True)
         if current.status != "PENDING":
             raise HTTPException(409, "该草案已经处理")
+        return user, current
+
+    def stage_decision() -> None:
+        user, current = pending_decision()
         before = {"status": current.status, "kind": current.kind, "draft_id": current.id}
         current.status = target_status
         decided_at = utc_now()
@@ -267,6 +271,9 @@ def decide(
         )
 
     if decision == "confirm" and isinstance(form, ReviewedTransfer):
+        def check_transfer() -> None:
+            pending_decision()
+
         checklist = WorkspaceChecklist(
             db, workspace, context.user_id, request.app.state.storage_provider
         )
@@ -278,6 +285,7 @@ def decide(
             context,
             form.attachment_id,
             settings,
+            check_transfer=check_transfer,
             before_transfer=stage_decision,
             expected_object_id=form.source_object_id,
         )

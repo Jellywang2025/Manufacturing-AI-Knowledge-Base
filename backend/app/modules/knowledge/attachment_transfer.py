@@ -39,6 +39,7 @@ def transfer(
     *,
     lock_source: Callable[[], TransferAttachment],
     read_source: Callable[[TransferAttachment], bytes],
+    check_transfer: Callable[[], None] | None = None,
     before_transfer: Callable[[], None] | None = None,
     expected_object_id: str | None = None,
 ) -> int:
@@ -99,7 +100,6 @@ def transfer(
             db.commit()
         return existing
     workspace_id = space.workspace_id
-    original_id = attachment.object_id
     filename = attachment.filename
     key = service.reserve_upload(db, storage, space)
     writer_settled = True
@@ -107,15 +107,20 @@ def transfer(
         # 读取结束后领取短租约。只有领取成功才允许对目标对象执行写入。
         data = read_source(attachment)
         media = preview.validate_file(data)
-        service.start_upload(db, form.space_id, key)
+        with db.begin():
+            service.upload_target(db, context, form.space_id, form)
+            if check_transfer is not None:
+                check_transfer()
+            if source() != attachment:
+                raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
+            service.start_upload(db, form.space_id, key)
         writer_settled = False
         storage.put(service.NAMESPACE, workspace_id, key, data, content_type=media)
         writer_settled = True
         space = service.upload_target(db, context, form.space_id, form)
         if before_transfer is not None:
             before_transfer()
-        attachment = source()
-        if attachment.object_id != original_id or attachment.filename != filename:
+        if source() != attachment:
             raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
         if existing := prior():
             # 同时提交的事务已生成回执。保留未引用对象的回收登记。

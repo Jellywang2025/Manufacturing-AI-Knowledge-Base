@@ -286,14 +286,13 @@ def _expired(pending: PendingUpload, now: datetime) -> bool:
 
 
 def start_upload(db: Session, space_id: int, object_key: str) -> None:
-    with db.begin():
-        pending = _pending(db, space_id, object_key)
-        now = _upload_time(db)
-        if pending is None or pending.state != UploadState.RESERVED or _expired(pending, now):
-            raise HTTPException(409, "文件上传已过期，请重试", headers=NO_STORE)
-        pending.state = UploadState.WRITING
-        pending.expires_at = now + UPLOAD_LEASE
-        pending.writer_settled = False
+    pending = _pending(db, space_id, object_key)
+    now = _upload_time(db)
+    if pending is None or pending.state != UploadState.RESERVED or _expired(pending, now):
+        raise HTTPException(409, "文件上传已过期，请重试", headers=NO_STORE)
+    pending.state = UploadState.WRITING
+    pending.expires_at = now + UPLOAD_LEASE
+    pending.writer_settled = False
 
 
 def reclaim_upload(
@@ -428,7 +427,9 @@ def upload_document(
     object_key = reserve_upload(db, storage, space)
     writer_settled = True
     try:
-        start_upload(db, space_id, object_key)
+        with db.begin():
+            upload_target(db, context, space_id, form)
+            start_upload(db, space_id, object_key)
         writer_settled = False
         storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
         writer_settled = True

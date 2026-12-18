@@ -164,6 +164,40 @@ def test_upload_holds_no_space_or_user_lock_during_storage_and_rechecks_permissi
         storage.get(NAMESPACE, users.workspace_id, keys[0])
 
 
+def test_upload_rechecks_membership_after_reclaim_before_put(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage: StorageProvider = users.client.app.state.storage_provider  # type: ignore[union-attr]
+    put, delete = storage.put, storage.delete
+    stale = "pending-reclaim-fixture"
+    with lock_catalog(users) as db:
+        db.add(PendingUpload(
+            space_id=users.space_id, object_key=stale,
+            expires_at=utc_now() - timedelta(seconds=1),
+        ))
+    writes: list[str] = []
+
+    def revoke_during_reclaim(namespace: str, workspace: str | int, key: str) -> None:
+        assert_storage_outside_transactions(users)
+        if key == stale:
+            with lock_catalog(users) as db:
+                membership = db.get(SpaceMember, (users.space_id, users.parent.id))
+                assert membership is not None
+                db.delete(membership)
+        delete(namespace, workspace, key)
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        writes.append(key)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "delete", revoke_during_reclaim)
+    monkeypatch.setattr(storage, "put", observe_put)
+    assert_status(upload(users), 404)
+    assert writes == []
+    # 已结束的旧预留可以回收，本次未写入的预留也已撤回。
+    assert_catalog(users, documents=0, pending=0)
+
+
 def test_stale_cleanup_keeps_the_active_upload_and_retries_failed_deletion(
     users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -535,6 +569,49 @@ def test_formal_transfer_reads_writes_and_recovers_objects_outside_transactions(
     assert replay.json() == completed.json()
     assert io == ["get", "put", "delete", "get", "put"]
     assert_catalog(users, documents=1, pending=1)
+
+
+def test_formal_transfer_rechecks_web_session_after_source_read_before_put(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage: StorageProvider = users.client.app.state.storage_provider  # type: ignore[union-attr]
+    checklist = users.client.get(CHECKLISTS, headers=users.admin)
+    assert_status(checklist, 200)
+    item = checklist.json()["items"][0]["id"]
+    source = users.client.post(
+        f"{ITEMS}/{item}/attachments", headers=users.admin,
+        files={"file": ("源凭证.pdf", ORIGINAL, "application/pdf")},
+    )
+    assert_status(source, 201)
+    get, put = storage.get, storage.put
+    writes: list[str] = []
+
+    def revoke_on_read(namespace: str, workspace: str | int, key: str) -> bytes:
+        content = get(namespace, workspace, key)
+        assert_storage_outside_transactions(users)
+        with lock_catalog(users) as db:
+            admin = db.scalar(select(User).where(User.is_fde_admin.is_(True)).with_for_update())
+            assert admin is not None
+            admin.auth_version += 1
+        return content
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        writes.append(key)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "get", revoke_on_read)
+    monkeypatch.setattr(storage, "put", observe_put)
+    response = users.client.post(
+        f"{ATTACHMENTS}/{source.json()['id']}/transfer", headers=users.admin,
+        json={
+            "space_id": users.space_id, "scope_type": "USER", "status": "ACTIVE",
+            "version": "1", "allow_download": False,
+            "user_grants": [{"user_id": users.parent.id, "access": "READ"}],
+        },
+    )
+    assert_status(response, 401)
+    assert writes == []
+    assert_catalog(users, documents=0, pending=0)
 
 
 @pytest.mark.parametrize("committed", [False, True])

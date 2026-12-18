@@ -11,6 +11,7 @@ def transfer_archive_attachment(
     attachment_id: int,
     form: TransferInput,
     *,
+    check_transfer: Callable[[], None] | None = None,
     before_transfer: Callable[[], None] | None = None,
     expected_object_id: str | None = None,
 ) -> int:
@@ -29,6 +30,7 @@ def transfer_archive_attachment(
         form,
         lock_source=lock_source,
         read_source=read_source,
+        check_transfer=check_transfer,
         before_transfer=before_transfer,
         expected_object_id=expected_object_id,
     )
