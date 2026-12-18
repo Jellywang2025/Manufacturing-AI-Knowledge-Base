@@ -4,8 +4,9 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal
 
+from pydantic import Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
@@ -13,7 +14,7 @@ from app.core.policy import PermissionContext
 from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.ingestion.quality_values import date_value
-from app.modules.knowledge.contract_router import (
+from app.modules.knowledge.contract_projection_service import (
     ContractRecord,
     automatic,
     displayed_amount,
@@ -30,8 +31,22 @@ from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.service import member_access, read_eligible_user_ids
 
-if TYPE_CHECKING:
-    from app.modules.analytics.playbook_service import DocumentEvidence, Scene
+from app.modules.knowledge.review_types import SourceAnchor
+
+
+type Scene = Literal["fulfillment", "receivables"]
+
+
+class DocumentEvidence(SourceAnchor):
+    kind: Literal["document"] = "document"
+    document_id: int
+    evidence_id: int
+    filename: str
+    document_version: str
+    contract_no: str
+    contract_record_id: str | None = Field(default=None, exclude=True)
+    label: str
+    restricted: bool
 
 
 def contract_matches(

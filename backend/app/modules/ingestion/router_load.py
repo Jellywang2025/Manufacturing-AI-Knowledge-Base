@@ -82,7 +82,6 @@ def _land(
         result = land_batch(
             db,
             context,
-            request.app.state.duckdb_manager,
             request.app.state.storage_provider,
             batch,
             grids,

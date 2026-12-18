@@ -1,0 +1,353 @@
+"""工作空间原始表的事务内目录、分列落仓和参数化读投影。"""
+
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from json import dumps
+from typing import Any, cast
+
+import psycopg
+import sqlalchemy as sa
+from psycopg import sql
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.engine import Connection
+from sqlalchemy.sql.elements import ColumnElement
+
+TRACE = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
+ROW_NUMBER = "__raw_row_number"
+FINGERPRINT = "__raw_fingerprint"
+_RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
+_SPACE = "".join(chr(value) for value in (
+    *range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288,
+))
+_ESCAPE = "\ue000"
+_JSON_ESCAPE = {
+    **{value: f"\\u{value:04X}" for value in range(32)},
+    8: r"\b", 9: r"\t", 10: r"\n", 12: r"\f", 13: r"\r",
+    ord('"'): r'\"', ord("\\"): r"\\",
+}
+type RawRecord = tuple[str, str, datetime, tuple[str | None, ...]]
+
+
+def workspace_namespace(workspace_id: int) -> str:
+    if type(workspace_id) is not int or not 1 <= workspace_id <= 2_147_483_647:
+        raise ValueError("无效的工作空间 ID")
+    return f"ws_raw_{workspace_id}"
+
+
+def row_fingerprint(columns: Sequence[str], values: Sequence[object]) -> str:
+    # 与旧 DuckDB to_json 的控制字符编码一致；扩列的 NULL 不参与历史结算键。
+    pairs = sorted((name, value) for name, value in zip(columns, values, strict=True) if value is not None)
+    payload = ",".join(
+        f'["{name.translate(_JSON_ESCAPE)}","{str(value).translate(_JSON_ESCAPE)}"]'
+        for name, value in pairs
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _encode(value: str) -> str:
+    # PostgreSQL 的 text 禁止零字符；用可逆转义保留原始 CSV 和历史数据。
+    return value.replace(_ESCAPE, _ESCAPE + "1").replace("\x00", _ESCAPE + "0")
+
+
+def _decode(value: object) -> object:
+    if isinstance(value, str) and _ESCAPE in value:
+        return value.replace(_ESCAPE + "0", "\x00").replace(_ESCAPE + "1", _ESCAPE)
+    return value
+
+
+def _digest(value: object) -> str:
+    return sha256(dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _physical_column(name: str) -> str:
+    if len(name.encode("utf-8")) > 63 or name.lower() in _RESERVED or name.startswith("__raw_"):
+        return "__raw_c_" + _digest(name)[:55]
+    return name
+
+
+@dataclass(frozen=True)
+class RawLayout:
+    logical: str
+    physical: str
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RawFilter:
+    field: str
+    values: Collection[str]
+
+
+class RawWorkspace:
+    """SQLAlchemy 事务由调用者管理，读取和原始行与业务元数据一起可见。"""
+
+    def __init__(self, connection: Connection, workspace_id: int):
+        self.connection = connection
+        self.workspace_id = workspace_id
+        self.namespace = workspace_namespace(workspace_id)
+        self.postgres = connection.dialect.name == "postgresql"
+        if not self.postgres and connection.dialect.name != "sqlite":
+            raise ValueError("原始层仅支持 PostgreSQL 与本地 SQLite")
+        self.schema = self.namespace if self.postgres else None
+        self.catalog = sa.Table(
+            self._table_name("__raw_layouts"), sa.MetaData(),
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("logical", sa.Text, nullable=False),
+            sa.Column("logical_key", sa.Text, nullable=False),
+            sa.Column("physical", sa.Text, nullable=False, unique=True),
+            sa.Column("signature", sa.String(64), nullable=False),
+            sa.Column("fields", sa.JSON, nullable=False),
+            sa.UniqueConstraint("logical_key", "signature"),
+            schema=self.schema,
+        )
+        self.receipts = sa.Table(
+            self._table_name("__raw_batches"), sa.MetaData(),
+            sa.Column("logical_key", sa.Text, primary_key=True),
+            sa.Column("batch_id", sa.BigInteger, primary_key=True),
+            sa.Column("row_count", sa.BigInteger, nullable=False),
+            sa.Column("source_digest", sa.String(64), nullable=True),
+            schema=self.schema,
+        )
+        self._layouts: dict[str, list[RawLayout]] | None = None
+
+    def _table_name(self, name: str) -> str:
+        return name if self.postgres else f"{self.namespace}__{name}"
+
+    def _read_layouts(self) -> dict[str, list[RawLayout]]:
+        entries: dict[str, list[RawLayout]] = {}
+        if not sa.inspect(self.connection).has_table(self.catalog.name, schema=self.schema):
+            return entries
+        cols = self.catalog.c
+        query = sa.select(cols.logical, cols.physical, cols.fields).order_by(cols.id)
+        for logical, physical, fields in self.connection.execute(query):
+            key = logical.casefold()
+            entries.setdefault(key, []).append(RawLayout(logical, physical, tuple(fields)))
+        return entries
+
+    @property
+    def layouts(self) -> dict[str, list[RawLayout]]:
+        if self._layouts is None:
+            self._layouts = self._read_layouts()
+        return self._layouts
+
+    def columns(self, table: str) -> tuple[str, ...]:
+        ordered: dict[str, str] = {}
+        for layout in self.layouts.get(table.casefold(), ()):
+            for column in layout.columns:
+                ordered.setdefault(column.casefold(), column)
+        return tuple(ordered.values())
+
+    def require_batches(self, table: str, batch_ids: Collection[int]) -> None:
+        if not batch_ids:
+            return
+        actual = set(self.connection.scalars(
+            sa.select(self.receipts.c.batch_id).where(
+                self.receipts.c.logical_key == table.casefold(),
+                self._members(self.receipts.c.batch_id, "required_batches", sorted(batch_ids), text=False),
+            )
+        ))
+        if actual != set(batch_ids):
+            raise ValueError("原始层批次尚未迁移或落仓回执缺失")
+
+    def _relation(self, layout: RawLayout) -> sa.Table:
+        return sa.Table(
+            self._table_name(layout.physical), sa.MetaData(),
+            sa.Column("source_system", sa.Text, nullable=False),
+            sa.Column("raw_doc_no", sa.Text, nullable=False),
+            sa.Column("ingest_batch_id", sa.BigInteger, primary_key=True),
+            sa.Column("ingested_at", sa.DateTime, nullable=False),
+            sa.Column(ROW_NUMBER, sa.BigInteger, primary_key=True),
+            sa.Column(FINGERPRINT, sa.String(64), nullable=False),
+            *(sa.Column(_physical_column(name), sa.Text, quote=True) for name in layout.columns),
+            schema=self.schema,
+            quote=True,
+        )
+
+    def lock_writes(self, key: int) -> None:
+        if self.postgres:
+            self.connection.execute(
+                sa.select(sa.func.pg_advisory_xact_lock(key, self.workspace_id))
+            ).close()
+
+    def _layout(self, logical: str, columns: Sequence[str]) -> RawLayout:
+        if not logical.isidentifier() or not logical.startswith(("raw_", "supplement_")):
+            raise ValueError("无效的原始层表名")
+        key = logical.casefold()
+        normalized = {name.casefold() for name in columns}
+        if len(normalized) != len(columns) or normalized.intersection(TRACE):
+            raise ValueError("原始层列名重复或与追溯字段冲突")
+
+        def find(entries: Sequence[RawLayout]) -> RawLayout | None:
+            return next((
+                layout for layout in entries
+                if {name.casefold() for name in layout.columns} == normalized
+            ), None)
+
+        entries = self.layouts.get(key, [])
+        if existing := find(entries):
+            return existing
+        # 仅首次建目录或增加列布局时串行；不对已有原始表执行 ALTER。
+        self.lock_writes(73572011)
+        self._layouts = self._read_layouts()
+        entries = self.layouts.get(key, [])
+        if existing := find(entries):
+            return existing
+        if self.schema:
+            self.connection.execute(sa.schema.CreateSchema(self.schema, if_not_exists=True))
+        self.catalog.create(self.connection, checkfirst=True)
+        self.receipts.create(self.connection, checkfirst=True)
+        canonical = {name.casefold(): name for name in self.columns(logical)}
+        fields = tuple(canonical.get(name.casefold(), name) for name in columns)
+        signature = _digest(sorted(normalized))
+        physical = logical
+        if entries or len(logical.encode("utf-8")) > 63 or logical.startswith("raw__layout_"):
+            physical = "raw__layout_" + _digest([key, signature])[:51]
+        official = entries[0].logical if entries else logical
+        layout = RawLayout(official, physical, fields)
+        self._relation(layout).create(self.connection)
+        self.connection.execute(self.catalog.insert().values(
+            logical=official, logical_key=key, physical=physical, signature=signature, fields=list(fields),
+        ))
+        self.layouts.setdefault(key, []).append(layout)
+        return layout
+
+    def land(
+        self,
+        table: str,
+        columns: Sequence[str],
+        batch_id: int,
+        source_system: str,
+        ingested_at: datetime,
+        rows: Iterable[tuple[tuple[str | None, ...], str]],
+    ) -> None:
+        self.land_records(
+            table, columns, batch_id,
+            ((source_system, number, ingested_at, values) for values, number in rows),
+        )
+
+    def land_records(
+        self,
+        table: str,
+        columns: Sequence[str],
+        batch_id: int,
+        records: Iterable[RawRecord],
+        *,
+        source_digest: str | None = None,
+    ) -> int:
+        layout = self._layout(table, columns)
+        relation = self._relation(layout)
+        positions = {name.casefold(): index for index, name in enumerate(columns)}
+        indices = [positions[name.casefold()] for name in layout.columns]
+        target = [*TRACE, ROW_NUMBER, FINGERPRINT, *(_physical_column(name) for name in layout.columns)]
+        row_count = 0
+
+        def prepared() -> Iterator[tuple[object, ...]]:
+            nonlocal row_count
+            for row_id, (source, doc_no, stamp, data) in enumerate(records, start=1):
+                row_count = row_id
+                values = tuple(data[index] for index in indices)
+                yield (
+                    _encode(source), _encode(doc_no), batch_id, stamp, row_id,
+                    row_fingerprint(layout.columns, values),
+                    *(_encode(value) if value is not None else None for value in values),
+                )
+
+        self.copy(relation, target, prepared())
+        self.connection.execute(self.receipts.insert().values(
+            logical_key=table.casefold(), batch_id=batch_id, row_count=row_count,
+            source_digest=source_digest,
+        ))
+        return row_count
+
+    def receipt(self, table: str, batch_id: int) -> tuple[int, str | None] | None:
+        if not self.layouts.get(table.casefold()):
+            return None
+        cols = self.receipts.c
+        result = self.connection.execute(
+            sa.select(cols.row_count, cols.source_digest).where(
+                cols.logical_key == table.casefold(), cols.batch_id == batch_id,
+            )
+        ).one_or_none()
+        return (result.row_count, result.source_digest) if result is not None else None
+
+    def copy(
+        self, table: sa.Table, names: Sequence[str], rows: Iterable[tuple[object, ...]],
+    ) -> None:
+        if self.postgres:
+            driver = cast(psycopg.Connection[Any], self.connection.connection.driver_connection)
+            target = sql.Identifier(self.namespace, table.name)
+            columns = sql.SQL(", ").join(map(sql.Identifier, names))
+            statement = sql.SQL("COPY {} ({}) FROM STDIN").format(target, columns)
+            with driver.cursor() as cursor, cursor.copy(statement) as copier:
+                for row in rows:
+                    copier.write_row(row)
+        else:
+            from itertools import batched
+
+            for page in batched(rows, 1024):
+                self.connection.execute(
+                    table.insert(), [dict(zip(names, row, strict=True)) for row in page],
+                )
+
+    def _members(
+        self, column: ColumnElement[Any], parameter: str, values: Sequence[str | int], *, text: bool,
+    ) -> ColumnElement[bool]:
+        if not values:
+            return sa.false()
+        if self.postgres:
+            type_ = ARRAY(sa.Text()) if text else ARRAY(sa.BigInteger())
+            return column == sa.any_(sa.cast(sa.bindparam(parameter, list(values)), type_))
+        elements = sa.func.json_each(sa.bindparam(parameter, dumps(values))).table_valued("value")
+        return column.in_(sa.select(elements.c.value))
+
+    def rows(
+        self,
+        table: str,
+        columns: Sequence[str],
+        batch_ids: Sequence[int],
+        *,
+        relation: RawFilter | None = None,
+        organization: Sequence[RawFilter] | None = None,
+    ) -> Iterator[tuple[object, ...]]:
+        layouts = self.layouts.get(table.casefold(), [])
+        if not batch_ids or not layouts or organization == ():
+            return
+        queries = []
+        for layout in layouts:
+            raw = self._relation(layout)
+            actual = {name.casefold(): raw.c[_physical_column(name)] for name in layout.columns}
+
+            def field(name: str) -> ColumnElement[Any]:
+                if name in {*TRACE, ROW_NUMBER, FINGERPRINT}:
+                    return raw.c[name]
+                if (known := actual.get(name.casefold())) is not None:
+                    return known
+                return sa.cast(sa.null(), sa.Text())
+
+            def match(item: RawFilter, parameter: str) -> ColumnElement[bool]:
+                trim = sa.func.btrim if self.postgres else sa.func.trim
+                return self._members(
+                    trim(field(item.field), _SPACE), parameter,
+                    sorted(_encode(value) for value in item.values), text=True,
+                )
+
+            where = [self._members(raw.c.ingest_batch_id, "batch_ids", batch_ids, text=False)]
+            if relation is not None:
+                where.append(match(relation, "related_keys"))
+            if organization is not None:
+                where.append(sa.or_(sa.false(), *(
+                    match(item, f"scope_{index}") for index, item in enumerate(organization)
+                )))
+            selected = [field(name).label(f"f{index}") for index, name in enumerate(columns)]
+            queries.append(sa.select(
+                *selected, raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER].label("position"),
+            ).select_from(raw).where(*where))
+        query = (queries[0] if len(queries) == 1 else sa.union_all(*queries)).order_by(
+            "batch", "position",
+        )
+        with self.connection.execute(query) as result:
+            while page := result.fetchmany(2048):
+                for row in page:
+                    yield tuple(_decode(value) for value in row[:len(columns)])

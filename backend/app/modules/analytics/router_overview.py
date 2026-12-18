@@ -1,6 +1,3 @@
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import date
 from typing import Annotated
 from urllib.parse import quote
 
@@ -14,9 +11,7 @@ from app.modules.analytics.models import OverviewPreference, OverviewSettings
 from app.modules.analytics.overview_service import (
     build_overview,
     business_date,
-    payments,
     preference,
-    receivable_view,
     warning_days,
 )
 from app.modules.analytics.schemas import (
@@ -29,11 +24,8 @@ from app.modules.analytics.schemas import (
     SupplementInput,
     SupplementView,
 )
-from app.modules.analytics.supplement_service import AttachmentContent
-from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
-from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import link_number, lock_mapping
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.analytics.supplement_service import overview_source, visible_record
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.system.schemas import Id
 from app.modules.system.service import audit
 
@@ -44,29 +36,10 @@ Supplement = Annotated[PermissionContext, Depends(require_web_permission(SUPPLEM
 NO_STORE = {"Cache-Control": "no-store"}
 
 
-@contextmanager
-def source(
-    request: Request,
-    db: Database,
-    context: PermissionContext,
-    *,
-    write: bool = False,
-    day: date | None = None,
-) -> Iterator[AnalyticsWarehouse | None]:
-    workspace = context.selected_workspace()
-    lock_mapping(db, workspace, write=write)
-    mapping = active_mapping(db, workspace)
-    if mapping is None:
-        yield None
-        return
-    with ruling_warehouse(request, db, workspace) as warehouse:
-        yield AnalyticsWarehouse(warehouse, context, mapping, day=day)
-
-
 @router.get("")
 def overview(request: Request, db: Database, context: Read, response: Response) -> Overview:
     response.headers.update(NO_STORE)
-    with source(request, db, context) as warehouse:
+    with overview_source(request, db, context) as warehouse:
         if warehouse is None:
             return Overview(
                 priority=preference(db, context), warning_days=warning_days(db, context)
@@ -97,62 +70,11 @@ def update_settings(form: SettingsInput, db: Database, context: Configure) -> No
     db.commit()
 
 
-def visible_record(
-    db: Database, warehouse: AnalyticsWarehouse | None, record_id: str
-) -> ContractRow:
-    number = link_number(record_id)
-    if number is not None and warehouse is not None:
-        for row in warehouse.contracts(db, number):
-            if row.id == record_id:
-                return row
-    raise HTTPException(404, "当前可查范围内没有这条合同记录", headers=NO_STORE)
-
-
-def apply_supplement(
-    record_id: str,
-    request: Request,
-    db: Database,
-    context: PermissionContext,
-    form: SupplementInput,
-    files: list[AttachmentContent],
-) -> None:
-    if not context.allows(READ):
-        raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
-    today = business_date()
-    with source(request, db, context, write=True, day=today) as warehouse:
-        contract = visible_record(db, warehouse, record_id)
-        assert warehouse is not None
-        if contract.signed_on is None:
-            raise HTTPException(409, "请先核对合同签订日期", headers=NO_STORE)
-        if not contract.unambiguous:
-            raise HTTPException(409, "存在同号合同，请先核对合同台账", headers=NO_STORE)
-        previous = next(
-            iter(supplement_service.revisions_for(db, context, contract.settlement_key)), None
-        )
-        if previous is None:
-            paid, _ = payments(warehouse, [contract], today)
-            number = text_value(contract.values["contract_no"])
-            current = receivable_view(
-                contract, paid.get(number), None, today, warning_days(db, context), True
-            )
-            if current is None or not current.can_supplement:
-                raise HTTPException(409, "当前合同无需补录结算依据", headers=NO_STORE)
-        supplement_service.save_revision(
-            db,
-            context,
-            request.app.state.storage_provider,
-            contract.settlement_key,
-            form,
-            files,
-            previous,
-        )
-
-
 @router.put("/receivables/{record_id}/supplement", status_code=204)
 def supplement(
     record_id: str, request: Request, db: Database, context: Supplement, form: SupplementInput
 ) -> None:
-    apply_supplement(record_id, request, db, context, form, [])
+    supplement_service.save_supplement(record_id, request, db, context, form)
 
 
 @router.post("/receivables/{record_id}/supplement", status_code=204)
@@ -168,7 +90,7 @@ def supplement_with_files(
         form = SupplementInput.model_validate_json(basis)
     except ValidationError:
         raise HTTPException(422, "请检查结算依据及情况说明") from None
-    apply_supplement(
+    supplement_service.save_supplement(
         record_id,
         request,
         db,
@@ -183,7 +105,7 @@ def supplement_history(
     record_id: str, request: Request, db: Database, context: Read, response: Response
 ) -> list[SupplementView]:
     response.headers.update(NO_STORE)
-    with source(request, db, context, day=business_date()) as warehouse:
+    with overview_source(request, db, context, day=business_date()) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         return supplement_service.history(db, context, contract.settlement_key)
 
@@ -192,7 +114,7 @@ def supplement_history(
 def supplement_attachment(
     record_id: str, attachment_id: Id, request: Request, db: Database, context: Read
 ) -> Response:
-    with source(request, db, context, day=business_date()) as warehouse:
+    with overview_source(request, db, context, day=business_date()) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         revisions = supplement_service.revisions_for(db, context, contract.settlement_key)
         if not any(attachment_id in row.attachment_ids for row in revisions):

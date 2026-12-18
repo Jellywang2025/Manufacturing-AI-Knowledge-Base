@@ -1,18 +1,17 @@
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import chain
 
-from duckdb import DuckDBPyConnection
-
-from app.infra.duckdb_manager import DuckDBManager
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.cde_catalog import CATALOG
 from app.modules.ingestion.data_gap_service import ALLOCATION, RECEIPT
 from app.modules.ingestion.quality_schemas import DimensionCode, DimensionResult, IssueDetail
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
 
 type Row = dict[str, object]
-type Tables = dict[str, list[Row]]
+type Tables = dict[str, Iterable[Row]]
 type Failure = tuple[str, str]
 
 DIMENSIONS: dict[DimensionCode, str] = {
@@ -91,51 +90,44 @@ class Findings:
         ]
 
 
-def _read_rows(duck: DuckDBPyConnection, table: str, batch_ids: list[int]) -> list[Row]:
-    # 表名仅出自 OTC 清单或由已登记缺口生成的固定名称。
-    result = duck.execute(
-        f'SELECT * FROM main."{table}" '
-        "WHERE ingest_batch_id IN (SELECT unnest(?)) ORDER BY ingest_batch_id, rowid",
-        [batch_ids],
-    )
-    assert result.description is not None
-    columns = [description[0].casefold() for description in result.description]
-    return [dict(zip(columns, row, strict=True)) for row in result.fetchall()]
+@dataclass(frozen=True)
+class EvidenceRows:
+    raw: RawWorkspace
+    table: str
+    batch_ids: list[int]
+    columns: tuple[str, ...]
+
+    def __iter__(self) -> Iterator[Row]:
+        for row in self.raw.rows(self.table, self.columns, self.batch_ids):
+            yield dict(zip(self.columns, row, strict=True))
 
 
 def read_evidence(
-    duck: DuckDBPyConnection,
+    raw: RawWorkspace,
     raw_batches: dict[str, list[int]],
     supplements: dict[int, tuple[str, str]],
 ) -> tuple[Tables, Tables]:
     grouped: dict[tuple[str, str], list[int]] = defaultdict(list)
     for batch_id, target in supplements.items():
         grouped[target].append(batch_id)
-    supplied: Tables = defaultdict(list)
-    tables = {name: _read_rows(duck, name, ids) for name, ids in raw_batches.items()}
-    for (gap_type, table), batch_ids in grouped.items():
-        supplied[gap_type].extend(_read_rows(duck, table, batch_ids))
-    return tables, supplied
+    tables: Tables = {}
+    for name, ids in raw_batches.items():
+        raw.require_batches(name, ids)
+        fields = tuple(field.field_code for field in TABLES[name].required_fields)
+        columns = ("ingest_batch_id", "raw_doc_no", *fields)
+        # 只读取白话体检所需字段；审计原始表可以含其他大型业务列。
+        tables[name] = EvidenceRows(raw, name, ids, columns)
+    supplied: dict[str, list[EvidenceRows]] = defaultdict(list)
+    for (gap_type, name), ids in grouped.items():
+        raw.require_batches(name, ids)
+        fields = ("shipment_no", "signed_date") if gap_type == RECEIPT else (
+            "work_order_no", "sales_order_no", "allocated_qty",
+        )
+        supplied[gap_type].append(EvidenceRows(raw, name, ids, ("ingest_batch_id", *fields)))
+    return tables, {gap_type: chain.from_iterable(rows) for gap_type, rows in supplied.items()}
 
 
-def load_evidence(
-    warehouse: DuckDBManager,
-    workspace_id: int,
-    raw_batches: dict[str, list[int]],
-    supplements: dict[int, tuple[str, str]],
-) -> tuple[Tables, Tables]:
-    if not raw_batches and not supplements:
-        return {}, {}
-    if not (warehouse.data_dir / f"{workspace_id}.duckdb").is_file():
-        raise FileNotFoundError("当前工作空间的落仓文件不存在")
-    with warehouse.connect(workspace_id) as duck:
-        duck.begin()
-        evidence = read_evidence(duck, raw_batches, supplements)
-        duck.commit()
-    return evidence
-
-
-def _latest(rows: list[Row], *keys: str) -> dict[tuple[str, ...], Row]:
+def _latest(rows: Iterable[Row], *keys: str) -> dict[tuple[str, ...], Row]:
     ordered = sorted(rows, key=lambda row: int(text_value(row.get("ingest_batch_id")) or "0"))
     return {tuple(text_value(row.get(key)) for key in keys): row for row in ordered}
 

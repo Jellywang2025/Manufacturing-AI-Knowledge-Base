@@ -6,18 +6,18 @@ from decimal import Decimal, localcontext
 from json import dumps
 from typing import Literal
 
-from duckdb import Error as DuckDBError
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
+from app.modules.analytics.playbook_evidence import DocumentEvidence, Scene
 from app.modules.analytics.overview_service import (
     OTC_METRICS,
     ZERO,
@@ -41,16 +41,14 @@ from app.modules.analytics.playbook_traces import (
 from app.modules.analytics.schemas import Receivable
 from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.knowledge.review_types import SourceAnchor
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_sources import open_warehouse
 from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
 from app.modules.system.service import effective_model
 
-type Scene = Literal["fulfillment", "receivables"]
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLES_DOMAIN = "analytics:metric:receivables"
 RESTRICTED_NOTICE = "另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款"
@@ -88,18 +86,6 @@ MISSING = {
     "receivable_amount": "缺明确应收金额",
     "payment_amount": "到账流水待核",
 }
-
-
-class DocumentEvidence(SourceAnchor):
-    kind: Literal["document"] = "document"
-    document_id: int
-    evidence_id: int
-    filename: str
-    document_version: str
-    contract_no: str
-    contract_record_id: str | None = Field(default=None, exclude=True)
-    label: str
-    restricted: bool
 
 
 class Check(BaseModel):
@@ -918,7 +904,6 @@ def calculate_otc_facts(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
 ) -> AnalysisResult:
     """计算已裁剪的事实、口径和证据，可直接用于企业只读查数。"""
@@ -936,7 +921,7 @@ def calculate_otc_facts(
     if ruling is None:
         raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
     try:
-        with open_warehouse(db, manager, storage, workspace_id) as raw, localcontext(prec=90):
+        with open_warehouse(db, storage, workspace_id) as raw, localcontext(prec=90):
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":
@@ -975,7 +960,7 @@ def calculate_otc_facts(
             result.data_updated_at = max(
                 (as_utc(batch.created_at) for batch in batches), default=None
             )
-    except (DuckDBError, OSError, ValueError):
+    except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
     result.mapping_version_id = mapping.id
     result.ruling_version_id = ruling.id
@@ -997,7 +982,6 @@ def analyze_otc(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
     gateway: ModelGateway,
     cipher: CredentialCipher,
@@ -1010,7 +994,7 @@ def analyze_otc(
     if authorize_model_body is not None and (db.new or db.dirty or db.deleted):
         raise ValueError("受控分析需要独立的只读会话")
     result = calculate_otc_facts(
-        context, scene, business_date, db=db, manager=manager, storage=storage
+        context, scene, business_date, db=db, storage=storage
     )
     apply_guidance(result, db, context, gateway, cipher, authorize_model_body)
     current = verify_scope(db, context) if authorize_model_body is not None else context

@@ -1,39 +1,25 @@
-from _thread import LockType
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from threading import Lock
-from weakref import WeakValueDictionary
 
-from duckdb import DuckDBPyConnection
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
+from app.core.policy import PermissionContext, require_current_web_session
 from app.infra.minio_client import StorageProvider
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
 from app.modules.ingestion.loader_raw import MAX_UPLOAD_BYTES, Archive, RawGrid, parse_upload
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
 from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
-from app.modules.system.models import Workspace, utc_now
+from app.modules.system.models import User, Workspace, utc_now
 from app.modules.system.service import audit
 
 RECEIPT = "missing_receipt_date"
 ALLOCATION = "missing_production_allocation"
-_WRITE_LOCKS: WeakValueDictionary[int, LockType] = WeakValueDictionary()
-_WRITE_LOCKS_GUARD = Lock()
-
-
-def workspace_write_lock(workspace_id: int) -> LockType:
-    # 正在持有或等待的调用保留锁的引用，空闲工作空间的锁可自动回收。
-    with _WRITE_LOCKS_GUARD:
-        lock = _WRITE_LOCKS.get(workspace_id)
-        if lock is None:
-            lock = _WRITE_LOCKS[workspace_id] = Lock()
-        return lock
+QUALITY_WRITE_KEY = 73572012
 
 
 @dataclass(frozen=True)
@@ -196,98 +182,80 @@ def _land_supplement(
     db: Session,
     context: PermissionContext,
     gap: DataGap,
-    warehouse: DuckDBManager,
     storage: StorageProvider,
     archive: Archive,
     rows: list[tuple[str | None, ...]],
-    refresh_quality: Callable[[DuckDBPyConnection], None],
+    refresh_quality: Callable[[RawWorkspace], None],
 ) -> None:
-    workspace_id = gap.workspace_id
-    # 等待工作空间锁前结束授权及缺口查询的读事务。
-    db.commit()
+    workspace_id, gap_id = gap.workspace_id, gap.id
     spec = SUPPLEMENTS[gap.gap_type]
-    table = f'main."{spec.table(gap.id)}"'
     columns = spec.required + spec.optional
-    definitions = ", ".join(f'"{column}" VARCHAR' for column in columns)
-    bindings = ", ".join(["?"] * (len(columns) + 4))
+    batch = DataGapSupplement(workspace_id=workspace_id, gap_id=gap_id, filename=archive.filename)
+    db.add(batch)
+    db.commit()
+    batch_id = batch.id
     key = None
-    # 先落仓后提交台账。复检仅接收完成批次，跨存储故障时半成品不会成为业务依据。
-    with workspace_write_lock(workspace_id):
-        batch = DataGapSupplement(
-            workspace_id=workspace_id, gap_id=gap.id, filename=archive.filename
+    landing_error = "补录未能落仓，请稍后重试"
+    failure_message = landing_error
+    try:
+        key = storage.put(
+            "raw-uploads",
+            workspace_id,
+            f"supplements/{gap_id}/{batch_id}/original{archive.extension}",
+            archive.content,
+            content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
         )
-        db.add(batch)
-        db.commit()
-        batch_id = batch.id
-        landing_error = "补录未能落仓，请稍后重试"
+        raw = RawWorkspace(db.connection(), workspace_id)
+        raw.lock_writes(QUALITY_WRITE_KEY)
+        actor = db.get(User, context.user_id, populate_existing=True) if context.user_id else None
+        require_current_web_session(context, actor)
+        raw.land(
+            spec.table(gap_id), columns, batch_id, "人工补录", utc_now().replace(tzinfo=None),
+            ((row, row[0] or "") for row in rows),
+        )
+        batch.status = "completed"
+        batch.storage_key = key
+        batch.row_count = len(rows)
+        audit(db, context.user_id, workspace_id, "ingestion.gap.supplement", gap_id)
+        db.flush()
+        failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
+        refresh_quality(raw)
         failure_message = landing_error
+        db.commit()
+    except Exception:  # noqa: BLE001  落仓跨多个存储，向经办人返回可操作的错误。
+        db.rollback()
         try:
-            key = storage.put(
-                "raw-uploads",
-                workspace_id,
-                f"supplements/{gap.id}/{batch_id}/original{archive.extension}",
-                archive.content,
-                content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
+            current = db.scalar(
+                select(DataGapSupplement).where(
+                    DataGapSupplement.workspace_id == workspace_id,
+                    DataGapSupplement.id == batch_id,
+                )
             )
-            with warehouse.connect(workspace_id) as duck:
-                duck.begin()
-                duck.execute(
-                    f"CREATE TABLE IF NOT EXISTS {table} ({definitions}, "
-                    "source_system VARCHAR NOT NULL, raw_doc_no VARCHAR NOT NULL, "
-                    "ingest_batch_id BIGINT NOT NULL, ingested_at TIMESTAMP NOT NULL)"
+            if current is not None:
+                if current.status == "completed":
+                    return
+                current.status = "failed"
+                current.storage_key = key
+                audit(
+                    db,
+                    context.user_id,
+                    workspace_id,
+                    "ingestion.gap.supplement_failed",
+                    current.gap_id,
                 )
-                now = utc_now().replace(tzinfo=None)
-                duck.executemany(
-                    f"INSERT INTO {table} VALUES ({bindings})",
-                    [(*row, "人工补录", row[0], batch_id, now) for row in rows],
-                )
-                batch.status = "completed"
-                batch.storage_key = key
-                batch.row_count = len(rows)
-                audit(db, context.user_id, workspace_id, "ingestion.gap.supplement", gap.id)
-                db.flush()
-                # 体检读取同一事务中的补录行，并随补录台账一起发布。
-                failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
-                refresh_quality(duck)
-                db.flush()
-                failure_message = landing_error
-                duck.commit()
                 db.commit()
-        except Exception:  # noqa: BLE001  落仓跨多个存储，向经办人返回可操作的错误。
+        except SQLAlchemyError:  # 元数据库不可用时保留初始批次，以便按批次追溯。
             db.rollback()
-            try:
-                current = db.scalar(
-                    select(DataGapSupplement).where(
-                        DataGapSupplement.workspace_id == workspace_id,
-                        DataGapSupplement.id == batch_id,
-                    )
-                )
-                if current is not None:
-                    if current.status == "completed":
-                        return
-                    current.status = "failed"
-                    current.storage_key = key
-                    audit(
-                        db,
-                        context.user_id,
-                        workspace_id,
-                        "ingestion.gap.supplement_failed",
-                        current.gap_id,
-                    )
-                    db.commit()
-            except SQLAlchemyError:  # 元数据库不可用时保留初始批次，以便按批次追溯。
-                db.rollback()
-            raise HTTPException(503, failure_message) from None
+        raise HTTPException(503, failure_message) from None
 
 
 def upload_supplements(
     db: Session,
     context: PermissionContext,
     gap: DataGap,
-    warehouse: DuckDBManager,
     storage: StorageProvider,
     file: UploadFile,
-    refresh_quality: Callable[[DuckDBPyConnection], None],
+    refresh_quality: Callable[[RawWorkspace], None],
 ) -> GapView:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255 or "\x00" in filename:
@@ -300,7 +268,7 @@ def upload_supplements(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     _land_supplement(
-        db, context, gap, warehouse, storage, Archive(filename, content), rows, refresh_quality
+        db, context, gap, storage, Archive(filename, content), rows, refresh_quality
     )
     return gap_views(db, gap.workspace_id, [gap])[0]
 

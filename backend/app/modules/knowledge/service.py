@@ -346,6 +346,20 @@ def write_upload(
     media_type: str,
     data: bytes,
 ) -> int:
+    document_id = stage_upload(db, context, space, form, object_key, filename, media_type)
+    storage.put(NAMESPACE, space.workspace_id, object_key, data, content_type=media_type)
+    return document_id
+
+
+def stage_upload(
+    db: Session,
+    context: PermissionContext,
+    space: Space,
+    form: UploadInput,
+    object_key: str,
+    filename: str,
+    media_type: str,
+) -> int:
     pending = db.get(PendingUpload, object_key)
     if pending is None:
         raise HTTPException(409, "文件上传已过期，请重试")
@@ -367,7 +381,6 @@ def write_upload(
     db.add(RecognitionJob(document_id=document.id))
     audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
     db.flush()
-    storage.put(NAMESPACE, space.workspace_id, object_key, data, content_type=media_type)
     db.delete(pending)
     return document.id
 
@@ -543,7 +556,6 @@ def update_acl(
         )
     db.add_all(changes)
     audit(db, context.user_id, context.workspace_id, "knowledge.document.acl", document.id)
-    db.commit()
 
 
 def permission_logs(

@@ -16,7 +16,7 @@ from app.modules.analytics.warehouse import (
     business_event_date,
 )
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import identified_contracts
+from app.modules.knowledge.contract_projection_service import identified_contracts
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Binding

@@ -15,6 +15,7 @@ from app.core.policy import PermissionContext, WebContext, require_web_permissio
 from app.infra.db import Database
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge import preview, service
+from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, space_condition
 from app.modules.knowledge.schemas import (
@@ -271,10 +272,8 @@ def acl(document_id: Id, context: Manage, db: Database) -> AccessInput:
 
 @router.put("/documents/{document_id}/acl", status_code=204)
 def change_acl(document_id: Id, form: AccessInput, context: Manage, db: Database) -> None:
-    doc = service.editable_document(db, context, document_id)
-    service.space_for(db, context, doc.space_id, lock=True)
-    doc = service.editable_document(db, context, document_id, lock=True)
-    service.update_acl(db, context, doc, form)
+    stage_document_acl(document_id, form, context, db)
+    db.commit()
 
 
 @router.get("/documents/{document_id}/permission-logs", response_model=list[PermissionLogView])

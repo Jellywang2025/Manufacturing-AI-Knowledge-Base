@@ -1,14 +1,15 @@
 from collections import defaultdict
 from typing import Annotated
 
-import duckdb
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, require_web_permission
 from app.infra.db import Database
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import data_gap_service as gaps
 from app.modules.ingestion import quality_engine as engine
 from app.modules.ingestion import reconciliation_service as reconciliation
@@ -123,22 +124,19 @@ def _record_check(
 
 
 @router.post("/quality/checks", status_code=201)
-def run_check(request: Request, db: Database, context: QualityExecute) -> QualityView:
+def run_check(db: Database, context: QualityExecute) -> QualityView:
     workspace_id = context.selected_workspace()
-    db.commit()  # 先结束授权查询的读事务，再等待工作空间锁。
-    # 手动体检与补录复检顺序发布，避免较旧快照覆盖最新补录结果。
-    with gaps.workspace_write_lock(workspace_id):
-        try:
-            tables, supplements = engine.load_evidence(
-                request.app.state.duckdb_manager,
-                workspace_id,
-                _raw_batches(db, workspace_id),
-                gaps.supplement_targets(db, workspace_id),
-            )
-        except (duckdb.Error, OSError, ValueError):
-            raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
+    raw = RawWorkspace(db.connection(), workspace_id)
+    # 串行发布体检与补录复检，同一工作空间的查询不受这把锁影响。
+    raw.lock_writes(gaps.QUALITY_WRITE_KEY)
+    try:
+        tables, supplements = engine.read_evidence(
+            raw, _raw_batches(db, workspace_id), gaps.supplement_targets(db, workspace_id),
+        )
         run, issues = _record_check(db, context, tables, supplements)
         db.commit()
+    except (SQLAlchemyError, OSError, ValueError):
+        raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
     return _view(run, issues)
 
 
@@ -269,11 +267,11 @@ def upload_supplements(
 ) -> GapView:
     workspace_id = context.selected_workspace()
 
-    def refresh_quality(duck: duckdb.DuckDBPyConnection) -> None:
+    def refresh_quality(raw: RawWorkspace) -> None:
         raw_batches = _raw_batches(db, workspace_id)
         if raw_batches or _run(db, workspace_id) is not None:
             tables, supplements = engine.read_evidence(
-                duck, raw_batches, gaps.supplement_targets(db, workspace_id)
+                raw, raw_batches, gaps.supplement_targets(db, workspace_id)
             )
             _record_check(db, context, tables, supplements)
 
@@ -281,7 +279,6 @@ def upload_supplements(
         db,
         context,
         _gap(db, context, gap_id),
-        request.app.state.duckdb_manager,
         request.app.state.storage_provider,
         file,
         refresh_quality,

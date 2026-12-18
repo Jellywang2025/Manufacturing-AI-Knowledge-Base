@@ -18,7 +18,7 @@ from uuid import UUID
 import anyio
 from anyio.abc import ObjectSendStream, TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from mcp import types
@@ -336,7 +336,6 @@ class EnterpriseRequest:
                 form.scene,
                 form.business_date,
                 db=db,
-                manager=runtime.duckdb_manager,
                 storage=runtime.storage_provider,
                 gateway=runtime.model_gateway,
                 cipher=runtime.credential_cipher,
@@ -1067,11 +1066,8 @@ def enforce_origin(request: Request) -> None:
         raise HTTPException(403, FORBIDDEN)
 
 
-async def run_stdio() -> None:
-    from app.main import create_app
-
+async def run_stdio(app: FastAPI) -> None:
     sdk_private_logging()
-    app = create_app()
     token = os.environ.get("MAKB_MCP_TOKEN")
     request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
     credentials = (
@@ -1090,11 +1086,13 @@ async def run_stdio() -> None:
 
 
 if __name__ == "__main__":
+    # 兼容原 stdio 命令；应用装配只由命令入口触发。
+    from app.main import create_app
+    from app.modules.mcp_server.router_fde import run_fde_stdio
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--surface", choices=("enterprise", "fde"), default="enterprise")
     if parser.parse_args().surface == "fde":
-        from app.modules.mcp_server.router_fde import run_fde_stdio
-
-        asyncio.run(run_fde_stdio())
+        asyncio.run(run_fde_stdio(create_app()))
     else:
-        asyncio.run(run_stdio())
+        asyncio.run(run_stdio(create_app()))

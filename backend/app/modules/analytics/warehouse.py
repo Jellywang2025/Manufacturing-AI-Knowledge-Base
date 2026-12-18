@@ -9,9 +9,13 @@ from sqlalchemy.orm import Session
 from sqlglot import exp
 
 from app.core.policy import PermissionContext
+from app.infra.raw_warehouse import workspace_namespace
 from app.modules.analytics.sql_guard import QueryAccess, checked_select, column
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import contract_projections, identified_contracts
+from app.modules.knowledge.contract_projection_service import (
+    contract_projections,
+    identified_contracts,
+)
 from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Binding, Draft
@@ -123,7 +127,7 @@ class AnalyticsWarehouse:
         projection = exp.select(*(column(name) for name in columns)).from_(
             exp.Table(
                 this=exp.to_identifier(binding.source.table_name, quoted=True),
-                db=exp.to_identifier("main"),
+                db=exp.to_identifier(workspace_namespace(warehouse.workspace_id), quoted=True),
             )
         )
         access = QueryAccess(
@@ -140,25 +144,15 @@ class AnalyticsWarehouse:
             relation_column,
             keys,
             within_scope,
-            (
-                tuple(table.columns)
-                if any(name.casefold() == "rowid" for name in table.columns)
-                else ()
-            )
-            if identity
-            else None,
-            tuple(table.columns) if fingerprint else (),
+            include_identity=identity,
+            include_fingerprint=fingerprint,
         )
-        result = warehouse.raw.execute(
-            checked_select(projection.sql("duckdb"), access, self.context)
-        )
-        while page := result.fetchmany(2048):
+        checked = checked_select(projection.sql("postgres"), access, self.context)
+        for row in checked.rows(warehouse.raw):
             if day is None or signed_column is None:
-                yield from page
-            else:
-                for row in page:
-                    if (signed := business_event_date(row[-1])) is None or signed <= day:
-                        yield row[:-1]
+                yield row
+            elif (signed := business_event_date(row[-1])) is None or signed <= day:
+                yield row[:-1]
 
     def rows(
         self,
