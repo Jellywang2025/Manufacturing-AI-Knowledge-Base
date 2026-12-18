@@ -291,7 +291,9 @@ def save_supplement(
     uploaded: list[StoredAttachment] = []
     committed_identity = None
     try:
-        # 外部对象写入在数据库业务锁之外；进入事务后重新检查权限、版本和有效台账。
+        # 附件写入前结束入口鉴权的读事务，随后重新校验权限、版本和有效台账。
+        if files:
+            db.rollback()
         for entry in files:
             key = f"analytics-settlement/{uuid4().hex}"
             uploaded.append(StoredAttachment(entry.filename, key))

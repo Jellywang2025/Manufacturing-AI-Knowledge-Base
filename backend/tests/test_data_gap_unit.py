@@ -1,8 +1,10 @@
+import os
 from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
@@ -27,12 +29,13 @@ from tests.test_ingestion_quality_contract import (
 )
 from tests.test_ingestion_raw_contract import BATCHES, CSV_MIME, UPLOADS, Auth
 from tests.test_ingestion_raw_contract import workspace_client as ingestion_workspace_client
+from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import ObjectId, assert_status
 
 workspace_client = ingestion_workspace_client
 
 
-def test_quality_and_supplement_locks_are_scoped_to_exact_workspace(
+def test_supplement_receipts_are_scoped_to_exact_workspace(
     isolated_env: dict[str, str],
 ) -> None:
     engine = make_engine(DatabaseSettings(database_url=SecretStr(isolated_env["DATABASE_URL"])))
@@ -40,11 +43,32 @@ def test_quality_and_supplement_locks_are_scoped_to_exact_workspace(
         with engine.begin() as connection:
             first = RawWorkspace(connection, 1)
             second = RawWorkspace(connection, 33)
-            first.lock_writes(QUALITY_WRITE_KEY)
             first.land("supplement_fixture", ("doc",), 1, "fixture", datetime.now(UTC), [(("A",), "A")])
-            second.lock_writes(QUALITY_WRITE_KEY)
             assert second.receipt("supplement_fixture", 1) is None
             assert first.receipt("supplement_fixture", 1) == (1, None)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的事务级写锁",
+)
+def test_quality_and_supplement_locks_are_scoped_to_exact_workspace() -> None:
+    engine = make_engine(DatabaseSettings(database_url=SecretStr(os.environ["DATABASE_URL"])))
+    try:
+        with engine.begin() as holder:
+            RawWorkspace(holder, 1).lock_writes(QUALITY_WRITE_KEY)
+            with engine.begin() as independent:
+                independent.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+                RawWorkspace(independent, 33).lock_writes(QUALITY_WRITE_KEY)
+            with pytest.raises(OperationalError) as conflict, engine.begin() as contender:
+                contender.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+                RawWorkspace(contender, 1).lock_writes(QUALITY_WRITE_KEY)
+            assert getattr(conflict.value.orig, "sqlstate", None) == "55P03"
+        with engine.begin() as released:
+            released.exec_driver_sql("SET LOCAL lock_timeout = '300ms'")
+            RawWorkspace(released, 1).lock_writes(QUALITY_WRITE_KEY)
     finally:
         engine.dispose()
 

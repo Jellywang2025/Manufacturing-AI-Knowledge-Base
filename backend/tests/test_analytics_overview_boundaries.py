@@ -1,11 +1,14 @@
 import json
+import os
 from datetime import datetime
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.infra.minio_client import StorageProvider
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
 from app.modules.system.models import AuditLog, DataScope
 from tests.raw_warehouse_support import raw_at, rows_at
@@ -24,6 +27,7 @@ from tests.test_analytics_overview_contract import (
     supplement_path,
 )
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
+from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 
 
 @pytest.mark.parametrize(
@@ -80,6 +84,42 @@ def test_business_scope_pre_filters_warehouse(
         ):
             with pytest.raises(ValueError):
                 checked_select(statement, access, context)
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的活动事务视图",
+)
+def test_settlement_attachment_put_has_no_open_database_transaction(
+    case: Case, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    state = case.client.app.state  # type: ignore[union-attr]
+    storage: StorageProvider = state.storage_provider
+    put = storage.put
+    protocol: list[str] = []
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        with state.session_factory() as observer:
+            assert observer.connection().dialect.name == "postgresql"
+            assert observer.scalar(text("""
+                SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND xact_start IS NOT NULL
+            """)) == 0
+        protocol.append(namespace)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "put", observe_put)
+    route = supplement_path(record(case, "HT-77"))
+    response = case.client.post(
+        route, headers=case.editor.auth,
+        data={"basis": json.dumps({"due_date": case.day(-1), "explanation": "核对附件"})},
+        files=[("attachments", ("合成结算.pdf", b"%PDF-1.4\n%%EOF", "application/pdf"))],
+    )
+    checked(response, 204)
+    assert protocol == ["enterprise-docs"]
+    (saved,) = read_list(case.client, case.editor.auth, f"{route}/history")
+    assert len(saved["attachments"]) == 1
 
 
 def test_settings_history_and_attachment_use_current_record_scope(case: Case) -> None:  # noqa: F811

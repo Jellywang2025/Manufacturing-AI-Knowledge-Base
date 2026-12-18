@@ -133,6 +133,6 @@ def test_governance_audit_keeps_real_transitions_without_source_values(
         "allow_download": False,
         "space_id": space,
     }
-    encoded = json.dumps(snapshots, ensure_ascii=False)
+    encoded = json.dumps([row.diff for row in results], ensure_ascii=False)
     for forbidden in (secret_note, secret_filename, external_address, selected):
         assert forbidden not in encoded

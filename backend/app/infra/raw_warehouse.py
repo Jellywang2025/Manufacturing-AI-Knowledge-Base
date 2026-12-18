@@ -1,10 +1,13 @@
 """工作空间原始表的事务内目录、分列落仓和参数化读投影。"""
 
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
+from heapq import merge
+from itertools import batched
 from json import dumps
 from typing import Any, cast
 
@@ -27,6 +30,7 @@ ROW_NUMBER = RowWitness.NUMBER
 FINGERPRINT = RowWitness.FINGERPRINT
 type RawColumn = str | RowWitness
 _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
+_SQLITE_COMPOUND_TERMS = 256
 _SPACE = "".join(
     chr(value)
     for value in (
@@ -343,7 +347,10 @@ class RawWorkspace:
                 batch_id=batch_id,
                 row_count=row_count,
                 source_digest=source_digest,
-                fields=list(columns if batch_fields is None else batch_fields),
+                fields={
+                    "columns": list(columns if batch_fields is None else batch_fields),
+                    "physical": layout.physical,
+                },
             )
         )
         return row_count
@@ -369,6 +376,8 @@ class RawWorkspace:
         )
         if fields is None:
             raise ValueError("未找到落仓批次的原始表头")
+        if isinstance(fields, dict):
+            fields = fields["columns"]
         return {name.casefold() for name in fields}
 
     def _field(
@@ -400,8 +409,6 @@ class RawWorkspace:
                 for row in rows:
                     copier.write_row(row)
         else:
-            from itertools import batched
-
             for page in batched(rows, 1024):
                 self.connection.execute(
                     table.insert(),
@@ -427,6 +434,31 @@ class RawWorkspace:
         elements = sa.func.json_each(sa.bindparam(parameter, dumps(values))).table_valued("value")
         return column.in_(sa.select(elements.c.value))
 
+    def _batch_layouts(self, table: str, batch_ids: Sequence[int]) -> list[RawLayout]:
+        key = table.casefold()
+        available = self.layouts.get(key, [])
+        if not available:
+            return available
+        cols = self.receipts.c
+        wanted = set()
+        for fields in self.connection.scalars(
+            sa.select(cols.fields).where(
+                cols.logical_key == key,
+                self._members(cols.batch_id, "layout_batches", batch_ids, text=False),
+            )
+        ):
+            # 早期回执只有表头，需兼容批次在任一物理布局的情况。
+            if isinstance(fields, list):
+                return available
+            wanted.add(fields["physical"])
+        selected = [layout for layout in available if layout.physical in wanted]
+        if len(selected) != len(wanted):
+            self._layouts = self._read_layouts()
+            selected = [layout for layout in self.layouts.get(key, []) if layout.physical in wanted]
+            if len(selected) != len(wanted):
+                raise ValueError("落仓回执引用的物理布局不存在")
+        return selected
+
     def rows(
         self,
         table: str,
@@ -436,8 +468,10 @@ class RawWorkspace:
         relation: RawFilter | None = None,
         organization: Sequence[RawFilter] | None = None,
     ) -> Iterator[tuple[object, ...]]:
-        layouts = self.layouts.get(table.casefold(), [])
-        if not batch_ids or not layouts or organization == ():
+        if not batch_ids or organization == ():
+            return
+        layouts = self._batch_layouts(table, batch_ids)
+        if not layouts:
             return
         filters = (*((relation,) if relation else ()), *(organization or ()))
         known = {name.casefold() for name in (*TRACE, *self.columns(table))}
@@ -485,11 +519,19 @@ class RawWorkspace:
                 .select_from(raw)
                 .where(*where)
             )
-        query = (queries[0] if len(queries) == 1 else sa.union_all(*queries)).order_by(
-            "batch",
-            "position",
-        )
-        with self.connection.execute(query) as result:
-            while page := result.fetchmany(2048):
-                for row in page:
+        groups = (tuple(queries),) if self.postgres else batched(queries, _SQLITE_COMPOUND_TERMS)
+        with ExitStack() as stack:
+            results = []
+            for group in groups:
+                query = group[0] if len(group) == 1 else sa.union_all(*group)
+                results.append(
+                    stack.enter_context(self.connection.execute(query.order_by("batch", "position")))
+                )
+            if len(results) == 1:
+                while page := results[0].fetchmany(2048):
+                    for row in page:
+                        yield tuple(_decode(value) for value in row[: len(columns)])
+            else:
+                # SQLite 限制单条复合查询的分支数，合并有序结果保留全局行次序。
+                for row in merge(*results, key=lambda row: (row[-2], row[-1])):
                     yield tuple(_decode(value) for value in row[: len(columns)])

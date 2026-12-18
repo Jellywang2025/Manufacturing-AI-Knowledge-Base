@@ -1,14 +1,17 @@
 """AC-02 通过正式上传和映射数据源验证原始层。"""
 
 import os
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import psycopg
 import pytest
 from psycopg import sql
-from sqlalchemy import inspect, make_url
+from sqlalchemy import inspect, make_url, update
 from sqlalchemy.engine import Engine
 
+from app.infra.raw_warehouse import ROW_NUMBER
+from tests.raw_warehouse_support import raw_at
 from tests.test_ingestion_raw_contract import UPLOADS
 from tests.test_system_contract import (
     OpenClient,
@@ -38,6 +41,34 @@ def warehouse_database(isolated_env: dict[str, str], monkeypatch: pytest.MonkeyP
             yield
         finally:
             control.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
+def test_sqlite_reads_historical_batches_across_compound_query_limit(
+    isolated_env: dict[str, str],
+) -> None:
+    with raw_at(isolated_env, 61) as raw, raw.connection.begin():
+        assert raw.connection.dialect.name == "sqlite"
+        table = "raw_many_layouts"
+        count = 501
+        for number in range(1, count + 1):
+            raw.land(
+                table, (f"field_{number}",), number, "fixture", datetime.now(UTC),
+                [((str(number),), str(number))],
+            )
+        assert len(raw.layouts[table]) == count
+        fields = ("ingest_batch_id", ROW_NUMBER, "raw_doc_no", "field_1")
+        assert list(raw.rows(table, fields, (1,))) == [(1, 1, "1", "1")]
+        batch_ids = tuple(range(count, 0, -1))
+        expected = [
+            (number, 1, str(number), "1" if number == 1 else None)
+            for number in range(1, count + 1)
+        ]
+        assert list(raw.rows(table, fields, batch_ids)) == expected
+        # 旧回执只记录批次表头。混合读取仍要找全历史行并保持稳定顺序。
+        raw.connection.execute(
+            update(raw.receipts).where(raw.receipts.c.batch_id == 1).values(fields=["field_1"])
+        )
+        assert list(raw.rows(table, fields, batch_ids)) == expected
 
 
 @pytest.mark.usefixtures("warehouse_database")
