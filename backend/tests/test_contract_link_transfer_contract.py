@@ -16,6 +16,7 @@ from knowledge_qa_support import (
     upload_original,
 )
 from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -363,6 +364,37 @@ def wait_for_contract_lock(case: ContractReview, holder: int, table: str) -> boo
             Event().wait(0.05)
 
 
+def queue_confirmation_behind_space(
+    case: ContractReview, pool: ThreadPoolExecutor, blocker: Session, headers: dict[str, str],
+):
+    # 先让合同请求拿到工作空间锁。否则预索引可能先等在资料空间，
+    # 使合同请求实际等在工作空间，无法验证本用例指定的第二处等待。
+    ready, proceed = Event(), Event()
+    engine = blocker.get_bind()
+
+    def after_workspace(_connection, _cursor, statement, _parameters, _context, _many) -> None:
+        if "FROM sys_workspace" in statement and statement.endswith("FOR NO KEY UPDATE"):
+            ready.set()
+            assert proceed.wait(5)
+
+    event.listen(engine, "after_cursor_execute", after_workspace)
+    try:
+        pending = pool.submit(
+            case.client.put, contract_link_path(case.document),
+            headers=headers, json={"record_id": case.record_id},
+        )
+        try:
+            assert ready.wait(5)
+            space = blocker.get(Space, case.space, with_for_update=True)
+            assert space is not None
+        finally:
+            proceed.set()
+        wait_for_contract_lock(case, backend_pid(blocker), "kb_space")
+        return pending, space
+    finally:
+        event.remove(engine, "after_cursor_execute", after_workspace)
+
+
 def test_contract_confirmation_validates_web_session_after_waiting_for_space_lock(
     contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -372,9 +404,7 @@ def test_contract_confirmation_validates_web_session_after_waiting_for_space_loc
     factory = client.app.state.session_factory  # type: ignore[union-attr]
     short, expire = short_upload_session(client.app, case.actor, monkeypatch)  # type: ignore[arg-type]
     with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
-        assert blocker.get(Space, case.space, with_for_update=True) is not None
-        pending = pool.submit(client.put, path, headers=short, json=payload)
-        wait_for_contract_lock(case, backend_pid(blocker), "kb_space")
+        pending, _ = queue_confirmation_behind_space(case, pool, blocker, short)
         expire()
         blocker.commit()
         response = pending.result(timeout=10)
@@ -395,21 +425,16 @@ def test_contract_confirmation_serializes_with_qa_and_space_writes(
     path = contract_link_path(case.document)
     with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
         blocker.execute(text("SET LOCAL lock_timeout = '1500ms'"))
-        space = None
         if competitor == "qa":
             assert blocker.get(Workspace, case.workspace, with_for_update={"read": True}) is not None
-        else:
-            space = blocker.get(Space, case.space, with_for_update=True)
-            assert space is not None
-        pid = backend_pid(blocker)
-        pending = pool.submit(case.client.put, path, headers=case.actor, json={"record_id": case.record_id})
-        if competitor == "qa":
-            no_key_update = wait_for_contract_lock(case, pid, "sys_workspace")
+            pending = pool.submit(
+                case.client.put, path, headers=case.actor, json={"record_id": case.record_id},
+            )
+            no_key_update = wait_for_contract_lock(case, backend_pid(blocker), "sys_workspace")
             lock_material(blocker, case.workspace, case.space, {case.document})
             assert no_key_update is True
         else:
-            assert space is not None
-            wait_for_contract_lock(case, pid, "kb_space")
+            pending, space = queue_confirmation_behind_space(case, pool, blocker, case.actor)
             space.name = "已核对资料空间"
             audit(blocker, case.actor_id, case.workspace, "knowledge.space.update", case.space)
             blocker.flush()
