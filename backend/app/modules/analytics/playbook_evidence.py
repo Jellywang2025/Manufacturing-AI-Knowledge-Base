@@ -16,7 +16,7 @@ from app.modules.analytics.overview_service import business_event_date
 from app.modules.analytics.playbook_traces import FulfillmentWarehouse, ReceivablesWarehouse
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.ingestion.quality_values import date_value
-from app.modules.knowledge.contract_router import (
+from app.modules.knowledge.contract_projection_service import (
     ContractRecord,
     automatic,
     displayed_amount,

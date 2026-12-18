@@ -28,8 +28,8 @@ from test_system_contract import (
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine, migrate
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import LocalFsStorageProvider
+from app.infra.raw_warehouse import workspace_namespace
 
 
 def test_repeated_programmatic_migrations_keep_backend_import_path_stable(
@@ -208,9 +208,11 @@ def test_short_model_key_is_protected_in_cross_fields(
 
 
 @pytest.mark.parametrize("segment", ["../foreign", "C:private", "FACTORY-A", "nul"])
-def test_duckdb_workspace_id_cannot_alias_other_paths(tmp_path, segment: str) -> None:
+def test_raw_workspace_id_cannot_alias_other_namespaces(tmp_path, segment: str) -> None:
     with pytest.raises(ValueError, match="无效的工作空间"):
-        DuckDBManager(tmp_path).connect(segment)
+        LocalFsStorageProvider(tmp_path).put("raw-uploads", segment, "raw.csv", b"fixture")
+    with pytest.raises(ValueError, match="无效的工作空间"):
+        workspace_namespace(segment)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.parametrize("key", ["x/../report.pdf", "file:private", "NUL.txt", "x//report.pdf"])

@@ -13,7 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from app.infra.duckdb_manager import DuckDBManager
+from app.infra.raw_warehouse import RawFilter
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_ingestion_raw_contract import Auth
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_ontology_mapping_contract import MAPPINGS, Rows, activate, land_sheet, validate
@@ -491,30 +492,27 @@ def test_public_prerequisites_and_source_documents(
     assert (batch["status"], batch["row_count"]) == ("completed", 3)
     # 台账已走公开上传；这里只读核对原单，避免把错用夹具误报为经营红灯。
     workspace = case.reader.workspace
-    with DuckDBManager(isolated_env["DUCKDB_DATA_DIR"]).connect(workspace, read_only=True) as raw:
-        assert raw.execute(
-            "SELECT raw_doc_no, sales_order_no, shipped_quantity, customer_signed_at, signed_quantity "
-            "FROM raw_overview_shipments ORDER BY raw_doc_no"
-        ).fetchall() == [
+    with raw_at(isolated_env, workspace) as raw:
+        assert rows_at(raw, "raw_overview_shipments", (
+            "raw_doc_no", "sales_order_no", "shipped_quantity", "customer_signed_at", "signed_quantity",
+        )) == [
             ("SH-101", "0007", "30", case.day(-5), "25"),
             ("SH-102", "0012", "45", case.day(-5), "40"),
             ("SH-103", "0019", "55", None, None),
         ]
-        assert raw.execute(
-            'SELECT order_quantity, promised_date, "征询函编号", "征询拟交期", "补充协议是否签署" '
-            "FROM raw_overview_sales_orders WHERE raw_doc_no = '0007'"
-        ).fetchone() == ("60", case.day(-3), "LF-01", case.day(20), "否")
-        assert raw.execute(
-            'SELECT raw_doc_no, contract_amount, "合同约定预付款", "付款节点", "正式到期日", '
-            '"结算台账金额" FROM raw_overview_contracts '
-            "WHERE raw_doc_no IN ('HT-77', 'HT-88') ORDER BY raw_doc_no"
-        ).fetchall() == [
+        assert rows_at(raw, "raw_overview_sales_orders", (
+            "order_quantity", "promised_date", "征询函编号", "征询拟交期", "补充协议是否签署",
+        ), relation=RawFilter("raw_doc_no", ("0007",))) == [
+            ("60", case.day(-3), "LF-01", case.day(20), "否"),
+        ]
+        assert rows_at(raw, "raw_overview_contracts", (
+            "raw_doc_no", "contract_amount", "合同约定预付款", "付款节点", "正式到期日", "结算台账金额",
+        ), relation=RawFilter("raw_doc_no", ("HT-77", "HT-88"))) == [
             ("HT-77", "1000", "300", None, None, "1000"),
             ("HT-88", "1200", None, None, None, "1300"),
         ]
-        assert raw.execute(
-            "SELECT raw_doc_no, payment_amount FROM raw_overview_payments WHERE contract_no = 'HT-77'"
-        ).fetchall() == [("PAY-PRE-77", "300")]
+        assert rows_at(raw, "raw_overview_payments", ("raw_doc_no", "payment_amount"),
+                       relation=RawFilter("contract_no", ("HT-77",))) == [("PAY-PRE-77", "300")]
 
 
 def orders(data: JsonObject) -> dict[str, JsonObject]:

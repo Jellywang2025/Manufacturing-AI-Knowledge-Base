@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from mcp import types
 from mcp.server import Server
@@ -495,11 +495,8 @@ def fde_protocol_router() -> APIRouter:
     )
 
 
-async def run_fde_stdio() -> None:
-    from app.main import create_app
-
+async def run_fde_stdio(app: FastAPI) -> None:
     sdk_private_logging()
-    app = create_app()
     token = os.environ.get("MAKB_FDE_MCP_TOKEN")
     request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
     credentials = (

@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import PurePath
 
-from duckdb import Error as DuckDBError
 from fastapi import HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.modules.ingestion.models import IngestionBatch
@@ -61,10 +61,10 @@ def active_mapping(db: Session, workspace_id: int) -> MappingVersion | None:
 def ruling_warehouse(request: Request, db: Session, workspace_id: int) -> Iterator[Warehouse]:
     try:
         with open_warehouse(
-            db, request.app.state.duckdb_manager, request.app.state.storage_provider, workspace_id
+            db, request.app.state.storage_provider, workspace_id
         ) as warehouse:
             yield warehouse
-    except (DuckDBError, OSError, ValueError):
+    except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
 
 

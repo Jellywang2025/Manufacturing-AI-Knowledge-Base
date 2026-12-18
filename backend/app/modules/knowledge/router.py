@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from functools import partial
 from typing import Annotated
 from urllib.parse import quote
 
@@ -15,6 +16,7 @@ from app.core.policy import PermissionContext, WebContext, require_web_permissio
 from app.infra.db import Database
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge import preview, service
+from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, space_condition
 from app.modules.knowledge.schemas import (
@@ -27,8 +29,10 @@ from app.modules.knowledge.schemas import (
     UploadInput,
 )
 from app.modules.knowledge.service import NAMESPACE, NO_STORE
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.system.models import Department, User
 from app.modules.system.schemas import Id
+from app.web_authority import Bearer, current_web_authority
 
 Read = Annotated[PermissionContext, Depends(require_web_permission(READ))]
 Upload = Annotated[PermissionContext, Depends(require_web_permission(UPLOAD))]
@@ -187,13 +191,15 @@ def upload(
     context: Upload,
     db: Database,
     parts: Annotated[tuple[UploadInput, str, bytes], Depends(upload_parts)],
+    credentials: Bearer,
 ) -> dict[str, int]:
     form, filename, data = parts
     media_type = preview.validate_file(data)
     storage: StorageProvider = request.app.state.storage_provider
     try:
         document_id = service.upload_document(
-            db, context, space_id, form, storage, filename, media_type, data
+            db, context, space_id, form, storage, filename, media_type, data,
+            authorize=partial(current_upload_authority, request, db, context, credentials),
         )
     except (MinioException, HTTPError, OSError):
         raise HTTPException(503, "文件暂时无法存储，请重试") from None
@@ -270,11 +276,13 @@ def acl(document_id: Id, context: Manage, db: Database) -> AccessInput:
 
 
 @router.put("/documents/{document_id}/acl", status_code=204)
-def change_acl(document_id: Id, form: AccessInput, context: Manage, db: Database) -> None:
-    doc = service.editable_document(db, context, document_id)
-    service.space_for(db, context, doc.space_id, lock=True)
-    doc = service.editable_document(db, context, document_id, lock=True)
-    service.update_acl(db, context, doc, form)
+def change_acl(
+    document_id: Id, form: AccessInput, request: Request, context: Manage, db: Database,
+    credentials: Bearer,
+) -> None:
+    authorize = partial(current_web_authority, request, db, context, credentials)
+    stage_document_acl(document_id, form, context, db, authorize=authorize)
+    db.commit()
 
 
 @router.get("/documents/{document_id}/permission-logs", response_model=list[PermissionLogView])

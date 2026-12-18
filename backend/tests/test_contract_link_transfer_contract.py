@@ -1,8 +1,13 @@
 """工单 #15，AC-06：从真实合同台账、资料库和实施档案验证受控原件。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from threading import Event
+from time import monotonic
 from urllib.parse import quote
 
 import knowledge_qa_support as support
+import pytest
 from fastapi.testclient import TestClient
 from knowledge_qa_support import (
     ModelTraffic,
@@ -10,6 +15,8 @@ from knowledge_qa_support import (
     recognized,
     upload_original,
 )
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session, sessionmaker
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -43,6 +50,14 @@ from test_system_contract import (
     serialized,
 )
 
+from app.modules.knowledge.models import Space
+from app.modules.knowledge.qa_material import lock_material
+from app.modules.knowledge.qa_models import ContractLink
+from app.modules.ontology import mapping_service
+from app.modules.system.models import AuditLog, Workspace
+from app.modules.system.service import audit
+from tests.raw_warehouse_support import backend_pid
+from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, landed_mapping
 
 CONTRACTS = f"{API}/knowledge/contracts"
@@ -260,6 +275,189 @@ def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_han
     (reopened_record,) = contract_records(client, reader.auth, "HT-01")
     assert "号码模糊.pdf" not in serialized(reopened_record)
     assert all(item["id"] != pending for item in reopened_record["documents"])
+
+
+@dataclass(frozen=True)
+class ContractReview:
+    client: TestClient
+    admin: dict[str, str]
+    actor: dict[str, str]
+    actor_id: int
+    workspace: int
+    space: int
+    document: int
+    record_id: str
+    mapping: JsonObject
+
+    def saved(self) -> tuple[str | None, list[int]]:
+        with self.client.app.state.session_factory() as db:  # type: ignore[union-attr]
+            link = db.get(ContractLink, self.document)
+            events = db.scalars(
+                select(AuditLog.id).where(
+                    AuditLog.workspace_id == self.workspace,
+                    AuditLog.resource_id == self.document,
+                    AuditLog.action == "knowledge.contract.confirm",
+                ),
+            )
+            return (link.record_id if link is not None else None), list(events)
+
+
+@pytest.fixture
+def contract_review(qa_library: Library, model_traffic: ModelTraffic) -> ContractReview:
+    client, token, workspace = qa_library
+    admin = headers(token, workspace)
+    mapping = landed_mapping(client, admin, merged=False)
+    activate(client, admin, mapping)
+    department = create_department(client, admin, "合同经办部")
+    role = create_role(
+        client, admin, role_payload(
+            "ALL", permissions=[*LIBRARY_PERMISSIONS, "knowledge:manage", "ontology:mapping:read"],
+        ),
+    )
+    clerk = member(client, workspace, admin, "contract_short_session", department["id"], role["id"])
+    space = create_space(client, admin, "待确认合同", [clerk])
+    document = upload_original(
+        client, clerk.auth, space, "待确认.pdf", contract_pdf("HT-0?", CUSTOMER),
+        scope_type="USER", user_grants=[user_access(clerk)],
+    )
+    (record,) = contract_records(client, clerk.auth, "HT-01")
+    return ContractReview(
+        client, admin, clerk.auth, int(clerk.id), int(workspace), int(space), int(document),
+        record["id"], mapping,
+    )
+
+
+def wait_for_contract_lock(factory: sessionmaker[Session], holder: int, table: str) -> bool:
+    # 识别索引也可能排队。只接受正式合同请求对应的写锁等待。
+    deadline = monotonic() + 5
+    with factory() as observer:
+        while True:
+            no_key_update = observer.scalar(text("""
+                SELECT query LIKE '%FOR NO KEY UPDATE' FROM pg_stat_activity
+                WHERE :holder = ANY(pg_blocking_pids(pid)) AND query LIKE :target
+                  AND (query LIKE '%FOR UPDATE' OR query LIKE '%FOR NO KEY UPDATE')
+            """), {"holder": holder, "target": f"%FROM {table}%"})
+            observer.rollback()
+            if no_key_update is not None:
+                return no_key_update
+            assert monotonic() < deadline
+            Event().wait(0.05)
+
+
+def test_contract_confirmation_validates_web_session_after_waiting_for_space_lock(
+    contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = contract_review
+    client = case.client
+    path, payload = contract_link_path(case.document), {"record_id": case.record_id}
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+    short, expire = short_upload_session(client.app, case.actor, monkeypatch)  # type: ignore[arg-type]
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
+        assert blocker.get(Space, case.space, with_for_update=True) is not None
+        pending = pool.submit(client.put, path, headers=short, json=payload)
+        wait_for_contract_lock(factory, backend_pid(blocker), "kb_space")
+        expire()
+        blocker.commit()
+        response = pending.result(timeout=10)
+
+    assert_status(response, 401)
+    assert case.saved() == (None, [])
+    assert_status(client.put(path, headers=case.actor, json=payload), 200)
+    record_id, events = case.saved()
+    assert record_id == case.record_id and len(events) == 1
+
+
+@pytest.mark.parametrize("competitor", ["qa", "space_audit"])
+def test_contract_confirmation_serializes_with_qa_and_space_writes(
+    contract_review: ContractReview, competitor: str,
+) -> None:
+    case = contract_review
+    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
+    path = contract_link_path(case.document)
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
+        blocker.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+        space = None
+        if competitor == "qa":
+            assert blocker.get(Workspace, case.workspace, with_for_update={"read": True}) is not None
+        else:
+            space = blocker.get(Space, case.space, with_for_update=True)
+            assert space is not None
+        pid = backend_pid(blocker)
+        pending = pool.submit(case.client.put, path, headers=case.actor, json={"record_id": case.record_id})
+        if competitor == "qa":
+            no_key_update = wait_for_contract_lock(factory, pid, "sys_workspace")
+            lock_material(blocker, case.workspace, case.space, {case.document})
+            assert no_key_update is True
+        else:
+            assert space is not None
+            wait_for_contract_lock(factory, pid, "kb_space")
+            space.name = "已核对资料空间"
+            audit(blocker, case.actor_id, case.workspace, "knowledge.space.update", case.space)
+            blocker.flush()
+        blocker.commit()
+        response = pending.result(timeout=10)
+
+    assert_status(response, 200)
+    record_id, events = case.saved()
+    assert record_id == case.record_id and len(events) == 1
+    if competitor == "space_audit":
+        with factory() as db:
+            assert db.scalar(select(Space.name).where(Space.id == case.space)) == "已核对资料空间"
+            assert db.scalar(select(AuditLog.id).where(
+                AuditLog.workspace_id == case.workspace,
+                AuditLog.action == "knowledge.space.update",
+                AuditLog.resource_id == case.space,
+            )) is not None
+
+
+def test_contract_confirmation_uses_mapping_published_while_waiting(
+    contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = contract_review
+    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
+    land_sheet(
+        case.client, case.admin, "replacement_contracts",
+        ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount"],
+        [("HT-01", "C-01", "direct", "2026-05-02", 650)],
+    )
+    for binding in case.mapping["bindings"]:
+        if binding["object"] == "contracts":
+            binding["source"]["table_name"] = "raw_replacement_contracts"
+    for join in case.mapping["joins"]:
+        if join["to_table"] == "raw_contracts":
+            join["to_table"] = "raw_replacement_contracts"
+
+    started, release = Event(), Event()
+    holders: list[int] = []
+    validate = mapping_service.validate_mapping
+
+    def hold_mapping_read(warehouse, draft, *args):
+        assert warehouse.raw is not None
+        holders.append(warehouse.raw.connection.scalar(text("SELECT pg_backend_pid()")))
+        started.set()
+        assert release.wait(8)
+        return validate(warehouse, draft, *args)
+
+    monkeypatch.setattr(mapping_service, "validate_mapping", hold_mapping_read)
+    path = contract_link_path(case.document)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        publishing = pool.submit(activate, case.client, case.admin, case.mapping)
+        try:
+            assert started.wait(5)
+            confirmation = pool.submit(
+                case.client.put, path, headers=case.actor, json={"record_id": case.record_id},
+            )
+            assert wait_for_contract_lock(factory, holders[0], "sys_workspace") is True
+        finally:
+            release.set()
+        publishing.result(timeout=10)
+        assert_status(confirmation.result(timeout=10), 422)
+
+    assert case.saved() == (None, [])
+    (current,) = contract_records(case.client, case.actor, "HT-01")
+    assert current["id"] != case.record_id
+    assert_status(case.client.put(path, headers=case.actor, json={"record_id": current["id"]}), 200)
+    assert case.saved()[0] == current["id"]
 
 
 def test_ac06_only_selected_fde_attachment_enters_qa_after_new_access(

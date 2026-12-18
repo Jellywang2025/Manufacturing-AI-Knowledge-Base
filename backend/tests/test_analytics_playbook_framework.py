@@ -265,7 +265,6 @@ def test_framework_contract_rate_uses_scoped_orders_and_current_delivery_ruling(
             FULFILLMENT,
             case.today,
             db=db,
-            manager=state.duckdb_manager,
             storage=state.storage_provider,
         )
         assert facts.metrics["framework_execution_rate"] == Decimal("0.5")

@@ -9,9 +9,17 @@ from minio import Minio
 from minio.error import S3Error
 
 from app.core.config import Settings
-from app.infra.duckdb_manager import validate_workspace_segment
 
 NAMESPACES = frozenset({"fde-archive", "raw-uploads", "enterprise-docs"})
+
+
+def validate_workspace_segment(workspace_id: str | int) -> str:
+    value = str(workspace_id)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", value):
+        raise ValueError("无效的工作空间 ID")
+    if re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", value):
+        raise ValueError("无效的工作空间 ID")
+    return value
 
 
 class StorageProvider(ABC):

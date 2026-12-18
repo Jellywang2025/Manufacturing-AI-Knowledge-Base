@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.infra.duckdb_manager import DuckDBManager
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.connectors_db import (
     SourceInputError,
     connection_url,
@@ -14,6 +14,7 @@ from app.modules.ingestion.connectors_db import (
     sqlite_rows,
 )
 from app.modules.ingestion.loader_raw import normalize_rows, parse_upload
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_ingestion_raw_contract import (
     BATCHES,
     CDE_LIST,
@@ -165,12 +166,11 @@ def test_whole_otc_workbook_preserves_each_sheets_document_trace(
             trace = row.get(doc_no_column or document_key) or f"row:{line}"
             expected[(*[row.get(column) or None for column in columns], trace)] += 1
 
-    warehouse = DuckDBManager(isolated_env["DUCKDB_DATA_DIR"])
-    with warehouse.connect(workspace, read_only=True) as raw:
-        records = raw.execute(
-            f"SELECT {', '.join(columns)}, raw_doc_no, source_system, ingest_batch_id, ingested_at "
-            "FROM raw_otc_whole_book"
-        ).fetchall()
+    with raw_at(isolated_env, workspace) as raw:
+        records = rows_at(
+            raw, "raw_otc_whole_book",
+            (*columns, "raw_doc_no", "source_system", "ingest_batch_id", "ingested_at"),
+        )
 
     assert line == len(records) == 29
     assert Counter(row[:-3] for row in records) == expected
@@ -220,13 +220,16 @@ def test_enterprise_grants_allow_read_and_upload_in_own_workspace(
 
 
 def test_storage_failure_keeps_archived_input_and_failed_batch(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def unavailable(*_: object) -> None:
+        raise OSError("fixture warehouse failure")
+
+    monkeypatch.setattr(RawWorkspace, "land", unavailable)
     with open_client() as client:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "factory-a", "工厂 A")["id"]
         auth = headers(token, workspace)
-        (Path(isolated_env["DUCKDB_DATA_DIR"]) / f"{workspace}.duckdb").mkdir(parents=True)
         result = upload(client, auth, "orders.csv", csv_orders([("0007", "客户甲", "")]))
         assert result.status_code == 503
         [batch] = client.get(BATCHES, headers=auth).json()

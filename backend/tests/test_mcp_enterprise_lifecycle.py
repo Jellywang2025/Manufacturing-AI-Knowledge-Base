@@ -16,7 +16,6 @@ import anyio
 import httpx
 import pytest
 from anyio.streams.memory import MemoryObjectSendStream
-from duckdb import ConnectionException, DuckDBPyConnection
 from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx_sse import aconnect_sse
@@ -40,6 +39,7 @@ from app.modules.mcp_server.transport import (
 )
 from app.modules.system.models import AuditLog
 from tests import test_mcp_enterprise_contract as contract
+from tests.raw_warehouse_support import raw_at
 from tests.test_mcp_enterprise_contract import (
     ORDERS,
     PUBLICATION,
@@ -64,57 +64,46 @@ local_model = contract.local_model
 
 
 def test_batch_releases_warehouse_before_publication_can_see_completion(
-    case: Case, monkeypatch: pytest.MonkeyPatch
+    case: Case, isolated_env: dict[str, str],
 ) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     old_revision = contract.warning_revision(readiness(case))
     applied = contract.publication_audit_ids(case)
     app = case.client.app
-    manager = app.state.duckdb_manager
     factory = app.state.session_factory
-    open_connection = manager.connect
-    writers: list[DuckDBPyConnection] = []
     release_observations: list[bool] = []
-
-    def observe_open(workspace: int | str, *, read_only: bool = False) -> DuckDBPyConnection:
-        connection = open_connection(workspace, read_only=read_only)
-        if workspace == case.workspace and not read_only:
-            writers.append(connection)
-        return connection
+    marker = "AC05-发布前刚落仓的出库单"
 
     def observe_completed_batch(db: Session) -> None:
-        if not any(
-            isinstance(batch, IngestionBatch)
-            and batch.workspace_id == case.workspace
-            and batch.target_table == "raw_mcp_shipments"
-            and batch.status == "completed"
-            for batch in db.identity_map.values()
-        ):
+        batch = next((
+            row for row in db.identity_map.values()
+            if isinstance(row, IngestionBatch)
+            and row.workspace_id == case.workspace
+            and row.target_table == "raw_mcp_shipments"
+            and row.status == "completed"
+        ), None)
+        if batch is None:
             return
-        try:
-            writers[-1].execute("SELECT 1")
-        except ConnectionException:
-            release_observations.append(True)
-        else:
-            release_observations.append(False)
-
-    marker = "AC05-发布前刚落仓的出库单"
-    with monkeypatch.context() as patch:
-        patch.setattr(manager, "connect", observe_open)
-        event.listen(factory, "after_commit", observe_completed_batch)
-        try:
-            batch_id = land_sheet(
-                case.client,
-                case.admin,
-                "mcp_shipments",
-                [
-                    "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
-                    "customer_signed_at", "signed_quantity",
-                ],
-                [(marker, f"{contract.ORD}1", 3, case.day(-2), None, None)],
+        # 独立连接仅在元数据提交后才能共同见到原始数据和回执。
+        with raw_at(isolated_env, case.workspace) as raw:
+            release_observations.append(
+                list(raw.rows(batch.target_table, ("raw_doc_no",), (batch.id,))) == [(marker,)]
             )
-        finally:
-            event.remove(factory, "after_commit", observe_completed_batch)
+
+    event.listen(factory, "after_commit", observe_completed_batch)
+    try:
+        batch_id = land_sheet(
+            case.client,
+            case.admin,
+            "mcp_shipments",
+            [
+                "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+                "customer_signed_at", "signed_quantity",
+            ],
+            [(marker, f"{contract.ORD}1", 3, case.day(-2), None, None)],
+        )
+    finally:
+        event.remove(factory, "after_commit", observe_completed_batch)
 
     refused = case.client.put(PUBLICATION, headers=case.admin, json={
         "published": True, "confirm_warnings": True, "warning_revision": old_revision,
@@ -134,7 +123,7 @@ def test_batch_releases_warehouse_before_publication_can_see_completion(
         if row["action"] == "ingestion.batch.completed" and row["resource_id"] == batch_id
     ]
     assert len(completion) == 1
-    assert release_observations == [True], "批次提交释放空间锁时，DuckDB 写连接仍打开"
+    assert release_observations == [True], "正式批次与原始行未能同时可见"
 
 
 def test_protocol_closes_transport_writer_after_input_eof() -> None:

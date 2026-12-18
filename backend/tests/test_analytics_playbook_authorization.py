@@ -197,13 +197,13 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
 
         def run() -> AnalysisResult:
             return analyze_otc(
-                context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+                context, COLLECTION, case.today, db=db,
                 storage=state.storage_provider, gateway=state.model_gateway,
                 cipher=state.credential_cipher, authorize_model_body=approve,
             )
 
         calculate_otc_facts(
-            context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+            context, COLLECTION, case.today, db=db,
             storage=state.storage_provider,
         )
         assert events == []
@@ -338,11 +338,11 @@ def test_ac01_contract_evidence_compares_private_record_identity(playbook_case: 
             scheme="Bearer", credentials=token,
         ))
         result = calculate_otc_facts(context, COLLECTION, case.today, db=db,
-                                     manager=state.duckdb_manager, storage=state.storage_provider)
+                                     storage=state.storage_provider)
         evidence = next(item for item in result.evidence if isinstance(item, DocumentEvidence))
         assert evidence.contract_record_id == case.contract_record
         other = evidence.model_copy(update={"contract_record_id": "different-private-record"})
         assert other.model_dump(mode="json") == evidence.model_dump(mode="json")
         result.evidence = [other]
         with pytest.raises(HTTPException, match="合同归属已变化"):
-            playbook_service.verify_web_result(db, context, result, state.duckdb_manager, state.storage_provider)
+            playbook_service.verify_web_result(db, context, result, state.storage_provider)

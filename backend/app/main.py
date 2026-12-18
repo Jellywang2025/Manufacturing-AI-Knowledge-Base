@@ -17,7 +17,6 @@ from app.core.config import Settings
 from app.core.crypto import CredentialCipher
 from app.core.security import LoginGuard, SecurityHeaders, SessionTokens
 from app.infra.db import make_engine, make_session_factory, migrate
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
 from app.modules.analytics.router_overview import router as overview_router
@@ -44,10 +43,10 @@ from app.modules.mcp_server.router_fde import router as fde_mcp_router
 from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
 from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.mcp_server.transport import enterprise_router
-from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
+from app.modules.ontology.mapping_service import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
-from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.ontology.router_ruling import router as ruling_router
+from app.modules.ontology.ruling_service import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -134,7 +133,6 @@ def create_app(
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
-    app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
     app.state.audit_actions = AuditActionRegistry(
         enterprise_mcp_calls=TOOL_AUDIT_ACTIONS,

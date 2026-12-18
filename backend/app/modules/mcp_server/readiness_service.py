@@ -24,7 +24,7 @@ from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.ingestion.quality_models import DataGap
 from app.modules.ingestion.quality_schemas import GapType
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.schemas import (
     TOOL_LABELS,

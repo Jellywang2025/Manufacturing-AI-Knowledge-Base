@@ -7,15 +7,14 @@ from functools import partial
 from json import dumps
 from typing import Literal
 
-from duckdb import Error as DuckDBError
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
@@ -43,7 +42,7 @@ from app.modules.analytics.playbook_traces import (
 from app.modules.analytics.schemas import Receivable
 from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_sources import open_warehouse
@@ -251,7 +250,7 @@ def require_guidance_config(
 
 def verify_web_result(
     db: Session, context: PermissionContext, result: AnalysisResult,
-    manager: DuckDBManager, storage: StorageProvider,
+    storage: StorageProvider,
 ) -> None:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
@@ -267,12 +266,12 @@ def verify_web_result(
         raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
     if documents:
         try:
-            with open_warehouse(db, manager, storage, workspace) as raw:
+            with open_warehouse(db, storage, workspace) as raw:
                 facts = AnalyticsWarehouse(raw, context, mapping)
                 playbook_evidence.require_current_contract_evidence(
                     db, facts, result.business_date, result.scene, documents,
                 )
-        except (DuckDBError, OSError, ValueError):
+        except (SQLAlchemyError, OSError, ValueError):
             raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
 
 
@@ -980,7 +979,6 @@ def calculate_otc_facts(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
 ) -> AnalysisResult:
     """计算已裁剪的事实、口径和证据，可直接用于企业只读查数。"""
@@ -998,7 +996,7 @@ def calculate_otc_facts(
     if ruling is None:
         raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
     try:
-        with open_warehouse(db, manager, storage, workspace_id) as raw, localcontext(prec=90):
+        with open_warehouse(db, storage, workspace_id) as raw, localcontext(prec=90):
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":
@@ -1037,7 +1035,7 @@ def calculate_otc_facts(
             result.data_updated_at = max(
                 (as_utc(batch.created_at) for batch in batches), default=None
             )
-    except (DuckDBError, OSError, ValueError):
+    except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
     result.mapping_version_id = mapping.id
     result.ruling_version_id = ruling.id
@@ -1059,7 +1057,6 @@ def analyze_otc(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
     gateway: ModelGateway,
     cipher: CredentialCipher,
@@ -1073,10 +1070,10 @@ def analyze_otc(
     if db.new or db.dirty or db.deleted:
         raise ValueError("场景分析需要独立的只读会话")
     result = calculate_otc_facts(
-        context, scene, business_date, db=db, manager=manager, storage=storage
+        context, scene, business_date, db=db, storage=storage
     )
     def verify_result() -> None:
-        verify_web_result(db, context, result, manager, storage)
+        verify_web_result(db, context, result, storage)
 
     apply_guidance(
         result, db, context, gateway, cipher, authorize_model_body, authorize_model_headers, verify_result,

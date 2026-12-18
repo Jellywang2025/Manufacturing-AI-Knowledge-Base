@@ -63,7 +63,6 @@ def run(form: RunInput, request: Request, db: Database, context: PlaybookRead) -
         form.scene,
         form.business_date,
         db=db,
-        manager=state.duckdb_manager,
         storage=state.storage_provider,
         gateway=state.model_gateway,
         cipher=state.credential_cipher,

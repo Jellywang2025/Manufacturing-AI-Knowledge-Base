@@ -1,17 +1,22 @@
-from collections.abc import Sequence
-from datetime import timedelta
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 from hashlib import sha256
 from logging import getLogger
 from uuid import uuid4
 
 from fastapi import HTTPException
 from minio.error import MinioException
-from sqlalchemy import Select, delete, or_, select
+from sqlalchemy import Select, and_, delete, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext, active_user_condition, require_fresh_web_authority
+from app.core.policy import (
+    PermissionContext,
+    active_user_condition,
+    require_current_web_session,
+    require_fresh_web_authority,
+)
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge.models import (
     Access,
@@ -23,6 +28,7 @@ from app.modules.knowledge.models import (
     Space,
     SpaceMember,
     Status,
+    UploadState,
     UserGrant,
 )
 from app.modules.knowledge.permissions import (
@@ -64,6 +70,8 @@ NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nos
 logger = getLogger(__name__)
 STORAGE_FAILURES = (OSError, MinioException, HTTPError)
 PERSONAL_LOG_PREFIX = "personal:"
+UPLOAD_LEASE = timedelta(minutes=10)
+RECLAIM_RETRY = timedelta(minutes=2)
 
 
 def unavailable() -> HTTPException:
@@ -277,51 +285,158 @@ def save_grants(db: Session, document: Document, form: AccessInput) -> None:
     )
 
 
+def _pending(
+    db: Session, space_id: int, object_key: str, *, skip_locked: bool = False,
+) -> PendingUpload | None:
+    pending = db.get(
+        PendingUpload, object_key, populate_existing=True,
+        with_for_update={"skip_locked": skip_locked},
+    )
+    return pending if pending is not None and pending.space_id == space_id else None
+
+
+def _upload_time(db: Session) -> datetime:
+    if db.get_bind().dialect.name == "postgresql":
+        return db.execute(select(func.clock_timestamp())).scalar_one()
+    return utc_now()
+
+
+def _expired(pending: PendingUpload, now: datetime) -> bool:
+    if pending.expires_at is None:
+        return as_utc(pending.created_at) + UPLOAD_LEASE <= now
+    return as_utc(pending.expires_at) <= now
+
+
+def start_upload(db: Session, space_id: int, object_key: str) -> None:
+    pending = _pending(db, space_id, object_key)
+    now = _upload_time(db)
+    if pending is None or pending.state != UploadState.RESERVED or _expired(pending, now):
+        raise HTTPException(409, "文件上传已过期，请重试", headers=NO_STORE)
+    pending.state = UploadState.WRITING
+    pending.expires_at = now + UPLOAD_LEASE
+    pending.writer_settled = False
+
+
 def reclaim_upload(
-    db: Session, storage: StorageProvider, workspace_id: int, pending: PendingUpload
+    db: Session, storage: StorageProvider, workspace_id: int, space_id: int, object_key: str,
+    *, writer_settled: bool | None = None,
 ) -> None:
-    # 调用方持有空间行锁，确保旧上传事务已经提交或回滚。
-    if db.scalar(select(Document.id).where(Document.object_key == pending.object_key)) is None:
-        try:
-            storage.delete(NAMESPACE, workspace_id, pending.object_key)
-        except STORAGE_FAILURES:
-            logger.error("资料原件暂无法回收，保留待处理记录")
+    token = uuid4().hex
+    with db.begin():
+        # 常规回收跳过繁忙的预留。已知写入结束时等短事务释放行锁，以持久保存该确认。
+        pending = _pending(db, space_id, object_key, skip_locked=writer_settled is not True)
+        if pending is None:
             return
-    db.delete(pending)
+        now = _upload_time(db)
+        if writer_settled is None and not _expired(pending, now):
+            return
+        if db.scalar(select(Document.id).where(Document.object_key == object_key)) is not None:
+            db.delete(pending)
+            return
+        if writer_settled:
+            pending.writer_settled = True
+        pending.state = UploadState.RECLAIMING
+        pending.reclaim_token = token
+        pending.expires_at = now + RECLAIM_RETRY
+
+    storage.delete(NAMESPACE, workspace_id, object_key)
+
+    with db.begin():
+        pending = _pending(db, space_id, object_key)
+        if pending is not None and pending.reclaim_token == token:
+            if pending.writer_settled:
+                db.delete(pending)
+            else:
+                # 写入结果仍不明，保留登记，防止延迟写入在本次删除之后才出现。
+                pending.expires_at = _upload_time(db) + RECLAIM_RETRY
 
 
 def reserve_upload(db: Session, storage: StorageProvider, space: Space) -> str:
-    # 限量重试早先因数据库或存储故障未完成的回收。
-    cutoff = utc_now() - timedelta(minutes=10)
+    workspace_id, space_id = space.workspace_id, space.id
+    now = _upload_time(db)
     stale = list(
         db.scalars(
-            select(PendingUpload)
-            .where(PendingUpload.space_id == space.id, PendingUpload.created_at < cutoff)
-            .order_by(PendingUpload.created_at)
+            select(PendingUpload.object_key)
+            .where(
+                PendingUpload.space_id == space_id,
+                or_(
+                    PendingUpload.expires_at <= now,
+                    and_(
+                        PendingUpload.expires_at.is_(None),
+                        PendingUpload.created_at <= now - UPLOAD_LEASE,
+                    ),
+                ),
+            )
+            .order_by(func.coalesce(PendingUpload.expires_at, PendingUpload.created_at))
             .limit(10)
         )
     )
-    for pending in stale:
-        reclaim_upload(db, storage, space.workspace_id, pending)
     object_key = uuid4().hex
-    db.add(PendingUpload(space_id=space.id, object_key=object_key))
+    db.add(PendingUpload(space_id=space_id, object_key=object_key, expires_at=now + UPLOAD_LEASE))
     db.commit()
+    # 空间和源附件加锁的登记事务已结束，可以限量重试早先未完成的回收。
+    for key in stale:
+        recover_upload(db, storage, workspace_id, space_id, key)
     return object_key
 
 
 def recover_upload(
-    db: Session, storage: StorageProvider, workspace_id: int, space_id: int, object_key: str
+    db: Session, storage: StorageProvider, workspace_id: int, space_id: int, object_key: str,
+    *, writer_settled: bool | None = None,
 ) -> None:
     try:
         db.rollback()
-        # 新事务先等原上传事务结束，再读取最终状态。提交结果不明时保留回收记录。
-        db.scalar(select(Space.id).where(Space.id == space_id).with_for_update())
-        pending = db.get(PendingUpload, object_key, populate_existing=True)
-        if pending is not None:
-            reclaim_upload(db, storage, workspace_id, pending)
-        db.commit()
-    except SQLAlchemyError:
-        logger.error("资料上传失败，数据库稍后可重试原件回收")
+        reclaim_upload(db, storage, workspace_id, space_id, object_key, writer_settled=writer_settled)
+    except (SQLAlchemyError, *STORAGE_FAILURES):
+        logger.warning("资料原件保留待回收记录")
+
+
+def upload_target(
+    db: Session, context: PermissionContext, space_id: int, form: UploadInput,
+    *, authorize: Callable[[], PermissionContext],
+) -> Space:
+    actor = actor_id(context)
+
+    def check_session() -> PermissionContext:
+        user = db.get(User, actor, populate_existing=True)
+        require_current_web_session(context, user)
+        return authorize()
+
+    current = check_session()
+    try:
+        space_for(db, current, space_id, operation=UPLOAD)
+        # 成员和授权变更也先锁资料空间，再锁账号。等待空间时不能占用账号行锁。
+        space = space_for(db, current, space_id, lock=True)
+        current = check_session()
+        space_for(db, current, space_id, operation=UPLOAD)
+    except HTTPException:
+        check_session()
+        raise
+
+    grants = {grant.user_id for grant in form.user_grants}
+    # 与组织批量撤权同序锁账号，涵盖稍后外键需要的个人授权目标。
+    users = {
+        user.id: user
+        for user in db.scalars(
+            select(User)
+            .where(
+                or_(
+                    User.id == actor,
+                    and_(User.workspace_id == context.selected_workspace(), User.id.in_(grants)),
+                )
+            )
+            .order_by(User.id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    }
+    require_current_web_session(context, users.get(actor))
+    current = authorize()
+    if not grants <= users.keys():
+        raise HTTPException(422, "个人授权对象必须是本企业的账号")
+    space_for(db, current, space_id, operation=UPLOAD)
+    verify_targets(db, current, form)
+    return space
 
 
 def upload_document(
@@ -333,39 +448,46 @@ def upload_document(
     filename: str,
     media_type: str,
     data: bytes,
+    *,
+    authorize: Callable[[], PermissionContext],
 ) -> int:
-    # 在写入对象前复核空间成员，上传操作本身不授予阅读权。
-    space = space_for(db, context, space_id, lock=True, operation=UPLOAD)
-    verify_targets(db, context, form)
+    space = upload_target(db, context, space_id, form, authorize=authorize)
     workspace_id = space.workspace_id
     object_key = reserve_upload(db, storage, space)
+    writer_settled = True
     try:
-        space = space_for(db, context, space_id, lock=True, operation=UPLOAD)
-        document_id = write_upload(
-            db, context, space, form, storage, object_key, filename, media_type, data
-        )
-        space_for(db, context, space_id, operation=UPLOAD)
+        with db.begin():
+            upload_target(db, context, space_id, form, authorize=authorize)
+            start_upload(db, space_id, object_key)
+            authorize()
+        writer_settled = False
+        storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
+        writer_settled = True
+        space = upload_target(db, context, space_id, form, authorize=authorize)
+        document_id = stage_upload(db, context, space, form, object_key, filename, media_type)
+        current = authorize()
+        space_for(db, current, space_id, operation=UPLOAD)
+        verify_targets(db, current, form)
+        authorize()
         db.commit()
-    except (SQLAlchemyError, HTTPException, *STORAGE_FAILURES):
-        recover_upload(db, storage, workspace_id, space_id, object_key)
+    except Exception:
+        recover_upload(db, storage, workspace_id, space_id, object_key, writer_settled=writer_settled)
         raise
     return document_id
 
 
-def write_upload(
+def stage_upload(
     db: Session,
     context: PermissionContext,
     space: Space,
     form: UploadInput,
-    storage: StorageProvider,
     object_key: str,
     filename: str,
     media_type: str,
-    data: bytes,
 ) -> int:
-    pending = db.get(PendingUpload, object_key)
-    if pending is None:
-        raise HTTPException(409, "文件上传已过期，请重试")
+    pending = _pending(db, space.id, object_key)
+    if pending is None or pending.state != UploadState.WRITING or _expired(pending, _upload_time(db)):
+        raise HTTPException(409, "文件上传已过期，请重试", headers=NO_STORE)
     verify_targets(db, context, form)
     document = Document(
         space_id=space.id,
@@ -382,9 +504,15 @@ def write_upload(
     db.flush()
     save_grants(db, document, form)
     db.add(RecognitionJob(document_id=document.id))
-    audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
+    audit(
+        db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id,
+        after={
+            "space_id": space.id,
+            "scope_type": document.scope_type,
+            "allow_download": document.allow_download,
+        },
+    )
     db.flush()
-    storage.put(NAMESPACE, space.workspace_id, object_key, data, content_type=media_type)
     db.delete(pending)
     return document.id
 
@@ -585,7 +713,6 @@ def update_acl(
         before=old.model_dump(mode="json"),
         after=read_acl(db, document).model_dump(mode="json"),
     )
-    db.commit()
 
 
 def permission_logs(

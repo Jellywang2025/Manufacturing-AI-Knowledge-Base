@@ -1,10 +1,18 @@
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 
 from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 
 from app.core.policy import PermissionContext
+from app.infra.raw_warehouse import (
+    FINGERPRINT,
+    ROW_NUMBER,
+    RawColumn,
+    RawFilter,
+    RawWorkspace,
+    workspace_namespace,
+)
 from app.modules.system.models import DataScope
 
 
@@ -19,48 +27,41 @@ class QueryAccess:
     relation_column: str | None = None
     related_keys: Collection[str] | None = None
     within_scope: bool = True
-    identity_witness: tuple[str, ...] | None = None
-    fingerprint_columns: tuple[str, ...] = ()
+    include_identity: bool = False
+    include_fingerprint: bool = False
 
 
 def column(name: str) -> exp.Column:
     return exp.column(name, quoted=True)
 
 
-def membership(name: str, values: Sequence[str | int], *, trim: bool = False) -> exp.Expr:
-    if not values:
-        return exp.false()
-    field = column(name)
-    source = exp.Trim(this=field) if trim else field
-    return exp.In(this=source, expressions=[exp.convert(value) for value in values])
+@dataclass(frozen=True)
+class ReadProjection:
+    workspace_id: int
+    table: str
+    columns: tuple[RawColumn, ...]
+    batch_ids: tuple[int, ...]
+    relation: RawFilter | None
+    organization: tuple[RawFilter, ...] | None
 
-
-def row_fingerprint(fields: tuple[str, ...]) -> exp.Expr:
-    values = []
-    for name in sorted(fields):
-        field = column(name)
-        pair = exp.Anonymous(this="list_value", expressions=[exp.convert(name), field.copy()])
-        values.append(
-            exp.Case(
-                ifs=[
-                    exp.If(
-                        this=exp.Not(this=exp.Is(this=field, expression=exp.Null())),
-                        true=exp.Anonymous(this="to_json", expressions=[pair]),
-                    )
-                ]
-            )
+    def rows(self, raw: RawWorkspace) -> Iterator[tuple[object, ...]]:
+        if raw.workspace_id != self.workspace_id:
+            raise ValueError("查询不属于当前工作空间")
+        return raw.rows(
+            self.table,
+            self.columns,
+            self.batch_ids,
+            relation=self.relation,
+            organization=self.organization,
         )
-    # 后续批次可能扩列。旧行在新列上的空值不改变已有行身份。
-    fingerprint = exp.Anonymous(this="concat_ws", expressions=[exp.convert(","), *values])
-    return exp.Anonymous(this="sha256", expressions=[fingerprint])
 
 
-def checked_select(sql: str, access: QueryAccess, context: PermissionContext) -> str:
+def checked_select(sql: str, access: QueryAccess, context: PermissionContext) -> ReadProjection:
     """仅接受单表明示投影，批次、业务关系和组织过滤全部由服务端注入。"""
     if context.selected_workspace() != access.workspace_id:
         raise ValueError("查询不属于当前工作空间")
     try:
-        statements = parse(sql, read="duckdb")
+        statements = parse(sql, read="postgres")
     except SqlglotError as error:
         raise ValueError("分析查询格式无效") from error
     if len(statements) != 1 or not isinstance(query := statements[0], exp.Select):
@@ -76,7 +77,7 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
         or not isinstance(table.this, exp.Identifier)
         or {key for key, value in table.args.items() if value is not None} != {"this", "db"}
         or table.name != access.table
-        or table.db != "main"
+        or table.db != workspace_namespace(access.workspace_id)
         or not query.expressions
     ):
         raise ValueError("分析表或查询结构未经授权")
@@ -89,64 +90,32 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
     ):
         raise ValueError("分析列未经授权")
 
-    predicates = [membership("ingest_batch_id", access.batch_ids)]
+    # 过滤列来自服务端已解析映射，不参与结果投影白名单。
+    relation = None
     if access.relation_column is not None and access.related_keys is not None:
-        # 关联键取自当前用户已裁剪的主表对象。
-        predicates.append(
-            membership(access.relation_column, sorted(access.related_keys), trim=True)
-        )
+        relation = RawFilter(access.relation_column, access.related_keys)
     elif not access.within_scope:
         raise ValueError("核对关联时必须限定已授权的对象编号")
+
+    organization = None
     if context.data_scope != DataScope.ALL and access.within_scope:
-        departments = (
-            membership(
-                access.department_column, sorted(map(str, context.allowed_dept_ids)), trim=True
+        allowed: list[RawFilter] = []
+        if access.department_column and context.allowed_dept_ids:
+            allowed.append(
+                RawFilter(access.department_column, frozenset(map(str, context.allowed_dept_ids)))
             )
-            if access.department_column
-            else exp.false()
-        )
-        owner = (
-            membership(access.owner_column, [str(context.user_id)], trim=True)
-            if access.owner_column and context.include_self and context.user_id is not None
-            else exp.false()
-        )
-        predicates.append(exp.or_(departments, owner))
-    query = query.where(exp.and_(*predicates))
-    fields = list(query.expressions)
-    if (access.identity_witness is not None or access.fingerprint_columns) and [
-        field.name for field in fields[:2]
-    ] != ["ingest_batch_id", "raw_doc_no"]:
-        raise ValueError("身份查询必须保留批次与原单号")
-    if access.identity_witness is not None:
-        # 物理列恰好名为 rowid 时，在数据库内构造同一快照的行校验值。
-        witness = (
-            exp.Anonymous(
-                this="sha256",
-                expressions=[
-                    exp.Anonymous(
-                        this="to_json",
-                        expressions=[
-                            exp.Anonymous(
-                                this="list_value",
-                                expressions=[column(name) for name in access.identity_witness],
-                            )
-                        ],
-                    )
-                ],
-            )
-            if access.identity_witness
-            else column("rowid")
-        )
-        query.set("expressions", [*fields[:2], witness, *fields[2:]])
-        query = query.order_by(*fields)
-    if access.fingerprint_columns:
-        fields = list(query.expressions)
-        query.set(
-            "expressions",
-            [
-                *fields[:2],
-                row_fingerprint(access.fingerprint_columns),
-                *fields[2:],
-            ],
-        )
-    return query.sql("duckdb")
+        if access.owner_column and context.include_self and context.user_id is not None:
+            allowed.append(RawFilter(access.owner_column, (str(context.user_id),)))
+        organization = tuple(allowed)
+
+    fields: tuple[RawColumn, ...] = tuple(item.name for item in query.expressions)
+    witnesses = ((ROW_NUMBER,) if access.include_identity else ()) + (
+        (FINGERPRINT,) if access.include_fingerprint else ()
+    )
+    if witnesses:
+        if fields[:2] != ("ingest_batch_id", "raw_doc_no"):
+            raise ValueError("身份查询必须保留批次与原单号")
+        fields = (*fields[:2], *witnesses, *fields[2:])
+    return ReadProjection(
+        access.workspace_id, access.table, fields, access.batch_ids, relation, organization
+    )

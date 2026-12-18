@@ -11,6 +11,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.core.policy import PermissionContext, require_fde_admin, require_fresh_web_authority
 from app.infra.db import Database
+from app.modules.fde_checklist.attachment_transfer import transfer_archive_attachment
 from app.modules.fde_checklist.schemas import (
     ArchiveView,
     AttachmentView,
@@ -28,9 +29,11 @@ from app.modules.fde_checklist.service import (
     attachment_filename,
     attachment_media_type,
 )
-from app.modules.knowledge.attachment_transfer import TransferInput, transfer
+from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.service import NO_STORE
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.system.schemas import Id
+from app.web_authority import Bearer
 
 router = APIRouter(prefix="/fde", tags=["FDE 入企治理"])
 Admin = Annotated[PermissionContext, Depends(require_fde_admin)]
@@ -172,10 +175,12 @@ def delete_attachment(attachment_id: Id, checklist: Checklist) -> None:
 
 @router.post("/checklists/attachments/{attachment_id}/transfer", status_code=201)
 def transfer_attachment(
-    attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist
+    attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist,
+    request: Request, credentials: Bearer,
 ) -> dict[str, int]:
     response.headers.update(NO_STORE)
-    return {"id": transfer(checklist, context, attachment_id, form)}
+    authorize = partial(current_upload_authority, request, checklist.db, context, credentials, admin=True)
+    return {"id": transfer_archive_attachment(checklist, context, attachment_id, form, authorize=authorize)}
 
 
 @router.get("/archive")

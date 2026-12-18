@@ -19,8 +19,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import LocalFsStorageProvider
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_system_contract import (
     AUDIT_LOGS,
     EMPLOYEE_PASSWORD,
@@ -547,26 +547,11 @@ def assert_raw_orders(
     *,
     explicit_doc_no: bool = True,
 ) -> None:
-    data_dir = Path(isolated_env["DUCKDB_DATA_DIR"])
-    assert (data_dir / f"{workspace}.duckdb").is_file(), "缺少当前工作空间的物理 DuckDB 文件"
-    manager = DuckDBManager(data_dir)
-    with manager.connect(workspace, read_only=True) as db:
-        tables = db.execute(
-            "SELECT table_schema FROM information_schema.tables "
-            "WHERE table_name = ? AND table_type = 'BASE TABLE'",
-            [TARGET_TABLE],
-        ).fetchall()
-        assert len(tables) == 1, f"工作空间应有唯一目标原始层表 {TARGET_TABLE}"
-        table = f"{quote_identifier(tables[0][0])}.{quote_identifier(TARGET_TABLE)}"
-        cursor = db.execute(f"SELECT * FROM {table}")
-        assert cursor.description is not None
-        columns = {column[0] for column in cursor.description}
-        metadata = {"source_system", "raw_doc_no", "ingest_batch_id", "ingested_at"}
-        assert set(ORDER_COLUMNS) | metadata <= columns, "原始数据列或强制追溯列缺失"
-        rows = db.execute(
-            f"SELECT sales_order_no, customer_name, remark, source_system, raw_doc_no, "
-            f"ingest_batch_id, ingested_at FROM {table} ORDER BY sales_order_no"
-        ).fetchall()
+    with raw_at(isolated_env, workspace) as raw:
+        assert TARGET_TABLE.casefold() in raw.layouts, "工作空间缺少目标原始表"
+        assert set(ORDER_COLUMNS) <= set(raw.columns(TARGET_TABLE)), "原始数据列缺失"
+        columns = (*ORDER_COLUMNS, "source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
+        rows = sorted(rows_at(raw, TARGET_TABLE, columns), key=lambda row: row[0])
 
     assert [row[:3] for row in rows] == sorted(expected), "原始层须保留源单号与业务列原值"
     for order_no, _, _, source, raw_doc_no, ingest_batch_id, ingested_at in rows:
