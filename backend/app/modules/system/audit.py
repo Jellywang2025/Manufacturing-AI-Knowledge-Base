@@ -26,6 +26,7 @@ _FIELDS = {
     "analytics.settlement": "status version effective_date record_id",
     "analytics.overview.settings": "warning_days",
     "ingestion.batch": "status source_id batch_id row_count interrupted",
+    "ingestion.datasource.schedule": "enabled interval_seconds version",
     "ingestion.datasource": "source_type enabled",
     "ingestion.quality": "source_id batch_id status finding_count",
     "ingestion.gap": "status gap_type owner_user_id record_id deleted row_count changed_fields",

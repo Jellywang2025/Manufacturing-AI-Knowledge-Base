@@ -2,8 +2,8 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
           PYTHONPATH="$PWD" uv run python -B ../deploy/tests/check_pdf_cjk.py
-      - run: uv run pytest
+      - run: uv run pytest -m "not slow" -n auto
       - name: Check backup and restore script syntax
         working-directory: .
         run: |
@@ -37,7 +37,47 @@ jobs:
           bash -n deploy/scripts/restore.sh
       - name: Validate Compose configuration
         working-directory: .
-        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example config -q
+        run: |
+          docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example config -q
+          PYTHONPATH=backend uv run --project backend python -B deploy/tests/test_compose_embedding.py
+  backend-slow:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.10'
+          python-version: '3.12'
+      - run: uv sync --locked
+      - name: Prepare PDF font and isolated PostgreSQL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+          export POSTGRES_USER=makb_ci
+          export POSTGRES_DB=makb_ci
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_PASSWORD
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          docker run --rm --detach --name makb-ci-postgres --publish 127.0.0.1::5432 \
+            -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD pgvector/pgvector:pg16
+          port="$(docker port makb-ci-postgres 5432/tcp)"
+          echo "MAKB_RAW_TEST_POSTGRES_URL=postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci" >> "$GITHUB_ENV"
+          for attempt in {1..30}; do
+            if docker exec makb-ci-postgres pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - run: uv run pytest -m "slow"
+      - name: Stop isolated PostgreSQL
+        if: always()
+        run: docker stop makb-ci-postgres
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

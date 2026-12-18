@@ -13,6 +13,7 @@ class RecognitionJob(Base):
     __table_args__ = (Index("ix_kb_recognition_queue", "status", "document_id"),)
 
     document_id: Mapped[int] = mapped_column(ForeignKey("kb_document.id"), primary_key=True)
+    worker_task_id: Mapped[int | None]
     status: Mapped[str] = mapped_column(String(16), default="QUEUED")
     force_ocr: Mapped[bool] = mapped_column(default=False)
     pages: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)

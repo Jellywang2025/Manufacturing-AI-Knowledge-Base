@@ -305,6 +305,7 @@ def restore_drill(root: Path, env: dict[str, str], a: ObjectId, b: ObjectId) -> 
         assert list(db.iterdump()) == before
 
 
+@pytest.mark.slow
 def test_ac01_to_ac08_restore_complete_workspace_state(
     open_client: OpenClient, isolated_env: dict[str, str], tmp_path: Path
 ) -> None:
@@ -433,6 +434,7 @@ def test_ac08_restore_cleans_previous_readonly_object(
     assert not list(tmp_path.rglob(".makb-restore-*"))
 
 
+@pytest.mark.slow
 def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
     image = os.environ.get("MAKB_TEST_COMPOSE_PYTHON_IMAGE")
     if not image:

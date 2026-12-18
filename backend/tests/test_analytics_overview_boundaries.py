@@ -100,7 +100,7 @@ def test_business_scope_pre_filters_warehouse(
 
 @pytest.fixture
 def without_recognition_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.main.run_one", lambda *_: False)
+    monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
 
 
 @pytest.mark.usefixtures("warehouse_database")

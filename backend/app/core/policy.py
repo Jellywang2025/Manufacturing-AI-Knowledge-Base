@@ -342,6 +342,22 @@ def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionCon
     )
 
 
+def background_web_context(
+    db: Session, workspace_id: int, user_id: int, *, auth_version: int | None = None,
+) -> PermissionContext:
+    """从服务端登记的操作者重建当前权限，短期请求还必须匹配原会话版本。"""
+    user = db.get(User, user_id, populate_existing=True)
+    if (
+        user is None or not active_user(db, user) or user.must_change_password
+        or (auth_version is not None and user.auth_version != auth_version)
+    ):
+        raise _unauthorized()
+    if (not user.is_fde_admin and user.workspace_id != workspace_id
+            or db.get(Workspace, workspace_id) is None):
+        raise HTTPException(403, "无权访问所选工作空间")
+    return _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version)
+
+
 def require_current_web_session(context: PermissionContext, user: User | None) -> None:
     if context.credential_type == "web" and (
         user is None

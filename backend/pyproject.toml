@@ -29,12 +29,14 @@ dependencies = [
 dev = [
     "pyright>=1.1,<2",
     "pytest>=8.3,<10",
+    "pytest-xdist>=3.6,<4",
     "ruff>=0.11,<1",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["slow: 重型 PDF、OCR、全旅程与 PostgreSQL 压测"]
 
 [tool.ruff]
 target-version = "py312"

@@ -18,6 +18,7 @@ from app.core.policy import (
     require_fresh_web_authority,
 )
 from app.infra.minio_client import StorageProvider
+from app.infra.worker_queue import enqueue
 from app.modules.knowledge.models import (
     Access,
     DepartmentGrant,
@@ -503,7 +504,8 @@ def stage_upload(
     db.add(document)
     db.flush()
     save_grants(db, document, form)
-    db.add(RecognitionJob(document_id=document.id))
+    task_id = enqueue(db, space.workspace_id, "recognize", {"document_id": document.id})
+    db.add(RecognitionJob(document_id=document.id, worker_task_id=task_id))
     audit(
         db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id,
         after={

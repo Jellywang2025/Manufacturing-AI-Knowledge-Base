@@ -1,0 +1,136 @@
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine, make_session_factory, migrate
+from app.infra.worker_queue import Queue, Task, enqueue
+from app.modules.knowledge.ocr_process import peak_memory_bytes
+from app.modules.knowledge.recognition import OcrChildError, run_ocr_child
+
+
+def test_worker_claim_prefers_other_workspace_and_fences_expired_attempt(tmp_path: Path) -> None:
+    engine = make_engine(
+        DatabaseSettings(database_url=SecretStr(f"sqlite:///{(tmp_path / 'queue.db').as_posix()}"))
+    )
+    try:
+        migrate(engine)
+        factory = make_session_factory(engine)
+        now = datetime.now(UTC)
+        queue = Queue(factory, lease_seconds=10, clock=lambda: now)
+        with factory.begin() as db:
+            first = enqueue(db, 1, "recognize", {"document_id": 7}, now=now)
+            second = enqueue(db, 1, "recognize", {"document_id": 8}, now=now)
+            elsewhere = enqueue(db, 2, "datasource_sync", {"plan_id": 9}, now=now)
+        claim = queue.claim()
+        assert claim is not None and claim.id == first
+        other = queue.claim()
+        assert other is not None and other.id == elsewhere
+        assert queue.claim() is None
+        assert queue.succeed(other)
+
+        now += timedelta(seconds=11)
+        recovered = queue.claim()
+        assert recovered is not None and recovered.id == first and recovered.attempt == 2
+        assert not queue.succeed(claim)
+        assert queue.succeed(recovered)
+        following = queue.claim()
+        assert following is not None and following.id == second
+    finally:
+        engine.dispose()
+
+
+def test_native_ocr_process_failure_is_bounded_and_dead_letters_at_three(tmp_path: Path) -> None:
+    engine = make_engine(
+        DatabaseSettings(database_url=SecretStr(f"sqlite:///{(tmp_path / 'queue.db').as_posix()}"))
+    )
+    try:
+        migrate(engine)
+        factory = make_session_factory(engine)
+        now = datetime.now(UTC)
+        queue = Queue(factory, clock=lambda: now)
+        with factory.begin() as db:
+            poison = enqueue(db, 1, "recognize", {"document_id": 7}, now=now)
+            other = enqueue(db, 2, "recognize", {"document_id": 9}, now=now)
+        crash = (
+            "import sys; sys.stderr.write('fixture-sensitive ' * 800 + 'MemoryError'); "
+            "sys.exit(137)"
+        )
+        for attempt in (1, 2, 3):
+            claim = queue.claim()
+            assert claim is not None and claim.id == poison and claim.attempt == attempt
+            with pytest.raises(OcrChildError) as failure:
+                run_ocr_child(
+                    [sys.executable, "-c", crash],
+                    os.environ, tmp_path, 1,
+                )
+            message = failure.value.diagnostic
+            assert "MemoryError" in message and "exit=137" in message
+            assert len(message) < 256 and "fixture-sensitive" not in message
+            assert queue.fail(claim, message, retryable=True)
+            if attempt == 1:
+                healthy = queue.claim()
+                assert healthy is not None and healthy.id == other and queue.succeed(healthy)
+            now += timedelta(seconds=2)
+        assert queue.claim() is None
+        with factory() as db:
+            dead = db.get_one(Task, poison)
+            assert dead.state == "DEAD_LETTER" and dead.error == message
+        if os.name == "nt":
+            assert peak_memory_bytes() is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.slow
+def test_postgres_worker_replicas_each_claim_one_workspace() -> None:
+    isolated = os.environ.get("MAKB_RAW_TEST_POSTGRES_URL")
+    if not isolated:
+        pytest.skip("需要独占 PostgreSQL 验收实例")
+    url = make_url(isolated)
+    control = create_engine(url, isolation_level="AUTOCOMMIT", hide_parameters=True)
+    name = "makb_worker_test_" + uuid4().hex
+    with control.connect() as connection:
+        connection.exec_driver_sql(f"CREATE DATABASE {name}")
+    engine = make_engine(
+        DatabaseSettings(database_url=SecretStr(url.set(database=name).render_as_string(hide_password=False)))
+    )
+    try:
+        migrate(engine)
+        factory = make_session_factory(engine)
+        queue = Queue(factory)
+        with factory.begin() as db:
+            first = enqueue(db, 1, "recognize", {"document_id": 7})
+            second = enqueue(db, 1, "recognize", {"document_id": 8})
+            elsewhere = enqueue(db, 2, "datasource_sync", {"datasource_id": 9})
+        ready = Barrier(2, timeout=10)
+
+        def grab():
+            ready.wait()
+            return Queue(factory).claim()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(grab), pool.submit(grab)
+            left, right = a.result(timeout=12), b.result(timeout=12)
+        assert left is not None and right is not None
+        claims = left, right
+        assert {claim.id for claim in claims} == {first, elsewhere}
+        assert queue.claim() is None
+        for claim in claims:
+            assert queue.succeed(claim)
+        following = queue.claim()
+        assert following is not None and following.id == second
+    finally:
+        engine.dispose()
+        with control.connect() as connection:
+            connection.exec_driver_sql(f"DROP DATABASE {name}")
+        control.dispose()

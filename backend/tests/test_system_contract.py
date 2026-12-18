@@ -750,14 +750,15 @@ def test_ac04_invalid_model_config_does_not_leak_credentials_in_errors_or_audit(
     assert_no_plaintext(caplog.text, invalid_key, isolated_env["DEFAULT_LLM_API_KEY"])
 
 
-def test_ac08_compose_publishes_only_app_from_three_core_services() -> None:
+def test_ac08_compose_publishes_only_app_from_four_core_services() -> None:
     compose_path = DEPLOY_DIR / "docker-compose.yml"
     assert compose_path.is_file(), "AC-08 缺少 deploy/docker-compose.yml"
 
     compose = yaml.safe_load(compose_path.read_text(encoding="utf-8-sig"))
     services = compose["services"]
-    assert set(services) == {"app", "postgres", "minio"}
+    assert set(services) == {"app", "worker", "postgres", "minio"}
     assert services["app"].get("ports"), "应用必须配置宿主机端口"
+    assert not services["worker"].get("ports"), "后台任务容器仅使用容器私有网络"
     assert not services["postgres"].get("ports"), "PostgreSQL 仅使用容器私有网络"
     assert not services["minio"].get("ports"), "MinIO 仅使用容器私有网络"
 

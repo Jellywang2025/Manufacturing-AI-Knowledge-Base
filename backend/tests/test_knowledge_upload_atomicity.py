@@ -50,7 +50,7 @@ def users(
     open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[LibraryUsers]:
     # 验证上传请求和对象补偿的连接。识别消费者在其他 V1 用例单独运行。
-    monkeypatch.setattr("app.main.run_one", lambda *_: False)
+    monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
     with open_client() as client:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "upload-txn", "资料事务验收厂")

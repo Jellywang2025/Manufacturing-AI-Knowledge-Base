@@ -7,7 +7,6 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
-from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -26,6 +25,7 @@ from app.modules.knowledge import preview, qa_material, recognition_queue, revie
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError
+from app.modules.knowledge.recognition_dates import read_pages as read_queued_date_pages
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_types import (
@@ -183,7 +183,9 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     ]
     tables = document_tables(pages, facts)
     service.readable_document(db, context, document_id)
-    return {"status": job.status, "pages": job.pages, "tables": tables, "error": job.error}
+    status = recognition_queue.status(db, job)
+    error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
+    return {"status": status, "pages": job.pages, "tables": tables, "error": error}
 
 
 @router.post("/documents/{document_id}/recognition", status_code=202)
@@ -194,7 +196,7 @@ def request_recognition(
     db: Database,
 ) -> dict[str, str]:
     review_service.writable_document(db, context, document_id)
-    job = recognition_queue.enqueue(db, document_id, force=form.force_ocr)
+    job = recognition_queue.enqueue(db, context.selected_workspace(), document_id, force=form.force_ocr)
     db.commit()
     return {"status": job.status}
 
@@ -270,14 +272,13 @@ def prepare_decisions(
     credentials: HTTPAuthorizationCredentials | None,
     document_id: int,
     form: BatchDecision,
-) -> tuple[PermissionContext, review_service.DateSourceNeeded, Engine] | None:
+) -> tuple[PermissionContext, review_service.DateSourceNeeded] | None:
     context = require_visual_read(get_web_context(get_permission_context(request, db, credentials)))
     try:
         review_service.apply_decisions(db, context, document_id, form.items)
     except review_service.DateSourceNeeded as needed:
-        engine = cast(Engine, db.get_bind())
         db.expunge(needed.document)
-        return context, needed, engine
+        return context, needed
     return None
 
 
@@ -294,20 +295,30 @@ async def decisions(
         )
     if pending is None:
         return
-    context, needed, engine = pending
+    context, needed = pending
     # 补读期间不占用数据库会话、资料锁或 SQLite 的请求锁。
     failure = None
     try:
-        pages = await to_thread(
-            read_date_pages, request, context, needed.document, sorted(needed.pages), engine
-        )
+        provider = request.app.state.ocr_provider
+        if isinstance(provider, OfflineOcr) and request.app.state.worker_uses_postgres:
+            pages = await read_queued_date_pages(
+                request, context, needed.document, sorted(needed.pages),
+            )
+        else:
+            pages = await to_thread(
+                read_date_pages, request, context, needed.document, sorted(needed.pages),
+            )
     except HTTPException as error:
         pages = []
         failure = error
     async with db_session(request) as db:
-        context, _ = await run_in_threadpool(visual_document, db, request, credentials, document_id)
+        if await request.is_disconnected():
+            raise HTTPException(503, "日期补读请求已取消", headers=service.NO_STORE)
+        context, current = await run_in_threadpool(visual_document, db, request, credentials, document_id)
         if failure is not None:
             raise failure
+        if current.version != needed.document.version or current.object_key != needed.document.object_key:
+            raise HTTPException(409, "原件已变化，请重新打开资料复核", headers=service.NO_STORE)
         await run_in_threadpool(
             review_service.apply_decisions,
             db,
@@ -323,18 +334,12 @@ def read_date_pages(
     context: PermissionContext,
     document: Document,
     page_numbers: list[int],
-    engine: Engine,
 ) -> list[RecognitionPage]:
     data = original(request, context, document)
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
     try:
         if isinstance(provider, OfflineOcr):
-            with recognition_queue.document_slot(engine) as acquired:
-                if not acquired:
-                    raise HTTPException(
-                        503, "离线识别正在处理其他资料，请稍后重试", headers=service.NO_STORE
-                    )
-                return provider.recognize_pages(data, page_numbers)
+            return provider.recognize_pages(data, page_numbers)
         return [
             RecognitionPage(
                 page_no=number,

@@ -1,6 +1,6 @@
 # 离线资料识别部署
 
-基础 Compose 保留应用、PostgreSQL 和 MinIO 三个容器。离线应用镜像在同一个应用容器内运行识别进程。普通镜像仍可预览上传文件、读取有权访问的历史证据和提取可辨认的电子文字层。扫描页缺少离线环境时，资料详情显示可重试的失败原因。
+基础 Compose 启动应用、独立 Worker、PostgreSQL 和 MinIO 四个容器。应用负责 Web 和 MCP，Worker 读取统一 PostgreSQL 队列。离线识别引擎只装在 Worker 镜像。普通镜像可预览上传文件、读取有权访问的历史证据和提取可辨认的电子文字层。扫描页缺少离线环境时，资料详情显示可重试的失败原因。
 
 ## 封装
 
@@ -13,7 +13,7 @@ docker build --network=none -f deploy/Dockerfile.ocr \
   --build-arg APP_IMAGE=makb-app:release \
   --build-context ocr_assets=/tmp/verified-ocr-assets \
   -t makb-app:release-offline .
-docker image save -o makb-offline.tar makb-app:release-offline \
+docker image save -o makb-offline.tar makb-app:release makb-app:release-offline \
   pgvector/pgvector:pg16 minio/minio:RELEASE.2025-09-07T16-13-09Z
 ```
 
@@ -36,3 +36,29 @@ docker compose --env-file deploy/.env \
 在企业资料库上传文件后，打开详情查看「文字识别」状态。扫描页识别完成后，从「资料复核」查看原页并核对待处理项和清晰抽查。已有文件可在详情提交识别。需要重新读每一页时选择「强制识别全部页面」。原件查看始终沿用文件当前权限和受保护文件水印。校准后可打开「有效证据」和「校准日志」，查看当前值、原引用及更正关系。
 
 可选视觉提示使用受管理网络中的本地 OpenAI 兼容服务。设置 `OCR_LOCAL_VISION_URL`（含服务的 `/v1` 前缀）和 `OCR_LOCAL_VISION_MODEL`。网关只接受内网或回环字面 IP，不跟随重定向，也不继承代理。提供的提示需经办人核准才会影响正式证据。两项留空时默认只走离线 CPU 与人工复核。
+
+## 资源档位与任务运维
+
+全功能单机建议 16 GB 内存。默认应用、Worker、PostgreSQL 和 MinIO 分别限 768 MiB、3584 MiB、1024 MiB 和 512 MiB。Worker 冷启动及每页识别都有进度限时，健康探针独立于识别子进程，调度停滞时会变为不健康。每个 Worker 同时执行一个任务，每个工作空间最多占用一个租约。失去租约的进程不能提交结果。异常退出重试三次，死信诊断保存在 PostgreSQL 的 `worker_task`，客户资料详情只显示通用失败提示。
+
+8 GB 单机可使用 `docker-compose.light.yml`。外置检索向量模型使用现有部署和空间配置。轻量档关闭离线重型识别，并支持电子件文字提取。复核缺少原页日期证据时返回可重试的 503。SQLite 本地开发可用 `SQLITE_INLINE_WORKER=true` 启用单进程执行适配。
+
+数据源同步方案通过 `GET/PUT /api/v1/ingestion/datasources/{datasource_id}/schedule` 管理。请求提供 `enabled`、`interval_seconds` 和与手动同步相同的 `sync` 对象。计划修改会生成新版本，执行身份是本次配置人。调度采用当前权限复检及同轮批次去重。若 Worker 正在处理上一轮，同一计划的到期时间会合并到下一可处理轮次。批次可在现有落仓历史查看，配置变更记录在审计台账。
+
+## PostgreSQL 在线备份
+
+定时备份默认每天一次，频率由 `WORKER_BACKUP_INTERVAL_SECONDS` 配置，0 关闭定时备份。归档保存在 Worker 的 `backup_data` 卷。运维可用只读 PostgreSQL 连接查看 `worker_task` 中的 `backup` 任务状态，也可在 `docker compose logs worker` 中收集定时备份失败告警。定期将校验通过的产物复制到部署机以外的受控存储并执行隔离恢复演练。归档包含业务数据和加密配置，恢复需使用原加密密钥并保管好数据库及对象存储凭据。
+
+即时备份及恢复使用具备 Docker 访问权限的运维主机，Python 3.12 及以上。运行前通过 `COMPOSE_PROJECT_NAME` 和 `BACKUP_ENV_FILE` 明确选择目标。离线或轻量部署可通过 `BACKUP_COMPOSE_OVERRIDE` 提供所用覆写文件。
+
+```sh
+bash deploy/scripts/backup.sh /srv/controlled-backups
+bash deploy/scripts/restore.sh /srv/controlled-backups/<archive>
+```
+
+```powershell
+pwsh -File deploy/scripts/backup.ps1 E:\ControlledBackups
+pwsh -File deploy/scripts/restore.ps1 E:\ControlledBackups\<archive>
+```
+
+在线备份运行 PostgreSQL 16 的 `pg_dump`，同一 MVCC 快照包含元数据和 `ws_raw_*`。MinIO 通过对象接口归档，校验数据库快照引用的原件全部存在。应用文件单独归档。引用缺失、对象变动或校验失败都会阻止发布归档。恢复前先校验清单，恢复期间需要暂停客户端写入。恢复在独立暂存数据库载入，切换后依次验证对象存储、应用和 Worker。新状态启动失败时回滚数据库与文件卷。旧格式归档仍可用于原版本维护，首次升级前应保留离线基线备份。

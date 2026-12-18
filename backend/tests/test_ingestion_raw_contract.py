@@ -668,6 +668,63 @@ def sync(
     )
 
 
+def test_ac03_sync_schedule_hot_updates_and_keeps_configuration_scoped(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+    sqlite_source: tuple[Path, list[tuple[str, str, str]]],
+) -> None:
+    client, _, auth = workspace_client
+    source, _ = sqlite_source
+    response = create_datasource(client, auth, datasource_payload(source))
+    assert_status(response, 201)
+    source_id = response.json()["datasource_id"]
+    path = f"{DATASOURCES}/{source_id}/schedule"
+    configuration = {
+        "enabled": True,
+        "interval_seconds": 60,
+        "sync": {
+            "query": "SELECT * FROM sales_orders", "target_table": "raw_sales_orders",
+            "doc_no_column": "sales_order_no",
+        },
+    }
+    assert_status(client.get(path, headers=auth), 404)
+    created = client.put(path, headers=auth, json=configuration)
+    assert_status(created, 200)
+    assert created.json()["version"] == 1
+    assert client.get(path, headers=auth).json() == created.json()
+    from datetime import UTC, datetime, timedelta
+    from typing import cast
+
+    from fastapi import FastAPI
+
+    from app.infra.worker_queue import Queue
+    from app.modules.ingestion.schedule import queue_due
+    from app.worker import execute
+
+    app = cast(FastAPI, client.app)
+    when = datetime.now(UTC) + timedelta(seconds=61)
+    queue = Queue(app.state.session_factory, clock=lambda: when)
+    queue_due(queue)
+    queue_due(queue)
+    task = queue.claim(kinds=("datasource_sync",))
+    assert task is not None and queue.claim(kinds=("datasource_sync",)) is None
+    execute(app, queue, task)
+    history = batch_history(client, auth)
+    assert len(history) == 1 and history[0]["row_count"] == 2
+    assert client.get(path, headers=auth).json()["last_run_status"] == "SUCCEEDED"
+
+    when += timedelta(seconds=61)
+    queue_due(queue)
+    stale = queue.claim(kinds=("datasource_sync",))
+    assert stale is not None
+    stopped = client.put(path, headers=auth, json={**configuration, "enabled": False})
+    assert_status(stopped, 200)
+    assert stopped.json()["version"] == 2
+    assert stopped.json()["next_run_at"] is None
+    execute(app, queue, stale)
+    assert batch_history(client, auth) == history
+    assert_status(client.get(path), 401)
+
+
 def test_ac05_datasource_password_is_encrypted_masked_and_absent_from_responses_and_audit(
     workspace_client: tuple[TestClient, ObjectId, Auth],
     isolated_env: dict[str, str],

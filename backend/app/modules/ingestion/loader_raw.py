@@ -345,6 +345,37 @@ def _reclaim_stale_archives(
         _discard_fde_attempt(db, storage, workspace_id, batch_id, request_key, attempt_id)
 
 
+def land_scheduled_batch(
+    db: Session,
+    context: PermissionContext,
+    batch: IngestionBatch,
+    grid: RawGrid,
+    doc_no_column: str | None,
+    authorize_write: Callable[[], None],
+) -> None:
+    """周期运行不归档外部库原件，落仓、批次和任务回执可一并提交。"""
+    workspace = context.selected_workspace()
+    if batch.workspace_id != workspace:
+        raise HTTPException(403, "批次不属于当前工作空间")
+    columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    db.add(batch)
+    db.flush()
+    RawWorkspace(db.connection(), workspace).land(
+        batch.target_table, columns, batch.id, batch.source_system,
+        utc_now().replace(tzinfo=None), rows, archive_attempt=None,
+    )
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True))
+    authorize_write()
+    before = {
+        "status": batch.status, "batch_id": batch.id, "row_count": batch.row_count,
+        "source_id": batch.datasource_id,
+    }
+    batch.status = "completed"
+    batch.row_count = len(rows)
+    audit(db, context.user_id, workspace, "ingestion.batch.completed", batch.id, before=before,
+          after={**before, "status": batch.status, "row_count": batch.row_count})
+
+
 def land_batch(
     db: Session,
     context: PermissionContext,

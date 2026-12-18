@@ -47,4 +47,9 @@ class Settings(DatabaseSettings):
     ocr_models_dir: Path | None = None
     ocr_local_vision_url: SecretStr = SecretStr("")
     ocr_local_vision_model: str = ""
+    worker_offline_ocr: bool = False
+    worker_date_timeout_seconds: int = Field(default=120, ge=1, le=300)
+    worker_backup_interval_seconds: int = Field(default=0, ge=0, le=31 * 86_400)
+    worker_backup_root: Path = Path("backups")
+    sqlite_inline_worker: bool = False
     frontend_dist_dir: Path = Path(__file__).resolve().parents[3] / "frontend" / "dist"

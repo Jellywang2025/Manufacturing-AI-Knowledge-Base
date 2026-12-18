@@ -3,16 +3,17 @@ from contextlib import contextmanager
 from functools import partial
 from itertools import islice
 from logging import getLogger
-from threading import Lock
 from typing import cast
 
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import select, text
-from sqlalchemy.engine import Engine
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.infra.worker_queue import Claim, Queue, Task, finish
+from app.infra.worker_queue import enqueue as enqueue_task
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.qa_material import (
     MODEL_BATCH,
@@ -22,7 +23,13 @@ from app.modules.knowledge.qa_material import (
     recognized_material,
     store_vectors,
 )
-from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError, recognize
+from app.modules.knowledge.recognition import (
+    OcrChildError,
+    OcrProvider,
+    OfflineOcr,
+    RecognitionError,
+    recognize,
+)
 from app.modules.knowledge.review_extraction import extract
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import publish_scan
@@ -30,48 +37,30 @@ from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.service import NAMESPACE
 from app.modules.system.service import effective_model
 
-QUEUE_LOCK_ID = 73572014
-local_queue_lock = Lock()
 logger = getLogger(__name__)
 
 
-@contextmanager
-def document_slot(engine: Engine) -> Iterator[bool]:
-    if engine.dialect.name != "postgresql":
-        acquired = local_queue_lock.acquire(blocking=False)
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                local_queue_lock.release()
-        return
-    # 会话级锁覆盖本次识别，进程终止后 PostgreSQL 自动释放。
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        acquired = bool(
-            connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": QUEUE_LOCK_ID})
-        )
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                try:
-                    connection.execute(
-                        text("SELECT pg_advisory_unlock(:key)"), {"key": QUEUE_LOCK_ID}
-                    )
-                except SQLAlchemyError:
-                    connection.invalidate()
-                    raise
+def status(db: Session, job: RecognitionJob) -> str:
+    task = db.get(Task, job.worker_task_id) if job.worker_task_id is not None else None
+    if task is not None:
+        if task.state in {"DEAD_LETTER", "FAILED"}:
+            return task.state
+        if task.state == "RUNNING":
+            return "PROCESSING"
+    return job.status
 
 
-def enqueue(db: Session, document_id: int, *, force: bool) -> RecognitionJob:
+def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) -> RecognitionJob:
     job = db.get(RecognitionJob, document_id)
     if job is None:
         job = RecognitionJob(document_id=document_id, status="QUEUED", force_ocr=force, pages=[])
         db.add(job)
-    elif job.status not in {"QUEUED", "PROCESSING"} or (force and not job.force_ocr):
-        job.status = "QUEUED"
-        job.force_ocr = force
-        job.error = None
+    elif status(db, job) in {"QUEUED", "PROCESSING"} and (not force or job.force_ocr):
+        return job
+    job.worker_task_id = enqueue_task(db, workspace_id, "recognize", {"document_id": document_id})
+    job.status = "QUEUED"
+    job.force_ocr = force
+    job.error = None
     return job
 
 
@@ -81,6 +70,9 @@ def index_recognized_pages(
     document: Document,
     workspace_id: int,
     pages: list[RecognitionPage],
+    *,
+    queue: Queue | None = None,
+    claim: Claim | None = None,
 ) -> None:
     gateway: ModelGateway = app.state.model_gateway
     cipher = app.state.credential_cipher
@@ -90,6 +82,11 @@ def index_recognized_pages(
         job = db.get(RecognitionJob, document.id, populate_existing=True)
         return bool(
             job
+            and (
+                claim is None
+                or job.worker_task_id == claim.payload["recognition_id"]
+                and queue is not None and queue.owned(db, claim) is not None
+            )
             and job.status == "READY"
             and job.pages == published
             and eligible_for_index(db, document, workspace_id)
@@ -115,12 +112,12 @@ def index_recognized_pages(
                 db
             ):
                 raise ModelUnavailable()
-            yield
+        yield
 
     try:
         with factory() as db:
             config, _ = effective_model(db, workspace_id, cipher, gateway)
-            if not gateway.available(config) or not is_current(db):
+            if not gateway.available(config.embedding_override or config) or not is_current(db):
                 return
         revision = gateway.embedding_revision(config)
         chunks = list(
@@ -148,61 +145,85 @@ def index_recognized_pages(
         logger.info("资料问答向量暂未预生成 document_id=%d", document.id)
 
 
-def run_one(app: FastAPI, engine: Engine, factory: sessionmaker[Session]) -> bool:
-    with document_slot(engine) as acquired:
-        if not acquired:
-            return False
-        with factory() as db:
-            next_id = db.scalar(
-                select(RecognitionJob.document_id)
-                .where(
-                    RecognitionJob.status.in_(("QUEUED", "PROCESSING")),
-                )
-                .order_by(RecognitionJob.document_id)
-                .limit(1)
+def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
+    document_id = int(claim.payload["document_id"])
+    workspace = claim.workspace_id
+    factory = queue.factory
+    with factory() as db:
+        document = db.scalar(
+            select(Document).join(Space).where(
+                Document.id == document_id, Space.workspace_id == workspace,
             )
-            if next_id is None:
-                return False
-            document, space_id = db.execute(
-                select(Document, Space.workspace_id)
-                .join(Space, Space.id == Document.space_id)
-                .where(Document.id == next_id)
-                .with_for_update(of=Document)
-            ).one()
-            job = db.get_one(RecognitionJob, next_id)
-            force = job.force_ocr
-            job.status = "PROCESSING"
-            db.commit()
-        result = None
+        )
+        job = db.get(RecognitionJob, document_id)
+        if document is None or job is None or job.worker_task_id != claim.id:
+            db.rollback()
+            queue.succeed(claim)
+            return
+        object_key, version, space_id, force = (
+            document.object_key, document.version, document.space_id, job.force_ocr,
+        )
+    storage: StorageProvider = app.state.storage_provider
+    provider = cast(OcrProvider | OfflineOcr, app.state.ocr_provider)
+    try:
+        pages = recognize(storage.get(NAMESPACE, workspace, object_key), force, provider)
+        facts = extract(pages)
+    except OcrChildError as failure:
+        queue.fail(claim, failure.diagnostic, retryable=True)
+        return
+    except RecognitionError as failure:
+        error = str(failure)
+        pages, facts = [], []
+    except Exception as failure:  # noqa: BLE001 - 隔离原生引擎和对象存储故障
+        logger.warning("资料识别失败 document_id=%d kind=%s", document_id, type(failure).__name__)
+        error = "原件读取或识别失败，请检查存储和识别环境后重试"
+        pages, facts = [], []
+    else:
         error = None
-        try:
-            original = app.state.storage_provider.get(NAMESPACE, space_id, document.object_key)
-            provider = cast(OcrProvider | OfflineOcr, app.state.ocr_provider)
-            pages = recognize(original, force, provider)
-            result = pages, extract(pages)
-        except RecognitionError as failure:
-            error = str(failure)
-        except Exception as failure:  # noqa: BLE001 - 隔离原生引擎和对象存储故障
-            # 记录故障类型，避免组件把合同文字或连接信息记录到日志。
-            logger.warning("资料识别失败 document_id=%d kind=%s", next_id, type(failure).__name__)
-            error = "原件读取或识别失败，请检查存储和识别环境后重试"
-        with factory() as db:
-            document = db.scalars(
-                select(Document).where(Document.id == next_id).with_for_update()
-            ).one()
-            job = db.get_one(RecognitionJob, next_id)
-            if job.status == "QUEUED":
-                # 运行期间有人请求了全页重识，交给下一次处理。
-                return True
-            if result is not None:
-                pages, facts = result
-                publish_scan(db, document, facts, rescan=bool(job.pages))
-                job.pages = [page.model_dump(mode="json") for page in pages]
-                job.status = "READY"
-            else:
-                job.status = "FAILED"
-                job.error = error
-            db.commit()
-        if result is not None and not result[1]:
-            index_recognized_pages(app, factory, document, space_id, result[0])
-        return True
+    with factory.begin() as db:
+        lock_material(db, workspace, space_id, set())
+        document = db.scalar(
+            select(Document).join(Space).where(
+                Document.id == document_id, Document.space_id == space_id,
+                Space.workspace_id == workspace, Document.object_key == object_key,
+                Document.version == version,
+            ).with_for_update(of=Document)
+        )
+        task = queue.owned(db, claim)
+        if task is None:
+            return
+        job = db.get(RecognitionJob, document_id)
+        if document is None or job is None or job.worker_task_id != claim.id:
+            finish(task, "CANCELLED")
+            return
+        if error is not None:
+            job.status, job.error = "FAILED", error
+            finish(task, "FAILED", error)
+            return
+        publish_scan(db, document, facts, rescan=bool(job.pages))
+        job.pages = [page.model_dump(mode="json") for page in pages]
+        job.status, job.error = "READY", None
+        if not facts:
+            enqueue_task(db, workspace, "index_recognition", {
+                "document_id": document_id, "recognition_id": claim.id,
+            })
+        finish(task, "SUCCEEDED")
+
+
+def execute_index(app: FastAPI, queue: Queue, claim: Claim) -> None:
+    with queue.factory() as db:
+        document_id = int(claim.payload["document_id"])
+        document = db.scalar(select(Document).join(Space).where(
+            Document.id == document_id, Space.workspace_id == claim.workspace_id,
+        ))
+        job = db.get(RecognitionJob, document_id)
+        current = (
+            document is not None and job is not None and job.status == "READY"
+            and job.worker_task_id == claim.payload["recognition_id"]
+        )
+        pages = [RecognitionPage.model_validate(page) for page in job.pages] if current and job else []
+    if document is not None and pages:
+        index_recognized_pages(
+            app, queue.factory, document, claim.workspace_id, pages, queue=queue, claim=claim,
+        )
+    queue.succeed(claim)

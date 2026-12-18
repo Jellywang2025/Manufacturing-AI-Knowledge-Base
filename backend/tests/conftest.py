@@ -18,6 +18,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, s
         "STORAGE_LOCAL_ROOT": str(tmp_path / "storage"),
         "DUCKDB_DATA_DIR": str(tmp_path / "duckdb"),
         "LLM_MOCK_MODE": "true",
+        "SQLITE_INLINE_WORKER": "true",
         "APP_SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
         "BOOTSTRAP_FDE_ADMIN_USERNAME": "fde_admin",
         "BOOTSTRAP_FDE_ADMIN_PASSWORD": "TestOnly-InitPass!2026",

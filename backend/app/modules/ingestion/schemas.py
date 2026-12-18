@@ -55,6 +55,21 @@ class SyncInput(BaseModel):
     doc_no_column: ShortText | None = None
 
 
+class ScheduleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool
+    interval_seconds: int = Field(ge=1, le=31 * 86_400)
+    sync: SyncInput
+
+
+class ScheduleView(ScheduleInput):
+    version: int
+    next_run_at: datetime | None
+    last_run_status: str | None
+    last_batch_id: int | None
+
+
 class DatasourceView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

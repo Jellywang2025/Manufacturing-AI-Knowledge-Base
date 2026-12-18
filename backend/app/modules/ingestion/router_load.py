@@ -16,7 +16,7 @@ from app.core.policy import (
     require_web_permission,
 )
 from app.infra.db import Database
-from app.modules.ingestion import cde_catalog
+from app.modules.ingestion import cde_catalog, schedule
 from app.modules.ingestion.connectors_db import connection_url, fetch_rows
 from app.modules.ingestion.loader_raw import (
     MAX_UPLOAD_BYTES,
@@ -33,6 +33,8 @@ from app.modules.ingestion.schemas import (
     DatasourceInput,
     DatasourceView,
     Role,
+    ScheduleInput,
+    ScheduleView,
     SyncInput,
 )
 from app.modules.system.models import User
@@ -282,3 +284,20 @@ def sync_datasource(
     return _land(
         request, db, context, batch, [grid], payload.doc_no_column, credentials, "ingestion:datasource:sync",
     )
+
+
+@router.get("/datasources/{datasource_id}/schedule")
+def read_schedule(
+    datasource_id: int, request: Request, response: Response, db: Database, context: WebContext,
+) -> ScheduleView:
+    response.headers["Cache-Control"] = "private, no-store"
+    return schedule.get(db, context, request.app.state.credential_cipher, datasource_id)
+
+
+@router.put("/datasources/{datasource_id}/schedule")
+def configure_schedule(
+    datasource_id: int, payload: ScheduleInput, request: Request, response: Response,
+    db: Database, context: WebContext,
+) -> ScheduleView:
+    response.headers["Cache-Control"] = "private, no-store"
+    return schedule.configure(db, context, request.app.state.credential_cipher, datasource_id, payload)

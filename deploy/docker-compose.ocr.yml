@@ -1,7 +1,11 @@
 services:
   app:
     build: !reset null
-    image: ${OCR_APP_IMAGE:?请指定包含已核验离线识别组件的应用镜像}
     environment:
+      WORKER_OFFLINE_OCR: "true"
       OCR_LOCAL_VISION_URL: ${OCR_LOCAL_VISION_URL:-}
       OCR_LOCAL_VISION_MODEL: ${OCR_LOCAL_VISION_MODEL:-}
+  worker:
+    image: ${OCR_APP_IMAGE:?请指定包含已核验离线识别组件的 Worker 镜像}
+    environment:
+      WORKER_OFFLINE_OCR: "true"

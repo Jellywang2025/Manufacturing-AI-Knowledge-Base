@@ -1,0 +1,260 @@
+"""跨 Worker 共用的短事务队列。任务处理期间不持有数据库连接。"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy import JSON, BigInteger, Index, String, delete, false, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
+
+from app.infra.db import Base
+
+MAX_ATTEMPTS = 3
+PRESENCE_TTL_MS = 8000
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def ticks(timestamp: datetime) -> int:
+    return int(timestamp.timestamp() * 1000)
+
+
+class Lane(Base):
+    __tablename__ = "worker_lane"
+
+    workspace_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    last_claim: Mapped[int] = mapped_column(BigInteger)
+
+
+class Task(Base):
+    __tablename__ = "worker_task"
+    __table_args__ = (
+        Index("ix_worker_task_lane", "workspace_id", "state", "available_at", "id"),
+        Index("ix_worker_task_deadline", "deadline"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int]
+    kind: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    state: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int]
+    available_at: Mapped[int] = mapped_column(BigInteger)
+    lease_until: Mapped[int | None] = mapped_column(BigInteger)
+    token: Mapped[str | None] = mapped_column(String(32))
+    deadline: Mapped[int | None] = mapped_column(BigInteger)
+    error: Mapped[str | None] = mapped_column(String(2048))
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+
+
+class Timer(Base):
+    __tablename__ = "worker_timer"
+
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    interval_seconds: Mapped[int]
+    next_run_at: Mapped[int] = mapped_column(BigInteger)
+    last_task_id: Mapped[int | None]
+
+
+class Presence(Base):
+    __tablename__ = "worker_presence"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
+    offline_ocr: Mapped[bool]
+
+
+@dataclass(frozen=True)
+class Claim:
+    id: int
+    workspace_id: int
+    kind: str
+    payload: dict[str, Any]
+    attempt: int
+    token: str
+    deadline: int | None
+
+
+def enqueue(
+    db: Session,
+    workspace_id: int,
+    kind: str,
+    payload: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    deadline: int | None = None,
+) -> int:
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    # 常见路径不更新工作空间槽位，避免业务提交与调度领取争用同一行。
+    db.execute(
+        insert(Lane).values(workspace_id=workspace_id, last_claim=0).on_conflict_do_nothing()
+    )
+    task = Task(
+        workspace_id=workspace_id,
+        kind=kind,
+        payload=payload,
+        state="QUEUED",
+        attempt=0,
+        available_at=ticks(now or utc_now()),
+        deadline=deadline,
+    )
+    db.add(task)
+    db.flush()
+    return task.id
+
+
+class Queue:
+    def __init__(
+        self,
+        factory: sessionmaker[Session],
+        *,
+        lease_seconds: int = 15,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.factory = factory
+        self.lease_ms = lease_seconds * 1000
+        self.clock = clock
+
+    def claim(self, *, kinds: tuple[str, ...] | None = None) -> Claim | None:
+        now = ticks(self.clock())
+        with self.factory.begin() as db:
+            if db.get_bind().dialect.name == "sqlite":
+                # 本机 SQLite 没有 SKIP LOCKED，先取得 SQLite 写权限再读取候选。
+                db.execute(update(Lane).where(false()).values(last_claim=0))
+            pending = (
+                select(Task.id)
+                .where(
+                    Task.workspace_id == Lane.workspace_id,
+                    or_(
+                        (Task.state == "QUEUED") & (Task.available_at <= now),
+                        (Task.state == "RUNNING") & (Task.lease_until <= now),
+                    ),
+                    or_(Task.deadline.is_(None), Task.deadline > now),
+                )
+                .correlate(Lane)
+            )
+            if kinds is not None:
+                pending = pending.where(Task.kind.in_(kinds))
+            leased = (
+                select(Task.id)
+                .where(
+                    Task.workspace_id == Lane.workspace_id,
+                    Task.state == "RUNNING",
+                    Task.lease_until > now,
+                )
+                .correlate(Lane)
+            )
+            lane = db.scalar(
+                select(Lane)
+                .where(pending.exists(), ~leased.exists())
+                .order_by(Lane.last_claim, Lane.workspace_id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if lane is None:
+                return None
+            # 取得槽位后用新语句复核快照，防止刚刚释放的槽位已有在跑任务。
+            if db.scalar(leased.where(Lane.workspace_id == lane.workspace_id).limit(1)) is not None:
+                return None
+            task_id = db.scalar(
+                pending.where(Lane.workspace_id == lane.workspace_id)
+                .order_by(Task.available_at, Task.id)
+                .limit(1)
+                .with_for_update(of=Task, skip_locked=True)
+            )
+            if task_id is None:
+                return None
+            task = db.get_one(Task, task_id)
+            lane.last_claim = now
+            if task.attempt >= MAX_ATTEMPTS:
+                task.state = "DEAD_LETTER"
+                task.error = task.error or "任务执行进程中断，租约未续期"
+                task.token = task.lease_until = None
+                return None
+            task.state = "RUNNING"
+            task.attempt += 1
+            token = task.token = uuid4().hex
+            task.lease_until = now + self.lease_ms
+            return Claim(
+                task.id, task.workspace_id, task.kind, task.payload, task.attempt,
+                token, task.deadline,
+            )
+
+    def owned(self, db: Session, claim: Claim) -> Task | None:
+        now = ticks(self.clock())
+        return db.scalar(
+            select(Task)
+            .where(
+                Task.id == claim.id,
+                Task.state == "RUNNING",
+                Task.token == claim.token,
+                Task.lease_until > now,
+                or_(Task.deadline.is_(None), Task.deadline > now),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    def renew(self, claim: Claim) -> bool:
+        with self.factory.begin() as db:
+            task = self.owned(db, claim)
+            if task is None:
+                return False
+            task.lease_until = ticks(self.clock()) + self.lease_ms
+            return True
+
+    def succeed(self, claim: Claim) -> bool:
+        with self.factory.begin() as db:
+            task = self.owned(db, claim)
+            if task is None:
+                return False
+            finish(task, "SUCCEEDED")
+            return True
+
+    def fail(self, claim: Claim, error: str, *, retryable: bool) -> bool:
+        with self.factory.begin() as db:
+            task = self.owned(db, claim)
+            if task is None:
+                return False
+            if retryable and task.attempt < MAX_ATTEMPTS:
+                finish(task, "QUEUED", error)
+                task.available_at = ticks(self.clock()) + 500 * task.attempt
+            else:
+                finish(task, "DEAD_LETTER" if retryable else "FAILED", error)
+            return True
+
+
+def finish(task: Task, state: str, error: str | None = None) -> None:
+    task.state = state
+    task.error = error[:2048] if error else None
+    task.lease_until = None
+    task.token = None
+
+
+def announce(queue: Queue, identifier: str, *, offline_ocr: bool) -> None:
+    now = ticks(queue.clock())
+    with queue.factory.begin() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            return
+        statement = pg_insert(Presence).values(
+            id=identifier, expires_at=now + PRESENCE_TTL_MS, offline_ocr=offline_ocr,
+        )
+        db.execute(statement.on_conflict_do_update(
+            index_elements=[Presence.id], set_={"expires_at": statement.excluded.expires_at},
+        ))
+        expired = select(Presence.id).where(
+            Presence.expires_at <= now,
+        ).limit(50).with_for_update(skip_locked=True)
+        db.execute(delete(Presence).where(Presence.id.in_(expired)))
+
+
+def offline_worker_available(db: Session, now: int) -> bool:
+    return db.scalar(select(Presence.id).where(
+        Presence.expires_at > now, Presence.offline_ocr,
+    ).limit(1)) is not None

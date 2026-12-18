@@ -72,6 +72,7 @@ _ACTIONS = {
     "ontology.ruling.published": "发布口径计算",
     "ontology.ruling.recalculated": "历史口径重算",
     "ingestion.datasource.create": "登记数据源",
+    "ingestion.datasource.schedule.update": "更新数据源同步计划",
     "ingestion.batch.completed": "落仓完成",
     "ingestion.batch.failed": "落仓失败",
     "ingestion.batch.interrupted": "落仓中断",

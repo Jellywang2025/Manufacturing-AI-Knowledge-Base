@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -28,6 +29,27 @@ class Datasource(Base):
     password_encrypted: Mapped[str | None] = mapped_column(Text)
     password_masked: Mapped[str] = mapped_column(String(8))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DatasourceSchedule(Base):
+    __tablename__ = "ingestion_datasource_schedule"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "datasource_id"],
+            ["ingestion_datasource.workspace_id", "ingestion_datasource.id"],
+        ),
+        Index("ix_ingestion_schedule_due", "next_run_at"),
+    )
+
+    datasource_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    workspace_id: Mapped[int]
+    actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+    sync_encrypted: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool]
+    interval_seconds: Mapped[int]
+    version: Mapped[int]
+    next_run_at: Mapped[int | None] = mapped_column(BigInteger)
+    last_task_id: Mapped[int | None]
 
 
 class IngestionBatch(Base):
