@@ -347,12 +347,12 @@ class ComposeState:
         self.image = containers["app"]["Image"]
         services = run([*self.compose, "config", "--services"], capture_output=True, text=True).stdout.split()
         self.has_worker = "worker" in services
-        self.writers = {name: containers[name]["Id"] for name in ("app", "minio")}
+        self.writers = {name: [containers[name]["Id"]] for name in ("app", "minio")}
         if self.has_worker:
             worker = run([*self.compose, "ps", "-a", "-q", "worker"], capture_output=True, text=True).stdout.split()
-            if len(worker) != 1:
-                raise ValueError("Compose 须已有一个 worker 容器，请先完成初始化")
-            self.writers = {"worker": worker[0], **self.writers}
+            if not worker:
+                raise ValueError("Compose 须已有 worker 容器，请先完成初始化")
+            self.writers = {"worker": worker, **self.writers}
         self.mounts = {}
         for name in ("app", "minio"):
             data = next((item for item in containers[name]["Mounts"] if item["Destination"] == "/data"), None)
@@ -394,22 +394,27 @@ class ComposeState:
                     "--username", self.user, *args], **kwargs)
 
     def start_services(self, *services):
+        scale = ["--scale", f"worker={len(self.writers['worker'])}"] if "worker" in services else []
         run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
-             "--no-build", "--wait", "--wait-timeout", "90", *services], stdout=sys.stderr)
+             "--no-build", "--wait", "--wait-timeout", "90", *scale, *services], stdout=sys.stderr)
+
+    @staticmethod
+    def status(container):
+        return run(["docker", "inspect", "--format", "{{.State.Status}}", container],
+                   capture_output=True, text=True).stdout.strip()
 
     @contextmanager
     def offline(self):
         stopped = []
         retain = False
         try:
-            for service, container in self.writers.items():
-                state = run(["docker", "inspect", "--format", "{{.State.Status}}", container],
-                            capture_output=True, text=True).stdout.strip()
-                if state in ("running", "restarting"):
+            for service, containers in self.writers.items():
+                states = {self.status(container) for container in containers}
+                if not states.issubset({"running", "restarting", "created", "exited"}):
+                    raise ValueError(f"{service} 状态不支持离线维护：{', '.join(sorted(states))}")
+                if states & {"running", "restarting"}:
                     stopped.append(service)
                     run([*self.compose, "stop", service], stdout=sys.stderr)
-                elif state not in ("created", "exited"):
-                    raise ValueError(f"{service} 状态不支持离线维护：{state}")
             yield stopped
         except RecoveryRequired:
             retain = True
@@ -433,9 +438,13 @@ class ComposeState:
 
     def backup(self, archive):
         if self.has_worker:
+            running = next((container for container in self.writers["worker"]
+                            if self.status(container) == "running"), None)
+            if running is None:
+                raise ValueError("在线备份需要正常运行的 worker")
             transport = archive / ".snapshot.tar"
             with transport.open("wb") as output:
-                run([*self.compose, "exec", "-T", "worker", "python", "-m", "app.infra.online_backup",
+                run(["docker", "exec", running, "python", "-m", "app.infra.online_backup",
                      "stream", "/backups"], stdout=output)
             with tarfile.open(transport, "r:") as data:
                 data.extractall(archive, filter="data")

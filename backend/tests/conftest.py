@@ -3,11 +3,14 @@ from contextlib import AbstractContextManager, contextmanager
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from app.infra.worker_queue import Queue
 
 
 @pytest.fixture
@@ -48,6 +51,30 @@ def open_client(
         app = create_app()
         assert isinstance(app, FastAPI), "app.main:create_app 必须返回 FastAPI 应用"
         with TestClient(app) as client:
-            yield client
+            if not app.state.worker_uses_postgres or not app.state.settings.sqlite_inline_worker:
+                yield client
+                return
+            from app.worker import execute
+
+            # 测试向 app 注入识别/模型替身，消费端直接使用同一生产队列与处理函数。
+            queue = Queue(app.state.session_factory, lease_seconds=120)
+            stop = Event()
+
+            def consume() -> None:
+                while not stop.is_set():
+                    job = queue.claim(kinds=("recognize", "index_recognition"))
+                    if job is None:
+                        stop.wait(0.25)
+                    else:
+                        execute(app, queue, job)
+
+            worker = Thread(target=consume, daemon=True)
+            worker.start()
+            try:
+                yield client
+            finally:
+                stop.set()
+                worker.join(timeout=30)
+                assert not worker.is_alive(), "PostgreSQL 测试 Worker 未退出"
 
     return start_app
