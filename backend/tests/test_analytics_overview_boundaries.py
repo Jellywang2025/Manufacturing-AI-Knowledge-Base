@@ -65,13 +65,14 @@ def test_business_scope_pre_filters_warehouse(
         warehouse.land(
             "raw_facts", ("id", "dept", "actor"), 8, "fixture", when, [(("5", "1", "11"), "5")],
         )
-        access = QueryAccess(1, "raw_facts", frozenset({"id", "dept", "actor"}), (7,), "dept", "actor")
+        access = QueryAccess(1, "raw_facts", frozenset({"id"}), (7,), "dept", "actor")
         checked = checked_select("SELECT id FROM ws_raw_1.raw_facts", access, context)
         assert sorted(int(str(value)) for (value,) in checked.rows(warehouse)) == expected
         for statement in (
             "CREATE TABLE example (id INT)",
             "SELECT * FROM ws_raw_1.raw_facts",
-            "SELECT id, secret FROM ws_raw_1.raw_facts",
+            "SELECT actor FROM ws_raw_1.raw_facts",
+            "SELECT dept FROM ws_raw_1.raw_facts",
             "SELECT id FROM ws_raw_1.other_table",
             "SELECT id FROM ws_raw_2.raw_facts",
             "SELECT id FROM ws_raw_1.raw_facts; SELECT id FROM ws_raw_1.raw_facts",

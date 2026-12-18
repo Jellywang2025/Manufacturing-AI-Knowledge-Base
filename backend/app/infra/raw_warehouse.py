@@ -3,6 +3,7 @@
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from hashlib import sha256
 from json import dumps
 from typing import Any, cast
@@ -15,8 +16,16 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
 TRACE = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
-ROW_NUMBER = "__raw_row_number"
-FINGERPRINT = "__raw_fingerprint"
+
+
+class RowWitness(Enum):
+    NUMBER = "__raw_row_number"
+    FINGERPRINT = "__raw_fingerprint"
+
+
+ROW_NUMBER = RowWitness.NUMBER
+FINGERPRINT = RowWitness.FINGERPRINT
+type RawColumn = str | RowWitness
 _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
 _SPACE = "".join(
     chr(value)
@@ -54,16 +63,25 @@ def workspace_namespace(workspace_id: int) -> str:
     return f"ws_raw_{workspace_id}"
 
 
-def row_fingerprint(columns: Sequence[str], values: Sequence[object]) -> str:
-    # 与旧 DuckDB to_json 的控制字符编码一致；扩列的 NULL 不参与历史结算键。
-    pairs = sorted(
-        (name, value) for name, value in zip(columns, values, strict=True) if value is not None
-    )
+def fingerprint_fields(columns: Sequence[str]) -> tuple[tuple[int, str], ...]:
+    ordered = sorted(enumerate(columns), key=lambda entry: entry[1])
+    return tuple((position, f'["{name.translate(_JSON_ESCAPE)}","') for position, name in ordered)
+
+
+def fingerprint(values: Sequence[object], fields: Sequence[tuple[int, str]]) -> str:
     payload = ",".join(
-        f'["{name.translate(_JSON_ESCAPE)}","{str(value).translate(_JSON_ESCAPE)}"]'
-        for name, value in pairs
+        prefix + str(value).translate(_JSON_ESCAPE) + '"]'
+        for position, prefix in fields
+        if (value := values[position]) is not None
     )
     return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def row_fingerprint(columns: Sequence[str], values: Sequence[object]) -> str:
+    # 与旧 DuckDB to_json 的控制字符编码一致；扩列的 NULL 不参与历史结算键。
+    if len(columns) != len(values):
+        raise ValueError("行指纹的列名与值个数不一致")
+    return fingerprint(values, fingerprint_fields(columns))
 
 
 def _encode(value: str) -> str:
@@ -82,7 +100,11 @@ def _digest(value: object) -> str:
 
 
 def _physical_column(name: str) -> str:
-    if len(name.encode("utf-8")) > 63 or name.lower() in _RESERVED or name.lower().startswith("__raw_"):
+    if (
+        len(name.encode("utf-8")) > 63
+        or name.lower() in _RESERVED
+        or name.lower().startswith("__raw_")
+    ):
         return "__raw_c_" + _digest(name)[:55]
     return name
 
@@ -186,8 +208,8 @@ class RawWorkspace:
             sa.Column("raw_doc_no", sa.Text, nullable=False),
             sa.Column("ingest_batch_id", sa.BigInteger, primary_key=True),
             sa.Column("ingested_at", sa.DateTime, nullable=False),
-            sa.Column(ROW_NUMBER, sa.BigInteger, primary_key=True),
-            sa.Column(FINGERPRINT, sa.String(64), nullable=False),
+            sa.Column(ROW_NUMBER.value, sa.BigInteger, primary_key=True),
+            sa.Column(FINGERPRINT.value, sa.String(64), nullable=False),
             *(sa.Column(_physical_column(name), sa.Text, quote=True) for name in layout.columns),
             schema=self.schema,
             quote=True,
@@ -234,7 +256,11 @@ class RawWorkspace:
         fields = tuple(canonical.get(name.casefold(), name) for name in columns)
         signature = _digest(sorted(normalized))
         physical = logical
-        if entries or len(logical.encode("utf-8")) > 63 or logical.lower().startswith("raw__layout_"):
+        if (
+            entries
+            or len(logical.encode("utf-8")) > 63
+            or logical.lower().startswith("raw__layout_")
+        ):
             physical = "raw__layout_" + _digest([key, signature])[:51]
         official = entries[0].logical if entries else logical
         layout = RawLayout(official, physical, fields)
@@ -281,10 +307,12 @@ class RawWorkspace:
         relation = self._relation(layout)
         positions = {name.casefold(): index for index, name in enumerate(columns)}
         indices = [positions.get(name.casefold()) for name in layout.columns]
+        same_layout = indices == list(range(len(columns)))
+        digest_fields = fingerprint_fields(layout.columns)
         target = [
             *TRACE,
-            ROW_NUMBER,
-            FINGERPRINT,
+            ROW_NUMBER.value,
+            FINGERPRINT.value,
             *(_physical_column(name) for name in layout.columns),
         ]
         row_count = 0
@@ -293,14 +321,18 @@ class RawWorkspace:
             nonlocal row_count
             for row_id, (source, doc_no, stamp, data) in enumerate(records, start=1):
                 row_count = row_id
-                values = tuple(data[index] if index is not None else None for index in indices)
+                values = (
+                    data
+                    if same_layout
+                    else tuple(data[index] if index is not None else None for index in indices)
+                )
                 yield (
                     _encode(source),
                     _encode(doc_no),
                     batch_id,
                     stamp,
                     row_id,
-                    row_fingerprint(layout.columns, values),
+                    fingerprint(values, digest_fields),
                     *(_encode(value) if value is not None else None for value in values),
                 )
 
@@ -343,9 +375,11 @@ class RawWorkspace:
         self,
         raw: sa.Table,
         actual: dict[str, sa.Column[Any]],
-        name: str,
+        name: RawColumn,
     ) -> ColumnElement[Any]:
-        if name in (*TRACE, ROW_NUMBER, FINGERPRINT):
+        if isinstance(name, RowWitness):
+            return raw.c[name.value]
+        if name in TRACE:
             return raw.c[name]
         if (known := actual.get(name.casefold())) is not None:
             return known
@@ -396,7 +430,7 @@ class RawWorkspace:
     def rows(
         self,
         table: str,
-        columns: Sequence[str],
+        columns: Sequence[RawColumn],
         batch_ids: Sequence[int],
         *,
         relation: RawFilter | None = None,
@@ -405,6 +439,10 @@ class RawWorkspace:
         layouts = self.layouts.get(table.casefold(), [])
         if not batch_ids or not layouts or organization == ():
             return
+        filters = (*((relation,) if relation else ()), *(organization or ()))
+        known = {name.casefold() for name in (*TRACE, *self.columns(table))}
+        if any(item.field.casefold() not in known for item in filters):
+            raise ValueError("原始层过滤字段不存在")
         queries = []
         for layout in layouts:
             raw = self._relation(layout)
@@ -442,7 +480,7 @@ class RawWorkspace:
                 sa.select(
                     *selected,
                     raw.c.ingest_batch_id.label("batch"),
-                    raw.c[ROW_NUMBER].label("position"),
+                    raw.c[ROW_NUMBER.value].label("position"),
                 )
                 .select_from(raw)
                 .where(*where)

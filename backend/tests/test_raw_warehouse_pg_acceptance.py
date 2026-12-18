@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials
+from mcp import ClientSession
 from openpyxl import Workbook
 from sqlalchemy import event
 from sqlalchemy.orm import Session
@@ -34,6 +35,7 @@ from test_mcp_enterprise_contract import (
 from app.core.policy import get_permission_context
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
+from app.modules.ingestion import loader_raw, router_load
 from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_analytics_overview_contract import OVERVIEW
 from tests.test_ingestion_raw_contract import UPLOADS
@@ -81,6 +83,91 @@ def upload_payload(
     return buffer.getvalue()
 
 
+def fixture_payload(fixture: Case, suffix: str) -> tuple[bytes, tuple[str, ...]]:
+    denied_owner, denied_dept = fixture.owners[-1]
+    due = fixture.day(2)
+    extras = ("工" * 22 + "甲", "工" * 22 + "乙") if suffix == ".xlsx" else ()
+    payload = upload_payload(
+        suffix,
+        (*HEADER, *extras),
+        (
+            (f"MASS-{i}", f"{CON}4", "P-01", 1, 3, due, denied_owner, denied_dept)
+            + (("甲值", "乙值") if extras else ())
+            for i in range(ROW_COUNT)
+        ),
+    )
+    return payload, extras
+
+
+def post_upload(origin: str, fixture: Case, suffix: str, payload: bytes) -> httpx.Response:
+    return httpx.post(
+        origin + UPLOADS,
+        headers=fixture.admin,
+        data={
+            "source_system": "隔离验收",
+            "target_table": TABLE,
+            "doc_no_column": "sales_order_no",
+        },
+        files={"file": ("批量订单" + suffix, payload, "application/octet-stream")},
+        timeout=80,
+        trust_env=False,
+    )
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
+def test_formal_upload_through_commit_finishes_in_30_seconds(
+    request: pytest.FixtureRequest,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    fixture: Case = request.getfixturevalue("case")
+    ready_green(fixture)
+    payload, extra = fixture_payload(fixture, suffix)
+    measurements: dict[str, float] = {}
+    original_parse, original_normalize = router_load.parse_upload, loader_raw.normalize_rows
+    native_copy = RawWorkspace.copy
+
+    def parse(filename: str, content: bytes, sheet_name: str | None = None):
+        start = perf_counter()
+        result = original_parse(filename, content, sheet_name)
+        measurements["parse"] = perf_counter() - start
+        return result
+
+    def normalize(grids: list[loader_raw.RawGrid], key: str | None, *, excel: bool = False):
+        start = perf_counter()
+        result = original_normalize(grids, key, excel=excel)
+        measurements["normalize"] = perf_counter() - start
+        return result
+
+    def copy(warehouse: RawWorkspace, table: sa.Table, names, rows) -> None:
+        start = perf_counter()
+        measurements["copy_enter"] = start
+        native_copy(warehouse, table, names, rows)
+        measurements["copy"] = perf_counter() - start
+
+    monkeypatch.setattr(router_load, "parse_upload", parse)
+    monkeypatch.setattr(loader_raw, "normalize_rows", normalize)
+    monkeypatch.setattr(RawWorkspace, "copy", copy)
+    with serve_http() as origin:
+        start = perf_counter()
+        response = post_upload(origin, fixture, suffix, payload)
+        finished = perf_counter()
+    assert_status(response, 201)
+    receipt = response.json()
+    duration = finished - start
+    print(
+        f"{suffix} unpaused_upload_seconds={duration:.4f} phases_seconds="
+        f"{ {key: round(measurements[key], 4) for key in ('parse', 'normalize', 'copy')} } "
+        f"copy_to_receipt={finished - measurements['copy_enter']:.4f}"
+    )
+    assert receipt["row_count"] == ROW_COUNT and receipt["status"] == "completed"
+    assert duration <= 30
+    with raw_at(isolated_env, fixture.workspace) as raw:
+        assert raw.receipt(TABLE, receipt["batch_id"]) == (ROW_COUNT, None)
+        assert set(extra) <= set(raw.columns(TABLE))
+
+
 @pytest.mark.parametrize("suffix", [".csv", ".xlsx"])
 def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
     request: pytest.FixtureRequest,
@@ -93,18 +180,8 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
     _, token = issue(fixture, "DEPT_ONLY")
     expected = {item["sales_order_no"] for item in web_overview(fixture, "DEPT_ONLY")["orders"]}
     assert expected
-    denied_owner, denied_dept = fixture.owners[-1]
     expand = suffix == ".xlsx"
-    extra = ("工" * 22 + "甲", "工" * 22 + "乙") if expand else ()
-    payload = upload_payload(
-        suffix,
-        (*HEADER, *extra),
-        (
-            (f"MASS-{i}", f"{CON}4", "P-01", 1, 3, fixture.day(2), denied_owner, denied_dept)
-            + (("甲值", "乙值") if expand else ())
-            for i in range(ROW_COUNT)
-        ),
-    )
+    payload, extra = fixture_payload(fixture, suffix)
     observed = Event()
     release = Event()
     timing: dict[str, float] = {}
@@ -141,18 +218,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
 
     def upload(origin: str) -> dict:
         timing["upload_enter"] = perf_counter()
-        result = httpx.post(
-            origin + UPLOADS,
-            headers=fixture.admin,
-            data={
-                "source_system": "隔离验收",
-                "target_table": TABLE,
-                "doc_no_column": "sales_order_no",
-            },
-            files={"file": ("批量订单" + suffix, payload, "application/octet-stream")},
-            timeout=80,
-            trust_env=False,
-        )
+        result = post_upload(origin, fixture, suffix, payload)
         timing["upload_exit"] = perf_counter()
         assert_status(result, 201)
         return result.json()
@@ -169,18 +235,22 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
         assert_status(response, 200)
         return response.json()
 
+    async def query_mcp(session: ClientSession) -> dict:
+        timing["mcp_enter"] = perf_counter()
+        answer = result_data(await session.call_tool(ORDERS, {}))
+        timing["mcp_exit"] = perf_counter()
+        return answer
+
     async def observe(origin: str) -> dict:
         with ThreadPoolExecutor(max_workers=2) as workers:
             writer = workers.submit(upload, origin)
             try:
                 # XLSX 解析可能长于 SSE 空闲时限，COPY 确实运行后才连接查数。
                 assert await asyncio.to_thread(observed.wait, 60), writer.exception(1)
-                web = workers.submit(query_web, origin)
                 async with mcp_session("http-sse", origin, token) as session:
-                    timing["mcp_enter"] = perf_counter()
-                    answer = result_data(await session.call_tool(ORDERS, {}))
-                    timing["mcp_exit"] = perf_counter()
-                    app = await asyncio.wrap_future(web)
+                    timing["mcp_ready"] = perf_counter()
+                    web = asyncio.wrap_future(workers.submit(query_web, origin))
+                    app, answer = await asyncio.gather(web, query_mcp(session))
                     assert {row["sales_order_no"] for row in answer["rows"]} == expected
                     assert {row["sales_order_no"] for row in app["orders"]} == expected
                     assert answer["mapping_version_id"] == app["mapping_version_id"]
@@ -216,6 +286,10 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
         assert prior_reader.connection.in_transaction()
     assert result["status"] == "completed" and result["row_count"] == ROW_COUNT
     assert len(copy_columns) == len(HEADER) + len(extra) + 6
+    assert timing["mcp_ready"] <= min(timing["app_enter"], timing["mcp_enter"])
+    assert max(timing["app_enter"], timing["mcp_enter"]) < min(
+        timing["app_exit"], timing["mcp_exit"]
+    )
     for caller in ("app", "mcp"):
         assert timing["copy_active"] <= timing[f"{caller}_enter"] <= timing[f"{caller}_exit"]
         assert timing[f"{caller}_exit"] <= timing["release"] <= timing["copy_exit"]
@@ -236,7 +310,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
             access = QueryAccess(
                 fixture.workspace,
                 TABLE,
-                frozenset((*HEADER, "raw_doc_no")),
+                frozenset({"raw_doc_no"}),
                 (result["batch_id"],),
                 department_column="归属班组",
                 owner_column="经办人",
@@ -261,6 +335,11 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                         credentials=fixture.users["DEPT_ONLY"].auth["Authorization"].split()[1],
                     ),
                 )
+                for filter_only in ("归属班组", "经办人"):
+                    with pytest.raises(ValueError, match="分析列未经授权"):
+                        checked_select(
+                            f'SELECT "{filter_only}" FROM {raw.namespace}.{TABLE}', access, current
+                        )
                 captured: list[tuple[int, int]] = []
 
                 def observe_bind(_conn, _cursor, template, parameters, *_args):

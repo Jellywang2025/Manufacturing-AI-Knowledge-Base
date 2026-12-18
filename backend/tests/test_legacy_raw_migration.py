@@ -13,7 +13,13 @@ from fastapi import FastAPI
 from sqlalchemy import MetaData, Table, inspect
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.infra.raw_warehouse import TRACE, RawWorkspace, row_fingerprint
+from app.infra.raw_warehouse import (
+    FINGERPRINT,
+    ROW_NUMBER,
+    TRACE,
+    RawWorkspace,
+    row_fingerprint,
+)
 from app.modules.ingestion.migrate_legacy_raw import migrate_source, quote
 from tests.raw_warehouse_support import rows_at
 from tests.test_analytics_overview_contract import (
@@ -67,6 +73,20 @@ def test_old_batch_replay_preserves_formal_settlement_history_and_attachment(
     )
     old_history = read_list(fixture.client, fixture.editor.auth, f"{route}/history")
     (attachment,) = old_history[0]["attachments"]
+    witness_fields = ("doc_no", "__raw_row_number", "__raw_fingerprint")
+    business_row = ("WITNESS-1", "business-number", "business-digest")
+    upload = fixture.client.post(
+        UPLOADS, headers=fixture.admin,
+        data={"source_system": "历史", "target_table": "raw_witness_fixture"},
+        files={
+            "file": (
+                "同名.csv", (",".join(witness_fields) + "\n" + ",".join(business_row) + "\n").encode(),
+                "text/csv",
+            ),
+        },
+    )
+    checked(upload, 201)
+    witness_batch = upload.json()["batch_id"]
     path = tmp_path / "fixture-legacy.duckdb"
     factory: sessionmaker[Session] = cast(FastAPI, fixture.client.app).state.session_factory
     with factory.begin() as db, duckdb.connect(str(path)) as legacy:
@@ -96,6 +116,11 @@ def test_old_batch_replay_preserves_formal_settlement_history_and_attachment(
         assert created > 2 and (checked_again, unfinished) == (0, 0)
     with factory.begin() as db:
         assert migrate_source(db, workspace, path, archives) == (0, created, 0)
+        raw = RawWorkspace(db.connection(), workspace)
+        assert list(raw.rows(
+            "raw_witness_fixture", (*witness_fields, ROW_NUMBER, FINGERPRINT),
+            (witness_batch,),
+        )) == [(*business_row, 1, row_fingerprint(witness_fields, business_row))]
     followup = fixture.client.post(
         UPLOADS, headers=fixture.admin,
         data={"source_system": "升级后", "target_table": "raw_overview_contracts"},
@@ -135,7 +160,6 @@ def test_raw_values_roundtrip_control_characters_with_stable_row_id(
 
     from app.core.config import DatabaseSettings
     from app.infra.db import make_engine
-    from app.infra.raw_warehouse import ROW_NUMBER
 
     url = os.environ.get("DATABASE_URL", isolated_env["DATABASE_URL"])
     engine = make_engine(DatabaseSettings(database_url=SecretStr(url)))
@@ -145,22 +169,29 @@ def test_raw_values_roundtrip_control_characters_with_stable_row_id(
             payload = "\x00\x1f\ue0000\n😀"
             raw.land(
                 "raw_controls",
-                ("rowid", "note"),
+                ("rowid", "__raw_row_number", "note", "__raw_fingerprint"),
                 9,
                 "旧源",
                 datetime(2026, 12, 19),
                 [
-                    (("business", payload), "单号\x00"),
-                    (("business", payload), "单号\x00"),
-                    ((None, ""), "空内容"),
+                    (("business", "99", payload, "digest"), "单号\x00"),
+                    (("business", "99", payload, "other-digest"), "单号\x00"),
+                    ((None, None, "", None), "空内容"),
                 ],
             )
             assert list(
-                raw.rows("raw_controls", (ROW_NUMBER, "rowid", "note", "raw_doc_no"), (9,))
+                raw.rows(
+                    "raw_controls",
+                    (
+                        ROW_NUMBER, "rowid", "__raw_row_number", "note", "raw_doc_no",
+                        "__raw_fingerprint",
+                    ),
+                    (9,),
+                )
             ) == [
-                (1, "business", payload, "单号\x00"),
-                (2, "business", payload, "单号\x00"),
-                (3, None, "", "空内容"),
+                (1, "business", "99", payload, "单号\x00", "digest"),
+                (2, "business", "99", payload, "单号\x00", "other-digest"),
+                (3, None, None, "", "空内容", None),
             ]
     finally:
         engine.dispose()

@@ -79,9 +79,13 @@ def _grid(rows: Iterable[Sequence[object]]) -> RawGrid:
                 header.pop()
             columns = _columns(header)
             continue
-        if any(value is not None and value != "" for value in row[len(columns) :]):
+        width = len(columns)
+        if len(row) > width and any(value is not None and value != "" for value in row[width:]):
             raise ValueError("存在没有表头的数据列，请先补齐列名")
-        values.append(tuple(row[: len(columns)]) + (None,) * max(0, len(columns) - len(row)))
+        if len(row) == width:
+            values.append(tuple(row))
+        else:
+            values.append(tuple(row[:width]) + (None,) * max(0, width - len(row)))
         if len(values) > MAX_ROWS:
             raise ValueError("单批最多处理 100,000 行，请分批落仓")
     return columns, values
@@ -136,9 +140,9 @@ def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -
 
 
 def _source_value(value: object) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime | date | time):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, bytes):
         return value.hex()
@@ -177,14 +181,21 @@ def normalize_rows(
                 keys.sort(key=lambda name: name in _CUSTOMER_COLUMNS)
                 keys = keys[:1]
         candidates = [positions[name] for name in keys]
+        same_layout = indexes == list(range(len(columns)))
         for row in rows:
-            values: list[str | None] = [None] * len(columns)
-            for idx, cell in zip(indexes, row, strict=True):
-                values[idx] = _source_value(cell)
+            if len(row) != len(indexes):
+                raise ValueError("原始行的列数与表头不符")
+            if same_layout:
+                values = tuple(map(_source_value, row))
+            else:
+                aligned: list[str | None] = [None] * len(columns)
+                for idx, cell in zip(indexes, row, strict=True):
+                    aligned[idx] = _source_value(cell)
+                values = tuple(aligned)
             doc_no = next(
                 (value for idx in candidates if (value := values[idx]) and value.strip()), None
             )
-            normalized.append((tuple(values), doc_no or f"row:{len(normalized) + 1}"))
+            normalized.append((values, doc_no or f"row:{len(normalized) + 1}"))
     return columns, normalized
 
 

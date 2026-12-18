@@ -1,5 +1,7 @@
 """通过正式 MCP 提案和 Web 确认验证业务与草案的提交边界。"""
 
+from typing import cast
+
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
@@ -10,7 +12,16 @@ from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.system.models import AuditLog
 from tests.test_analytics_overview_contract import account
 from tests.test_mcp_enterprise_contract import Case
-from tests.test_system_contract import AUDIT_LOGS, assert_status, create_role, role_payload
+from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
+from tests.test_system_contract import (
+    AUDIT_LOGS,
+    JsonObject,
+    assert_status,
+    create_role,
+    role_payload,
+)
+
+pytestmark = pytest.mark.usefixtures("warehouse_database")
 
 
 class SimulatedCommitFailure(RuntimeError):
@@ -82,15 +93,25 @@ def test_review_stages_business_and_audit_before_a_single_commit(
                 "decided_by",
                 "decided_at",
             }
-            if operation != "acl":
-                (business,) = db.scalars(
-                    select(AuditLog).where(
-                        AuditLog.workspace_id == scenario_case.workspace,
-                        AuditLog.action == scenario.business_action,
-                        AuditLog.id.not_in(before_audit),
-                    )
-                ).all()
-                assert business.diff is not None and business.diff["after"]
+            (business,) = db.scalars(
+                select(AuditLog).where(
+                    AuditLog.workspace_id == scenario_case.workspace,
+                    AuditLog.action == scenario.business_action,
+                    AuditLog.id.not_in(before_audit),
+                )
+            ).all()
+            assert business.diff is not None and business.diff["after"]
+            if operation == "acl":
+                previous = business.diff["before"]
+                updated = business.diff["after"]
+                keys = {"scope_type", "user_grants", "department_grants", "allow_download"}
+                acl, _, _ = cast(tuple[JsonObject, int, int], original)
+                assert set(previous) == set(updated) == keys
+                assert {key: acl[key] for key in keys} == previous
+                assert updated["scope_type"] == "USER"
+                assert updated["user_grants"] == scenario.arguments["acl"]["user_grants"]
+                assert updated["department_grants"] == []
+                assert updated["allow_download"] is False
         if operation == "publication":
             role = create_role(
                 scenario_case.client,

@@ -8,6 +8,7 @@ from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import (
     FINGERPRINT,
     ROW_NUMBER,
+    RawColumn,
     RawFilter,
     RawWorkspace,
     workspace_namespace,
@@ -38,7 +39,7 @@ def column(name: str) -> exp.Column:
 class ReadProjection:
     workspace_id: int
     table: str
-    columns: tuple[str, ...]
+    columns: tuple[RawColumn, ...]
     batch_ids: tuple[int, ...]
     relation: RawFilter | None
     organization: tuple[RawFilter, ...] | None
@@ -89,10 +90,7 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
     ):
         raise ValueError("分析列未经授权")
 
-    filters = (access.department_column, access.owner_column, access.relation_column)
-    if any(name is not None and name not in access.columns for name in filters):
-        raise ValueError("分析过滤字段未经授权")
-
+    # 过滤列来自服务端已解析映射，不参与结果投影白名单。
     relation = None
     if access.relation_column is not None and access.related_keys is not None:
         relation = RawFilter(access.relation_column, access.related_keys)
@@ -110,7 +108,7 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
             allowed.append(RawFilter(access.owner_column, (str(context.user_id),)))
         organization = tuple(allowed)
 
-    fields = tuple(item.name for item in query.expressions)
+    fields: tuple[RawColumn, ...] = tuple(item.name for item in query.expressions)
     witnesses = ((ROW_NUMBER,) if access.include_identity else ()) + (
         (FINGERPRINT,) if access.include_fingerprint else ()
     )
