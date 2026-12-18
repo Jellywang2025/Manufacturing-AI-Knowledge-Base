@@ -389,5 +389,6 @@ def test_ac01_model_rotation_at_wire_boundary_rejects_stale_headers_or_image(
 
         monkeypatch.setattr(httpx.Client, "stream", intercept)
         assert_status(client.post(path, headers=admin, json=payload), 409)
-        assert changed.is_set() and not traffic
+        received_paths = [request_path for request_path, _, _ in traffic]
+        assert changed.is_set() and not received_paths
         assert bool(paths) == (stage == "vision-body")
