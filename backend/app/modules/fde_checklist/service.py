@@ -6,7 +6,8 @@ from uuid import uuid4
 from fastapi import HTTPException
 from minio.error import MinioException
 from pydantic import JsonValue
-from sqlalchemy import Row, func, select
+from sqlalchemy import Row, func, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
@@ -107,6 +108,14 @@ def attachment_audit(attachment: ArchiveAttachment) -> dict[str, JsonValue]:
         "size_bytes": attachment.size_bytes,
         "deletion_pending": attachment.deletion_pending,
     }
+
+
+def lock_attachment_commit(db: Session, object_id: str) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(73572101, hashtext(:object_id))"),
+            {"object_id": object_id},
+        )
 
 
 class WorkspaceChecklist:
@@ -436,12 +445,14 @@ class WorkspaceChecklist:
         self._check_actor()
         object_id = uuid4().hex
         self.db.rollback()
+        commit_attempted = False
         try:
             self._storage_call(
                 lambda: self.storage.put(
                     ARCHIVE_NAMESPACE, self.workspace_id, object_id, data, content_type=content_type
                 )
             )
+            lock_attachment_commit(self.db, object_id)
             item = self.writable_item(item_id)
             attachment = ArchiveAttachment(
                 workspace_id=self.workspace_id,
@@ -454,18 +465,52 @@ class WorkspaceChecklist:
             )
             self.db.add(attachment)
             self.db.flush()
-            self._save("attachment.upload", attachment.id, after=attachment_audit(attachment))
+            self._check_actor()
+            self._record("attachment.upload", attachment.id, after=attachment_audit(attachment))
+            if self.commit_on_save:
+                commit_attempted = True
+                self.db.commit()
         except (HTTPException, SQLAlchemyError):
-            self.db.rollback()
-            try:
-                self._delete_object(object_id)
-            except HTTPException:
-                logger.warning(
-                    "未提交的 FDE 附件未能完成清理",
-                    extra={"workspace_id": self.workspace_id, "object_id": object_id},
-                )
+            if self._upload_confirmed_absent(object_id, commit_attempted):
+                try:
+                    self._delete_object(object_id)
+                except HTTPException:
+                    logger.warning(
+                        "未提交的 FDE 附件未能完成清理",
+                        extra={"workspace_id": self.workspace_id, "object_id": object_id},
+                    )
             raise
         return self._attachment_view(attachment, item.title)
+
+    def _upload_confirmed_absent(self, object_id: str, commit_attempted: bool) -> bool:
+        try:
+            bind = self.db.get_bind()
+            self.db.rollback()
+            if not commit_attempted:
+                return True
+            engine = bind.engine if isinstance(bind, Connection) else bind
+            # 在独立事务等到原提交结束，再判断对象是否已有业务引用。
+            with engine.connect() as connection:
+                postgres = engine.dialect.name == "postgresql"
+                if postgres:
+                    connection = connection.execution_options(isolation_level="READ COMMITTED")
+                with Session(connection) as probe:
+                    if postgres:
+                        probe.execute(text("SET LOCAL lock_timeout = '2s'"))
+                    lock_attachment_commit(probe, object_id)
+                    present = probe.scalar(
+                        select(ArchiveAttachment.id).where(
+                            ArchiveAttachment.workspace_id == self.workspace_id,
+                            ArchiveAttachment.object_id == object_id,
+                        )
+                    )
+            return present is None
+        except SQLAlchemyError:
+            logger.warning(
+                "FDE 附件提交状态未能确认，保留对象以便复核",
+                extra={"workspace_id": self.workspace_id, "object_id": object_id},
+            )
+            return False
 
     def locked_attachment(self, attachment_id: int) -> ArchiveAttachment:
         attachment = self._find(ArchiveAttachment, attachment_id)

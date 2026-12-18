@@ -3,6 +3,11 @@ from typing import cast
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -22,6 +27,9 @@ from test_fde_checklist_contract import (
 from test_system_contract import API, OpenClient, admin_token, assert_status, headers
 
 from app.infra.minio_client import LocalFsStorageProvider
+from app.main import create_app
+from app.modules.fde_checklist.models import ArchiveAttachment
+from app.modules.system.models import AuditLog
 
 
 def test_completion_retries_keep_the_original_completion_record(
@@ -201,3 +209,72 @@ def test_failed_upload_receipt_leaves_no_attachment_object_or_metadata(
         assert not any(
             path.is_file() for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*")
         )
+
+
+@pytest.mark.parametrize("outcome", ["committed", "rolled_back", "undetermined"])
+def test_upload_compensation_preserves_referenced_objects_when_commit_ack_is_lost(
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    app = create_app()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        auth = factory_auth(client, admin_token(client, isolated_env))
+        item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
+        engine: Engine = app.state.session_factory.kw["bind"]
+        commit = Session.commit
+        fault_delivered = False
+
+        def missing_ack(db: Session) -> None:
+            nonlocal fault_delivered
+            upload = any(
+                isinstance(row, AuditLog) and row.action == "fde.attachment.upload"
+                for row in db.new
+            )
+            if not upload:
+                commit(db)
+                return
+            fault_delivered = True
+            if outcome == "committed":
+                commit(db)
+            else:
+                db.flush()
+            raise SQLAlchemyError("测试注入：提交回执不可用")
+
+        def stop_probe(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+            if (
+                outcome == "undetermined"
+                and fault_delivered
+                and ("SELECT fde_archive_attachment.id" in statement and "object_id" in statement)
+            ):
+                raise SQLAlchemyError("测试注入：提交状态无法查询")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Session, "commit", missing_ack)
+            event.listen(engine, "before_cursor_execute", stop_probe)
+            try:
+                response = client.post(
+                    f"{ITEMS}/{item_id}/attachments",
+                    headers=auth,
+                    files={"file": (FILENAME, EVIDENCE, CONTENT_TYPE)},
+                )
+                assert_status(response, 500)
+                assert fault_delivered
+            finally:
+                event.remove(engine, "before_cursor_execute", stop_probe)
+
+        # 在独立事务确认实际持久化状态，避免沿用异常请求中的 ORM 缓存。
+        with Session(engine) as db:
+            rows = db.scalars(select(ArchiveAttachment)).all()
+            receipts = db.scalars(
+                select(AuditLog).where(AuditLog.action == "fde.attachment.upload")
+            ).all()
+            assert len(rows) == len(receipts) == (1 if outcome == "committed" else 0)
+        files = [
+            path for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*") if path.is_file()
+        ]
+        assert len(files) == (0 if outcome == "rolled_back" else 1)
+        if outcome == "committed":
+            downloaded = client.get(f"{ATTACHMENTS}/{rows[0].id}/download", headers=auth)
+            assert_status(downloaded, 200)
+            assert downloaded.content == EVIDENCE
