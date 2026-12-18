@@ -5,6 +5,7 @@ import io
 from concurrent.futures import ThreadPoolExecutor
 from json import dumps
 from pathlib import Path
+from secrets import token_urlsafe
 from threading import Event
 from time import monotonic, sleep
 
@@ -63,6 +64,40 @@ def issue(client: TestClient, auth: dict[str, str], user_id: ObjectId) -> dict[s
     issued = client.post(MCP_TOKENS, headers=auth, json=mcp_token_payload(user_id))
     assert_status(issued, 201)
     return headers(issued.json()["plain_token"])
+
+
+def test_revocation_audit_preserves_the_previous_password_requirement(
+    open_client: OpenClient, isolated_env: dict[str, str],
+) -> None:
+    with open_client() as client:
+        admin, _ = setup(client, isolated_env)
+        dept = create_department(client, admin, "撤权审计部门")["id"]
+        role = create_role(client, admin, role_payload("SELF_ONLY"))["id"]
+        employee = account(client, admin, "revocation_log", dept, [role])
+        path = f"{USERS}/{employee.id}"
+        assert_status(client.post(f"{path}/kick", headers=admin), 204)
+        for _ in range(2):
+            changed = client.post(
+                f"{path}/reset-password", headers=admin, json={"new_password": token_urlsafe(24)},
+            )
+            assert_status(changed, 204)
+        logs = client.get(AUDIT_LOGS, headers=admin)
+        assert_status(logs, 200)
+        entries = sorted(
+            (row for row in logs.json() if row["resource_id"] == employee.id
+             and row["action"] in ("user.kick", "user.reset_password")),
+            key=lambda row: row["id"],
+        )
+        assert [row["action"] for row in entries] == [
+            "user.kick", "user.reset_password", "user.reset_password",
+        ]
+        for row, (old, new) in zip(entries, [(False, False), (False, True), (True, True)], strict=True):
+            diff = row["diff"]
+            version = diff["before"]["auth_version"]
+            assert diff == {
+                "before": {"auth_version": version, "must_change_password": old},
+                "after": {"auth_version": version + 1, "must_change_password": new},
+            }
 
 
 def test_ac01_csv_uses_live_audit_permission_at_first_data_query(

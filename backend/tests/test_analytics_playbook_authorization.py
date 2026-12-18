@@ -325,6 +325,37 @@ def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
         assert db.scalar(select(func.count(AnalysisRun.id))) == 0
 
 
+def test_web_recheck_does_not_lock_another_readers_private_document(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    if state.session_factory.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("使用独立 PG 行锁核验同一合同下的资料边界")
+    request = Request({
+        "type": "http", "app": case.client.app,
+        "headers": [(b"x-workspace-id", str(case.employee.workspace).encode())],
+        "query_string": b"",
+    })
+    token = case.employee.auth["Authorization"].removeprefix("Bearer ")
+    with state.session_factory() as db:
+        context = get_permission_context(request, db, HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=token,
+        ))
+        result = calculate_otc_facts(
+            context, COLLECTION, case.today, db=db, storage=state.storage_provider,
+        )
+        visible = {row.document_id for row in result.evidence if isinstance(row, DocumentEvidence)}
+        assert case.documents["public"].id in visible
+        private = case.documents["private"].id
+        assert private not in visible
+        db.rollback()
+        with state.session_factory() as editor:
+            assert editor.get(Document, private, with_for_update=True) is not None
+            db.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            playbook_service.verify_web_result(db, context, result, state.storage_provider)
+
+
 def test_ac01_contract_evidence_compares_private_record_identity(playbook_case: PlaybookCase) -> None:
     case = playbook_case
     state = cast(FastAPI, case.client.app).state

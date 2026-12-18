@@ -592,7 +592,7 @@ def revoke_employee_sessions(
 ) -> None:
     workspace = organization_write(db, context)
     user = employee(db, workspace, context, user_id)
-    version = user.auth_version
+    before = {"auth_version": user.auth_version, "must_change_password": user.must_change_password}
     tokens = service.lock_bound_tokens(db, {user.id})
     service.invalidate_users(db, {user.id})
     service.revoke_tokens(tokens)
@@ -606,7 +606,7 @@ def revoke_employee_sessions(
         workspace,
         event,
         user.id,
-        before={"auth_version": version},
+        before=before,
         after={
             "auth_version": user.auth_version,
             "must_change_password": user.must_change_password,

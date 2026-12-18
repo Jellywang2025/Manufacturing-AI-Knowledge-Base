@@ -158,6 +158,8 @@ def linked_evidence(
     scene: Scene,
     allowed_records: set[str] | None,
     business_date: date,
+    *,
+    document_ids: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     if not numbers:
         return [], False, {}
@@ -187,8 +189,7 @@ def linked_evidence(
     linked: dict[int, ContractRecord] = {}
     by_space: dict[int, set[int]] = defaultdict(set)
     inferred: dict[int, tuple[str, str]] = {}
-    # 自动关联沿用原件合同号及客户校验。此通道仅判定是否存在关联，不输出被裁掉的资料。
-    for doc_id, space_id, saved, pages in db.execute(
+    candidates = (
         select(Document.id, Document.space_id, ContractLink.record_id, RecognitionJob.pages)
         .join(Space, Space.id == Document.space_id)
         .outerjoin(ContractLink, ContractLink.document_id == Document.id)
@@ -201,7 +202,11 @@ def linked_evidence(
                 and_(ContractLink.document_id.is_(None), RecognitionJob.status == "READY"),
             ),
         )
-    ):
+    )
+    # 初次分析需要识别受限依据。复核只检查原有引用，取得人员锁后不扩大资料锁范围。
+    if document_ids is not None:
+        candidates = candidates.where(Document.id.in_(document_ids))
+    for doc_id, space_id, saved, pages in db.execute(candidates):
         identity = saved
         found = original_contract(pages) if saved is None and pages else None
         if found and (record := automatic(records.get(found[0], []), found[1])):
@@ -211,8 +216,8 @@ def linked_evidence(
             by_space[space_id].add(doc_id)
             if found is not None:
                 inferred[doc_id] = found
-    for space_id, document_ids in sorted(by_space.items()):
-        lock_material(db, workspace, space_id, document_ids)
+    for space_id, linked_ids in sorted(by_space.items()):
+        lock_material(db, workspace, space_id, linked_ids)
 
     # 若旧识别结果在等待空间/资料锁时重识，继续使用前先复核归属及有效状态。
     if inferred:
@@ -293,7 +298,8 @@ def require_current_contract_evidence(
 ) -> None:
     if not expected:
         return
-    lock_documents(db, facts.context.selected_workspace(), {item.document_id for item in expected})
+    document_ids = {item.document_id for item in expected}
+    lock_documents(db, facts.context.selected_workspace(), document_ids)
     warehouse_type = ReceivablesWarehouse if scene == "receivables" else FulfillmentWarehouse
     warehouse = warehouse_type(facts.warehouse, facts.context, facts.mapping, business_day)
     allowed_records = None
@@ -301,7 +307,7 @@ def require_current_contract_evidence(
         allowed_records = {row.id for row in warehouse.contracts(db) if row.signed_on is not None}
     current, _, fulfillment_records = linked_evidence(
         db, facts.context, warehouse, {item.contract_no for item in expected}, scene,
-        allowed_records, business_day,
+        allowed_records, business_day, document_ids=document_ids,
     )
     confirmed = {row["evidence_id"]: DocumentEvidence.model_validate(row) for row in current}
     for item in expected:

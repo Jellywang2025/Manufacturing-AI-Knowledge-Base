@@ -15,8 +15,7 @@ from knowledge_qa_support import (
     recognized,
     upload_original,
 )
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import event, select, text
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -288,6 +287,7 @@ class ContractReview:
     document: int
     record_id: str
     mapping: JsonObject
+    writes: dict[int, tuple[str, bool]]
 
     def saved(self) -> tuple[str | None, list[int]]:
         with self.client.app.state.session_factory() as db:  # type: ignore[union-attr]
@@ -303,7 +303,9 @@ class ContractReview:
 
 
 @pytest.fixture
-def contract_review(qa_library: Library, model_traffic: ModelTraffic) -> ContractReview:
+def contract_review(
+    qa_library: Library, model_traffic: ModelTraffic, request: pytest.FixtureRequest,
+) -> ContractReview:
     client, token, workspace = qa_library
     admin = headers(token, workspace)
     mapping = landed_mapping(client, admin, merged=False)
@@ -321,25 +323,42 @@ def contract_review(qa_library: Library, model_traffic: ModelTraffic) -> Contrac
         scope_type="USER", user_grants=[user_access(clerk)],
     )
     (record,) = contract_records(client, clerk.auth, "HT-01")
+    # PG 默认只保留 1 KiB 活动 SQL，长权限条件会截掉末尾的锁模式。
+    # 驱动侧只记连接号、表与锁模式，等待关系仍由数据库验证。
+    engine = client.app.state.session_factory.kw["bind"]  # type: ignore[union-attr]
+    writes: dict[int, tuple[str, bool]] = {}
+
+    def track_write(connection, _cursor, statement, _parameters, _context, _many) -> None:
+        pid = connection.connection.driver_connection.info.backend_pid
+        writes.pop(pid, None)
+        if statement.endswith(("FOR UPDATE", "FOR NO KEY UPDATE")):
+            for table in ("kb_space", "sys_workspace"):
+                if f"FROM {table}" in statement:
+                    writes[pid] = (table, statement.endswith("FOR NO KEY UPDATE"))
+                    break
+
+    event.listen(engine, "before_cursor_execute", track_write)
+    request.addfinalizer(lambda: event.remove(engine, "before_cursor_execute", track_write))
     return ContractReview(
         client, admin, clerk.auth, int(clerk.id), int(workspace), int(space), int(document),
-        record["id"], mapping,
+        record["id"], mapping, writes,
     )
 
 
-def wait_for_contract_lock(factory: sessionmaker[Session], holder: int, table: str) -> bool:
+def wait_for_contract_lock(case: ContractReview, holder: int, table: str) -> bool:
     # 识别索引也可能排队。只接受正式合同请求对应的写锁等待。
     deadline = monotonic() + 5
-    with factory() as observer:
+    with case.client.app.state.session_factory() as observer:  # type: ignore[union-attr]
         while True:
-            no_key_update = observer.scalar(text("""
-                SELECT query LIKE '%FOR NO KEY UPDATE' FROM pg_stat_activity
-                WHERE :holder = ANY(pg_blocking_pids(pid)) AND query LIKE :target
-                  AND (query LIKE '%FOR UPDATE' OR query LIKE '%FOR NO KEY UPDATE')
-            """), {"holder": holder, "target": f"%FROM {table}%"})
+            blocked = observer.scalars(text("""
+                SELECT pid FROM pg_stat_activity
+                WHERE datname = current_database() AND :holder = ANY(pg_blocking_pids(pid))
+            """), {"holder": holder}).all()
             observer.rollback()
-            if no_key_update is not None:
-                return no_key_update
+            for pid in blocked:
+                write = case.writes.get(pid)
+                if write is not None and write[0] == table:
+                    return write[1]
             assert monotonic() < deadline
             Event().wait(0.05)
 
@@ -355,7 +374,7 @@ def test_contract_confirmation_validates_web_session_after_waiting_for_space_loc
     with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
         assert blocker.get(Space, case.space, with_for_update=True) is not None
         pending = pool.submit(client.put, path, headers=short, json=payload)
-        wait_for_contract_lock(factory, backend_pid(blocker), "kb_space")
+        wait_for_contract_lock(case, backend_pid(blocker), "kb_space")
         expire()
         blocker.commit()
         response = pending.result(timeout=10)
@@ -385,12 +404,12 @@ def test_contract_confirmation_serializes_with_qa_and_space_writes(
         pid = backend_pid(blocker)
         pending = pool.submit(case.client.put, path, headers=case.actor, json={"record_id": case.record_id})
         if competitor == "qa":
-            no_key_update = wait_for_contract_lock(factory, pid, "sys_workspace")
+            no_key_update = wait_for_contract_lock(case, pid, "sys_workspace")
             lock_material(blocker, case.workspace, case.space, {case.document})
             assert no_key_update is True
         else:
             assert space is not None
-            wait_for_contract_lock(factory, pid, "kb_space")
+            wait_for_contract_lock(case, pid, "kb_space")
             space.name = "已核对资料空间"
             audit(blocker, case.actor_id, case.workspace, "knowledge.space.update", case.space)
             blocker.flush()
@@ -414,7 +433,6 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
     contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = contract_review
-    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
     land_sheet(
         case.client, case.admin, "replacement_contracts",
         ["contract_no", "customer_no", "contract_type", "signed_date", "contract_amount"],
@@ -447,7 +465,7 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
             confirmation = pool.submit(
                 case.client.put, path, headers=case.actor, json={"record_id": case.record_id},
             )
-            assert wait_for_contract_lock(factory, holders[0], "sys_workspace") is True
+            assert wait_for_contract_lock(case, holders[0], "sys_workspace") is True
         finally:
             release.set()
         publishing.result(timeout=10)
