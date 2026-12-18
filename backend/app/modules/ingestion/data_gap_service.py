@@ -284,14 +284,19 @@ def _land_supplement(
             raise
         try:
             current = db.scalar(
-                select(DataGapSupplement).where(
+                select(DataGapSupplement)
+                .where(
                     DataGapSupplement.workspace_id == workspace_id,
+                    DataGapSupplement.gap_id == gap_id,
                     DataGapSupplement.id == batch_id,
                 )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
-            if current is not None:
-                if current.status == "completed":
-                    return
+            if current is not None and current.status == "completed":
+                db.rollback()
+                return
+            if current is not None and current.status == "processing":
                 before = {
                     "status": current.status, "record_id": batch_id, "row_count": current.row_count,
                 }

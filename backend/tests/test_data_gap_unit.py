@@ -1,12 +1,14 @@
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
@@ -352,6 +354,121 @@ def test_failed_automatic_check_rolls_back_and_can_retry_supplement(
     latest = client.get(LATEST, headers=auth).json()
     assert latest["id"] > baseline["id"]
     assert latest["alignment_rate"] > baseline["alignment_rate"]
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要原事务和补偿事务并发",
+)
+@pytest.mark.parametrize("outcome", ["concurrent_commit", "unknown", "failed"])
+def test_supplement_recovery_preserves_the_actual_transaction_outcome(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    client, workspace, auth = workspace_client
+    state = client.app.state  # type: ignore[union-attr]
+    factory, storage = state.session_factory, state.storage_provider
+    gap_id = create_gap(client, auth, workspace, RECEIPT)["id"]
+    gap = int(gap_id)
+    space = int(workspace)
+    target = f"supplement_receipts_{gap}"
+    path = f"{GAPS}/{gap}/supplements"
+    content = b"shipment_no,signed_date\nSH-01,2026-05-17\n"
+    ready, release, recovering = Event(), Event(), Event()
+    sessions: list[int] = []
+    put, scalar = storage.put, Session.scalar
+
+    def interrupted_put(namespace: str, owner: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        put(namespace, owner, key, data, **kwargs)
+        recovering.set()
+        raise OSError("合成存储回执故障")
+
+    def probe_scalar(db: Session, query, *args, **kwargs):
+        if (
+            outcome == "unknown" and recovering.is_set()
+            and isinstance(query, Select)
+            and DataGapSupplement.__table__ in query.get_final_froms()
+        ):
+            raise OperationalError(None, None, OSError("合成补偿连接读取故障"))
+        return scalar(db, query, *args, **kwargs)
+
+    def upload() -> None:
+        response = client.post(path, headers=auth, files={"file": ("receipt.csv", content, CSV_MIME)})
+        assert_status(response, 201 if outcome == "concurrent_commit" else 503)
+
+    def accepted() -> None:
+        # 该独立事务代表已经送达数据库、但尚未向原调用者确认的成功提交。
+        with factory.begin() as db:
+            row = db.scalar(select(DataGapSupplement).where(
+                DataGapSupplement.workspace_id == space, DataGapSupplement.gap_id == gap,
+            ).with_for_update())
+            assert row is not None
+            sessions.append(backend_pid(db))
+            relative_key = f"supplements/{gap}/{row.id}/original.csv"
+            row.storage_key = storage.object_key("raw-uploads", space, relative_key)
+            row.row_count = 1
+            row.status = "completed"
+            raw = RawWorkspace(db.connection(), space)
+            raw.land(target, ("shipment_no", "signed_date", "note"), row.id,
+                     "合成", datetime.now(UTC).replace(tzinfo=None), [(("SH-01", "2026-05-17", None), "SH-01")])
+            db.add(QualityRun(workspace_id=space, overall_score=100, alignment_rate=100, dimensions=[]))
+            actor = db.scalar(select(User.id).where(User.is_fde_admin.is_(True)))
+            assert actor is not None
+            db.add(AuditLog(
+                workspace_id=space, user_id=actor, action="ingestion.gap.supplement",
+                resource_id=gap,
+            ))
+            db.flush()
+            ready.set()
+            assert release.wait(10)
+
+    with monkeypatch.context() as injection:
+        injection.setattr(storage, "put", interrupted_put)
+        injection.setattr(Session, "scalar", probe_scalar)
+        if outcome == "concurrent_commit":
+            writer_result: Future[None] | None = None
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                def fault_after_registration(namespace: str, owner: str | int, key: str,
+                                             data: bytes, **kwargs: str) -> str:
+                    nonlocal writer_result
+                    put(namespace, owner, key, data, **kwargs)
+                    writer_result = pool.submit(accepted)
+                    assert ready.wait(10)
+                    raise OSError("合成存储回执故障")
+
+                injection.setattr(storage, "put", fault_after_registration)
+                upload_result = pool.submit(upload)
+                try:
+                    assert ready.wait(10)
+                    wait_for_blocked_session(factory, sessions[0])
+                finally:
+                    release.set()
+                upload_result.result(timeout=10)
+                assert writer_result is not None
+                writer_result.result(timeout=10)
+        else:
+            upload()
+
+    with factory() as db:
+        (batch,) = db.scalars(select(DataGapSupplement)).all()
+        actions = db.scalars(select(AuditLog.action).where(
+            AuditLog.resource_id == gap, AuditLog.action.in_((
+                "ingestion.gap.supplement", "ingestion.gap.supplement_failed",
+            )),
+        )).all()
+        raw = RawWorkspace(db.connection(), space)
+        if outcome == "concurrent_commit":
+            assert batch.status == "completed" and batch.row_count == 1
+            assert actions == ["ingestion.gap.supplement"]
+            assert raw.receipt(target, batch.id) == (1, None)
+            assert db.scalar(select(func.count()).select_from(QualityRun)) == 1
+        elif outcome == "unknown":
+            assert batch.status == "processing" and not actions
+            assert raw.receipt(target, batch.id) is None
+        else:
+            assert batch.status == "failed" and actions == ["ingestion.gap.supplement_failed"]
+            assert raw.receipt(target, batch.id) is None
 
 
 def test_gap_rejects_invisible_null_character_before_persisting(

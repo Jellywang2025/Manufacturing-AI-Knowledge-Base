@@ -482,10 +482,13 @@ class RawWorkspace:
     def _batch_layouts(self, table: str, batch_ids: Sequence[int]) -> list[RawLayout]:
         key = table.casefold()
         available = self.layouts.get(key, [])
-        if not available:
-            return available
+        if not available and not sa.inspect(self.connection).has_table(
+            self.receipts.name, schema=self.schema,
+        ):
+            return []
         cols = self.receipts.c
-        wanted = set()
+        wanted: set[str] = set()
+        legacy = False
         for fields in self.connection.scalars(
             sa.select(cols.fields).where(
                 cols.logical_key == key,
@@ -494,15 +497,17 @@ class RawWorkspace:
         ):
             # 早期回执只有表头，需兼容批次在任一物理布局的情况。
             if isinstance(fields, list):
-                return available
-            wanted.add(fields["physical"])
-        selected = [layout for layout in available if layout.physical in wanted]
-        if len(selected) != len(wanted):
+                legacy = True
+            else:
+                wanted.add(fields["physical"])
+        if legacy or not wanted <= {layout.physical for layout in available}:
+            # 已提交的回执可能晚于本次事务第一次读取目录。
             self._layouts = self._read_layouts()
-            selected = [layout for layout in self.layouts.get(key, []) if layout.physical in wanted]
-            if len(selected) != len(wanted):
-                raise ValueError("落仓回执引用的物理布局不存在")
-        return selected
+            available = self.layouts.get(key, [])
+        selected = [layout for layout in available if layout.physical in wanted]
+        if len(selected) != len(wanted) or (legacy and not available):
+            raise ValueError("落仓回执引用的物理布局不存在")
+        return available if legacy else selected
 
     def batch_has_values_outside(
         self, table: str, batch_id: int, columns: Collection[str],

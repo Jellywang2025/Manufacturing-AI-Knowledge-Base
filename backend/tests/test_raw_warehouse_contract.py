@@ -59,6 +59,40 @@ def test_sqlite_reads_historical_batches_across_compound_query_limit(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要两条 PostgreSQL 独立事务",
+)
+@pytest.mark.parametrize("change", ["new_table", "old_array", "missing_layout"])
+def test_batch_receipt_refreshes_a_previously_read_catalog(
+    isolated_env: dict[str, str], change: str,
+) -> None:
+    initial = "raw_existing"
+    target = "raw_new_table" if change == "new_table" else initial
+    at = datetime.now(UTC).replace(tzinfo=None)
+    with raw_at(isolated_env, 91) as writer:
+        writer.land(initial, ("order_no",), 1, "合成", at, [(("OLD",), "OLD")])
+        writer.connection.commit()
+    with raw_at(isolated_env, 91) as reader:
+        assert list(reader.layouts) == [initial]
+        with raw_at(isolated_env, 91) as writer:
+            writer.land(target, ("order_no", "description"), 2, "合成", at, [(("NEW", "新增"), "NEW")])
+            receipt = update(writer.receipts).where(writer.receipts.c.batch_id == 2)
+            if change == "old_array":
+                writer.connection.execute(receipt.values(fields=["order_no", "description"]))
+            elif change == "missing_layout":
+                writer.connection.execute(receipt.values(
+                    fields={"columns": ["order_no", "description"], "physical": "missing_layout"},
+                ))
+            writer.connection.commit()
+        reader.require_batches(target, (2,))
+        if change == "missing_layout":
+            with pytest.raises(ValueError, match="物理布局不存在"):
+                list(reader.rows(target, ("order_no", "description"), (2,)))
+        else:
+            assert list(reader.rows(target, ("order_no", "description"), (2,))) == [("NEW", "新增")]
+
+
+@pytest.mark.usefixtures("warehouse_database")
 def test_upload_keeps_two_workspaces_and_long_expanded_fields_distinct(
     open_client: OpenClient,
     isolated_env: dict[str, str],

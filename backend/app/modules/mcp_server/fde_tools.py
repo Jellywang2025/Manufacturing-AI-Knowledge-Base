@@ -198,7 +198,7 @@ def load_files(
         saved = None
         try:
             saved = db.scalar(existing)
-            if saved is None or saved.status == "processing":
+            if saved is None or saved.status in {"processing", "completed"}:
                 batch = (
                     saved
                     if saved is not None

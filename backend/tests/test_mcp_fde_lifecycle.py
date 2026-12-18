@@ -15,7 +15,7 @@ import test_mcp_fde_contract as contract
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.sse import sse_client
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 from test_mcp_enterprise_contract import Case, serve_http
 
@@ -400,6 +400,79 @@ def test_raw_archive_rechecks_token_and_keeps_only_the_successful_attempt(
             assert len(successes) == 1 and batch.status == "completed"
             assert receipt["batch_id"] == batch.id and receipt["storage_key"] == batch.storage_key
             assert raw.receipt(target, batch.id) == (2, None)
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的对象尝试登记",
+)
+@pytest.mark.parametrize("failure", ["lost_after_write", "late_after_empty_delete"])
+def test_fde_archive_write_without_receipt_can_be_reconciled(
+    case: Case, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    state = cast(FastAPI, case.client.app).state
+    store = type(state.storage_provider)
+    put, delete = store.put, store.delete
+    written: list[str] = []
+    deleted: list[str] = []
+    target = "raw_fde_unconfirmed_archive"
+    content = b"raw_no,quantity\nR-1,7\n"
+    payload = {"items": [{
+        "filename": "archive-retry.csv",
+        "source_system": "合成台账",
+        "target_table": target,
+        "content_base64": b64encode(content).decode(),
+    }]}
+    token = contract.issue_fde(case)
+
+    def place(provider: Any, namespace: str, workspace: str | int, key: str,
+              data: bytes, **kwargs: str) -> str:
+        if namespace != "raw-uploads":
+            return put(provider, namespace, workspace, key, data, **kwargs)
+        written.append(key)
+        if len(written) == 1:
+            if failure == "lost_after_write":
+                put(provider, namespace, workspace, key, data, **kwargs)
+            raise OSError("合成存储写入结果未知")
+        return put(provider, namespace, workspace, key, data, **kwargs)
+
+    def remove(provider: Any, namespace: str, workspace: str | int, key: str) -> None:
+        if namespace == "raw-uploads":
+            deleted.append(key)
+            if len(deleted) == 1 and failure == "lost_after_write":
+                raise OSError("合成首次清理中断")
+        delete(provider, namespace, workspace, key)
+
+    monkeypatch.setattr(store, "put", place)
+    monkeypatch.setattr(store, "delete", remove)
+
+    async def verify(origin: str) -> None:
+        async with contract.fde_session(origin, token) as session:
+            failed = await contract.direct(session, contract.LOAD_BATCH, payload)
+            assert failed["items"] == []
+            (failure_receipt,) = failed["failed"]
+            (orphan,) = written
+            with state.session_factory.begin() as db:
+                if inspect(db.connection()).has_table("ingestion_fde_archive_attempt"):
+                    db.execute(text("""
+                        UPDATE ingestion_fde_archive_attempt SET retry_after=:due
+                        WHERE batch_id=:batch
+                    """), {"due": utc_now().replace(year=2000), "batch": failure_receipt["batch_id"]})
+            if failure == "late_after_empty_delete":
+                # 实际创建迟到的对象，验证前一次空删除没有抹掉可重试登记。
+                put(state.storage_provider, "raw-uploads", case.workspace, orphan, content)
+            completed = await contract.direct(session, contract.LOAD_BATCH, payload)
+            replay = await contract.direct(session, contract.LOAD_BATCH, payload)
+            (receipt,) = completed["items"]
+            assert receipt["batch_id"] == failure_receipt["batch_id"]
+            assert replay == completed and len(written) == 2
+            with pytest.raises(FileNotFoundError):
+                state.storage_provider.get("raw-uploads", case.workspace, orphan)
+            assert state.storage_provider.get("raw-uploads", case.workspace, written[1]) == content
+            assert deleted == [orphan, orphan]
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
 
 
 def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(case: Case) -> None:

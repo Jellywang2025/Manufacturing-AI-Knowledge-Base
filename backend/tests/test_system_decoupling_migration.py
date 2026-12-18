@@ -75,6 +75,41 @@ def test_upload_reservation_upgrade_keeps_old_unsettled_upload(request: pytest.F
         assert tuple(pending) == ("legacy-upload", 1, "reserved", None, None, True)
 
 
+def test_fde_archive_registration_upgrade_and_protected_downgrade(
+    request: pytest.FixtureRequest,
+) -> None:
+    engine: Engine = request.getfixturevalue("history_db")
+    head = "0019_fde_archive_attempt"
+    previous = "0018_upload_reservation"
+    with engine.begin() as db:
+        migrate(db, previous)
+        seed_workspace(db)
+        db.execute(sa.text("""
+            INSERT INTO ingestion_batch
+            (id, workspace_id, source_system, target_table, row_count, status, storage_key, fde_request_key, created_at)
+            VALUES (1, 1, '旧系统', 'raw_legacy', 1, 'completed', 'raw-uploads/1/1/original.csv', 'request', :time)
+        """), {"time": TIME})
+        migrate(db, head)
+        assert revisions(db) == {head}
+        db.execute(sa.text("""
+            INSERT INTO ingestion_fde_archive_attempt
+            (id, workspace_id, batch_id, fde_request_key, relative_key, retry_after)
+            VALUES ('fixture-attempt', 1, 1, 'request', '1/fixture-attempt/original.csv', :time)
+        """), {"time": TIME})
+    with pytest.raises(RuntimeError, match="未核实的归档尝试"), engine.begin() as db:
+        migrate(db, previous, downgrade=True)
+    with engine.begin() as db:
+        assert revisions(db) == {head}
+        assert db.execute(sa.text("SELECT COUNT(*) FROM ingestion_fde_archive_attempt")).scalar() == 1
+        db.execute(sa.text("DELETE FROM ingestion_fde_archive_attempt WHERE id = 'fixture-attempt'"))
+        migrate(db, previous, downgrade=True)
+        assert revisions(db) == {previous}
+        assert not sa.inspect(db).has_table("ingestion_fde_archive_attempt")
+        assert db.execute(sa.text("SELECT status, storage_key FROM ingestion_batch WHERE id = 1")).one() == (
+            "completed", "raw-uploads/1/1/original.csv",
+        )
+
+
 def test_upgrade_preserves_fde_audit_after_token_is_removed(request: pytest.FixtureRequest) -> None:
     engine: Engine = request.getfixturevalue("history_db")
     with engine.begin() as db:
