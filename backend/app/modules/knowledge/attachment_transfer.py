@@ -85,40 +85,44 @@ def transfer(
         return record.document_id
 
     # 固定锁顺序。空间行锁使重复提交只生成一份资料，附件锁与内部删除共用。
-    space = service.upload_target(db, context, form.space_id)
+    space = service.upload_target(db, context, form.space_id, form)
     attachment = source()
     if existing := prior():
         if before_transfer is not None:
             # 以与首次转存相同的顺序加锁，避免已转存的重试与新审批互相等待。
             db.rollback()
+            service.upload_target(db, context, form.space_id, form)
             before_transfer()
-            service.upload_target(db, context, form.space_id)
             source()
             if prior() != existing:
                 raise HTTPException(409, "原转存资料已变化，请重新核对", headers=service.NO_STORE)
             db.commit()
         return existing
-    service.verify_targets(db, context, form)
     workspace_id = space.workspace_id
     original_id = attachment.object_id
     filename = attachment.filename
     key = service.reserve_upload(db, storage, space)
+    writer_settled = True
     try:
-        # 对象读写阶段只持有该对象的登记锁。
-        service.start_upload(db, form.space_id, key)
+        # 读取结束后领取短租约。只有领取成功才允许对目标对象执行写入。
         data = read_source(attachment)
         media = preview.validate_file(data)
+        service.start_upload(db, form.space_id, key)
+        writer_settled = False
         storage.put(service.NAMESPACE, workspace_id, key, data, content_type=media)
+        writer_settled = True
+        space = service.upload_target(db, context, form.space_id, form)
         if before_transfer is not None:
             before_transfer()
-        space = service.upload_target(db, context, form.space_id)
         attachment = source()
         if attachment.object_id != original_id or attachment.filename != filename:
             raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
         if existing := prior():
             # 同时提交的事务已生成回执。保留未引用对象的回收登记。
             db.commit()
-            service.recover_upload(db, storage, workspace_id, form.space_id, key)
+            service.recover_upload(
+                db, storage, workspace_id, form.space_id, key, writer_settled=True,
+            )
             return existing
         document_id = service.stage_upload(db, context, space, form, key, filename, media)
         service.space_for(db, context, space.id, operation=UPLOAD)
@@ -146,7 +150,9 @@ def transfer(
         db.commit()
         return document_id
     except Exception as error:
-        service.recover_upload(db, storage, workspace_id, form.space_id, key)
+        service.recover_upload(
+            db, storage, workspace_id, form.space_id, key, writer_settled=writer_settled,
+        )
         if isinstance(error, service.STORAGE_FAILURES):
             raise HTTPException(503, "文件暂时无法转存，请重试", headers=service.NO_STORE) from None
         raise

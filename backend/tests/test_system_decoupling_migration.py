@@ -54,6 +54,27 @@ def test_empty_install_has_single_head_without_dead_system_tables(
         assert_system_schema(db)
 
 
+def test_upload_reservation_upgrade_keeps_old_unsettled_upload(request: pytest.FixtureRequest) -> None:
+    engine: Engine = request.getfixturevalue("history_db")
+    with engine.begin() as db:
+        migrate(db, "0017_audit_compliance")
+        seed_workspace(db)
+        db.execute(sa.text(
+            "INSERT INTO kb_space (id, workspace_id, name) VALUES (1, 1, '旧资料')"
+        ))
+        db.execute(sa.text(
+            "INSERT INTO kb_pending_upload (object_key, space_id, created_at) "
+            "VALUES ('legacy-upload', 1, CURRENT_TIMESTAMP)"
+        ))
+        migrate(db, "head")
+        assert_current_head(db)
+        pending = db.execute(sa.text(
+            "SELECT object_key, space_id, state, expires_at, reclaim_token, writer_settled "
+            "FROM kb_pending_upload"
+        )).one()
+        assert tuple(pending) == ("legacy-upload", 1, "reserved", None, None, True)
+
+
 def test_upgrade_preserves_fde_audit_after_token_is_removed(request: pytest.FixtureRequest) -> None:
     engine: Engine = request.getfixturevalue("history_db")
     with engine.begin() as db:
