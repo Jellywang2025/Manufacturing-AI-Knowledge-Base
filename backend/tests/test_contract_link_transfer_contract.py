@@ -1,7 +1,8 @@
 """工单 #15，AC-06：从真实合同台账、资料库和实施档案验证受控原件。"""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from queue import Queue
 from threading import Event
 from time import monotonic
 from urllib.parse import quote
@@ -346,17 +347,30 @@ def contract_review(
     )
 
 
+def blocked_sessions(observer: Session, holder: int) -> set[int]:
+    # 同一行上可能已有资料读取排队，后来的写入会等待该读者的 tuple 锁。
+    # 对本库取一次等待图，用 UNION 去重，保留能追溯到指定持锁者的全部连接。
+    blocked = observer.scalars(text("""
+        WITH RECURSIVE waits AS MATERIALIZED (
+            SELECT pid, pg_blocking_pids(pid) AS blockers
+            FROM pg_stat_activity WHERE datname = current_database()
+        ), blocked(pid) AS (
+            SELECT pid FROM waits WHERE :holder = ANY(blockers)
+            UNION
+            SELECT w.pid FROM waits w JOIN blocked b ON b.pid = ANY(w.blockers)
+        )
+        SELECT pid FROM blocked
+    """), {"holder": holder}).all()
+    observer.rollback()
+    return set(blocked)
+
+
 def wait_for_contract_lock(case: ContractReview, holder: int, table: str) -> bool:
     # 识别索引也可能排队。只接受正式合同请求对应的写锁等待。
     deadline = monotonic() + 5
     with case.client.app.state.session_factory() as observer:  # type: ignore[union-attr]
         while True:
-            blocked = observer.scalars(text("""
-                SELECT pid FROM pg_stat_activity
-                WHERE datname = current_database() AND :holder = ANY(pg_blocking_pids(pid))
-            """), {"holder": holder}).all()
-            observer.rollback()
-            for pid in blocked:
+            for pid in blocked_sessions(observer, holder):
                 write = case.writes.get(pid)
                 if write is not None and write[0] == table:
                     return write[1]
@@ -454,8 +468,30 @@ def test_contract_confirmation_serializes_with_qa_and_space_writes(
             )) is not None
 
 
+def queue_material_read(
+    case: ContractReview, pool: ThreadPoolExecutor, holder: int,
+) -> Future[None]:
+    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
+    reader: Queue[int] = Queue()
+
+    def read() -> None:
+        with factory() as db:
+            reader.put(backend_pid(db))
+            lock_material(db, case.workspace, case.space, {case.document})
+
+    pending = pool.submit(read)
+    deadline = monotonic() + 5
+    pid = reader.get(timeout=5)
+    with factory() as observer:
+        while pid not in blocked_sessions(observer, holder):
+            assert monotonic() < deadline
+            Event().wait(0.05)
+    return pending
+
+
+@pytest.mark.parametrize("queued_reader", [False, True])
 def test_contract_confirmation_uses_mapping_published_while_waiting(
-    contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch,
+    contract_review: ContractReview, monkeypatch: pytest.MonkeyPatch, queued_reader: bool,
 ) -> None:
     case = contract_review
     land_sheet(
@@ -483,10 +519,11 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
 
     monkeypatch.setattr(mapping_service, "validate_mapping", hold_mapping_read)
     path = contract_link_path(case.document)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         publishing = pool.submit(activate, case.client, case.admin, case.mapping)
         try:
             assert started.wait(5)
+            reader = queue_material_read(case, pool, holders[0]) if queued_reader else None
             confirmation = pool.submit(
                 case.client.put, path, headers=case.actor, json={"record_id": case.record_id},
             )
@@ -494,6 +531,8 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
         finally:
             release.set()
         publishing.result(timeout=10)
+        if reader is not None:
+            reader.result(timeout=10)
         assert_status(confirmation.result(timeout=10), 422)
 
     assert case.saved() == (None, [])
