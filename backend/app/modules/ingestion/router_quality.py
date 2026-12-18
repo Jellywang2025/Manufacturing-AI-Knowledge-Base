@@ -24,13 +24,13 @@ from app.modules.ingestion import reconciliation_service as reconciliation
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_exports import download_table
 from app.modules.ingestion.quality_models import DataGap, QualityIssue, QualityRun
+from app.modules.ingestion.quality_results import get_run, quality_view
 from app.modules.ingestion.quality_schemas import (
     Confirmation,
     FileFormat,
     GapInput,
     GapPatch,
     GapView,
-    IssueView,
     QualitySummary,
     QualityView,
     ReconciliationView,
@@ -90,23 +90,6 @@ def _authorize_write(
     if current.selected_workspace() != context.selected_workspace():
         raise HTTPException(403, "当前账号无权修改此工作空间的数据")
     return current
-
-
-def _run(db: Session, workspace_id: int, run_id: int | None = None) -> QualityRun | None:
-    query = select(QualityRun).where(QualityRun.workspace_id == workspace_id)
-    if run_id is None:
-        return db.scalar(query.order_by(QualityRun.id.desc()).limit(1))
-    result = db.scalar(query.where(QualityRun.id == run_id))
-    if result is None:
-        raise HTTPException(404, "质量体检记录不存在")
-    return result
-
-
-def _view(run: QualityRun, issues: list[QualityIssue]) -> QualityView:
-    return QualityView(
-        **QualitySummary.model_validate(run).model_dump(),
-        issues=[IssueView.model_validate(issue) for issue in issues],
-    )
 
 
 def _raw_batches(db: Session, workspace_id: int) -> dict[str, list[int]]:
@@ -178,7 +161,7 @@ def run_check(
         db.commit()
     except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
-    return _view(run, issues)
+    return quality_view(run, issues)
 
 
 @router.get("/quality/checks")
@@ -194,7 +177,7 @@ def list_checks(db: Database, context: QualityRead) -> list[QualitySummary]:
 @router.get("/quality/checks/latest")
 def latest_check(db: Database, context: QualityRead) -> QualityView | None:
     workspace_id = context.selected_workspace()
-    run = _run(db, workspace_id)
+    run = get_run(db, workspace_id)
     if run is None:
         return None
     issues = db.scalars(
@@ -202,7 +185,7 @@ def latest_check(db: Database, context: QualityRead) -> QualityView | None:
         .where(QualityIssue.workspace_id == workspace_id, QualityIssue.run_id == run.id)
         .order_by(QualityIssue.id)
     )
-    return _view(run, list(issues))
+    return quality_view(run, list(issues))
 
 
 @router.get("/quality/reconciliation")
@@ -210,7 +193,7 @@ def list_items(
     db: Database, context: QualityRead, run_id: RunFilter = None
 ) -> list[ReconciliationView]:
     workspace_id = context.selected_workspace()
-    run = _run(db, workspace_id, run_id)
+    run = get_run(db, workspace_id, run_id)
     return reconciliation.list_items(db, workspace_id, run.id) if run else []
 
 
@@ -222,7 +205,7 @@ def export_reconciliation(
     run_id: RunFilter = None,
 ) -> Response:
     workspace_id = context.selected_workspace()
-    run = _run(db, workspace_id, run_id)
+    run = get_run(db, workspace_id, run_id)
     items = reconciliation.list_items(db, workspace_id, run.id) if run else []
     response = download_table(
         "reconciliation",
@@ -331,7 +314,7 @@ def upload_supplements(
 
     def refresh_quality(raw: RawWorkspace) -> None:
         raw_batches = _raw_batches(db, workspace_id)
-        if raw_batches or _run(db, workspace_id) is not None:
+        if raw_batches or get_run(db, workspace_id) is not None:
             tables, supplements = engine.read_evidence(
                 raw, raw_batches, gaps.supplement_targets(db, workspace_id)
             )

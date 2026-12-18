@@ -2,16 +2,13 @@
 
 import os
 from datetime import UTC, datetime
-from uuid import uuid4
 
-import psycopg
 import pytest
-from psycopg import sql
-from sqlalchemy import inspect, make_url, update
+from sqlalchemy import inspect, update
 from sqlalchemy.engine import Engine
 
 from app.infra.raw_warehouse import ROW_NUMBER
-from tests.raw_warehouse_support import raw_at
+from tests.raw_warehouse_support import isolated_raw_database, raw_at
 from tests.test_ingestion_raw_contract import UPLOADS
 from tests.test_system_contract import (
     OpenClient,
@@ -28,19 +25,9 @@ def warehouse_database(isolated_env: dict[str, str], monkeypatch: pytest.MonkeyP
     if url is None:
         yield
         return
-    base = make_url(url)
-    database = "makb04a_s2_" + uuid4().hex
-    with psycopg.connect(
-        base.set(drivername="postgresql").render_as_string(hide_password=False),
-        autocommit=True,
-    ) as control:
-        control.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
-        try:
-            app_url = base.set(database=database).render_as_string(hide_password=False)
-            monkeypatch.setenv("DATABASE_URL", app_url)
-            yield
-        finally:
-            control.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+    with isolated_raw_database(url) as app_url:
+        monkeypatch.setenv("DATABASE_URL", app_url)
+        yield
 
 
 def test_sqlite_reads_historical_batches_across_compound_query_limit(

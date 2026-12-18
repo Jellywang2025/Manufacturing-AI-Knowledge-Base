@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, UploadFile
 from pydantic import JsonValue
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -11,7 +11,13 @@ from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
-from app.modules.ingestion.loader_raw import MAX_UPLOAD_BYTES, Archive, RawGrid, parse_upload
+from app.modules.ingestion.loader_raw import (
+    MAX_UPLOAD_BYTES,
+    Archive,
+    RawGrid,
+    discard_revoked_archive,
+    parse_upload,
+)
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
 from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
@@ -220,12 +226,16 @@ def _land_supplement(
     authorize_write: Callable[[bool], PermissionContext],
 ) -> None:
     workspace_id, gap_id = gap.workspace_id, gap.id
+    lock_gap_workspace(db, workspace_id)
+    gap = get_gap(db, workspace_id, gap_id, for_update=True)
+    authorize_write(True)
     spec = SUPPLEMENTS[gap.gap_type]
     columns = spec.required + spec.optional
     batch = DataGapSupplement(workspace_id=workspace_id, gap_id=gap_id, filename=archive.filename)
     db.add(batch)
     db.commit()
     batch_id = batch.id
+    relative_key = f"supplements/{gap_id}/{batch_id}/original{archive.extension}"
     key = None
     landing_error = "补录未能落仓，请稍后重试"
     failure_message = landing_error
@@ -233,7 +243,7 @@ def _land_supplement(
         key = storage.put(
             "raw-uploads",
             workspace_id,
-            f"supplements/{gap_id}/{batch_id}/original{archive.extension}",
+            relative_key,
             archive.content,
             content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
         )
@@ -263,6 +273,15 @@ def _land_supplement(
         db.commit()
     except Exception as error:
         db.rollback()
+        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+            discard_revoked_archive(
+                db, storage, workspace_id, relative_key if key is not None else None,
+                delete(DataGapSupplement).where(
+                    DataGapSupplement.id == batch_id, DataGapSupplement.workspace_id == workspace_id,
+                    DataGapSupplement.status == "processing",
+                ),
+            )
+            raise
         try:
             current = db.scalar(
                 select(DataGapSupplement).where(

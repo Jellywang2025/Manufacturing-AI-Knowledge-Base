@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.ontology import router_ruling
 from app.modules.system.models import AuditLog
-from tests.test_knowledge_audit_migration import isolated_postgres_url
+from tests.raw_warehouse_support import isolated_raw_database
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
     DISPATCH_FIELDS,
@@ -44,13 +44,13 @@ def case(
     if request.param == "sqlite-memory":
         monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
     isolated = (
-        isolated_postgres_url(postgres_url)
+        isolated_raw_database(postgres_url)
         if (request.param == "configured" and postgres_url)
         else nullcontext()
     )
     with isolated as database_url:
         if database_url is not None:
-            monkeypatch.setenv("DATABASE_URL", database_url.get_secret_value())
+            monkeypatch.setenv("DATABASE_URL", database_url)
         with open_client() as client:
             yield provision_ruling_case(client, isolated_env)
 

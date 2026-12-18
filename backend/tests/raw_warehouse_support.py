@@ -3,14 +3,32 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from time import monotonic
+from uuid import uuid4
 
+import psycopg
+from psycopg import sql
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import make_url, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawFilter, RawWorkspace
+
+
+@contextmanager
+def isolated_raw_database(url: str) -> Iterator[str]:
+    base = make_url(url)
+    database = "makb04a_s2_" + uuid4().hex
+    with psycopg.connect(
+        base.set(drivername="postgresql").render_as_string(hide_password=False),
+        autocommit=True,
+    ) as control:
+        control.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        try:
+            yield base.set(database=database).render_as_string(hide_password=False)
+        finally:
+            control.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
 
 
 def backend_pid(db: Session) -> int:

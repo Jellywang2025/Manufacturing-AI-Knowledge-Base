@@ -11,10 +11,17 @@ from sqlalchemy.exc import OperationalError
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawWorkspace
-from app.modules.ingestion import quality_engine, reconciliation_service
+from app.modules.ingestion import (
+    data_gap_service,
+    quality_engine,
+    reconciliation_service,
+    router_load,
+)
 from app.modules.ingestion.data_gap_service import QUALITY_WRITE_KEY
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import (
     DataGap,
+    DataGapSupplement,
     QualityIssue,
     QualityRun,
     ReconciliationItem,
@@ -183,6 +190,72 @@ def test_quality_governance_rejects_stale_session_after_waiting_for_row_lock(
         assert db.scalar(select(func.count()).select_from(AuditLog).where(
             AuditLog.workspace_id == workspace,
             AuditLog.action == action,
+        )) == 0
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
+)
+@pytest.mark.parametrize("operation", ["raw", "gap"])
+@pytest.mark.parametrize("when", ["parsing", "after_archive"])
+def test_revoked_upload_does_not_publish_or_keep_an_archive(
+    workspace_client: tuple[TestClient, ObjectId, Auth], monkeypatch: pytest.MonkeyPatch,
+    operation: str, when: str,
+) -> None:
+    client, workspace, auth = workspace_client
+    profile = client.get("/api/v1/auth/me", headers=auth)
+    assert_status(profile, 200)
+    actor_id = profile.json()["user_id"]
+    state = client.app.state  # type: ignore[union-attr]
+    factory, storage = state.session_factory, state.storage_provider
+    if operation == "raw":
+        module, model, path = router_load, IngestionBatch, UPLOADS
+        data = {"target_table": "raw_revoked_fixture", "source_system": "合成故障"}
+        content = b"doc_no\nTRACE-1\n"
+        actions = ("ingestion.batch.completed", "ingestion.batch.failed")
+    else:
+        module, model = data_gap_service, DataGapSupplement
+        gap_id = create_gap(client, auth, workspace, RECEIPT)["id"]
+        path = f"{GAPS}/{gap_id}/supplements"
+        data = {}
+        content = b"shipment_no,signed_date\nSH-1,2026-12-18\n"
+        actions = ("ingestion.gap.supplement", "ingestion.gap.supplement_failed")
+    put, parse = storage.put, module.parse_upload
+    objects: list[tuple[str, str | int, str]] = []
+
+    def revoke() -> None:
+        with factory.begin() as db:
+            actor = db.get(User, actor_id, with_for_update=True)
+            assert actor is not None
+            actor.auth_version += 1
+
+    def observe_parse(*args, **kwargs):
+        parsed = parse(*args, **kwargs)
+        if when == "parsing":
+            revoke()
+        return parsed
+
+    def observe_put(namespace: str, owner: str | int, key: str, content: bytes, **kwargs: str):
+        saved = put(namespace, owner, key, content, **kwargs)
+        objects.append((namespace, owner, key))
+        if when == "after_archive":
+            revoke()
+        return saved
+
+    monkeypatch.setattr(module, "parse_upload", observe_parse)
+    monkeypatch.setattr(storage, "put", observe_put)
+    denied = client.post(path, data=data, headers=auth, files={"file": ("撤权.csv", content, CSV_MIME)})
+    assert_status(denied, 401)
+    assert len(objects) == (0 if when == "parsing" else 1)
+    for reference in objects:
+        with pytest.raises(FileNotFoundError):
+            storage.get(*reference)
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(model)) == 0
+        assert db.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action.in_(actions),
         )) == 0
 
 

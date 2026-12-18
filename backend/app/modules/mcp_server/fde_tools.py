@@ -16,10 +16,11 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.fde_checklist.schemas import ItemInput, ItemPatch, NoteInput
 from app.modules.fde_checklist.service import WorkspaceChecklist
-from app.modules.ingestion import loader_raw, router_quality
+from app.modules.ingestion import loader_raw
 from app.modules.ingestion.data_gap_service import register_gaps
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import QualityIssue
+from app.modules.ingestion.quality_results import get_run, quality_view
 from app.modules.ingestion.quality_schemas import GapInput
 from app.modules.ingestion.schemas import BatchView
 from app.modules.mcp_server.draft_service import DRAFT_TOOLS, PROPOSALS, save_proposal
@@ -110,7 +111,7 @@ def catalogue() -> list[Tool]:
 
 
 def quality_result(db: Session, workspace: int, form: QualityQuery) -> dict[str, Any]:
-    run = router_quality._run(db, workspace, form.run_id)
+    run = get_run(db, workspace, form.run_id)
     if run is None:
         return {"id": None, "issues": []}
     query = select(QualityIssue).where(
@@ -121,7 +122,7 @@ def quality_result(db: Session, workspace: int, form: QualityQuery) -> dict[str,
     issues = list(db.scalars(query.order_by(QualityIssue.id)))
     if form.issue_id is not None and not issues:
         raise HTTPException(404, "在该次体检中找不到这项异常")
-    return router_quality._view(run, issues).model_dump(mode="json")
+    return quality_view(run, issues).model_dump(mode="json")
 
 
 def load_files(

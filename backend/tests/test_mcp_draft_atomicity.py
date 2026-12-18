@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from test_mcp_fde_contract import API, DRAFT_SCENARIOS, DRAFTS, MAPPINGS, RULINGS, audit, read
 from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F401
 
+from app.modules.knowledge import service as knowledge
+from app.modules.knowledge.models import Document
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology import mapping_service, ruling_service
 from app.modules.ontology.mapping_models import MappingVersion
@@ -81,6 +83,45 @@ def test_web_versions_cannot_be_published_by_a_session_revoked_after_calculation
     payload = scenario.arguments["mapping" if operation == "mapping" else "card"]
     assert_status(scenario_case.client.post(path, headers=scenario_case.admin, json=payload), 401)
     assert existing() == original
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
+)
+def test_web_acl_staged_by_a_revoked_session_rolls_back(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scenario_case: Case = request.getfixturevalue("case")
+    scenario = DRAFT_SCENARIOS["acl"](scenario_case)
+    state = scenario_case.client.app.state  # type: ignore[union-attr]
+    admin = read(scenario_case.client, scenario_case.admin, f"{API}/auth/me")["user_id"]
+    before, _, _ = cast(tuple[JsonObject, int, int], scenario.current())
+    document_id = scenario.arguments["document_id"]
+    update_acl = knowledge.update_acl
+
+    def revoke_then_update(*args, **kwargs):
+        with state.session_factory.begin() as db:
+            actor = db.get(User, admin, with_for_update=True)
+            assert actor is not None
+            actor.auth_version += 1
+        update_acl(*args, **kwargs)
+
+    monkeypatch.setattr(knowledge, "update_acl", revoke_then_update)
+    response = scenario_case.client.put(
+        f"{API}/knowledge/documents/{document_id}/acl",
+        headers=scenario_case.admin,
+        json={"scope_type": "COMPANY", "user_grants": [], "allow_download": False},
+    )
+    assert_status(response, 401)
+    with state.session_factory() as db:
+        document = db.get(Document, document_id)
+        assert document is not None
+        assert knowledge.read_acl(db, document).model_dump(mode="json") == before
+        assert db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "knowledge.document.acl", AuditLog.resource_id == document_id,
+            )
+        ).all() == []
 
 
 @pytest.mark.parametrize("operation", DRAFT_SCENARIOS)

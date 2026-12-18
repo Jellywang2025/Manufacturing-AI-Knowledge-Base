@@ -107,13 +107,19 @@ def test_no_python_import_cycles_or_domain_cycles() -> None:
 def test_no_direct_calls_to_another_module_http_handler() -> None:
     paths = {module_name(path): path for path in (ROOT / "app").rglob("*.py")}
     sources = {name: ast.parse(path.read_text(encoding="utf-8")) for name, path in paths.items()}
-    routes = {
-        f"{name}.{route}" for name, tree in sources.items() for route in decorated_routes(tree)
+    router_modules = {
+        name: handlers for name, tree in sources.items() if (handlers := decorated_routes(tree))
     }
+    routes = {f"{name}.{route}" for name, handlers in router_modules.items() for route in handlers}
     violations = []
     for name, tree in sources.items():
         package = name if paths[name].name == "__init__.py" else name.rpartition(".")[0]
         aliases = imports(tree, package)
+        if name.startswith("app.modules.") and name not in router_modules:
+            for imported in {item for options in aliases.values() for item in options}:
+                target = module_target(imported, sources)
+                if target in router_modules:
+                    violations.append(f"{paths[name].relative_to(ROOT)}: import {imported}")
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(
                 node.func, (ast.Name, ast.Attribute)

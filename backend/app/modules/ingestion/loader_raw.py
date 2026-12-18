@@ -1,5 +1,6 @@
 import csv
 import io
+import logging
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -8,10 +9,13 @@ from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import HTTPException
+from minio.error import MinioException
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
-from sqlalchemy import select
+from sqlalchemy import Delete, delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from urllib3.exceptions import HTTPError
 
 from app.core.policy import PermissionContext, require_current_web_session
 from app.infra.minio_client import StorageProvider
@@ -26,6 +30,7 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_COLUMNS = 256
 _DOC_COLUMNS = ("doc_no", "单号", "编号")
 _CUSTOMER_COLUMNS = frozenset({"customer_no", "客户编号", "客户单号"})
+logger = logging.getLogger(__name__)
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
 type NormalizedRow = tuple[tuple[str | None, ...], str]
@@ -199,6 +204,33 @@ def normalize_rows(
     return columns, normalized
 
 
+def _lock_web_actor(db: Session, context: PermissionContext) -> None:
+    if context.credential_type == "web":
+        actor = (
+            db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+            if context.user_id is not None else None
+        )
+        require_current_web_session(context, actor)
+
+
+def discard_revoked_archive(
+    db: Session,
+    storage: StorageProvider,
+    workspace_id: int,
+    relative_key: str | None,
+    discard_registration: Delete,
+) -> None:
+    # 对象删除失败时，保留登记以便按批次定位未发布的原件。
+    try:
+        if relative_key is not None:
+            storage.delete("raw-uploads", workspace_id, relative_key)
+        db.execute(discard_registration)
+        db.commit()
+    except (OSError, ValueError, MinioException, HTTPError, SQLAlchemyError):
+        db.rollback()
+        logger.warning("撤权落仓的未发布原件暂未清理，保留批次登记等待核查")
+
+
 def land_batch(
     db: Session,
     context: PermissionContext,
@@ -216,19 +248,26 @@ def land_batch(
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
     )
+    new_web_batch = context.credential_type == "web" and batch.id is None
+    if new_web_batch:
+        db.scalar(select(Workspace.id).where(Workspace.id == batch.workspace_id).with_for_update(read=True))
+        _lock_web_actor(db, context)
+        if authorize_write is not None:
+            authorize_write()
     batch.status = "processing"
     db.add(batch)
     # 先登记可追溯批次，随后在任何行锁之外保存原件。
     db.commit()
     batch_id, workspace_id = batch.id, batch.workspace_id
     can_resume = batch.fde_request_key is not None
+    relative_key = f"{batch_id}/original{archive.extension}" if archive else None
     storage_key = None
     try:
-        if archive:
+        if archive is not None and relative_key is not None:
             storage_key = storage.put(
                 "raw-uploads",
                 workspace_id,
-                f"{batch_id}/original{archive.extension}",
+                relative_key,
                 archive.content,
                 content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
             )
@@ -257,11 +296,7 @@ def land_batch(
         db.scalar(
             select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True)
         )
-        if context.credential_type == "web" and context.user_id is not None:
-            actor = db.get(
-                User, context.user_id, populate_existing=True, with_for_update={"read": True},
-            )
-            require_current_web_session(context, actor)
+        _lock_web_actor(db, context)
         before = {
             "status": current.status, "batch_id": batch_id, "row_count": current.row_count,
             "source_id": current.datasource_id,
@@ -280,6 +315,15 @@ def land_batch(
         db.commit()
     except Exception as error:
         db.rollback()
+        if new_web_batch and isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+            discard_revoked_archive(
+                db, storage, workspace_id, relative_key if storage_key is not None else None,
+                delete(IngestionBatch).where(
+                    IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id,
+                    IngestionBatch.status == "processing",
+                ),
+            )
+            raise
         try:
             current = db.scalar(
                 select(IngestionBatch).where(

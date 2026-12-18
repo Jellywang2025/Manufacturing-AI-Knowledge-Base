@@ -296,6 +296,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
         assert timing[f"{caller}_exit"] - timing[f"{caller}_enter"] <= 3
     copy_to_receipt = timing["upload_exit"] - timing["copy_enter"]
     assert copy_to_receipt <= 30
+    assert timing["upload_exit"] - timing["upload_enter"] <= 30
     with raw_at(isolated_env, fixture.workspace) as raw:
         assert raw.receipt(TABLE, result["batch_id"]) == (ROW_COUNT, None)
         assert len(raw.layouts[TABLE]) == (2 if expand else 1)
