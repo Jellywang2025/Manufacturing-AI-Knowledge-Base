@@ -153,6 +153,17 @@ def load_files(
     failures: list[dict[str, Any]] = []
     state = request.app.state
     workspace = context.selected_workspace()
+
+    def mark_not_started(start: int) -> None:
+        failures.extend(
+            {"index": item_index, "batch_id": None, "status": "not_started"}
+            for item_index in range(start, len(inputs) + 1)
+        )
+
+    def mark_revoked(index: int) -> None:
+        failures.append({"index": index, "batch_id": None, "status": "needs_review"})
+        mark_not_started(index + 1)
+
     for index, (item, archive, target, grids) in enumerate(inputs, start=1):
         try:
             authorize_write()
@@ -161,10 +172,7 @@ def load_files(
             if not completed and not failures:
                 raise
             db.rollback()
-            failures.extend(
-                {"index": item_index, "batch_id": None, "status": "not_started"}
-                for item_index in range(index, len(inputs) + 1)
-            )
+            mark_not_started(index)
             break
         fingerprint = dumps(
             [
@@ -214,14 +222,27 @@ def load_files(
                     authorize_write=authorize_write,
                     record_completed=record_completed,
                 )
-        except (HTTPException, SQLAlchemyError):
+        except (HTTPException, SQLAlchemyError) as error:
             # 并发重试可能已经登记批次，提交结果未知也可以按工作空间和请求键回查。
             db.rollback()
+            if isinstance(error, HTTPException) and error.status_code in {401, 403}:
+                if not completed and not failures:
+                    raise
+                mark_revoked(index)
+                break
             try:
                 saved = db.scalar(existing)
             except SQLAlchemyError:
                 db.rollback()
         if saved is not None and saved.status == "completed":
+            try:
+                authorize_write()
+            except HTTPException:
+                db.rollback()
+                if not completed and not failures:
+                    raise
+                mark_revoked(index)
+                break
             completed.append(
                 {"index": index, **BatchView.model_validate(saved).model_dump(mode="json")}
             )

@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import PurePath
+from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
@@ -231,6 +232,51 @@ def discard_revoked_archive(
         logger.warning("撤权落仓的未发布原件暂未清理，保留批次登记等待核查")
 
 
+def _locked_batch(
+    db: Session, workspace_id: int, batch_id: int, request_key: str | None,
+) -> IngestionBatch | None:
+    return db.scalar(
+        select(IngestionBatch).where(
+            IngestionBatch.id == batch_id,
+            IngestionBatch.workspace_id == workspace_id,
+            IngestionBatch.fde_request_key == request_key,
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+
+
+def _discard_fde_attempt(
+    db: Session,
+    storage: StorageProvider,
+    workspace_id: int,
+    batch_id: int,
+    request_key: str | None,
+    attempt: str | None,
+    relative_key: str | None,
+    storage_key: str | None,
+) -> None:
+    if request_key is None or attempt is None or relative_key is None or storage_key is None:
+        return
+    # 归档尝试标识只会随成功的原始回执持久化。释放行锁后，其他尝试只能选自己的新键。
+    try:
+        if storage_key != storage.object_key("raw-uploads", workspace_id, relative_key):
+            return
+        with db.begin():
+            batch = _locked_batch(db, workspace_id, batch_id, request_key)
+            if batch is None or batch.status not in {"processing", "completed"}:
+                return
+            if RawWorkspace(db.connection(), workspace_id).archive_attempt(batch.target_table, batch_id) == attempt:
+                return
+            if db.scalar(select(IngestionBatch.id).where(
+                IngestionBatch.workspace_id == workspace_id,
+                IngestionBatch.storage_key == storage_key,
+            ).limit(1)) is not None:
+                return
+        storage.delete("raw-uploads", workspace_id, relative_key)
+    except (OSError, ValueError, MinioException, HTTPError, SQLAlchemyError):
+        db.rollback()
+        logger.warning("治理落仓尝试的对象状态未确认，保留原件待核查")
+
+
 def land_batch(
     db: Session,
     context: PermissionContext,
@@ -259,10 +305,33 @@ def land_batch(
     # 先登记可追溯批次，随后在任何行锁之外保存原件。
     db.commit()
     batch_id, workspace_id = batch.id, batch.workspace_id
-    can_resume = batch.fde_request_key is not None
+    request_key = batch.fde_request_key
+    can_resume = request_key is not None
+    archive_attempt = owned_attempt = None
     relative_key = f"{batch_id}/original{archive.extension}" if archive else None
     storage_key = None
     try:
+        if archive is not None or can_resume:
+            if can_resume and authorize_write is not None:
+                authorize_write()
+            registered = _locked_batch(db, workspace_id, batch_id, request_key)
+            if registered is None or registered.status not in {"processing", "completed"}:
+                raise HTTPException(409, "落仓登记已变化，请重新提交")
+            _lock_web_actor(db, context)
+            if authorize_write is not None:
+                authorize_write()
+            if registered.status == "completed":
+                db.commit()
+                return registered
+            if can_resume and archive is not None:
+                raw = RawWorkspace(db.connection(), workspace_id)
+                if raw.receipt(registered.target_table, batch_id) is None:
+                    archive_attempt = owned_attempt = uuid4().hex
+                else:
+                    archive_attempt = raw.archive_attempt(registered.target_table, batch_id)
+                if archive_attempt is not None:
+                    relative_key = f"{batch_id}/{archive_attempt}/original{archive.extension}"
+            db.rollback()
         if archive is not None and relative_key is not None:
             storage_key = storage.put(
                 "raw-uploads",
@@ -273,14 +342,14 @@ def land_batch(
             )
         if authorize_write is not None:
             authorize_write()
-        current = db.scalar(
-            select(IngestionBatch)
-            .where(IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id)
-            .with_for_update().execution_options(populate_existing=True)
-        )
+        current = _locked_batch(db, workspace_id, batch_id, request_key)
         if current is None:
             raise ValueError("落仓批次不存在")
         if current.status == "completed":
+            db.rollback()
+            _discard_fde_attempt(
+                db, storage, workspace_id, batch_id, request_key, owned_attempt, relative_key, storage_key,
+            )
             return current
         raw = RawWorkspace(db.connection(), workspace_id)
         receipt = raw.receipt(current.target_table, batch_id)
@@ -288,6 +357,7 @@ def land_batch(
             raw.land(
                 current.target_table, columns, batch_id, current.source_system,
                 utc_now().replace(tzinfo=None), rows,
+                archive_attempt=archive_attempt,
             )
         elif not can_resume or receipt != (len(rows), None):
             raise ValueError("落仓批次已有不同回执")
@@ -315,24 +385,32 @@ def land_batch(
         db.commit()
     except Exception as error:
         db.rollback()
-        if new_web_batch and isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
-            discard_revoked_archive(
-                db, storage, workspace_id, relative_key if storage_key is not None else None,
-                delete(IngestionBatch).where(
-                    IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id,
-                    IngestionBatch.status == "processing",
-                ),
-            )
-            raise
-        try:
-            current = db.scalar(
-                select(IngestionBatch).where(
-                    IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id,
+        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+            if can_resume:
+                _discard_fde_attempt(
+                    db, storage, workspace_id, batch_id, request_key, owned_attempt, relative_key, storage_key,
                 )
-            )
+                raise
+            if new_web_batch:
+                discard_revoked_archive(
+                    db, storage, workspace_id, relative_key if storage_key is not None else None,
+                    delete(IngestionBatch).where(
+                        IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id,
+                        IngestionBatch.status == "processing",
+                    ),
+                )
+                raise
+        try:
+            current = _locked_batch(db, workspace_id, batch_id, request_key)
             if current is not None and current.status == "completed":
+                db.rollback()
+                _discard_fde_attempt(
+                    db, storage, workspace_id, batch_id, request_key, owned_attempt, relative_key, storage_key,
+                )
                 return current
-            if current is not None:
+            if current is None:
+                db.rollback()
+            else:
                 before = {"status": current.status, "batch_id": batch_id, "row_count": current.row_count}
                 if not can_resume:
                     current.status = "failed"
@@ -350,6 +428,9 @@ def land_batch(
                 db.commit()
         except Exception:  # noqa: BLE001 - 补偿失败仍保留批次台账供定位。
             db.rollback()
+        _discard_fde_attempt(
+            db, storage, workspace_id, batch_id, request_key, owned_attempt, relative_key, storage_key,
+        )
         if isinstance(error, HTTPException):
             raise
         raise HTTPException(503, "落仓未完成，请查看批次台账后重试") from None

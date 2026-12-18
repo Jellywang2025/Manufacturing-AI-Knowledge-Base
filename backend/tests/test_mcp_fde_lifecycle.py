@@ -15,6 +15,8 @@ import test_mcp_fde_contract as contract
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.sse import sse_client
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 from test_mcp_enterprise_contract import Case, serve_http
 
 from app.infra.raw_warehouse import RawWorkspace
@@ -22,6 +24,8 @@ from app.modules.fde_checklist.service import ARCHIVE_NAMESPACE
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.qa_models import AttachmentTransfer
+from app.modules.mcp_server.models import FdeToken
+from app.modules.system.models import AuditLog, utc_now
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import assert_status
 
@@ -284,6 +288,118 @@ def test_raw_receipt_resumes_after_a_transient_archive_failure(
     with api.state.session_factory() as db:
         raw = RawWorkspace(db.connection(), case.workspace)
         assert len(list(raw.rows("raw_fde_resumed", ("raw_doc_no",), (batch_id,)))) == 2
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PG 撤权与同键并发",
+)
+@pytest.mark.parametrize("boundary", ["before_archive", "after_archive", "concurrent_replay"])
+def test_raw_archive_rechecks_token_and_keeps_only_the_successful_attempt(
+    case: Case, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    api = cast(FastAPI, case.client.app)
+    storage = type(api.state.storage_provider)
+    original_put, original_commit = storage.put, Session.commit
+    token = contract.issue_fde(case)
+    target = "raw_fde_archive_boundary"
+    input_bytes = b"raw_no,quantity\nR-1,7\nR-2,11\n"
+    payload = {"items": [{
+        "filename": "archive-boundary.csv",
+        "source_system": "合成台账",
+        "target_table": target,
+        "doc_no_column": "raw_no",
+        "content_base64": b64encode(input_bytes).decode(),
+    }]}
+    started, resume = Event(), Event()
+    written: list[str] = []
+
+    def revoke() -> None:
+        with api.state.session_factory.begin() as db:
+            db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+            active = db.get(FdeToken, token.id, with_for_update=True)
+            assert active is not None
+            active.revoked_at = utc_now()
+
+    def commit_registration(db: Session) -> None:
+        new_batch = any(
+            isinstance(row, IngestionBatch) and row.target_table == target for row in db.new
+        )
+        original_commit(db)
+        if new_batch and boundary == "before_archive":
+            revoke()
+
+    def observe_put(provider: Any, namespace: str, workspace: str | int, key: str,
+                    data: bytes, **kwargs: str) -> str:
+        if namespace == "raw-uploads":
+            written.append(key)
+            result = original_put(provider, namespace, workspace, key, data, **kwargs)
+            if len(written) == 1:
+                if boundary == "after_archive":
+                    revoke()
+                if boundary == "concurrent_replay":
+                    started.set()
+                    assert resume.wait(12)
+            return result
+        return original_put(provider, namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(Session, "commit", commit_registration)
+    monkeypatch.setattr(storage, "put", observe_put)
+
+    async def call(origin: str, credential: contract.Credential):
+        async with contract.fde_session(origin, credential) as session:
+            # 缓存调用的输出契约，避免已撤权后由客户端再发一个工具列表请求。
+            await session.list_tools()
+            return await session.call_tool(contract.LOAD_BATCH, payload)
+
+    replay = None
+    with serve_http() as origin:
+        if boundary == "concurrent_replay":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(lambda: asyncio.run(call(origin, token)))
+                try:
+                    assert started.wait(10)
+                    active = contract.issue_fde(case)
+                    replay = asyncio.run(call(origin, active))
+                    assert not replay.isError and replay.structuredContent is not None
+                    revoke()
+                finally:
+                    resume.set()
+                rejected = pending.result(timeout=12)
+        else:
+            rejected = asyncio.run(call(origin, token))
+
+    objects = api.state.storage_provider
+    if boundary == "before_archive":
+        assert written == []
+    elif boundary == "after_archive":
+        (attempt,) = written
+        with pytest.raises(FileNotFoundError):
+            objects.get("raw-uploads", case.workspace, attempt)
+    else:
+        rejected_key, winner = written
+        assert rejected_key != winner
+        with pytest.raises(FileNotFoundError):
+            objects.get("raw-uploads", case.workspace, rejected_key)
+        assert objects.get("raw-uploads", case.workspace, winner) == input_bytes
+    assert rejected.isError
+
+    with api.state.session_factory() as db:
+        (batch,) = db.scalars(select(IngestionBatch).where(IngestionBatch.target_table == target)).all()
+        successes = db.scalars(select(AuditLog.id).where(
+            AuditLog.workspace_id == case.workspace, AuditLog.resource_id == batch.id,
+            AuditLog.action == "ingestion.batch.completed",
+        )).all()
+        raw = RawWorkspace(db.connection(), case.workspace)
+        if replay is None:
+            assert batch.status == "processing" and batch.storage_key is None
+            assert not successes and raw.receipt(target, batch.id) is None
+        else:
+            assert replay.structuredContent is not None
+            (receipt,) = replay.structuredContent["items"]
+            assert len(successes) == 1 and batch.status == "completed"
+            assert receipt["batch_id"] == batch.id and receipt["storage_key"] == batch.storage_key
+            assert raw.receipt(target, batch.id) == (2, None)
 
 
 def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(case: Case) -> None:

@@ -10,6 +10,7 @@ from heapq import merge
 from itertools import batched
 from json import dumps
 from typing import Any, cast
+from uuid import UUID
 
 import psycopg
 import sqlalchemy as sa
@@ -314,12 +315,15 @@ class RawWorkspace:
         source_system: str,
         ingested_at: datetime,
         rows: Iterable[tuple[tuple[str | None, ...], str]],
+        *,
+        archive_attempt: str | None = None,
     ) -> None:
         self.land_records(
             table,
             columns,
             batch_id,
             ((source_system, number, ingested_at, values) for values, number in rows),
+            archive_attempt=archive_attempt,
         )
 
     def land_records(
@@ -331,6 +335,7 @@ class RawWorkspace:
         *,
         source_digest: str | None = None,
         batch_fields: Sequence[str] | None = None,
+        archive_attempt: str | None = None,
     ) -> int:
         layout = self._layout(table, columns)
         relation = self._relation(layout)
@@ -366,16 +371,19 @@ class RawWorkspace:
                 )
 
         self.copy(relation, target, prepared())
+        fields: dict[str, str | list[str]] = {
+            "columns": list(columns if batch_fields is None else batch_fields),
+            "physical": layout.physical,
+        }
+        if archive_attempt is not None:
+            fields["archive_attempt"] = archive_attempt
         self.connection.execute(
             self.receipts.insert().values(
                 logical_key=table.casefold(),
                 batch_id=batch_id,
                 row_count=row_count,
                 source_digest=source_digest,
-                fields={
-                    "columns": list(columns if batch_fields is None else batch_fields),
-                    "physical": layout.physical,
-                },
+                fields=fields,
             )
         )
         return row_count
@@ -392,13 +400,25 @@ class RawWorkspace:
         ).one_or_none()
         return (result.row_count, result.source_digest) if result is not None else None
 
-    def batch_columns(self, table: str, batch_id: int) -> set[str]:
+    def _receipt_fields(self, table: str, batch_id: int) -> Any:
         cols = self.receipts.c
-        fields = self.connection.scalar(
+        return self.connection.scalar(
             sa.select(cols.fields).where(
                 cols.logical_key == table.casefold(), cols.batch_id == batch_id
             )
         )
+
+    def archive_attempt(self, table: str, batch_id: int) -> str | None:
+        if not self.layouts.get(table.casefold()):
+            return None
+        fields = self._receipt_fields(table, batch_id)
+        attempt = fields.get("archive_attempt") if isinstance(fields, dict) else None
+        if attempt is not None and (not isinstance(attempt, str) or UUID(attempt).hex != attempt):
+            raise ValueError("落仓回执的归档标识不正确")
+        return attempt
+
+    def batch_columns(self, table: str, batch_id: int) -> set[str]:
+        fields = self._receipt_fields(table, batch_id)
         if fields is None:
             raise ValueError("未找到落仓批次的原始表头")
         if isinstance(fields, dict):
