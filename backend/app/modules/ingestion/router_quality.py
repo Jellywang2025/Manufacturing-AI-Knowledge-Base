@@ -1,4 +1,5 @@
 from collections import defaultdict
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
@@ -12,6 +13,7 @@ from app.core.policy import (
     PermissionContext,
     bearer,
     get_permission_context,
+    require_current_web_session,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -33,6 +35,7 @@ from app.modules.ingestion.quality_schemas import (
     QualityView,
     ReconciliationView,
 )
+from app.modules.system.models import User
 from app.modules.system.service import audit
 
 PERMISSIONS = {
@@ -47,9 +50,8 @@ PERMISSIONS = {
 QualityRead = Annotated[
     PermissionContext, Depends(require_web_permission("ingestion:quality:read"))
 ]
-QualityExecute = Annotated[
-    PermissionContext, Depends(require_web_permission("ingestion:quality:run"))
-]
+require_quality_execute = require_web_permission("ingestion:quality:run")
+QualityExecute = Annotated[PermissionContext, Depends(require_quality_execute)]
 ReconciliationConfirm = Annotated[
     PermissionContext, Depends(require_web_permission("ingestion:quality:confirm"))
 ]
@@ -61,7 +63,33 @@ GapWrite = Annotated[PermissionContext, Depends(require_web_permission("ingestio
 GapUpload = Annotated[PermissionContext, Depends(require_web_permission("ingestion:gap:upload"))]
 ResourceId = Annotated[int, Path(gt=0, le=2_147_483_647)]
 RunFilter = Annotated[int | None, Query(gt=0, le=2_147_483_647)]
+Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
 router = APIRouter(prefix="/ingestion", tags=["数据体检与缺口"])
+
+
+def _authorize_write(
+    db: Session,
+    context: PermissionContext,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    permission: str,
+    *,
+    lock_actor: bool = True,
+) -> PermissionContext:
+    actor = (
+        db.get(
+            User,
+            context.user_id,
+            populate_existing=True,
+            with_for_update={"read": True} if lock_actor else None,
+        )
+        if context.user_id is not None else None
+    )
+    require_current_web_session(context, actor)
+    current = require_web_permission(permission)(get_permission_context(request, db, credentials))
+    if current.selected_workspace() != context.selected_workspace():
+        raise HTTPException(403, "当前账号无权修改此工作空间的数据")
+    return current
 
 
 def _run(db: Session, workspace_id: int, run_id: int | None = None) -> QualityRun | None:
@@ -99,11 +127,9 @@ def _raw_batches(db: Session, workspace_id: int) -> dict[str, list[int]]:
 def _record_check(
     db: Session,
     context: PermissionContext,
-    tables: engine.Tables,
-    supplements: engine.Tables,
+    findings: engine.Findings,
 ) -> tuple[QualityRun, list[QualityIssue]]:
     workspace_id = context.selected_workspace()
-    findings = engine.assess(tables, supplements)
     dimensions = findings.dimensions()
     rates = [
         (entry.total_count - entry.issue_count) / entry.total_count * 100
@@ -133,16 +159,22 @@ def _record_check(
 
 
 @router.post("/quality/checks", status_code=201)
-def run_check(db: Database, context: QualityExecute) -> QualityView:
+def run_check(
+    db: Database, context: QualityExecute, request: Request,
+    credentials: Bearer,
+) -> QualityView:
     workspace_id = context.selected_workspace()
-    raw = RawWorkspace(db.connection(), workspace_id)
-    # 串行发布体检与补录复检，同一工作空间的查询不受这把锁影响。
-    raw.lock_writes(gaps.QUALITY_WRITE_KEY)
+    authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:quality:run")
     try:
+        raw = RawWorkspace(db.connection(), workspace_id)
+        # 串行发布体检与补录复检，同工作空间的查询不受这把锁影响。
+        raw.lock_writes(gaps.QUALITY_WRITE_KEY)
+        authorize(lock_actor=False)
         tables, supplements = engine.read_evidence(
             raw, _raw_batches(db, workspace_id), gaps.supplement_targets(db, workspace_id),
         )
-        run, issues = _record_check(db, context, tables, supplements)
+        findings = engine.assess(tables, supplements)
+        run, issues = _record_check(db, authorize(), findings)
         db.commit()
     except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
@@ -215,8 +247,13 @@ def confirm_item(
     payload: Confirmation,
     db: Database,
     context: ReconciliationConfirm,
+    request: Request,
+    credentials: Bearer,
 ) -> ReconciliationView:
-    return reconciliation.confirm(db, context, item_id, payload)
+    authorize = partial(
+        _authorize_write, db, context, request, credentials, "ingestion:quality:confirm"
+    )
+    return reconciliation.confirm(db, context, item_id, payload, authorize)
 
 
 @router.get("/data-gaps")
@@ -225,8 +262,11 @@ def list_gaps(db: Database, context: GapRead) -> list[GapView]:
 
 
 @router.post("/data-gaps", status_code=201)
-def create_gap(payload: GapInput, db: Database, context: GapWrite) -> GapView:
-    return gaps.create_gap(db, context, payload)
+def create_gap(
+    payload: GapInput, db: Database, context: GapWrite, request: Request, credentials: Bearer,
+) -> GapView:
+    authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:gap:write")
+    return gaps.create_gap(db, context, payload, authorize)
 
 
 def _gap(db: Session, context: PermissionContext, gap_id: int) -> DataGap:
@@ -240,13 +280,20 @@ def read_gap(gap_id: ResourceId, db: Database, context: GapRead) -> GapView:
 
 
 @router.patch("/data-gaps/{gap_id}")
-def update_gap(gap_id: ResourceId, payload: GapPatch, db: Database, context: GapWrite) -> GapView:
-    return gaps.update_gap(db, context, _gap(db, context, gap_id), payload)
+def update_gap(
+    gap_id: ResourceId, payload: GapPatch, db: Database, context: GapWrite,
+    request: Request, credentials: Bearer,
+) -> GapView:
+    authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:gap:write")
+    return gaps.update_gap(db, context, _gap(db, context, gap_id), payload, authorize)
 
 
 @router.delete("/data-gaps/{gap_id}", status_code=204)
-def delete_gap(gap_id: ResourceId, db: Database, context: GapWrite) -> None:
-    gaps.delete_gap(db, context, _gap(db, context, gap_id))
+def delete_gap(
+    gap_id: ResourceId, db: Database, context: GapWrite, request: Request, credentials: Bearer,
+) -> None:
+    authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:gap:write")
+    gaps.delete_gap(db, context, _gap(db, context, gap_id), authorize)
 
 
 @router.get("/data-gaps/{gap_id}/template")
@@ -273,16 +320,14 @@ def upload_supplements(
     db: Database,
     context: GapUpload,
     file: UploadFile,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    credentials: Bearer,
 ) -> GapView:
     workspace_id = context.selected_workspace()
 
-    def authorize_write() -> None:
-        actor = require_web_permission("ingestion:gap:upload")(
-            get_permission_context(request, db, credentials)
+    def authorize_write(lock_actor: bool) -> PermissionContext:
+        return _authorize_write(
+            db, context, request, credentials, "ingestion:gap:upload", lock_actor=lock_actor,
         )
-        if actor.selected_workspace() != workspace_id:
-            raise HTTPException(403, "补录批次不属于当前工作空间")
 
     def refresh_quality(raw: RawWorkspace) -> None:
         raw_batches = _raw_batches(db, workspace_id)
@@ -290,7 +335,7 @@ def upload_supplements(
             tables, supplements = engine.read_evidence(
                 raw, raw_batches, gaps.supplement_targets(db, workspace_id)
             )
-            _record_check(db, context, tables, supplements)
+            _record_check(db, context, engine.assess(tables, supplements))
 
     return gaps.upload_supplements(
         db,

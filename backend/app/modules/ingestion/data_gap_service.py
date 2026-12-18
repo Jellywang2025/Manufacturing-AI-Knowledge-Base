@@ -100,17 +100,23 @@ def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
     return gap_views(db, workspace_id, gaps)
 
 
-def create_gap(db: Session, context: PermissionContext, payload: GapInput) -> GapView:
-    result = register_gaps(db, context, [payload])[0]
+def create_gap(
+    db: Session, context: PermissionContext, payload: GapInput,
+    authorize_write: Callable[[], PermissionContext],
+) -> GapView:
+    result = register_gaps(db, context, [payload], authorize_write=authorize_write)[0]
     db.commit()
     return result
 
 
 def register_gaps(
-    db: Session, context: PermissionContext, payloads: list[GapInput]
+    db: Session, context: PermissionContext, payloads: list[GapInput],
+    *, authorize_write: Callable[[], PermissionContext] | None = None,
 ) -> list[GapView]:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
+    if authorize_write is not None:
+        context = authorize_write()
     records = [DataGap(workspace_id=workspace_id, **payload.model_dump()) for payload in payloads]
     db.add_all(records)
     db.flush()
@@ -122,13 +128,17 @@ def register_gaps(
     return gap_views(db, workspace_id, records)
 
 
-def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch) -> GapView:
+def update_gap(
+    db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch,
+    authorize_write: Callable[[], PermissionContext],
+) -> GapView:
     changes = patch.model_dump(exclude_unset=True)
     if any(value is None for value in changes.values()):
         raise HTTPException(422, "缺口信息和状态不能为空")
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
+    context = authorize_write()
     before = {"status": gap.status, "gap_type": gap.gap_type}
     changed_fields = sorted(name for name, value in changes.items() if getattr(gap, name) != value)
     for key, value in changes.items():
@@ -145,10 +155,14 @@ def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: Gap
     return gap_views(db, gap.workspace_id, [gap])[0]
 
 
-def delete_gap(db: Session, context: PermissionContext, gap: DataGap) -> None:
+def delete_gap(
+    db: Session, context: PermissionContext, gap: DataGap,
+    authorize_write: Callable[[], PermissionContext],
+) -> None:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
+    context = authorize_write()
     # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
     gap.deleted_at = utc_now()
     audit(
@@ -203,7 +217,7 @@ def _land_supplement(
     archive: Archive,
     rows: list[tuple[str | None, ...]],
     refresh_quality: Callable[[RawWorkspace], None],
-    authorize_write: Callable[[], None],
+    authorize_write: Callable[[bool], PermissionContext],
 ) -> None:
     workspace_id, gap_id = gap.workspace_id, gap.id
     spec = SUPPLEMENTS[gap.gap_type]
@@ -225,7 +239,7 @@ def _land_supplement(
         )
         raw = RawWorkspace(db.connection(), workspace_id)
         raw.lock_writes(QUALITY_WRITE_KEY)
-        authorize_write()
+        authorize_write(False)
         raw.land(
             spec.table(gap_id), columns, batch_id, "人工补录", utc_now().replace(tzinfo=None),
             ((row, row[0] or "") for row in rows),
@@ -245,7 +259,7 @@ def _land_supplement(
         failure_message = landing_error
         db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
         get_gap(db, workspace_id, gap_id, for_update=True)
-        authorize_write()
+        authorize_write(True)
         db.commit()
     except Exception as error:
         db.rollback()
@@ -288,7 +302,7 @@ def upload_supplements(
     storage: StorageProvider,
     file: UploadFile,
     refresh_quality: Callable[[RawWorkspace], None],
-    authorize_write: Callable[[], None],
+    authorize_write: Callable[[bool], PermissionContext],
 ) -> GapView:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255 or "\x00" in filename:

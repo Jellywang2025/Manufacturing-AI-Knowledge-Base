@@ -110,7 +110,9 @@ def test_failed_commit_does_not_leave_partial_ruling_history(
     card = create_card(case)
     payload = {"method": SHIP, "effective_on": FIRST_DAY}
 
-    def reject_audit(db: Session, actor: int, workspace: int, _action: str, resource: int) -> None:
+    def reject_audit(
+        db: Session, actor: int, workspace: int, _action: str, resource: int, **_snapshots: object,
+    ) -> None:
         # 审计写入违反非空约束，确认必须随本事务回滚。
         db.add(AuditLog(user_id=actor, workspace_id=workspace, resource_id=resource))
 

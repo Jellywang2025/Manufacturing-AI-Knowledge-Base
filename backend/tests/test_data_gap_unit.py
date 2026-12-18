@@ -1,16 +1,26 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawWorkspace
-from app.modules.ingestion import reconciliation_service
+from app.modules.ingestion import quality_engine, reconciliation_service
 from app.modules.ingestion.data_gap_service import QUALITY_WRITE_KEY
+from app.modules.ingestion.quality_models import (
+    DataGap,
+    QualityIssue,
+    QualityRun,
+    ReconciliationItem,
+)
+from app.modules.system.models import AuditLog, User, Workspace
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_data_gap_contract import (
     ALLOCATION,
     GAPS,
@@ -21,7 +31,10 @@ from tests.test_data_gap_contract import (
     read_gap,
 )
 from tests.test_ingestion_quality_contract import (
+    CHECKS,
     LATEST,
+    RECONCILIATION,
+    choices,
     load_otc_workbook,
     quality_issues,
     reconciliation_items,
@@ -71,6 +84,106 @@ def test_quality_and_supplement_locks_are_scoped_to_exact_workspace() -> None:
             RawWorkspace(released, 1).lock_writes(QUALITY_WRITE_KEY)
     finally:
         engine.dispose()
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
+)
+@pytest.mark.parametrize("stage", ["waiting", "assessing"])
+def test_manual_quality_rechecks_current_session_before_publishing(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    client, workspace, auth = workspace_client
+    load_otc_workbook(client, auth)
+    response = client.get("/api/v1/auth/me", headers=auth)
+    assert_status(response, 200)
+    actor_id = response.json()["user_id"]
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+
+    def revoke() -> None:
+        with factory.begin() as db:
+            actor = db.get(User, actor_id, with_for_update=True)
+            assert actor is not None
+            actor.auth_version += 1
+
+    if stage == "waiting":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with factory.begin() as holder:
+                RawWorkspace(holder.connection(), int(workspace)).lock_writes(QUALITY_WRITE_KEY)
+                running = pool.submit(client.post, CHECKS, headers=auth)
+                wait_for_blocked_session(factory, backend_pid(holder))
+                revoke()
+            result = running.result(timeout=15)
+    else:
+        assess = quality_engine.assess
+
+        def assess_then_revoke(*args, **kwargs):
+            result = assess(*args, **kwargs)
+            revoke()
+            return result
+
+        monkeypatch.setattr(quality_engine, "assess", assess_then_revoke)
+        result = client.post(CHECKS, headers=auth)
+
+    assert_status(result, 401)
+    with factory() as db:
+        for model in (QualityRun, QualityIssue, ReconciliationItem):
+            assert db.scalar(select(func.count()).select_from(model)) == 0
+        assert db.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action == "ingestion.quality.run",
+        )) == 0
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要实际 PostgreSQL 行锁队列",
+)
+@pytest.mark.parametrize("operation", ["gap", "reconciliation"])
+def test_quality_governance_rejects_stale_session_after_waiting_for_row_lock(
+    workspace_client: tuple[TestClient, ObjectId, Auth], operation: str,
+) -> None:
+    client, workspace, auth = workspace_client
+    profile = client.get("/api/v1/auth/me", headers=auth)
+    assert_status(profile, 200)
+    actor_id = profile.json()["user_id"]
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+    if operation == "gap":
+        path, send, payload = GAPS, client.post, gap_payload(RECEIPT)
+        lock_model, lock_id = Workspace, workspace
+        action = "ingestion.gap.create"
+    else:
+        load_otc_workbook(client, auth)
+        run = run_quality_check(client, auth)
+        item = reconciliation_items(client, auth, run["id"])[0]
+        path, send = f"{RECONCILIATION}/{item['id']}", client.patch
+        payload = {"selected_option": choices(item)[0][0]}
+        lock_model, lock_id = ReconciliationItem, item["id"]
+        action = "ingestion.reconciliation.confirm"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with factory.begin() as holder:
+            assert holder.get(lock_model, lock_id, with_for_update=True) is not None
+            pending = pool.submit(send, path, headers=auth, json=payload)
+            wait_for_blocked_session(factory, backend_pid(holder))
+            with factory.begin() as db:
+                actor = db.get(User, actor_id, with_for_update=True)
+                assert actor is not None
+                actor.auth_version += 1
+        assert_status(pending.result(timeout=15), 401)
+    with factory() as db:
+        if operation == "gap":
+            assert db.scalar(select(func.count()).select_from(DataGap)) == 0
+        else:
+            row = db.get(ReconciliationItem, lock_id)
+            assert row is not None and row.status != "CONFIRMED"
+        assert db.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action == action,
+        )) == 0
 
 
 @pytest.mark.parametrize("has_history", [False, True])

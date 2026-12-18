@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from fastapi import HTTPException, Request
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -72,14 +72,19 @@ def eligible_owners(db: Session, workspace_id: int, user_id: int | None = None) 
     return db.scalars(query.order_by(User.username, User.id)).all()
 
 
-def ensure_current_access(db: Session, context: PermissionContext, permission: str) -> User:
+def ensure_current_access(
+    db: Session, context: PermissionContext, permission: str, *, lock_actor: bool = False,
+) -> User:
     # 同一查询复核操作权限与数据范围，写入等待锁后再次核对。
     query = (
         select(User).where(User.is_fde_admin.is_(True))
         if context.is_fde_admin
         else _workspace_members(context.selected_workspace(), *dict.fromkeys((READ, permission)))
     )
-    user = db.scalar(query.where(User.id == context.user_id, User.must_change_password.is_(False)))
+    query = query.where(
+        User.id == context.user_id, User.must_change_password.is_(False)
+    ).execution_options(populate_existing=True)
+    user = db.scalar(query.with_for_update(read=True, of=User) if lock_actor else query)
     if user is None:
         raise HTTPException(403, "当前账号缺少操作权限")
     require_current_web_session(context, user)
@@ -143,7 +148,7 @@ def stage_card(
     if context.credential_type != "web" or context.data_scope != DataScope.ALL:
         raise HTTPException(403, "指标口径裁决需要全公司数据权限")
     lock_workspace(db, workspace_id)
-    ensure_current_access(db, context, CREATE)
+    actor = ensure_current_access(db, context, CREATE)
     existing = db.scalar(
         select(RulingCard).where(
             RulingCard.workspace_id == workspace_id,
@@ -187,6 +192,21 @@ def stage_card(
         ).model_dump(mode="json")
         for position in form.positions
     ]
+    ensure_current_access(db, context, CREATE)
+    # 创建者和所有者与批量撤权使用同一账号顺序，外键检查无需补锁低 ID 账号。
+    db.scalars(
+        select(User.id)
+        .where(
+            User.id.in_({actor.id, form.owner_user_id}),
+            or_(User.id == actor.id, User.workspace_id == workspace_id),
+        )
+        .order_by(User.id)
+        .with_for_update(read=True)
+    ).all()
+    ensure_current_access(db, context, CREATE)
+    owners = eligible_owners(db, workspace_id, form.owner_user_id)
+    if not owners:
+        raise HTTPException(422, "请选择本企业具备确认权限的数据所有者")
     card = RulingCard(
         workspace_id=workspace_id,
         name=form.name,

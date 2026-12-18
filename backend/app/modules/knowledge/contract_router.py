@@ -94,8 +94,9 @@ def set_link(
     require_contract_access(db, context, document_permission=MANAGE)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
-    lock_mapping(db, workspace, write=True)
+    # 资料写入在空间锁内写审计外键，先占工作空间锁会与这些写入形成反向等待。
     service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
+    lock_mapping(db, workspace, write=True)
     document = service.editable_document(db, context, document_id, lock=True)
     version = active_mapping(db, workspace)
     number = link_number(form.record_id)
@@ -108,10 +109,13 @@ def set_link(
         raise HTTPException(
             422, "请重新查询本企业生效台账，并选择可核对区分的合同记录", headers=service.NO_STORE
         )
+    user = (
+        db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+        if context.user_id is not None else None
+    )
+    require_current_web_session(context, user)
     require_contract_access(db, context, document_permission=MANAGE)
     service.readable_document(db, context, document_id)
-    user = db.get(User, context.user_id, populate_existing=True) if context.user_id else None
-    require_current_web_session(context, user)
     link = db.get(ContractLink, document_id)
     previous = link.record_id.rpartition(".")[2] if link is not None else None
     if link is None:

@@ -7,11 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from threading import Event, get_ident
-from time import monotonic
 
 import pytest
 from httpx import Response
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from test_fde_checklist_contract import ATTACHMENTS, CHECKLISTS, ITEMS
@@ -29,7 +28,8 @@ from app.modules.knowledge.models import (
 )
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.service import NAMESPACE
-from app.modules.system.models import AuditLog, User, as_utc, utc_now
+from app.modules.system.models import AuditLog, RolePermission, User, UserRole, as_utc, utc_now
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import OpenClient, admin_token, assert_status, create_workspace
 
@@ -394,30 +394,6 @@ def test_final_upload_locks_grantee_and_actor_in_batch_revocation_order(
     assert_catalog(users, documents=0, pending=0)
 
 
-def backend_pid(db: Session) -> int:
-    pid = db.scalar(text("SELECT pg_backend_pid()"))
-    assert isinstance(pid, int)
-    return pid
-
-
-def wait_for_blocked_session(factory: sessionmaker[Session], blocker: int) -> None:
-    deadline = monotonic() + 5
-    with factory() as observer:
-        while True:
-            blocked = observer.scalar(text("""
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_stat_activity AS activity
-                    WHERE activity.datname = current_database()
-                        AND :blocker = ANY(pg_blocking_pids(activity.pid))
-                )
-            """), {"blocker": blocker})
-            observer.rollback()
-            if blocked:
-                return
-            assert monotonic() < deadline
-            Event().wait(0.05)
-
-
 def test_upload_waiting_for_space_does_not_block_batch_revocation_of_actor(
     users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -467,6 +443,44 @@ def test_upload_waiting_for_space_does_not_block_batch_revocation_of_actor(
             release_object.set()
             request_low_user.set()
         assert_status(writing.result(timeout=15), 401)
+    assert_catalog(users, documents=0, pending=0)
+
+
+def test_upload_rechecks_operation_after_space_wait_before_locking_grant_target(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage: StorageProvider = users.client.app.state.storage_provider  # type: ignore[union-attr]
+    factory: sessionmaker[Session] = users.client.app.state.session_factory  # type: ignore[union-attr]
+    put = storage.put
+    object_waiting, release_object = Event(), Event()
+
+    def wait_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        object_waiting.set()
+        assert release_object.wait(15)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "put", wait_put)
+    actor, grantee = int(users.secretary.id), int(users.parent.id)
+    assert grantee < actor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writing = pool.submit(upload, users, alternate_actor=True)
+        try:
+            assert object_waiting.wait(15)
+            with factory.begin() as account_holder:
+                assert account_holder.get(User, grantee, with_for_update=True) is not None
+                with factory.begin() as space_holder:
+                    assert space_holder.get(Space, users.space_id, with_for_update=True) is not None
+                    release_object.set()
+                    wait_for_blocked_session(factory, backend_pid(space_holder))
+                    roles = select(UserRole.role_id).where(UserRole.user_id == actor)
+                    space_holder.execute(delete(RolePermission).where(
+                        RolePermission.role_id.in_(roles),
+                        RolePermission.permission_code == "knowledge:upload",
+                    ))
+                    assert space_holder.get(SpaceMember, (users.space_id, actor)) is not None
+                assert_status(writing.result(timeout=3), 404)
+        finally:
+            release_object.set()
     assert_catalog(users, documents=0, pending=0)
 
 

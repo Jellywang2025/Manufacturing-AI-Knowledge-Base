@@ -5,7 +5,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Resp
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
-from app.core.policy import PermissionContext, bearer, require_web_permission
+from app.core.policy import (
+    PermissionContext,
+    bearer,
+    get_permission_context,
+    require_current_web_session,
+    require_web_permission,
+)
 from app.infra.db import Database
 from app.modules.analytics import supplement_service
 from app.modules.analytics.models import OverviewPreference, OverviewSettings
@@ -27,12 +33,14 @@ from app.modules.analytics.schemas import (
 )
 from app.modules.analytics.supplement_service import overview_source, visible_record
 from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.system.models import User
 from app.modules.system.schemas import Id
 from app.modules.system.service import audit
 
 router = APIRouter(prefix="/analysis/overview", tags=["经营预警"])
 Read = Annotated[PermissionContext, Depends(require_web_permission(READ))]
-Configure = Annotated[PermissionContext, Depends(require_web_permission(SETTINGS))]
+require_configure = require_web_permission(SETTINGS)
+Configure = Annotated[PermissionContext, Depends(require_configure)]
 Supplement = Annotated[PermissionContext, Depends(require_web_permission(SUPPLEMENT))]
 Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
 NO_STORE = {"Cache-Control": "no-store"}
@@ -64,10 +72,20 @@ def update_preference(form: PreferenceInput, db: Database, context: Read) -> Non
 
 
 @router.put("/settings", status_code=204)
-def update_settings(form: SettingsInput, db: Database, context: Configure) -> None:
+def update_settings(
+    form: SettingsInput, db: Database, context: Configure, request: Request, credentials: Bearer,
+) -> None:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace, write=True)
-    previous = warning_days(db, context)
+    actor = (
+        db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+        if context.user_id is not None else None
+    )
+    require_current_web_session(context, actor)
+    current = require_configure(get_permission_context(request, db, credentials))
+    if current.selected_workspace() != workspace:
+        raise HTTPException(403, "无权配置当前工作空间的预警")
+    previous = warning_days(db, current)
     db.merge(OverviewSettings(workspace_id=workspace, warning_days=form.warning_days))
     audit(
         db, context.user_id, workspace, "analytics.overview.settings",

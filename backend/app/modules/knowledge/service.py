@@ -382,6 +382,8 @@ def upload_target(db: Session, context: PermissionContext, space_id: int, form: 
         space_for(db, context, space_id, operation=UPLOAD)
         # 成员和授权变更也先锁资料空间，再锁账号。等待空间时不能占用账号行锁。
         space = space_for(db, context, space_id, lock=True)
+        check_session()
+        space_for(db, context, space_id, operation=UPLOAD)
     except HTTPException:
         check_session()
         raise

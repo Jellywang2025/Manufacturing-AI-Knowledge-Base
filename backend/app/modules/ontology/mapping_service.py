@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, get_permission_context
+from app.core.policy import PermissionContext, get_permission_context, require_current_web_session
 from app.modules.ontology.mapping_models import (
     CONTRACT_HISTORY,
     ContractVersionHistory,
@@ -17,7 +17,7 @@ from app.modules.ontology.mapping_schemas import Draft
 from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
 from app.modules.ontology.mapping_validation import validate_mapping
 from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import DataScope, Workspace
+from app.modules.system.models import DataScope, User, Workspace
 from app.modules.system.service import audit
 
 READ = "ontology:mapping:read"
@@ -73,6 +73,20 @@ def contract_handoff(
     )
 
 
+def _authorized_mapping(
+    request: Request,
+    db: Session,
+    workspace_id: int,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> PermissionContext:
+    context = require_mapping_workspace(get_permission_context(request, db, credentials))
+    if context.credential_type != "web" or context.selected_workspace() != workspace_id:
+        raise HTTPException(403, "当前账号缺少操作权限")
+    if not context.allows(READ) or not context.allows(ACTIVATE):
+        raise HTTPException(403, "当前账号缺少操作权限")
+    return context
+
+
 def activate_mapping(
     draft: Draft,
     request: Request,
@@ -85,11 +99,7 @@ def activate_mapping(
     workspace_id = context.selected_workspace()
     # 同一空间串行生效，等待中可能撤权，取得锁后重新解析现有身份。
     db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
-    context = require_mapping_workspace(get_permission_context(request, db, credentials))
-    if context.credential_type != "web" or context.selected_workspace() != workspace_id:
-        raise HTTPException(403, "当前账号缺少操作权限")
-    if not context.allows(READ) or not context.allows(ACTIVATE):
-        raise HTTPException(403, "当前账号缺少操作权限")
+    context = _authorized_mapping(request, db, workspace_id, credentials)
     assert context.user_id is not None
     previous = active_mapping(db, workspace_id)
     if expected_version is not None and expected_version != (previous.id if previous else 0):
@@ -99,6 +109,9 @@ def activate_mapping(
         history = contract_handoff(warehouse, previous)
     if not checked.valid:
         raise HTTPException(422, f"映射校验未通过。{checked.issues[0].message}")
+    actor = db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+    require_current_web_session(context, actor)
+    context = _authorized_mapping(request, db, workspace_id, credentials)
     stored_draft = draft.model_dump(mode="json", exclude_unset=True)
     stored_draft[CONTRACT_HISTORY] = history.model_dump(mode="json")
     version = MappingVersion(

@@ -1,15 +1,19 @@
 """通过正式 MCP 提案和 Web 确认验证业务与草案的提交边界。"""
 
+import os
 from typing import cast
 
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
-from test_mcp_fde_contract import DRAFT_SCENARIOS, DRAFTS, audit, read
+from test_mcp_fde_contract import API, DRAFT_SCENARIOS, DRAFTS, MAPPINGS, RULINGS, audit, read
 from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F401
 
 from app.modules.mcp_server.models import GovernanceDraft
-from app.modules.system.models import AuditLog
+from app.modules.ontology import mapping_service, ruling_service
+from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.ruling_models import RulingCard
+from app.modules.system.models import AuditLog, User
 from tests.test_analytics_overview_contract import account
 from tests.test_mcp_enterprise_contract import Case
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
@@ -26,6 +30,57 @@ pytestmark = pytest.mark.usefixtures("warehouse_database")
 
 class SimulatedCommitFailure(RuntimeError):
     pass
+
+
+@pytest.mark.parametrize("operation", ["mapping", "ruling"])
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"),
+    reason="需要独立 PostgreSQL 事务验证在途撤权",
+)
+def test_web_versions_cannot_be_published_by_a_session_revoked_after_calculation(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    scenario_case: Case = request.getfixturevalue("case")
+    scenario = DRAFT_SCENARIOS[operation](scenario_case)
+    state = scenario_case.client.app.state  # type: ignore[union-attr]
+    admin = read(scenario_case.client, scenario_case.admin, f"{API}/auth/me")["user_id"]
+    if operation == "mapping":
+        module, hook, path, model = (
+            mapping_service, "validate_mapping", f"{MAPPINGS}/versions", MappingVersion,
+        )
+    else:
+        module, hook, path, model = ruling_service, "calculate_delivery", RULINGS, RulingCard
+    calculate = getattr(module, hook)
+
+    def existing() -> tuple[list[int], list[int]]:
+        with state.session_factory() as db:
+            records = db.scalars(
+                select(model.id).where(model.workspace_id == scenario_case.workspace)
+                .order_by(model.id)
+            ).all()
+            audits = db.scalars(
+                select(AuditLog.id)
+                .where(
+                    AuditLog.workspace_id == scenario_case.workspace,
+                    AuditLog.action == scenario.business_action,
+                )
+                .order_by(AuditLog.id)
+            ).all()
+            return list(records), list(audits)
+
+    def calculate_then_revoke(*args, **kwargs):
+        checked = calculate(*args, **kwargs)
+        with state.session_factory.begin() as db:
+            actor = db.get(User, admin, with_for_update=True)
+            assert actor is not None
+            actor.auth_version += 1
+        return checked
+
+    original = existing()
+    monkeypatch.setattr(module, hook, calculate_then_revoke)
+    payload = scenario.arguments["mapping" if operation == "mapping" else "card"]
+    assert_status(scenario_case.client.post(path, headers=scenario_case.admin, json=payload), 401)
+    assert existing() == original
 
 
 @pytest.mark.parametrize("operation", DRAFT_SCENARIOS)

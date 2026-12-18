@@ -153,7 +153,7 @@ def confirm_version(
     card = _card(db, context, card_id, write=True)
     if context.user_id != card.owner_user_id:
         raise HTTPException(403, "仅指定的数据所有者可以确认")
-    actor = ensure_current_access(db, context, CONFIRM)
+    ensure_current_access(db, context, CONFIRM)
     history = _versions(card, db)
     existing = next((row for row in history if row.effective_on == form.effective_on), None)
     if existing is not None:
@@ -161,6 +161,7 @@ def confirm_version(
             raise HTTPException(409, "该生效日期已有其他口径，请选择不同日期")
         return VersionView.model_validate(existing)
     old = next((row for row in history if row.effective_on < form.effective_on), None)
+    actor = ensure_current_access(db, context, CONFIRM, lock_actor=True)
     version = RulingVersion(
         card_id=card.id,
         version=max((row.version for row in history), default=0) + 1,
@@ -267,6 +268,7 @@ def create_snapshot(
             item for item in card_details(card).comparison if item.method == version.method
         )
         value = comparison.value
+    ensure_current_access(db, context, CREATE, lock_actor=True)
     result = RulingSnapshot(
         card_id=card.id,
         version_id=version.id,

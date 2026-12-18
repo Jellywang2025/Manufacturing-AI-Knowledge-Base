@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from fastapi import HTTPException
 from pydantic import JsonValue
@@ -88,7 +88,8 @@ def list_items(db: Session, workspace_id: int, run_id: int) -> list[Reconciliati
 
 
 def confirm(
-    db: Session, context: PermissionContext, item_id: int, payload: Confirmation
+    db: Session, context: PermissionContext, item_id: int, payload: Confirmation,
+    authorize_write: Callable[[], PermissionContext],
 ) -> ReconciliationView:
     workspace_id = context.selected_workspace()
     result = (
@@ -103,6 +104,7 @@ def confirm(
     if result is None:
         raise HTTPException(404, "白话核对条目不存在")
     item, issue = result
+    context = authorize_write()
     if payload.selected_option not in item.options:
         raise HTTPException(422, "请选择该核对条目中的业务解释")
     previous_status, previous_option, previous_note = item.status, item.selected_option, item.business_note

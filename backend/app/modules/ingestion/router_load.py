@@ -12,6 +12,7 @@ from app.core.policy import (
     WebContext,
     bearer,
     get_permission_context,
+    require_current_web_session,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -34,6 +35,7 @@ from app.modules.ingestion.schemas import (
     Role,
     SyncInput,
 )
+from app.modules.system.models import User
 from app.modules.system.service import audit
 
 PERMISSIONS = {
@@ -176,7 +178,8 @@ def batch_details(batch_id: int, db: Database, context: Read) -> BatchView:
 
 @router.post("/datasources", status_code=201)
 def add_datasource(
-    payload: DatasourceInput, request: Request, db: Database, context: Configure
+    payload: DatasourceInput, request: Request, db: Database, context: Configure,
+    credentials: Bearer,
 ) -> DatasourceView:
     workspace_id = context.selected_workspace()
     cipher: CredentialCipher = request.app.state.credential_cipher
@@ -193,6 +196,16 @@ def add_datasource(
         or any(password in label for label in (payload.name, payload.source_system))
     ):
         raise HTTPException(422, "请在只读密码输入框中单独填写有效凭据")
+    actor = (
+        db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+        if context.user_id is not None else None
+    )
+    require_current_web_session(context, actor)
+    current = require_web_permission("ingestion:datasource:create")(
+        get_permission_context(request, db, credentials)
+    )
+    if current.selected_workspace() != workspace_id:
+        raise HTTPException(403, "无权配置当前工作空间的数据源")
     datasource = Datasource(
         workspace_id=workspace_id,
         name=payload.name,

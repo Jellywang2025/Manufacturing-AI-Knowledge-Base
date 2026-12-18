@@ -13,13 +13,13 @@ from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, require_current_web_session
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import TRACE, RawWorkspace
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
 from app.modules.ingestion.connectors_db import MAX_ROWS
 from app.modules.ingestion.models import IngestionBatch
-from app.modules.system.models import Workspace, utc_now
+from app.modules.system.models import User, Workspace, utc_now
 from app.modules.system.service import audit
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -257,6 +257,11 @@ def land_batch(
         db.scalar(
             select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True)
         )
+        if context.credential_type == "web" and context.user_id is not None:
+            actor = db.get(
+                User, context.user_id, populate_existing=True, with_for_update={"read": True},
+            )
+            require_current_web_session(context, actor)
         before = {
             "status": current.status, "batch_id": batch_id, "row_count": current.row_count,
             "source_id": current.datasource_id,
