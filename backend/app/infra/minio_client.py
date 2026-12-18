@@ -53,6 +53,9 @@ class StorageProvider(ABC):
     def get(self, namespace: str, workspace_id: str | int, relative_key: str) -> bytes: ...
 
     @abstractmethod
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool: ...
+
+    @abstractmethod
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None: ...
 
 
@@ -96,6 +99,9 @@ class LocalFsStorageProvider(StorageProvider):
 
     def get(self, namespace: str, workspace_id: str | int, relative_key: str) -> bytes:
         return self._path(self.object_key(namespace, workspace_id, relative_key)).read_bytes()
+
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool:
+        return self._path(self.object_key(namespace, workspace_id, relative_key)).is_file()
 
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None:
         self._path(self.object_key(namespace, workspace_id, relative_key)).unlink(missing_ok=True)
@@ -148,6 +154,16 @@ class MinioStorageProvider(StorageProvider):
         finally:
             response.close()
             response.release_conn()
+
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool:
+        key = self.object_key(namespace, workspace_id, relative_key)
+        try:
+            self._client.stat_object(self._bucket, key)
+        except S3Error as exc:
+            if exc.code in {"NoSuchKey", "NoSuchBucket"}:
+                return False
+            raise
+        return True
 
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None:
         key = self.object_key(namespace, workspace_id, relative_key)
