@@ -108,6 +108,7 @@ def test_upload_reservation_refuses_to_discard_live_state(
 
 
 @pytest.mark.parametrize("kind", ["archive", "upload"])
+@pytest.mark.slow
 def test_downgrade_waits_for_concurrent_registration(
     request: pytest.FixtureRequest, kind: str,
 ) -> None:

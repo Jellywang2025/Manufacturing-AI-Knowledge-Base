@@ -52,6 +52,8 @@ def pytest_fixture_setup(fixturedef: pytest.FixtureDef, request: pytest.FixtureR
     outcome.get_result()["DATABASE_URL"] = url
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_filtered_audit_http_paging_with_100_000_postgres_rows(
     open_client: OpenClient,
     isolated_env: dict[str, str],

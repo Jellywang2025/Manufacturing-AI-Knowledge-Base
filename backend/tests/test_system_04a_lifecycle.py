@@ -100,6 +100,8 @@ def test_revocation_audit_preserves_the_previous_password_requirement(
             }
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_csv_uses_live_audit_permission_at_first_data_query(
     open_client: OpenClient, isolated_env: dict[str, str],
 ) -> None:
@@ -261,6 +263,8 @@ def test_ac01_reassignment_delete_role_and_saved_operator_names(
         assert_status(client.post(f"{user_url}/enable", headers=admin), 404)
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_revoked_admin_cannot_commit_organization_write_after_entry(
     isolated_env: dict[str, str],
 ) -> None:
@@ -313,6 +317,8 @@ def test_ac01_revoked_admin_cannot_commit_organization_write_after_entry(
         control.dispose()
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_concurrent_employee_token_issuance_is_covered_by_account_kick(
     isolated_env: dict[str, str],
 ) -> None:
@@ -360,6 +366,8 @@ def test_ac01_concurrent_employee_token_issuance_is_covered_by_account_kick(
 
 
 @pytest.mark.parametrize("target", ["acl", "checklist", "checklist-noop", "note-noop"])
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
     isolated_env: dict[str, str],
     target: str,
@@ -460,6 +468,8 @@ def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
 
 
 @pytest.mark.parametrize("target", ["members", "acl"])
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_knowledge_writes_lock_existing_parties_in_department_revocation_order(
     open_client: OpenClient, isolated_env: dict[str, str], target: str,
 ) -> None:
@@ -532,6 +542,8 @@ def test_ac01_knowledge_writes_lock_existing_parties_in_department_revocation_or
         control.dispose()
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_fde_attachment_upload_releases_db_locks_and_cleans_up_after_revocation(
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,

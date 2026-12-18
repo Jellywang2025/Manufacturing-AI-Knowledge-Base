@@ -170,6 +170,7 @@ def test_ac09_without_read_operation_only_personal_configuration_changes(library
     assert (entry["old_access"], entry["new_access"]) == (None, None)
 
 
+@pytest.mark.slow
 def test_ac09_concurrent_role_change_is_not_attributed_to_file_save(
     library: Library, monkeypatch: pytest.MonkeyPatch
 ) -> None:

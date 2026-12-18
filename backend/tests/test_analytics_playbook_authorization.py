@@ -237,6 +237,8 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
         assert events == []
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -325,6 +327,8 @@ def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
         assert db.scalar(select(func.count(AnalysisRun.id))) == 0
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_web_recheck_does_not_lock_another_readers_private_document(
     playbook_case: PlaybookCase,
 ) -> None:

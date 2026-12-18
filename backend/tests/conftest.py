@@ -4,6 +4,7 @@ from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from shutil import copyfile
+from sqlite3 import Connection as SQLiteConnection
 from threading import Event, Thread
 
 import pytest
@@ -11,6 +12,7 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 from app.core.config import DatabaseSettings
@@ -25,12 +27,20 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             item.add_marker(pytest.mark.slow)
 
 
+def configure_temporary_sqlite(connection: SQLiteConnection, _record: object) -> None:
+    # 仅用于用例独占且可丢弃的文件。保留事务回滚和外键约束，省去每次提交刷盘。
+    connection.execute("PRAGMA journal_mode=MEMORY").close()
+    connection.execute("PRAGMA synchronous=OFF").close()
+
+
 @pytest.fixture
 def isolated_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_sqlite_schema: Path,
+    request: pytest.FixtureRequest,
 ) -> dict[str, str]:
+    target = tmp_path / "test.db"
     environment = {
-        "DATABASE_URL": f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}",
+        "DATABASE_URL": f"sqlite+pysqlite:///{target.as_posix()}",
         "STORAGE_BACKEND": "local",
         "STORAGE_LOCAL_ROOT": str(tmp_path / "storage"),
         "DUCKDB_DATA_DIR": str(tmp_path / "duckdb"),
@@ -47,14 +57,19 @@ def isolated_env(
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
+    fast = request.node.get_closest_marker("slow") is None
+
     def prepare(engine: Engine) -> None:
         path = engine.url.database
-        target = tmp_path / "test.db"
-        if engine.dialect.name == "sqlite" and path and Path(path) == target and not target.exists():
-            # 每用例使用独立文件，真实应用仍执行权限目录和初始账号初始化。
-            copyfile(empty_sqlite_schema, target)
-        else:
-            migrate(engine)
+        if engine.dialect.name == "sqlite" and path and Path(path) == target:
+            if fast:
+                # 在应用将连接切换到事务模式前设定仅对当前连接有效的选项。
+                event.listen(engine, "connect", configure_temporary_sqlite, insert=True)
+            if not target.exists():
+                # 每用例使用独立文件，真实应用仍初始化权限目录和首位账号。
+                copyfile(empty_sqlite_schema, target)
+                return
+        migrate(engine)
 
     monkeypatch.setattr("app.main.migrate", prepare)
     return environment

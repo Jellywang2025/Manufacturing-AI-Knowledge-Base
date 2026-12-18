@@ -118,6 +118,8 @@ def loopback_model(loopback_headers: tuple[Event, list[str]]) -> Iterator[
             thread.join()
 
 
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_candidate_test_and_per_workspace_model_consumption(
     open_client: OpenClient,
     isolated_env: dict[str, str],

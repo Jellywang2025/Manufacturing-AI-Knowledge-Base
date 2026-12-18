@@ -429,6 +429,7 @@ def test_later_same_number_contract_does_not_change_historical_framework_executi
     not os.environ.get("MAKB_S2_UI_FRAMEWORK"),
     reason="需要工单 #21 独占 Chrome 验证脚本",
 )
+@pytest.mark.slow
 def test_chrome_framework_contract_execution_rate(playbook_case: PlaybookCase) -> None:
     assert os.environ.get("MAKB_S2_CHROME_SCRIPT")
     agreed = 0 if os.environ["MAKB_S2_UI_FRAMEWORK"] == "zero" else 200

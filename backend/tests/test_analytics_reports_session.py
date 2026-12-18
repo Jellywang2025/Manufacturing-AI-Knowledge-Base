@@ -1,4 +1,5 @@
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from secrets import token_urlsafe
@@ -17,6 +18,7 @@ from test_analytics_reports_contract import save_run
 
 from app.modules.analytics import playbook_access
 from app.modules.system.models import User, utc_now
+from tests.raw_warehouse_support import isolated_raw_database
 from tests.test_analytics_overview_contract import checked, read
 from tests.test_system_contract import API, EMPLOYEE_PASSWORD, MCP_TOKENS, headers, login
 
@@ -89,14 +91,17 @@ def test_sqlite_old_web_session_stays_revoked_after_password_change(
 def postgres_session_environment(
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> Iterator[None]:
     url = os.environ.get("MAKB_S2_TEST_POSTGRES_URL")
     if not url:
         pytest.skip("未配置工单 #21 独立 PostgreSQL 测试数据库")
-    monkeypatch.setenv("DATABASE_URL", url)
+    with isolated_raw_database(url) as database_url:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        yield
 
 
 @pytest.mark.usefixtures("postgres_session_environment")
+@pytest.mark.slow
 def test_postgres_password_change_between_web_auth_and_locked_business_recheck(
     monkeypatch: pytest.MonkeyPatch,
     playbook_case: PlaybookCase,

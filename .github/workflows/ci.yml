@@ -67,8 +67,10 @@ jobs:
           docker run --rm --detach --name makb-ci-postgres --publish 127.0.0.1::5432 \
             -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD pgvector/pgvector:pg16
           port="$(docker port makb-ci-postgres 5432/tcp)"
-          echo "MAKB_RAW_TEST_POSTGRES_URL=postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci" >> "$GITHUB_ENV"
-          echo "MAKB_QA_TEST_POSTGRES_URL=postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci" >> "$GITHUB_ENV"
+          postgres_url="postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci"
+          for fixture in RAW QA ACL RULING S2 SYSTEM; do
+            echo "MAKB_${fixture}_TEST_POSTGRES_URL=$postgres_url" >> "$GITHUB_ENV"
+          done
           docker pull python:3.12-slim-bookworm
           echo "MAKB_TEST_COMPOSE_PYTHON_IMAGE=python:3.12-slim-bookworm" >> "$GITHUB_ENV"
           echo "MAKB_TEST_COMPOSE_POSTGRES_IMAGE=pgvector/pgvector:pg16" >> "$GITHUB_ENV"
@@ -79,7 +81,12 @@ jobs:
             sleep 1
           done
           exit 1
-      - run: uv run pytest -m "slow"
+      - name: Slow suite with isolated PostgreSQL fixtures
+        run: uv run pytest -m "slow and not system_postgres" -rs
+      - name: PostgreSQL system concurrency and frozen authorization contract
+        run: |
+          uv run python -m pytest -p tests.test_system_04a_postgres -m "slow and system_postgres" -rs
+          uv run python -m pytest -p tests.test_system_04a_postgres tests/test_system_04a_security_contract.py -rs
       - name: Start four containers and rehearse online backup and restore
         working-directory: .
         run: |

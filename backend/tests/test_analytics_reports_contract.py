@@ -224,6 +224,8 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
 
 
 @pytest.mark.parametrize("revoke", ["department", "role"])
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_ac01_revocation_defeats_in_flight_report_share_to_an_earlier_account(
     playbook_case: PlaybookCase,
     revoke: str,

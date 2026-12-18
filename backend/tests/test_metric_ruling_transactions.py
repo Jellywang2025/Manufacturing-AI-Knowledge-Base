@@ -91,6 +91,7 @@ def test_concurrent_ruling_confirmation_retries_and_the_same_date_cannot_be_repl
 @pytest.mark.parametrize("case", ["configured"], indirect=True)
 @pytest.mark.parametrize("operation", ["confirm", "published", "recalculated"])
 @pytest.mark.parametrize("change", ["permission", "scope"])
+@pytest.mark.slow
 def test_ruling_rechecks_role_after_waiting_for_actor_lock(
     case: RulingCase, operation: str, change: str,
 ) -> None:
@@ -158,6 +159,7 @@ def test_ruling_rechecks_role_after_waiting_for_actor_lock(
 )
 @pytest.mark.parametrize("case", ["configured"], indirect=True)
 @pytest.mark.parametrize("operation", ["create", "confirm", "published", "recalculated"])
+@pytest.mark.slow
 def test_ruling_validates_web_session_after_waiting_for_business_lock(
     case: RulingCase, operation: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

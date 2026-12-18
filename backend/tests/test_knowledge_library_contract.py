@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
@@ -33,6 +34,7 @@ from test_system_contract import (
 
 from app.core.policy import PermissionContext
 from app.modules.system.models import DataScope
+from tests.raw_warehouse_support import isolated_raw_database
 
 SPACES = f"{API}/knowledge/spaces"
 DOCUMENTS = f"{API}/knowledge/documents"
@@ -81,12 +83,15 @@ def library(
     open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, str, ObjectId]]:
     # 可用独占的临时 PostgreSQL 测试库复跑，连接串由运行环境注入。
-    if postgres_url := os.environ.get("MAKB_ACL_TEST_POSTGRES_URL"):
-        monkeypatch.setenv("DATABASE_URL", postgres_url)
-    with open_client() as client:
-        token = admin_token(client, isolated_env)
-        workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
-        yield client, token, workspace["id"]
+    postgres_url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL")
+    database = isolated_raw_database(postgres_url) if postgres_url else nullcontext()
+    with database as database_url:
+        if database_url is not None:
+            monkeypatch.setenv("DATABASE_URL", database_url)
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
+            yield client, token, workspace["id"]
 
 
 def member(
