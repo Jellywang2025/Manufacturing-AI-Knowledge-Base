@@ -96,6 +96,7 @@ def test_governance_audit_keeps_real_transitions_without_source_values(
             secret_filename,
             ORIGINAL,
             scope_type="UNSET",
+            allow_download=False,
         )
 
         app = cast(FastAPI, client.app)
