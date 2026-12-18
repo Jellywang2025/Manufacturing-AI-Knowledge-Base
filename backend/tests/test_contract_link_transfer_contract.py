@@ -347,7 +347,7 @@ def contract_review(
     )
 
 
-def blocked_sessions(observer: Session, holder: int) -> set[int]:
+def blocked_sessions(observer: Session, holder: int, deadline: float) -> set[int]:
     # 同一行上可能已有资料读取排队，后来的写入会等待该读者的 tuple 锁。
     # 对本库取一次等待图，用 UNION 去重，保留能追溯到指定持锁者的全部连接。
     blocked = observer.scalars(text("""
@@ -362,19 +362,22 @@ def blocked_sessions(observer: Session, holder: int) -> set[int]:
         SELECT pid FROM blocked
     """), {"holder": holder}).all()
     observer.rollback()
+    assert monotonic() < deadline
     return set(blocked)
 
 
-def wait_for_contract_lock(case: ContractReview, holder: int, table: str) -> bool:
+def wait_for_contract_lock(
+    case: ContractReview, holder: int, table: str, *, deadline: float | None = None,
+) -> bool:
     # 识别索引也可能排队。只接受正式合同请求对应的写锁等待。
-    deadline = monotonic() + 5
+    if deadline is None:
+        deadline = monotonic() + 5
     with case.client.app.state.session_factory() as observer:  # type: ignore[union-attr]
         while True:
-            for pid in blocked_sessions(observer, holder):
+            for pid in blocked_sessions(observer, holder, deadline):
                 write = case.writes.get(pid)
                 if write is not None and write[0] == table:
                     return write[1]
-            assert monotonic() < deadline
             Event().wait(0.05)
 
 
@@ -469,7 +472,7 @@ def test_contract_confirmation_serializes_with_qa_and_space_writes(
 
 
 def queue_material_read(
-    case: ContractReview, pool: ThreadPoolExecutor, holder: int,
+    case: ContractReview, pool: ThreadPoolExecutor, holder: int, deadline: float,
 ) -> Future[None]:
     factory = case.client.app.state.session_factory  # type: ignore[union-attr]
     reader: Queue[int] = Queue()
@@ -480,11 +483,9 @@ def queue_material_read(
             lock_material(db, case.workspace, case.space, {case.document})
 
     pending = pool.submit(read)
-    deadline = monotonic() + 5
-    pid = reader.get(timeout=5)
+    pid = reader.get(timeout=max(0, deadline - monotonic()))
     with factory() as observer:
-        while pid not in blocked_sessions(observer, holder):
-            assert monotonic() < deadline
+        while pid not in blocked_sessions(observer, holder, deadline):
             Event().wait(0.05)
     return pending
 
@@ -506,14 +507,15 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
         if join["to_table"] == "raw_contracts":
             join["to_table"] = "raw_replacement_contracts"
 
-    started, release = Event(), Event()
-    holders: list[int] = []
+    started: Queue[tuple[int, float]] = Queue()
+    release = Event()
     validate = mapping_service.validate_mapping
 
     def hold_mapping_read(warehouse, draft, *args):
         assert warehouse.raw is not None
-        holders.append(warehouse.raw.connection.scalar(text("SELECT pg_backend_pid()")))
-        started.set()
+        holder = warehouse.raw.connection.scalar(text("SELECT pg_backend_pid()"))
+        # 读者排队与确认等待共用五秒，不能各自计时超过发布闸门。
+        started.put((holder, monotonic() + 5))
         assert release.wait(8)
         return validate(warehouse, draft, *args)
 
@@ -522,12 +524,12 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
     with ThreadPoolExecutor(max_workers=3) as pool:
         publishing = pool.submit(activate, case.client, case.admin, case.mapping)
         try:
-            assert started.wait(5)
-            reader = queue_material_read(case, pool, holders[0]) if queued_reader else None
+            holder, deadline = started.get(timeout=5)
+            reader = queue_material_read(case, pool, holder, deadline) if queued_reader else None
             confirmation = pool.submit(
                 case.client.put, path, headers=case.actor, json={"record_id": case.record_id},
             )
-            assert wait_for_contract_lock(case, holders[0], "sys_workspace") is True
+            assert wait_for_contract_lock(case, holder, "sys_workspace", deadline=deadline) is True
         finally:
             release.set()
         publishing.result(timeout=10)
