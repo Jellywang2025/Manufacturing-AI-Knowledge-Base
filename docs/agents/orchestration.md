@@ -19,9 +19,9 @@
 | **项目总统筹会话（日常沟通与拆票）** | `antigravity`（主会话） | Gemini Neon | 🏠 主工作树（`main`） | 全局讨论、调研、视觉/架构定案、Spec 冻结、拆票与弹窗启动版本父会话 |
 | **版本父编排会话（`<版本号> 父会话统筹`）** | 默认推荐 `codex`（启动前弹窗可选 `antigravity`） | **`gpt-6.2-astra` `ultra`**（备选 `xhigh`；或 Gemini Neon） | 独立顶层 worktree（`feat/spec-<版本号>`，`--no-parent`） | 按选定授权模式统筹该版本 DAG、子会话调度、代码集成、单一集成 PR 与整树收尾清理 |
 | **阶段 1 · 设计期有界 POC**（可选） | `codex` | `gpt-6.2-sol` `xhigh`（高风险 `ultra`） | `--worktree new-child` | 证实/证伪单一外部技术假设；隔离在独立 worktree，**严禁直接合入生产分支** |
-| **阶段 2/3 · 契约红灯测试官**（混合模式） | `codex` | `gpt-6.2-sol` **`ultra`** | `--worktree new-child` | 仅写获准路径的公开契约测试，记录 `RED_READY` / `ALREADY_PASSES` / `BLOCKED` |
-| **阶段 3 · 编码实现子会话（×1~4）** | `codex` | 常规 `gpt-6.2-sol` `xhigh`（极简文档/脚手架可 `high`；架构难题升 `ultra`） | `--worktree new-child` | 独立 worktree 内完成实现、TDD 自测与 [OCR 委托 + Codex 审查](open-code-review.md)（零 DeepSeek） |
-| **阶段 4 · 独立验收与跨模块终审** | `codex` | `gpt-6.2-sol` **`ultra`** | 全新干净 `--worktree new-child` | 复跑契约测试与项目统一检查入口，对照原始需求 + Spec + 全量 Diff 做整体意图终审；不改产品代码 |
+| **阶段 2/3 · 契约红灯测试官**（分级门禁 · 仅高危核心红线） | `codex` | `gpt-6.2-sol` **`ultra`** | `--worktree new-child` | 仅对权限越权、财务算账/防重、防误写红线票写契约红灯，记录 `RED_READY` / `ALREADY_PASSES` / `BLOCKED` |
+| **阶段 3 · 编码实现子会话（×1~4）** | `codex` | 常规 `gpt-6.2-sol` `xhigh`（极简文档/脚手架可 `high`；架构难题升 `ultra`） | `--worktree new-child` | 独立 worktree 内完成实现、TDD 自测（常规票含契约自测）与 [OCR 委托 + Codex 审查](open-code-review.md)（零 DeepSeek） |
+| **阶段 4 · 版本级跨模块终审**（合齐统一跑 1 次） | `codex` | `gpt-6.2-sol` **`ultra`** | 全新干净 `--worktree new-child` | 全部子票集齐后基于固定 SHA 复跑全量检查，对照原始需求 + Spec + 完整 Diff + 总账执行一次跨模块终审；不改产品代码 |
 | **阶段 6 · CI 只读监控**（可选） | `codex` | `gpt-6.2-astra` **`medium`**（复杂报错升 `high`） | `--worktree current` | 严格只读跟进 CI、按四分类归因、提派单建议；禁改代码、禁重跑流水线 |
 | **阶段 6 · CI 门禁修复** | 唤醒原 `codex` 编码子会话 | 沿用原会话（必要时升格 `ultra`） | 原 worktree（`orchestration send`） | 保留原实现上下文定向修复本次改动引发的失败 |
 
