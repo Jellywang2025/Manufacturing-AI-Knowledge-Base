@@ -2,11 +2,18 @@ import shutil
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+from fastapi import FastAPI
+
 from app.infra.minio_client import LocalFsStorageProvider
+from app.infra.raw_warehouse import RawWorkspace
+from app.modules.ingestion.models import IngestionBatch
+from app.modules.system.models import User
 from tests import test_ontology_mapping_contract as mapping_contract
 from tests.test_ingestion_raw_contract import (
     DATASOURCES,
     FIXTURE_DIR,
+    UPLOADS,
     create_datasource,
     datasource_payload,
 )
@@ -56,6 +63,14 @@ def test_sql_batch_cannot_claim_the_columns_of_another_batch(
     checked = validate(client, auth, draft)
     assert not checked["valid"]
     assert any("没有独立列记录" in issue["message"] for issue in checked["issues"])
+    endpoint = f"{MAPPINGS}/sources/columns"
+    denied = client.get(
+        endpoint, headers=auth,
+        params={"table_name": "raw_customers", "batch_id": reply.json()["batch_id"]},
+    )
+    assert_status(denied, 422)
+    assert "没有独立列记录" in denied.json()["detail"]
+    assert_status(client.get(endpoint, headers=auth, params={"table_name": "raw_customers"}), 200)
 
 
 def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Factories) -> None:
@@ -114,6 +129,94 @@ def test_source_columns_follow_the_requested_batch_and_workspace(
     reply = client.get(endpoint, headers=auth, params=selected)
     assert_status(reply, 422)
     assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
+
+
+@pytest.mark.parametrize("change", ["none", "session", "archive"])
+def test_web_csv_column_probe_preserves_landed_columns_and_rechecks_access(
+    factories: Factories, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    client, auth, other = factories
+    app = client.app
+    assert isinstance(app, FastAPI)
+    workspace = int(auth["X-Workspace-Id"])
+    table = "raw_csv_archive"
+    upload = client.post(
+        UPLOADS, headers=auth,
+        data={"target_table": table, "source_system": "合成上传", "doc_no_column": "编号"},
+        files={"file": ("原始.csv", "编号,已落仓值\nA-01,7\n".encode(), "text/csv")},
+    )
+    assert_status(upload, 201)
+    batch_id = upload.json()["batch_id"]
+    endpoint = f"{MAPPINGS}/sources/columns"
+    selected = {"table_name": table, "batch_id": batch_id}
+    storage = app.state.storage_provider
+    archive = f"{batch_id}/original.csv"
+    storage.put("raw-uploads", workspace, archive, b"unreadable as CSV original")
+    actual_exists = storage.exists
+    factory = app.state.session_factory
+    user_id = client.get("/api/v1/auth/me", headers=auth).json()["user_id"]
+    probed: list[tuple[str, int, str]] = []
+
+    def reject_file_read(*_args: object) -> bytes:
+        raise AssertionError("字段只能来自已落仓回执")
+
+    def check_file(namespace: str, selected_workspace: int, key: str) -> bool:
+        assert not app.state.sqlite_session_lock.locked()
+        probed.append((namespace, selected_workspace, key))
+        with factory.begin() as db:
+            if change == "session":
+                user = db.get(User, user_id)
+                assert user is not None
+                user.auth_version += 1
+            elif change == "archive":
+                batch = db.get(IngestionBatch, batch_id)
+                assert batch is not None
+                batch.storage_key = storage.object_key(
+                    namespace, other["X-Workspace-Id"], key,
+                )
+        return actual_exists(namespace, selected_workspace, key)
+
+    monkeypatch.setattr(storage, "get", reject_file_read)
+    monkeypatch.setattr(storage, "exists", check_file)
+    assert_status(client.get(endpoint, params=selected), 401)
+    assert_status(client.get(endpoint, headers=other, params=selected), 422)
+    assert_status(client.get(endpoint, headers=auth, params={"table_name": table}), 200)
+    assert probed == []
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert probed == [("raw-uploads", workspace, archive)]
+    assert_status(reply, {"none": 200, "session": 401, "archive": 422}[change])
+    if change == "none":
+        assert reply.json() == ["编号", "已落仓值"]
+        with factory.begin() as db:
+            raw = RawWorkspace(db.connection(), workspace)
+            db.execute(raw.receipts.delete().where(raw.receipts.c.batch_id == batch_id))
+        assert_status(client.get(endpoint, headers=auth, params=selected), 503)
+        assert len(probed) == 1
+    elif change == "archive":
+        assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
+        assert_status(client.get(endpoint, headers=auth, params=selected), 422)
+        assert len(probed) == 1
+
+
+def test_mapping_validation_uses_file_batch_receipt_after_archive_removal(
+    factories: Factories, isolated_env: dict[str, str],
+) -> None:
+    client, auth, _ = factories
+    draft = landed_mapping(client, auth, merged=False)
+    batch_id = land_sheet(
+        client, auth, "customers", ["customer_no", "customer_name"], [("C-01", "脱敏客户甲")],
+    )
+    binding = next(item for item in draft["bindings"] if item["object"] == "customers")
+    binding["source"].update(batch_id=batch_id, sheet_name="customers")
+    storage = LocalFsStorageProvider(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage.delete("raw-uploads", auth["X-Workspace-Id"], f"{batch_id}/original.xlsx")
+
+    web = client.get(
+        f"{MAPPINGS}/sources/columns", headers=auth, params=binding["source"],
+    )
+    assert_status(web, 422)
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
 
 
 def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories) -> None:
