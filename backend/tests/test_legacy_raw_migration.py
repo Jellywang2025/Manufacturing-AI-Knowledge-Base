@@ -48,6 +48,7 @@ def test_duckdb_json_fingerprint_keeps_control_characters_and_ignores_null_colum
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="验证 PostgreSQL 单表列数上限",
 )

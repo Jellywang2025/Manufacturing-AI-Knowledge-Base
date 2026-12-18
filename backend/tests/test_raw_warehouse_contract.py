@@ -59,6 +59,7 @@ def test_sqlite_reads_historical_batches_across_compound_query_limit(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要两条 PostgreSQL 独立事务",
 )

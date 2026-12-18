@@ -136,6 +136,7 @@ def test_warehouse_filters_preserve_v1_sql_trim(isolated_env: dict[str, str]) ->
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的活动事务视图",
 )
@@ -275,6 +276,7 @@ def test_settlement_attachment_storage_has_no_open_database_transaction(
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
 )
@@ -350,6 +352,7 @@ def test_settlement_upload_checks_record_access_before_storage_and_rechecks_sess
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
 )
@@ -406,6 +409,7 @@ def test_settlement_rechecks_each_attachment_write(
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 映射锁与独立撤权事务",
 )

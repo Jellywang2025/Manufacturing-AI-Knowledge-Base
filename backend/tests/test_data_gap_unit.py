@@ -73,6 +73,7 @@ def test_supplement_receipts_are_scoped_to_exact_workspace(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的事务级写锁",
 )
@@ -96,6 +97,7 @@ def test_quality_and_supplement_locks_are_scoped_to_exact_workspace() -> None:
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
 )
@@ -148,6 +150,7 @@ def test_manual_quality_rechecks_current_session_before_publishing(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要实际 PostgreSQL 行锁队列",
 )
@@ -196,6 +199,7 @@ def test_quality_governance_rejects_stale_session_after_waiting_for_row_lock(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
 )
@@ -357,6 +361,7 @@ def test_failed_automatic_check_rolls_back_and_can_retry_supplement(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要原事务和补偿事务并发",
 )

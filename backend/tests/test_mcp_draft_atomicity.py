@@ -48,6 +48,7 @@ class SimulatedCommitFailure(RuntimeError):
 
 
 @pytest.mark.parametrize("operation", ["mapping", "ruling"])
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"),
     reason="需要独立 PostgreSQL 事务验证在途撤权",
@@ -98,6 +99,7 @@ def test_web_versions_cannot_be_published_by_a_session_revoked_after_calculation
     assert existing() == original
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
 )
@@ -137,6 +139,7 @@ def test_web_acl_staged_by_a_revoked_session_rolls_back(
         ).all() == []
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 资料空间行锁",
 )

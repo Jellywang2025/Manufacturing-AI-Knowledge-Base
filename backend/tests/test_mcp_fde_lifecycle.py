@@ -92,6 +92,7 @@ def test_parallel_web_confirmations_apply_one_mapping_version(case: Case) -> Non
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立事务并行删除转存源",
 )
@@ -163,6 +164,7 @@ def test_transfer_draft_never_reuses_a_deleted_attachment(case: Case) -> None:
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PG 事务确认草案竞争",
 )
@@ -201,6 +203,7 @@ def test_transfer_draft_rejected_during_source_read_never_writes_target(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 转存事务",
 )
@@ -392,6 +395,7 @@ def test_raw_receipt_resumes_after_a_transient_archive_failure(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PG 撤权与同键并发",
 )
@@ -504,6 +508,7 @@ def test_raw_archive_rechecks_token_and_keeps_only_the_successful_attempt(
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的对象尝试登记",
 )
