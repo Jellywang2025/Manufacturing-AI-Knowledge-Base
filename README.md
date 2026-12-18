@@ -1,6 +1,6 @@
 # Antigravity × Codex（Orca 多会话编排）项目协作
 
-本项目采用 **Orca 多会话父子编排（Antigravity × Codex × 零 DeepSeek OCR 委托审查）**：主工作树 `main` 上的 **Antigravity（Gemini Neon）** 作为总统筹会话承担需求澄清、架构定案、Spec 编写、拆票与全局监督；版本执行期拉起独立顶层工作树父会话（推荐 Codex `gpt-6.2-astra` 或按需 Antigravity），通过 `orca orchestration` 派发独立 worktree 的 **Codex** 子会话完成有界 POC、契约红灯、编码实现（`gpt-6.2-sol` `xhigh` + 零 DeepSeek OCR 委托审查）与独立验收/跨模块终审（全新干净 worktree `gpt-6.2-sol` `ultra`）。
+本项目采用 **Orca 多会话父子编排（Antigravity × Codex × 零 DeepSeek OCR 委托审查）**：主工作树 `main` 上的 **Antigravity（Gemini Neon）** 作为总统筹会话承担需求澄清、架构定案、Spec 编写、拆票与全局监督；版本执行期拉起独立顶层工作树父会话（推荐 Codex `gpt-6.3-astra` 或按需 Antigravity），通过 `orca orchestration` 派发独立 worktree 的 **Codex** 子会话完成有界 POC、契约红灯、编码实现（`gpt-6.2-sol` `xhigh` + 零 DeepSeek OCR 委托审查）与独立验收/跨模块终审（全新干净 worktree `gpt-6.2-sol` `ultra`）。
 
 - [协作入口](AGENTS.md)是父会话与所有子会话开始工作的总入口（含 6 条强制研发交付铁律）。
 - [Orca 编排规范](docs/agents/orchestration.md)定义 7 类会话路由、双选择题派发、权威长上下文、审批红线与失败四分类。

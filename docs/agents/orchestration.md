@@ -8,7 +8,7 @@
    - **🏠 主工作树（`main` · 项目会话统筹 · Antigravity）**：老板日常高频主沟通总控台，承担全局业务与技术讨论、调研、方案定案、Spec 冻结、拆票、进度巡检与复盘等一切跨版本协作；核心纪律是保持主工作树干净在 `main`，不直接切功能分支混跑编码集成。
    - **版本独立工作树（`feat/spec-<版本号>` · `<版本号> 父会话统筹`）**：该版本执行期的主沟通窗口，由主会话通过 `orca worktree create --no-parent --surface chat` 独立建树并固定显示名，专注该版本子会话编排、验收与合入，收工合入 `main` 后整棵树清理。
 2. **派生版本父会话前的强制双选择题**：主会话每次拉起 `<版本号> 父会话统筹` 前，必须先向老板弹出 **2 道选择题**：
-   - **① 执行引擎与推理档位**：推荐 **`codex` (`gpt-6.2-astra` `ultra`)**（省 Antigravity 额度） / `codex` (`gpt-6.2-astra` `xhigh`)（提速档） / 沿用 `antigravity`（Gemini Neon，强视觉看图场景）。
+   - **① 执行引擎与推理档位**：推荐 **`codex` (`gpt-6.3-astra` `ultra`)**（省 Antigravity 额度） / `codex` (`gpt-6.3-astra` `xhigh`)（提速档） / 沿用 `antigravity`（Gemini Neon，强视觉看图场景）。
    - **② 本版本项目多阶段审批与阶段汇报模式**（仅针对项目多阶段交付与 Git/PR 审批节点，与客户端沙箱/编辑工具权限无关）：**默认严格门禁**（触发 `commit`/`merge`/`push`/PR/重跑 CI/合入/清理前逐项汇报请示） / **半自动授权**（编码、推分支、建 PR、修绿 CI 自动推进，仅最终合入 `main` 与清理前请示） / **全流程临时授权**（端到端自动完成并在终审 `PASS` 且 CI 全绿后合入 `main`、关票与清理，仅遇超范围/安全红线/无法自主解决的阻塞时停下请示）。
    - 选定的授权模式必须明文写入版本父会话启动提示词（Codex 不会读取 Antigravity 用户级全局规则，须由本项目文档与启动提示词自洽约束）。
 3. **子会话严禁递归派生**：所有子会话只在版本父会话划定的 worktree 与任务边界内运行，**严禁私自创建 PR、严禁再派生下级子会话、严禁自我归档、严禁直接向老板发问**。
@@ -17,12 +17,12 @@
 | 阶段 / 会话角色 | Orca Agent | 模型与推理档位 | Worktree 策略 | 职责与权限边界 |
 | --- | --- | --- | --- | --- |
 | **项目总统筹会话（日常沟通与拆票）** | `antigravity`（主会话） | Gemini Neon | 🏠 主工作树（`main`） | 全局讨论、调研、视觉/架构定案、Spec 冻结、拆票与弹窗启动版本父会话 |
-| **版本父编排会话（`<版本号> 父会话统筹`）** | 默认推荐 `codex`（启动前弹窗可选 `antigravity`） | **`gpt-6.2-astra` `ultra`**（备选 `xhigh`；或 Gemini Neon） | 独立顶层 worktree（`feat/spec-<版本号>`，`--no-parent`） | 按选定授权模式统筹该版本 DAG、子会话调度、代码集成、单一集成 PR 与整树收尾清理 |
+| **版本父编排会话（`<版本号> 父会话统筹`）** | 默认推荐 `codex`（启动前弹窗可选 `antigravity`） | **`gpt-6.3-astra` `ultra`**（备选 `xhigh`；或 Gemini Neon） | 独立顶层 worktree（`feat/spec-<版本号>`，`--no-parent`） | 按选定授权模式统筹该版本 DAG、子会话调度、代码集成、单一集成 PR 与整树收尾清理 |
 | **阶段 1 · 设计期有界 POC**（可选） | `codex` | `gpt-6.2-sol` `xhigh`（高风险 `ultra`） | `--worktree new-child` | 证实/证伪单一外部技术假设；隔离在独立 worktree，**严禁直接合入生产分支** |
 | **阶段 2/3 · 契约红灯测试官**（分级门禁 · 仅高危核心红线） | `codex` | `gpt-6.2-sol` **`ultra`** | `--worktree new-child` | 仅对权限越权、财务算账/防重、防误写红线票写契约红灯，记录 `RED_READY` / `ALREADY_PASSES` / `BLOCKED` |
 | **阶段 3 · 编码实现子会话（×1~4）** | `codex` | 常规 `gpt-6.2-sol` `xhigh`（极简文档/脚手架可 `high`；架构难题升 `ultra`） | `--worktree new-child` | 独立 worktree 内完成实现、TDD 自测（常规票含契约自测）与 [OCR 委托 + Codex 审查](open-code-review.md)（零 DeepSeek） |
 | **阶段 4 · 版本级跨模块终审**（合齐统一跑 1 次） | `codex` | `gpt-6.2-sol` **`ultra`** | 全新干净 `--worktree new-child` | 全部子票集齐后基于固定 SHA 复跑全量检查，对照原始需求 + Spec + 完整 Diff + 总账执行一次跨模块终审；不改产品代码 |
-| **阶段 6 · CI 只读监控**（可选） | `codex` | `gpt-6.2-astra` **`medium`**（复杂报错升 `high`） | `--worktree current` | 严格只读跟进 CI、按四分类归因、提派单建议；禁改代码、禁重跑流水线 |
+| **阶段 6 · CI 只读监控**（可选） | `codex` | `gpt-6.3-astra` **`medium`**（复杂报错升 `high`） | `--worktree current` | 严格只读跟进 CI、按四分类归因、提派单建议；禁改代码、禁重跑流水线 |
 | **阶段 6 · CI 门禁修复** | 唤醒原 `codex` 编码子会话 | 沿用原会话（必要时升格 `ultra`） | 原 worktree（`orchestration send`） | 保留原实现上下文定向修复本次改动引发的失败 |
 
 - **执行中升格规则**：编码子会话（`xhigh`）若暴露出未解决的架构级判断或跨模块根因问题，立刻停止猜测并上报父会话，由父会话确认决策或升格交由 `gpt-6.2-sol` `ultra` 处理。
@@ -33,11 +33,11 @@
 
 ```powershell
 # 0. 由 🏠 主工作树（main）按双选择题结果启动版本独立工作树父会话
-#    若选择 Codex（推荐）：--agent codex --model gpt-6.2-astra --effort ultra
+#    若选择 Codex（推荐）：--agent codex --model gpt-6.3-astra --effort ultra
 #    若选择 Antigravity：--agent antigravity（不传 --model/--effort）
 <ORCA> worktree create --environment local --repo "id:<repoId>" `
   --name "spec-<版本号>" --branch "feat/spec-<版本号>" --base-branch main --no-parent `
-  --agent codex --model gpt-6.2-astra --effort ultra --surface chat --prompt $kickoffPrompt --json
+  --agent codex --model gpt-6.3-astra --effort ultra --surface chat --prompt $kickoffPrompt --json
 <ORCA> worktree set --environment local --worktree "identity:<newIdentityKey>" `
   --display-name "<版本号> 父会话统筹" --json
 

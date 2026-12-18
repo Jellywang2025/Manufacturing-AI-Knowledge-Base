@@ -1,12 +1,12 @@
 ---
 name: implement-spec
-description: 版本父编排会话（推荐 Codex gpt-6.2-astra ultra/xhigh，或 Antigravity）在独立工作树中按 8 阶段编排交付整份已确认 Spec：遵循本次选定的授权模式，调度 POC、Codex ultra 契约红灯、并行 Codex xhigh 编码与零 DeepSeek OCR 审查、Codex ultra 独立验收与跨模块终审、单一集成 PR、Codex CI 监控与收尾清理。
+description: 版本父编排会话（推荐 Codex gpt-6.3-astra ultra/xhigh，或 Antigravity）在独立工作树中按 8 阶段编排交付整份已确认 Spec：遵循本次选定的授权模式，调度 POC、Codex ultra 契约红灯、并行 Codex xhigh 编码与零 DeepSeek OCR 审查、Codex ultra 独立验收与跨模块终审、单一集成 PR、Codex CI 监控与收尾清理。
 disable-model-invocation: true
 ---
 
 # 交付一份 Spec（版本父编排入口）
 
-由独立工作树中的 **版本父编排会话（推荐 Codex `gpt-6.2-astra` `ultra`/`xhigh`，或按需选用 Antigravity）** 执行。开工前读取 [协作约定](../../../spec/governance/working-agreement.md)、[Orca 编排规范](../../../docs/agents/orchestration.md) 与当前版本的 Spec 及工单图，先确认启动提示词中老板选定的**授权与阶段汇报模式**（严格门禁 / 半自动 / 全流程临时授权），并执行 `<ORCA> skills get orchestration`。
+由独立工作树中的 **版本父编排会话（推荐 Codex `gpt-6.3-astra` `ultra`/`xhigh`，或按需选用 Antigravity）** 执行。开工前读取 [协作约定](../../../spec/governance/working-agreement.md)、[Orca 编排规范](../../../docs/agents/orchestration.md) 与当前版本的 Spec 及工单图，先确认启动提示词中老板选定的**授权与阶段汇报模式**（严格门禁 / 半自动 / 全流程临时授权），并执行 `<ORCA> skills get orchestration`。
 
 1. **阶段 1 确认与有界 POC**：核对老板已明确批准的 Spec 与拆票计划。若存在未证实的外部假设（CLI/OAuth/系统行为），先派单层有界 `Codex` POC 子会话（`--worktree new-child`）验证并回传证据；POC 代码绝不直接合入。未获老板批准设计前不得开工。
 2. **阶段 2 建立 Run 与任务 DAG**：在专属 Spec 集成分支（`feat/spec-<版本号>`）上用 `orca orchestration run-create --environment local` / `task-create --deps` 建立依赖图，写好含权威原件路径、已否决方案与所有权边界的 `--spec-file`。仅当无未决契约依赖且文件所有权不冲突时并行派发（每批不超过 4 路），原子级变更不强拆。

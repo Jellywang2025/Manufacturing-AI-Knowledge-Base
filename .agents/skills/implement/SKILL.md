@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # 实现一个业务切片（Codex 编码子会话）
 
-由版本父编排会话（Codex `gpt-6.2-astra` 或 Antigravity）通过 `orca orchestration` 启动的 **Codex 编码子会话**执行（常规 `gpt-6.2-sol` `xhigh`，极简文档/脚手架可下探 `high`，架构判断或疑难诊断由父会话升格为 `ultra`）。开工前读取 [协作约定](../../../spec/governance/working-agreement.md)、[Orca 编排规范](../../../docs/agents/orchestration.md)、[工单约定](../../../docs/agents/issue-tracker.md)、[测试约定](../../../tests/README.md) 和 [OCR 审查约定](../../../docs/agents/open-code-review.md)。
+由版本父编排会话（Codex `gpt-6.3-astra` 或 Antigravity）通过 `orca orchestration` 启动的 **Codex 编码子会话**执行（常规 `gpt-6.2-sol` `xhigh`，极简文档/脚手架可下探 `high`，架构判断或疑难诊断由父会话升格为 `ultra`）。开工前读取 [协作约定](../../../spec/governance/working-agreement.md)、[Orca 编排规范](../../../docs/agents/orchestration.md)、[工单约定](../../../docs/agents/issue-tracker.md)、[测试约定](../../../tests/README.md) 和 [OCR 审查约定](../../../docs/agents/open-code-review.md)。
 
 1. **核对任务单与权威上下文**：确认本票的 Spec 路径/版本/SHA、AC 编号、`In/Out of Scope`、允许修改的文件边界以及**已被否决的备选方案及原因**。直接阅读原始 Spec、术语表、相关源码与既有测试，不依赖二手中转摘要。
 2. **严守子会话边界与沟通隔离**：
