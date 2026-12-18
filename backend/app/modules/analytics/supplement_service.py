@@ -425,14 +425,14 @@ def save_supplement(
     committed_identity = None
     try:
         if files:
-            # 写入对象前验证记录与版本。结束读事务，放开映射行锁，再执行存储 I/O。
             db.rollback()
+        for entry in files:
+            # 每份附件单独核对授权与版本，然后结束事务再写对象。
             current, record_key, previous = _authorized_supplement_entry(
                 record_id, request, db, context, credentials,
             )
             _validate_revision(db, current, record_key, form, len(files), previous)
             db.rollback()
-        for entry in files:
             key = f"analytics-settlement/{uuid4().hex}"
             uploaded.append(StoredAttachment(entry.filename, key))
             storage.put(NAMESPACE, workspace, key, entry.content)

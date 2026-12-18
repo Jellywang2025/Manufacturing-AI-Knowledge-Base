@@ -1,7 +1,7 @@
 import hashlib
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from fastapi import HTTPException, Request
 from sqlalchemy import Select, or_, select, update
@@ -73,7 +73,12 @@ def eligible_owners(db: Session, workspace_id: int, user_id: int | None = None) 
 
 
 def ensure_current_access(
-    db: Session, context: PermissionContext, permission: str, *, lock_actor: bool = False,
+    db: Session,
+    context: PermissionContext,
+    permission: str,
+    *,
+    lock_actor: bool = False,
+    authorize: Callable[[], PermissionContext] | None = None,
 ) -> User:
     if lock_actor:
         actor = (
@@ -81,6 +86,8 @@ def ensure_current_access(
             if context.user_id is not None else None
         )
         require_current_web_session(context, actor)
+    if authorize is not None:
+        context = authorize()
     # 锁等待结束后再用新语句读取权限与范围，避免沿用等待之前的语句快照。
     query = (
         select(User).where(User.is_fde_admin.is_(True))
@@ -137,7 +144,12 @@ def card_details(card: RulingCard) -> CardDetails:
 
 
 def stage_card(
-    form: CardInput, request: Request, db: Session, context: PermissionContext
+    form: CardInput,
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+    *,
+    authorize: Callable[[], PermissionContext],
 ) -> CardDetails:
     workspace_id = context.selected_workspace()
     positions = sorted(form.positions, key=lambda position: position.method)
@@ -154,7 +166,7 @@ def stage_card(
     if context.credential_type != "web" or context.data_scope != DataScope.ALL:
         raise HTTPException(403, "指标口径裁决需要全公司数据权限")
     lock_workspace(db, workspace_id)
-    actor = ensure_current_access(db, context, CREATE)
+    actor = ensure_current_access(db, context, CREATE, authorize=authorize)
     existing = db.scalar(
         select(RulingCard).where(
             RulingCard.workspace_id == workspace_id,
@@ -162,6 +174,7 @@ def stage_card(
         )
     )
     if existing is not None:
+        ensure_current_access(db, context, CREATE, authorize=authorize)
         return card_details(existing)
 
     owners = eligible_owners(db, workspace_id, form.owner_user_id)
@@ -198,7 +211,7 @@ def stage_card(
         ).model_dump(mode="json")
         for position in form.positions
     ]
-    ensure_current_access(db, context, CREATE)
+    ensure_current_access(db, context, CREATE, authorize=authorize)
     # 创建者和所有者与批量撤权使用同一账号顺序，外键检查无需补锁低 ID 账号。
     db.scalars(
         select(User.id)
@@ -209,7 +222,7 @@ def stage_card(
         .order_by(User.id)
         .with_for_update(read=True)
     ).all()
-    ensure_current_access(db, context, CREATE)
+    ensure_current_access(db, context, CREATE, authorize=authorize)
     owners = eligible_owners(db, workspace_id, form.owner_user_id)
     if not owners:
         raise HTTPException(422, "请选择本企业具备确认权限的数据所有者")
@@ -234,4 +247,6 @@ def stage_card(
         card.id,
         after={"status": "PENDING"},
     )
+    with db.no_autoflush:
+        authorize()
     return card_details(card)

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, require_current_web_session
+from app.core.policy import PermissionContext, require_current_web_session, require_fde_admin
 from app.modules.analytics import supplement_service
 from app.modules.analytics.schemas import SupplementInput
 from app.modules.fde_checklist.attachment_transfer import transfer_archive_attachment
@@ -31,6 +31,7 @@ from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import User, as_utc, utc_now
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
+from app.web_authority import current_web_authority
 
 type Decision = Literal["confirm", "reject"]
 
@@ -310,6 +311,9 @@ def apply_proposal(
     form: BaseModel,
     warning_revision: str | None,
 ) -> None:
+    def authorize() -> PermissionContext:
+        return require_fde_admin(current_web_authority(request, db, context, credentials))
+
     # 正式业务入口继续掌握各自的校验、版本规则和审计。它们在同一事务提交草案终态。
     if isinstance(form, ReviewedMapping):
         activate_mapping(
@@ -321,14 +325,14 @@ def apply_proposal(
             expected_version=form.base_mapping_version_id,
         )
     elif isinstance(form, RulingProposal):
-        stage_card(form.card, request, db, context)
+        stage_card(form.card, request, db, context, authorize=authorize)
     elif isinstance(form, SettlementProposal):
         basis = SupplementInput.model_validate(
             form.model_dump(exclude={"record_id"}, exclude_unset=True)
         )
         supplement_service.stage_supplement(form.record_id, request, db, context, basis, credentials)
     elif isinstance(form, AccessProposal):
-        stage_document_acl(form.document_id, form.acl, context, db)
+        stage_document_acl(form.document_id, form.acl, context, db, authorize=authorize)
     elif isinstance(form, PublicationProposal):
         publication = PublicationInput(
             published=form.published,

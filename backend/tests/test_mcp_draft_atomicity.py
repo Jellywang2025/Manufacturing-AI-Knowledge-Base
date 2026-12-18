@@ -1,6 +1,7 @@
 """通过正式 MCP 提案和 Web 确认验证业务与草案的提交边界。"""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
 import pytest
@@ -10,13 +11,15 @@ from test_mcp_fde_contract import API, DRAFT_SCENARIOS, DRAFTS, MAPPINGS, RULING
 from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F401
 
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.models import Document
+from app.modules.knowledge.models import Document, Space
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology import mapping_service, ruling_service
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard
 from app.modules.system.models import AuditLog, User
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_analytics_overview_contract import account
+from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_mcp_enterprise_contract import Case
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import (
@@ -122,6 +125,53 @@ def test_web_acl_staged_by_a_revoked_session_rolls_back(
                 AuditLog.action == "knowledge.document.acl", AuditLog.resource_id == document_id,
             )
         ).all() == []
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 资料空间行锁",
+)
+@pytest.mark.parametrize("entry", ["web", "draft"])
+def test_acl_validates_web_session_after_waiting_for_space_lock(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    scenario_case: Case = request.getfixturevalue("case")
+    client, admin = scenario_case.client, scenario_case.admin
+    scenario = DRAFT_SCENARIOS["acl"](scenario_case)
+    original = scenario.current()
+    document_id = scenario.arguments["document_id"]
+    draft_path = None
+    if entry == "draft":
+        draft = submit_proposal(scenario_case, "acl", scenario.arguments)
+        draft_path = f"{DRAFTS}/{draft['id']}"
+        invoke, path, body = client.post, f"{draft_path}/confirm", None
+    else:
+        invoke, path, body = client.put, f"{API}/knowledge/documents/{document_id}/acl", (
+            scenario.arguments["acl"]
+        )
+    before_audit = {row["id"] for row in audit(scenario_case)}
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+    short, expire = short_upload_session(client.app, admin, monkeypatch)  # type: ignore[arg-type]
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
+        document = blocker.get(Document, document_id)
+        assert document is not None
+        assert blocker.get(Space, document.space_id, with_for_update=True) is not None
+        pending = pool.submit(invoke, path, headers=short, json=body)
+        wait_for_blocked_session(factory, backend_pid(blocker))
+        expire()
+        blocker.commit()
+        response = pending.result(timeout=10)
+
+    assert_status(response, 401)
+    assert scenario.current() == original
+    if draft_path is not None:
+        assert read(client, admin, draft_path)["status"] == "PENDING"
+    assert not any(
+        row["id"] not in before_audit
+        and row["action"] in {"knowledge.document.acl", "mcp.fde.draft.confirm"}
+        for row in audit(scenario_case)
+    )
+    assert_status(invoke(path, headers=admin, json=body), 200 if entry == "draft" else 204)
+    assert scenario.current() != original
 
 
 @pytest.mark.parametrize("operation", DRAFT_SCENARIOS)

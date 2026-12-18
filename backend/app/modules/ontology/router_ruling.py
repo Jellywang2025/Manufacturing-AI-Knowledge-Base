@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
@@ -45,6 +46,7 @@ from app.modules.system.models import (
     Department,
 )
 from app.modules.system.service import audit
+from app.web_authority import Bearer, current_web_authority
 
 ReadPermission = Annotated[PermissionContext, Depends(require_web_permission(READ))]
 Create = Annotated[PermissionContext, Depends(require_web_permission(CREATE))]
@@ -121,9 +123,11 @@ def creation_options(
 
 @router.post("", status_code=201)
 def create_card(
-    form: CardInput, request: Request, db: Database, context: Read, _create: Create
+    form: CardInput, request: Request, db: Database, context: Read, _create: Create,
+    credentials: Bearer,
 ) -> CardDetails:
-    result = stage_card(form, request, db, context)
+    authorize = partial(current_web_authority, request, db, context, credentials)
+    result = stage_card(form, request, db, context, authorize=authorize)
     db.commit()
     return result
 
@@ -148,20 +152,23 @@ def versions(card_id: ResourceId, db: Database, context: Read) -> list[VersionVi
 
 @router.post("/{card_id}/versions", status_code=201)
 def confirm_version(
-    card_id: ResourceId, form: VersionInput, db: Database, context: Read, _confirm: Confirm
+    card_id: ResourceId, form: VersionInput, request: Request, db: Database, context: Read,
+    _confirm: Confirm, credentials: Bearer,
 ) -> VersionView:
+    authorize = partial(current_web_authority, request, db, context, credentials)
     card = _card(db, context, card_id, write=True)
     if context.user_id != card.owner_user_id:
         raise HTTPException(403, "仅指定的数据所有者可以确认")
-    ensure_current_access(db, context, CONFIRM)
+    ensure_current_access(db, context, CONFIRM, authorize=authorize)
     history = _versions(card, db)
     existing = next((row for row in history if row.effective_on == form.effective_on), None)
     if existing is not None:
+        ensure_current_access(db, context, CONFIRM, authorize=authorize)
         if existing.method != form.method:
             raise HTTPException(409, "该生效日期已有其他口径，请选择不同日期")
         return VersionView.model_validate(existing)
     old = next((row for row in history if row.effective_on < form.effective_on), None)
-    actor = ensure_current_access(db, context, CONFIRM, lock_actor=True)
+    actor = ensure_current_access(db, context, CONFIRM, lock_actor=True, authorize=authorize)
     version = RulingVersion(
         card_id=card.id,
         version=max((row.version for row in history), default=0) + 1,
@@ -186,6 +193,8 @@ def confirm_version(
             "effective_date": version.effective_on.isoformat(),
         },
     )
+    with db.no_autoflush:
+        authorize()
     db.commit()
     return VersionView.model_validate(version)
 
@@ -211,11 +220,13 @@ def create_snapshot(
     db: Database,
     context: Read,
     _create: Create,
+    credentials: Bearer,
 ) -> SnapshotView:
     if (form.mode == "recalculated") != (form.method is not None):
         raise HTTPException(422, "按日期发布时使用当日口径，主动重算时请选择已确认的方法")
+    authorize = partial(current_web_authority, request, db, context, credentials)
     card = _card(db, context, card_id, write=True)
-    ensure_current_access(db, context, CREATE)
+    ensure_current_access(db, context, CREATE, authorize=authorize)
 
     def existing_result(result_key: str) -> RulingSnapshot | None:
         return db.scalar(
@@ -229,6 +240,7 @@ def create_snapshot(
     if form.mode == "published":
         original = existing_result("published")
         if original is not None:
+            ensure_current_access(db, context, CREATE, authorize=authorize)
             return SnapshotView.model_validate(original)
     history = _versions(card, db)
     version = next(
@@ -249,6 +261,7 @@ def create_snapshot(
     if form.mode == "recalculated":
         prior = existing_result(result_key)
         if prior is not None:
+            ensure_current_access(db, context, CREATE, authorize=authorize)
             return SnapshotView.model_validate(prior)
         mapping = db.scalar(
             select(MappingVersion).where(
@@ -268,7 +281,7 @@ def create_snapshot(
             item for item in card_details(card).comparison if item.method == version.method
         )
         value = comparison.value
-    ensure_current_access(db, context, CREATE, lock_actor=True)
+    ensure_current_access(db, context, CREATE, lock_actor=True, authorize=authorize)
     result = RulingSnapshot(
         card_id=card.id,
         version_id=version.id,
@@ -287,6 +300,8 @@ def create_snapshot(
             "effective_date": version.effective_on.isoformat(),
         },
     )
+    with db.no_autoflush:
+        authorize()
     db.commit()
     return SnapshotView.model_validate(result)
 

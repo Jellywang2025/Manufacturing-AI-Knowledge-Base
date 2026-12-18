@@ -32,22 +32,8 @@ FINGERPRINT = RowWitness.FINGERPRINT
 type RawColumn = str | RowWitness
 _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
 _SQLITE_COMPOUND_TERMS = 256
-_SPACE = "".join(
-    chr(value)
-    for value in (
-        *range(9, 14),
-        *range(28, 33),
-        133,
-        160,
-        5760,
-        *range(8192, 8203),
-        8232,
-        8233,
-        8239,
-        8287,
-        12288,
-    )
-)
+# 沿用 V1 DuckDB 默认 SQL TRIM 的字符集。业务字段与行指纹保留原值。
+_SPACE = "".join(chr(value) for value in (32, 160, 5760, *range(8192, 8203), 8239, 8287, 12288))
 _ESCAPE = "\ue000"
 _JSON_ESCAPE = {
     **{value: f"\\u{value:04X}" for value in range(32)},

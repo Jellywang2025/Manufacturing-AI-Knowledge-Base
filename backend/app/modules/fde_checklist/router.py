@@ -31,8 +31,9 @@ from app.modules.fde_checklist.service import (
 )
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.service import NO_STORE
-from app.modules.knowledge.web_upload_authority import Bearer, current_upload_authority
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.system.schemas import Id
+from app.web_authority import Bearer
 
 router = APIRouter(prefix="/fde", tags=["FDE 入企治理"])
 Admin = Annotated[PermissionContext, Depends(require_fde_admin)]

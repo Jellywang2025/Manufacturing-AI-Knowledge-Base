@@ -1,4 +1,5 @@
 from collections import defaultdict
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -34,6 +35,7 @@ from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import User
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
+from app.web_authority import Bearer, current_web_authority
 
 router = APIRouter(prefix="/knowledge", tags=["合同原件"], dependencies=[Depends(no_store)])
 
@@ -89,8 +91,10 @@ def get_link(
 
 @router.put("/documents/{document_id}/contract-link")
 def set_link(
-    document_id: Id, form: LinkInput, request: Request, context: MappingRead, db: Database
+    document_id: Id, form: LinkInput, request: Request, context: MappingRead, db: Database,
+    credentials: Bearer,
 ) -> dict[str, str | None]:
+    authorize = partial(current_web_authority, request, db, context, credentials)
     require_contract_access(db, context, document_permission=MANAGE)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
@@ -98,6 +102,8 @@ def set_link(
     service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
     lock_mapping(db, workspace, write=True)
     document = service.editable_document(db, context, document_id, lock=True)
+    current = authorize()
+    require_contract_access(db, current, document_permission=MANAGE)
     version = active_mapping(db, workspace)
     number = link_number(form.record_id)
     selected = None
@@ -105,18 +111,20 @@ def set_link(
         with ruling_warehouse(request, db, workspace) as warehouse:
             records = contract_records(db, warehouse, version, number)
             selected = reviewable(records).get(form.record_id)
-    if selected is None:
-        raise HTTPException(
-            422, "请重新查询本企业生效台账，并选择可核对区分的合同记录", headers=service.NO_STORE
-        )
     user = (
         db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
         if context.user_id is not None else None
     )
     require_current_web_session(context, user)
-    require_contract_access(db, context, document_permission=MANAGE)
-    service.readable_document(db, context, document_id)
+    current = authorize()
+    require_contract_access(db, current, document_permission=MANAGE)
+    service.readable_document(db, current, document_id)
+    if selected is None:
+        raise HTTPException(
+            422, "请重新查询本企业生效台账，并选择可核对区分的合同记录", headers=service.NO_STORE
+        )
     link = db.get(ContractLink, document_id)
+    authorize()
     previous = link.record_id.rpartition(".")[2] if link is not None else None
     if link is None:
         db.add(ContractLink(document_id=document_id, record_id=form.record_id))

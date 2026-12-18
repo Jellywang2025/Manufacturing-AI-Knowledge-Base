@@ -1,12 +1,13 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from threading import Event
 
 import pytest
 from httpx import Response
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -97,6 +98,38 @@ def test_business_scope_pre_filters_warehouse(
 @pytest.fixture
 def without_recognition_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.main.run_one", lambda *_: False)
+
+
+@pytest.mark.usefixtures("warehouse_database")
+def test_warehouse_filters_preserve_v1_sql_trim(isolated_env: dict[str, str]) -> None:
+    accepted = (32, 160, 5760, *range(8192, 8203), 8239, 8287, 12288)
+    preserved = (9, 10, 11, 12, 13, 28, 29, 30, 31, 133, 8232, 8233)
+    context = PermissionContext(
+        1, 11, False, (), 1, frozenset(), DataScope.CUSTOM_DEPT,
+        frozenset(), frozenset({2}), True, "web",
+    )
+    access = QueryAccess(1, "raw_trim", frozenset({"id"}), (7,))
+    with raw_at(isolated_env, 1) as raw:
+        raw.land(
+            "raw_trim", ("id", "dept", "actor", "related"), 7, "合成", datetime(2026, 12, 19),
+            [
+                (
+                    (str(code), *(f"{chr(code)}{key}{chr(code)}" for key in ("2", "11", "HT-01"))),
+                    str(code),
+                )
+                for code in (*accepted, *preserved)
+            ] + [(("0", None, None, None), "0")],
+        )
+        for current, filtered in (
+            (context, replace(access, department_column="dept")),
+            (context, replace(access, owner_column="actor")),
+            (
+                replace(context, data_scope=DataScope.ALL),
+                replace(access, relation_column="related", related_keys=("HT-01",)),
+            ),
+        ):
+            search = checked_select("SELECT id FROM ws_raw_1.raw_trim", filtered, current)
+            assert {value for (value,) in search.rows(raw)} == set(map(str, accepted))
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
@@ -234,6 +267,62 @@ def test_settlement_upload_checks_record_access_before_storage_and_rechecks_sess
             SELECT COUNT(*) FROM sys_audit_log
             WHERE workspace_id = :workspace AND action = 'analytics.settlement.supplement'
         """), {"workspace": case.editor.workspace}) == 0
+
+
+@pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
+)
+@pytest.mark.parametrize("revoke", [False, True])
+def test_settlement_rechecks_each_attachment_write(
+    case: Case, monkeypatch: pytest.MonkeyPatch, revoke: bool,  # noqa: F811
+) -> None:
+    state = case.client.app.state  # type: ignore[union-attr]
+    storage: StorageProvider = state.storage_provider
+    put = storage.put
+    uploaded: list[tuple[str, str | int, str]] = []
+    attachments = [b"%PDF-1.4\n% first\n%%EOF", b"%PDF-1.4\n% second\n%%EOF"]
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        result = put(namespace, workspace, key, data, **kwargs)
+        uploaded.append((namespace, workspace, key))
+        if revoke and len(uploaded) == 1:
+            with state.session_factory.begin() as db:
+                db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+                actor = db.get(User, case.editor.id, with_for_update=True)
+                assert actor is not None
+                actor.auth_version += 1
+        return result
+
+    route = supplement_path(record(case, "HT-77"))
+    monkeypatch.setattr(storage, "put", observe_put)
+    response = case.client.post(
+        route, headers=case.editor.auth,
+        data={"basis": json.dumps({"due_date": case.day(-1), "explanation": "核对两份附件"})},
+        files=[
+            ("attachments", (f"合成{index}.pdf", content, "application/pdf"))
+            for index, content in enumerate(attachments)
+        ],
+    )
+    checked(response, 401 if revoke else 204)
+    history = read_list(case.client, case.reader.auth, f"{route}/history")
+    with state.session_factory() as db:
+        assert len(db.scalars(
+            select(AuditLog.id).where(
+                AuditLog.workspace_id == case.editor.workspace,
+                AuditLog.action == "analytics.settlement.supplement",
+            ),
+        ).all()) == (0 if revoke else 1)
+    if revoke:
+        assert len(uploaded) == 1
+        (key,) = uploaded
+        assert history == []
+        with pytest.raises(FileNotFoundError):
+            storage.get(*key)
+    else:
+        (revision,) = history
+        assert len(revision["attachments"]) == 2
+        assert [storage.get(*key) for key in uploaded] == attachments
 
 
 @pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")

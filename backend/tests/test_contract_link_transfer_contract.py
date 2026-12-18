@@ -1,8 +1,10 @@
 """工单 #15，AC-06：从真实合同台账、资料库和实施档案验证受控原件。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import knowledge_qa_support as support
+import pytest
 from fastapi.testclient import TestClient
 from knowledge_qa_support import (
     ModelTraffic,
@@ -10,6 +12,7 @@ from knowledge_qa_support import (
     recognized,
     upload_original,
 )
+from sqlalchemy import select
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -43,6 +46,11 @@ from test_system_contract import (
     serialized,
 )
 
+from app.modules.knowledge.models import Space
+from app.modules.knowledge.qa_models import ContractLink
+from app.modules.system.models import AuditLog
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
+from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, landed_mapping
 
 CONTRACTS = f"{API}/knowledge/contracts"
@@ -260,6 +268,56 @@ def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_han
     (reopened_record,) = contract_records(client, reader.auth, "HT-01")
     assert "号码模糊.pdf" not in serialized(reopened_record)
     assert all(item["id"] != pending for item in reopened_record["documents"])
+
+
+def test_contract_confirmation_validates_web_session_after_waiting_for_space_lock(
+    qa_library: Library, model_traffic: ModelTraffic, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, token, workspace = qa_library
+    admin = headers(token, workspace)
+    activate(client, admin, landed_mapping(client, admin, merged=False))
+    department = create_department(client, admin, "合同经办部")
+    role = create_role(
+        client, admin, role_payload(
+            "ALL", permissions=[*LIBRARY_PERMISSIONS, "knowledge:manage", "ontology:mapping:read"],
+        ),
+    )
+    clerk = member(client, workspace, admin, "contract_short_session", department["id"], role["id"])
+    space = create_space(client, admin, "待确认合同", [clerk])
+    document = upload_original(
+        client, clerk.auth, space, "待确认.pdf", contract_pdf("HT-0?", CUSTOMER),
+        scope_type="USER", user_grants=[user_access(clerk)],
+    )
+    (record,) = contract_records(client, clerk.auth, "HT-01")
+    path, payload = contract_link_path(document), {"record_id": record["id"]}
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+
+    def saved() -> tuple[str | None, list[int]]:
+        with factory() as db:
+            link = db.get(ContractLink, document)
+            events = db.scalars(
+                select(AuditLog.id).where(
+                    AuditLog.workspace_id == workspace,
+                    AuditLog.resource_id == document,
+                    AuditLog.action == "knowledge.contract.confirm",
+                ),
+            )
+            return (link.record_id if link is not None else None), list(events)
+
+    short, expire = short_upload_session(client.app, clerk.auth, monkeypatch)  # type: ignore[arg-type]
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
+        assert blocker.get(Space, space, with_for_update=True) is not None
+        pending = pool.submit(client.put, path, headers=short, json=payload)
+        wait_for_blocked_session(factory, backend_pid(blocker))
+        expire()
+        blocker.commit()
+        response = pending.result(timeout=10)
+
+    assert_status(response, 401)
+    assert saved() == (None, [])
+    assert_status(client.put(path, headers=clerk.auth, json=payload), 200)
+    record_id, events = saved()
+    assert record_id == record["id"] and len(events) == 1
 
 
 def test_ac06_only_selected_fde_attachment_enters_qa_after_new_access(

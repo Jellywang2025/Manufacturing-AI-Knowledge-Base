@@ -29,9 +29,10 @@ from app.modules.knowledge.schemas import (
     UploadInput,
 )
 from app.modules.knowledge.service import NAMESPACE, NO_STORE
-from app.modules.knowledge.web_upload_authority import Bearer, current_upload_authority
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.system.models import Department, User
 from app.modules.system.schemas import Id
+from app.web_authority import Bearer, current_web_authority
 
 Read = Annotated[PermissionContext, Depends(require_web_permission(READ))]
 Upload = Annotated[PermissionContext, Depends(require_web_permission(UPLOAD))]
@@ -275,8 +276,12 @@ def acl(document_id: Id, context: Manage, db: Database) -> AccessInput:
 
 
 @router.put("/documents/{document_id}/acl", status_code=204)
-def change_acl(document_id: Id, form: AccessInput, context: Manage, db: Database) -> None:
-    stage_document_acl(document_id, form, context, db)
+def change_acl(
+    document_id: Id, form: AccessInput, request: Request, context: Manage, db: Database,
+    credentials: Bearer,
+) -> None:
+    authorize = partial(current_web_authority, request, db, context, credentials)
+    stage_document_acl(document_id, form, context, db, authorize=authorize)
     db.commit()
 
 

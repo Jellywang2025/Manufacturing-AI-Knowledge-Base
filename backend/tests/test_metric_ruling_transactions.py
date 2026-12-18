@@ -12,10 +12,11 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.modules.ontology import router_ruling
-from app.modules.ontology.ruling_models import RulingSnapshot, RulingVersion
+from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
 from app.modules.ontology.ruling_service import CONFIRM, CREATE
-from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User
+from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User, Workspace
 from tests.raw_warehouse_support import backend_pid, isolated_raw_database, wait_for_blocked_session
+from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
     DISPATCH_FIELDS,
@@ -150,6 +151,58 @@ def test_ruling_rechecks_role_after_waiting_for_actor_lock(
         actor = db.get(User, user_id)
         assert actor is not None and actor.auth_version == auth_version
         assert history(db) == before
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RULING_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 业务行锁",
+)
+@pytest.mark.parametrize("case", ["configured"], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "confirm", "published", "recalculated"])
+def test_ruling_validates_web_session_after_waiting_for_business_lock(
+    case: RulingCase, operation: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, payload = RULINGS, case.card_input
+    model, lock_id = Workspace, case.workspace_id
+    if operation != "create":
+        card = create_card(case)
+        model, lock_id = RulingCard, int(card.rsplit("/", 1)[-1])
+        if operation == "confirm":
+            target, payload = f"{card}/versions", {"method": SHIP, "effective_on": FIRST_DAY}
+        else:
+            confirm(case, card, SHIP, FIRST_DAY)
+            target, payload = f"{card}/snapshots", {"business_date": BEFORE_SWITCH, "mode": operation}
+            if operation == "recalculated":
+                payload["method"] = SHIP
+    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
+
+    def saved() -> tuple[list[int], ...]:
+        with factory() as db:
+            return tuple(
+                list(db.scalars(statement)) for statement in (
+                    select(RulingCard.id).order_by(RulingCard.id),
+                    select(RulingVersion.id).order_by(RulingVersion.id),
+                    select(RulingSnapshot.id).order_by(RulingSnapshot.id),
+                    select(AuditLog.id).where(
+                        AuditLog.workspace_id == case.workspace_id,
+                        AuditLog.action == f"ontology.ruling.{operation}",
+                    ).order_by(AuditLog.id),
+                )
+            )
+
+    before = saved()
+    short, expire = short_upload_session(case.client.app, case.owner, monkeypatch)  # type: ignore[arg-type]
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as blocker:
+        assert blocker.get(model, lock_id, with_for_update=True) is not None
+        pending = pool.submit(case.client.post, target, headers=short, json=payload)
+        wait_for_blocked_session(factory, backend_pid(blocker))
+        expire()
+        blocker.commit()
+        response = pending.result(timeout=10)
+
+    assert_status(response, 401)
+    assert saved() == before
+    assert_status(case.client.post(target, headers=case.owner, json=payload), 201)
+    assert saved() != before
 
 
 def test_card_and_published_result_retries_preserve_the_original(
