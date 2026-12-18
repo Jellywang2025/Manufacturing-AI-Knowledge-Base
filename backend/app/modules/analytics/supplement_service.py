@@ -185,6 +185,53 @@ def _download_entry(
     raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
 
 
+def _refresh_web_actor(db: Session, context: PermissionContext, *, lock: bool) -> None:
+    actor = (
+        db.get(
+            User,
+            context.user_id,
+            populate_existing=True,
+            with_for_update={"read": True} if lock else None,
+        )
+        if context.user_id is not None else None
+    )
+    require_current_web_session(context, actor)
+
+
+def _download_context(
+    request: Request,
+    db: Session,
+    workspace: int,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> PermissionContext:
+    current = get_permission_context(request, db, credentials)
+    if current.credential_type != "web" or not current.allows(READ):
+        raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
+    if current.selected_workspace() != workspace:
+        raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
+    return current
+
+
+def _authorized_download_entry(
+    record_id: str,
+    attachment_id: int,
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> StoredAttachment:
+    workspace = context.selected_workspace()
+    lock_mapping(db, workspace)
+    _refresh_web_actor(db, context, lock=False)
+    current = _download_context(request, db, workspace, credentials)
+    attachment = _download_entry(record_id, attachment_id, request, db, current)
+    _refresh_web_actor(db, current, lock=True)
+    final = _download_context(request, db, workspace, credentials)
+    if final != current:
+        attachment = _download_entry(record_id, attachment_id, request, db, final)
+    return attachment
+
+
 def read_supplement_attachment(
     record_id: str,
     attachment_id: int,
@@ -194,20 +241,15 @@ def read_supplement_attachment(
     credentials: HTTPAuthorizationCredentials | None,
 ) -> tuple[str, bytes]:
     workspace = context.selected_workspace()
-    attachment = _download_entry(record_id, attachment_id, request, db, context)
+    attachment = _authorized_download_entry(record_id, attachment_id, request, db, context, credentials)
     db.rollback()
     storage: StorageProvider = request.app.state.storage_provider
     try:
         content = storage.get(NAMESPACE, workspace, attachment.object_key)
     except STORAGE_ERRORS:
         raise HTTPException(503, "暂时无法读取附件，请稍后重试", headers=NO_STORE) from None
-    current = get_permission_context(request, db, credentials)
-    if current.credential_type != "web" or not current.allows(READ):
-        raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
-    if (
-        current.selected_workspace() != workspace
-        or _download_entry(record_id, attachment_id, request, db, current) != attachment
-    ):
+    final = _authorized_download_entry(record_id, attachment_id, request, db, context, credentials)
+    if final != attachment:
         raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
     db.rollback()
     return attachment.filename, content
@@ -222,19 +264,31 @@ def stage_supplement(
     credentials: HTTPAuthorizationCredentials | None,
     files: Sequence[StoredAttachment] = (),
 ) -> SettlementRevision:
+    final, record_key, previous = _authorized_supplement_entry(
+        record_id, request, db, context, credentials, write=True,
+    )
+    return stage_revision(db, final, record_key, form, files, previous)
+
+
+def _authorized_supplement_entry(
+    record_id: str,
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+    *,
+    write: bool = False,
+) -> tuple[PermissionContext, str, SettlementRevision | None]:
     workspace = context.selected_workspace()
-    lock_mapping(db, workspace, write=True)
+    lock_mapping(db, workspace, write=write)
+    _refresh_web_actor(db, context, lock=False)
     current = _supplement_context(request, db, workspace, credentials)
     record_key, previous = _supplement_entry(record_id, request, db, current)
-    actor = (
-        db.get(User, current.user_id, populate_existing=True, with_for_update={"read": True})
-        if current.user_id is not None else None
-    )
-    require_current_web_session(current, actor)
+    _refresh_web_actor(db, current, lock=True)
     final = _supplement_context(request, db, workspace, credentials)
     if final != current:
         record_key, previous = _supplement_entry(record_id, request, db, final)
-    return stage_revision(db, final, record_key, form, files, previous)
+    return final, record_key, previous
 
 
 def _supplement_context(
@@ -373,8 +427,9 @@ def save_supplement(
         if files:
             # 写入对象前验证记录与版本。结束读事务，放开映射行锁，再执行存储 I/O。
             db.rollback()
-            current = _supplement_context(request, db, workspace, credentials)
-            record_key, previous = _supplement_entry(record_id, request, db, current)
+            current, record_key, previous = _authorized_supplement_entry(
+                record_id, request, db, context, credentials,
+            )
             _validate_revision(db, current, record_key, form, len(files), previous)
             db.rollback()
         for entry in files:

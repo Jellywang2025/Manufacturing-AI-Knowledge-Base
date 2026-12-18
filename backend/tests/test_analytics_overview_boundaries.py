@@ -1,6 +1,8 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import Event
 
 import pytest
 from httpx import Response
@@ -13,8 +15,9 @@ from app.infra.minio_client import StorageProvider
 from app.modules.analytics import supplement_service
 from app.modules.analytics.schemas import SUPPLEMENT
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.system.models import AuditLog, DataScope, User
-from tests.raw_warehouse_support import raw_at, rows_at
+from tests.raw_warehouse_support import backend_pid, raw_at, rows_at, wait_for_blocked_session
 from tests.test_analytics_overview_contract import (
     LETTER,
     OVERVIEW,
@@ -231,6 +234,101 @@ def test_settlement_upload_checks_record_access_before_storage_and_rechecks_sess
             SELECT COUNT(*) FROM sys_audit_log
             WHERE workspace_id = :workspace AND action = 'analytics.settlement.supplement'
         """), {"workspace": case.editor.workspace}) == 0
+
+
+@pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 映射锁与独立撤权事务",
+)
+@pytest.mark.parametrize("operation", ["download", "upload"])
+@pytest.mark.parametrize("point", ["mapping_lock", "after_lookup"])
+def test_settlement_attachment_rechecks_authority_at_the_end_of_the_read(
+    case: Case, monkeypatch: pytest.MonkeyPatch, operation: str, point: str,  # noqa: F811
+) -> None:
+    state = case.client.app.state  # type: ignore[union-attr]
+    storage: StorageProvider = state.storage_provider
+    session_factory = state.session_factory
+    target = supplement_path(record(case, "HT-77"))
+    content = b"%PDF-1.4\n%%EOF"
+
+    def upload() -> Response:
+        return case.client.post(
+            target, headers=case.editor.auth,
+            data={"basis": json.dumps({"due_date": case.day(-1), "explanation": "合成凭证"})},
+            files=[("attachments", ("合成结算.pdf", content, "application/pdf"))],
+        )
+
+    attachment_path = None
+    if operation == "download":
+        checked(upload(), 204)
+        (revision,) = read_list(case.client, case.editor.auth, f"{target}/history")
+        (attachment,) = revision["attachments"]
+        attachment_path = f"{target}/attachments/{attachment['id']}"
+
+    def send() -> Response:
+        if attachment_path is not None:
+            return case.client.get(attachment_path, headers=case.editor.auth)
+        return upload()
+
+    def revoke() -> None:
+        with session_factory.begin() as db:
+            db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+            actor = db.get(User, case.editor.id, with_for_update=True)
+            assert actor is not None
+            actor.auth_version += 1
+        revoked.set()
+
+    get, put = storage.get, storage.put
+    downloaded = Event()
+    resume = Event()
+    revoked = Event()
+    writes: list[str] = []
+
+    def observe_get(namespace: str, workspace: str | int, key: str) -> bytes:
+        content = get(namespace, workspace, key)
+        downloaded.set()
+        if point == "mapping_lock":
+            assert resume.wait(10)
+        return content
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        writes.append(key)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "get", observe_get)
+    monkeypatch.setattr(storage, "put", observe_put)
+    if point == "mapping_lock":
+        with ThreadPoolExecutor(max_workers=1) as pool, session_factory() as blocker:
+            response = pool.submit(send) if operation == "download" else None
+            if response is not None:
+                assert downloaded.wait(10)
+            blocker_id = backend_pid(blocker)
+            lock_mapping(blocker, int(case.editor.workspace), write=True)
+            if response is None:
+                response = pool.submit(send)
+            resume.set()
+            wait_for_blocked_session(session_factory, blocker_id)
+            revoke()
+            blocker.rollback()
+            result = response.result(timeout=10)
+    else:
+        lookup = supplement_service.visible_record
+
+        def revoke_after_lookup(*args, **kwargs):
+            visible = lookup(*args, **kwargs)
+            if not revoked.is_set() and (operation == "upload" or downloaded.is_set()):
+                revoke()
+            return visible
+
+        monkeypatch.setattr(supplement_service, "visible_record", revoke_after_lookup)
+        result = send()
+
+    checked(result, 401)
+    assert revoked.is_set()
+    assert result.content != content
+    assert writes == []
+    history = read_list(case.client, case.reader.auth, f"{target}/history")
+    assert len(history) == (1 if operation == "download" else 0)
 
 
 def test_settings_history_and_attachment_use_current_record_scope(case: Case) -> None:  # noqa: F811
