@@ -15,7 +15,7 @@ FILENAME = "database-properties.enc"
 PROPERTIES = """
     SELECT pg_get_userbyid(datdba) AS owner, pg_encoding_to_char(encoding) AS encoding,
            datcollate AS collation, datctype AS ctype, datlocprovider AS provider,
-           daticulocale AS icu,
+           daticulocale AS icu, datconnlimit AS connection_limit,
            has_database_privilege(current_user, oid, 'CONNECT') AS app_connect,
            has_database_privilege(current_user, oid, 'CREATE') AS app_create
     FROM pg_database WHERE datname = current_database()
@@ -72,10 +72,10 @@ def commands(settings: Settings, archive: Path, stage: str, *, create: bool) -> 
         provider = {"c": sql.SQL("libc"), "i": sql.SQL("icu")}[properties["provider"]]
         create_database = sql.SQL(
             "CREATE DATABASE {} WITH TEMPLATE template0 ENCODING {} "
-            "LC_COLLATE {} LC_CTYPE {} LOCALE_PROVIDER {}"
+            "LC_COLLATE {} LC_CTYPE {} LOCALE_PROVIDER {} CONNECTION LIMIT {}"
         ).format(
             database, sql.Literal(properties["encoding"]), sql.Literal(properties["collation"]),
-            sql.Literal(properties["ctype"]), provider,
+            sql.Literal(properties["ctype"]), provider, sql.Literal(properties["connection_limit"]),
         )
         if properties["provider"] == "i":
             create_database += sql.SQL(" ICU_LOCALE {}").format(sql.Literal(properties["icu"]))
@@ -113,4 +113,4 @@ def check_access(settings: Settings, archive: Path, stage: str, conninfo: str) -
     with psycopg.connect(conninfo, dbname=checked_stage(stage)) as db:
         actual = inspect_database(db)
     if actual != expected:
-        raise ValueError("恢复库的所有权、编码或应用访问权限与归档不符")
+        raise ValueError("恢复库的数据库属性或应用访问权限与归档不符")

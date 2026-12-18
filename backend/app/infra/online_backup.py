@@ -10,8 +10,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 import psycopg
@@ -34,6 +34,10 @@ COVERAGE = {
     "files": "app-data.tar", "objects": "objects",
 }
 FORMAT = 3
+UNSUPPORTED_OBJECT_HEADERS = {
+    "cache-control", "content-disposition", "content-encoding", "content-language", "expires",
+    "x-amz-website-redirect-location",
+}
 
 
 def queue_backup(queue: Queue, interval_seconds: int) -> None:
@@ -126,6 +130,16 @@ def object_filename(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
 
 
+def object_properties(headers: Mapping[str, str]) -> tuple[str, dict[str, str]]:
+    normalized = {key.lower(): value for key, value in headers.items()}
+    if UNSUPPORTED_OBJECT_HEADERS.intersection(normalized) or any(
+        name.startswith(("x-amz-object-lock-", "x-amz-server-side-encryption")) for name in normalized
+    ) or normalized.get("x-amz-storage-class", "STANDARD") != "STANDARD":
+        raise ValueError("配置桶含有在线归档范围之外的对象属性")
+    metadata = {key: value for key, value in normalized.items() if key.startswith("x-amz-meta-")}
+    return normalized.get("content-type", "application/octet-stream"), metadata
+
+
 def current_objects(client: Minio, bucket: str) -> dict[str, Object]:
     buckets = {item.name for item in client.list_buckets()}
     if not buckets.issubset({bucket}):
@@ -164,13 +178,19 @@ def current_objects(client: Minio, bucket: str) -> dict[str, Object]:
             raise ValueError("配置桶包含应用范围之外的对象键")
         if client.get_object_tags(bucket, name):
             raise ValueError("配置桶含有在线归档范围之外的对象标签")
-        objects[name] = item
+        details = client.stat_object(bucket, name)
+        if (details.size, details.etag) != (item.size, item.etag):
+            raise ValueError("对象在覆盖范围检查期间发生变化")
+        object_properties(details.metadata or {})
+        objects[name] = details
     return objects
 
 
 def inventory_digest(objects: dict[str, Object]) -> str:
-    content = sorted((name, item.size, item.etag) for name, item in objects.items())
-    return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
+    content = sorted(
+        (name, item.size, item.etag, object_properties(item.metadata or {})) for name, item in objects.items()
+    )
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def copy_objects(settings: Settings, target: Path, expected: set[str]) -> None:
@@ -183,25 +203,38 @@ def copy_objects(settings: Settings, target: Path, expected: set[str]) -> None:
         for name, item in objects.items():
             response = client.get_object(bucket, name, request_headers={"If-Match": f'"{item.etag}"'})
             try:
+                content_type, metadata = object_properties(response.headers)
+                if (content_type, metadata) != object_properties(item.metadata or {}):
+                    raise ValueError("对象属性在归档期间变化")
                 with (target / object_filename(name)).open("wb") as output:
                     shutil.copyfileobj(response, output, length=1024 * 1024)
                     if item.size != output.tell():
                         raise ValueError("归档对象大小已变化")
-                content_type = response.headers.get("Content-Type", "application/octet-stream")
-                metadata = {
-                    header: value for header, value in response.headers.items()
-                    if header.lower().startswith("x-amz-meta-")
-                }
                 index.append({"key": name, "content_type": content_type, "metadata": metadata})
             finally:
                 response.close()
                 response.release_conn()
         checked = current_objects(client, bucket)
-        if any(name not in checked or checked[name].etag != item.etag for name, item in objects.items()):
+        common = {name: checked[name] for name in objects.keys() & checked.keys()}
+        if inventory_digest(objects) != inventory_digest(common):
             raise ValueError("对象范围在归档期间变化")
         if expected.difference(row["key"] for row in index):
             raise ValueError("数据库快照引用的对象未完整归档")
     (target / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+
+
+def local_root(settings: Settings) -> str:
+    return settings.storage_local_root.resolve().relative_to(Path("/data").resolve()).as_posix()
+
+
+def check_local_references(archive: Path, root: str, expected: set[str]) -> None:
+    required = {(PurePosixPath(root) / name).as_posix() for name in expected}
+    with tarfile.open(archive, "r:") as tar:
+        for entry in tar:
+            if entry.isfile():
+                required.discard(entry.name)
+    if required:
+        raise ValueError("数据库快照引用的本地文件未完整归档")
 
 
 def copy_files(settings: Settings, archive: Path, expected: set[str]) -> None:
@@ -217,11 +250,7 @@ def copy_files(settings: Settings, archive: Path, expected: set[str]) -> None:
         for child in sorted(data.iterdir()):
             tar.add(child, arcname=child.name, filter=checked)
     if settings.storage_backend == "local":
-        root = settings.storage_local_root.resolve().relative_to(data.resolve())
-        with tarfile.open(archive, "r:") as tar:
-            actual = {entry.name for entry in tar if entry.isfile()}
-        if {(root / name).as_posix() for name in expected} - actual:
-            raise ValueError("数据库快照引用的本地文件未完整归档")
+        check_local_references(archive, local_root(settings), expected)
 
 
 def checksums(root: Path) -> bytes:
@@ -271,6 +300,7 @@ def create(
             "format": FORMAT, "mode": "compose", "coverage": COVERAGE, "metadata_kind": "pg_dump",
             "storage_backend": settings.storage_backend,
             "bucket": settings.minio_bucket if settings.storage_backend == "minio" else None,
+            "local_root": local_root(settings) if settings.storage_backend == "local" else None,
             "references": sorted(expected),
         }), encoding="utf-8")
         (archive / "SHA256SUMS").write_bytes(checksums(archive))
@@ -291,6 +321,10 @@ def check_object_archive(settings: Settings, archive: Path) -> dict[str, dict]:
     if settings.storage_backend == "local":
         if manifest["bucket"] is not None or index:
             raise ValueError("本机文件归档包含意外的对象桶配置")
+        root = local_root(settings)
+        if manifest.get("local_root") != root:
+            raise ValueError("归档文件根目录与恢复目标不一致")
+        check_local_references(archive / COVERAGE["files"], root, set(manifest["references"]))
         return {}
     if manifest["bucket"] != settings.minio_bucket:
         raise ValueError("归档对象桶与恢复目标不一致")
@@ -331,7 +365,12 @@ def restore_objects(settings: Settings, archive: Path, expected: str) -> None:
         client.fput_object(bucket, name, str(path), content_type=row["content_type"], metadata=row["metadata"])
     for name in sorted(current.keys() - objects.keys()):
         client.remove_object(bucket, name)
-    if current_objects(client, bucket).keys() != objects.keys():
+    restored = current_objects(client, bucket)
+    if restored.keys() != objects.keys() or any(
+        object_properties(restored[name].metadata or {}) != (row["content_type"], row["metadata"])
+        or restored[name].size != (archive / COVERAGE["objects"] / object_filename(name)).stat().st_size
+        for name, row in objects.items()
+    ):
         raise ValueError("对象回灌结果与归档不符")
 
 

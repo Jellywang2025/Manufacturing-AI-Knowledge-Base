@@ -504,7 +504,9 @@ class ComposeState:
                 print(f"警告：恢复已提交，旧数据库待清理：{previous}：{error}", file=sys.stderr)
 
     def worker_tool(self, action, archive, *values):
-        return run([*self.compose, "run", "--rm", "--no-deps", "--pull", "never",
+        # 主机归档保持私有权限。一次性工具以调用者的数字身份读取只读挂载。
+        identity = ["--user", f"{os.geteuid()}:{os.getegid()}"] if os.name == "posix" else []
+        return run([*self.compose, "run", "--rm", "--no-deps", "--pull", "never", *identity,
                     "--volume", f"{archive}:/archive:ro", "--entrypoint", "python", "worker",
                     "-m", "app.infra.online_backup", action, "/archive", *values],
                    stdout=subprocess.PIPE, text=True, encoding="utf-8")
