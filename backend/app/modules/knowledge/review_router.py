@@ -1,4 +1,6 @@
 from asyncio import to_thread
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
@@ -149,18 +151,21 @@ def visual_hints(
 ) -> list[dict[str, Any]]:
     offline = isinstance(provider, OfflineOcr)
     factory: sessionmaker[Session] = request.app.state.session_factory
+
+    @contextmanager
+    def authorize() -> Iterator[None]:
+        with factory() as db:
+            require_current_visual_source(db, request, credentials, form, offline, source)
+        yield
+
     # 在线程真正运行时复查，避免发送任务在队列中等待时沿用旧授权。
-    with factory() as db:
-        require_current_visual_source(db, request, credentials, form, offline, source)
+    with authorize():
+        pass
     if not offline:
         return provider.recognize_page(prepared, form.page_no, engine="LOCAL_VISION")
     gateway: ModelGateway = request.app.state.model_gateway
     try:
-        return (
-            gateway.local_visual_hints(prepared)
-            if source.config is None
-            else gateway.local_visual_hints(prepared, source.config)
-        )
+        return gateway.local_visual_hints(prepared, source.config, authorize=authorize)
     except ValueError as error:
         raise HTTPException(503, str(error), headers=service.NO_STORE) from None
 

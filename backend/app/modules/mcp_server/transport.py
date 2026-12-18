@@ -349,12 +349,16 @@ class EnterpriseRequest:
         return serialized, tools.analysis_records(tools.analysis_documents(result)), result.guidance_config
 
     def preflight_analysis_model(
-        self, scope: ApprovedScope, permission: str, call: ToolCallAudit
+        self, scope: ApprovedScope, permission: str, call: ToolCallAudit, config: ModelConfig,
     ) -> None:
-        with self.request.app.state.session_factory() as db:
-            call.require_running()
-            if self.context(db, permission) != scope.context:
-                raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
+        runtime = self.request.app.state
+        call.require_running()
+        with runtime.session_factory() as db, self.confirmed_source(db, permission, scope) as facts:
+            self.require_active_tool(db, call)
+            if effective_model(
+                db, facts.context.selected_workspace(), runtime.credential_cipher, runtime.model_gateway
+            )[0] != config:
+                raise HTTPException(409, "模型配置已变化，请重新运行分析")
 
     @contextmanager
     def authorize_analysis_body(

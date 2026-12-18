@@ -8,11 +8,11 @@ from pydantic import Field
 from app.core.policy import PermissionContext, require_web_permission
 from app.infra.db import Database
 from app.modules.analytics import report_service
+from app.modules.analytics.playbook_evidence import Scene
 from app.modules.analytics.playbook_service import (
     PLAYBOOK_READ,
     RECEIVABLES_DOMAIN,
     AnalysisResult,
-    Scene,
     analyze_otc,
 )
 from app.modules.analytics.report_service import (

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -333,12 +333,25 @@ def test_failed_delivery_audit_withholds_response_and_records_denial(
 
 
 @pytest.fixture
-def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Event, Event, Event]]:
+def received_model_headers() -> Event:
+    return Event()
+
+
+@pytest.fixture
+def waiting_model(
+    case: Case, monkeypatch: pytest.MonkeyPatch, received_model_headers: Event,
+) -> Iterator[tuple[Event, Event, Event]]:
     received, respond, unavailable = Event(), Event(), Event()
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            received_model_headers.set()
+            return True
 
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -372,6 +385,47 @@ def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple
             respond.set()
             model.shutdown()
             thread.join()
+
+
+def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
+    case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+    stream = httpx.Client.stream
+    unpublished = Event()
+
+    @contextmanager
+    def intercept(transport, method, url, **kwargs):
+        if str(url).endswith("/chat/completions"):
+            extensions = kwargs["extensions"]
+            check = extensions["trace"]
+
+            def trace(event, info):
+                if event == "connection.connect_tcp.complete" and not unpublished.is_set():
+                    assert_status(case.client.put(
+                        PUBLICATION, headers=case.admin, json={"published": False},
+                    ), 204)
+                    unpublished.set()
+                check(event, info)
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+        with stream(transport, method, url, **kwargs) as response:
+            yield response
+
+    monkeypatch.setattr(httpx.Client, "stream", intercept)
+
+    async def verify(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            await assert_tool_denied(session, contract.ANALYZE, {
+                "scene": "receivables", "business_date": case.day(0),
+            })
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    assert unpublished.is_set()
+    assert not received_model_headers.is_set() and not waiting_model[0].is_set()
 
 
 @pytest.mark.parametrize("transport", ["http-sse", "stdio"])

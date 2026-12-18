@@ -2,6 +2,7 @@ import csv
 import io
 import json
 from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -18,6 +19,7 @@ from app.core.policy import (
     PermissionContext,
     WebContext,
     active_user,
+    active_user_condition,
     bearer,
     descendants,
     get_permission_context,
@@ -39,6 +41,7 @@ from app.modules.system.models import (
     McpToken,
     Permission,
     Role,
+    RolePermission,
     User,
     UserRole,
     Workspace,
@@ -709,10 +712,30 @@ def audit_query(
         query = select(AuditLog).where(AuditLog.workspace_id.is_(None))
     else:
         query = select(AuditLog).where(AuditLog.workspace_id == context.selected_workspace())
+    current = select(User.id).where(
+        User.id == context.user_id,
+        User.auth_version == context.web_auth_version,
+        User.is_fde_admin.is_(context.is_fde_admin),
+        active_user_condition(),
+    )
     if category == "enterprise_mcp_calls":
         registry: AuditActionRegistry = request.app.state.audit_actions
         query = query.where(AuditLog.action.in_(registry.enterprise_mcp_calls))
     if not context.is_fde_admin:
+        granted = (
+            select(UserRole.user_id)
+            .join(Role, Role.id == UserRole.role_id)
+            .join(RolePermission, RolePermission.role_id == Role.id)
+            .where(
+                UserRole.user_id == User.id,
+                Role.workspace_id == context.workspace_id,
+                Role.is_active,
+                Role.deleted_at.is_(None),
+                RolePermission.permission_code == "system:audit:read",
+            )
+            .exists()
+        )
+        current = current.where(User.workspace_id == context.workspace_id, granted)
         query = query.where(
             ~AuditLog.action.startswith("mcp.fde."),
             ~AuditLog.action.startswith("fde."),
@@ -726,7 +749,8 @@ def audit_query(
         query = query.where(AuditLog.user_id == user_id)
     if action is not None:
         query = query.where(AuditLog.action == action)
-    return query
+    # 流开始读取数据时由数据库在同一快照验证权限，避免沿用入口取得的旧权限。
+    return query.where(current.exists())
 
 
 AuditQuery = Annotated[Select[tuple[AuditLog]], Depends(audit_query)]
@@ -888,7 +912,6 @@ def model_test_config(
 
 
 def record_model_test(db: Database, context: PermissionContext, success: bool) -> None:
-    require_fresh_web_authority(db, context)
     service.audit(
         db,
         context.user_id,
@@ -909,13 +932,26 @@ def test_model_connection(
     with factory() as db:
         context, config = model_test_config(request, db, credentials, kind, form)
     gateway: ModelGateway = request.app.state.model_gateway
+
+    @contextmanager
+    def authorize() -> Iterator[None]:
+        with factory() as db:
+            _, current = model_test_config(request, db, credentials, kind, form)
+            if current != config:
+                raise HTTPException(409, "模型配置已变化，请重新测试")
+        yield
+
+    candidate = config
     if kind == "vision" and config.base_url:
         try:
             validate_visual_url(config.base_url)
         except ValueError:
-            config = ModelConfig(base_url="", model_name="")
-    success = gateway.test_connection(config)
+            candidate = ModelConfig(base_url="", model_name="")
+    success = gateway.test_connection(candidate, authorize=authorize)
     with factory() as db:
+        _, current = model_test_config(request, db, credentials, kind, form)
+        if current != config:
+            raise HTTPException(409, "模型配置已变化，请重新测试")
         record_model_test(db, context, success)
     return ConnectionView(success=success)
 

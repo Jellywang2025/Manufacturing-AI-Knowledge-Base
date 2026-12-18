@@ -9,6 +9,7 @@ from threading import Event
 from time import monotonic, sleep
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import event, text
@@ -62,6 +63,48 @@ def issue(client: TestClient, auth: dict[str, str], user_id: ObjectId) -> dict[s
     issued = client.post(MCP_TOKENS, headers=auth, json=mcp_token_payload(user_id))
     assert_status(issued, 201)
     return headers(issued.json()["plain_token"])
+
+
+def test_ac01_csv_uses_live_audit_permission_at_first_data_query(
+    open_client: OpenClient, isolated_env: dict[str, str],
+) -> None:
+    if make_url(isolated_env["DATABASE_URL"]).get_backend_name() != "postgresql":
+        pytest.skip("使用独立 PostgreSQL 请求验证流式导出期间权限收回")
+    with open_client() as client:
+        admin, _ = setup(client, isolated_env)
+        dept = create_department(client, admin, "审计部门")["id"]
+        role = create_role(client, admin, role_payload("ALL", permissions=["system:audit:read"]))["id"]
+        reader = account(client, admin, "audit_export_reader", dept, [role])
+        path = f"{AUDIT_LOGS}/export"
+        first = client.get(path, headers=reader.auth)
+        assert_status(first, 200)
+        assert list(csv.DictReader(io.StringIO(first.text.lstrip("\ufeff"))))
+
+        app = client.app
+        assert isinstance(app, FastAPI)
+        engine: Engine = app.state.session_factory.kw["bind"]
+        reading, continue_read = Event(), Event()
+
+        def pause_query(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+            if "FROM sys_audit_log" in statement and "ORDER BY" in statement:
+                reading.set()
+                assert continue_read.wait(8)
+
+        event.listen(engine, "before_cursor_execute", pause_query)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                exported = workers.submit(client.get, path, headers=reader.auth)
+                try:
+                    assert reading.wait(6)
+                    assert_status(client.post(f"{ROLES}/{role}/disable", headers=admin), 204)
+                finally:
+                    continue_read.set()
+                result = exported.result(timeout=6)
+        finally:
+            event.remove(engine, "before_cursor_execute", pause_query)
+        assert_status(result, 200)
+        assert list(csv.DictReader(io.StringIO(result.text.lstrip("\ufeff")))) == []
+        assert_status(client.get(path, headers=reader.auth), 401)
 
 
 def test_ac01_configured_login_window_outlives_the_idle_backoff_expiry(

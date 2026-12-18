@@ -3,10 +3,12 @@
 import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
 from threading import Event, Thread
 
+import httpx
 import pytest
 from knowledge_qa_support import ask, recognized, upload_original
 from sqlalchemy.engine import make_url
@@ -37,12 +39,27 @@ from tests.test_system_contract import (
 
 
 @pytest.fixture
-def loopback_model() -> Iterator[tuple[str, list[tuple[str, str, str]]]]:
+def loopback_headers() -> tuple[Event, list[str]]:
+    return Event(), []
+
+
+@pytest.fixture
+def loopback_model(loopback_headers: tuple[Event, list[str]]) -> Iterator[
+    tuple[str, list[tuple[str, str, str]]]
+]:
     calls: list[tuple[str, str, str]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            seen, paths = loopback_headers
+            paths.append(self.path)
+            seen.set()
+            return True
 
         def reply(self, status: int, payload: dict) -> None:
             data = json.dumps(payload).encode()
@@ -57,7 +74,11 @@ def loopback_model() -> Iterator[tuple[str, list[tuple[str, str, str]]]]:
             self.reply(200 if not self.path.startswith("/unavailable/") else 503, {"data": []})
 
         def do_POST(self) -> None:
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            length = int(self.headers["Content-Length"])
+            content = self.rfile.read(length)
+            if len(content) != length:
+                return
+            payload = json.loads(content)
             model = payload["model"]
             calls.append((self.path, model, self.headers.get("Authorization", "")))
             if self.path.endswith("/embeddings"):
@@ -302,3 +323,71 @@ def test_ac01_visual_change_before_the_sending_thread_prevents_outbound_request(
                 proceed.set()
             assert_status(result.result(timeout=6), 409 if change == "config" else 401)
         assert not any("/vision/" in path for path, _, _ in traffic)
+
+
+@pytest.mark.parametrize("stage", ["vision-headers", "vision-body", "probe-headers"])
+def test_ac01_model_rotation_at_wire_boundary_rejects_stale_headers_or_image(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    loopback_model: tuple[str, list[tuple[str, str, str]]],
+    loopback_headers: tuple[Event, list[str]],
+    stage: str,
+) -> None:
+    base, traffic = loopback_model
+    seen, paths = loopback_headers
+    monkeypatch.setenv("LLM_MOCK_MODE", "false")
+    with open_client() as client:
+        login = admin_token(client, isolated_env)
+        workspace = create_workspace(client, login, "outbound-boundary", "外发校验")["id"]
+        admin = headers(login, workspace)
+        probe = stage == "probe-headers"
+        kind = "chat" if probe else "vision"
+
+        def save(name: str) -> None:
+            assert_status(client.put(MODEL_SETTINGS, headers=admin, params={"kind": kind}, json={
+                "base_url": f"{base}/{name}/{kind}/v1", "model_name": name,
+                "api_key": token_urlsafe(18),
+            }), 204)
+
+        save("old")
+        if probe:
+            path = f"{MODEL_SETTINGS}/test"
+            payload = None
+        else:
+            actor = Member(client.get(f"{API}/auth/me", headers=admin).json()["user_id"], "治理人员", admin)
+            space = create_space(client, admin, "外发资料", [])
+            doc = upload_original(client, admin, space, "合成附件.pdf", ORIGINAL,
+                                  scope_type="USER", user_grants=[user_access(actor)])
+            path = document_url(doc, "recognition/visual-review")
+            payload = {"page_no": 1, "engine": "LOCAL"}
+        stream = httpx.Client.stream
+        changed = Event()
+        boundary = (
+            "http11.send_request_headers.complete" if stage == "vision-body"
+            else "connection.connect_tcp.complete"
+        )
+
+        @contextmanager
+        def intercept(transport, method, url, **kwargs):
+            assert str(url).startswith(f"{base}/old/")
+            extensions = kwargs.get("extensions", {})
+            check = extensions.get("trace")
+
+            def trace(event, info):
+                if event == boundary and not changed.is_set():
+                    if stage == "vision-body":
+                        assert seen.wait(4)
+                    save("new")
+                    changed.set()
+                if check is not None:
+                    check(event, info)
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+            with stream(transport, method, url, **kwargs) as response:
+                yield response
+
+        monkeypatch.setattr(httpx.Client, "stream", intercept)
+        assert_status(client.post(path, headers=admin, json=payload), 409)
+        assert changed.is_set() and not traffic
+        assert bool(paths) == (stage == "vision-body")

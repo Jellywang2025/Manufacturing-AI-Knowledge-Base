@@ -1,6 +1,7 @@
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack
+from functools import partial
 from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
@@ -16,6 +17,13 @@ from app.core.config import Settings
 from app.core.crypto import mask_secret
 
 type AuthorizeBody = Callable[[], AbstractContextManager[None]]
+
+
+def authorize_headers(event: str, _details: dict[str, Any], *, check: AuthorizeBody | None) -> None:
+    if event == "http11.send_request_headers.started" and check is not None:
+        # 此时已经建连。核验事务在向连接写入请求头之前退出。
+        with check():
+            pass
 
 
 def contains_model_key(value: str, key: str) -> bool:
@@ -126,7 +134,6 @@ class ModelGateway:
                 headers["Authorization"] = f"Bearer {key}"
             deadline = monotonic() + 20
             with (
-                ExitStack() as header_permission,
                 ExitStack() as body_permission,
                 httpx.Client(
                     timeout=httpx.Timeout(12, connect=4, write=4),
@@ -135,36 +142,33 @@ class ModelGateway:
                 ) as client,
             ):
                 if authorize is not None:
-                    header_permission.enter_context(authorize())
-
-                def release() -> None:
-                    body_permission.close()
-                    header_permission.close()
+                    with authorize():
+                        pass
 
                 def send_body() -> Iterator[bytes]:
                     if authorize_body is not None:
                         # 请求头已写出，正文授权可以用独立事务再核验。
-                        header_permission.close()
                         body_permission.enter_context(authorize_body())
                     # 传输层发送这一块之后继续迭代。响应等待期间允许撤权。
                     try:
                         yield body
                     finally:
-                        release()
+                        body_permission.close()
 
                 send_failed = False
 
-                def transport_progress(event: str, _details: dict[str, Any]) -> None:
+                def transport_progress(event: str, details: dict[str, Any]) -> None:
                     nonlocal send_failed
+                    authorize_headers(event, details, check=authorize)
                     if event in {
                         "http11.send_request_headers.failed",
                         "http11.send_request_body.failed",
                     }:
                         send_failed = True
-                        release()
+                        body_permission.close()
                     elif event == "http11.receive_response_headers.started":
                         # 对端提前拒写时，正文迭代可能没有正常结束。
-                        release()
+                        body_permission.close()
 
                 with client.stream(
                     "POST",
@@ -274,7 +278,7 @@ class ModelGateway:
             raise ModelUnavailable() from None
 
     def local_visual_hints(
-        self, png: bytes, config: ModelConfig | None = None
+        self, png: bytes, config: ModelConfig | None = None, *, authorize: AuthorizeBody | None = None,
     ) -> list[dict[str, str]]:
         config = config or self.visual_default
         if not (config.base_url and config.model_name):
@@ -302,14 +306,25 @@ class ModelGateway:
                 }
             ],
         }
+        encoded = dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(encoded))
+
+        def send_image() -> Iterator[bytes]:
+            if authorize is not None:
+                with authorize():
+                    pass
+            yield encoded
+
         try:
             with (
                 httpx.Client(timeout=420, follow_redirects=False, trust_env=False) as client,
                 client.stream(
                     "POST",
                     config.base_url.rstrip("/") + "/chat/completions",
-                    json=payload,
+                    content=send_image(),
                     headers=headers,
+                    extensions={"trace": partial(authorize_headers, check=authorize)},
                 ) as response,
             ):
                 response.raise_for_status()
@@ -325,7 +340,7 @@ class ModelGateway:
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
             raise ValueError("厂内视觉识别暂不可用，请继续人工核对") from None
 
-    def test_connection(self, config: ModelConfig) -> bool:
+    def test_connection(self, config: ModelConfig, *, authorize: AuthorizeBody | None = None) -> bool:
         try:
             validate_model_url(config.base_url)
         except ValueError:
@@ -342,7 +357,8 @@ class ModelGateway:
             with (
                 httpx.Client(timeout=5, follow_redirects=False, trust_env=False) as client,
                 client.stream(
-                    "GET", config.base_url.rstrip("/") + "/models", headers=headers
+                    "GET", config.base_url.rstrip("/") + "/models", headers=headers,
+                    extensions={"trace": partial(authorize_headers, check=authorize)},
                 ) as response,
             ):
                 return response.is_success

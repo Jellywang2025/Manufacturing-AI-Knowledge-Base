@@ -18,13 +18,20 @@ from starlette.requests import Request
 from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
+from test_contract_link_transfer_contract import contract_records
+from test_knowledge_library_contract import document_url
 
 from app.core.config import Settings
 from app.core.policy import get_permission_context
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
-from app.modules.analytics.playbook_service import AnalysisResult, analyze_otc, calculate_otc_facts
+from app.modules.analytics.playbook_service import (
+    AnalysisResult,
+    DocumentEvidence,
+    analyze_otc,
+    calculate_otc_facts,
+)
 from app.modules.analytics.report_models import AnalysisRun
 from app.modules.knowledge.models import Document
 from app.modules.system.models import User, Workspace
@@ -276,3 +283,66 @@ def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks
     assert sent
     with state.session_factory() as db:
         assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+@pytest.mark.parametrize("stage", ["body", "response"])
+def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    document = case.documents["private"]
+    link = document_url(document.id, "contract-link")
+    (other,) = contract_records(case.client, case.chair.auth, "HT-01")
+    assert other["id"] != case.contract_record
+    original = case.client.get(document.url, headers=case.chair.auth)
+    assert_status(original, 200)
+    sent: list[bytes] = []
+    moved = Event()
+
+    def relink() -> None:
+        assert_status(case.client.put(link, headers=case.chair.auth, json={"record_id": other["id"]}), 200)
+        moved.set()
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{state.model_gateway.default.base_url}/chat/completions"
+        if stage == "body":
+            relink()
+        sent.append(request.read())
+        if stage == "response":
+            relink()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json={
+        "scene": COLLECTION, "business_date": case.today.isoformat(),
+    }), 409)
+    assert moved.is_set() and bool(sent) == (stage == "response")
+    latest = case.client.get(document.url, headers=case.chair.auth)
+    assert_status(latest, 200)
+    assert latest.json() == original.json()
+    with state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+def test_ac01_contract_evidence_compares_private_record_identity(playbook_case: PlaybookCase) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    request = Request({
+        "type": "http", "app": case.client.app,
+        "headers": [(b"x-workspace-id", str(case.chair.workspace).encode())], "query_string": b"",
+    })
+    token = case.chair.auth["Authorization"].removeprefix("Bearer ")
+    with state.session_factory() as db:
+        context = get_permission_context(request, db, HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=token,
+        ))
+        result = calculate_otc_facts(context, COLLECTION, case.today, db=db,
+                                     manager=state.duckdb_manager, storage=state.storage_provider)
+        evidence = next(item for item in result.evidence if isinstance(item, DocumentEvidence))
+        assert evidence.contract_record_id == case.contract_record
+        other = evidence.model_copy(update={"contract_record_id": "different-private-record"})
+        assert other.model_dump(mode="json") == evidence.model_dump(mode="json")
+        result.evidence = [other]
+        with pytest.raises(HTTPException, match="合同归属已变化"):
+            playbook_service.verify_web_result(db, context, result, state.duckdb_manager, state.storage_provider)

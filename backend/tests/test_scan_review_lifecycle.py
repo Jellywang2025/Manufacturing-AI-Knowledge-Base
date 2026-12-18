@@ -122,7 +122,10 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
 
         monkeypatch.setattr(preview, "render_page", slow_render)
 
-    def local_hints(raster: bytes) -> list[dict[str, str]]:
+    def local_hints(raster: bytes, _config=None, *, authorize=None) -> list[dict[str, str]]:
+        if authorize is not None:
+            with authorize():
+                pass
         assert raster.startswith(b"\x89PNG")
         if stage == "model":
             hold()

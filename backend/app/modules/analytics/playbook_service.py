@@ -32,6 +32,7 @@ from app.modules.analytics.overview_service import (
     work_order_views,
 )
 from app.modules.analytics.playbook_access import verify_scope
+from app.modules.analytics.playbook_evidence import DocumentEvidence, Scene
 from app.modules.analytics.playbook_framework import FrameworkExecution, framework_execution
 from app.modules.analytics.playbook_traces import (
     FulfillmentWarehouse,
@@ -43,16 +44,12 @@ from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWar
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_router import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.knowledge.review_models import FormalEvidence
-from app.modules.knowledge.review_service import formal_evidence_query
-from app.modules.knowledge.review_types import SourceAnchor
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_sources import open_warehouse
 from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
 from app.modules.system.service import effective_model
 
-type Scene = Literal["fulfillment", "receivables"]
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLES_DOMAIN = "analytics:metric:receivables"
 RESTRICTED_NOTICE = "另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款"
@@ -90,18 +87,6 @@ MISSING = {
     "receivable_amount": "缺明确应收金额",
     "payment_amount": "到账流水待核",
 }
-
-
-class DocumentEvidence(SourceAnchor):
-    kind: Literal["document"] = "document"
-    document_id: int
-    evidence_id: int
-    filename: str
-    document_version: str
-    contract_no: str
-    contract_record_id: str | None = Field(default=None, exclude=True)
-    label: str
-    restricted: bool
 
 
 class Check(BaseModel):
@@ -239,13 +224,13 @@ def _model_header_guard(
     gateway: ModelGateway,
     expected: ModelConfig,
     *,
-    preflight: Callable[[], None] | None = None,
+    preflight: Callable[[ModelConfig], None] | None = None,
     verify: Callable[[], None] | None = None,
 ) -> AuthorizeBody:
     @contextmanager
     def guard() -> Iterator[None]:
         if preflight is not None:
-            preflight()
+            preflight(expected)
         try:
             lock_mapping(db, workspace)
             require_guidance_config(db, workspace, cipher, gateway, expected)
@@ -266,7 +251,10 @@ def require_guidance_config(
         raise HTTPException(409, "模型配置已变化，请重新运行分析")
 
 
-def verify_web_result(db: Session, context: PermissionContext, result: AnalysisResult) -> None:
+def verify_web_result(
+    db: Session, context: PermissionContext, result: AnalysisResult,
+    manager: DuckDBManager, storage: StorageProvider,
+) -> None:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
     documents = [item for item in result.evidence if isinstance(item, DocumentEvidence)]
@@ -279,11 +267,15 @@ def verify_web_result(db: Session, context: PermissionContext, result: AnalysisR
     ruling = effective_ruling(db, workspace, mapping.id, result.business_date)
     if ruling is None or ruling.id != result.ruling_version_id:
         raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
-    ids = {item.evidence_id for item in documents}
-    if ids:
-        visible = formal_evidence_query(current).with_only_columns(FormalEvidence.id)
-        if set(db.scalars(visible.where(FormalEvidence.id.in_(ids)))) != ids:
-            raise HTTPException(409, "关联资料已变化，请重新分析")
+    if documents:
+        try:
+            with open_warehouse(db, manager, storage, workspace) as raw:
+                facts = AnalyticsWarehouse(raw, context, mapping)
+                playbook_evidence.require_current_contract_evidence(
+                    db, facts, result.business_date, result.scene, documents,
+                )
+        except (DuckDBError, OSError, ValueError):
+            raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
 
 
 def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
@@ -881,7 +873,8 @@ def apply_guidance(
     gateway: ModelGateway,
     cipher: CredentialCipher,
     authorize_model_body: AuthorizeOtcModelBody | None,
-    preflight_model: Callable[[], None] | None,
+    preflight_model: Callable[[ModelConfig], None] | None,
+    verify_result: Callable[[], None],
 ) -> None:
     if not result.rows:
         return
@@ -918,16 +911,18 @@ def apply_guidance(
         payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
 
         def verify_web_payload() -> None:
-            verify_web_result(db, context, result)
+            verify_result()
             if playbook_evidence.guidance_material(db, context, documents) != basis:
                 raise HTTPException(409, "归因依据已变化，请重新分析")
 
         header_guard = _model_header_guard(
             db, workspace, cipher, gateway, config, preflight=preflight_model,
-            verify=verify_web_payload if authorize_model_body is None else None,
+            verify=(lambda: require_analysis(db, verify_scope(db, context), result.scene))
+            if authorize_model_body is None else None,
         )
         body_guard = (
-            header_guard if authorize_model_body is None
+            _model_header_guard(db, workspace, cipher, gateway, config, verify=verify_web_payload)
+            if authorize_model_body is None
             else _model_body_guard(authorize_model_body, result, basis, config)
         )
         # 计算是只读的。无论入口如何，都在连接模型前结束计算事务。
@@ -1067,7 +1062,7 @@ def analyze_otc(
     gateway: ModelGateway,
     cipher: CredentialCipher,
     authorize_model_body: AuthorizeOtcModelBody | None = None,
-    preflight_model: Callable[[], None] | None = None,
+    preflight_model: Callable[[ModelConfig], None] | None = None,
 ) -> AnalysisResult:
     """Web 或服务端受控归因。
 
@@ -1078,10 +1073,13 @@ def analyze_otc(
     result = calculate_otc_facts(
         context, scene, business_date, db=db, manager=manager, storage=storage
     )
-    apply_guidance(result, db, context, gateway, cipher, authorize_model_body, preflight_model)
+    def verify_result() -> None:
+        verify_web_result(db, context, result, manager, storage)
+
+    apply_guidance(result, db, context, gateway, cipher, authorize_model_body, preflight_model, verify_result)
     if authorize_model_body is not None:
         require_analysis(db, verify_scope(db, context), scene)
     elif result.guidance_config is None:
         db.rollback()
-        verify_web_result(db, context, result)
+        verify_result()
     return result

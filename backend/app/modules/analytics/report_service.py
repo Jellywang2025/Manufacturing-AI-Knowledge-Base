@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext, active_department_condition, active_user_condition
 from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
 from app.modules.analytics.playbook_evidence import (
+    DocumentEvidence,
     current_document_ids,
     lock_documents,
     share_has_restrictions,
@@ -17,7 +18,6 @@ from app.modules.analytics.playbook_service import (
     RECEIVABLES_DOMAIN,
     RESTRICTED_NOTICE,
     AnalysisResult,
-    DocumentEvidence,
 )
 from app.modules.analytics.report_models import AnalysisReport, AnalysisRun, ReportGrant
 from app.modules.knowledge.permissions import current_operation_condition
