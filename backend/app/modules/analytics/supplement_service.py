@@ -166,6 +166,53 @@ def visible_record(
     raise HTTPException(404, "当前可查范围内没有这条合同记录", headers=NO_STORE)
 
 
+def _download_entry(
+    record_id: str,
+    attachment_id: int,
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+) -> StoredAttachment:
+    with overview_source(request, db, context, day=business_date()) as warehouse:
+        record = visible_record(db, warehouse, record_id)
+        revisions = revisions_for(db, context, record.settlement_key)
+        if any(attachment_id in row.attachment_ids for row in revisions):
+            attachment = attachment_rows(db, context, record.settlement_key, {attachment_id}).get(
+                attachment_id
+            )
+            if attachment is not None:
+                return StoredAttachment(attachment.filename, attachment.object_key)
+    raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
+
+
+def read_supplement_attachment(
+    record_id: str,
+    attachment_id: int,
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> tuple[str, bytes]:
+    workspace = context.selected_workspace()
+    attachment = _download_entry(record_id, attachment_id, request, db, context)
+    db.rollback()
+    storage: StorageProvider = request.app.state.storage_provider
+    try:
+        content = storage.get(NAMESPACE, workspace, attachment.object_key)
+    except STORAGE_ERRORS:
+        raise HTTPException(503, "暂时无法读取附件，请稍后重试", headers=NO_STORE) from None
+    current = get_permission_context(request, db, credentials)
+    if current.credential_type != "web" or not current.allows(READ):
+        raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
+    if (
+        current.selected_workspace() != workspace
+        or _download_entry(record_id, attachment_id, request, db, current) != attachment
+    ):
+        raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
+    db.rollback()
+    return attachment.filename, content
+
+
 def stage_supplement(
     record_id: str,
     request: Request,

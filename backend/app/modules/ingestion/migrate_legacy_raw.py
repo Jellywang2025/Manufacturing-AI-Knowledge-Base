@@ -86,7 +86,8 @@ def old_rows(
         f"SELECT {names} FROM main.{quote(table)} WHERE ingest_batch_id = ?",
         [batch_id],
     )
-    while page := cursor.fetchmany(2048):
+    page_size = max(1, min(2048, 262_144 // (len(fields) + 3)))
+    while page := cursor.fetchmany(page_size):
         yield from page
 
 
@@ -107,13 +108,35 @@ def verified_rows(
     raw: RawWorkspace,
     table: str,
     fields: tuple[str, ...],
+    occupied: tuple[str, ...],
     batch_id: int,
 ) -> Iterator[tuple[object, ...]]:
-    projection = ("source_system", "raw_doc_no", "ingested_at", FINGERPRINT, *fields)
+    if raw.batch_has_values_outside(table, batch_id, occupied):
+        raise ValueError(f"批次 {batch_id} 在目标存在未声明的列值")
+    projection = ("source_system", "raw_doc_no", "ingested_at", FINGERPRINT, *occupied)
+    slots = {name: index for index, name in enumerate(occupied)}
+    indices = tuple(slots.get(name) for name in fields)
     for system, number, when, witness, *values in raw.rows(table, projection, (batch_id,)):
-        if witness != row_fingerprint(fields, values):
+        complete = tuple(values[index] if index is not None else None for index in indices)
+        if witness != row_fingerprint(fields, complete):
             raise ValueError(f"批次 {batch_id} 的历史行指纹改变")
-        yield system, number, when, *values
+        yield system, number, when, *complete
+
+
+def inspected_batch(
+    rows: Iterable[tuple[object, ...]], fields: tuple[str, ...],
+) -> tuple[tuple[int, str], set[str]]:
+    populated: set[str] = set()
+
+    def inspected() -> Iterator[tuple[object, ...]]:
+        for row in rows:
+            populated.update(
+                name for name, value in zip(fields, row[3:], strict=True) if value is not None
+            )
+            yield row
+
+    receipt = signature(fields, inspected())
+    return receipt, populated
 
 
 def archived_fields(
@@ -183,36 +206,40 @@ def migrate_source(
                 if batch_id not in ids and previous == (batch.row_count, None):
                     # 本系统已正式写入的后续批次不属于冻结的旧仓备份。
                     continue
-                length, digest = signature(fields, old_rows(old, table, fields, batch_id))
+                receipt, populated = inspected_batch(old_rows(old, table, fields, batch_id), fields)
+                length, digest = receipt
                 if length != batch.row_count:
                     raise ValueError(f"批次 {batch_id} 的旧源行数与台账不符")
-                receipt = (length, digest)
                 declared = archived_fields(archive_root, workspace, batch)
-                if declared is not None and not {name.casefold() for name in declared} <= {
-                    name.casefold() for name in fields
-                }:
-                    raise ValueError(f"批次 {batch_id} 的归档表头与旧仓列不一致")
+                if declared is None:
+                    occupied = tuple(name for name in fields if name in populated)
+                else:
+                    names = {name.casefold() for name in declared}
+                    occupied = tuple(name for name in fields if name.casefold() in names)
+                    if len(occupied) != len(names) or not populated.issubset(occupied):
+                        raise ValueError(f"批次 {batch_id} 的归档表头与旧仓列不一致")
                 if previous is None:
                     raw.land_records(
                         table,
-                        fields,
+                        occupied,
                         batch_id,
-                        typed_records(old_rows(old, table, fields, batch_id)),
+                        typed_records(old_rows(old, table, occupied, batch_id)),
                         source_digest=digest,
-                        batch_fields=declared,
+                        batch_fields=fields if declared is None else declared,
                     )
                     imported += 1
                 elif previous == receipt:
                     replayed += 1
                 else:
                     raise ValueError(f"批次 {batch_id} 已存在不同目标回执")
-                if signature(fields, verified_rows(raw, table, fields, batch_id)) != receipt:
+                if signature(fields, verified_rows(raw, table, fields, occupied, batch_id)) != receipt:
                     raise ValueError(f"批次 {batch_id} 迁移校验不一致")
                 if declared is not None and raw.batch_columns(table, batch_id) != {
                     name.casefold() for name in declared
                 }:
                     raise ValueError(f"批次 {batch_id} 的独立原始表头已改变")
                 verified.add((key, batch_id))
+            raw.retain_logical_columns(table, fields)
     missing = {
         key
         for key, batch in known.items()

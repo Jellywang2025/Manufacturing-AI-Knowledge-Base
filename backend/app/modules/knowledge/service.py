@@ -371,9 +371,21 @@ def recover_upload(
 
 
 def upload_target(db: Session, context: PermissionContext, space_id: int, form: UploadInput) -> Space:
-    space_for(db, context, space_id, operation=UPLOAD)
-    verify_targets(db, context, form)
     actor = actor_id(context)
+
+    def check_session() -> None:
+        user = db.get(User, actor, populate_existing=True)
+        require_current_web_session(context, user)
+
+    check_session()
+    try:
+        space_for(db, context, space_id, operation=UPLOAD)
+        # 成员和授权变更也先锁资料空间，再锁账号。等待空间时不能占用账号行锁。
+        space = space_for(db, context, space_id, lock=True)
+    except HTTPException:
+        check_session()
+        raise
+
     grants = {grant.user_id for grant in form.user_grants}
     # 与组织批量撤权同序锁账号，涵盖稍后外键需要的个人授权目标。
     users = {
@@ -394,7 +406,9 @@ def upload_target(db: Session, context: PermissionContext, space_id: int, form: 
     require_current_web_session(context, users.get(actor))
     if not grants <= users.keys():
         raise HTTPException(422, "个人授权对象必须是本企业的账号")
-    return space_for(db, context, space_id, lock=True, operation=UPLOAD)
+    space_for(db, context, space_id, operation=UPLOAD)
+    verify_targets(db, context, form)
+    return space
 
 
 def upload_document(

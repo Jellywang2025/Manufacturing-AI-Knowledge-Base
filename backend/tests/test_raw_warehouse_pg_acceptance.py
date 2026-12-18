@@ -341,10 +341,15 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                             f'SELECT "{filter_only}" FROM {raw.namespace}.{TABLE}', access, current
                         )
                 captured: list[tuple[int, int]] = []
+                routed: list[list[int]] = []
 
                 def observe_bind(_conn, _cursor, template, parameters, *_args):
                     assert "MASS-" not in template and "ANY" in template
-                    captured.append((len(template), len(parameters["related_keys"])))
+                    if "layout_batches" in parameters:
+                        routed.append(parameters["layout_batches"])
+                    else:
+                        assert parameters["batch_ids"] == [result["batch_id"]]
+                        captured.append((len(template), len(parameters["related_keys"])))
 
                 event.listen(raw.connection, "before_cursor_execute", observe_bind)
                 try:
@@ -352,6 +357,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                     assert not list(checked_select(sql, access, current).rows(raw))
                 finally:
                     event.remove(raw.connection, "before_cursor_execute", observe_bind)
+                assert routed == [[result["batch_id"]], [result["batch_id"]]]
                 assert len(captured) == 2 and all(
                     chars < 2000 and length == ROW_COUNT + 1 for chars, length in captured
                 )

@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from sqlalchemy import MetaData, Table, inspect
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.infra.minio_client import LocalFsStorageProvider
 from app.infra.raw_warehouse import (
     FINGERPRINT,
     ROW_NUMBER,
@@ -21,6 +22,7 @@ from app.infra.raw_warehouse import (
     row_fingerprint,
 )
 from app.modules.ingestion.migrate_legacy_raw import migrate_source, quote
+from app.modules.ingestion.models import IngestionBatch
 from tests.raw_warehouse_support import rows_at
 from tests.test_analytics_overview_contract import (
     Case,
@@ -32,6 +34,7 @@ from tests.test_analytics_overview_contract import (
 )
 from tests.test_ingestion_raw_contract import UPLOADS
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
+from tests.test_system_contract import OpenClient, admin_token, create_workspace
 
 
 def test_duckdb_json_fingerprint_keeps_control_characters_and_ignores_null_columns() -> None:
@@ -42,6 +45,78 @@ def test_duckdb_json_fingerprint_keeps_control_characters_and_ignores_null_colum
         ).fetchone()
     assert digest is not None
     assert row_fingerprint(("a", "new"), (value, None)) == digest[0]
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="验证 PostgreSQL 单表列数上限",
+)
+def test_migrate_accumulated_wide_legacy_table_without_losing_batch_headers(
+    open_client: OpenClient, isolated_env: dict[str, str], tmp_path: Path,
+) -> None:
+    table = "raw_wide_history"
+    fields = tuple(f"旧字段_{index}" for index in range(7 * 256))
+    archive_root = Path(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage = LocalFsStorageProvider(archive_root)
+    backup = tmp_path / "wide.duckdb"
+    when = datetime(2026, 12, 19)
+    with open_client() as client:
+        token = admin_token(client, isolated_env)
+        workspace = int(create_workspace(client, token, "wide-legacy", "宽表迁移")["id"])
+        factory: sessionmaker[Session] = cast(FastAPI, client.app).state.session_factory
+        batch_ids = []
+        with factory.begin() as db, duckdb.connect(str(backup)) as old:
+            schema = ", ".join(f"{quote(field)} VARCHAR" for field in fields)
+            old.execute(
+                f"CREATE TABLE {table} (source_system VARCHAR, raw_doc_no VARCHAR, "
+                f"ingest_batch_id BIGINT, ingested_at TIMESTAMP, {schema})"
+            )
+            for index in range(7):
+                group = fields[index * 256 : (index + 1) * 256]
+                batch = IngestionBatch(
+                    workspace_id=workspace, source_system="历史样本", target_table=table,
+                    status="completed", row_count=1, filename="旧批次.csv" if index % 2 == 0 else None,
+                )
+                db.add(batch)
+                db.flush()
+                batch_ids.append(batch.id)
+                value = f"单号-{index}"
+                old.execute(
+                    f"INSERT INTO {table} "
+                    f"(source_system, raw_doc_no, ingest_batch_id, ingested_at, {quote(group[0])}) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ["历史样本", value, batch.id, when, value],
+                )
+                if batch.filename is not None:
+                    content = ",".join(group) + "\n" + value + "," * 255 + "\n"
+                    storage.put(
+                        "raw-uploads", workspace, f"{batch.id}/original.csv", content.encode(),
+                    )
+        original = sha256(backup.read_bytes()).digest()
+        with factory.begin() as db:
+            assert db.connection().dialect.name == "postgresql"
+            assert migrate_source(db, workspace, backup, archive_root) == (7, 0, 0)
+        with factory.begin() as db:
+            assert migrate_source(db, workspace, backup, archive_root) == (0, 7, 0)
+            raw = RawWorkspace(db.connection(), workspace)
+            assert raw.columns(table) == fields
+            assert raw.batch_columns(table, batch_ids[0]) == set(fields[:256])
+            assert raw.batch_columns(table, batch_ids[1]) == set(fields)
+            assert max(len(layout.columns) for layout in raw.layouts[table]) == 256
+            assert list(raw.rows(table, (ROW_NUMBER, fields[0], fields[1536]), batch_ids)) == [
+                (1, "单号-0" if index == 0 else None, "单号-6" if index == 6 else None)
+                for index in range(7)
+            ]
+        assert sha256(backup.read_bytes()).digest() == original
+        altered = tmp_path / "wrong-header.duckdb"
+        altered.write_bytes(backup.read_bytes())
+        with duckdb.connect(str(altered)) as old:
+            old.execute(
+                f"UPDATE {table} SET {quote(fields[256])} = ? WHERE ingest_batch_id = ?",
+                ["归档外非空字段", batch_ids[0]],
+            )
+        with pytest.raises(ValueError, match="归档表头与旧仓列不一致"), factory.begin() as db:
+            migrate_source(db, workspace, altered, archive_root)
 
 
 @pytest.mark.usefixtures("warehouse_database")

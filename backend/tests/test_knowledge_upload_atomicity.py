@@ -50,11 +50,14 @@ def users(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Lib
 
 
 def upload(
-    users: LibraryUsers, name: str = "上传证据.pdf", *, alternate_actor: bool = False,
+    users: LibraryUsers, name: str = "上传证据.pdf", *,
+    alternate_actor: bool = False, own_grant: bool = False,
 ) -> Response:
+    actor = users.secretary if alternate_actor else users.parent
+    grantee = actor if own_grant else users.parent
     return users.client.post(
         f"{SPACES}/{users.space_id}/documents",
-        headers=users.secretary.auth if alternate_actor else users.parent.auth,
+        headers=actor.auth,
         data={
             "metadata": json.dumps(
                 {
@@ -62,7 +65,7 @@ def upload(
                     "version": "1",
                     "status": "ACTIVE",
                     "allow_download": False,
-                    "user_grants": [{"user_id": users.parent.id, "access": "READ"}],
+                    "user_grants": [{"user_id": grantee.id, "access": "READ"}],
                 }
             )
         },
@@ -302,28 +305,89 @@ def test_final_upload_locks_grantee_and_actor_in_batch_revocation_order(
                 grantee = db.get(User, low, with_for_update=True)
                 assert grantee is not None
                 release.set()
-                revoker = db.scalar(text("SELECT pg_backend_pid()"))
-                with factory() as observer:
-                    deadline = monotonic() + 5
-                    while True:
-                        blocked = observer.scalar(text("""
-                            SELECT EXISTS (
-                                SELECT 1 FROM pg_stat_activity AS activity
-                                WHERE activity.datname = current_database()
-                                    AND :revoker = ANY(pg_blocking_pids(activity.pid))
-                            )
-                        """), {"revoker": revoker})
-                        observer.rollback()
-                        if blocked:
-                            break
-                        assert monotonic() < deadline
-                        Event().wait(0.05)
+                wait_for_blocked_session(factory, backend_pid(db))
                 actor = db.get(User, high, with_for_update=True)
                 assert actor is not None
                 actor.auth_version += 1
                 grantee.auth_version += 1
         finally:
             release.set()
+        assert_status(writing.result(timeout=15), 401)
+    assert_catalog(users, documents=0, pending=0)
+
+
+def backend_pid(db: Session) -> int:
+    pid = db.scalar(text("SELECT pg_backend_pid()"))
+    assert isinstance(pid, int)
+    return pid
+
+
+def wait_for_blocked_session(factory: sessionmaker[Session], blocker: int) -> None:
+    deadline = monotonic() + 5
+    with factory() as observer:
+        while True:
+            blocked = observer.scalar(text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity AS activity
+                    WHERE activity.datname = current_database()
+                        AND :blocker = ANY(pg_blocking_pids(activity.pid))
+                )
+            """), {"blocker": blocker})
+            observer.rollback()
+            if blocked:
+                return
+            assert monotonic() < deadline
+            Event().wait(0.05)
+
+
+def test_upload_waiting_for_space_does_not_block_batch_revocation_of_actor(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage: StorageProvider = users.client.app.state.storage_provider  # type: ignore[union-attr]
+    factory: sessionmaker[Session] = users.client.app.state.session_factory  # type: ignore[union-attr]
+    put = storage.put
+    object_waiting, release_object = Event(), Event()
+    space_locked, request_low_user = Event(), Event()
+    members: list[int] = []
+    low, high = int(users.parent.id), int(users.secretary.id)
+    assert low < high
+
+    def waiting_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        object_waiting.set()
+        assert release_object.wait(15)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    def membership_change() -> None:
+        with factory.begin() as db:
+            assert db.get(Space, users.space_id, with_for_update=True) is not None
+            members.append(backend_pid(db))
+            space_locked.set()
+            assert request_low_user.wait(15)
+            assert db.get(User, low, with_for_update={"read": True}) is not None
+
+    monkeypatch.setattr(storage, "put", waiting_put)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writing = pool.submit(upload, users, alternate_actor=True, own_grant=True)
+        try:
+            assert object_waiting.wait(15)
+            membership = pool.submit(membership_change)
+            assert space_locked.wait(15)
+            with factory.begin() as revoking:
+                revoking.execute(text("SET LOCAL lock_timeout = '750ms'"))
+                grantee = revoking.get(User, low, with_for_update=True)
+                assert grantee is not None
+                release_object.set()
+                wait_for_blocked_session(factory, members[0])
+                request_low_user.set()
+                wait_for_blocked_session(factory, backend_pid(revoking))
+                actor = revoking.get(User, high, with_for_update=True)
+                assert actor is not None
+                grantee.auth_version += 1
+                actor.auth_version += 1
+            membership.result(timeout=15)
+        finally:
+            release_object.set()
+            request_low_user.set()
         assert_status(writing.result(timeout=15), 401)
     assert_catalog(users, documents=0, pending=0)
 

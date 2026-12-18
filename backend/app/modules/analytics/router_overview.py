@@ -121,30 +121,18 @@ def supplement_history(
 
 @router.get("/receivables/{record_id}/supplement/attachments/{attachment_id}")
 def supplement_attachment(
-    record_id: str, attachment_id: Id, request: Request, db: Database, context: Read
+    record_id: str, attachment_id: Id, request: Request, db: Database, context: Read,
+    credentials: Bearer,
 ) -> Response:
-    with overview_source(request, db, context, day=business_date()) as warehouse:
-        contract = visible_record(db, warehouse, record_id)
-        revisions = supplement_service.revisions_for(db, context, contract.settlement_key)
-        if not any(attachment_id in row.attachment_ids for row in revisions):
-            raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
-        attachment = supplement_service.attachment_rows(
-            db, context, contract.settlement_key, {attachment_id}
-        ).get(attachment_id)
-        if attachment is None:
-            raise HTTPException(404, "补录附件不存在", headers=NO_STORE)
-        try:
-            content = request.app.state.storage_provider.get(
-                supplement_service.NAMESPACE, context.selected_workspace(), attachment.object_key
-            )
-        except supplement_service.STORAGE_ERRORS:
-            raise HTTPException(503, "暂时无法读取附件，请稍后重试", headers=NO_STORE) from None
-        return Response(
-            content,
-            media_type="application/octet-stream",
-            headers={
-                **NO_STORE,
-                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachment.filename)}",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+    filename, content = supplement_service.read_supplement_attachment(
+        record_id, attachment_id, request, db, context, credentials
+    )
+    return Response(
+        content,
+        media_type="application/octet-stream",
+        headers={
+            **NO_STORE,
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

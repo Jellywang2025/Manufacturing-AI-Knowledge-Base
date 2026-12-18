@@ -2,7 +2,7 @@
 
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
@@ -118,6 +118,7 @@ class RawLayout:
     logical: str
     physical: str
     columns: tuple[str, ...]
+    logical_columns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -172,7 +173,13 @@ class RawWorkspace:
         query = sa.select(cols.logical, cols.physical, cols.fields).order_by(cols.id)
         for logical, physical, fields in self.connection.execute(query):
             key = logical.casefold()
-            entries.setdefault(key, []).append(RawLayout(logical, physical, tuple(fields)))
+            if isinstance(fields, dict):
+                layout = RawLayout(
+                    logical, physical, tuple(fields["columns"]), tuple(fields["logical_columns"])
+                )
+            else:
+                layout = RawLayout(logical, physical, tuple(fields))
+            entries.setdefault(key, []).append(layout)
         return entries
 
     @property
@@ -184,9 +191,27 @@ class RawWorkspace:
     def columns(self, table: str) -> tuple[str, ...]:
         ordered: dict[str, str] = {}
         for layout in self.layouts.get(table.casefold(), ()):
-            for column in layout.columns:
+            for column in (*layout.logical_columns, *layout.columns):
                 ordered.setdefault(column.casefold(), column)
         return tuple(ordered.values())
+
+    def retain_logical_columns(self, table: str, columns: Sequence[str]) -> None:
+        layouts = self.layouts.get(table.casefold(), [])
+        if not layouts:
+            return
+        existing = self.columns(table)
+        ordered: dict[str, str] = {}
+        for column in (*columns, *existing):
+            ordered.setdefault(column.casefold(), column)
+        logical_columns = tuple(ordered.values())
+        if logical_columns != existing:
+            first = layouts[0]
+            self.connection.execute(
+                self.catalog.update()
+                .where(self.catalog.c.physical == first.physical)
+                .values(fields={"columns": list(first.columns), "logical_columns": logical_columns})
+            )
+            layouts[0] = replace(first, logical_columns=logical_columns)
 
     def require_batches(self, table: str, batch_ids: Collection[int]) -> None:
         if not batch_ids:
@@ -458,6 +483,27 @@ class RawWorkspace:
             if len(selected) != len(wanted):
                 raise ValueError("落仓回执引用的物理布局不存在")
         return selected
+
+    def batch_has_values_outside(
+        self, table: str, batch_id: int, columns: Collection[str],
+    ) -> bool:
+        expected = {name.casefold() for name in columns}
+        for layout in self._batch_layouts(table, (batch_id,)):
+            raw = self._relation(layout)
+            other = (name for name in layout.columns if name.casefold() not in expected)
+            for group in batched(other, _SQLITE_COMPOUND_TERMS):
+                statement = (
+                    sa.select(sa.literal(True))
+                    .select_from(raw)
+                    .where(
+                        raw.c.ingest_batch_id == batch_id,
+                        sa.or_(*(raw.c[_physical_column(name)].is_not(None) for name in group)),
+                    )
+                    .limit(1)
+                )
+                if self.connection.scalar(statement):
+                    return True
+        return False
 
     def rows(
         self,
