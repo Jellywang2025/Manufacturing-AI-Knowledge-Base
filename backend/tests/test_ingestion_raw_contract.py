@@ -672,7 +672,7 @@ def test_ac03_sync_schedule_hot_updates_and_keeps_configuration_scoped(
     workspace_client: tuple[TestClient, ObjectId, Auth],
     sqlite_source: tuple[Path, list[tuple[str, str, str]]],
 ) -> None:
-    client, _, auth = workspace_client
+    client, workspace, auth = workspace_client
     source, _ = sqlite_source
     response = create_datasource(client, auth, datasource_payload(source))
     assert_status(response, 201)
@@ -723,6 +723,19 @@ def test_ac03_sync_schedule_hot_updates_and_keeps_configuration_scoped(
     execute(app, queue, stale)
     assert batch_history(client, auth) == history
     assert_status(client.get(path), 401)
+    department = create_department(client, auth, "接任数据组")["id"]
+    role = create_role(client, auth, role_payload("ALL", permissions=[
+        "ingestion:datasource:create", "ingestion:datasource:sync",
+    ]))["id"]
+    create_employee(client, auth, employee_payload("schedule_successor", department, role))
+    successor = headers(
+        login(client, "schedule_successor", EMPLOYEE_PASSWORD)["access_token"], workspace,
+    )
+    unchanged = configuration | {"enabled": False}
+    took_over = client.put(path, headers=successor, json=unchanged)
+    assert_status(took_over, 200)
+    assert took_over.json()["version"] == 3
+    assert client.put(path, headers=successor, json=unchanged).json()["version"] == 3
 
 
 def test_ac05_datasource_password_is_encrypted_masked_and_absent_from_responses_and_audit(

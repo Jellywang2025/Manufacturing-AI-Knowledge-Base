@@ -8,12 +8,12 @@ from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, false, select, update
 from sqlalchemy.engine import make_url
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine, make_session_factory, migrate
-from app.infra.worker_queue import Queue, Task, enqueue
+from app.infra.worker_queue import Lane, Queue, Task, enqueue
 from app.modules.knowledge.ocr_process import peak_memory_bytes
 from app.modules.knowledge.recognition import OcrChildError, run_ocr_child
 from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
@@ -89,6 +89,21 @@ def test_native_ocr_process_failure_is_bounded_and_dead_letters_at_three(tmp_pat
         if os.name == "nt":
             assert peak_memory_bytes() is None
     finally:
+        engine.dispose()
+
+
+def test_idle_sqlite_worker_does_not_take_write_lock(tmp_path: Path) -> None:
+    settings = DatabaseSettings(database_url=SecretStr(f"sqlite:///{(tmp_path / 'queue.db').as_posix()}"))
+    engine = make_engine(settings)
+    writer = make_engine(settings)
+    try:
+        migrate(engine)
+        queue = Queue(make_session_factory(engine))
+        with writer.begin() as connection:
+            connection.execute(update(Lane).where(false()).values(last_claim=0))
+            assert queue.claim() is None
+    finally:
+        writer.dispose()
         engine.dispose()
 
 

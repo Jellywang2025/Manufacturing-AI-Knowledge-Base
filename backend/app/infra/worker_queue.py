@@ -130,27 +130,33 @@ class Queue:
         self.factory = factory
         self.lease_ms = lease_seconds * 1000
         self.clock = clock
+        self._sqlite = factory.kw["bind"].dialect.name == "sqlite"
 
     def claim(self, *, kinds: tuple[str, ...] | None = None) -> Claim | None:
         now = ticks(self.clock())
+        runnable = [
+            or_(
+                (Task.state == "QUEUED") & (Task.available_at <= now),
+                (Task.state == "RUNNING") & (Task.lease_until <= now),
+            ),
+            or_(Task.deadline.is_(None), Task.deadline > now),
+        ]
+        if kinds is not None:
+            runnable.append(Task.kind.in_(kinds))
+        if self._sqlite:
+            # 空轮询保持只读，避免 SQLite 正常 API 的读取事务升级写入时争锁。
+            with self.factory() as db:
+                if db.scalar(select(Task.id).where(*runnable).limit(1)) is None:
+                    return None
         with self.factory.begin() as db:
-            if db.get_bind().dialect.name == "sqlite":
+            if self._sqlite:
                 # 本机 SQLite 没有 SKIP LOCKED，先取得 SQLite 写权限再读取候选。
                 db.execute(update(Lane).where(false()).values(last_claim=0))
             pending = (
                 select(Task.id)
-                .where(
-                    Task.workspace_id == Lane.workspace_id,
-                    or_(
-                        (Task.state == "QUEUED") & (Task.available_at <= now),
-                        (Task.state == "RUNNING") & (Task.lease_until <= now),
-                    ),
-                    or_(Task.deadline.is_(None), Task.deadline > now),
-                )
+                .where(Task.workspace_id == Lane.workspace_id, *runnable)
                 .correlate(Lane)
             )
-            if kinds is not None:
-                pending = pending.where(Task.kind.in_(kinds))
             leased = (
                 select(Task.id)
                 .where(

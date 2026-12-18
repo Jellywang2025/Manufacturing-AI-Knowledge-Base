@@ -81,7 +81,7 @@ def test_index_task_keeps_each_wire_check_outside_database_transaction(
             document = Document(
                 space_id=space, filename="source.pdf", object_key=uuid4().hex,
                 media_type="application/pdf", uploaded_by=creator, version="V1",
-                status="ACTIVE", scope_type="COMPANY",
+                status="ACTIVE", scope_type="COMPANY", allow_download=False,
             )
             db.add(document)
             db.flush()
