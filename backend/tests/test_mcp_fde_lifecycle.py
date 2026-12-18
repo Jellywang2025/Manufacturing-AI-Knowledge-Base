@@ -91,6 +91,47 @@ def test_parallel_web_confirmations_apply_one_mapping_version(case: Case) -> Non
     )
 
 
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立事务并行删除转存源",
+)
+@pytest.mark.parametrize("entry", ["web", "draft"])
+def test_transfer_distinguishes_removed_source_from_missing_object(
+    case: Case, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    scenario = contract.transfer_draft(case)
+    body = dict(scenario.arguments)
+    attachment = f"{contract.ATTACHMENTS}/{body['attachment_id']}"
+    draft_path = None
+    if entry == "draft":
+        draft = submit_proposal(case, "transfer", body)
+        draft_path = f"{contract.DRAFTS}/{draft['id']}"
+        path, body = f"{draft_path}/confirm", {}
+    else:
+        path = f"{attachment}/transfer"
+        body.pop("attachment_id")
+    storage = cast(FastAPI, case.client.app).state.storage_provider
+    get = storage.get
+    removed = False
+
+    def missing(namespace: str, workspace: str | int, key: str) -> bytes:
+        if namespace != ARCHIVE_NAMESPACE:
+            return get(namespace, workspace, key)
+        if removed:
+            assert_status(case.client.delete(attachment, headers=case.admin), 204)
+            return get(namespace, workspace, key)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(storage, "get", missing)
+    assert_status(case.client.post(path, headers=case.admin, json=body), 503)
+    removed = True
+    assert_status(case.client.post(path, headers=case.admin, json=body), 404)
+    assert scenario.current() == [[], [], []]
+    if draft_path:
+        assert contract.read(case.client, case.admin, draft_path)["status"] == "PENDING"
+    assert not any(row["action"] == "knowledge.document.transfer" for row in contract.audit(case))
+
+
 def test_transfer_draft_never_reuses_a_deleted_attachment(case: Case) -> None:
     space = contract.enterprise_space(case)
     item = contract.read(case.client, case.admin, contract.CHECKLISTS)["items"][0]

@@ -53,19 +53,12 @@ def stage_publication(
     db.merge(
         Publication(workspace_id=workspace, enabled=form.published, confirmed_warnings=confirmed)
     )
-    if was_enabled != form.published or was_published is False:
-        event = "mcp.publication.enable" if form.published else "mcp.publication.disable"
-        before = {"enabled": was_enabled}
-        after = {"enabled": form.published}
-        if was_enabled and was_published is not None:
-            # 确认新缺口可使仍处于启用状态的服务恢复对外发布。
-            before["published"] = was_published
-            after["published"] = form.published
-        audit(
-            db,
-            context.user_id,
-            workspace,
-            event,
-            before=before,
-            after=after,
-        )
+    event = "mcp.publication.enable" if form.published else "mcp.publication.disable"
+    before = {"enabled": was_enabled}
+    after = {"enabled": form.published}
+    if was_enabled and was_published is not None:
+        # 确认新缺口可使仍处于启用状态的服务恢复对外发布。
+        before["published"] = was_published
+        after["published"] = form.published
+    # 每次成功执行都留痕，状态相同时由统一审计写口省略差异。
+    audit(db, context.user_id, workspace, event, before=before, after=after)

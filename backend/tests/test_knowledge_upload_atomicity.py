@@ -118,15 +118,25 @@ def assert_storage_outside_transactions(users: LibraryUsers) -> None:
     factory: sessionmaker[Session] = users.client.app.state.session_factory  # type: ignore[union-attr]
     with factory.begin() as db:
         assert db.connection().dialect.name == "postgresql"
+        # 每项用例独占数据库。核查所有客户端连接，排除自动清理等 PG 内部进程。
         rows = db.execute(text("""
-            SELECT activity.state, activity.xact_start, locks.locktype
+            SELECT activity.pid, activity.backend_type, activity.state,
+                   activity.xact_start, locks.locktype
             FROM pg_stat_activity AS activity
             LEFT JOIN pg_locks AS locks ON locks.pid = activity.pid
-                AND locks.locktype = 'advisory'
             WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()
+                AND activity.backend_type = 'client backend'
                 AND (activity.xact_start IS NOT NULL OR locks.locktype IS NOT NULL)
         """)).all()
         assert rows == []
+
+
+def test_storage_probe_reports_the_client_holding_a_transaction(users: LibraryUsers) -> None:
+    with lock_catalog(users) as db:
+        pid = backend_pid(db)
+        with pytest.raises(AssertionError, match=str(pid)):
+            assert_storage_outside_transactions(users)
+    assert_storage_outside_transactions(users)
 
 
 def assert_catalog(users: LibraryUsers, *, documents: int, pending: int) -> None:

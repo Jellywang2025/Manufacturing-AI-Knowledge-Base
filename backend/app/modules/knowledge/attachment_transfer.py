@@ -106,17 +106,27 @@ def transfer(
     workspace_id = space.workspace_id
     filename = attachment.filename
     key = service.reserve_upload(db, storage, space)
+
+    def verify_transfer() -> None:
+        service.upload_target(db, context, form.space_id, form, authorize=authorize)
+        if check_transfer is not None:
+            check_transfer()
+        if source() != attachment:
+            raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
+
     writer_settled = True
     try:
-        # 读取结束后领取短租约。只有领取成功才允许对目标对象执行写入。
-        data = read_source(attachment)
+        try:
+            data = read_source(attachment)
+        except FileNotFoundError:
+            # 预留提交后源附件可能已被移除。仅在原引用仍有效时报告存储故障。
+            with db.begin():
+                verify_transfer()
+                authorize()
+            raise
         media = preview.validate_file(data)
         with db.begin():
-            service.upload_target(db, context, form.space_id, form, authorize=authorize)
-            if check_transfer is not None:
-                check_transfer()
-            if source() != attachment:
-                raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
+            verify_transfer()
             service.start_upload(db, form.space_id, key)
             authorize()
         writer_settled = False

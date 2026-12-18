@@ -252,6 +252,28 @@ def test_publication_rechecks_web_session_before_writing(
     assert readiness(scenario)["published"] is enabled
 
 
+def test_publication_disable_audits_success_without_fabricating_changes(
+    request: pytest.FixtureRequest,
+) -> None:
+    scenario: Case = request.getfixturevalue("case")
+    client, admin = scenario.client, scenario.admin
+    body = {"published": False}
+
+    def closes() -> list[JsonObject]:
+        return [row for row in audit(scenario) if row["action"] == "mcp.publication.disable"]
+
+    original = len(closes())
+    assert_status(client.put(PUBLICATION, headers=admin, json=body), 204)
+    after_web = len(closes())
+    proposal = submit_proposal(scenario, "publication", body)
+    path = f"{DRAFTS}/{proposal['id']}/confirm"
+    for _ in range(2):
+        assert_status(client.post(path, headers=admin, json={}), 200)
+    records = closes()
+    assert (after_web, len(records)) == (original + 1, original + 2)
+    assert all(row["diff"] is None for row in records[:2])
+
+
 @pytest.mark.parametrize("operation", DRAFT_SCENARIOS)
 def test_review_stages_business_and_audit_before_a_single_commit(
     request: pytest.FixtureRequest, operation: str
