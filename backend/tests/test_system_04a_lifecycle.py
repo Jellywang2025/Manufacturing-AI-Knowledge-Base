@@ -3,8 +3,10 @@
 import csv
 import io
 from concurrent.futures import ThreadPoolExecutor
+from json import dumps
 from pathlib import Path
 from threading import Event
+from time import monotonic, sleep
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,7 +21,13 @@ from app.main import create_app
 from app.modules.knowledge.service import read_eligible_user_ids
 from tests.test_analytics_overview_contract import account
 from tests.test_fde_checklist_contract import CHECKLISTS, ITEMS
-from tests.test_knowledge_library_contract import ORIGINAL, create_space, document_url
+from tests.test_knowledge_library_contract import (
+    ORIGINAL,
+    SPACES,
+    Member,
+    create_space,
+    document_url,
+)
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
@@ -361,6 +369,79 @@ def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
                     )
                     == 0
                 )
+    finally:
+        control.dispose()
+
+
+@pytest.mark.parametrize("target", ["members", "acl"])
+def test_ac01_knowledge_writes_lock_existing_parties_in_department_revocation_order(
+    open_client: OpenClient, isolated_env: dict[str, str], target: str,
+) -> None:
+    if make_url(isolated_env["DATABASE_URL"]).get_backend_name() != "postgresql":
+        pytest.skip("使用 PostgreSQL 验证成员、授权和部门撤权的加锁顺序")
+    control = make_engine(DatabaseSettings(database_url=SecretStr(isolated_env["DATABASE_URL"])))
+    try:
+        with open_client() as client:
+            admin, _ = setup(client, isolated_env)
+            dept = create_department(client, admin, "并发授权部门")["id"]
+            role = create_role(client, admin, role_payload("ALL", permissions=[
+                "knowledge:read", "knowledge:manage",
+            ]))["id"]
+            old = account(client, admin, "previous_grantee", dept, [role])
+            actor = account(client, admin, "access_writer", dept, [role])
+            assert int(old.id) < int(actor.id)
+            members = [Member(actor.id, actor.username, actor.auth)]
+            if target == "members":
+                members.append(Member(old.id, old.username, old.auth))
+            space = create_space(client, admin, "并发授权空间", members)
+            metadata = {"scope_type": "COMPANY"}
+            if target == "acl":
+                metadata = {"scope_type": "USER", "user_grants": [
+                    {"user_id": old.id, "access": "READ"},
+                    {"user_id": actor.id, "access": "READ"},
+                ]}
+            upload = client.post(
+                f"{SPACES}/{space}/documents", headers=admin,
+                data={"metadata": dumps(metadata)},
+                files={"file": ("synthetic.pdf", ORIGINAL, "application/pdf")},
+            )
+            assert_status(upload, 201)
+            if target == "members":
+                path, payload = f"{SPACES}/{space}", {"name": "调整成员", "member_ids": [actor.id]}
+            else:
+                path, payload = document_url(upload.json()["id"], "acl"), {"scope_type": "COMPANY"}
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                with control.begin() as blocked, control.connect().execution_options(
+                    isolation_level="AUTOCOMMIT"
+                ) as observer:
+                    blocked.execute(text("SELECT id FROM sys_user WHERE id=:id FOR UPDATE"), {"id": old.id})
+                    pid = blocked.scalar(text("SELECT pg_backend_pid()"))
+                    waiting = text("""
+                        WITH RECURSIVE waiting(pid) AS (
+                            SELECT CAST(:holder AS integer)
+                            UNION
+                            SELECT activity.pid FROM pg_stat_activity AS activity
+                            JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid))
+                            WHERE activity.datname = current_database()
+                        )
+                        SELECT count(*) - 1 FROM waiting
+                    """)
+                    change = workers.submit(client.put, path, headers=actor.auth, json=payload)
+                    deadline = monotonic() + 5
+                    while not observer.scalar(waiting, {"holder": pid}) and monotonic() < deadline:
+                        sleep(0.02)
+                    assert observer.scalar(waiting, {"holder": pid})
+                    assert observer.scalar(text("SELECT id FROM sys_user WHERE id=:id FOR UPDATE NOWAIT"), {
+                        "id": actor.id,
+                    }) == actor.id
+                    disable = workers.submit(client.post, f"{DEPARTMENTS}/{dept}/disable", headers=admin)
+                    while observer.scalar(waiting, {"holder": pid}) < 2 and monotonic() < deadline:
+                        sleep(0.02)
+                    assert observer.scalar(waiting, {"holder": pid}) >= 2
+                assert_status(disable.result(timeout=6), 204)
+                assert_status(change.result(timeout=6), (200 if target == "members" else 204), 401, 403, 404)
+            assert_status(client.put(path, headers=actor.auth, json=payload), 401)
     finally:
         control.dispose()
 

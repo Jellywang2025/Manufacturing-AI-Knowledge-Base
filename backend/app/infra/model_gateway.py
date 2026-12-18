@@ -143,7 +143,7 @@ class ModelGateway:
 
                 def send_body() -> Iterator[bytes]:
                     if authorize_body is not None:
-                        # 请求头已写出，释放配置锁，正文授权使用独立事务再核验。
+                        # 请求头已写出，正文授权可以用独立事务再核验。
                         header_permission.close()
                         body_permission.enter_context(authorize_body())
                     # 传输层发送这一块之后继续迭代。响应等待期间允许撤权。
@@ -186,7 +186,12 @@ class ModelGateway:
             raise ModelUnavailable() from None
 
     def embeddings(
-        self, config: ModelConfig, texts: list[str], *, authorize: AuthorizeBody | None = None
+        self,
+        config: ModelConfig,
+        texts: list[str],
+        *,
+        authorize: AuthorizeBody | None = None,
+        authorize_body: AuthorizeBody | None = None,
     ) -> list[list[float]]:
         entries = self._post(
             config.embedding_override or config,
@@ -194,6 +199,7 @@ class ModelGateway:
             {"model": self.embedding_model(config), "input": texts},
             16_000_000,
             authorize,
+            authorize_body=authorize_body,
         )
         try:
             vectors = sorted(entries["data"], key=lambda entry: entry["index"])

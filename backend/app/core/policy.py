@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import String, and_, cast, literal, or_, select
+from sqlalchemy import Select, String, and_, cast, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
@@ -354,16 +354,25 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
 
 
 def require_fresh_web_authority(
-    db: Session, context: PermissionContext, permission: str | None = None
+    db: Session,
+    context: PermissionContext,
+    permission: str | None = None,
+    *,
+    related_users: Select[tuple[int]] | None = None,
 ) -> User:
     if context.credential_type != "web":
         raise HTTPException(403, "此操作需要使用工作台账号登录")
-    user = db.scalar(
+    parties = User.id == context.user_id
+    if related_users is not None:
+        parties = or_(parties, User.id.in_(related_users))
+    locked = db.scalars(
         select(User)
-        .where(User.id == context.user_id)
+        .where(parties)
+        .order_by(User.id)
         .with_for_update(read=True)
         .execution_options(populate_existing=True)
-    )
+    ).all()
+    user = next((account for account in locked if account.id == context.user_id), None)
     require_current_web_session(context, user)
     if user is None or user.must_change_password or not active_user(db, user):
         raise _unauthorized()

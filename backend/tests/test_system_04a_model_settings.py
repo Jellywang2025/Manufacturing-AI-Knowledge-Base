@@ -19,7 +19,7 @@ from test_knowledge_library_contract import (
     user_access,
 )
 
-from app.modules.knowledge import preview
+from app.modules.knowledge import preview, review_router
 from tests.test_analytics_overview_contract import account
 from tests.test_system_contract import (
     API,
@@ -218,11 +218,15 @@ def test_ac01_candidate_test_and_per_workspace_model_consumption(
             assert_status(client.get(f"{API}/auth/me", headers=reader.auth), 200)
 
 
-def test_ac01_visual_config_changed_during_render_prevents_outbound_request(
+@pytest.mark.parametrize("stage", ["render", "queue"])
+@pytest.mark.parametrize("change", ["config", "logout"])
+def test_ac01_visual_change_before_the_sending_thread_prevents_outbound_request(
     open_client: OpenClient,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     loopback_model: tuple[str, list[tuple[str, str, str]]],
+    stage: str,
+    change: str,
 ) -> None:
     base, traffic = loopback_model
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
@@ -263,6 +267,7 @@ def test_ac01_visual_config_changed_during_render_prevents_outbound_request(
         vision("old")
         rendered, proceed = Event(), Event()
         render = preview.render_page
+        dispatch = review_router.to_thread
 
         def stop_before_outbound(*args, **kwargs):
             raster = render(*args, **kwargs)
@@ -270,7 +275,16 @@ def test_ac01_visual_config_changed_during_render_prevents_outbound_request(
             assert proceed.wait(8)
             return raster
 
-        monkeypatch.setattr(preview, "render_page", stop_before_outbound)
+        async def stop_in_queue(function, *args, **kwargs):
+            if function is review_router.visual_hints:
+                rendered.set()
+                assert await dispatch(proceed.wait, 8)
+            return await dispatch(function, *args, **kwargs)
+
+        if stage == "render":
+            monkeypatch.setattr(preview, "render_page", stop_before_outbound)
+        else:
+            monkeypatch.setattr(review_router, "to_thread", stop_in_queue)
         with ThreadPoolExecutor(max_workers=1) as requests:
             result = requests.submit(
                 client.post,
@@ -280,8 +294,11 @@ def test_ac01_visual_config_changed_during_render_prevents_outbound_request(
             )
             try:
                 assert rendered.wait(6)
-                vision("new")
+                if change == "config":
+                    vision("new")
+                else:
+                    assert_status(client.post(f"{API}/auth/logout", headers=admin), 204)
             finally:
                 proceed.set()
-            assert_status(result.result(timeout=6), 409)
+            assert_status(result.result(timeout=6), 409 if change == "config" else 401)
         assert not any("/vision/" in path for path, _, _ in traffic)

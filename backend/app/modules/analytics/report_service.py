@@ -283,9 +283,9 @@ def share(
     result = AnalysisResult.model_validate(run.snapshot)
     docs = [row for row in result.evidence if isinstance(row, DocumentEvidence)]
     ids = {row.document_id for row in docs}
-    # 和资料授权采用同一顺序，先锁资料，随后按 ID 一次锁定操作者和收件人。
-    lock_documents(db, workspace_id, ids)
+    # 等待组织事务时不占用工作空间行，再按资料和用户的固定顺序取锁。
     lock_organization(db, workspace_id)
+    lock_documents(db, workspace_id, ids)
     context = verify_scope(db, context, recipient_ids=user_ids)
     report, run = require_report(db, context, report_id, owner=True)
     require_snapshot_scope(context, run)

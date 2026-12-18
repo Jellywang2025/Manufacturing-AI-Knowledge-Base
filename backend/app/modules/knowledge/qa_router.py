@@ -216,7 +216,7 @@ class AskRequest:
     def outbound(self, config: ModelConfig, items: dict[str, material.Material]) -> Iterator[None]:
         with self.factory() as db:
             self.lock_current(db, config, items)
-            yield
+        yield
 
     def candidates(
         self, db: Session, config: ModelConfig, size: int
@@ -310,13 +310,14 @@ async def ask(
         if not first:
             return await run_in_threadpool(action.save, db, form.question, NO_EVIDENCE)
 
-    # 只在传输正文时固定当前权限和证据。等待模型响应时释放连接并允许业务写入。
+    # 发送前核验权限和证据，事务在网络调用前结束。
     try:
         (query,) = await to_thread(
             action.gateway.embeddings,
             config,
             [form.question],
             authorize=partial(action.outbound, config, {}),
+            authorize_body=partial(action.outbound, config, {}),
         )
         async with db_session(request) as db:
             items, cached = await run_in_threadpool(action.candidates, db, config, len(query))
@@ -327,6 +328,7 @@ async def ask(
                 config,
                 [item.text for item in window.values()],
                 authorize=partial(action.outbound, config, window),
+                authorize_body=partial(action.outbound, config, window),
             )
             if any(len(vector) != len(query) for vector in vectors):
                 raise ModelUnavailable()
@@ -346,6 +348,7 @@ async def ask(
             form.question,
             excerpt,
             authorize=partial(action.outbound, config, sources),
+            authorize_body=partial(action.outbound, config, sources),
         )
     except ModelUnavailable:
         async with db_session(request) as db:

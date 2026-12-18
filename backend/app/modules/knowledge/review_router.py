@@ -1,11 +1,12 @@
 from asyncio import to_thread
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
@@ -19,7 +20,7 @@ from app.core.policy import (
 )
 from app.infra.db import Database, db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway
-from app.modules.knowledge import preview, recognition_queue, review_service, service
+from app.modules.knowledge import preview, qa_material, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError
@@ -42,6 +43,14 @@ router = APIRouter(prefix="/knowledge", tags=["资料复核"], dependencies=[Dep
 require_visual_read = require_web_permission(READ)
 
 
+@dataclass(frozen=True, slots=True)
+class VisualSource:
+    context: PermissionContext
+    document: Document
+    watermark: tuple[int, str | None] | None
+    config: ModelConfig | None
+
+
 def visual_document(
     db: Session,
     request: Request,
@@ -59,7 +68,7 @@ def visual_source(
     document_id: int,
     form: VisualInput,
     render_locally: bool,
-) -> tuple[PermissionContext, Document, tuple[int, str | None] | None, ModelConfig | None]:
+) -> VisualSource:
     context, document = visual_document(db, request, credentials, document_id)
     if form.engine == "CLOUD":
         raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
@@ -80,7 +89,7 @@ def visual_source(
         if source == "workspace":
             config = configured
     db.expunge(document)
-    return context, document, watermark, config
+    return VisualSource(context, document, watermark, config)
 
 
 def current_visual_source(
@@ -91,7 +100,7 @@ def current_visual_source(
     form: VisualInput,
     render_locally: bool,
     original_context: PermissionContext,
-) -> tuple[PermissionContext, Document, tuple[int, str | None] | None, ModelConfig | None]:
+) -> VisualSource:
     try:
         return visual_source(db, request, credentials, document_id, form, render_locally)
     except HTTPException as error:
@@ -114,16 +123,43 @@ def current_visual_source(
         raise
 
 
+def require_current_visual_source(
+    db: Session, request: Request, credentials: HTTPAuthorizationCredentials | None,
+    form: VisualInput, offline: bool, expected: VisualSource,
+) -> None:
+    workspace = expected.context.selected_workspace()
+    qa_material.lock_material(db, workspace, expected.document.space_id, {expected.document.id})
+    qa_material.lock_readers(db, workspace, {service.actor_id(expected.context)})
+    current = current_visual_source(
+        db, request, credentials, expected.document.id, form, offline, expected.context,
+    )
+    if (
+        current.document.object_key != expected.document.object_key
+        or current.document.media_type != expected.document.media_type
+        or current.document.allow_download != expected.document.allow_download
+        or current.watermark != expected.watermark
+        or current.config != expected.config
+    ):
+        raise HTTPException(409, "资料授权或视觉配置已更新，请重试", headers=service.NO_STORE)
+
+
 def visual_hints(
-    gateway: ModelGateway,
-    raster: bytes,
-    config: ModelConfig | None,
+    request: Request, credentials: HTTPAuthorizationCredentials | None,
+    form: VisualInput, provider: OfflineOcr | OcrProvider, source: VisualSource, prepared: bytes,
 ) -> list[dict[str, Any]]:
+    offline = isinstance(provider, OfflineOcr)
+    factory: sessionmaker[Session] = request.app.state.session_factory
+    # 在线程真正运行时复查，避免发送任务在队列中等待时沿用旧授权。
+    with factory() as db:
+        require_current_visual_source(db, request, credentials, form, offline, source)
+    if not offline:
+        return provider.recognize_page(prepared, form.page_no, engine="LOCAL_VISION")
+    gateway: ModelGateway = request.app.state.model_gateway
     try:
         return (
-            gateway.local_visual_hints(raster)
-            if config is None
-            else gateway.local_visual_hints(raster, config)
+            gateway.local_visual_hints(prepared)
+            if source.config is None
+            else gateway.local_visual_hints(prepared, source.config)
         )
     except ValueError as error:
         raise HTTPException(503, str(error), headers=service.NO_STORE) from None
@@ -167,7 +203,7 @@ async def visual_review(
 ) -> dict[str, Any]:
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
     async with db_session(request) as db:
-        context, document, watermark, config = await run_in_threadpool(
+        source = await run_in_threadpool(
             visual_source,
             db,
             request,
@@ -177,56 +213,29 @@ async def visual_review(
             isinstance(provider, OfflineOcr),
         )
 
-    async def check_current_source() -> None:
-        async with db_session(request) as db:
-            _, current, current_watermark, current_config = await run_in_threadpool(
-                current_visual_source,
-                db,
-                request,
-                credentials,
-                document_id,
-                form,
-                isinstance(provider, OfflineOcr),
-                context,
-            )
-            if (
-                current.object_key != document.object_key
-                or current.media_type != document.media_type
-                or current.allow_download != document.allow_download
-                or current_watermark != watermark
-                or current_config != config
-            ):
-                raise HTTPException(
-                    409, "资料授权或视觉配置已更新，请重试", headers=service.NO_STORE
-                )
-
     # 原件读取、渲染与网络调用期间均不持有数据库会话。
     failure = None
     try:
-        data = await to_thread(original, request, context, document)
+        prepared = await to_thread(original, request, source.context, source.document)
         if isinstance(provider, OfflineOcr):
-            raster, _, _ = await to_thread(
+            prepared, _, _ = await to_thread(
                 preview.render_page,
-                data,
-                document.media_type,
+                prepared,
+                source.document.media_type,
                 form.page_no,
-                watermark,
+                source.watermark,
                 max_edge=1152,
             )
-            await check_current_source()
-            suggestions = await to_thread(
-                visual_hints, request.app.state.model_gateway, raster, config
-            )
-        else:
-            await check_current_source()
-            suggestions = await to_thread(
-                provider.recognize_page, data, form.page_no, engine="LOCAL_VISION"
-            )
+        suggestions = await to_thread(visual_hints, request, credentials, form, provider, source, prepared)
     except HTTPException as error:
         suggestions = []
         failure = error
     # 已撤权的会话不应收到本次视觉调用的结果或错误。
-    await check_current_source()
+    async with db_session(request) as db:
+        await run_in_threadpool(
+            require_current_visual_source, db, request, credentials, form,
+            isinstance(provider, OfflineOcr), source,
+        )
     if failure is not None:
         raise failure
     return {"page_no": form.page_no, "suggestions": suggestions}

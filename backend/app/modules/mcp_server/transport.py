@@ -326,7 +326,7 @@ class EnterpriseRequest:
 
     def analyze(
         self, scope: ApprovedScope, permission: str, form: AnalysisInput, call: ToolCallAudit
-    ) -> tuple[dict[str, Any], dict[int, str | None]]:
+    ) -> tuple[dict[str, Any], dict[int, str | None], ModelConfig | None]:
         # 场景实现由分析模块提供，企业消费只序列化同一个分析结果。
         service = import_module("app.modules.analytics.playbook_service")
         runtime = self.request.app.state
@@ -343,9 +343,18 @@ class EnterpriseRequest:
                 authorize_model_body=partial(
                     self.authorize_analysis_body, scope, permission, form.business_date, call
                 ),
+                preflight_model=partial(self.preflight_analysis_model, scope, permission, call),
             )
         serialized = result.model_dump(mode="json")
-        return serialized, tools.analysis_records(tools.analysis_documents(result))
+        return serialized, tools.analysis_records(tools.analysis_documents(result)), result.guidance_config
+
+    def preflight_analysis_model(
+        self, scope: ApprovedScope, permission: str, call: ToolCallAudit
+    ) -> None:
+        with self.request.app.state.session_factory() as db:
+            call.require_running()
+            if self.context(db, permission) != scope.context:
+                raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
 
     @contextmanager
     def authorize_analysis_body(
@@ -384,7 +393,7 @@ class EnterpriseRequest:
             ):
                 raise HTTPException(409, "归因依据或模型配置已变化，请重新分析")
             self.require_active_tool(db, call)
-            yield
+        yield
 
     def recheck_analysis(
         self,
@@ -412,11 +421,16 @@ class EnterpriseRequest:
         permission: str,
         scope: ApprovedScope,
         business_day: date,
-        analysis: tuple[dict[str, Any], dict[int, str | None]],
+        analysis: tuple[dict[str, Any], dict[int, str | None], ModelConfig | None],
     ) -> dict[str, Any]:
-        result, records = analysis
+        result, records, config = analysis
         with self.confirmed_source(db, permission, scope) as facts:
             self.recheck_analysis(db, facts, business_day, result, records)
+            runtime = self.request.app.state
+            if config is not None and effective_model(
+                db, facts.context.selected_workspace(), runtime.credential_cipher, runtime.model_gateway
+            )[0] != config:
+                raise HTTPException(409, "模型配置已变化，请重新运行分析")
             return tools.response_with_warnings("analyze_otc", result, scope.warnings)
 
     def release_documents(

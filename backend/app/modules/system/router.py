@@ -10,7 +10,6 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AwareDatetime, JsonValue
 from sqlalchemy import Select, select
-from starlette.concurrency import run_in_threadpool
 
 from app.core.audit_actions import AuditActionRegistry, audit_request
 from app.core.crypto import CredentialCipher
@@ -30,7 +29,7 @@ from app.core.policy import (
     workspace_target,
 )
 from app.core.security import LoginGuard, SessionTokens, hash_password, verify_password
-from app.infra.db import Database, db_session
+from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, validate_visual_url
 from app.modules.system import service
 from app.modules.system.models import (
@@ -832,7 +831,10 @@ def update_model_settings(
     db: Database,
     kind: ModelKind = "chat",
 ) -> None:
-    workspace_id = organization_write(db, context)
+    workspace_id = context.selected_workspace()
+    # 和发送前的配置复核使用同一行锁。配置写入仅需锁定当前 FDE 身份。
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(key_share=True))
+    require_fresh_web_authority(db, context)
     cipher: CredentialCipher = request.app.state.credential_cipher
     gateway: ModelGateway = request.app.state.model_gateway
     previous, source = service.effective_model(db, workspace_id, cipher, gateway, kind)
@@ -873,6 +875,8 @@ def model_test_config(
 ) -> tuple[PermissionContext, ModelConfig]:
     context = require_fde_admin(get_web_context(get_permission_context(request, db, credentials)))
     workspace = context.selected_workspace()
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True))
+    require_fresh_web_authority(db, context)
     cipher: CredentialCipher = request.app.state.credential_cipher
     gateway: ModelGateway = request.app.state.model_gateway
     config = (
@@ -895,25 +899,24 @@ def record_model_test(db: Database, context: PermissionContext, success: bool) -
 
 
 @organization.post("/settings/model/test", response_model=ConnectionView)
-async def test_model_connection(
+def test_model_connection(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     form: ModelSettingsInput | None = None,
     kind: ModelKind = "chat",
 ) -> ConnectionView:
-    async with db_session(request) as db:
-        context, config = await run_in_threadpool(
-            model_test_config, request, db, credentials, kind, form
-        )
+    factory = request.app.state.session_factory
+    with factory() as db:
+        context, config = model_test_config(request, db, credentials, kind, form)
     gateway: ModelGateway = request.app.state.model_gateway
     if kind == "vision" and config.base_url:
         try:
             validate_visual_url(config.base_url)
         except ValueError:
             config = ModelConfig(base_url="", model_name="")
-    success = await run_in_threadpool(gateway.test_connection, config)
-    async with db_session(request) as db:
-        await run_in_threadpool(record_model_test, db, context, success)
+    success = gateway.test_connection(config)
+    with factory() as db:
+        record_model_test(db, context, success)
     return ConnectionView(success=success)
 
 

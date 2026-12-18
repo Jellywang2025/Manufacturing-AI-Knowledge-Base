@@ -35,15 +35,20 @@ class ScopeEnvelope(BaseModel):
 
 
 def verify_scope(
-    db: Session, context: PermissionContext, *, recipient_ids: set[int] | None = None
+    db: Session,
+    context: PermissionContext,
+    *,
+    recipient_ids: set[int] | None = None,
+    lock: bool = True,
 ) -> PermissionContext:
-    """使用统一鉴权重新核对范围。岗位配置行锁持续至业务事务结束。"""
+    """重新核对范围。读取快照可在取得资料锁后再次执行带锁核对。"""
     workspace = context.selected_workspace()
     actor = context.user_id
-    parties = select(User.id).where(
-        or_(User.id == actor, (User.workspace_id == workspace) & User.id.in_(recipient_ids or ()))
-    )
-    lock_readers(db, workspace, parties)
+    if lock:
+        parties = select(User.id).where(
+            or_(User.id == actor, (User.workspace_id == workspace) & User.id.in_(recipient_ids or ()))
+        )
+        lock_readers(db, workspace, parties)
     db.expire_all()
     user = db.get(User, actor) if actor is not None else None
     require_current_web_session(context, user)

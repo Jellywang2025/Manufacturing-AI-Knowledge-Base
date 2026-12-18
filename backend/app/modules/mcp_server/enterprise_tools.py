@@ -305,7 +305,6 @@ class DocumentSearch:
         expected: dict[str, qa_material.Material],
     ) -> Iterator[None]:
         with self.factory() as db, self.confirmed_source(db) as facts:
-            # 模型网关在请求正文传完时释放本作用域，响应等待期间允许令牌吊销。
             identity = facts.context
             if identity != context:
                 raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
@@ -317,7 +316,7 @@ class DocumentSearch:
             if current != config or not expected.keys() <= items.keys():
                 raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
             self.check_lifetime(db)
-            yield
+        yield
 
     def confirm(
         self, db: Session, context: PermissionContext, ranked: RankedDocuments
@@ -345,6 +344,7 @@ class DocumentSearch:
             config,
             [self.form.query],
             authorize=partial(self.outbound, context, config, {}),
+            authorize_body=partial(self.outbound, context, config, {}),
         )
         async with db_session(self.request) as db:
             latest, current, candidates = await run_in_threadpool(self.snapshot, db)
@@ -366,6 +366,7 @@ class DocumentSearch:
                 config,
                 [item.text for item in window.values()],
                 authorize=partial(self.outbound, context, config, window),
+                authorize_body=partial(self.outbound, context, config, window),
             )
             if any(len(vector) != len(query) for vector in vectors):
                 raise ModelUnavailable()

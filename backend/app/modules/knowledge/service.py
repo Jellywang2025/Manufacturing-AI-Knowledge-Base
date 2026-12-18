@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from minio.error import MinioException
-from sqlalchemy import Select, delete, select
+from sqlalchemy import Select, delete, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 from urllib3.exceptions import HTTPError
@@ -117,12 +117,16 @@ def save_space(
     db: Session, context: PermissionContext, form: SpaceInput, space: Space | None = None
 ) -> Space:
     workspace_id = context.selected_workspace()
-    require_fresh_web_authority(db, context, MANAGE)
-    if space is not None:
-        space_for(db, context, space.id, operation=MANAGE)
     members = set(form.member_ids)
     if not context.is_fde_admin:
         members.add(actor_id(context))
+    snapshot = space_membership(db, space) if space is not None else None
+    # 成员外键与权限日志会引用这些员工，和批量撤权使用相同的用户 ID 锁顺序。
+    related = members | (set(snapshot.member_ids) if snapshot is not None else set())
+    accounts = select(User.id).where(User.workspace_id == workspace_id, User.id.in_(related))
+    require_fresh_web_authority(db, context, MANAGE, related_users=accounts)
+    if space is not None:
+        space_for(db, context, space.id, operation=MANAGE)
     actual = set(
         db.scalars(select(User.id).where(User.workspace_id == workspace_id, User.id.in_(members)))
     )
@@ -137,7 +141,7 @@ def save_space(
         db.add(space)
         db.flush()
     else:
-        snapshot = space_membership(db, space)
+        assert snapshot is not None
         previous_membership = {"name": snapshot.name, "member_ids": sorted(snapshot.member_ids)}
         if form.revision is not None and form.revision != snapshot.revision:
             raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
@@ -506,13 +510,22 @@ def department_grant_logs(
 def update_acl(
     db: Session, context: PermissionContext, document: Document, form: AccessInput
 ) -> None:
-    require_fresh_web_authority(db, context, MANAGE)
+    old = read_acl(db, document)
+    space_members = select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id)
+    old_grantees = {grant.user_id for grant in old.user_grants}
+    grantees = old_grantees | {grant.user_id for grant in form.user_grants}
+    affected = select(User.id).where(
+        or_(
+            (User.workspace_id == context.selected_workspace())
+            & or_(User.id.in_(grantees), User.id.in_(space_members)),
+            User.is_fde_admin & User.workspace_id.is_(None) & User.id.in_(old_grantees),
+        )
+    )
+    require_fresh_web_authority(db, context, MANAGE, related_users=affected)
     editable_document(db, context, document.id)
     verify_targets(db, context, form)
-    old = read_acl(db, document)
     if form.revision is not None and form.revision != old.revision:
         raise HTTPException(409, "文件授权已更新，请关闭后重新打开授权设置", headers=NO_STORE)
-    space_members = select(SpaceMember.user_id).where(SpaceMember.space_id == document.space_id)
     readers = read_eligible_user_ids(db, context.selected_workspace(), space_members)
     before = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
     db.execute(delete(UserGrant).where(UserGrant.document_id == document.id))

@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
+from secrets import token_urlsafe
 from threading import Event, Thread
 from typing import cast
 
@@ -12,9 +13,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from httpcore._sync.http11 import HTTP11Connection
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from starlette.requests import Request
-from test_analytics_playbook_contract import COLLECTION, PlaybookCase
+from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 
@@ -24,6 +25,10 @@ from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
 from app.modules.analytics.playbook_service import AnalysisResult, analyze_otc, calculate_otc_facts
+from app.modules.analytics.report_models import AnalysisRun
+from app.modules.knowledge.models import Document
+from app.modules.system.models import User, Workspace
+from tests.test_system_contract import API, MODEL_SETTINGS, assert_status
 
 
 def test_gateway_holds_the_guard_only_across_the_real_http_body(
@@ -223,3 +228,51 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
         monkeypatch.setattr(state.model_gateway, "available", lambda _config: False)
         assert run().metrics["overdue_receivables"] == 450
         assert events == []
+
+
+def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    if state.session_factory.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("使用 PostgreSQL 行锁验证发送边界")
+    document = case.documents["private"].id
+    sent: list[bytes] = []
+    stage = "headers"
+    config = state.model_gateway.default
+
+    def lock_rows() -> None:
+        # 从独立事务取得排他锁。持有模型校验事务时 NOWAIT 会立即失败。
+        with state.session_factory.begin() as verifier:
+            for table, row in (
+                (Workspace, case.chair.workspace), (Document, document), (User, case.chair.id)
+            ):
+                assert verifier.scalar(select(table.id).where(table.id == row).with_for_update(nowait=True)) == row
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{config.base_url}/chat/completions"
+        lock_rows()
+        if stage == "headers":
+            assert_status(case.client.put(MODEL_SETTINGS, headers=case.admin, json={
+                "base_url": config.base_url,
+                "model_name": config.model_name,
+                "api_key": token_urlsafe(24),
+            }), 204)
+        assert isinstance(request.stream, httpx.SyncByteStream)
+        for block in request.stream:
+            lock_rows()
+            sent.append(block)
+        if stage == "response":
+            assert_status(case.client.post(f"{API}/auth/logout", headers=case.chair.auth), 204)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    payload = {"scene": COLLECTION, "business_date": case.today.isoformat()}
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json=payload), 409)
+    assert not sent
+    stage = "response"
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json=payload), 401)
+    assert sent
+    with state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
