@@ -2,9 +2,11 @@
 
 import asyncio
 import csv
+import json
 import os
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from io import BytesIO, StringIO
 from threading import Event
 from time import perf_counter
@@ -20,6 +22,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 from test_mcp_enterprise_contract import (
     CON,
+    ORD,
     ORDERS,
     Case,
     case,  # noqa: F401
@@ -51,6 +54,7 @@ pytestmark = [
 ]
 ROW_COUNT = 100_000
 TABLE = "raw_mcp_sales_orders"
+DETAIL_ORDER = f"{ORD}1"
 HEADER = (
     "sales_order_no",
     "contract_no",
@@ -83,19 +87,24 @@ def upload_payload(
     return buffer.getvalue()
 
 
-def fixture_payload(fixture: Case, suffix: str) -> tuple[bytes, tuple[str, ...]]:
+def fixture_payload(
+    fixture: Case, suffix: str, *, include_detail_probe: bool = False,
+) -> tuple[bytes, tuple[str, ...]]:
     denied_owner, denied_dept = fixture.owners[-1]
     due = fixture.day(2)
     extras = ("工" * 22 + "甲", "工" * 22 + "乙") if suffix == ".xlsx" else ()
-    payload = upload_payload(
-        suffix,
-        (*HEADER, *extras),
-        (
-            (f"MASS-{i}", f"{CON}4", "P-01", 1, 3, due, denied_owner, denied_dept)
-            + (("甲值", "乙值") if extras else ())
-            for i in range(ROW_COUNT)
-        ),
-    )
+    appended = ("甲值", "乙值") if extras else ()
+
+    def rows() -> Iterable[tuple[object, ...]]:
+        start = 0
+        if include_detail_probe:
+            # 同一授权订单在新批次留出不同数量和日期，提交前仍应看到唯一旧明细。
+            yield (DETAIL_ORDER, f"{CON}1", "P-01", 1, 3, fixture.day(3), *fixture.owners[0], *appended)
+            start = 1
+        for index in range(start, ROW_COUNT):
+            yield (f"MASS-{index}", f"{CON}4", "P-01", 1, 3, due, denied_owner, denied_dept, *appended)
+
+    payload = upload_payload(suffix, (*HEADER, *extras), rows())
     return payload, extras
 
 
@@ -181,7 +190,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
     expected = {item["sales_order_no"] for item in web_overview(fixture, "DEPT_ONLY")["orders"]}
     assert expected
     expand = suffix == ".xlsx"
-    payload, extra = fixture_payload(fixture, suffix)
+    payload, extra = fixture_payload(fixture, suffix, include_detail_probe=True)
     observed = Event()
     release = Event()
     timing: dict[str, float] = {}
@@ -255,6 +264,24 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                     assert {row["sales_order_no"] for row in app["orders"]} == expected
                     assert answer["mapping_version_id"] == app["mapping_version_id"]
                     assert answer["ruling_version_id"] == app["ruling_version_id"]
+                    (mcp_detail,) = (row for row in answer["rows"] if row["sales_order_no"] == DETAIL_ORDER)
+                    (web_detail,) = (row for row in app["orders"] if row["sales_order_no"] == DETAIL_ORDER)
+                    assert mcp_detail == web_detail
+                    assert mcp_detail["promised_date"] == fixture.day(2)
+                    assert Decimal(mcp_detail["order_quantity"]) == 11
+                    assert Decimal(mcp_detail["unshipped_quantity"]) == 5
+                    assert mcp_detail["labels"] == ["临期未发齐"]
+                    assert mcp_detail["reference_letters"] == []
+                    assert mcp_detail["review_sources"] == mcp_detail["review_shipment_nos"] == []
+                    (shipment,) = mcp_detail["shipments"]
+                    assert shipment["shipment_no"] == "AC05-SH-1"
+                    assert shipment["shipped_date"] == fixture.day(-7)
+                    assert shipment["signed_date"] == fixture.day(-6)
+                    assert Decimal(shipment["shipped_quantity"]) == Decimal(shipment["signed_quantity"]) == 6
+                    assert Decimal(shipment["difference_quantity"]) == 0
+                    bodies = json.dumps([answer["rows"], app["orders"]])
+                    assert all(f"{ORD}{index}" not in bodies for index in (2, 3, 4))
+                    assert "MASS-" not in bodies
                     with raw_at(isolated_env, fixture.workspace) as raw:
                         version = raw.connection.exec_driver_sql(
                             "SHOW server_version_num"
@@ -307,7 +334,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                 "query_string": b"",
                 "headers": [(b"x-workspace-id", str(fixture.workspace).encode())],
             }
-            keys = {f"MASS-{i}" for i in range(ROW_COUNT)} | {"'; %\r\n合同"}
+            keys = {f"MASS-{i}" for i in range(1, ROW_COUNT)} | {DETAIL_ORDER, "'; %\r\n合同"}
             access = QueryAccess(
                 fixture.workspace,
                 TABLE,
@@ -345,7 +372,7 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                 routed: list[list[int]] = []
 
                 def observe_bind(_conn, _cursor, template, parameters, *_args):
-                    assert "MASS-" not in template and "ANY" in template
+                    assert "MASS-" not in template and DETAIL_ORDER not in template and "ANY" in template
                     if "layout_batches" in parameters:
                         routed.append(parameters["layout_batches"])
                     else:
@@ -355,16 +382,20 @@ def test_copy_overlaps_actual_web_and_mcp_queries_without_ddl_blocking(
                 event.listen(raw.connection, "before_cursor_execute", observe_bind)
                 try:
                     assert sum(1 for _ in checked_select(sql, access, admin).rows(raw)) == ROW_COUNT
-                    assert not list(checked_select(sql, access, current).rows(raw))
+                    assert list(checked_select(sql, access, current).rows(raw)) == [(DETAIL_ORDER,)]
                 finally:
                     event.remove(raw.connection, "before_cursor_execute", observe_bind)
                 assert routed == [[result["batch_id"]], [result["batch_id"]]]
                 assert len(captured) == 2 and all(
                     chars < 2000 and length == ROW_COUNT + 1 for chars, length in captured
                 )
-    assert {
-        row["sales_order_no"] for row in web_overview(fixture, "DEPT_ONLY")["orders"]
-    } == expected
+    committed_orders = web_overview(fixture, "DEPT_ONLY")["orders"]
+    assert {row["sales_order_no"] for row in committed_orders} == expected
+    (committed_detail,) = (row for row in committed_orders if row["sales_order_no"] == DETAIL_ORDER)
+    (new_source,) = (
+        row for row in committed_detail["review_sources"] if row["batch_id"] == result["batch_id"]
+    )
+    assert new_source["promised_date"] == fixture.day(3) and Decimal(new_source["order_quantity"]) == 1
     start = timing["upload_enter"]
     print(
         f"{suffix} phase_seconds={ {phase: round(value - start, 4) for phase, value in timing.items()} }"

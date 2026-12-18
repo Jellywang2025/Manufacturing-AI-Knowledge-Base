@@ -8,11 +8,14 @@ from threading import Barrier
 
 import pytest
 from httpx import Response
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.modules.ontology import router_ruling
-from app.modules.system.models import AuditLog
-from tests.raw_warehouse_support import isolated_raw_database
+from app.modules.ontology.ruling_models import RulingSnapshot, RulingVersion
+from app.modules.ontology.ruling_service import CONFIRM, CREATE
+from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User
+from tests.raw_warehouse_support import backend_pid, isolated_raw_database, wait_for_blocked_session
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
     DISPATCH_FIELDS,
@@ -79,6 +82,74 @@ def test_concurrent_ruling_confirmation_retries_and_the_same_date_cannot_be_repl
     assert confirm(case, card, winner["method"], FIRST_DAY) == winner
     assert read(case.client, case.clerk, f"{card}/versions").json() == [winner]
     assert len(read(case.client, case.clerk, f"{card}/audit-logs").json()) == 1
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RULING_TEST_POSTGRES_URL"), reason="需要 PostgreSQL 账号行锁",
+)
+@pytest.mark.parametrize("case", ["configured"], indirect=True)
+@pytest.mark.parametrize("operation", ["confirm", "published", "recalculated"])
+@pytest.mark.parametrize("change", ["permission", "scope"])
+def test_ruling_rechecks_role_after_waiting_for_actor_lock(
+    case: RulingCase, operation: str, change: str,
+) -> None:
+    card = create_card(case)
+    card_id = int(card.rsplit("/", 1)[-1])
+    user_id = case.card_input["owner_user_id"]
+    assert isinstance(user_id, int)
+    role_id = int(case.role_id)
+    factory = case.client.app.state.session_factory  # type: ignore[union-attr]
+    if operation == "confirm":
+        target = f"{card}/versions"
+        payload = {"method": SHIP, "effective_on": FIRST_DAY}
+        permission = CONFIRM
+    else:
+        confirm(case, card, SHIP, FIRST_DAY)
+        target = f"{card}/snapshots"
+        payload = {"business_date": BEFORE_SWITCH, "mode": operation}
+        if operation == "recalculated":
+            payload["method"] = SHIP
+        permission = CREATE
+
+    def history(db: Session) -> tuple[int | None, int | None, int | None]:
+        return (
+            db.scalar(select(func.count()).select_from(RulingVersion).where(
+                RulingVersion.card_id == card_id,
+            )),
+            db.scalar(select(func.count()).select_from(RulingSnapshot).where(
+                RulingSnapshot.card_id == card_id,
+            )),
+            db.scalar(select(func.count()).select_from(AuditLog).where(
+                AuditLog.workspace_id == case.workspace_id,
+                AuditLog.resource_id == card_id,
+                AuditLog.action == f"ontology.ruling.{operation}",
+            )),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool, factory() as changing:
+        before = history(changing)
+        actor = changing.get(User, user_id, with_for_update=True)
+        assert actor is not None
+        auth_version = actor.auth_version
+        pending = pool.submit(case.client.post, target, headers=case.owner, json=payload)
+        wait_for_blocked_session(factory, backend_pid(changing))
+        # 只调整有效权限，独立验证最终门禁。组织管理正式入口另有会话版本失效。
+        if change == "permission":
+            changing.execute(delete(RolePermission).where(
+                RolePermission.role_id == role_id, RolePermission.permission_code == permission,
+            ))
+        else:
+            role = changing.get(Role, role_id)
+            assert role is not None
+            role.data_scope = DataScope.SELF_ONLY
+        changing.commit()
+        result = pending.result(timeout=10)
+
+    assert_status(result, 403)
+    with factory() as db:
+        actor = db.get(User, user_id)
+        assert actor is not None and actor.auth_version == auth_version
+        assert history(db) == before
 
 
 def test_card_and_published_result_retries_preserve_the_original(

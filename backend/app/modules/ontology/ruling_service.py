@@ -75,7 +75,13 @@ def eligible_owners(db: Session, workspace_id: int, user_id: int | None = None) 
 def ensure_current_access(
     db: Session, context: PermissionContext, permission: str, *, lock_actor: bool = False,
 ) -> User:
-    # 同一查询复核操作权限与数据范围，写入等待锁后再次核对。
+    if lock_actor:
+        actor = (
+            db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+            if context.user_id is not None else None
+        )
+        require_current_web_session(context, actor)
+    # 锁等待结束后再用新语句读取权限与范围，避免沿用等待之前的语句快照。
     query = (
         select(User).where(User.is_fde_admin.is_(True))
         if context.is_fde_admin
@@ -84,7 +90,7 @@ def ensure_current_access(
     query = query.where(
         User.id == context.user_id, User.must_change_password.is_(False)
     ).execution_options(populate_existing=True)
-    user = db.scalar(query.with_for_update(read=True, of=User) if lock_actor else query)
+    user = db.scalar(query)
     if user is None:
         raise HTTPException(403, "当前账号缺少操作权限")
     require_current_web_session(context, user)
