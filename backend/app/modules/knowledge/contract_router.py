@@ -14,6 +14,7 @@ from app.modules.knowledge.contract_projection_service import (
     contract_records,
     link_number,
     link_view,
+    lock_contract_confirmation,
     lock_mapping,
     original_contract,
     require_contract_access,
@@ -98,9 +99,8 @@ def set_link(
     require_contract_access(db, context, document_permission=MANAGE)
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
-    # 资料写入在空间锁内写审计外键，先占工作空间锁会与这些写入形成反向等待。
+    lock_contract_confirmation(db, workspace)
     service.space_for(db, context, document.space_id, lock=True, operation=MANAGE)
-    lock_mapping(db, workspace, write=True)
     document = service.editable_document(db, context, document_id, lock=True)
     current = authorize()
     require_contract_access(db, current, document_permission=MANAGE)

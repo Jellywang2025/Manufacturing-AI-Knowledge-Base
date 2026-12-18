@@ -437,6 +437,11 @@ def lock_mapping(db: Session, workspace: int, *, write: bool = False) -> None:
     db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=not write))
 
 
+def lock_contract_confirmation(db: Session, workspace: int) -> None:
+    # 与资料证据读取使用相同锁顺序，同时允许资料审计外键取得 KEY SHARE。
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(key_share=True))
+
+
 def link_view(record: ContractRecord | None) -> dict[str, str | None]:
     if record is None:
         return {"status": "NEEDS_REVIEW", "record_id": None}

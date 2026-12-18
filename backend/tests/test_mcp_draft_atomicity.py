@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import cast
 
 import pytest
@@ -12,7 +13,8 @@ from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F
 
 from app.modules.knowledge import service as knowledge
 from app.modules.knowledge.models import Document, Space
-from app.modules.mcp_server.models import GovernanceDraft
+from app.modules.mcp_server import publication_service
+from app.modules.mcp_server.models import GovernanceDraft, Publication
 from app.modules.ontology import mapping_service, ruling_service
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard
@@ -20,7 +22,15 @@ from app.modules.system.models import AuditLog, User
 from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_analytics_overview_contract import account
 from tests.test_knowledge_upload_atomicity import short_upload_session
-from tests.test_mcp_enterprise_contract import Case
+from tests.test_mcp_enterprise_contract import (
+    PUBLICATION,
+    Case,
+    confirm_ruling,
+    land_warehouse,
+    readiness,
+    register_gap,
+    warning_revision,
+)
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import (
     AUDIT_LOGS,
@@ -172,6 +182,74 @@ def test_acl_validates_web_session_after_waiting_for_space_lock(
     )
     assert_status(invoke(path, headers=admin, json=body), 200 if entry == "draft" else 204)
     assert scenario.current() != original
+
+
+@pytest.mark.parametrize("entry", ["web", "draft"])
+@pytest.mark.parametrize("change", ["enable", "confirm_warnings", "disable"])
+def test_publication_rechecks_web_session_before_writing(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, entry: str, change: str,
+) -> None:
+    scenario: Case = request.getfixturevalue("case")
+    client, admin = scenario.client, scenario.admin
+    yellow = change == "confirm_warnings"
+    confirm_ruling(scenario, land_warehouse(scenario, local_gap=yellow))
+    if yellow:
+        register_gap(scenario)
+    if change == "disable":
+        assert_status(client.put(PUBLICATION, headers=admin, json={"published": True}), 204)
+    original = readiness(scenario)
+    enabled = change != "disable"
+    proposal = None
+    body: JsonObject = {"published": enabled}
+    if entry == "draft":
+        proposal = submit_proposal(scenario, "publication", body)
+        path = f"{DRAFTS}/{proposal['id']}/confirm"
+        invoke = client.post
+        body = {}
+    else:
+        path = PUBLICATION
+        invoke = client.put
+    if yellow:
+        body["warning_revision"] = warning_revision(original)
+        if entry == "web":
+            body["confirm_warnings"] = True
+    before_audit = {row["id"] for row in audit(scenario)}
+    short, expire = short_upload_session(client.app, admin, monkeypatch)  # type: ignore[arg-type]
+    original_evaluation = publication_service.evaluated_source
+    original_get = Session.get
+
+    @contextmanager
+    def expire_after_evaluation(*args, **kwargs):
+        with original_evaluation(*args, **kwargs) as evaluated:
+            yield evaluated
+        expire()
+
+    def expire_after_read(db, entity, *args, **kwargs):
+        result = original_get(db, entity, *args, **kwargs)
+        if entity is Publication and kwargs.get("populate_existing"):
+            expire()
+        return result
+
+    with monkeypatch.context() as timed:
+        if enabled:
+            timed.setattr(publication_service, "evaluated_source", expire_after_evaluation)
+        else:
+            timed.setattr(Session, "get", expire_after_read)
+        denied = invoke(path, headers=short, json=body)
+    assert_status(denied, 401)
+    after = readiness(scenario)
+    assert (after["enabled"], after["published"]) == (original["enabled"], original["published"])
+    if proposal is not None:
+        assert read(client, admin, f"{DRAFTS}/{proposal['id']}")["status"] == "PENDING"
+    assert not any(
+        row["id"] not in before_audit
+        and row["action"] in {
+            "mcp.publication.enable", "mcp.publication.disable", "mcp.fde.draft.confirm",
+        }
+        for row in audit(scenario)
+    )
+    assert_status(invoke(path, headers=admin, json=body), 200 if entry == "draft" else 204)
+    assert readiness(scenario)["published"] is enabled
 
 
 @pytest.mark.parametrize("operation", DRAFT_SCENARIOS)

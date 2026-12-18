@@ -1,13 +1,16 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
-from threading import Event
+from functools import wraps
+from inspect import signature
+from threading import Event, Lock
 
 import pytest
 from httpx import Response
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -137,29 +140,106 @@ def test_warehouse_filters_preserve_v1_sql_trim(isolated_env: dict[str, str]) ->
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的活动事务视图",
 )
 def test_settlement_attachment_storage_has_no_open_database_transaction(
-    case: Case, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    case: Case, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,  # noqa: F811
 ) -> None:
     state = case.client.app.state  # type: ignore[union-attr]
     storage: StorageProvider = state.storage_provider
     put, get = storage.put, storage.get
     protocol: list[str] = []
+    request_db: ContextVar[Session] = ContextVar("settlement_request_db")
+    factory = state.session_factory
+    engine = factory.kw["bind"]
+    owners: dict[int, Session | None] = {}
+    pool_events: list[tuple[int, str, str]] = []
+    guard = Lock()
 
-    def assert_no_transaction() -> None:
-        with state.session_factory() as observer:
-            assert observer.connection().dialect.name == "postgresql"
-            assert observer.scalar(text("""
-                SELECT count(*) FROM pg_stat_activity
-                WHERE datname = current_database() AND pid <> pg_backend_pid()
-                    AND xact_start IS NOT NULL
-            """)) == 0
+    def on_checkout(driver, _record, _proxy) -> None:
+        pid = driver.info.backend_pid
+        with guard:
+            owners[pid] = None
+            pool_events.append((pid, "checkout", driver.info.transaction_status.name))
+
+    def on_checkin(driver, _record) -> None:
+        if driver is not None:
+            pid = driver.info.backend_pid
+            with guard:
+                owners.pop(pid, None)
+                pool_events.append((pid, "checkin", driver.info.transaction_status.name))
+
+    def on_begin(db: Session, _transaction, connection) -> None:
+        pid = connection.connection.driver_connection.info.backend_pid
+        with guard:
+            owners[pid] = db
+            db.info.setdefault("settlement_test_pids", set()).add(pid)
+
+    for target, name, callback in (
+        (engine.pool, "checkout", on_checkout),
+        (engine.pool, "checkin", on_checkin),
+        (factory, "after_begin", on_begin),
+    ):
+        event.listen(target, name, callback)
+        request.addfinalizer(lambda target=target, name=name, callback=callback: (
+            event.remove(target, name, callback)
+        ))
+    observer = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    request.addfinalizer(observer.close)
+
+    def follow_request(operation):
+        parameters = signature(operation)
+
+        @wraps(operation)
+        def invoke(*args, **kwargs):
+            binding = request_db.set(parameters.bind(*args, **kwargs).arguments["db"])
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                request_db.reset(binding)
+
+        return invoke
+
+    for name in ("save_supplement", "read_supplement_attachment"):
+        monkeypatch.setattr(supplement_service, name, follow_request(getattr(supplement_service, name)))
+
+    def assert_no_transaction(phase: str, *, other_pid: int | None = None) -> None:
+        db = request_db.get()
+        pids = db.info["settlement_test_pids"]
+        assert pids and not db.in_transaction()
+        with guard:
+            active = observer.execute(text("""
+                SELECT activity.pid, activity.backend_type, activity.state,
+                    activity.xact_start IS NOT NULL AS in_transaction,
+                    EXISTS (SELECT 1 FROM pg_locks AS locks WHERE locks.pid = activity.pid) AS has_lock
+                FROM pg_stat_activity AS activity
+                WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()
+            """)).all()
+            returned = pids.difference(owners)
+            reused = pids.intersection(owners)
+            assert all(owner is not db for owner in owners.values())
+            relevant_events = [entry for entry in pool_events if entry[0] in pids]
+            assert all((pid, "checkin", "IDLE") in relevant_events for pid in pids)
+            related = [
+                (row.pid, row.backend_type, row.state, row.in_transaction, row.has_lock, row.pid in owners)
+                for row in active if row.in_transaction or row.has_lock or row.pid in pids
+            ]
+            print(
+                f"SETTLEMENT_DB {phase} request_pids={sorted(pids)} returned={sorted(returned)} "
+                f"reused_by_other={sorted(reused)} sampled={related} pool={relevant_events}"
+            )
+            assert all(
+                not row.in_transaction and not row.has_lock for row in active if row.pid in returned
+            )
+            if other_pid is not None:
+                assert any(row.pid == other_pid and row.in_transaction for row in active)
 
     def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
-        assert_no_transaction()
+        assert_no_transaction("put")
         protocol.append("put")
         return put(namespace, workspace, key, data, **kwargs)
 
     def observe_get(namespace: str, workspace: str | int, key: str) -> bytes:
-        assert_no_transaction()
+        assert_no_transaction("get")
+        with factory() as independent:
+            assert_no_transaction("get_with_other_session", other_pid=backend_pid(independent))
         protocol.append("get")
         return get(namespace, workspace, key)
 
@@ -181,7 +261,7 @@ def test_settlement_attachment_storage_has_no_open_database_transaction(
     assert downloaded.content == document and protocol == ["put", "get"]
 
     def revoke_during_get(namespace: str, workspace: str | int, key: str) -> bytes:
-        assert_no_transaction()
+        assert_no_transaction("get_with_revocation")
         with state.session_factory.begin() as db:
             reader = db.get(User, case.reader.id, with_for_update=True)
             assert reader is not None

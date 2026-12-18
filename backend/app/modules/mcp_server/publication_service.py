@@ -2,12 +2,13 @@ from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, get_permission_context, require_web_permission
+from app.core.policy import PermissionContext, require_web_permission
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.readiness_service import evaluated_source, lock_publication_workspace
 from app.modules.mcp_server.schemas import PUBLISH, PublicationInput
 from app.modules.system.service import audit
+from app.web_authority import current_web_authority
 
 require_publisher = require_web_permission(PUBLISH)
 NO_STORE = {"Cache-Control": "no-store"}
@@ -23,7 +24,7 @@ def stage_publication(
     workspace = context.selected_workspace()
     lock_readers(db, workspace, {context.user_id} if context.user_id is not None else set())
     lock_publication_workspace(db, workspace)
-    context = require_publisher(get_permission_context(request, db, credentials))
+    context = require_publisher(current_web_authority(request, db, context, credentials))
     previous = db.get(Publication, workspace, populate_existing=True)
     was_enabled = previous.enabled if previous is not None else False
     was_published = None
@@ -48,6 +49,7 @@ def stage_publication(
                     raise HTTPException(
                         409, "请重新查看并确认当前数据缺口及调用限制", headers=NO_STORE
                     )
+    context = require_publisher(current_web_authority(request, db, context, credentials))
     db.merge(
         Publication(workspace_id=workspace, enabled=form.published, confirmed_warnings=confirmed)
     )
