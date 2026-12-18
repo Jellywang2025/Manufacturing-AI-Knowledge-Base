@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator, Iterator
+from functools import partial
 from typing import Annotated
 from urllib.parse import quote
 
@@ -30,6 +31,7 @@ from app.modules.fde_checklist.service import (
 )
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.service import NO_STORE
+from app.modules.knowledge.web_upload_authority import Bearer, current_upload_authority
 from app.modules.system.schemas import Id
 
 router = APIRouter(prefix="/fde", tags=["FDE 入企治理"])
@@ -168,10 +170,12 @@ def delete_attachment(attachment_id: Id, checklist: Checklist) -> None:
 
 @router.post("/checklists/attachments/{attachment_id}/transfer", status_code=201)
 def transfer_attachment(
-    attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist
+    attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist,
+    request: Request, credentials: Bearer,
 ) -> dict[str, int]:
     response.headers.update(NO_STORE)
-    return {"id": transfer_archive_attachment(checklist, context, attachment_id, form)}
+    authorize = partial(current_upload_authority, request, checklist.db, context, credentials, admin=True)
+    return {"id": transfer_archive_attachment(checklist, context, attachment_id, form, authorize=authorize)}
 
 
 @router.get("/archive")

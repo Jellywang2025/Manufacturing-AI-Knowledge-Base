@@ -2,13 +2,15 @@
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from threading import Event, get_ident
 
+import jwt.api_jwt
 import pytest
+from fastapi import FastAPI
 from httpx import Response
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import OperationalError
@@ -16,7 +18,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from test_fde_checklist_contract import ATTACHMENTS, CHECKLISTS, ITEMS
 from test_knowledge_library_contract import ORIGINAL, SPACES, LibraryUsers, library_users
 
+from app.core.security import SessionTokens
 from app.infra.minio_client import StorageProvider
+from app.modules.fde_checklist.service import ARCHIVE_NAMESPACE
 from app.modules.knowledge import service
 from app.modules.knowledge.models import (
     Document,
@@ -55,13 +59,13 @@ def users(
 
 def upload(
     users: LibraryUsers, name: str = "上传证据.pdf", *,
-    alternate_actor: bool = False, own_grant: bool = False,
+    alternate_actor: bool = False, own_grant: bool = False, authorization: dict[str, str] | None = None,
 ) -> Response:
     actor = users.secretary if alternate_actor else users.parent
     grantee = actor if own_grant else users.parent
     return users.client.post(
         f"{SPACES}/{users.space_id}/documents",
-        headers=actor.auth,
+        headers=actor.auth if authorization is None else authorization,
         data={
             "metadata": json.dumps(
                 {
@@ -75,6 +79,28 @@ def upload(
         },
         files={"file": (name, ORIGINAL, "application/pdf")},
     )
+
+
+def short_upload_session(
+    app: FastAPI, auth: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, str], Callable[[], None]]:
+    user_id, version = app.state.session_tokens.verify(auth["Authorization"].split()[1])
+    short = SessionTokens(app.state.settings.model_copy(update={"jwt_ttl_minutes": 1}))
+    headers = {**auth, "Authorization": f"Bearer {short.issue(user_id, version)}"}
+
+    class VerificationClock(datetime):
+        instant = datetime.now(UTC)
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return cls.instant.astimezone(tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", VerificationClock)
+
+    def expire() -> None:
+        VerificationClock.instant += timedelta(seconds=61)
+
+    return headers, expire
 
 
 @contextmanager
@@ -196,6 +222,79 @@ def test_upload_rechecks_membership_after_reclaim_before_put(
     assert writes == []
     # 已结束的旧预留可以回收，本次未写入的预留也已撤回。
     assert_catalog(users, documents=0, pending=0)
+
+
+@pytest.mark.parametrize("operation", ["upload", "transfer"])
+@pytest.mark.parametrize("point", ["valid", "before_put", "during_put"])
+def test_document_operations_verify_jwt_across_storage_boundaries(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch, operation: str, point: str,
+) -> None:
+    api = users.client.app
+    assert isinstance(api, FastAPI)
+    storage: StorageProvider = api.state.storage_provider
+    prior = "expiring-upload-older-reservation"
+    endpoint = None
+    if operation == "transfer":
+        checklist = users.client.get(CHECKLISTS, headers=users.admin)
+        assert_status(checklist, 200)
+        item_id = checklist.json()["items"][0]["id"]
+        source = users.client.post(
+            f"{ITEMS}/{item_id}/attachments", headers=users.admin,
+            files={"file": ("原件.pdf", ORIGINAL, "application/pdf")},
+        )
+        assert_status(source, 201)
+        endpoint = f"{ATTACHMENTS}/{source.json()['id']}/transfer"
+    elif point == "before_put":
+        with lock_catalog(users) as db:
+            db.add(PendingUpload(
+                object_key=prior, space_id=users.space_id,
+                expires_at=utc_now() - timedelta(seconds=1),
+            ))
+
+    headers, expire = short_upload_session(
+        api, users.admin if operation == "transfer" else users.parent.auth, monkeypatch,
+    )
+    puts: list[str] = []
+    put, get, delete_object = storage.put, storage.get, storage.delete
+
+    def on_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        assert_storage_outside_transactions(users)
+        puts.append(key)
+        stored = put(namespace, workspace, key, data, **kwargs)
+        if point == "during_put":
+            expire()
+        return stored
+
+    def on_get(namespace: str, workspace: str | int, key: str) -> bytes:
+        content = get(namespace, workspace, key)
+        if point == "before_put" and namespace == ARCHIVE_NAMESPACE:
+            expire()
+        return content
+
+    def on_delete(namespace: str, workspace: str | int, key: str) -> None:
+        delete_object(namespace, workspace, key)
+        if point == "before_put" and key == prior:
+            expire()
+
+    monkeypatch.setattr(storage, "put", on_put)
+    monkeypatch.setattr(storage, "get", on_get)
+    monkeypatch.setattr(storage, "delete", on_delete)
+    if operation == "upload":
+        outcome = upload(users, authorization=headers)
+    else:
+        assert endpoint is not None
+        outcome = users.client.post(endpoint, headers=headers, json={
+            "space_id": users.space_id, "scope_type": "USER", "status": "ACTIVE", "version": "1",
+            "allow_download": False,
+            "user_grants": [{"user_id": users.parent.id, "access": "READ"}],
+        })
+    assert_status(outcome, 201 if point == "valid" else 401)
+    assert len(puts) == (0 if point == "before_put" else 1)
+    assert_catalog(users, documents=int(point == "valid"), pending=0)
+    if point == "during_put":
+        (key,) = puts
+        with pytest.raises(FileNotFoundError):
+            get(NAMESPACE, users.workspace_id, key)
 
 
 def test_stale_cleanup_keeps_the_active_upload_and_retries_failed_deletion(

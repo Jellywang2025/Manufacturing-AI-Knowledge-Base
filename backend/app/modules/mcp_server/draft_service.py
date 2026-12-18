@@ -1,4 +1,5 @@
 from datetime import datetime
+from functools import partial
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request
@@ -18,6 +19,7 @@ from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.permissions import UPLOAD
 from app.modules.knowledge.qa_models import AttachmentTransfer
 from app.modules.knowledge.schemas import AccessInput
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.mcp_server.publication_service import stage_publication
 from app.modules.mcp_server.schemas import PublicationInput
@@ -285,6 +287,7 @@ def decide(
             context,
             form.attachment_id,
             settings,
+            authorize=partial(current_upload_authority, request, db, context, credentials, admin=True),
             check_transfer=check_transfer,
             before_transfer=stage_decision,
             expected_object_id=form.source_object_id,

@@ -37,6 +37,7 @@ def transfer(
     attachment_id: int,
     form: TransferInput,
     *,
+    authorize: Callable[[], PermissionContext],
     lock_source: Callable[[], TransferAttachment],
     read_source: Callable[[TransferAttachment], bytes],
     check_transfer: Callable[[], None] | None = None,
@@ -86,17 +87,20 @@ def transfer(
         return record.document_id
 
     # 固定锁顺序。空间行锁使重复提交只生成一份资料，附件锁与内部删除共用。
-    space = service.upload_target(db, context, form.space_id, form)
+    space = service.upload_target(db, context, form.space_id, form, authorize=authorize)
     attachment = source()
-    if existing := prior():
+    existing = prior()
+    authorize()
+    if existing:
         if before_transfer is not None:
             # 以与首次转存相同的顺序加锁，避免已转存的重试与新审批互相等待。
             db.rollback()
-            service.upload_target(db, context, form.space_id, form)
+            service.upload_target(db, context, form.space_id, form, authorize=authorize)
             before_transfer()
             source()
             if prior() != existing:
                 raise HTTPException(409, "原转存资料已变化，请重新核对", headers=service.NO_STORE)
+            authorize()
             db.commit()
         return existing
     workspace_id = space.workspace_id
@@ -108,30 +112,33 @@ def transfer(
         data = read_source(attachment)
         media = preview.validate_file(data)
         with db.begin():
-            service.upload_target(db, context, form.space_id, form)
+            service.upload_target(db, context, form.space_id, form, authorize=authorize)
             if check_transfer is not None:
                 check_transfer()
             if source() != attachment:
                 raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
             service.start_upload(db, form.space_id, key)
+            authorize()
         writer_settled = False
         storage.put(service.NAMESPACE, workspace_id, key, data, content_type=media)
         writer_settled = True
-        space = service.upload_target(db, context, form.space_id, form)
+        space = service.upload_target(db, context, form.space_id, form, authorize=authorize)
         if before_transfer is not None:
             before_transfer()
         if source() != attachment:
             raise HTTPException(409, "过程附件已变化，请重新转存", headers=service.NO_STORE)
         if existing := prior():
             # 同时提交的事务已生成回执。保留未引用对象的回收登记。
+            authorize()
             db.commit()
             service.recover_upload(
                 db, storage, workspace_id, form.space_id, key, writer_settled=True,
             )
             return existing
         document_id = service.stage_upload(db, context, space, form, key, filename, media)
-        service.space_for(db, context, space.id, operation=UPLOAD)
-        service.verify_targets(db, context, form)
+        current = authorize()
+        service.space_for(db, current, space.id, operation=UPLOAD)
+        service.verify_targets(db, current, form)
         db.add(
             AttachmentTransfer(
                 attachment_id=attachment.id,
@@ -152,6 +159,7 @@ def transfer(
                 "allow_download": form.allow_download is True,
             },
         )
+        authorize()
         db.commit()
         return document_id
     except Exception as error:

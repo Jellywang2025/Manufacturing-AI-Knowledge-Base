@@ -24,8 +24,11 @@ from app.modules.fde_checklist.service import ARCHIVE_NAMESPACE
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.qa_models import AttachmentTransfer
+from app.modules.knowledge.review_models import RecognitionJob
+from app.modules.knowledge.service import NAMESPACE
 from app.modules.mcp_server.models import FdeToken
 from app.modules.system.models import AuditLog, utc_now
+from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import assert_status
 
@@ -154,6 +157,63 @@ def test_transfer_draft_rejected_during_source_read_never_writes_target(
         row["action"] for row in contract.audit(case)
         if row["resource_id"] == draft["id"] and row["action"].startswith("mcp.fde.draft.")
     ].count("mcp.fde.draft.reject") == 1
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 转存事务",
+)
+@pytest.mark.parametrize("point", ["valid", "before_put", "during_put"])
+def test_transfer_draft_verifies_jwt_at_storage_boundaries(
+    case: Case, monkeypatch: pytest.MonkeyPatch, point: str,
+) -> None:
+    scenario = contract.transfer_draft(case)
+    draft = submit_proposal(case, "transfer", scenario.arguments)
+    path = f"{contract.DRAFTS}/{draft['id']}"
+    api = cast(FastAPI, case.client.app)
+    headers, expire = short_upload_session(api, case.admin, monkeypatch)
+    storage = api.state.storage_provider
+    get, put = storage.get, storage.put
+    puts: list[str] = []
+
+    def on_get(namespace: str, workspace: str | int, key: str) -> bytes:
+        content = get(namespace, workspace, key)
+        if point == "before_put" and namespace == ARCHIVE_NAMESPACE:
+            expire()
+        return content
+
+    def on_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str) -> str:
+        puts.append(key)
+        reference = put(namespace, workspace, key, data, **kwargs)
+        if point == "during_put":
+            expire()
+        return reference
+
+    monkeypatch.setattr(storage, "get", on_get)
+    monkeypatch.setattr(storage, "put", on_put)
+    result = case.client.post(f"{path}/confirm", headers=headers)
+    assert_status(result, 200 if point == "valid" else 401)
+    assert len(puts) == (0 if point == "before_put" else 1)
+    assert contract.read(case.client, case.admin, path)["status"] == (
+        "CONFIRMED" if point == "valid" else "PENDING"
+    )
+    space = scenario.arguments["space_id"]
+    assert len(contract.read_list(case.client, case.admin, f"{contract.SPACES}/{space}/documents")) == int(
+        point == "valid"
+    )
+    decisions = [
+        row for row in contract.audit(case)
+        if row["resource_id"] == draft["id"] and row["action"] == "mcp.fde.draft.confirm"
+    ]
+    assert len(decisions) == int(point == "valid")
+    if point != "valid":
+        with api.state.session_factory() as db:
+            assert db.scalars(select(RecognitionJob.document_id)).all() == []
+            assert db.scalars(select(AuditLog.id).where(AuditLog.action == "knowledge.document.upload")).all() == []
+    if point == "during_put":
+        (key,) = puts
+        with pytest.raises(FileNotFoundError):
+            get(NAMESPACE, case.workspace, key)
 
 
 def test_parallel_distinct_mapping_drafts_respect_the_same_active_version(case: Case) -> None:

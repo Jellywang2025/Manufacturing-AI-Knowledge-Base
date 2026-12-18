@@ -1,4 +1,5 @@
 from collections.abc import AsyncGenerator
+from functools import partial
 from typing import Annotated
 from urllib.parse import quote
 
@@ -28,6 +29,7 @@ from app.modules.knowledge.schemas import (
     UploadInput,
 )
 from app.modules.knowledge.service import NAMESPACE, NO_STORE
+from app.modules.knowledge.web_upload_authority import Bearer, current_upload_authority
 from app.modules.system.models import Department, User
 from app.modules.system.schemas import Id
 
@@ -188,13 +190,15 @@ def upload(
     context: Upload,
     db: Database,
     parts: Annotated[tuple[UploadInput, str, bytes], Depends(upload_parts)],
+    credentials: Bearer,
 ) -> dict[str, int]:
     form, filename, data = parts
     media_type = preview.validate_file(data)
     storage: StorageProvider = request.app.state.storage_provider
     try:
         document_id = service.upload_document(
-            db, context, space_id, form, storage, filename, media_type, data
+            db, context, space_id, form, storage, filename, media_type, data,
+            authorize=partial(current_upload_authority, request, db, context, credentials),
         )
     except (MinioException, HTTPError, OSError):
         raise HTTPException(503, "文件暂时无法存储，请重试") from None

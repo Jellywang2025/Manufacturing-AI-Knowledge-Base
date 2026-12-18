@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from hashlib import sha256
 from logging import getLogger
@@ -369,20 +369,24 @@ def recover_upload(
         logger.warning("资料原件保留待回收记录")
 
 
-def upload_target(db: Session, context: PermissionContext, space_id: int, form: UploadInput) -> Space:
+def upload_target(
+    db: Session, context: PermissionContext, space_id: int, form: UploadInput,
+    *, authorize: Callable[[], PermissionContext],
+) -> Space:
     actor = actor_id(context)
 
-    def check_session() -> None:
+    def check_session() -> PermissionContext:
         user = db.get(User, actor, populate_existing=True)
         require_current_web_session(context, user)
+        return authorize()
 
-    check_session()
+    current = check_session()
     try:
-        space_for(db, context, space_id, operation=UPLOAD)
+        space_for(db, current, space_id, operation=UPLOAD)
         # 成员和授权变更也先锁资料空间，再锁账号。等待空间时不能占用账号行锁。
-        space = space_for(db, context, space_id, lock=True)
-        check_session()
-        space_for(db, context, space_id, operation=UPLOAD)
+        space = space_for(db, current, space_id, lock=True)
+        current = check_session()
+        space_for(db, current, space_id, operation=UPLOAD)
     except HTTPException:
         check_session()
         raise
@@ -405,10 +409,11 @@ def upload_target(db: Session, context: PermissionContext, space_id: int, form: 
         )
     }
     require_current_web_session(context, users.get(actor))
+    current = authorize()
     if not grants <= users.keys():
         raise HTTPException(422, "个人授权对象必须是本企业的账号")
-    space_for(db, context, space_id, operation=UPLOAD)
-    verify_targets(db, context, form)
+    space_for(db, current, space_id, operation=UPLOAD)
+    verify_targets(db, current, form)
     return space
 
 
@@ -421,22 +426,27 @@ def upload_document(
     filename: str,
     media_type: str,
     data: bytes,
+    *,
+    authorize: Callable[[], PermissionContext],
 ) -> int:
-    space = upload_target(db, context, space_id, form)
+    space = upload_target(db, context, space_id, form, authorize=authorize)
     workspace_id = space.workspace_id
     object_key = reserve_upload(db, storage, space)
     writer_settled = True
     try:
         with db.begin():
-            upload_target(db, context, space_id, form)
+            upload_target(db, context, space_id, form, authorize=authorize)
             start_upload(db, space_id, object_key)
+            authorize()
         writer_settled = False
         storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
         writer_settled = True
-        space = upload_target(db, context, space_id, form)
+        space = upload_target(db, context, space_id, form, authorize=authorize)
         document_id = stage_upload(db, context, space, form, object_key, filename, media_type)
-        space_for(db, context, space_id, operation=UPLOAD)
-        verify_targets(db, context, form)
+        current = authorize()
+        space_for(db, current, space_id, operation=UPLOAD)
+        verify_targets(db, current, form)
+        authorize()
         db.commit()
     except Exception:
         recover_upload(db, storage, workspace_id, space_id, object_key, writer_settled=writer_settled)

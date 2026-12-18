@@ -30,7 +30,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    pending = op.get_bind().execute(
+    connection = op.get_bind()
+    if connection.dialect.name == "postgresql":
+        connection.execute(sa.text("LOCK TABLE ingestion_fde_archive_attempt IN ACCESS EXCLUSIVE MODE"))
+    elif connection.dialect.name == "sqlite":
+        connection.execute(sa.text("UPDATE ingestion_fde_archive_attempt SET id = id WHERE 1 = 0"))
+    pending = connection.execute(
         sa.text("SELECT 1 FROM ingestion_fde_archive_attempt LIMIT 1")
     ).first()
     if pending is not None:
