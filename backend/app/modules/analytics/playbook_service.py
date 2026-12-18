@@ -3,6 +3,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import date, datetime
 from decimal import Decimal, localcontext
+from functools import partial
 from json import dumps
 from typing import Literal
 
@@ -224,13 +225,10 @@ def _model_header_guard(
     gateway: ModelGateway,
     expected: ModelConfig,
     *,
-    preflight: Callable[[ModelConfig], None] | None = None,
     verify: Callable[[], None] | None = None,
 ) -> AuthorizeBody:
     @contextmanager
     def guard() -> Iterator[None]:
-        if preflight is not None:
-            preflight(expected)
         try:
             lock_mapping(db, workspace)
             require_guidance_config(db, workspace, cipher, gateway, expected)
@@ -873,7 +871,7 @@ def apply_guidance(
     gateway: ModelGateway,
     cipher: CredentialCipher,
     authorize_model_body: AuthorizeOtcModelBody | None,
-    preflight_model: Callable[[ModelConfig], None] | None,
+    authorize_model_headers: Callable[[ModelConfig], AbstractContextManager[None]] | None,
     verify_result: Callable[[], None],
 ) -> None:
     if not result.rows:
@@ -915,10 +913,14 @@ def apply_guidance(
             if playbook_evidence.guidance_material(db, context, documents) != basis:
                 raise HTTPException(409, "归因依据已变化，请重新分析")
 
-        header_guard = _model_header_guard(
-            db, workspace, cipher, gateway, config, preflight=preflight_model,
-            verify=(lambda: require_analysis(db, verify_scope(db, context), result.scene))
-            if authorize_model_body is None else None,
+        header_guard = (
+            partial(authorize_model_headers, config)
+            if authorize_model_headers is not None
+            else _model_header_guard(
+                db, workspace, cipher, gateway, config,
+                verify=(lambda: require_analysis(db, verify_scope(db, context), result.scene))
+                if authorize_model_body is None else None,
+            )
         )
         body_guard = (
             _model_header_guard(db, workspace, cipher, gateway, config, verify=verify_web_payload)
@@ -1062,7 +1064,7 @@ def analyze_otc(
     gateway: ModelGateway,
     cipher: CredentialCipher,
     authorize_model_body: AuthorizeOtcModelBody | None = None,
-    preflight_model: Callable[[ModelConfig], None] | None = None,
+    authorize_model_headers: Callable[[ModelConfig], AbstractContextManager[None]] | None = None,
 ) -> AnalysisResult:
     """Web 或服务端受控归因。
 
@@ -1076,7 +1078,9 @@ def analyze_otc(
     def verify_result() -> None:
         verify_web_result(db, context, result, manager, storage)
 
-    apply_guidance(result, db, context, gateway, cipher, authorize_model_body, preflight_model, verify_result)
+    apply_guidance(
+        result, db, context, gateway, cipher, authorize_model_body, authorize_model_headers, verify_result,
+    )
     if authorize_model_body is not None:
         require_analysis(db, verify_scope(db, context), scene)
     elif result.guidance_config is None:

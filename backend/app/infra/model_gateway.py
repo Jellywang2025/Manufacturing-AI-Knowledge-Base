@@ -149,6 +149,10 @@ class ModelGateway:
                     if authorize_body is not None:
                         # 请求头已写出，正文授权可以用独立事务再核验。
                         body_permission.enter_context(authorize_body())
+                    elif authorize is not None:
+                        # 兼容旧调用。复用其校验，并在交给传输层前退出授权事务。
+                        with authorize():
+                            pass
                     # 传输层发送这一块之后继续迭代。响应等待期间允许撤权。
                     try:
                         yield body

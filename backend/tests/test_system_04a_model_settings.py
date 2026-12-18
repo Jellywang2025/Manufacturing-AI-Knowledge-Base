@@ -7,10 +7,14 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
 from threading import Event, Thread
+from typing import cast
+from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from knowledge_qa_support import ask, recognized, upload_original
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
 from test_knowledge_library_contract import (
     LIBRARY_PERMISSIONS,
@@ -21,12 +25,17 @@ from test_knowledge_library_contract import (
     user_access,
 )
 
-from app.modules.knowledge import preview, review_router
+from app.modules.knowledge import preview, recognition_queue, review_router
+from app.modules.knowledge.models import Document
+from app.modules.knowledge.qa_models import Embedding
+from app.modules.knowledge.review_models import RecognitionJob
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 from tests.test_analytics_overview_contract import account
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
     MODEL_SETTINGS,
+    USERS,
     OpenClient,
     admin_token,
     assert_status,
@@ -392,3 +401,72 @@ def test_ac01_model_rotation_at_wire_boundary_rejects_stale_headers_or_image(
         received_paths = [request_path for request_path, _, _ in traffic]
         assert changed.is_set() and not received_paths
         assert bool(paths) == (stage == "vision-body")
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["online", "last-reader-revoked"])
+def test_ac01_legacy_preindex_rechecks_the_only_reader_before_sending_body(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    loopback_model: tuple[str, list[tuple[str, str, str]]],
+    loopback_headers: tuple[Event, list[str]],
+    revoke: bool,
+) -> None:
+    base, traffic = loopback_model
+    seen, headers_received = loopback_headers
+    monkeypatch.setenv("LLM_MOCK_MODE", "false")
+    monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"{base}/index/v1")
+    with open_client() as client:
+        login = admin_token(client, isolated_env)
+        workspace = create_workspace(client, login, "preindex-guard", "向量授权验证")["id"]
+        admin = headers(login, workspace)
+        department = create_department(client, admin, "资料部门")["id"]
+        role = create_role(client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read"]))["id"]
+        reader = account(client, admin, "preindex_reader", department, [role])
+        member = Member(reader.id, reader.username, reader.auth)
+        space = create_space(client, admin, "预索引验证", [member])
+        creator = client.get(f"{API}/auth/me", headers=admin).json()["user_id"]
+        page = RecognitionPage(page_no=1, source="ELECTRONIC", lines=[SourceLine(
+            page_no=1, text="已识别的合成测试原文", bbox=(0.1, 0.1, 0.5, 0.2), confidence=1.0,
+        )])
+        app = cast(FastAPI, client.app)
+        factory = app.state.session_factory
+        with factory.begin() as db:
+            # 从识别已落库的状态验证真实预索引入口，避免后台识别与断点竞争。
+            document = Document(space_id=space, filename="synthetic.pdf", object_key=uuid4().hex,
+                                media_type="application/pdf", uploaded_by=creator, version="签署版",
+                                status="ACTIVE", scope_type="COMPANY", allow_download=True)
+            db.add(document)
+            db.flush()
+            db.add(RecognitionJob(document_id=document.id, status="READY", pages=[page.model_dump(mode="json")]))
+
+        stream = httpx.Client.stream
+        disabled = Event()
+
+        @contextmanager
+        def intercept(transport, method, url, **kwargs):
+            assert str(url) == f"{base}/index/v1/embeddings"
+            extensions = kwargs["extensions"]
+            check = extensions["trace"]
+
+            def trace(event, info):
+                check(event, info)
+                if revoke and event == "http11.send_request_headers.complete":
+                    assert seen.wait(4)
+                    assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=admin), 204)
+                    disabled.set()
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+            with stream(transport, method, url, **kwargs) as response:
+                yield response
+
+        monkeypatch.setattr(httpx.Client, "stream", intercept)
+        recognition_queue.index_recognized_pages(app, factory, document, workspace, [page])
+        assert seen.is_set() and bool(headers_received)
+        assert disabled.is_set() == revoke
+        sent_paths = [request_path for request_path, _, _ in traffic]
+        assert bool(sent_paths) != revoke
+        with factory() as db:
+            assert db.scalar(select(func.count(Embedding.digest)).where(
+                Embedding.document_id == document.id,
+            )) == int(not revoke)

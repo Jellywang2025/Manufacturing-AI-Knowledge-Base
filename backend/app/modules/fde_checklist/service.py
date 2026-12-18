@@ -287,6 +287,8 @@ class WorkspaceChecklist:
             after["changed_fields"] = private_changes
         if after != before:
             self._save("item.update", item.id, before=before, after=after)
+        else:
+            self._check_actor()
         return view
 
     def delete_item(self, item_id: int, *, allow_attachments: bool = True) -> None:
@@ -385,6 +387,8 @@ class WorkspaceChecklist:
                 before=before,
                 after={**note_audit(note), "changed_fields": ["content"]},
             )
+        else:
+            self._check_actor()
         return self._note_view(note, item.title, author)
 
     def delete_note(self, note_id: int) -> None:

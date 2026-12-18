@@ -343,14 +343,15 @@ class EnterpriseRequest:
                 authorize_model_body=partial(
                     self.authorize_analysis_body, scope, permission, form.business_date, call
                 ),
-                preflight_model=partial(self.preflight_analysis_model, scope, permission, call),
+                authorize_model_headers=partial(self.authorize_analysis_headers, scope, permission, call),
             )
         serialized = result.model_dump(mode="json")
         return serialized, tools.analysis_records(tools.analysis_documents(result)), result.guidance_config
 
-    def preflight_analysis_model(
+    @contextmanager
+    def authorize_analysis_headers(
         self, scope: ApprovedScope, permission: str, call: ToolCallAudit, config: ModelConfig,
-    ) -> None:
+    ) -> Iterator[None]:
         runtime = self.request.app.state
         call.require_running()
         with runtime.session_factory() as db, self.confirmed_source(db, permission, scope) as facts:
@@ -359,6 +360,7 @@ class EnterpriseRequest:
                 db, facts.context.selected_workspace(), runtime.credential_cipher, runtime.model_gateway
             )[0] != config:
                 raise HTTPException(409, "模型配置已变化，请重新运行分析")
+        yield
 
     @contextmanager
     def authorize_analysis_body(

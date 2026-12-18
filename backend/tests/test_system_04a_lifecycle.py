@@ -21,7 +21,7 @@ from app.infra.db import make_engine
 from app.main import create_app
 from app.modules.knowledge.service import read_eligible_user_ids
 from tests.test_analytics_overview_contract import account
-from tests.test_fde_checklist_contract import CHECKLISTS, ITEMS
+from tests.test_fde_checklist_contract import CHECKLISTS, ITEMS, NOTES, create_note
 from tests.test_knowledge_library_contract import (
     ORIGINAL,
     SPACES,
@@ -324,7 +324,7 @@ def test_ac01_concurrent_employee_token_issuance_is_covered_by_account_kick(
         assert_status(client.get(ME, headers=issue(client, admin, employee.id)), 200)
 
 
-@pytest.mark.parametrize("target", ["acl", "checklist"])
+@pytest.mark.parametrize("target", ["acl", "checklist", "checklist-noop", "note-noop"])
 def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
     isolated_env: dict[str, str],
     target: str,
@@ -361,6 +361,14 @@ def test_ac01_revoked_admin_cannot_commit_in_flight_private_write(
                     "fde.item.update",
                     "fde_checklist_item",
                 )
+                if target == "checklist-noop":
+                    payload = {"status": item["status"]}
+                elif target == "note-noop":
+                    content = "同值更新的合成治理纪要"
+                    note = create_note(client, admin, row_id, content=content)
+                    path, payload, action = f"{NOTES}/{note['id']}", {"content": content}, "fde.note.update"
+                if target.endswith("-noop"):
+                    assert_status(client.patch(path, headers=admin, json=payload), 200)
 
             app_engine: Engine = app.state.session_factory.kw["bind"]
             waiting = Event()

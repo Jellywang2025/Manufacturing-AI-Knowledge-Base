@@ -28,6 +28,7 @@ from mcp.shared.message import SessionMessage
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app.modules.analytics import playbook_service
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.mcp_server.transport import (
     EnterpriseRequest,
@@ -354,18 +355,25 @@ def waiting_model(
             return True
 
         def do_POST(self) -> None:
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            length = int(self.headers["Content-Length"])
+            payload = self.rfile.read(length)
+            if len(payload) != length:
+                return
+            request = json.loads(payload)
             received.set()
             respond.wait(12)
             if unavailable.is_set():
                 self.send_error(503)
                 return
-            answer = {
-                "data": [
-                    {"index": index, "embedding": [1.0, 0.0]}
-                    for index, _ in enumerate(request["input"])
-                ]
-            }
+            if "messages" in request:
+                answer = {"choices": [{"message": {"content": "已核对"}}]}
+            else:
+                answer = {
+                    "data": [
+                        {"index": index, "embedding": [1.0, 0.0]}
+                        for index, _ in enumerate(request["input"])
+                    ]
+                }
             body = json.dumps(answer).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -426,6 +434,61 @@ def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
         asyncio.run(verify(origin))
     assert unpublished.is_set()
     assert not received_model_headers.is_set() and not waiting_model[0].is_set()
+
+
+def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
+    case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+    got_body, respond, _ = waiting_model
+    respond.set()
+    stream = httpx.Client.stream
+    lock_mapping = playbook_service.lock_mapping
+    inside_wire_guard, split_guard = Event(), Event()
+
+    def observe_mapping_lock(db: Session, workspace: int, *, write: bool = False) -> None:
+        if inside_wire_guard.is_set():
+            # 旧独立配置事务开始前提交取消发布，检验已释放的首个事务是否留空窗。
+            assert_status(case.client.put(
+                PUBLICATION, headers=case.admin, json={"published": False},
+            ), 204)
+            split_guard.set()
+        lock_mapping(db, workspace, write=write)
+
+    @contextmanager
+    def intercept(transport, method, url, **kwargs):
+        if str(url).endswith("/chat/completions"):
+            extensions = kwargs["extensions"]
+            check = extensions["trace"]
+
+            def trace(event, info):
+                if event == "http11.send_request_headers.started":
+                    inside_wire_guard.set()
+                try:
+                    check(event, info)
+                finally:
+                    inside_wire_guard.clear()
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+        with stream(transport, method, url, **kwargs) as response:
+            yield response
+
+    monkeypatch.setattr(playbook_service, "lock_mapping", observe_mapping_lock)
+    monkeypatch.setattr(httpx.Client, "stream", intercept)
+
+    async def verify(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            result = await session.call_tool(contract.ANALYZE, {
+                "scene": "receivables", "business_date": case.day(0),
+            })
+            assert not split_guard.is_set()
+            assert not result.isError
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    assert received_model_headers.is_set() and got_body.is_set()
 
 
 @pytest.mark.parametrize("transport", ["http-sse", "stdio"])
