@@ -379,7 +379,14 @@ def stage_upload(
     db.flush()
     save_grants(db, document, form)
     db.add(RecognitionJob(document_id=document.id))
-    audit(db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id)
+    audit(
+        db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id,
+        after={
+            "space_id": space.id,
+            "scope_type": document.scope_type,
+            "allow_download": document.allow_download,
+        },
+    )
     db.flush()
     db.delete(pending)
     return document.id

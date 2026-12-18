@@ -1,13 +1,23 @@
 """AC-02 模块依赖和 HTTP 入口的静态门禁。"""
 
 import ast
+from collections import defaultdict
 from graphlib import TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTE_METHODS = {
-    "get", "post", "put", "patch", "delete", "options", "head", "trace", "api_route", "websocket",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "options",
+    "head",
+    "trace",
+    "api_route",
+    "websocket",
 }
 
 
@@ -21,22 +31,34 @@ def cli_entry(node: ast.AST) -> bool:
     return isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'"
 
 
-def imports(tree: ast.Module, package: str) -> dict[str, str]:
-    names: dict[str, str] = {}
+def imports(tree: ast.Module, package: str) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = defaultdict(set)
     for statement in tree.body:
-        nodes = (node for branch in statement.orelse for node in ast.walk(branch)) if (
-            isinstance(statement, ast.If) and cli_entry(statement)
-        ) else ast.walk(statement)
+        nodes = (
+            (node for branch in statement.orelse for node in ast.walk(branch))
+            if (isinstance(statement, ast.If) and cli_entry(statement))
+            else ast.walk(statement)
+        )
         for node in nodes:
             if isinstance(node, ast.Import):
                 for item in node.names:
-                    names[item.asname or item.name] = item.name
+                    names[item.asname or item.name].add(item.name)
             elif isinstance(node, ast.ImportFrom):
                 source = node.module or ""
                 if node.level:
                     source = resolve_name("." * node.level + source, package)
                 for item in node.names:
-                    names[item.asname or item.name] = f"{source}.{item.name}"
+                    names[item.asname or item.name].add(f"{source}.{item.name}")
+            elif (
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func)
+                in {"import_module", "importlib.import_module", "__import__"}
+                and node.args
+                and isinstance(argument := node.args[0], ast.Constant)
+                and isinstance(argument.value, str)
+                and argument.value.startswith("app.")
+            ):
+                names[argument.value].add(argument.value)
     return names
 
 
@@ -50,7 +72,8 @@ def module_target(name: str, sources: dict[str, ast.Module]) -> str | None:
 
 def decorated_routes(tree: ast.Module) -> set[str]:
     return {
-        node.name for node in ast.walk(tree)
+        node.name
+        for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and any(
             isinstance(decorator, ast.Call)
@@ -68,7 +91,7 @@ def test_no_python_import_cycles_or_domain_cycles() -> None:
     domains = TopologicalSorter[str]()
     for source, tree in sources.items():
         package = source if paths[source].name == "__init__.py" else source.rpartition(".")[0]
-        for direct in imports(tree, package).values():
+        for direct in (item for options in imports(tree, package).values() for item in options):
             target = module_target(direct, sources)
             if target is None or target == source:
                 continue
@@ -84,22 +107,29 @@ def test_no_python_import_cycles_or_domain_cycles() -> None:
 def test_no_direct_calls_to_another_module_http_handler() -> None:
     paths = {module_name(path): path for path in (ROOT / "app").rglob("*.py")}
     sources = {name: ast.parse(path.read_text(encoding="utf-8")) for name, path in paths.items()}
-    routes = {f"{name}.{route}" for name, tree in sources.items() for route in decorated_routes(tree)}
+    routes = {
+        f"{name}.{route}" for name, tree in sources.items() for route in decorated_routes(tree)
+    }
     violations = []
     for name, tree in sources.items():
         package = name if paths[name].name == "__init__.py" else name.rpartition(".")[0]
         aliases = imports(tree, package)
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, (ast.Name, ast.Attribute)
+            ):
                 continue
             reference = ast.unparse(node.func)
             parts = reference.split(".")
             for last in range(1, len(parts) + 1):
                 prefix = ".".join(parts[:last])
                 if prefix in aliases:
-                    resolved = ".".join((aliases[prefix], *parts[last:]))
-                    if resolved in routes:
-                        violations.append(f"{paths[name].relative_to(ROOT)}:{node.lineno}: {resolved}")
+                    for imported in aliases[prefix]:
+                        resolved = ".".join((imported, *parts[last:]))
+                        if resolved in routes:
+                            violations.append(
+                                f"{paths[name].relative_to(ROOT)}:{node.lineno}: {resolved}"
+                            )
                     break
     assert not violations, "\n".join(violations)
 
@@ -112,6 +142,6 @@ def dispatch():
     return ui.view(), mutate()
 """)
     assert imports(source, "app.modules.example") == {
-        "ui": "app.modules.example.router",
-        "mutate": "app.modules.other.router.change",
+        "ui": {"app.modules.example.router"},
+        "mutate": {"app.modules.other.router.change"},
     }

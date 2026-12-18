@@ -2,9 +2,10 @@ from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.policy import PermissionContext, bearer, require_web_permission
 from app.infra.db import Database
 from app.modules.analytics import supplement_service
 from app.modules.analytics.models import OverviewPreference, OverviewSettings
@@ -33,6 +34,7 @@ router = APIRouter(prefix="/analysis/overview", tags=["经营预警"])
 Read = Annotated[PermissionContext, Depends(require_web_permission(READ))]
 Configure = Annotated[PermissionContext, Depends(require_web_permission(SETTINGS))]
 Supplement = Annotated[PermissionContext, Depends(require_web_permission(SUPPLEMENT))]
+Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -65,16 +67,21 @@ def update_preference(form: PreferenceInput, db: Database, context: Read) -> Non
 def update_settings(form: SettingsInput, db: Database, context: Configure) -> None:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace, write=True)
+    previous = warning_days(db, context)
     db.merge(OverviewSettings(workspace_id=workspace, warning_days=form.warning_days))
-    audit(db, context.user_id, workspace, "analytics.overview.settings")
+    audit(
+        db, context.user_id, workspace, "analytics.overview.settings",
+        before={"warning_days": previous}, after={"warning_days": form.warning_days},
+    )
     db.commit()
 
 
 @router.put("/receivables/{record_id}/supplement", status_code=204)
 def supplement(
-    record_id: str, request: Request, db: Database, context: Supplement, form: SupplementInput
+    record_id: str, request: Request, db: Database, context: Supplement, form: SupplementInput,
+    credentials: Bearer,
 ) -> None:
-    supplement_service.save_supplement(record_id, request, db, context, form)
+    supplement_service.save_supplement(record_id, request, db, context, form, credentials)
 
 
 @router.post("/receivables/{record_id}/supplement", status_code=204)
@@ -85,6 +92,7 @@ def supplement_with_files(
     context: Supplement,
     basis: Annotated[str, Form(max_length=6500)],
     attachments: Annotated[list[UploadFile], File()],
+    credentials: Bearer,
 ) -> None:
     try:
         form = SupplementInput.model_validate_json(basis)
@@ -96,6 +104,7 @@ def supplement_with_files(
         db,
         context,
         form,
+        credentials,
         supplement_service.read_uploads(attachments, len(form.attachment_ids)),
     )
 

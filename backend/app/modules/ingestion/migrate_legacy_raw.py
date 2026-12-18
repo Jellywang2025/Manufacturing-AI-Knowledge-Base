@@ -10,13 +10,17 @@ from pathlib import Path
 from typing import cast
 
 import duckdb
+import psycopg
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
+from app.infra.minio_client import LocalFsStorageProvider
 from app.infra.raw_warehouse import FINGERPRINT, TRACE, RawRecord, RawWorkspace, row_fingerprint
 from app.modules.ingestion.data_gap_service import SUPPLEMENTS
+from app.modules.ingestion.loader_raw import parse_upload
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
 from app.modules.system.models import Workspace
@@ -28,6 +32,8 @@ class LegacyBatch:
     id: int
     status: str
     row_count: int
+    filename: str | None = None
+    sheet_name: str | None = None
 
 
 def quote(name: str) -> str:
@@ -35,24 +41,32 @@ def quote(name: str) -> str:
 
 
 def batch_list(db: Session, workspace: int) -> list[LegacyBatch]:
-    raw = db.scalars(
-        select(IngestionBatch).where(IngestionBatch.workspace_id == workspace)
-    )
+    raw = db.scalars(select(IngestionBatch).where(IngestionBatch.workspace_id == workspace))
     gaps = db.execute(
-        select(DataGap.gap_type, DataGapSupplement).join(
+        select(DataGap.gap_type, DataGapSupplement)
+        .join(
             DataGap,
             (DataGap.id == DataGapSupplement.gap_id) & (DataGap.workspace_id == workspace),
-        ).where(DataGapSupplement.workspace_id == workspace)
+        )
+        .where(DataGapSupplement.workspace_id == workspace)
     )
     return [
-        *(LegacyBatch(row.target_table, row.id, row.status, row.row_count) for row in raw),
-        *(LegacyBatch(SUPPLEMENTS[kind].table(row.gap_id), row.id, row.status, row.row_count)
-          for kind, row in gaps),
+        *(
+            LegacyBatch(
+                row.target_table, row.id, row.status, row.row_count, row.filename, row.sheet_name
+            )
+            for row in raw
+        ),
+        *(
+            LegacyBatch(SUPPLEMENTS[kind].table(row.gap_id), row.id, row.status, row.row_count)
+            for kind, row in gaps
+        ),
     ]
 
 
-def signature(rows: Iterable[tuple[object, ...]]) -> tuple[int, str]:
+def signature(fields: tuple[str, ...], rows: Iterable[tuple[object, ...]]) -> tuple[int, str]:
     digest = sha256()
+    digest.update(dumps(fields, ensure_ascii=False).encode())
     count = 0
     for row in rows:
         digest.update(dumps(row, default=str, ensure_ascii=False, separators=(",", ":")).encode())
@@ -62,7 +76,10 @@ def signature(rows: Iterable[tuple[object, ...]]) -> tuple[int, str]:
 
 
 def old_rows(
-    source: duckdb.DuckDBPyConnection, table: str, fields: tuple[str, ...], batch_id: int,
+    source: duckdb.DuckDBPyConnection,
+    table: str,
+    fields: tuple[str, ...],
+    batch_id: int,
 ) -> Iterator[tuple[object, ...]]:
     names = ", ".join(map(quote, ("source_system", "raw_doc_no", "ingested_at", *fields)))
     cursor = source.execute(
@@ -75,14 +92,57 @@ def old_rows(
 
 def typed_records(rows: Iterable[tuple[object, ...]]) -> Iterator[RawRecord]:
     for system, number, when, *values in rows:
-        if not isinstance(system, str) or not isinstance(number, str) or not isinstance(when, datetime):
-            raise ValueError("旧批次追溯字段不完整")
+        if (
+            not isinstance(system, str)
+            or not isinstance(number, str)
+            or not isinstance(when, datetime)
+        ):
+            raise TypeError("旧批次追溯字段不完整")
         if any(item is not None and not isinstance(item, str) for item in values):
             raise ValueError("旧业务列类型与原始层契约不一致")
         yield system, number, when, cast(tuple[str | None, ...], tuple(values))
 
 
-def migrate_source(db: Session, workspace: int, path: Path) -> tuple[int, int, int]:
+def verified_rows(
+    raw: RawWorkspace,
+    table: str,
+    fields: tuple[str, ...],
+    batch_id: int,
+) -> Iterator[tuple[object, ...]]:
+    projection = ("source_system", "raw_doc_no", "ingested_at", FINGERPRINT, *fields)
+    for system, number, when, witness, *values in raw.rows(table, projection, (batch_id,)):
+        if witness != row_fingerprint(fields, values):
+            raise ValueError(f"批次 {batch_id} 的历史行指纹改变")
+        yield system, number, when, *values
+
+
+def archived_fields(
+    backup_root: Path | None,
+    workspace: int,
+    batch: LegacyBatch,
+) -> tuple[str, ...] | None:
+    extension = Path(batch.filename or "").suffix.lower()
+    if extension not in {".csv", ".xlsx"}:
+        return None
+    if backup_root is None:
+        raise ValueError("迁移文件批次须提供原始归档备份目录 --archive-root")
+    storage = LocalFsStorageProvider(backup_root)
+    content = storage.get("raw-uploads", workspace, f"{batch.id}/original{extension}")
+    return tuple(
+        dict.fromkeys(
+            name
+            for header, _ in parse_upload(f"original{extension}", content, batch.sheet_name)
+            for name in header
+        )
+    )
+
+
+def migrate_source(
+    db: Session,
+    workspace: int,
+    path: Path,
+    archive_root: Path | None = None,
+) -> tuple[int, int, int]:
     """返回新增批次、已校验重跑批次、保留在旧源的未完成批次数。"""
     if path.is_symlink() or not path.is_file():
         raise ValueError("请选择非符号链接的旧 DuckDB 文件")
@@ -107,44 +167,59 @@ def migrate_source(db: Session, workspace: int, path: Path) -> tuple[int, int, i
             if not set(TRACE) <= set(columns):
                 raise ValueError(f"旧表 {table} 缺少追溯字段")
             fields = tuple(name for name in columns if name not in TRACE)
-            ids = {batch_id for (batch_id,) in old.execute(
-                f"SELECT DISTINCT ingest_batch_id FROM main.{quote(table)}"
-            ).fetchall()}
+            ids = {
+                batch_id
+                for (batch_id,) in old.execute(
+                    f"SELECT DISTINCT ingest_batch_id FROM main.{quote(table)}"
+                ).fetchall()
+            }
             key = table.casefold()
             if any((key, batch_id) not in known for batch_id in ids):
                 raise ValueError(f"旧表 {table} 存在不属于本工作空间台账的批次")
             for (target, batch_id), batch in known.items():
                 if key != target or batch.status != "completed":
                     continue
-                length, digest = signature(old_rows(old, table, fields, batch_id))
+                previous = raw.receipt(table, batch_id)
+                if batch_id not in ids and previous == (batch.row_count, None):
+                    # 本系统已正式写入的后续批次不属于冻结的旧仓备份。
+                    continue
+                length, digest = signature(fields, old_rows(old, table, fields, batch_id))
                 if length != batch.row_count:
                     raise ValueError(f"批次 {batch_id} 的旧源行数与台账不符")
                 receipt = (length, digest)
-                previous = raw.receipt(table, batch_id)
+                declared = archived_fields(archive_root, workspace, batch)
+                if declared is not None and not {name.casefold() for name in declared} <= {
+                    name.casefold() for name in fields
+                }:
+                    raise ValueError(f"批次 {batch_id} 的归档表头与旧仓列不一致")
                 if previous is None:
                     raw.land_records(
-                        table, fields, batch_id, typed_records(old_rows(old, table, fields, batch_id)),
+                        table,
+                        fields,
+                        batch_id,
+                        typed_records(old_rows(old, table, fields, batch_id)),
                         source_digest=digest,
+                        batch_fields=declared,
                     )
                     imported += 1
                 elif previous == receipt:
                     replayed += 1
                 else:
                     raise ValueError(f"批次 {batch_id} 已存在不同目标回执")
-                check_fields = ("source_system", "raw_doc_no", "ingested_at", FINGERPRINT, *fields)
-
-                def checked() -> Iterator[tuple[object, ...]]:
-                    for system, number, when, witness, *values in raw.rows(
-                        table, check_fields, (batch_id,)
-                    ):
-                        if witness != row_fingerprint(fields, values):
-                            raise ValueError(f"批次 {batch_id} 的历史行指纹改变")
-                        yield system, number, when, *values
-
-                if signature(checked()) != receipt:
+                if signature(fields, verified_rows(raw, table, fields, batch_id)) != receipt:
                     raise ValueError(f"批次 {batch_id} 迁移校验不一致")
+                if declared is not None and raw.batch_columns(table, batch_id) != {
+                    name.casefold() for name in declared
+                }:
+                    raise ValueError(f"批次 {batch_id} 的独立原始表头已改变")
                 verified.add((key, batch_id))
-    missing = {key for key, batch in known.items() if batch.status == "completed"} - verified
+    missing = {
+        key
+        for key, batch in known.items()
+        if batch.status == "completed"
+        and key not in verified
+        and (raw.receipt(batch.table, batch.id) != (batch.row_count, None))
+    }
     if missing:
         raise ValueError("有已完成批次在旧源中缺失，请核对源备份和批次台账")
     return imported, replayed, sum(batch.status != "completed" for batch in known.values())
@@ -154,16 +229,27 @@ def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True, type=int)
     parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--archive-root", type=Path, help="包含 raw-uploads 的旧对象存储备份目录")
     args = parser.parse_args()
     settings = DatabaseSettings()  # pyright: ignore[reportCallIssue]
     engine = make_engine(settings)
     try:
         with Session(engine) as db, db.begin():
-            imported, replayed, unfinished = migrate_source(db, args.workspace, args.source)
+            imported, replayed, unfinished = migrate_source(
+                db,
+                args.workspace,
+                args.source,
+                args.archive_root,
+            )
         print(f"新增 {imported} 批，已核实重跑 {replayed} 批，旧源未完成 {unfinished} 批")
-    except (ValueError, duckdb.Error) as error:
+    except (OSError, TypeError, ValueError, duckdb.Error, psycopg.Error, SQLAlchemyError) as error:
         # 不回显原始行或连接参数。
-        parser.exit(1, f"{error if isinstance(error, ValueError) else '无法读取离线 DuckDB 备份'}\n")
+        message = (
+            str(error)
+            if isinstance(error, ValueError | TypeError)
+            else "无法读取离线原始仓或归档备份"
+        )
+        parser.exit(1, f"{message}\n")
     finally:
         engine.dispose()
 

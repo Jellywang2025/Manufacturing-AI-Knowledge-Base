@@ -18,14 +18,32 @@ TRACE = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 ROW_NUMBER = "__raw_row_number"
 FINGERPRINT = "__raw_fingerprint"
 _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
-_SPACE = "".join(chr(value) for value in (
-    *range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288,
-))
+_SPACE = "".join(
+    chr(value)
+    for value in (
+        *range(9, 14),
+        *range(28, 33),
+        133,
+        160,
+        5760,
+        *range(8192, 8203),
+        8232,
+        8233,
+        8239,
+        8287,
+        12288,
+    )
+)
 _ESCAPE = "\ue000"
 _JSON_ESCAPE = {
     **{value: f"\\u{value:04X}" for value in range(32)},
-    8: r"\b", 9: r"\t", 10: r"\n", 12: r"\f", 13: r"\r",
-    ord('"'): r'\"', ord("\\"): r"\\",
+    8: r"\b",
+    9: r"\t",
+    10: r"\n",
+    12: r"\f",
+    13: r"\r",
+    ord('"'): r"\"",
+    ord("\\"): r"\\",
 }
 type RawRecord = tuple[str, str, datetime, tuple[str | None, ...]]
 
@@ -38,7 +56,9 @@ def workspace_namespace(workspace_id: int) -> str:
 
 def row_fingerprint(columns: Sequence[str], values: Sequence[object]) -> str:
     # 与旧 DuckDB to_json 的控制字符编码一致；扩列的 NULL 不参与历史结算键。
-    pairs = sorted((name, value) for name, value in zip(columns, values, strict=True) if value is not None)
+    pairs = sorted(
+        (name, value) for name, value in zip(columns, values, strict=True) if value is not None
+    )
     payload = ",".join(
         f'["{name.translate(_JSON_ESCAPE)}","{str(value).translate(_JSON_ESCAPE)}"]'
         for name, value in pairs
@@ -62,7 +82,7 @@ def _digest(value: object) -> str:
 
 
 def _physical_column(name: str) -> str:
-    if len(name.encode("utf-8")) > 63 or name.lower() in _RESERVED or name.startswith("__raw_"):
+    if len(name.encode("utf-8")) > 63 or name.lower() in _RESERVED or name.lower().startswith("__raw_"):
         return "__raw_c_" + _digest(name)[:55]
     return name
 
@@ -92,7 +112,8 @@ class RawWorkspace:
             raise ValueError("原始层仅支持 PostgreSQL 与本地 SQLite")
         self.schema = self.namespace if self.postgres else None
         self.catalog = sa.Table(
-            self._table_name("__raw_layouts"), sa.MetaData(),
+            self._table_name("__raw_layouts"),
+            sa.MetaData(),
             sa.Column("id", sa.Integer, primary_key=True),
             sa.Column("logical", sa.Text, nullable=False),
             sa.Column("logical_key", sa.Text, nullable=False),
@@ -103,11 +124,13 @@ class RawWorkspace:
             schema=self.schema,
         )
         self.receipts = sa.Table(
-            self._table_name("__raw_batches"), sa.MetaData(),
+            self._table_name("__raw_batches"),
+            sa.MetaData(),
             sa.Column("logical_key", sa.Text, primary_key=True),
             sa.Column("batch_id", sa.BigInteger, primary_key=True),
             sa.Column("row_count", sa.BigInteger, nullable=False),
             sa.Column("source_digest", sa.String(64), nullable=True),
+            sa.Column("fields", sa.JSON, nullable=False),
             schema=self.schema,
         )
         self._layouts: dict[str, list[RawLayout]] | None = None
@@ -142,18 +165,23 @@ class RawWorkspace:
     def require_batches(self, table: str, batch_ids: Collection[int]) -> None:
         if not batch_ids:
             return
-        actual = set(self.connection.scalars(
-            sa.select(self.receipts.c.batch_id).where(
-                self.receipts.c.logical_key == table.casefold(),
-                self._members(self.receipts.c.batch_id, "required_batches", sorted(batch_ids), text=False),
+        actual = set(
+            self.connection.scalars(
+                sa.select(self.receipts.c.batch_id).where(
+                    self.receipts.c.logical_key == table.casefold(),
+                    self._members(
+                        self.receipts.c.batch_id, "required_batches", sorted(batch_ids), text=False
+                    ),
+                )
             )
-        ))
+        )
         if actual != set(batch_ids):
             raise ValueError("原始层批次尚未迁移或落仓回执缺失")
 
     def _relation(self, layout: RawLayout) -> sa.Table:
         return sa.Table(
-            self._table_name(layout.physical), sa.MetaData(),
+            self._table_name(layout.physical),
+            sa.MetaData(),
             sa.Column("source_system", sa.Text, nullable=False),
             sa.Column("raw_doc_no", sa.Text, nullable=False),
             sa.Column("ingest_batch_id", sa.BigInteger, primary_key=True),
@@ -180,10 +208,14 @@ class RawWorkspace:
             raise ValueError("原始层列名重复或与追溯字段冲突")
 
         def find(entries: Sequence[RawLayout]) -> RawLayout | None:
-            return next((
-                layout for layout in entries
-                if {name.casefold() for name in layout.columns} == normalized
-            ), None)
+            return next(
+                (
+                    layout
+                    for layout in entries
+                    if normalized <= {name.casefold() for name in layout.columns}
+                ),
+                None,
+            )
 
         entries = self.layouts.get(key, [])
         if existing := find(entries):
@@ -202,14 +234,20 @@ class RawWorkspace:
         fields = tuple(canonical.get(name.casefold(), name) for name in columns)
         signature = _digest(sorted(normalized))
         physical = logical
-        if entries or len(logical.encode("utf-8")) > 63 or logical.startswith("raw__layout_"):
+        if entries or len(logical.encode("utf-8")) > 63 or logical.lower().startswith("raw__layout_"):
             physical = "raw__layout_" + _digest([key, signature])[:51]
         official = entries[0].logical if entries else logical
         layout = RawLayout(official, physical, fields)
         self._relation(layout).create(self.connection)
-        self.connection.execute(self.catalog.insert().values(
-            logical=official, logical_key=key, physical=physical, signature=signature, fields=list(fields),
-        ))
+        self.connection.execute(
+            self.catalog.insert().values(
+                logical=official,
+                logical_key=key,
+                physical=physical,
+                signature=signature,
+                fields=list(fields),
+            )
+        )
         self.layouts.setdefault(key, []).append(layout)
         return layout
 
@@ -223,7 +261,9 @@ class RawWorkspace:
         rows: Iterable[tuple[tuple[str | None, ...], str]],
     ) -> None:
         self.land_records(
-            table, columns, batch_id,
+            table,
+            columns,
+            batch_id,
             ((source_system, number, ingested_at, values) for values, number in rows),
         )
 
@@ -235,30 +275,45 @@ class RawWorkspace:
         records: Iterable[RawRecord],
         *,
         source_digest: str | None = None,
+        batch_fields: Sequence[str] | None = None,
     ) -> int:
         layout = self._layout(table, columns)
         relation = self._relation(layout)
         positions = {name.casefold(): index for index, name in enumerate(columns)}
-        indices = [positions[name.casefold()] for name in layout.columns]
-        target = [*TRACE, ROW_NUMBER, FINGERPRINT, *(_physical_column(name) for name in layout.columns)]
+        indices = [positions.get(name.casefold()) for name in layout.columns]
+        target = [
+            *TRACE,
+            ROW_NUMBER,
+            FINGERPRINT,
+            *(_physical_column(name) for name in layout.columns),
+        ]
         row_count = 0
 
         def prepared() -> Iterator[tuple[object, ...]]:
             nonlocal row_count
             for row_id, (source, doc_no, stamp, data) in enumerate(records, start=1):
                 row_count = row_id
-                values = tuple(data[index] for index in indices)
+                values = tuple(data[index] if index is not None else None for index in indices)
                 yield (
-                    _encode(source), _encode(doc_no), batch_id, stamp, row_id,
+                    _encode(source),
+                    _encode(doc_no),
+                    batch_id,
+                    stamp,
+                    row_id,
                     row_fingerprint(layout.columns, values),
                     *(_encode(value) if value is not None else None for value in values),
                 )
 
         self.copy(relation, target, prepared())
-        self.connection.execute(self.receipts.insert().values(
-            logical_key=table.casefold(), batch_id=batch_id, row_count=row_count,
-            source_digest=source_digest,
-        ))
+        self.connection.execute(
+            self.receipts.insert().values(
+                logical_key=table.casefold(),
+                batch_id=batch_id,
+                row_count=row_count,
+                source_digest=source_digest,
+                fields=list(columns if batch_fields is None else batch_fields),
+            )
+        )
         return row_count
 
     def receipt(self, table: str, batch_id: int) -> tuple[int, str | None] | None:
@@ -267,13 +322,40 @@ class RawWorkspace:
         cols = self.receipts.c
         result = self.connection.execute(
             sa.select(cols.row_count, cols.source_digest).where(
-                cols.logical_key == table.casefold(), cols.batch_id == batch_id,
+                cols.logical_key == table.casefold(),
+                cols.batch_id == batch_id,
             )
         ).one_or_none()
         return (result.row_count, result.source_digest) if result is not None else None
 
+    def batch_columns(self, table: str, batch_id: int) -> set[str]:
+        cols = self.receipts.c
+        fields = self.connection.scalar(
+            sa.select(cols.fields).where(
+                cols.logical_key == table.casefold(), cols.batch_id == batch_id
+            )
+        )
+        if fields is None:
+            raise ValueError("未找到落仓批次的原始表头")
+        return {name.casefold() for name in fields}
+
+    def _field(
+        self,
+        raw: sa.Table,
+        actual: dict[str, sa.Column[Any]],
+        name: str,
+    ) -> ColumnElement[Any]:
+        if name in (*TRACE, ROW_NUMBER, FINGERPRINT):
+            return raw.c[name]
+        if (known := actual.get(name.casefold())) is not None:
+            return known
+        return sa.cast(sa.null(), sa.Text())
+
     def copy(
-        self, table: sa.Table, names: Sequence[str], rows: Iterable[tuple[object, ...]],
+        self,
+        table: sa.Table,
+        names: Sequence[str],
+        rows: Iterable[tuple[object, ...]],
     ) -> None:
         if self.postgres:
             driver = cast(psycopg.Connection[Any], self.connection.connection.driver_connection)
@@ -288,17 +370,26 @@ class RawWorkspace:
 
             for page in batched(rows, 1024):
                 self.connection.execute(
-                    table.insert(), [dict(zip(names, row, strict=True)) for row in page],
+                    table.insert(),
+                    [dict(zip(names, row, strict=True)) for row in page],
                 )
 
     def _members(
-        self, column: ColumnElement[Any], parameter: str, values: Sequence[str | int], *, text: bool,
+        self,
+        column: ColumnElement[Any],
+        parameter: str,
+        values: Sequence[str | int],
+        *,
+        text: bool,
     ) -> ColumnElement[bool]:
         if not values:
             return sa.false()
         if self.postgres:
-            type_ = ARRAY(sa.Text()) if text else ARRAY(sa.BigInteger())
-            return column == sa.any_(sa.cast(sa.bindparam(parameter, list(values)), type_))
+            array = ARRAY(sa.Text()) if text else ARRAY(sa.BigInteger())
+            parameter_value = sa.bindparam(parameter, list(values))
+            return column == sa.any_(
+                sa.cast(parameter_value, cast(sa.types.TypeEngine[Any], array))
+            )
         elements = sa.func.json_each(sa.bindparam(parameter, dumps(values))).table_valued("value")
         return column.in_(sa.select(elements.c.value))
 
@@ -319,35 +410,48 @@ class RawWorkspace:
             raw = self._relation(layout)
             actual = {name.casefold(): raw.c[_physical_column(name)] for name in layout.columns}
 
-            def field(name: str) -> ColumnElement[Any]:
-                if name in {*TRACE, ROW_NUMBER, FINGERPRINT}:
-                    return raw.c[name]
-                if (known := actual.get(name.casefold())) is not None:
-                    return known
-                return sa.cast(sa.null(), sa.Text())
-
-            def match(item: RawFilter, parameter: str) -> ColumnElement[bool]:
+            def match(
+                item: RawFilter,
+                parameter: str,
+                relation_table: sa.Table = raw,
+                available: dict[str, sa.Column[Any]] = actual,
+            ) -> ColumnElement[bool]:
                 trim = sa.func.btrim if self.postgres else sa.func.trim
                 return self._members(
-                    trim(field(item.field), _SPACE), parameter,
-                    sorted(_encode(value) for value in item.values), text=True,
+                    trim(self._field(relation_table, available, item.field), _SPACE),
+                    parameter,
+                    sorted(_encode(value) for value in item.values),
+                    text=True,
                 )
 
             where = [self._members(raw.c.ingest_batch_id, "batch_ids", batch_ids, text=False)]
             if relation is not None:
                 where.append(match(relation, "related_keys"))
             if organization is not None:
-                where.append(sa.or_(sa.false(), *(
-                    match(item, f"scope_{index}") for index, item in enumerate(organization)
-                )))
-            selected = [field(name).label(f"f{index}") for index, name in enumerate(columns)]
-            queries.append(sa.select(
-                *selected, raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER].label("position"),
-            ).select_from(raw).where(*where))
+                where.append(
+                    sa.or_(
+                        sa.false(),
+                        *(match(item, f"scope_{index}") for index, item in enumerate(organization)),
+                    )
+                )
+            selected = [
+                self._field(raw, actual, name).label(f"f{index}")
+                for index, name in enumerate(columns)
+            ]
+            queries.append(
+                sa.select(
+                    *selected,
+                    raw.c.ingest_batch_id.label("batch"),
+                    raw.c[ROW_NUMBER].label("position"),
+                )
+                .select_from(raw)
+                .where(*where)
+            )
         query = (queries[0] if len(queries) == 1 else sa.union_all(*queries)).order_by(
-            "batch", "position",
+            "batch",
+            "position",
         )
         with self.connection.execute(query) as result:
             while page := result.fetchmany(2048):
                 for row in page:
-                    yield tuple(_decode(value) for value in row[:len(columns)])
+                    yield tuple(_decode(value) for value in row[: len(columns)])

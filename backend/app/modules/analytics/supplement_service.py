@@ -7,13 +7,14 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from fastapi import HTTPException, Request, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials
 from minio.error import S3Error
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext, require_current_web_session
+from app.core.policy import PermissionContext, get_permission_context
 from app.infra.minio_client import StorageProvider
 from app.modules.analytics.models import SettlementAttachment, SettlementRevision
 from app.modules.analytics.overview_service import (
@@ -32,7 +33,6 @@ from app.modules.analytics.schemas import (
 from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import link_number, lock_mapping
-from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import User
 from app.modules.system.service import audit
@@ -172,28 +172,20 @@ def stage_supplement(
     db: Session,
     context: PermissionContext,
     form: SupplementInput,
+    credentials: HTTPAuthorizationCredentials | None,
     files: Sequence[StoredAttachment] = (),
 ) -> SettlementRevision:
+    workspace = context.selected_workspace()
+    lock_mapping(db, workspace, write=True)
+    context = get_permission_context(request, db, credentials)
+    if context.selected_workspace() != workspace:
+        raise HTTPException(403, "当前账号缺少结算依据补录权限", headers=NO_STORE)
     if context.credential_type != "web" or not context.allows(SUPPLEMENT):
         raise HTTPException(403, "当前账号缺少结算依据补录权限", headers=NO_STORE)
     if not context.allows(READ):
         raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
     today = business_date()
-    with overview_source(request, db, context, write=True, day=today) as warehouse:
-        current_user = (
-            db.get(User, context.user_id, populate_existing=True) if context.user_id else None
-        )
-        require_current_web_session(context, current_user)
-        if (
-            db.scalar(
-                select(1).where(
-                    current_operation_condition(context, READ),
-                    current_operation_condition(context, SUPPLEMENT),
-                )
-            )
-            is None
-        ):
-            raise HTTPException(403, "当前账号缺少结算依据补录权限", headers=NO_STORE)
+    with overview_source(request, db, context, day=today) as warehouse:
         contract = visible_record(db, warehouse, record_id)
         assert warehouse is not None
         if contract.signed_on is None:
@@ -277,7 +269,11 @@ def stage_revision(
     )
     db.add(saved)
     db.flush()
-    audit(db, actor.id, workspace, "analytics.settlement.supplement", saved.id)
+    audit(
+        db, actor.id, workspace, "analytics.settlement.supplement", saved.id,
+        before={"version": version, "record_id": previous.id if previous else None},
+        after={"version": saved.version, "record_id": saved.id},
+    )
     return saved
 
 
@@ -287,6 +283,7 @@ def save_supplement(
     db: Session,
     context: PermissionContext,
     form: SupplementInput,
+    credentials: HTTPAuthorizationCredentials | None,
     files: Sequence[AttachmentContent] = (),
 ) -> None:
     workspace = context.selected_workspace()
@@ -299,7 +296,7 @@ def save_supplement(
             key = f"analytics-settlement/{uuid4().hex}"
             uploaded.append(StoredAttachment(entry.filename, key))
             storage.put(NAMESPACE, workspace, key, entry.content)
-        saved = stage_supplement(record_id, request, db, context, form, uploaded)
+        saved = stage_supplement(record_id, request, db, context, form, credentials, uploaded)
         committed_identity = (saved.id, saved.record_key, saved.version, saved.created_at)
         db.commit()
     except Exception as error:

@@ -3,10 +3,11 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.policy import PermissionContext, bearer, require_web_permission
 from app.infra.db import Database
 from app.modules.ontology.mapping_models import (
     MappingVersion,
@@ -125,8 +126,9 @@ def read_version(version_id: int, db: Database, context: Read) -> MappingVersion
 
 @router.post("/versions", response_model=VersionView, status_code=201)
 def activate(
-    draft: Draft, request: Request, db: Database, context: Read, _write: Activate
+    draft: Draft, request: Request, db: Database, context: Read, _write: Activate,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> MappingVersion:
-    version = activate_mapping(draft, request, db, context)
+    version = activate_mapping(draft, request, db, context, credentials)
     db.commit()
     return version

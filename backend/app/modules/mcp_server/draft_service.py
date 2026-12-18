@@ -10,9 +10,10 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext, require_current_web_session
 from app.modules.analytics import supplement_service
 from app.modules.analytics.schemas import SupplementInput
+from app.modules.fde_checklist.attachment_transfer import transfer_archive_attachment
 from app.modules.fde_checklist.service import WorkspaceChecklist
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.attachment_transfer import TransferInput, transfer
+from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.permissions import UPLOAD
 from app.modules.knowledge.qa_models import AttachmentTransfer
@@ -25,8 +26,9 @@ from app.modules.ontology.mapping_service import activate_mapping
 from app.modules.ontology.ruling_schemas import CardInput
 from app.modules.ontology.ruling_service import stage_card
 from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import AuditLog, User, as_utc, utc_now
+from app.modules.system.models import User, as_utc, utc_now
 from app.modules.system.schemas import Id, Input
+from app.modules.system.service import audit
 
 type Decision = Literal["confirm", "reject"]
 
@@ -249,17 +251,19 @@ def decide(
         current = find_draft(db, workspace, draft_id, lock=True)
         if current.status != "PENDING":
             raise HTTPException(409, "该草案已经处理")
+        before = {"status": current.status, "kind": current.kind, "draft_id": current.id}
         current.status = target_status
-        current.decided_at = utc_now()
+        decided_at = utc_now()
+        current.decided_at = decided_at
         current.decided_by = user.id
-        db.add(
-            AuditLog(
-                workspace_id=workspace,
-                user_id=user.id,
-                fde_mcp_token_id=current.token_id,
-                action=f"mcp.fde.draft.{decision}",
-                resource_id=current.id,
-            )
+        audit(
+            db, user.id, workspace, f"mcp.fde.draft.{decision}", current.id,
+            fde_mcp_token_id=current.token_id,
+            before=before,
+            after={
+                "status": current.status, "kind": current.kind, "draft_id": current.id,
+                "decided_by": user.id, "decided_at": decided_at.isoformat(),
+            },
         )
 
     if decision == "confirm" and isinstance(form, ReviewedTransfer):
@@ -269,7 +273,7 @@ def decide(
         settings = TransferInput.model_validate(
             form.model_dump(exclude={"attachment_id", "source_object_id", "filename", "space_name"})
         )
-        transfer(
+        transfer_archive_attachment(
             checklist,
             context,
             form.attachment_id,
@@ -302,6 +306,7 @@ def apply_proposal(
             request,
             db,
             context,
+            credentials,
             expected_version=form.base_mapping_version_id,
         )
     elif isinstance(form, RulingProposal):
@@ -310,7 +315,7 @@ def apply_proposal(
         basis = SupplementInput.model_validate(
             form.model_dump(exclude={"record_id"}, exclude_unset=True)
         )
-        supplement_service.stage_supplement(form.record_id, request, db, context, basis)
+        supplement_service.stage_supplement(form.record_id, request, db, context, basis, credentials)
     elif isinstance(form, AccessProposal):
         stage_document_acl(form.document_id, form.acl, context, db)
     elif isinstance(form, PublicationProposal):

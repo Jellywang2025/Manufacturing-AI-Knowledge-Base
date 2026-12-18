@@ -20,9 +20,7 @@ from tests.test_system_contract import (
 
 
 @pytest.fixture
-def warehouse_database(
-    isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-):
+def warehouse_database(isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch):
     url = os.environ.get("MAKB_RAW_TEST_POSTGRES_URL")
     if url is None:
         yield
@@ -36,7 +34,6 @@ def warehouse_database(
         control.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
         try:
             app_url = base.set(database=database).render_as_string(hide_password=False)
-            isolated_env["DATABASE_URL"] = app_url
             monkeypatch.setenv("DATABASE_URL", app_url)
             yield
         finally:
@@ -45,7 +42,8 @@ def warehouse_database(
 
 @pytest.mark.usefixtures("warehouse_database")
 def test_upload_keeps_two_workspaces_and_long_expanded_fields_distinct(
-    open_client: OpenClient, isolated_env: dict[str, str],
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
 ) -> None:
     with open_client() as client:
         admin = admin_token(client, isolated_env)
@@ -69,7 +67,9 @@ def test_upload_keeps_two_workspaces_and_long_expanded_fields_distinct(
         upload(ws_b, "单号,备注\nSO-1,第二厂\n")
 
         for workspace, expected in ((ws_a, {"单号", first, second}), (ws_b, {"单号", "备注"})):
-            response = client.get("/api/v1/ontology/mappings/sources", headers=headers(admin, workspace))
+            response = client.get(
+                "/api/v1/ontology/mappings/sources", headers=headers(admin, workspace)
+            )
             assert_status(response, 200)
             (entry,) = response.json()
             assert entry["table_name"] == target

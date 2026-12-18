@@ -172,7 +172,19 @@ def confirm_version(
         confirmed_by_name=actor.username,
     )
     db.add(version)
-    audit(db, actor.id, card.workspace_id, "ontology.ruling.confirm", card.id)
+    db.flush()
+    audit(
+        db, actor.id, card.workspace_id, "ontology.ruling.confirm", card.id,
+        before={
+            "version": old.version if old else None,
+            "version_id": old.id if old else None,
+            "effective_date": old.effective_on.isoformat() if old else None,
+        },
+        after={
+            "version": version.version, "version_id": version.id,
+            "effective_date": version.effective_on.isoformat(),
+        },
+    )
     db.commit()
     return VersionView.model_validate(version)
 
@@ -266,7 +278,13 @@ def create_snapshot(
         value=str(value),
     )
     db.add(result)
-    audit(db, context.user_id, card.workspace_id, f"ontology.ruling.{form.mode}", card.id)
+    audit(
+        db, context.user_id, card.workspace_id, f"ontology.ruling.{form.mode}", card.id,
+        after={
+            "status": form.mode, "version": version.version, "version_id": version.id,
+            "effective_date": version.effective_on.isoformat(),
+        },
+    )
     db.commit()
     return SnapshotView.model_validate(result)
 

@@ -200,5 +200,12 @@ def stage_card(
     )
     db.add(card)
     db.flush()
-    audit(db, context.user_id, workspace_id, "ontology.ruling.create", card.id)
+    audit(
+        db,
+        context.user_id,
+        workspace_id,
+        "ontology.ruling.create",
+        card.id,
+        after={"status": "PENDING"},
+    )
     return card_details(card)

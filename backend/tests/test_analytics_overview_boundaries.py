@@ -1,14 +1,14 @@
 import json
+from datetime import datetime
 
-import duckdb
 import pytest
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
 from app.modules.system.models import AuditLog, DataScope
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_analytics_overview_contract import (
     LETTER,
     OVERVIEW,
@@ -38,8 +38,9 @@ from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet,
         (DataScope.SELF_ONLY, set(), False, []),
     ],
 )
-def test_business_scope_pre_filters_duckdb(
-    scope: DataScope, departments: set[int], include_self: bool, expected: list[int]
+def test_business_scope_pre_filters_warehouse(
+    scope: DataScope, departments: set[int], include_self: bool, expected: list[int],
+    isolated_env: dict[str, str],
 ) -> None:
     context = PermissionContext(
         1,
@@ -54,23 +55,27 @@ def test_business_scope_pre_filters_duckdb(
         include_self,
         "web",
     )
-    with duckdb.connect() as warehouse:
-        warehouse.execute(
-            "CREATE TABLE facts (id INT, dept VARCHAR, actor VARCHAR, ingest_batch_id INT)"
+    with raw_at(isolated_env, 1) as warehouse:
+        when = datetime(2026, 12, 19)
+        warehouse.land(
+            "raw_facts", ("id", "dept", "actor"), 7, "fixture", when,
+            [(("1", "1", "11"), "1"), (("2", "1", "12"), "2"),
+             (("3", "　2", "12"), "3"), (("4", "3", "11 "), "4")],
         )
-        warehouse.execute(
-            "INSERT INTO facts VALUES (1,'1','11',7),(2,'1','12',7),"
-            "(3,'2','12',7),(4,'3','11',7),(5,'1','11',8)"
+        warehouse.land(
+            "raw_facts", ("id", "dept", "actor"), 8, "fixture", when, [(("5", "1", "11"), "5")],
         )
-        access = QueryAccess(1, "facts", frozenset({"id"}), (7,), "dept", "actor")
-        sql = checked_select("SELECT id FROM main.facts", access, context)
-        assert sorted(value for (value,) in warehouse.execute(sql).fetchall()) == expected
+        access = QueryAccess(1, "raw_facts", frozenset({"id", "dept", "actor"}), (7,), "dept", "actor")
+        checked = checked_select("SELECT id FROM ws_raw_1.raw_facts", access, context)
+        assert sorted(int(str(value)) for (value,) in checked.rows(warehouse)) == expected
         for statement in (
             "CREATE TABLE example (id INT)",
-            "SELECT * FROM main.facts",
-            "SELECT actor FROM main.facts",
-            "SELECT id FROM main.other_table",
-            "SELECT id FROM main.facts; SELECT id FROM main.facts",
+            "SELECT * FROM ws_raw_1.raw_facts",
+            "SELECT id, secret FROM ws_raw_1.raw_facts",
+            "SELECT id FROM ws_raw_1.other_table",
+            "SELECT id FROM ws_raw_2.raw_facts",
+            "SELECT id FROM ws_raw_1.raw_facts; SELECT id FROM ws_raw_1.raw_facts",
+            "SELECT id FROM ws_raw_1.raw_facts FOR UPDATE",
         ):
             with pytest.raises(ValueError):
                 checked_select(statement, access, context)
@@ -368,14 +373,9 @@ def test_attachment_history_survives_warehouse_schema_extension(
     initial_rowid: bool,
 ) -> None:
     client, admin = case.client, case.admin
-    manager = DuckDBManager(isolated_env["DUCKDB_DATA_DIR"])
-    with manager.connect(case.editor.workspace, read_only=True) as warehouse:
-        cursor = warehouse.execute(
-            "SELECT * EXCLUDE (source_system, raw_doc_no, ingest_batch_id, ingested_at) "
-            "FROM main.raw_overview_contracts"
-        )
-        columns = [column[0] for column in cursor.description]
-        original = cursor.fetchall()
+    with raw_at(isolated_env, case.editor.workspace) as warehouse:
+        columns = list(warehouse.columns("raw_overview_contracts"))
+        original = rows_at(warehouse, "raw_overview_contracts", columns)
     target_table = "overview_contract_identity"
     land_sheet(
         client,

@@ -2,11 +2,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from fastapi import HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, get_permission_context
 from app.modules.ontology.mapping_models import (
     CONTRACT_HISTORY,
     ContractVersionHistory,
@@ -77,16 +78,19 @@ def activate_mapping(
     request: Request,
     db: Session,
     context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
     *,
     expected_version: int | None = None,
 ) -> MappingVersion:
-    require_mapping_workspace(context)
     workspace_id = context.selected_workspace()
+    # 同一空间串行生效，等待中可能撤权，取得锁后重新解析现有身份。
+    db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+    context = require_mapping_workspace(get_permission_context(request, db, credentials))
+    if context.credential_type != "web" or context.selected_workspace() != workspace_id:
+        raise HTTPException(403, "当前账号缺少操作权限")
     if not context.allows(READ) or not context.allows(ACTIVATE):
         raise HTTPException(403, "当前账号缺少操作权限")
     assert context.user_id is not None
-    # 同一空间串行生效，最新记录按递增 ID 确定。历史只有查询入口。
-    db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
     previous = active_mapping(db, workspace_id)
     if expected_version is not None and expected_version != (previous.id if previous else 0):
         raise HTTPException(409, "生效映射已更新，请重新提交映射草案")
@@ -105,5 +109,13 @@ def activate_mapping(
     )
     db.add(version)
     db.flush()
-    audit(db, context.user_id, workspace_id, "ontology.mapping.activate", version.id)
+    audit(
+        db,
+        context.user_id,
+        workspace_id,
+        "ontology.mapping.activate",
+        version.id,
+        before={"active": previous is not None, "version_id": previous.id if previous else None},
+        after={"active": True, "version_id": version.id},
+    )
     return version

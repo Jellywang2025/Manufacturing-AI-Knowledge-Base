@@ -29,10 +29,8 @@ from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_extraction import normalized
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
 from app.modules.knowledge.review_service import formal_evidence_query
-from app.modules.knowledge.service import member_access, read_eligible_user_ids
-
 from app.modules.knowledge.review_types import SourceAnchor
-
+from app.modules.knowledge.service import member_access, read_eligible_user_ids
 
 type Scene = Literal["fulfillment", "receivables"]
 

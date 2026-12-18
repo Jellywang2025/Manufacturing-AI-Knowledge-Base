@@ -17,6 +17,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from tests.raw_warehouse_support import raw_at, rows_at
+
 type OpenClient = Callable[[], AbstractContextManager[TestClient]]
 type ObjectId = int | str
 type JsonObject = dict[str, Any]
@@ -235,7 +237,7 @@ def test_ac01_bootstrap_admin_signs_in_changes_password_and_can_sign_in_after_re
         assert profile.json()["is_fde_admin"] is True
 
 
-def test_ac01_workspaces_use_separate_duckdb_files(
+def test_ac01_workspaces_use_separate_raw_namespaces(
     open_client: OpenClient, isolated_env: dict[str, str]
 ) -> None:
     with open_client() as client:
@@ -250,30 +252,16 @@ def test_ac01_workspaces_use_separate_duckdb_files(
         }
         assert factory_a["id"] != factory_b["id"]
 
-        data_dir = Path(isolated_env["DUCKDB_DATA_DIR"])
-        manager = import_module("app.infra.duckdb_manager").DuckDBManager(data_dir)
         workspace_a, workspace_b = str(factory_a["id"]), str(factory_b["id"])
-        with manager.connect(workspace_a) as warehouse_a:
-            warehouse_a.execute("CREATE TABLE workspace_marker (marker VARCHAR)")
-            warehouse_a.execute("INSERT INTO workspace_marker VALUES ('工厂 A')")
-        with manager.connect(workspace_b) as warehouse_b:
-            assert (
-                warehouse_b.execute(
-                    "SELECT table_name FROM information_schema.tables WHERE table_name = 'workspace_marker'"
-                ).fetchall()
-                == []
-            )
-            warehouse_b.execute("CREATE TABLE workspace_marker (marker VARCHAR)")
-            warehouse_b.execute("INSERT INTO workspace_marker VALUES ('工厂 B')")
-            assert warehouse_b.execute("SELECT marker FROM workspace_marker").fetchall() == [
-                ("工厂 B",)
-            ]
-        with manager.connect(workspace_a) as warehouse_a:
-            assert warehouse_a.execute("SELECT marker FROM workspace_marker").fetchall() == [
-                ("工厂 A",)
-            ]
-        assert (data_dir / f"{workspace_a}.duckdb").is_file()
-        assert (data_dir / f"{workspace_b}.duckdb").is_file()
+        for workspace, marker in ((workspace_a, "工厂 A"), (workspace_b, "工厂 B")):
+            with raw_at(isolated_env, workspace) as raw:
+                assert not raw.layouts
+                raw.land("raw_marker", ("marker",), 1, "fixture", datetime.now(UTC), [((marker,), marker)])
+                raw.connection.commit()
+        with raw_at(isolated_env, workspace_a) as raw_a, raw_at(isolated_env, workspace_b) as raw_b:
+            assert rows_at(raw_a, "raw_marker", ("marker",)) == [("工厂 A",)]
+            assert rows_at(raw_b, "raw_marker", ("marker",)) == [("工厂 B",)]
+
 
 
 @pytest.mark.parametrize("namespace", ["fde-archive", "raw-uploads"])

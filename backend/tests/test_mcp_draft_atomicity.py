@@ -1,14 +1,16 @@
 """通过正式 MCP 提案和 Web 确认验证业务与草案的提交边界。"""
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 from test_mcp_fde_contract import DRAFT_SCENARIOS, DRAFTS, audit, read
 from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F401
 
 from app.modules.mcp_server.models import GovernanceDraft
+from app.modules.system.models import AuditLog
+from tests.test_analytics_overview_contract import account
 from tests.test_mcp_enterprise_contract import Case
-from tests.test_system_contract import assert_status
+from tests.test_system_contract import AUDIT_LOGS, assert_status, create_role, role_payload
 
 
 class SimulatedCommitFailure(RuntimeError):
@@ -59,5 +61,84 @@ def test_review_stages_business_and_audit_before_a_single_commit(
         assert commits == 1
         assert read(scenario_case.client, scenario_case.admin, path)["status"] == "CONFIRMED"
         scenario.check_effect()
+        with scenario_case.client.app.state.session_factory() as db:
+            decisions = db.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == "mcp.fde.draft.confirm",
+                    AuditLog.workspace_id == scenario_case.workspace,
+                    AuditLog.resource_id == draft_id,
+                )
+            ).all()
+            (decision,) = decisions
+            assert decision.fde_mcp_token_id is not None
+            assert decision.diff is not None
+            assert decision.diff["before"]["status"] == "PENDING"
+            assert decision.diff["after"]["status"] == "CONFIRMED"
+            assert set(decision.diff["before"]) == {"status", "kind", "draft_id"}
+            assert set(decision.diff["after"]) == {
+                "status",
+                "kind",
+                "draft_id",
+                "decided_by",
+                "decided_at",
+            }
+            if operation != "acl":
+                (business,) = db.scalars(
+                    select(AuditLog).where(
+                        AuditLog.workspace_id == scenario_case.workspace,
+                        AuditLog.action == scenario.business_action,
+                        AuditLog.id.not_in(before_audit),
+                    )
+                ).all()
+                assert business.diff is not None and business.diff["after"]
+        if operation == "publication":
+            role = create_role(
+                scenario_case.client,
+                scenario_case.admin,
+                role_payload("ALL", permissions=["system:audit:read"]) | {"code": "compliance-auditor"},
+            )["id"]
+            reader = account(
+                scenario_case.client,
+                scenario_case.admin,
+                "compliance_reader",
+                scenario_case.sales,
+                [role],
+            )
+            public_audit = scenario_case.client.get(AUDIT_LOGS, headers=reader.auth)
+            assert_status(public_audit, 200)
+            actions = {row["action"] for row in public_audit.json()}
+            assert "mcp.publication.enable" in actions
+            assert not any(action.startswith(("mcp.fde.", "fde.")) for action in actions)
     finally:
         event.remove(Session, "before_commit", observe)
+
+
+def test_acl_audit_write_failure_rolls_back_the_grant_and_pending_draft(
+    request: pytest.FixtureRequest,
+) -> None:
+    scenario_case: Case = request.getfixturevalue("case")
+    scenario = DRAFT_SCENARIOS["acl"](scenario_case)
+    before = scenario.current()
+    draft = submit_proposal(scenario_case, "acl", scenario.arguments)
+    path = f"{DRAFTS}/{draft['id']}"
+    before_audit = {row["id"] for row in audit(scenario_case)}
+
+    def fail_audit(db: Session, *_: object) -> None:
+        if any(
+            isinstance(row, AuditLog) and row.action == "knowledge.document.acl" for row in db.new
+        ):
+            raise SimulatedCommitFailure
+
+    event.listen(Session, "before_flush", fail_audit)
+    try:
+        with pytest.raises(SimulatedCommitFailure):
+            scenario_case.client.post(f"{path}/confirm", headers=scenario_case.admin)
+    finally:
+        event.remove(Session, "before_flush", fail_audit)
+    assert read(scenario_case.client, scenario_case.admin, path)["status"] == "PENDING"
+    assert scenario.current() == before
+    assert not any(
+        row["id"] not in before_audit
+        and row["action"] in {"knowledge.document.acl", "mcp.fde.draft.confirm"}
+        for row in audit(scenario_case)
+    )

@@ -2,11 +2,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from fastapi import HTTPException, UploadFile
+from pydantic import JsonValue
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, require_current_web_session
+from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
@@ -14,7 +15,7 @@ from app.modules.ingestion.loader_raw import MAX_UPLOAD_BYTES, Archive, RawGrid,
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
 from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
-from app.modules.system.models import User, Workspace, utc_now
+from app.modules.system.models import Workspace, utc_now
 from app.modules.system.service import audit
 
 RECEIPT = "missing_receipt_date"
@@ -114,7 +115,10 @@ def register_gaps(
     db.add_all(records)
     db.flush()
     for gap in records:
-        audit(db, context.user_id, workspace_id, "ingestion.gap.create", gap.id)
+        audit(
+            db, context.user_id, workspace_id, "ingestion.gap.create", gap.id,
+            after={"status": gap.status, "gap_type": gap.gap_type},
+        )
     return gap_views(db, workspace_id, records)
 
 
@@ -125,9 +129,18 @@ def update_gap(db: Session, context: PermissionContext, gap: DataGap, patch: Gap
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
+    before = {"status": gap.status, "gap_type": gap.gap_type}
+    changed_fields = sorted(name for name, value in changes.items() if getattr(gap, name) != value)
     for key, value in changes.items():
         setattr(gap, key, value)
-    audit(db, context.user_id, gap.workspace_id, "ingestion.gap.update", gap.id)
+    after: dict[str, JsonValue] = {"status": gap.status, "gap_type": gap.gap_type}
+    if changed_fields:
+        after["changed_fields"] = list[JsonValue](changed_fields)
+    audit(
+        db, context.user_id, gap.workspace_id, "ingestion.gap.update", gap.id,
+        before=before,
+        after=after,
+    )
     db.commit()
     return gap_views(db, gap.workspace_id, [gap])[0]
 
@@ -138,7 +151,11 @@ def delete_gap(db: Session, context: PermissionContext, gap: DataGap) -> None:
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
     gap.deleted_at = utc_now()
-    audit(db, context.user_id, gap.workspace_id, "ingestion.gap.delete", gap.id)
+    audit(
+        db, context.user_id, gap.workspace_id, "ingestion.gap.delete", gap.id,
+        before={"status": gap.status, "deleted": False},
+        after={"status": gap.status, "deleted": True},
+    )
     db.commit()
 
 
@@ -186,6 +203,7 @@ def _land_supplement(
     archive: Archive,
     rows: list[tuple[str | None, ...]],
     refresh_quality: Callable[[RawWorkspace], None],
+    authorize_write: Callable[[], None],
 ) -> None:
     workspace_id, gap_id = gap.workspace_id, gap.id
     spec = SUPPLEMENTS[gap.gap_type]
@@ -207,22 +225,29 @@ def _land_supplement(
         )
         raw = RawWorkspace(db.connection(), workspace_id)
         raw.lock_writes(QUALITY_WRITE_KEY)
-        actor = db.get(User, context.user_id, populate_existing=True) if context.user_id else None
-        require_current_web_session(context, actor)
+        authorize_write()
         raw.land(
             spec.table(gap_id), columns, batch_id, "人工补录", utc_now().replace(tzinfo=None),
             ((row, row[0] or "") for row in rows),
         )
+        before = {"status": batch.status, "record_id": batch_id, "row_count": batch.row_count}
         batch.status = "completed"
         batch.storage_key = key
         batch.row_count = len(rows)
-        audit(db, context.user_id, workspace_id, "ingestion.gap.supplement", gap_id)
+        audit(
+            db, context.user_id, workspace_id, "ingestion.gap.supplement", gap_id,
+            before=before,
+            after={"status": batch.status, "record_id": batch_id, "row_count": len(rows)},
+        )
         db.flush()
         failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
         refresh_quality(raw)
         failure_message = landing_error
+        db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
+        get_gap(db, workspace_id, gap_id, for_update=True)
+        authorize_write()
         db.commit()
-    except Exception:  # noqa: BLE001  落仓跨多个存储，向经办人返回可操作的错误。
+    except Exception as error:
         db.rollback()
         try:
             current = db.scalar(
@@ -234,6 +259,9 @@ def _land_supplement(
             if current is not None:
                 if current.status == "completed":
                     return
+                before = {
+                    "status": current.status, "record_id": batch_id, "row_count": current.row_count,
+                }
                 current.status = "failed"
                 current.storage_key = key
                 audit(
@@ -242,10 +270,14 @@ def _land_supplement(
                     workspace_id,
                     "ingestion.gap.supplement_failed",
                     current.gap_id,
+                    before=before,
+                    after={**before, "status": current.status},
                 )
                 db.commit()
         except SQLAlchemyError:  # 元数据库不可用时保留初始批次，以便按批次追溯。
             db.rollback()
+        if isinstance(error, HTTPException):
+            raise
         raise HTTPException(503, failure_message) from None
 
 
@@ -256,6 +288,7 @@ def upload_supplements(
     storage: StorageProvider,
     file: UploadFile,
     refresh_quality: Callable[[RawWorkspace], None],
+    authorize_write: Callable[[], None],
 ) -> GapView:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255 or "\x00" in filename:
@@ -268,7 +301,7 @@ def upload_supplements(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     _land_supplement(
-        db, context, gap, storage, Archive(filename, content), rows, refresh_quality
+        db, context, gap, storage, Archive(filename, content), rows, refresh_quality, authorize_write,
     )
     return gap_views(db, gap.workspace_id, [gap])[0]
 

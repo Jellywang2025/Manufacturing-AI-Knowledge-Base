@@ -16,6 +16,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 from test_mcp_enterprise_contract import Case, serve_http
 
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.qa_models import AttachmentTransfer
@@ -219,7 +220,7 @@ def test_raw_receipt_resumes_after_a_transient_archive_failure(
         async with contract.fde_session(origin, token) as session:
             first = await contract.direct(session, contract.LOAD_BATCH, payload)
             batch_id = first["items"][0]["batch_id"]
-            # 保留归档和 DuckDB 原始行，仅模拟元数据库未确认完成的现场。
+            # 保留归档和原始行，仅模拟元数据库未确认完成的现场。
             with api.state.session_factory() as db:
                 row = db.get(IngestionBatch, batch_id)
                 assert row is not None
@@ -239,10 +240,9 @@ def test_raw_receipt_resumes_after_a_transient_archive_failure(
         batch_id = asyncio.run(verify(origin))
     receipt = contract.read(case.client, case.admin, f"{contract.BATCHES}/{batch_id}")
     assert receipt["status"] == "completed" and receipt["row_count"] == 2
-    with api.state.duckdb_manager.connect(case.workspace, read_only=True) as duck:
-        assert duck.execute(
-            "SELECT count(*) FROM raw_fde_resumed WHERE ingest_batch_id = ?", [batch_id]
-        ).fetchone() == (2,)
+    with api.state.session_factory() as db:
+        raw = RawWorkspace(db.connection(), case.workspace)
+        assert len(list(raw.rows("raw_fde_resumed", ("raw_doc_no",), (batch_id,)))) == 2
 
 
 def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(case: Case) -> None:

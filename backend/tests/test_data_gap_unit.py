@@ -1,8 +1,14 @@
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine
+from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import reconciliation_service
-from app.modules.ingestion.data_gap_service import workspace_write_lock
+from app.modules.ingestion.data_gap_service import QUALITY_WRITE_KEY
 from tests.test_data_gap_contract import (
     ALLOCATION,
     GAPS,
@@ -26,11 +32,21 @@ from tests.test_system_contract import ObjectId, assert_status
 workspace_client = ingestion_workspace_client
 
 
-def test_quality_and_supplement_locks_are_scoped_to_exact_workspace() -> None:
-    first = workspace_write_lock(1)
-    with first:
-        assert workspace_write_lock(1) is first
-        assert workspace_write_lock(33) is not first
+def test_quality_and_supplement_locks_are_scoped_to_exact_workspace(
+    isolated_env: dict[str, str],
+) -> None:
+    engine = make_engine(DatabaseSettings(database_url=SecretStr(isolated_env["DATABASE_URL"])))
+    try:
+        with engine.begin() as connection:
+            first = RawWorkspace(connection, 1)
+            second = RawWorkspace(connection, 33)
+            first.lock_writes(QUALITY_WRITE_KEY)
+            first.land("supplement_fixture", ("doc",), 1, "fixture", datetime.now(UTC), [(("A",), "A")])
+            second.lock_writes(QUALITY_WRITE_KEY)
+            assert second.receipt("supplement_fixture", 1) is None
+            assert first.receipt("supplement_fixture", 1) == (1, None)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("has_history", [False, True])

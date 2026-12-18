@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import StringConstraints
 from sqlalchemy import select
 
+from app.core.policy import require_current_web_session
 from app.infra.db import Database
 from app.modules.knowledge import service
 from app.modules.knowledge.contract_projection_service import (
@@ -30,6 +31,7 @@ from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.router import no_store
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.system.models import User
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
 
@@ -108,14 +110,21 @@ def set_link(
         )
     require_contract_access(db, context, document_permission=MANAGE)
     service.readable_document(db, context, document_id)
+    user = db.get(User, context.user_id, populate_existing=True) if context.user_id else None
+    require_current_web_session(context, user)
     link = db.get(ContractLink, document_id)
+    previous = link.record_id.rpartition(".")[2] if link is not None else None
     if link is None:
         db.add(ContractLink(document_id=document_id, record_id=form.record_id))
     elif link.record_id == form.record_id:
         return link_view(selected)
     else:
         link.record_id = form.record_id
-    audit(db, context.user_id, workspace, "knowledge.contract.confirm", document_id)
+    audit(
+        db, context.user_id, workspace, "knowledge.contract.confirm", document_id,
+        before={"document_id": document_id, "review_id": previous},
+        after={"document_id": document_id, "review_id": form.record_id.rpartition(".")[2]},
+    )
     db.commit()
     return link_view(selected)
 

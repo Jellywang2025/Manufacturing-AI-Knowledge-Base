@@ -185,13 +185,13 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
 
         def run() -> AnalysisResult:
             return analyze_otc(
-                context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+                context, COLLECTION, case.today, db=db,
                 storage=state.storage_provider, gateway=state.model_gateway,
                 cipher=state.credential_cipher, authorize_model_body=approve,
             )
 
         calculate_otc_facts(
-            context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+            context, COLLECTION, case.today, db=db,
             storage=state.storage_provider,
         )
         assert events == []

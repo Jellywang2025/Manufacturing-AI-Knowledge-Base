@@ -47,8 +47,11 @@ class ReadProjection:
         if raw.workspace_id != self.workspace_id:
             raise ValueError("查询不属于当前工作空间")
         return raw.rows(
-            self.table, self.columns, self.batch_ids,
-            relation=self.relation, organization=self.organization,
+            self.table,
+            self.columns,
+            self.batch_ids,
+            relation=self.relation,
+            organization=self.organization,
         )
 
 
@@ -100,19 +103,21 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
     if context.data_scope != DataScope.ALL and access.within_scope:
         allowed: list[RawFilter] = []
         if access.department_column and context.allowed_dept_ids:
-            allowed.append(RawFilter(access.department_column, frozenset(map(str, context.allowed_dept_ids))))
+            allowed.append(
+                RawFilter(access.department_column, frozenset(map(str, context.allowed_dept_ids)))
+            )
         if access.owner_column and context.include_self and context.user_id is not None:
             allowed.append(RawFilter(access.owner_column, (str(context.user_id),)))
         organization = tuple(allowed)
 
     fields = tuple(item.name for item in query.expressions)
-    witnesses = (
-        (ROW_NUMBER,) if access.include_identity else ()
-    ) + (
+    witnesses = ((ROW_NUMBER,) if access.include_identity else ()) + (
         (FINGERPRINT,) if access.include_fingerprint else ()
     )
     if witnesses:
         if fields[:2] != ("ingest_batch_id", "raw_doc_no"):
             raise ValueError("身份查询必须保留批次与原单号")
         fields = (*fields[:2], *witnesses, *fields[2:])
-    return ReadProjection(access.workspace_id, access.table, fields, access.batch_ids, relation, organization)
+    return ReadProjection(
+        access.workspace_id, access.table, fields, access.batch_ids, relation, organization
+    )

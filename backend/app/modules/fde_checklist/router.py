@@ -10,6 +10,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.core.policy import PermissionContext, require_fde_admin
 from app.infra.db import Database
+from app.modules.fde_checklist.attachment_transfer import transfer_archive_attachment
 from app.modules.fde_checklist.schemas import (
     ArchiveView,
     AttachmentView,
@@ -27,7 +28,7 @@ from app.modules.fde_checklist.service import (
     attachment_filename,
     attachment_media_type,
 )
-from app.modules.knowledge.attachment_transfer import TransferInput, transfer
+from app.modules.knowledge.attachment_transfer import TransferInput
 from app.modules.knowledge.service import NO_STORE
 from app.modules.system.schemas import Id
 
@@ -170,7 +171,7 @@ def transfer_attachment(
     attachment_id: Id, form: TransferInput, response: Response, context: Admin, checklist: Checklist
 ) -> dict[str, int]:
     response.headers.update(NO_STORE)
-    return {"id": transfer(checklist, context, attachment_id, form)}
+    return {"id": transfer_archive_attachment(checklist, context, attachment_id, form)}
 
 
 @router.get("/archive")

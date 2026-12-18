@@ -3,11 +3,17 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import Response
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.policy import (
+    PermissionContext,
+    bearer,
+    get_permission_context,
+    require_web_permission,
+)
 from app.infra.db import Database
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import data_gap_service as gaps
@@ -119,7 +125,10 @@ def _record_check(
     db.add_all(issues)
     db.flush()
     reconciliation.create_items(db, issues)
-    audit(db, context.user_id, workspace_id, "ingestion.quality.run", run.id)
+    audit(
+        db, context.user_id, workspace_id, "ingestion.quality.run", run.id,
+        after={"finding_count": len(issues)},
+    )
     return run, issues
 
 
@@ -264,8 +273,16 @@ def upload_supplements(
     db: Database,
     context: GapUpload,
     file: UploadFile,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> GapView:
     workspace_id = context.selected_workspace()
+
+    def authorize_write() -> None:
+        actor = require_web_permission("ingestion:gap:upload")(
+            get_permission_context(request, db, credentials)
+        )
+        if actor.selected_workspace() != workspace_id:
+            raise HTTPException(403, "补录批次不属于当前工作空间")
 
     def refresh_quality(raw: RawWorkspace) -> None:
         raw_batches = _raw_batches(db, workspace_id)
@@ -282,4 +299,5 @@ def upload_supplements(
         request.app.state.storage_provider,
         file,
         refresh_quality,
+        authorize_write,
     )

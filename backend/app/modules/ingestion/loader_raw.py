@@ -223,9 +223,6 @@ def land_batch(
             )
         if authorize_write is not None:
             authorize_write()
-        db.scalar(
-            select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True)
-        )
         current = db.scalar(
             select(IngestionBatch)
             .where(IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id)
@@ -236,18 +233,36 @@ def land_batch(
         if current.status == "completed":
             return current
         raw = RawWorkspace(db.connection(), workspace_id)
-        raw.land(
-            current.target_table, columns, batch_id, current.source_system,
-            utc_now().replace(tzinfo=None), rows,
+        receipt = raw.receipt(current.target_table, batch_id)
+        if receipt is None:
+            raw.land(
+                current.target_table, columns, batch_id, current.source_system,
+                utc_now().replace(tzinfo=None), rows,
+            )
+        elif not can_resume or receipt != (len(rows), None):
+            raise ValueError("落仓批次已有不同回执")
+        # 只在原始行已写完后串行发布。企业 MCP 在查数期间持同一空间的发布锁，
+        # 若在 COPY 前加锁，查询会一直等待大批次写完。
+        db.scalar(
+            select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True)
         )
+        before = {
+            "status": current.status, "batch_id": batch_id, "row_count": current.row_count,
+            "source_id": current.datasource_id,
+        }
         current.status = "completed"
         current.row_count = len(rows)
         current.storage_key = storage_key
-        audit(db, context.user_id, workspace_id, "ingestion.batch.completed", batch_id)
+        audit(
+            db, context.user_id, workspace_id, "ingestion.batch.completed", batch_id,
+            before=before, after={**before, "status": current.status, "row_count": len(rows)},
+        )
         if record_completed is not None:
             record_completed(batch_id)
+        if authorize_write is not None:
+            authorize_write()
         db.commit()
-    except Exception as error:  # noqa: BLE001 - 保持故障回执脱敏，未知提交结果先回查。
+    except Exception as error:
         db.rollback()
         try:
             current = db.scalar(
@@ -258,12 +273,20 @@ def land_batch(
             if current is not None and current.status == "completed":
                 return current
             if current is not None:
+                before = {"status": current.status, "batch_id": batch_id, "row_count": current.row_count}
                 if not can_resume:
                     current.status = "failed"
                     current.storage_key = storage_key
                     current.row_count = 0
                 suffix = "interrupted" if can_resume else "failed"
-                audit(db, context.user_id, workspace_id, f"ingestion.batch.{suffix}", batch_id)
+                audit(
+                    db, context.user_id, workspace_id, f"ingestion.batch.{suffix}", batch_id,
+                    before=before,
+                    after={
+                        "status": current.status, "interrupted": can_resume,
+                        "batch_id": batch_id, "row_count": current.row_count,
+                    },
+                )
                 db.commit()
         except Exception:  # noqa: BLE001 - 补偿失败仍保留批次台账供定位。
             db.rollback()

@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 
 from fastapi import HTTPException
+from pydantic import JsonValue
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
@@ -104,13 +105,26 @@ def confirm(
     item, issue = result
     if payload.selected_option not in item.options:
         raise HTTPException(422, "请选择该核对条目中的业务解释")
+    previous_status, previous_option, previous_note = item.status, item.selected_option, item.business_note
     item.selected_option = payload.selected_option
     if "business_note" in payload.model_fields_set:
         item.business_note = (payload.business_note or "").strip() or None
     item.status = "CONFIRMED"
     item.confirmed_by = context.user_id
     item.confirmed_at = utc_now()
-    audit(db, context.user_id, workspace_id, "ingestion.reconciliation.confirm", item.id)
+    changed_fields = [
+        field for field, old, current in (
+            ("selected_option", previous_option, item.selected_option),
+            ("business_note", previous_note, item.business_note),
+        ) if old != current
+    ]
+    after: dict[str, JsonValue] = {"status": item.status, "record_id": item.id}
+    if changed_fields:
+        after["changed_fields"] = list[JsonValue](changed_fields)
+    audit(
+        db, context.user_id, workspace_id, "ingestion.reconciliation.confirm", item.id,
+        before={"status": previous_status, "record_id": item.id}, after=after,
+    )
     db.commit()
     return _view(item, issue)
 

@@ -17,7 +17,6 @@ from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
-from app.modules.analytics.playbook_evidence import DocumentEvidence, Scene
 from app.modules.analytics.overview_service import (
     OTC_METRICS,
     ZERO,
@@ -32,6 +31,7 @@ from app.modules.analytics.overview_service import (
     work_order_views,
 )
 from app.modules.analytics.playbook_access import verify_scope
+from app.modules.analytics.playbook_evidence import DocumentEvidence, Scene
 from app.modules.analytics.playbook_framework import FrameworkExecution, framework_execution
 from app.modules.analytics.playbook_traces import (
     FulfillmentWarehouse,

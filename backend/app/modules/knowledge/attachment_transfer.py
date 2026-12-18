@@ -1,21 +1,24 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
-from typing import Protocol
+from logging import getLogger
 from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import Field
+from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, require_current_web_session
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge import preview, service
 from app.modules.knowledge.models import PendingUpload, Scope, Space
 from app.modules.knowledge.permissions import UPLOAD
 from app.modules.knowledge.qa_models import AttachmentTransfer
 from app.modules.knowledge.schemas import UploadInput
+from app.modules.system.models import User
 from app.modules.system.schemas import Id
 from app.modules.system.service import audit
 
@@ -25,37 +28,47 @@ class TransferInput(UploadInput):
     scope_type: Scope = Field(...)
 
 
-class TransferAttachment(Protocol):
-    @property
-    def id(self) -> int: ...
-
-    @property
-    def filename(self) -> str: ...
-
-    @property
-    def object_id(self) -> str: ...
+@dataclass(frozen=True)
+class TransferAttachment:
+    id: int
+    filename: str
+    object_id: str
 
 
-class TransferSource[Attachment: TransferAttachment](Protocol):
-    db: Session
-    storage: StorageProvider
+def recover_copy(
+    db: Session,
+    storage: StorageProvider,
+    workspace: int,
+    space_id: int,
+    key: str,
+) -> None:
+    try:
+        db.rollback()
+        with db.begin():
+            # 等待可能已提交的正式转存；只有未引用的唯一预留键可回收。
+            db.scalar(select(Space.id).where(Space.id == space_id).with_for_update())
+            pending = db.get(PendingUpload, key, populate_existing=True) is not None
+        if pending:
+            storage.delete(service.NAMESPACE, workspace, key)
+            with db.begin():
+                db.execute(delete(PendingUpload).where(PendingUpload.object_key == key))
+    except (SQLAlchemyError, *service.STORAGE_FAILURES):
+        db.rollback()
+        getLogger(__name__).warning("转存暂存对象留待后续回收")
 
-    def locked_attachment(self, attachment_id: int) -> Attachment: ...
 
-    def attachment_data(self, attachment: Attachment) -> bytes: ...
-
-
-def transfer[Attachment: TransferAttachment](
-    origin: TransferSource[Attachment],
+def transfer(
+    db: Session,
+    storage: StorageProvider,
     context: PermissionContext,
     attachment_id: int,
     form: TransferInput,
     *,
+    lock_source: Callable[[], TransferAttachment],
+    read_source: Callable[[TransferAttachment], bytes],
     before_transfer: Callable[[], None] | None = None,
     expected_object_id: str | None = None,
 ) -> int:
-    db = origin.db
-    storage = origin.storage
     metadata = form.model_dump(mode="json", exclude={"revision"})
     metadata["user_grants"].sort(key=lambda item: item["user_id"])
     metadata["department_grants"].sort(key=lambda item: item["dept_id"])
@@ -69,10 +82,13 @@ def transfer[Attachment: TransferAttachment](
     acl_fields = {"scope_type", "user_grants", "department_grants", "allow_download"}
 
     def target() -> Space:
-        return service.space_for(db, context, form.space_id, lock=True, operation=UPLOAD)
+        space = service.space_for(db, context, form.space_id, lock=True, operation=UPLOAD)
+        user = db.get(User, context.user_id, populate_existing=True) if context.user_id else None
+        require_current_web_session(context, user)
+        return space
 
-    def source() -> Attachment:
-        attachment = origin.locked_attachment(attachment_id)
+    def source() -> TransferAttachment:
+        attachment = lock_source()
         if expected_object_id is not None and attachment.object_id != expected_object_id:
             raise HTTPException(409, "过程附件已变化，请重新提交转存草案", headers=service.NO_STORE)
         return attachment
@@ -124,7 +140,7 @@ def transfer[Attachment: TransferAttachment](
     db.commit()
     try:
         # 对象读写在持锁事务之外；准备完毕后重新核对草案及源附件。
-        data = origin.attachment_data(attachment)
+        data = read_source(attachment)
         media = preview.validate_file(data)
         storage.put(service.NAMESPACE, workspace_id, key, data, content_type=media)
         if before_transfer is not None:
@@ -136,6 +152,7 @@ def transfer[Attachment: TransferAttachment](
         if existing := prior():
             # 同时提交的事务已生成回执。保留未引用对象的回收登记。
             db.commit()
+            recover_copy(db, storage, workspace_id, form.space_id, key)
             return existing
         document_id = service.stage_upload(db, context, space, form, key, filename, media)
         service.space_for(db, context, space.id, operation=UPLOAD)
@@ -148,12 +165,22 @@ def transfer[Attachment: TransferAttachment](
                 settings_digest=digest,
             )
         )
-        audit(db, context.user_id, workspace_id, "knowledge.document.transfer", document_id)
+        audit(
+            db,
+            context.user_id,
+            workspace_id,
+            "knowledge.document.transfer",
+            document_id,
+            after={
+                "space_id": space.id,
+                "scope_type": form.scope_type,
+                "allow_download": form.allow_download is True,
+            },
+        )
         db.commit()
         return document_id
-    except (HTTPException, SQLAlchemyError, *service.STORAGE_FAILURES) as error:
-        # 回收登记先于对象写入提交。未知提交结果也由现有回收流程核对引用。
-        db.rollback()
+    except Exception as error:
+        recover_copy(db, storage, workspace_id, form.space_id, key)
         if isinstance(error, service.STORAGE_FAILURES):
             raise HTTPException(503, "文件暂时无法转存，请重试", headers=service.NO_STORE) from None
         raise

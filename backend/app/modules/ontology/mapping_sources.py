@@ -1,19 +1,11 @@
-import csv
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from io import BytesIO, StringIO
 from pathlib import PurePath
-from xml.etree.ElementTree import ParseError
-from zipfile import BadZipFile
 
-from minio.error import S3Error
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from urllib3.exceptions import HTTPError
 
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import ROW_NUMBER, TRACE, RawFilter, RawWorkspace
@@ -56,7 +48,6 @@ class Warehouse:
     workspace_id: int
     raw: RawWorkspace | None
     tables: dict[str, LandedTable]
-    storage: StorageProvider
     batch_columns: dict[int, set[str]] = field(default_factory=dict)
 
     def columns(self, source: SourceRef) -> set[str]:
@@ -75,46 +66,12 @@ class Warehouse:
         extension = PurePath(batch.filename or "").suffix.lower()
         if extension not in {".xlsx", ".csv"}:
             raise ValueError("该同步批次没有独立列记录，请选择整张落仓表")
+        if self.raw is None:
+            raise ValueError("未找到落仓批次的原始表头")
         if batch.id not in self.batch_columns:
-            self.batch_columns[batch.id] = self._read_file_columns(batch, extension)
-        # 落仓表合并了历次导入的列，选择文件批次时须核对该批次的原始表头。
+            self.batch_columns[batch.id] = self.raw.batch_columns(source.table_name, batch.id)
         available = self.batch_columns[batch.id]
         return {column for column in table.columns if column.casefold() in available}
-
-    def _read_file_columns(self, batch: IngestionBatch, extension: str) -> set[str]:
-        try:
-            content = self.storage.get(
-                "raw-uploads", self.workspace_id, f"{batch.id}/original{extension}"
-            )
-            if extension == ".csv":
-                rows = csv.reader(StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
-                first = next((row for row in rows if any(row)), [])
-                return {cell.strip().casefold() for cell in first if cell}
-            book = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
-            try:
-                sheets = [book[batch.sheet_name]] if batch.sheet_name else book.worksheets
-                columns: set[str] = set()
-                for sheet in sheets:
-                    sheet.reset_dimensions()
-                    for row in sheet.values:
-                        if any(cell is not None and cell != "" for cell in row):
-                            columns.update(str(cell).strip().casefold() for cell in row if cell)
-                            break
-                return columns
-            finally:
-                book.close()
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            BadZipFile,
-            ParseError,
-            InvalidFileException,
-            S3Error,
-            HTTPError,
-            csv.Error,
-        ):
-            raise ValueError("无法核实该批次的原始表头，请检查落仓归档") from None
 
     def rows(self, source: SourceRef, columns: Sequence[str]) -> Iterator[tuple[object, ...]]:
         assert self.raw is not None
@@ -169,7 +126,7 @@ class Warehouse:
 
 @contextmanager
 def open_warehouse(
-    db: Session, storage: StorageProvider, workspace_id: int
+    db: Session, _storage: StorageProvider, workspace_id: int
 ) -> Iterator[Warehouse]:
     batches: dict[str, dict[int, IngestionBatch]] = defaultdict(dict)
     for batch in db.scalars(
@@ -180,7 +137,7 @@ def open_warehouse(
         batches[batch.target_table][batch.id] = batch
 
     if not batches:
-        yield Warehouse(workspace_id, None, {}, storage)
+        yield Warehouse(workspace_id, None, {})
         return
     raw = RawWorkspace(db.connection(), workspace_id)
     tables: dict[str, LandedTable] = {}
@@ -194,4 +151,4 @@ def open_warehouse(
         raw.require_batches(layouts[0].logical, entries.keys())
         name = layouts[0].logical
         tables[name] = LandedTable(list(raw.columns(name)), entries)
-    yield Warehouse(workspace_id, raw, tables, storage)
+    yield Warehouse(workspace_id, raw, tables)

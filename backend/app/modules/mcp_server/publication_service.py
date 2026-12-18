@@ -24,9 +24,13 @@ def stage_publication(
     lock_readers(db, workspace, {context.user_id} if context.user_id is not None else set())
     lock_publication_workspace(db, workspace)
     context = require_publisher(get_permission_context(request, db, credentials))
+    previous = db.get(Publication, workspace, populate_existing=True)
+    was_enabled = previous.enabled if previous is not None else False
+    was_published = None
     confirmed = None
     if form.published:
         with evaluated_source(request, db, context, write=True) as (gate, _, _):
+            was_published = gate.published
             if gate.status == "red":
                 detail = "、".join(reason.message for reason in gate.blockers)
                 raise HTTPException(409, detail, headers=NO_STORE)
@@ -47,5 +51,19 @@ def stage_publication(
     db.merge(
         Publication(workspace_id=workspace, enabled=form.published, confirmed_warnings=confirmed)
     )
-    event = "mcp.publication.enable" if form.published else "mcp.publication.disable"
-    audit(db, context.user_id, workspace, event)
+    if was_enabled != form.published or was_published is False:
+        event = "mcp.publication.enable" if form.published else "mcp.publication.disable"
+        before = {"enabled": was_enabled}
+        after = {"enabled": form.published}
+        if was_enabled and was_published is not None:
+            # 确认新缺口可使仍处于启用状态的服务恢复对外发布。
+            before["published"] = was_published
+            after["published"] = form.published
+        audit(
+            db,
+            context.user_id,
+            workspace,
+            event,
+            before=before,
+            after=after,
+        )
