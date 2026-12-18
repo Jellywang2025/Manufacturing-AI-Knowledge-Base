@@ -145,6 +145,7 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
     )
     confirmed = {**target, "acknowledge_restricted": True}
     checked(client.post(share, headers=case.chair.auth, json=confirmed), 200, 204)
+    checked(client.post(share, headers=case.chair.auth, json=confirmed), 200, 204)
     assert read(client, case.employee.sign_in(client), path)["id"] == report_id
     assert report_id in {item["id"] for item in read_list(client, case.employee.auth, REPORTS)}
     checked(client.get(path, headers=case.manager.auth), 403, 404)
@@ -187,6 +188,10 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
     (grant,) = shares
     assert (grant["user_id"], grant["resource_id"]) == (case.chair.id, report_id)
     assert datetime.fromisoformat(grant["created_at"]).tzinfo is not None
+    assert grant["diff"] == {
+        "before": {"user_ids": [], "department_ids": []},
+        "after": {"user_ids": [case.employee.id], "department_ids": []},
+    }
 
     # 部门分享用第二份独立快照，验证分享后同部门与对照部门的真实可见差异。
     department_title = "部门回款留档"

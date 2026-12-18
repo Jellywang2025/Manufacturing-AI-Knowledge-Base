@@ -9,11 +9,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp
 
 from app.core.audit_actions import AuditActionRegistry
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
-from app.core.security import SessionTokens
+from app.core.security import LoginGuard, SecurityHeaders, SessionTokens
 from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
@@ -35,6 +37,7 @@ from app.modules.knowledge.recognition import OfflineOcr
 from app.modules.knowledge.recognition_queue import run_one
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.mcp_server.fde_tools import CATALOG as GOVERNANCE_MCP_TOOLS
 from app.modules.mcp_server.router import router as mcp_router
 from app.modules.mcp_server.router_fde import fde_protocol_router
 from app.modules.mcp_server.router_fde import router as fde_mcp_router
@@ -47,6 +50,20 @@ from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+
+
+class SecureApplication(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        settings: Settings = self.state.settings
+        # 放在框架错误处理外侧，覆盖预检、鉴权失败、404、422 和未捕获异常。
+        cors = CORSMiddleware(
+            super().build_middleware_stack(),
+            allow_origins=settings.cors_allowed_origins,
+            allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Workspace-Id"],
+            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
+        )
+        return SecurityHeaders(cors, settings)
 
 
 def create_app(
@@ -107,18 +124,24 @@ def create_app(
         finally:
             await run_in_threadpool(engine.dispose)
 
-    app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
+    app = SecureApplication(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
     app.state.settings = settings
     app.state.session_factory = factory
     app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
+    app.state.login_guard = LoginGuard(settings)
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
-    app.state.audit_actions = AuditActionRegistry(enterprise_mcp_calls=TOOL_AUDIT_ACTIONS)
+    app.state.audit_actions = AuditActionRegistry(
+        enterprise_mcp_calls=TOOL_AUDIT_ACTIONS,
+        governance_tools={
+            name: description for name, (_, description) in GOVERNANCE_MCP_TOOLS.items()
+        },
+    )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:

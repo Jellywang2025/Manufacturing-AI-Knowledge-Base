@@ -1,0 +1,216 @@
+"""工作空间配置通过真实问答、视觉复核和候选连通测试消费。"""
+
+import json
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from secrets import token_urlsafe
+from threading import Thread
+
+import pytest
+from knowledge_qa_support import ask, recognized, upload_original
+from sqlalchemy.engine import make_url
+from test_knowledge_library_contract import (
+    LIBRARY_PERMISSIONS,
+    ORIGINAL,
+    Member,
+    create_space,
+    document_url,
+    user_access,
+)
+
+from tests.test_analytics_overview_contract import account
+from tests.test_system_contract import (
+    API,
+    AUDIT_LOGS,
+    MODEL_SETTINGS,
+    OpenClient,
+    admin_token,
+    assert_status,
+    create_department,
+    create_role,
+    create_workspace,
+    headers,
+    role_payload,
+)
+
+
+@pytest.fixture
+def loopback_model() -> Iterator[tuple[str, list[tuple[str, str, str]]]]:
+    calls: list[tuple[str, str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def reply(self, status: int, payload: dict) -> None:
+            data = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            calls.append((self.path, "", self.headers.get("Authorization", "")))
+            self.reply(200 if not self.path.startswith("/unavailable/") else 503, {"data": []})
+
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            model = payload["model"]
+            calls.append((self.path, model, self.headers.get("Authorization", "")))
+            if self.path.endswith("/embeddings"):
+                self.reply(
+                    200,
+                    {
+                        "data": [
+                            {"index": i, "embedding": [1.0, 0.0, *([0.0] * 1534)]}
+                            for i, _ in enumerate(payload["input"])
+                        ]
+                    },
+                )
+            elif self.path.endswith("/chat/completions"):
+                message = (
+                    "单据识别提示：HN-2407" if "/vision/" in self.path else "交接单编号是 HN-2407。"
+                )
+                self.reply(200, {"choices": [{"message": {"content": message}}]})
+            else:
+                self.reply(404, {})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", calls
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_ac01_candidate_test_and_per_workspace_model_consumption(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    loopback_model: tuple[str, list[tuple[str, str, str]]],
+) -> None:
+    if make_url(isolated_env["DATABASE_URL"]).get_backend_name() != "postgresql":
+        pytest.skip("三模型业务消费包含 PostgreSQL 向量检索，通过专用插件验证")
+    base, calls = loopback_model
+    monkeypatch.setenv("LLM_MOCK_MODE", "false")
+    monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"{base}/environment/v1")
+    synthetic_keys: list[str] = []
+    with open_client() as client:
+        admin = admin_token(client, isolated_env)
+        for name in ("left", "right"):
+            workspace = create_workspace(client, admin, name, f"{name} 工厂")["id"]
+            auth = headers(admin, workspace)
+            for kind in ("chat", "vision", "embedding"):
+                model_name = f"{name}-{kind}"
+                key = token_urlsafe(26)
+                synthetic_keys.append(key)
+                candidate = {
+                    "base_url": f"{base}/{name}/{kind}/v1",
+                    "model_name": model_name,
+                    "api_key": key,
+                }
+                previous = client.get(MODEL_SETTINGS, headers=auth, params={"kind": kind}).json()
+                success = client.post(
+                    f"{MODEL_SETTINGS}/test", headers=auth, params={"kind": kind}, json=candidate
+                )
+                assert_status(success, 200)
+                assert success.json() == {"success": True}
+                assert (f"/{name}/{kind}/v1/models", "", f"Bearer {key}") in calls
+                assert (
+                    client.get(MODEL_SETTINGS, headers=auth, params={"kind": kind}).json()
+                    == previous
+                )
+                assert_status(
+                    client.put(MODEL_SETTINGS, headers=auth, params={"kind": kind}, json=candidate),
+                    204,
+                )
+                saved = client.get(MODEL_SETTINGS, headers=auth, params={"kind": kind}).json()
+                assert saved["model_name"] == model_name and saved["source"] == "workspace"
+                assert saved["api_key_masked"] == f"****{key[-4:]}"
+                rejected = client.put(
+                    MODEL_SETTINGS,
+                    headers=auth,
+                    params={"kind": kind},
+                    json={
+                        "base_url": f"{base}/unavailable/{kind}/v1",
+                        "model_name": model_name,
+                    },
+                )
+                assert_status(rejected, 422)
+                failed = client.post(
+                    f"{MODEL_SETTINGS}/test",
+                    headers=auth,
+                    params={"kind": kind},
+                    json={
+                        **candidate,
+                        "base_url": f"{base}/unavailable/{kind}/v1",
+                        "api_key": "",
+                    },
+                )
+                assert failed.json() == {"success": False}
+                assert (
+                    client.get(MODEL_SETTINGS, headers=auth, params={"kind": kind}).json() == saved
+                )
+            department = create_department(client, auth, "验收部门")["id"]
+            role = create_role(
+                client, auth, role_payload("SELF_ONLY", permissions=LIBRARY_PERMISSIONS)
+            )["id"]
+            reader = account(client, auth, f"{name}-reader", department, [role])
+            viewer = Member(reader.id, reader.username, reader.auth)
+            fde = Member(
+                client.get(f"{API}/auth/me", headers=auth).json()["user_id"], "治理账号", auth
+            )
+            space = create_space(client, auth, "资料验收", [viewer])
+            document = upload_original(
+                client,
+                auth,
+                space,
+                "合成交接资料.pdf",
+                ORIGINAL,
+                scope_type="USER",
+                allow_download=True,
+                user_grants=[user_access(viewer), user_access(fde)],
+            )
+            recognized(client, reader.auth, document)
+            response = ask(client, reader.auth, space, "交接单编号是什么？")
+            assert response["citations"] and "HN-2407" in response["answer"]
+            visual = client.post(
+                document_url(document, "recognition/visual-review"),
+                headers=auth,
+                json={"page_no": 1, "engine": "LOCAL"},
+            )
+            assert_status(visual, 200)
+            assert "HN-2407" in visual.json()["suggestions"][0]["text"]
+            acl_update = client.put(
+                document_url(document, "acl"),
+                headers=auth,
+                json={
+                    "scope_type": "USER",
+                    "allow_download": True,
+                    "user_grants": [user_access(viewer, "DISCOVER"), user_access(fde)],
+                },
+            )
+            assert_status(acl_update, 204)
+            (acl,) = client.get(
+                AUDIT_LOGS, headers=auth, params={"action": "knowledge.document.acl"}
+            ).json()
+            change = acl["diff"]
+            assert user_access(viewer) in change["before"]["user_grants"]
+            assert user_access(viewer, "DISCOVER") in change["after"]["user_grants"]
+            assert "revision" not in change["after"] and "filename" not in change["after"]
+            assert_status(
+                client.get(document_url(document, "preview"), headers=reader.auth), 403, 404
+            )
+            for kind, path, key in zip(
+                ("chat", "vision", "embedding"),
+                ("chat/completions", "chat/completions", "embeddings"),
+                synthetic_keys[-3:],
+                strict=True,
+            ):
+                assert (f"/{name}/{kind}/v1/{path}", f"{name}-{kind}", f"Bearer {key}") in calls
+            audit = client.get(AUDIT_LOGS, headers=auth)
+            assert all(key not in audit.text for key in synthetic_keys)
+            assert_status(client.get(f"{API}/auth/me", headers=reader.auth), 200)

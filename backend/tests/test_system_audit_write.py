@@ -5,7 +5,8 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from app.modules.system.audit import AuditRequest, audit, audit_request
+from app.core.audit_actions import AuditRequest, audit_request
+from app.modules.system.audit import audit
 from app.modules.system.models import AuditLog
 from tests.test_knowledge_audit_migration import history_db, migrate  # noqa: F401
 

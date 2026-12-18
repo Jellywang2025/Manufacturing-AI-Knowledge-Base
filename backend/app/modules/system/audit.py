@@ -1,34 +1,24 @@
 """同事务写入审计，业务调用点显式提供可追溯的关键字段。"""
 
 from collections.abc import Mapping
-from contextvars import ContextVar
-from dataclasses import dataclass
 from uuid import uuid4
 
 from pydantic import JsonValue
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapper, Session
 
+from app.core.audit_actions import audit_request
 from app.modules.system.models import AuditLog, User
-
-
-@dataclass(frozen=True, slots=True)
-class AuditRequest:
-    request_id: str
-    ip: str | None
-
-
-audit_request: ContextVar[AuditRequest | None] = ContextVar("audit_request", default=None)
 
 # 白名单列出操作对象的结构字段。凭据、原文、请求正文、业务金额及诊断详情不进入台账。
 _FIELDS = {
     "workspace": "code name",
     "department": "name parent_id ancestors is_active deleted_at disabled_at",
-    "role": "code name data_scope permissions custom_dept_ids",
+    "role": "code name data_scope permissions custom_dept_ids is_active disabled_at deleted_at",
     "user": "username display_name dept_id role_ids is_active disabled_at deleted_at must_change_password auth_version",
     "auth": "auth_version must_change_password",
-    "model": "kind source model_name configured has_api_key",
+    "model": "kind source model_name configured has_api_key endpoint_changed credential_changed",
     "knowledge.space": "name member_ids",
     "knowledge.document": "space_id scope_type allow_download user_grants department_grants",
     "knowledge.contract": "status confirmed_count document_id review_id",
@@ -48,7 +38,9 @@ _FIELDS = {
     "mcp.fde.call": "status kind draft_id",
     "mcp.issue": "bound_user_id bound_role_id expires_at",
     "mcp.revoke": "revoked_at",
-    "fde": "status assigned_user_id attachment_id items_completed item_count",
+    "fde.item": "stage_code status completed_by completed_at sort_order deletion_pending changed_fields",
+    "fde.note": "item_id created_by created_at updated_at changed_fields",
+    "fde.attachment": "item_id size_bytes deletion_pending",
 }
 _GRANT_KEYS = {"user_id", "dept_id", "access", "include_children"}
 
@@ -116,6 +108,8 @@ def stamp_audit(_mapper: Mapper[AuditLog], connection: Connection, row: AuditLog
     row.request_id = trace.request_id if trace else uuid4().hex
     row.ip = trace.ip if trace else None
     if row.user_id is not None:
-        row.actor_name = connection.scalar(select(User.username).where(User.id == row.user_id))
+        row.actor_name = connection.scalar(
+            select(func.coalesce(User.display_name, User.username)).where(User.id == row.user_id)
+        )
     elif row.mcp_token_id is not None:
         row.actor_name = "企业角色令牌"

@@ -126,6 +126,7 @@ def save_space(
     if actual != members:
         raise HTTPException(422, "空间成员必须是本企业的账号")
     action = "knowledge.space.update" if space else "knowledge.space.create"
+    previous_membership = None
     changed_readers: set[int] = set()
     before: dict[tuple[int, int], str] = {}
     if space is None:
@@ -134,6 +135,7 @@ def save_space(
         db.flush()
     else:
         snapshot = space_membership(db, space)
+        previous_membership = {"name": snapshot.name, "member_ids": sorted(snapshot.member_ids)}
         if form.revision is not None and form.revision != snapshot.revision:
             raise HTTPException(409, "空间成员已更新，请关闭后重新打开空间设置", headers=NO_STORE)
         changed_readers = read_eligible_user_ids(
@@ -150,7 +152,15 @@ def save_space(
                 actor_id(context), before, member_access(db, space.id, user_ids=changed_readers)
             )
         )
-    audit(db, context.user_id, workspace_id, action, space.id)
+    audit(
+        db,
+        context.user_id,
+        workspace_id,
+        action,
+        space.id,
+        before=previous_membership,
+        after={"name": space.name, "member_ids": [member for member in sorted(members)]},
+    )
     db.commit()
     return space
 
@@ -542,7 +552,15 @@ def update_acl(
             )
         )
     db.add_all(changes)
-    audit(db, context.user_id, context.workspace_id, "knowledge.document.acl", document.id)
+    audit(
+        db,
+        context.user_id,
+        context.workspace_id,
+        "knowledge.document.acl",
+        document.id,
+        before=old.model_dump(mode="json"),
+        after=read_acl(db, document).model_dump(mode="json"),
+    )
     db.commit()
 
 

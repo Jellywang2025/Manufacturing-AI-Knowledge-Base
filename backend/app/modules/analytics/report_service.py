@@ -317,4 +317,19 @@ def share(
             )
         )
     if new:
-        audit(db, context.user_id, workspace_id, SHARE_ACTION, report.id)
+        combined = existing | new
+        audit(
+            db,
+            context.user_id,
+            workspace_id,
+            SHARE_ACTION,
+            report.id,
+            before={
+                "user_ids": [key for kind, key in sorted(existing) if kind == "user"],
+                "department_ids": [key for kind, key in sorted(existing) if kind == "department"],
+            },
+            after={
+                "user_ids": [key for kind, key in sorted(combined) if kind == "user"],
+                "department_ids": [key for kind, key in sorted(combined) if kind == "department"],
+            },
+        )

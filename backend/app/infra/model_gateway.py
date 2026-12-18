@@ -28,6 +28,7 @@ class ModelConfig(BaseModel):
     base_url: str = Field(max_length=2048)
     model_name: str = Field(max_length=160)
     api_key: SecretStr = SecretStr("")
+    embedding_override: "ModelConfig | None" = Field(default=None, exclude=True, repr=False)
 
     def public_view(self, source: str) -> dict[str, str]:
         secret = self.api_key.get_secret_value()
@@ -73,11 +74,6 @@ def _valid_model_host(host: str) -> bool:
     return not (address.is_link_local or address.is_unspecified)
 
 
-def model_origin(value: str) -> tuple[str, str, int | None]:
-    url = httpx.URL(value)
-    return url.scheme, url.host, url.port
-
-
 class ModelGateway:
     def __init__(self, settings: Settings):
         base_url = settings.default_llm_base_url.get_secret_value()
@@ -90,14 +86,19 @@ class ModelGateway:
         )
         self._mock = settings.llm_mock_mode
         self._embedding_model = settings.default_embedding_model
-        self._visual_url = settings.ocr_local_vision_url.get_secret_value()
-        self._visual_model = settings.ocr_local_vision_model
+        self.visual_default = ModelConfig(
+            base_url=settings.ocr_local_vision_url.get_secret_value(),
+            model_name=settings.ocr_local_vision_model,
+        )
 
     def embedding_model(self, config: ModelConfig) -> str:
+        if config.embedding_override is not None:
+            return config.embedding_override.model_name
         return self._embedding_model or config.model_name
 
     def embedding_revision(self, config: ModelConfig) -> str:
-        return sha256(f"{config.base_url}\n{self.embedding_model(config)}".encode()).hexdigest()
+        endpoint = config.embedding_override or config
+        return sha256(f"{endpoint.base_url}\n{self.embedding_model(config)}".encode()).hexdigest()
 
     def available(self, config: ModelConfig) -> bool:
         return not self._mock and bool(config.base_url and config.model_name.strip())
@@ -188,7 +189,7 @@ class ModelGateway:
         self, config: ModelConfig, texts: list[str], *, authorize: AuthorizeBody | None = None
     ) -> list[list[float]]:
         entries = self._post(
-            config,
+            config.embedding_override or config,
             "/embeddings",
             {"model": self.embedding_model(config), "input": texts},
             16_000_000,
@@ -266,28 +267,20 @@ class ModelGateway:
         except (KeyError, IndexError, TypeError, ValueError):
             raise ModelUnavailable() from None
 
-    def local_visual_hints(self, png: bytes) -> list[dict[str, str]]:
-        if not (self._visual_url and self._visual_model):
+    def local_visual_hints(
+        self, png: bytes, config: ModelConfig | None = None
+    ) -> list[dict[str, str]]:
+        config = config or self.visual_default
+        if not (config.base_url and config.model_name):
             raise ValueError("尚未配置厂内视觉识别服务")
-        try:
-            validate_model_url(self._visual_url)
-            address = ip_address(httpx.URL(self._visual_url).host)
-        except ValueError:
-            raise ValueError("厂内视觉服务须使用明确的内网或回环 IP") from None
-        local_networks = tuple(
-            ip_network(network)
-            for network in (
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "fc00::/7",
-            )
-        )
-        if not address.is_loopback and not any(address in network for network in local_networks):
-            raise ValueError("厂内视觉服务须使用明确的内网或回环 IP")
+        validate_visual_url(config.base_url)
+        key = config.api_key.get_secret_value()
+        if any(contains_model_key(value, key) for value in (config.base_url, config.model_name)):
+            raise ValueError("厂内视觉识别暂不可用，请继续人工核对")
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         image = "data:image/png;base64," + b64encode(png).decode("ascii")
         payload = {
-            "model": self._visual_model,
+            "model": config.model_name,
             "max_tokens": 192,
             "temperature": 0,
             "messages": [
@@ -307,7 +300,10 @@ class ModelGateway:
             with (
                 httpx.Client(timeout=420, follow_redirects=False, trust_env=False) as client,
                 client.stream(
-                    "POST", self._visual_url.rstrip("/") + "/chat/completions", json=payload
+                    "POST",
+                    config.base_url.rstrip("/") + "/chat/completions",
+                    json=payload,
+                    headers=headers,
                 ) as response,
             ):
                 response.raise_for_status()
@@ -317,7 +313,7 @@ class ModelGateway:
                     if len(body) > 64_000:
                         raise ValueError("视觉提示响应过大")
             message = loads(body)["choices"][0]["message"]["content"]
-            if not isinstance(message, str):
+            if not isinstance(message, str) or contains_model_key(message, key):
                 raise TypeError("视觉提示响应格式无效")
             return [{"text": message.strip()[:4000]}] if message.strip() else []
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
@@ -350,3 +346,27 @@ class ModelGateway:
 
 class ModelUnavailable(Exception):
     """问答模型未配置、不可达或返回的数据不能使用。"""
+
+
+_LOCAL_VISION_NETWORKS = tuple(
+    ip_network(network)
+    for network in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+    )
+)
+
+
+def validate_visual_url(value: str) -> None:
+    validate_model_url(value)
+    try:
+        address = ip_address(httpx.URL(value).host)
+        if isinstance(address, IPv6Address):
+            address = address.ipv4_mapped or address
+        if address.is_loopback or any(address in network for network in _LOCAL_VISION_NETWORKS):
+            return
+    except ValueError:
+        pass
+    raise ValueError("厂内视觉服务须使用明确的内网或回环 IP")

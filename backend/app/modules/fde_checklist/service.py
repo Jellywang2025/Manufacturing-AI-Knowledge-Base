@@ -1,10 +1,11 @@
 import logging
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from fastapi import HTTPException
 from minio.error import MinioException
+from pydantic import JsonValue
 from sqlalchemy import Row, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -80,6 +81,34 @@ def attachment_media_type(value: str | None) -> str:
     return OCTET_STREAM
 
 
+def item_audit(item: ChecklistItem) -> dict[str, JsonValue]:
+    return {
+        "stage_code": item.stage_code,
+        "status": item.status,
+        "completed_by": item.completed_by,
+        "completed_at": as_utc(item.completed_at).isoformat() if item.completed_at else None,
+        "sort_order": item.sort_order,
+        "deletion_pending": item.deletion_pending,
+    }
+
+
+def note_audit(note: ArchiveNote) -> dict[str, JsonValue]:
+    return {
+        "item_id": note.item_id,
+        "created_by": note.created_by,
+        "created_at": as_utc(note.created_at).isoformat(),
+        "updated_at": as_utc(note.updated_at).isoformat() if note.updated_at else None,
+    }
+
+
+def attachment_audit(attachment: ArchiveAttachment) -> dict[str, JsonValue]:
+    return {
+        "item_id": attachment.item_id,
+        "size_bytes": attachment.size_bytes,
+        "deletion_pending": attachment.deletion_pending,
+    }
+
+
 class WorkspaceChecklist:
     def __init__(
         self,
@@ -115,11 +144,33 @@ class WorkspaceChecklist:
             raise HTTPException(409, "此核对项正在删除，请重试删除核对项")
         return item
 
-    def _record(self, action: str, resource_id: int) -> None:
-        audit(self.db, self.actor_id, self.workspace_id, f"fde.{action}", resource_id)
+    def _record(
+        self,
+        action: str,
+        resource_id: int,
+        *,
+        before: Mapping[str, JsonValue] | None = None,
+        after: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        audit(
+            self.db,
+            self.actor_id,
+            self.workspace_id,
+            f"fde.{action}",
+            resource_id,
+            before=before,
+            after=after,
+        )
 
-    def _save(self, action: str, resource_id: int) -> None:
-        self._record(action, resource_id)
+    def _save(
+        self,
+        action: str,
+        resource_id: int,
+        *,
+        before: Mapping[str, JsonValue] | None = None,
+        after: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        self._record(action, resource_id, before=before, after=after)
         if self.commit_on_save:
             self.db.commit()
 
@@ -194,11 +245,13 @@ class WorkspaceChecklist:
         self.db.add(item)
         self.db.flush()
         view = self.item(item.id)
-        self._save("item.create", item.id)
+        self._save("item.create", item.id, after=item_audit(item))
         return view
 
     def update_item(self, item_id: int, form: ItemPatch) -> ItemView:
         item = self.writable_item(item_id)
+        before = item_audit(item)
+        private_changes: list[JsonValue] = []
         status = form.status
         if status is not None and status.value != item.status:
             item.status = status.value
@@ -207,10 +260,17 @@ class WorkspaceChecklist:
         for name, value in form.model_dump(
             mode="json", exclude_unset=True, exclude={"status"}
         ).items():
-            setattr(item, name, value)
+            if getattr(item, name) != value:
+                setattr(item, name, value)
+                if name in {"title", "guide", "tool_path"}:
+                    private_changes.append(name)
         self.db.flush()
         view = self.item(item.id)
-        self._save("item.update", item.id)
+        after = item_audit(item)
+        if private_changes:
+            after["changed_fields"] = private_changes
+        if after != before:
+            self._save("item.update", item.id, before=before, after=after)
         return view
 
     def delete_item(self, item_id: int, *, allow_attachments: bool = True) -> None:
@@ -220,15 +280,24 @@ class WorkspaceChecklist:
             raise HTTPException(409, "此核对项含过程附件，请在网页核对并删除")
         if attachments and not item.deletion_pending:
             # 保存清理状态后再操作对象存储，部分失败时可安全重试。
+            before = item_audit(item)
             item.deletion_pending = True
+            self._record("item.delete_pending", item.id, before=before, after=item_audit(item))
             self.db.commit()
             item = self._find(ChecklistItem, item_id, lock=True)
             attachments = self._attachment_rows(item_id)
         for attachment, _, _ in attachments:
             self._delete_object(attachment)
-            self._record("attachment.delete", attachment.id)
+            self._record("attachment.delete", attachment.id, before=attachment_audit(attachment))
+        for note in self.db.scalars(
+            select(ArchiveNote).where(
+                ArchiveNote.workspace_id == self.workspace_id, ArchiveNote.item_id == item_id
+            )
+        ):
+            self._record("note.delete", note.id, before=note_audit(note))
+        before = item_audit(item)
         self.db.delete(item)
-        self._save("item.delete", item_id)
+        self._save("item.delete", item_id, before=before)
 
     def notes(self, item_id: int | None = None) -> list[NoteView]:
         statement = (
@@ -275,23 +344,33 @@ class WorkspaceChecklist:
         self.db.add(note)
         self.db.flush()
         author = self.db.scalar(select(User.username).where(User.id == note.created_by))
-        self._save("note.create", note.id)
+        self._save("note.create", note.id, after=note_audit(note))
         return self._note_view(note, item.title, author)
 
     def update_note(self, note_id: int, content: str) -> NoteView:
         item = self.writable_item(self._find(ArchiveNote, note_id).item_id)
         note = self._find(ArchiveNote, note_id, lock=True)
-        note.content = content
-        note.updated_at = utc_now()
+        before = note_audit(note)
+        changed = note.content != content
+        if changed:
+            note.content = content
+            note.updated_at = utc_now()
         author = self.db.scalar(select(User.username).where(User.id == note.created_by))
-        self._save("note.update", note_id)
+        if changed:
+            self._save(
+                "note.update",
+                note_id,
+                before=before,
+                after={**note_audit(note), "changed_fields": ["content"]},
+            )
         return self._note_view(note, item.title, author)
 
     def delete_note(self, note_id: int) -> None:
         self.writable_item(self._find(ArchiveNote, note_id).item_id)
         note = self._find(ArchiveNote, note_id, lock=True)
+        before = note_audit(note)
         self.db.delete(note)
-        self._save("note.delete", note_id)
+        self._save("note.delete", note_id, before=before)
 
     def _attachment_rows(
         self, item_id: int | None = None
@@ -359,7 +438,7 @@ class WorkspaceChecklist:
                     ARCHIVE_NAMESPACE, self.workspace_id, object_id, data, content_type=content_type
                 )
             )
-            self._save("attachment.upload", attachment.id)
+            self._save("attachment.upload", attachment.id, after=attachment_audit(attachment))
         except (HTTPException, SQLAlchemyError):
             self.db.rollback()
             try:
@@ -395,13 +474,21 @@ class WorkspaceChecklist:
         item = self.writable_item(self._find(ArchiveAttachment, attachment_id).item_id)
         attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
         if not attachment.deletion_pending:
+            before = attachment_audit(attachment)
             attachment.deletion_pending = True
+            self._record(
+                "attachment.delete_pending",
+                attachment.id,
+                before=before,
+                after=attachment_audit(attachment),
+            )
             self.db.commit()
             self.writable_item(item.id)
             attachment = self._find(ArchiveAttachment, attachment_id, lock=True)
         self._delete_object(attachment)
+        before = attachment_audit(attachment)
         self.db.delete(attachment)
-        self._save("attachment.delete", attachment_id)
+        self._save("attachment.delete", attachment_id, before=before)
 
     def _delete_object(self, attachment: ArchiveAttachment) -> None:
         self._storage_call(

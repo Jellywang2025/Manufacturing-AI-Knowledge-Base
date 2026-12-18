@@ -310,6 +310,26 @@ def test_ac06_only_fde_web_can_issue_revoke_and_list_workspace_tokens(case: Case
         and row["action"].startswith("mcp.fde.")
     }
     assert {"issue", "revoke"} <= lifecycle  # 拟定治理面动作码；绑定真实操作者与令牌资源。
+    assert_status(case.client.post(revoke, headers=case.admin), 204)
+    (issued_event,) = [
+        row
+        for row in rows
+        if row["action"] == "mcp.fde.token.issue" and row["resource_id"] == token.id
+    ]
+    (revoked_event,) = [
+        row
+        for row in audit(case)
+        if row["action"] == "mcp.fde.token.revoke" and row["resource_id"] == token.id
+    ]
+    assert issued_event["fde_mcp_token_id"] == revoked_event["fde_mcp_token_id"] == token.id
+    assert datetime.fromisoformat(
+        issued_event["diff"]["after"]["expires_at"]
+    ) == datetime.fromisoformat(revoked["expires_at"])
+    assert revoked_event["diff"]["before"] == {"revoked_at": None}
+    assert datetime.fromisoformat(
+        revoked_event["diff"]["after"]["revoked_at"]
+    ) == datetime.fromisoformat(revoked["revoked_at"])
+    assert issued_event["actor_name"] and revoked_event["request_id"]
     assert_no_plaintext(serialized(rows), token.value)
 
 

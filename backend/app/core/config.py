@@ -20,6 +20,14 @@ class Settings(DatabaseSettings):
     app_secret_encryption_key: SecretStr
     jwt_signing_key: SecretStr | None = None
     jwt_ttl_minutes: int = Field(default=480, ge=1, le=1440)
+    cors_allowed_origins: list[str] = Field(default_factory=list)
+    security_csp: str = "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:"
+    security_hsts_enabled: bool = False
+    security_hsts_max_age: int = Field(default=31536000, ge=1)
+    login_window_seconds: int = Field(default=60, ge=5, le=3600)
+    login_ip_limit: int = Field(default=16, ge=2, le=1000)
+    login_account_limit: int = Field(default=6, ge=2, le=1000)
+    login_lock_base_seconds: int = Field(default=15, ge=1, le=300)
     bootstrap_fde_admin_username: str = ""
     bootstrap_fde_admin_password: SecretStr = SecretStr("")
     duckdb_data_dir: Path = Path("data/duckdb")

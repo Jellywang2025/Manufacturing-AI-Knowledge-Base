@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from pydantic import JsonValue
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -41,6 +41,9 @@ class Department(Base):
     name: Mapped[str] = mapped_column(String(120))
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("sys_dept.id"))
     ancestors: Mapped[str] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class User(Base):
@@ -50,10 +53,14 @@ class User(Base):
     workspace_id: Mapped[int | None] = mapped_column(ForeignKey("sys_workspace.id"), index=True)
     dept_id: Mapped[int | None] = mapped_column(ForeignKey("sys_dept.id"))
     username: Mapped[str] = mapped_column(String(80), unique=True)
+    display_name: Mapped[str | None] = mapped_column(String(120))
     password_hash: Mapped[str] = mapped_column(String(255))
     is_fde_admin: Mapped[bool] = mapped_column(default=False)
     must_change_password: Mapped[bool] = mapped_column(default=False)
     auth_version: Mapped[int] = mapped_column(default=0)
+    is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Role(Base):
@@ -65,6 +72,9 @@ class Role(Base):
     code: Mapped[str] = mapped_column(String(80))
     name: Mapped[str] = mapped_column(String(120))
     data_scope: Mapped[str] = mapped_column(String(24))
+    is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class RoleDepartment(Base):
@@ -111,8 +121,8 @@ class McpToken(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), index=True)
     name: Mapped[str] = mapped_column(String(120))
-    bound_user_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
-    bound_role_id: Mapped[int | None] = mapped_column(ForeignKey("sys_role.id"))
+    bound_user_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"), index=True)
+    bound_role_id: Mapped[int | None] = mapped_column(ForeignKey("sys_role.id"), index=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     token_mask: Mapped[str] = mapped_column(String(16))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

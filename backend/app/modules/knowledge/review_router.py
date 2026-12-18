@@ -16,7 +16,7 @@ from app.core.policy import (
     require_web_permission,
 )
 from app.infra.db import Database, db_session
-from app.infra.model_gateway import ModelGateway
+from app.infra.model_gateway import ModelConfig, ModelGateway
 from app.modules.knowledge import preview, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
@@ -34,6 +34,7 @@ from app.modules.knowledge.router import Read, no_store, original
 from app.modules.knowledge.table_review import document_tables
 from app.modules.system.models import User
 from app.modules.system.schemas import Id
+from app.modules.system.service import effective_model
 
 router = APIRouter(prefix="/knowledge", tags=["资料复核"], dependencies=[Depends(no_store)])
 require_visual_read = require_web_permission(READ)
@@ -56,7 +57,7 @@ def visual_source(
     document_id: int,
     form: VisualInput,
     render_locally: bool,
-) -> tuple[PermissionContext, Document, tuple[int, str | None] | None]:
+) -> tuple[PermissionContext, Document, tuple[int, str | None] | None, ModelConfig | None]:
     context, document = visual_document(db, request, credentials, document_id)
     if form.engine == "CLOUD":
         raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
@@ -65,8 +66,19 @@ def visual_source(
         viewer = service.actor_id(context)
         name = db.scalar(select(User.username).where(User.id == viewer))
         watermark = (viewer, name)
+    config = None
+    if render_locally:
+        configured, source = effective_model(
+            db,
+            context.selected_workspace(),
+            request.app.state.credential_cipher,
+            request.app.state.model_gateway,
+            "vision",
+        )
+        if source == "workspace":
+            config = configured
     db.expunge(document)
-    return context, document, watermark
+    return context, document, watermark, config
 
 
 def visual_hints(
@@ -76,6 +88,7 @@ def visual_hints(
     watermark: tuple[int, str | None] | None,
     provider: OfflineOcr | OcrProvider,
     page_no: int,
+    config: ModelConfig | None,
 ) -> list[dict[str, Any]]:
     data = original(request, context, document)
     if not isinstance(provider, OfflineOcr):
@@ -83,7 +96,11 @@ def visual_hints(
     gateway: ModelGateway = request.app.state.model_gateway
     raster, _, _ = preview.render_page(data, document.media_type, page_no, watermark, max_edge=1152)
     try:
-        return gateway.local_visual_hints(raster)
+        return (
+            gateway.local_visual_hints(raster)
+            if config is None
+            else gateway.local_visual_hints(raster, config)
+        )
     except ValueError as error:
         raise HTTPException(503, str(error), headers=service.NO_STORE) from None
 
@@ -126,7 +143,7 @@ async def visual_review(
 ) -> dict[str, Any]:
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
     async with db_session(request) as db:
-        context, document, watermark = await run_in_threadpool(
+        context, document, watermark, config = await run_in_threadpool(
             visual_source,
             db,
             request,
@@ -140,7 +157,7 @@ async def visual_review(
     failure = None
     try:
         suggestions = await to_thread(
-            visual_hints, request, context, document, watermark, provider, form.page_no
+            visual_hints, request, context, document, watermark, provider, form.page_no, config
         )
     except HTTPException as error:
         suggestions = []
