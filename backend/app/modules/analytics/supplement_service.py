@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext, get_permission_context
+from app.core.policy import PermissionContext, get_permission_context, require_current_web_session
 from app.infra.minio_client import StorageProvider
 from app.modules.analytics.models import SettlementAttachment, SettlementRevision
 from app.modules.analytics.overview_service import (
@@ -224,13 +224,40 @@ def stage_supplement(
 ) -> SettlementRevision:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace, write=True)
+    current = _supplement_context(request, db, workspace, credentials)
+    record_key, previous = _supplement_entry(record_id, request, db, current)
+    actor = (
+        db.get(User, current.user_id, populate_existing=True, with_for_update={"read": True})
+        if current.user_id is not None else None
+    )
+    require_current_web_session(current, actor)
+    final = _supplement_context(request, db, workspace, credentials)
+    if final != current:
+        record_key, previous = _supplement_entry(record_id, request, db, final)
+    return stage_revision(db, final, record_key, form, files, previous)
+
+
+def _supplement_context(
+    request: Request,
+    db: Session,
+    workspace: int,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> PermissionContext:
     context = get_permission_context(request, db, credentials)
-    if context.selected_workspace() != workspace:
-        raise HTTPException(403, "当前账号缺少结算依据补录权限", headers=NO_STORE)
-    if context.credential_type != "web" or not context.allows(SUPPLEMENT):
+    if (
+        context.credential_type != "web"
+        or context.selected_workspace() != workspace
+        or not context.allows(SUPPLEMENT)
+    ):
         raise HTTPException(403, "当前账号缺少结算依据补录权限", headers=NO_STORE)
     if not context.allows(READ):
         raise HTTPException(403, "当前账号缺少经营预警查看权限", headers=NO_STORE)
+    return context
+
+
+def _supplement_entry(
+    record_id: str, request: Request, db: Session, context: PermissionContext,
+) -> tuple[str, SettlementRevision | None]:
     today = business_date()
     with overview_source(request, db, context, day=today) as warehouse:
         contract = visible_record(db, warehouse, record_id)
@@ -248,14 +275,31 @@ def stage_supplement(
             )
             if current is None or not current.can_supplement:
                 raise HTTPException(409, "当前合同无需补录结算依据", headers=NO_STORE)
-        return stage_revision(
-            db,
-            context,
-            contract.settlement_key,
-            form,
-            files,
-            previous,
+        return contract.settlement_key, previous
+
+
+def _validate_revision(
+    db: Session,
+    context: PermissionContext,
+    record_key: str,
+    form: SupplementInput,
+    incoming: int,
+    previous: SettlementRevision | None,
+) -> tuple[int, list[int]]:
+    version = previous.version if previous else 0
+    if form.base_version is not None and form.base_version != version:
+        raise HTTPException(409, "结算依据已更新，请关闭后重新打开补录")
+    existing_ids = previous.attachment_ids if previous else []
+    retained = list(
+        dict.fromkeys(
+            form.attachment_ids if "attachment_ids" in form.model_fields_set else existing_ids
         )
+    )
+    if len(retained) + incoming > MAX_ATTACHMENTS:
+        raise HTTPException(422, "每次最多保留 8 份附件")
+    if set(retained) != set(attachment_rows(db, context, record_key, set(retained))):
+        raise HTTPException(422, "附件不属于当前结算记录")
+    return version, retained
 
 
 def stage_revision(
@@ -270,19 +314,7 @@ def stage_revision(
     actor = db.get(User, context.user_id) if context.user_id is not None else None
     if actor is None:
         raise HTTPException(403, "当前账号无权补录")
-    version = previous.version if previous else 0
-    if form.base_version is not None and form.base_version != version:
-        raise HTTPException(409, "结算依据已更新，请关闭后重新打开补录")
-    existing_ids = previous.attachment_ids if previous else []
-    retained = list(
-        dict.fromkeys(
-            form.attachment_ids if "attachment_ids" in form.model_fields_set else existing_ids
-        )
-    )
-    if len(retained) + len(files) > MAX_ATTACHMENTS:
-        raise HTTPException(422, "每次最多保留 8 份附件")
-    if set(retained) != set(attachment_rows(db, context, record_key, set(retained))):
-        raise HTTPException(422, "附件不属于当前结算记录")
+    version, retained = _validate_revision(db, context, record_key, form, len(files), previous)
     basis = {
         name: getattr(form, name)
         if getattr(form, name) is not None
@@ -338,8 +370,12 @@ def save_supplement(
     uploaded: list[StoredAttachment] = []
     committed_identity = None
     try:
-        # 附件写入前结束入口鉴权的读事务，随后重新校验权限、版本和有效台账。
         if files:
+            # 写入对象前验证记录与版本。结束读事务，放开映射行锁，再执行存储 I/O。
+            db.rollback()
+            current = _supplement_context(request, db, workspace, credentials)
+            record_key, previous = _supplement_entry(record_id, request, db, current)
+            _validate_revision(db, current, record_key, form, len(files), previous)
             db.rollback()
         for entry in files:
             key = f"analytics-settlement/{uuid4().hex}"

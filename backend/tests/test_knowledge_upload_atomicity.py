@@ -5,8 +5,8 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import timedelta
-from threading import Event
+from datetime import datetime, timedelta
+from threading import Event, get_ident
 from time import monotonic
 
 import pytest
@@ -42,7 +42,11 @@ pytestmark = [
 
 
 @pytest.fixture
-def users(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[LibraryUsers]:
+def users(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[LibraryUsers]:
+    # 验证上传请求和对象补偿的连接。识别消费者在其他 V1 用例单独运行。
+    monkeypatch.setattr("app.main.run_one", lambda *_: False)
     with open_client() as client:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "upload-txn", "资料事务验收厂")
@@ -278,6 +282,80 @@ def test_expired_writer_cannot_publish_and_late_object_is_reclaimed(
     assert_catalog(users, documents=1, pending=0)
     with pytest.raises(FileNotFoundError):
         storage.get(NAMESPACE, users.workspace_id, late)
+
+
+def test_late_writer_settlement_survives_competing_cleanup(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "UPLOAD_LEASE", timedelta(seconds=2))
+    storage: StorageProvider = users.client.app.state.storage_provider  # type: ignore[union-attr]
+    factory: sessionmaker[Session] = users.client.app.state.session_factory  # type: ignore[union-attr]
+    put, delete, pending_for = storage.put, storage.delete, service._pending
+    writer_waiting, release_writer = Event(), Event()
+    cleanup_locked, release_cleanup = Event(), Event()
+    keys: list[str] = []
+    deletions: list[str] = []
+    cleaner: list[int] = []
+    cleaner_pids: list[int] = []
+
+    def late_put(
+        namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str,
+    ) -> str:
+        keys.append(key)
+        if len(keys) == 1:
+            writer_waiting.set()
+            assert release_writer.wait(15)
+        return put(namespace, workspace, key, data, **kwargs)
+
+    def observe_delete(namespace: str, workspace: str | int, key: str) -> None:
+        delete(namespace, workspace, key)
+        deletions.append(key)
+        if len(deletions) == 1:
+            cleaner.append(get_ident())
+
+    def pending_with_paused_cleanup(
+        db: Session, space_id: int, key: str, *, skip_locked: bool = False,
+    ) -> PendingUpload | None:
+        pending = pending_for(db, space_id, key, skip_locked=skip_locked)
+        if cleaner == [get_ident()] and key == keys[0] and not cleanup_locked.is_set():
+            assert pending is not None and pending.state == UploadState.RECLAIMING
+            cleaner_pids.append(backend_pid(db))
+            cleanup_locked.set()
+            assert release_cleanup.wait(15)
+        return pending
+
+    monkeypatch.setattr(storage, "put", late_put)
+    monkeypatch.setattr(storage, "delete", observe_delete)
+    monkeypatch.setattr(service, "_pending", pending_with_paused_cleanup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        late = pool.submit(upload, users, "失权迟到.pdf")
+        try:
+            assert writer_waiting.wait(15)
+            (key,) = keys
+            with factory.begin() as db:
+                pending = db.get(PendingUpload, key)
+                assert pending is not None and pending.expires_at is not None
+                now = db.scalar(text("SELECT clock_timestamp()"))
+                assert isinstance(now, datetime)
+                remaining = (pending.expires_at - now).total_seconds()
+            Event().wait(max(0, remaining) + 0.05)
+            running = pool.submit(upload, users, "触发清理.pdf", alternate_actor=True)
+            assert cleanup_locked.wait(15)
+            with factory.begin() as db:
+                actor = db.get(User, users.parent.id, with_for_update=True)
+                assert actor is not None
+                actor.auth_version += 1
+            release_writer.set()
+            wait_for_blocked_session(factory, cleaner_pids[0])
+        finally:
+            release_writer.set()
+            release_cleanup.set()
+        assert_status(late.result(timeout=15), 401)
+        assert_status(running.result(timeout=15), 201)
+    assert deletions == [key, key]
+    assert_catalog(users, documents=1, pending=0)
+    with pytest.raises(FileNotFoundError):
+        storage.get(NAMESPACE, users.workspace_id, key)
 
 
 def test_final_upload_locks_grantee_and_actor_in_batch_revocation_order(

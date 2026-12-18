@@ -3,12 +3,15 @@ import os
 from datetime import datetime
 
 import pytest
+from httpx import Response
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
+from app.modules.analytics import supplement_service
+from app.modules.analytics.schemas import SUPPLEMENT
 from app.modules.analytics.sql_guard import QueryAccess, checked_select
 from app.modules.system.models import AuditLog, DataScope, User
 from tests.raw_warehouse_support import raw_at, rows_at
@@ -19,6 +22,7 @@ from tests.test_analytics_overview_contract import (
     SETTINGS,
     TERMS,
     Case,
+    account,
     case,  # noqa: F401 - 注册共享业务夹具
     checked,
     read,
@@ -28,6 +32,7 @@ from tests.test_analytics_overview_contract import (
 )
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, validate
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
+from tests.test_system_contract import create_department, create_role, role_payload
 
 
 @pytest.mark.parametrize(
@@ -86,7 +91,12 @@ def test_business_scope_pre_filters_warehouse(
                 checked_select(statement, access, context)
 
 
-@pytest.mark.usefixtures("warehouse_database")
+@pytest.fixture
+def without_recognition_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.main.run_one", lambda *_: False)
+
+
+@pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
 @pytest.mark.skipif(
     not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要真实 PostgreSQL 的活动事务视图",
 )
@@ -146,6 +156,81 @@ def test_settlement_attachment_storage_has_no_open_database_transaction(
     denied = case.client.get(path, headers=case.reader.auth)
     checked(denied, 401)
     assert denied.content != document
+
+
+@pytest.mark.usefixtures("warehouse_database", "without_recognition_poll")
+@pytest.mark.skipif(
+    not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独立 PostgreSQL 撤权事务",
+)
+@pytest.mark.parametrize("failure", ["authorization", "revocation"])
+def test_settlement_upload_checks_record_access_before_storage_and_rechecks_session_before_commit(
+    case: Case, monkeypatch: pytest.MonkeyPatch, failure: str,  # noqa: F811
+) -> None:
+    state = case.client.app.state  # type: ignore[union-attr]
+    storage: StorageProvider = state.storage_provider
+    put = storage.put
+    visible = supplement_service.visible_record
+    stage = supplement_service.stage_supplement
+    uploaded: list[tuple[str, str | int, str]] = []
+    in_write_stage = False
+
+    def send(path: str, headers: dict[str, str]) -> Response:
+        return case.client.post(
+            path, headers=headers,
+            data={"basis": json.dumps({"due_date": case.day(-1), "explanation": "合成归档依据"})},
+            files=[("attachments", ("合成凭证.pdf", b"%PDF-1.4\n%%EOF", "application/pdf"))],
+        )
+
+    def observe_put(namespace: str, workspace: str | int, key: str, data: bytes, **kwargs: str):
+        uploaded.append((namespace, workspace, key))
+        return put(namespace, workspace, key, data, **kwargs)
+
+    monkeypatch.setattr(storage, "put", observe_put)
+    valid = supplement_path(record(case, "HT-77"))
+    if failure == "authorization":
+        role = create_role(
+            case.client,
+            case.admin,
+            role_payload("ALL", permissions=[SUPPLEMENT]) | {"code": "settlement-upload-only"},
+        )
+        dept = create_department(case.client, case.admin, "受限录入测试")
+        limited = account(case.client, case.admin, "settlement_write_only", dept["id"], [role["id"]])
+        outside = supplement_path(record(case, "HT-88"))
+        checked(send(valid, limited.auth), 403)
+        checked(send(outside, case.scoped.auth), 404)
+        assert uploaded == []
+        return
+
+    def observe_stage(*args, **kwargs):
+        nonlocal in_write_stage
+        in_write_stage = True
+        try:
+            return stage(*args, **kwargs)
+        finally:
+            in_write_stage = False
+
+    def revoke_after_lookup(*args, **kwargs):
+        found = visible(*args, **kwargs)
+        if in_write_stage:
+            with state.session_factory.begin() as revoke:
+                revoke.execute(text("SET LOCAL lock_timeout = '750ms'"))
+                editor = revoke.get(User, case.editor.id, with_for_update=True)
+                assert editor is not None
+                editor.auth_version += 1
+        return found
+
+    monkeypatch.setattr(supplement_service, "stage_supplement", observe_stage)
+    monkeypatch.setattr(supplement_service, "visible_record", revoke_after_lookup)
+    checked(send(valid, case.editor.auth), 401)
+    (key,) = uploaded
+    with pytest.raises(FileNotFoundError):
+        storage.get(*key)
+    assert read_list(case.client, case.reader.auth, f"{valid}/history") == []
+    with state.session_factory() as db:
+        assert db.scalar(text("""
+            SELECT COUNT(*) FROM sys_audit_log
+            WHERE workspace_id = :workspace AND action = 'analytics.settlement.supplement'
+        """), {"workspace": case.editor.workspace}) == 0
 
 
 def test_settings_history_and_attachment_use_current_record_scope(case: Case) -> None:  # noqa: F811

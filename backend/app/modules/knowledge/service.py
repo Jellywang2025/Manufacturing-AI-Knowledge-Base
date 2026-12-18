@@ -302,8 +302,8 @@ def reclaim_upload(
 ) -> None:
     token = uuid4().hex
     with db.begin():
-        # 正式提交状态未明时跳过仍在持锁的预留。回收态不可再次发布。
-        pending = _pending(db, space_id, object_key, skip_locked=True)
+        # 常规回收跳过繁忙的预留。已知写入结束时等短事务释放行锁，以持久保存该确认。
+        pending = _pending(db, space_id, object_key, skip_locked=writer_settled is not True)
         if pending is None:
             return
         now = _upload_time(db)
