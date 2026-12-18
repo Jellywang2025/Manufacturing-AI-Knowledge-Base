@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from pydantic import JsonValue
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -120,6 +121,11 @@ class McpToken(Base):
 
 class AuditLog(Base):
     __tablename__ = "sys_audit_log"
+    __table_args__ = (
+        Index("ix_sys_audit_workspace_time", "workspace_id", "created_at", "id"),
+        Index("ix_sys_audit_workspace_actor_time", "workspace_id", "user_id", "created_at", "id"),
+        Index("ix_sys_audit_workspace_action_time", "workspace_id", "action", "created_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int | None] = mapped_column(ForeignKey("sys_workspace.id"), index=True)
@@ -130,3 +136,7 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(80))
     resource_id: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    ip: Mapped[str | None] = mapped_column(String(45))
+    request_id: Mapped[str | None] = mapped_column(String(32))
+    actor_name: Mapped[str | None] = mapped_column(String(120))
+    diff: Mapped[dict[str, dict[str, JsonValue]] | None] = mapped_column(JSON(none_as_null=True))

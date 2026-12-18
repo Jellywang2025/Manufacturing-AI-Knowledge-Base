@@ -15,8 +15,8 @@ from app.infra.model_gateway import (
     model_origin,
     validate_model_url,
 )
+from app.modules.system.audit import audit as audit  # noqa: PLC0414 - 保留存量调用入口
 from app.modules.system.models import (
-    AuditLog,
     DataScope,
     Department,
     McpToken,
@@ -73,20 +73,6 @@ def initialize_system(db: Session, settings: Settings, permissions: dict[str, st
         if db.get(Permission, code) is None:
             db.add(Permission(code=code, name=name))
     db.commit()
-
-
-def audit(
-    db: Session,
-    actor_id: int | None,
-    workspace_id: int | None,
-    action: str,
-    resource_id: int | None = None,
-) -> None:
-    db.add(
-        AuditLog(
-            user_id=actor_id, workspace_id=workspace_id, action=action, resource_id=resource_id
-        )
-    )
 
 
 def change_password(db: Session, user: User, old: str, new: str) -> None:
