@@ -29,7 +29,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
           PYTHONPATH="$PWD" uv run python -B ../deploy/tests/check_pdf_cjk.py
-      - run: uv run pytest -m "not slow" -n auto
+      - name: Fast suite must finish within 180 seconds
+        run: timeout --kill-after=5s 180s uv run pytest -m "not slow" -n auto
       - name: Check backup and restore script syntax
         working-directory: .
         run: |
@@ -67,6 +68,10 @@ jobs:
             -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD pgvector/pgvector:pg16
           port="$(docker port makb-ci-postgres 5432/tcp)"
           echo "MAKB_RAW_TEST_POSTGRES_URL=postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci" >> "$GITHUB_ENV"
+          echo "MAKB_QA_TEST_POSTGRES_URL=postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci" >> "$GITHUB_ENV"
+          docker pull python:3.12-slim-bookworm
+          echo "MAKB_TEST_COMPOSE_PYTHON_IMAGE=python:3.12-slim-bookworm" >> "$GITHUB_ENV"
+          echo "MAKB_TEST_COMPOSE_POSTGRES_IMAGE=pgvector/pgvector:pg16" >> "$GITHUB_ENV"
           for attempt in {1..30}; do
             if docker exec makb-ci-postgres pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; then
               exit 0
@@ -75,6 +80,26 @@ jobs:
           done
           exit 1
       - run: uv run pytest -m "slow"
+      - name: Start four containers and rehearse online backup and restore
+        working-directory: .
+        run: |
+          export COMPOSE_PROJECT_NAME=makb-ci-stack
+          export APP_PORT=127.0.0.1:0
+          export WORKER_BACKUP_INTERVAL_SECONDS=0
+          export POSTGRES_USER=makb_ci
+          export POSTGRES_DB=makb_ci
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export DATABASE_URL="postgresql+psycopg://$POSTGRES_USER:$POSTGRES_PASSWORD@postgres/$POSTGRES_DB"
+          export APP_SECRET_ENCRYPTION_KEY="$(uv run --project backend python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          export BOOTSTRAP_FDE_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          export MINIO_ACCESS_KEY=makb_ci_root
+          export MINIO_SECRET_KEY="$(openssl rand -hex 24)"
+          export BACKUP_ENV_FILE="$PWD/deploy/.env.example"
+          export BACKUP_PYTHON="$PWD/backend/.venv/bin/python"
+          trap 'docker compose -f deploy/docker-compose.yml --env-file "$BACKUP_ENV_FILE" stop' EXIT
+          docker compose -f deploy/docker-compose.yml --env-file "$BACKUP_ENV_FILE" up --build -d --wait --wait-timeout 120
+          archive="$(bash deploy/scripts/backup.sh "$RUNNER_TEMP/stack-backup")"
+          bash deploy/scripts/restore.sh "$archive"
       - name: Stop isolated PostgreSQL
         if: always()
         run: docker stop makb-ci-postgres

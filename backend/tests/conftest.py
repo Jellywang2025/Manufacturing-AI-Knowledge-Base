@@ -3,18 +3,32 @@ from contextlib import AbstractContextManager, contextmanager
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
+from shutil import copyfile
 from threading import Event, Thread
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy.engine import Engine
 
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine, migrate
 from app.infra.worker_queue import Queue
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    # PostgreSQL 问答夹具包含真实资料识别、向量索引和外发回放。
+    for item in items:
+        if isinstance(item, pytest.Function) and "qa_library" in item.fixturenames:
+            item.add_marker(pytest.mark.slow)
+
+
 @pytest.fixture
-def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+def isolated_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_sqlite_schema: Path,
+) -> dict[str, str]:
     environment = {
         "DATABASE_URL": f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}",
         "STORAGE_BACKEND": "local",
@@ -32,7 +46,31 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, s
     monkeypatch.chdir(tmp_path)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
+
+    def prepare(engine: Engine) -> None:
+        path = engine.url.database
+        target = tmp_path / "test.db"
+        if engine.dialect.name == "sqlite" and path and Path(path) == target and not target.exists():
+            # 每用例使用独立文件，真实应用仍执行权限目录和初始账号初始化。
+            copyfile(empty_sqlite_schema, target)
+        else:
+            migrate(engine)
+
+    monkeypatch.setattr("app.main.migrate", prepare)
     return environment
+
+
+@pytest.fixture(scope="session")
+def empty_sqlite_schema(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    template = tmp_path_factory.mktemp("blank-schema") / "schema.db"
+    engine = make_engine(DatabaseSettings(
+        database_url=SecretStr(f"sqlite+pysqlite:///{template.as_posix()}"),
+    ))
+    try:
+        migrate(engine)
+    finally:
+        engine.dispose()
+    return template
 
 
 @pytest.fixture

@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import delete, select
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import PermissionContext, background_web_context
@@ -16,6 +17,8 @@ from app.infra.worker_queue import (
     Task,
     enqueue,
     finish,
+    limit_lock_wait,
+    lock_timed_out,
     offline_worker_available,
     ticks,
     utc_now,
@@ -31,17 +34,17 @@ def unavailable() -> HTTPException:
 
 
 async def read_pages(
-    request: Request, context: PermissionContext, document: Document, pages: list[int],
+    request: Request, context: PermissionContext, document: Document, pages: list[int], deadline: int,
 ) -> list[RecognitionPage]:
     app = request.app
     if not app.state.settings.worker_offline_ocr:
         raise unavailable()
     factory = app.state.session_factory
     cipher = app.state.credential_cipher
-    deadline = ticks(utc_now()) + app.state.settings.worker_date_timeout_seconds * 1000
 
     def submit() -> int:
         with factory.begin() as db:
+            limit_lock_wait(db)
             if not offline_worker_available(db, ticks(utc_now())):
                 raise unavailable()
             return enqueue(db, context.selected_workspace(), "date_pages", {
@@ -62,10 +65,20 @@ async def read_pages(
             return task.state, task.result
 
     def discard() -> None:
-        with factory.begin() as db:
-            db.execute(delete(Task).where(Task.id == task_id, Task.kind == "date_pages"))
+        try:
+            with factory.begin() as db:
+                limit_lock_wait(db)
+                db.execute(delete(Task).where(Task.id == task_id, Task.kind == "date_pages"))
+        except SQLAlchemyError:
+            # 截止时间已经作废，应答行交由 Worker 的过期清理移除。
+            pass
 
-    task_id = await run_in_threadpool(submit)
+    try:
+        task_id = await run_in_threadpool(submit)
+    except OperationalError as error:
+        if lock_timed_out(error):
+            raise unavailable() from None
+        raise
     try:
         while ticks(utc_now()) < deadline:
             if await request.is_disconnected():

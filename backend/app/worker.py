@@ -96,6 +96,7 @@ def stop_child(child: subprocess.Popen) -> None:
 
 def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable[[], None]) -> None:
     deadline = monotonic() + LIMITS.get(claim.kind, 30)
+    lease_deadline = monotonic() + queue.lease_ms / 1000
     child = subprocess.Popen(
         [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token],
         start_new_session=os.name == "posix",
@@ -106,8 +107,11 @@ def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable
             if monotonic() >= deadline:
                 timed_out = True
                 break
-            if not queue.renew(claim):
+            renewed = queue.renew(claim)
+            if renewed is False or (renewed is None and monotonic() >= lease_deadline):
                 return
+            if renewed:
+                lease_deadline = monotonic() + queue.lease_ms / 1000
             maintenance()
             worker_health.pulse()
     finally:

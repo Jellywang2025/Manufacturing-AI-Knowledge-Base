@@ -38,6 +38,7 @@ from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
 from tests.test_system_contract import OpenClient, admin_token, assert_status, create_workspace
 
 pytestmark = [
+    pytest.mark.slow,
     pytest.mark.usefixtures("warehouse_database"),
     pytest.mark.skipif(
         not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"), reason="需要独占持久卷 PostgreSQL 16"

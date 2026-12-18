@@ -93,8 +93,12 @@ def configure(
         plan = DatasourceSchedule(datasource_id=source.id, workspace_id=workspace, version=0)
         db.add(plan)
     else:
-        before = {"enabled": plan.enabled, "interval_seconds": plan.interval_seconds, "version": plan.version}
+        before = {
+            "enabled": plan.enabled, "interval_seconds": plan.interval_seconds,
+            "version": plan.version, "actor_id": plan.actor_id,
+        }
         if all((
+            plan.actor_id == actor.id,
             plan.enabled == payload.enabled,
             plan.interval_seconds == payload.interval_seconds,
             cipher.decrypt(plan.sync_encrypted) == payload.sync.model_dump_json(),
@@ -109,7 +113,10 @@ def configure(
         ticks(utc_now()) + payload.interval_seconds * 1000 if payload.enabled else None
     )
     audit(db, actor.id, workspace, "ingestion.datasource.schedule.update", source.id, before=before,
-          after={"enabled": plan.enabled, "interval_seconds": plan.interval_seconds, "version": plan.version})
+          after={
+              "enabled": plan.enabled, "interval_seconds": plan.interval_seconds,
+              "version": plan.version, "actor_id": plan.actor_id,
+          })
     db.commit()
     return view(db, cipher, plan)
 

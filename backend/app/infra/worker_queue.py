@@ -6,15 +6,25 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, BigInteger, Index, String, delete, false, or_, select, update
+from sqlalchemy import JSON, BigInteger, Index, String, delete, false, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
 from app.infra.db import Base
 
 MAX_ATTEMPTS = 3
 PRESENCE_TTL_MS = 8000
+
+
+def limit_lock_wait(db: Session) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+
+
+def lock_timed_out(error: OperationalError) -> bool:
+    return getattr(error.orig, "sqlstate", None) == "55P03"
 
 
 def utc_now() -> datetime:
@@ -187,27 +197,37 @@ class Queue:
             )
 
     def owned(self, db: Session, claim: Claim) -> Task | None:
-        now = ticks(self.clock())
-        return db.scalar(
+        task = db.scalar(
             select(Task)
             .where(
                 Task.id == claim.id,
                 Task.state == "RUNNING",
                 Task.token == claim.token,
-                Task.lease_until > now,
-                or_(Task.deadline.is_(None), Task.deadline > now),
             )
             .with_for_update()
             .execution_options(populate_existing=True)
         )
+        now = ticks(self.clock())
+        if (
+            task is None or task.lease_until is None or task.lease_until <= now
+            or (task.deadline is not None and task.deadline <= now)
+        ):
+            return None
+        return task
 
-    def renew(self, claim: Claim) -> bool:
-        with self.factory.begin() as db:
-            task = self.owned(db, claim)
-            if task is None:
-                return False
-            task.lease_until = ticks(self.clock()) + self.lease_ms
-            return True
+    def renew(self, claim: Claim) -> bool | None:
+        try:
+            with self.factory.begin() as db:
+                limit_lock_wait(db)
+                task = self.owned(db, claim)
+                if task is None:
+                    return False
+                task.lease_until = ticks(self.clock()) + self.lease_ms
+                return True
+        except OperationalError as error:
+            if not lock_timed_out(error):
+                raise
+            return None
 
     def succeed(self, claim: Claim) -> bool:
         with self.factory.begin() as db:
@@ -219,6 +239,7 @@ class Queue:
 
     def fail(self, claim: Claim, error: str, *, retryable: bool) -> bool:
         with self.factory.begin() as db:
+            limit_lock_wait(db)
             task = self.owned(db, claim)
             if task is None:
                 return False

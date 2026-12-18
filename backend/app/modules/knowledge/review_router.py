@@ -1,12 +1,14 @@
-from asyncio import to_thread
+from asyncio import CancelledError, create_task, sleep, to_thread
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from threading import Event
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -21,11 +23,13 @@ from app.core.policy import (
 )
 from app.infra.db import Database, db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway
+from app.infra.worker_queue import lock_timed_out, ticks, utc_now
 from app.modules.knowledge import preview, qa_material, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError
 from app.modules.knowledge.recognition_dates import read_pages as read_queued_date_pages
+from app.modules.knowledge.recognition_dates import unavailable as date_unavailable
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_types import (
@@ -185,7 +189,10 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
     status = recognition_queue.status(db, job)
     error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
-    return {"status": status, "pages": job.pages, "tables": tables, "error": error}
+    return {
+        "status": "FAILED" if status == "DEAD_LETTER" else status,
+        "pages": job.pages, "tables": tables, "error": error,
+    }
 
 
 @router.post("/documents/{document_id}/recognition", status_code=202)
@@ -298,11 +305,13 @@ async def decisions(
     context, needed = pending
     # 补读期间不占用数据库会话、资料锁或 SQLite 的请求锁。
     failure = None
+    deadline = None
     try:
         provider = request.app.state.ocr_provider
         if isinstance(provider, OfflineOcr) and request.app.state.worker_uses_postgres:
+            deadline = ticks(utc_now()) + request.app.state.settings.worker_date_timeout_seconds * 1000
             pages = await read_queued_date_pages(
-                request, context, needed.document, sorted(needed.pages),
+                request, context, needed.document, sorted(needed.pages), deadline,
             )
         else:
             pages = await to_thread(
@@ -311,22 +320,47 @@ async def decisions(
     except HTTPException as error:
         pages = []
         failure = error
-    async with db_session(request) as db:
-        if await request.is_disconnected():
-            raise HTTPException(503, "日期补读请求已取消", headers=service.NO_STORE)
-        context, current = await run_in_threadpool(visual_document, db, request, credentials, document_id)
+    cancelled = Event()
+
+    async def watch_disconnect() -> None:
+        while not await request.is_disconnected():
+            await sleep(0.05)
+        cancelled.set()
+
+    def finalize(db: Session) -> None:
+        def check_source() -> None:
+            _, current = visual_document(db, request, credentials, document_id)
+            if current.version != needed.document.version or current.object_key != needed.document.object_key:
+                raise HTTPException(409, "原件已变化，请重新打开资料复核", headers=service.NO_STORE)
+            if cancelled.is_set() or (deadline is not None and ticks(utc_now()) >= deadline):
+                raise date_unavailable()
+
         if failure is not None:
+            visual_document(db, request, credentials, document_id)
             raise failure
-        if current.version != needed.document.version or current.object_key != needed.document.object_key:
-            raise HTTPException(409, "原件已变化，请重新打开资料复核", headers=service.NO_STORE)
-        await run_in_threadpool(
-            review_service.apply_decisions,
-            db,
-            context,
-            document_id,
-            needed.decisions,
-            checked_pages={page.page_no: page for page in pages},
+        if deadline is not None:
+            remaining = max(1, deadline - ticks(utc_now()))
+            db.execute(text("SELECT set_config('lock_timeout', :remaining, true)"), {
+                "remaining": f"{remaining}ms",
+            })
+        check_source()
+        review_service.apply_decisions(
+            db, context, document_id, needed.decisions,
+            checked_pages={page.page_no: page for page in pages}, require_current=check_source,
         )
+
+    watch = create_task(watch_disconnect())
+    try:
+        async with db_session(request) as db:
+            await run_in_threadpool(finalize, db)
+    except OperationalError as error:
+        if deadline is not None and lock_timed_out(error):
+            raise date_unavailable() from None
+        raise
+    finally:
+        watch.cancel()
+        with suppress(CancelledError):
+            await watch
 
 
 def read_date_pages(

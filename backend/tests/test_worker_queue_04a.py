@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 
 from app.core.config import DatabaseSettings
@@ -16,6 +16,7 @@ from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.worker_queue import Queue, Task, enqueue
 from app.modules.knowledge.ocr_process import peak_memory_bytes
 from app.modules.knowledge.recognition import OcrChildError, run_ocr_child
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 
 
 def test_worker_claim_prefers_other_workspace_and_fences_expired_attempt(tmp_path: Path) -> None:
@@ -129,6 +130,24 @@ def test_postgres_worker_replicas_each_claim_one_workspace() -> None:
             assert queue.succeed(claim)
         following = queue.claim()
         assert following is not None and following.id == second
+        assert queue.succeed(following)
+
+        clock = datetime.now(UTC)
+        expiring = Queue(factory, lease_seconds=10, clock=lambda: clock)
+        with factory.begin() as db:
+            task_id = enqueue(db, 3, "recognize", {"document_id": 10}, now=clock)
+        held = expiring.claim()
+        assert held is not None and held.id == task_id
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with factory.begin() as holder:
+                blocker = backend_pid(holder)
+                holder.scalar(select(Task).where(Task.id == task_id).with_for_update())
+                refresh = pool.submit(expiring.renew, held)
+                assert refresh.result(timeout=4) is None
+                late = pool.submit(expiring.succeed, held)
+                wait_for_blocked_session(factory, blocker)
+                clock += timedelta(seconds=11)
+            assert late.result(timeout=5) is False
     finally:
         engine.dispose()
         with control.connect() as connection:

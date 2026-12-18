@@ -20,12 +20,15 @@ from urllib.parse import unquote, urlsplit
 # 在应用镜像内复用 Python，离线读写两个具名卷并保留 Linux 文件所有者。
 VOLUME_SCRIPT = r"""
 import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
 
 action, key, variant = sys.argv[1:]
 roots = [Path("/state") / name for name in ("app-data", "minio-data")]
+if variant == "online-local":
+    roots = roots[:1]
 archive_dir = Path("/archive")
 prefix = ".makb-restore-"
 
@@ -66,7 +69,11 @@ try:
         incoming = stage / "incoming"
         incoming.mkdir()
         (stage / "previous").mkdir()
-        if variant == "online" and root.name == "minio-data":
+        if variant == "online-minio" and root.name == "minio-data":
+            # 离线复制当前目标卷作为回灌工作副本。旧桶和服务配置保留至确认提交。
+            for child in sorted(root.iterdir()):
+                if child != stage:
+                    subprocess.run(["cp", "-a", "--", str(child), str(incoming)], check=True)
             continue
         with tarfile.open(archive_dir / (root.name + ".tar"), "r:") as archive:
             archive.extractall(incoming, members=(checked_member(member) for member in archive),
@@ -109,7 +116,10 @@ COVERAGE = {
     "local": {"metadata": "metadata", "duckdb": "duckdb", "objects": "objects"},
     "compose": {"metadata": "metadata.dump", "duckdb": "app-data.tar", "objects": "minio-data.tar"},
 }
-ONLINE_COVERAGE = {"metadata": "metadata.dump", "files": "app-data.tar", "objects": "objects"}
+ONLINE_COVERAGE = {
+    "metadata": "metadata.dump", "database_properties": "database-properties.enc",
+    "files": "app-data.tar", "objects": "objects",
+}
 
 
 class RecoveryRequired(RuntimeError):
@@ -165,7 +175,7 @@ def verify_archive(archive, mode):
     if not sums.is_file() or sums.is_symlink() or sums.read_bytes() != checksums(archive):
         raise ValueError("SHA256SUMS 缺失或校验失败")
     manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
-    online = manifest.get("format") == 2 and mode == "compose"
+    online = manifest.get("format") == 3 and mode == "compose"
     if (manifest.get("format") != 1 and not online) or manifest.get("mode") != mode:
         raise ValueError("备份版本或模式与当前恢复命令不匹配")
     coverage = ONLINE_COVERAGE if online else COVERAGE[mode]
@@ -460,19 +470,28 @@ class ComposeState:
     def restore(self, archive, manifest):
         if manifest.get("metadata_kind") != "pg_dump":
             raise ValueError("PostgreSQL 归档类型无效")
-        online = manifest["format"] == 2
+        online = manifest["format"] == 3
         if online and (not self.has_worker or manifest.get("storage_backend") != self.storage_backend):
             raise ValueError("在线归档要求配置一致的四容器目标")
+        inventory = self.worker_tool("object-preflight", archive).stdout.strip() if online else None
         key = uuid.uuid4().hex
         staging, previous = f"makb_next_{key}", f"makb_prev_{key}"
         maintenance = "--maintenance-db=template1"
         with self.offline() as stopped:
-            self.pg("createdb", maintenance, "--template=template0", staging)
+            if online:
+                creation = self.worker_tool("create-database", archive, staging).stdout
+                self.database_properties(creation, atomic=False)
+            else:
+                self.pg("createdb", maintenance, "--template=template0", staging)
             try:
                 with (archive / "metadata.dump").open("rb") as dump:
                     self.pg("pg_restore", "--exit-on-error", "--single-transaction",
                             "--dbname", staging, stdin=dump)
-                self.switch_volumes_and_database(archive, key, staging, previous, stopped, online)
+                if online:
+                    properties = self.worker_tool("restore-database-properties", archive, staging).stdout
+                    self.database_properties(properties, atomic=True)
+                    self.worker_tool("database-access", archive, staging)
+                self.switch_volumes_and_database(archive, key, staging, previous, stopped, inventory)
             except RecoveryRequired:
                 print(f"待核对数据库：{self.database}、{staging}、{previous}", file=sys.stderr)
                 raise
@@ -484,18 +503,27 @@ class ComposeState:
             except (OSError, subprocess.CalledProcessError) as error:
                 print(f"警告：恢复已提交，旧数据库待清理：{previous}：{error}", file=sys.stderr)
 
+    def worker_tool(self, action, archive, *values):
+        return run([*self.compose, "run", "--rm", "--no-deps", "--pull", "never",
+                    "--volume", f"{archive}:/archive:ro", "--entrypoint", "python", "worker",
+                    "-m", "app.infra.online_backup", action, "/archive", *values],
+                   stdout=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def database_properties(self, sql, *, atomic):
+        args = ["--single-transaction"] if atomic else []
+        self.pg("psql", "-Xq", "--set=ON_ERROR_STOP=1", *args, "--dbname=template1", "--file=-",
+                input=sql.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def replace_database(self, retained, incoming):
         sql = 'ALTER DATABASE :"live" RENAME TO :"retained";\nALTER DATABASE :"incoming" RENAME TO :"live";\n'
         self.pg("psql", "-X", "--quiet", "--single-transaction", "--set=ON_ERROR_STOP=1",
                 "--dbname=template1", f"--set=live={self.database}", f"--set=retained={retained}",
                 f"--set=incoming={incoming}", "--file=-", input=sql, text=True, stdout=sys.stderr)
 
-    def verify_restored_services(self, stopped, archive, online):
+    def verify_restored_services(self, stopped, archive, inventory):
         self.start_services("minio")
-        if online:
-            run([*self.compose, "run", "--rm", "--no-deps", "--pull", "never",
-                 "--volume", f"{archive}:/archive:ro", "--entrypoint", "python", "worker",
-                 "-m", "app.infra.online_backup", "restore-objects", "/archive"], stdout=sys.stderr)
+        if inventory is not None:
+            self.worker_tool("restore-objects", archive, inventory)
         self.start_services("minio", "app")
         if self.has_worker and "worker" in stopped:
             self.start_services("worker")
@@ -505,8 +533,8 @@ class ComposeState:
         # 新态已经过健康检查，离开维护窗口时无需再启动。
         stopped.clear()
 
-    def switch_volumes_and_database(self, archive, key, staging, previous, stopped, online):
-        variant = "online" if online else "legacy"
+    def switch_volumes_and_database(self, archive, key, staging, previous, stopped, inventory):
+        variant = f"online-{self.storage_backend}" if inventory is not None else "legacy"
         with subprocess.Popen(self.volume_command("restore", archive, key, variant), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True) as worker:
             try:
@@ -529,7 +557,7 @@ class ComposeState:
                         raise RecoveryRequired("无法确认数据库切换状态")
                 else:
                     try:
-                        self.verify_restored_services(stopped, archive, online)
+                        self.verify_restored_services(stopped, archive, inventory)
                     except (OSError, KeyboardInterrupt, subprocess.CalledProcessError) as error:
                         restore_error = error
                         health_failed = True

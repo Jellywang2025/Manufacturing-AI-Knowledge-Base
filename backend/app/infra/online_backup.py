@@ -16,16 +16,24 @@ from uuid import uuid4
 
 import psycopg
 from minio import Minio
+from minio.datatypes import Object
+from minio.error import S3Error
 from psycopg.conninfo import make_conninfo
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import make_url
 
 from app.core.config import Settings
+from app.infra import backup_database
+from app.infra.minio_client import StorageProvider
 from app.infra.worker_queue import Claim, Queue, Task, Timer, enqueue, finish, ticks
 
 logger = logging.getLogger(__name__)
-COVERAGE = {"metadata": "metadata.dump", "files": "app-data.tar", "objects": "objects"}
+COVERAGE = {
+    "metadata": "metadata.dump", "database_properties": backup_database.FILENAME,
+    "files": "app-data.tar", "objects": "objects",
+}
+FORMAT = 3
 
 
 def queue_backup(queue: Queue, interval_seconds: int) -> None:
@@ -81,6 +89,7 @@ def dump_database(settings: Settings, archive: Path) -> set[str]:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = db.execute("SELECT pg_export_snapshot()").fetchone()
         assert snapshot is not None
+        backup_database.capture(db, settings, archive)
         with (archive / COVERAGE["metadata"]).open("wb") as dump:
             subprocess.run(
                 ["pg_dump", "--format=custom", "--snapshot", snapshot[0], "--lock-wait-timeout=10s"],
@@ -117,28 +126,79 @@ def object_filename(name: str) -> str:
     return hashlib.sha256(name.encode()).hexdigest()
 
 
+def current_objects(client: Minio, bucket: str) -> dict[str, Object]:
+    buckets = {item.name for item in client.list_buckets()}
+    if not buckets.issubset({bucket}):
+        raise ValueError("对象存储存在在线归档范围之外的桶")
+    if not buckets:
+        return {}
+    versioning = client.get_bucket_versioning(bucket)
+    if versioning.status or versioning.mfa_delete:
+        raise ValueError("在线归档不支持对象桶版本或多因素删除配置")
+    for check, absent in (
+        (client.get_bucket_policy, "NoSuchBucketPolicy"),
+        (client.get_object_lock_config, "ObjectLockConfigurationNotFoundError"),
+    ):
+        try:
+            check(bucket)
+        except S3Error as error:
+            if error.code != absent:
+                raise
+        else:
+            raise ValueError("在线归档不支持额外桶策略或对象保留规则")
+    notifications = client.get_bucket_notification(bucket)
+    if (
+        notifications.cloud_func_config_list or notifications.queue_config_list
+        or notifications.topic_config_list or client.get_bucket_replication(bucket)
+        or client.get_bucket_lifecycle(bucket) or client.get_bucket_encryption(bucket)
+        or client.get_bucket_tags(bucket)
+    ):
+        raise ValueError("对象桶存在在线归档范围之外的配置")
+    objects = {}
+    for item in client.list_objects(bucket, recursive=True, include_version=True):
+        name = item.object_name
+        if not name or name in objects or item.is_delete_marker or item.version_id not in (None, "null"):
+            raise ValueError("对象桶含历史版本、删除标记或无效对象键")
+        parts = name.split("/", 2)
+        if len(parts) != 3 or StorageProvider.object_key(*parts) != name:
+            raise ValueError("配置桶包含应用范围之外的对象键")
+        if client.get_object_tags(bucket, name):
+            raise ValueError("配置桶含有在线归档范围之外的对象标签")
+        objects[name] = item
+    return objects
+
+
+def inventory_digest(objects: dict[str, Object]) -> str:
+    content = sorted((name, item.size, item.etag) for name, item in objects.items())
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
+
+
 def copy_objects(settings: Settings, target: Path, expected: set[str]) -> None:
     target.mkdir()
     index = []
     if settings.storage_backend == "minio":
         client = object_client(settings)
         bucket = settings.minio_bucket
-        if client.bucket_exists(bucket):
-            for item in client.list_objects(bucket, recursive=True):
-                name = item.object_name
-                if not name:
-                    raise ValueError("对象键缺失")
-                response = client.get_object(bucket, name)
-                try:
-                    with (target / object_filename(name)).open("wb") as output:
-                        shutil.copyfileobj(response, output, length=1024 * 1024)
-                        if item.size != output.tell():
-                            raise ValueError("归档对象大小已变化")
-                    content_type = response.headers.get("Content-Type", "application/octet-stream")
-                    index.append({"key": name, "content_type": content_type})
-                finally:
-                    response.close()
-                    response.release_conn()
+        objects = current_objects(client, bucket)
+        for name, item in objects.items():
+            response = client.get_object(bucket, name, request_headers={"If-Match": f'"{item.etag}"'})
+            try:
+                with (target / object_filename(name)).open("wb") as output:
+                    shutil.copyfileobj(response, output, length=1024 * 1024)
+                    if item.size != output.tell():
+                        raise ValueError("归档对象大小已变化")
+                content_type = response.headers.get("Content-Type", "application/octet-stream")
+                metadata = {
+                    header: value for header, value in response.headers.items()
+                    if header.lower().startswith("x-amz-meta-")
+                }
+                index.append({"key": name, "content_type": content_type, "metadata": metadata})
+            finally:
+                response.close()
+                response.release_conn()
+        checked = current_objects(client, bucket)
+        if any(name not in checked or checked[name].etag != item.etag for name, item in objects.items()):
+            raise ValueError("对象范围在归档期间变化")
         if expected.difference(row["key"] for row in index):
             raise ValueError("数据库快照引用的对象未完整归档")
     (target / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
@@ -182,9 +242,9 @@ def verify(archive: Path) -> dict:
     if (archive / "SHA256SUMS").read_bytes() != checksums(archive):
         raise ValueError("在线备份校验失败")
     manifest = json.loads((archive / "manifest.json").read_bytes())
-    if (manifest.get("format"), manifest.get("mode"), manifest.get("coverage")) != (2, "compose", COVERAGE):
+    if (manifest.get("format"), manifest.get("mode"), manifest.get("coverage")) != (FORMAT, "compose", COVERAGE):
         raise ValueError("在线备份版本或覆盖清单无效")
-    for key in ("metadata", "files"):
+    for key in ("metadata", "database_properties", "files"):
         if not (archive / COVERAGE[key]).stat().st_size:
             raise ValueError("在线备份缺少数据库或文件归档")
     return manifest
@@ -208,8 +268,10 @@ def create(
         copy_objects(settings, archive / COVERAGE["objects"], expected)
         copy_files(settings, archive / COVERAGE["files"], expected)
         (archive / "manifest.json").write_text(json.dumps({
-            "format": 2, "mode": "compose", "coverage": COVERAGE, "metadata_kind": "pg_dump",
+            "format": FORMAT, "mode": "compose", "coverage": COVERAGE, "metadata_kind": "pg_dump",
             "storage_backend": settings.storage_backend,
+            "bucket": settings.minio_bucket if settings.storage_backend == "minio" else None,
+            "references": sorted(expected),
         }), encoding="utf-8")
         (archive / "SHA256SUMS").write_bytes(checksums(archive))
         verify(archive)
@@ -220,21 +282,57 @@ def create(
     return final
 
 
-def restore_objects(settings: Settings, archive: Path) -> None:
+def check_object_archive(settings: Settings, archive: Path) -> dict[str, dict]:
     manifest = verify(archive)
     if manifest["storage_backend"] != settings.storage_backend:
         raise ValueError("备份对象存储类型与部署配置不一致")
-    if settings.storage_backend == "local":
-        return
     files = archive / COVERAGE["objects"]
     index = json.loads((files / "index.json").read_bytes())
+    if settings.storage_backend == "local":
+        if manifest["bucket"] is not None or index:
+            raise ValueError("本机文件归档包含意外的对象桶配置")
+        return {}
+    if manifest["bucket"] != settings.minio_bucket:
+        raise ValueError("归档对象桶与恢复目标不一致")
+    objects = {row["key"]: row for row in index}
+    entries = {"index.json", *(object_filename(name) for name in objects)}
+    if (
+        len(objects) != len(index) or set(manifest["references"]) - objects.keys()
+        or entries != {path.name for path in files.iterdir() if path.is_file()}
+    ):
+        raise ValueError("归档对象或数据库引用清单不一致")
+    for name in objects:
+        parts = name.split("/", 2)
+        if len(parts) != 3 or StorageProvider.object_key(*parts) != name:
+            raise ValueError("归档含超出应用范围的对象")
+    return objects
+
+
+def object_preflight(settings: Settings, archive: Path) -> str:
+    check_object_archive(settings, archive)
+    if settings.storage_backend == "local":
+        return "local"
+    return inventory_digest(current_objects(object_client(settings), settings.minio_bucket))
+
+
+def restore_objects(settings: Settings, archive: Path, expected: str) -> None:
+    objects = check_object_archive(settings, archive)
+    if settings.storage_backend == "local":
+        return
     client = object_client(settings)
     bucket = settings.minio_bucket
+    current = current_objects(client, bucket)
+    if expected != inventory_digest(current):
+        raise ValueError("目标桶在恢复检查后发生变化")
     if not client.bucket_exists(bucket):
         client.make_bucket(bucket)
-    for row in index:
-        client.fput_object(bucket, row["key"], str(files / object_filename(row["key"])),
-                          content_type=row["content_type"])
+    for name, row in objects.items():
+        path = archive / COVERAGE["objects"] / object_filename(name)
+        client.fput_object(bucket, name, str(path), content_type=row["content_type"], metadata=row["metadata"])
+    for name in sorted(current.keys() - objects.keys()):
+        client.remove_object(bucket, name)
+    if current_objects(client, bucket).keys() != objects.keys():
+        raise ValueError("对象回灌结果与归档不符")
 
 
 def execute_backup(settings: Settings, queue: Queue, claim: Claim) -> None:
@@ -259,8 +357,12 @@ def execute_backup(settings: Settings, queue: Queue, claim: Claim) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("create", "stream", "restore-objects"))
+    parser.add_argument("action", choices=(
+        "create", "stream", "object-preflight", "restore-objects",
+        "create-database", "restore-database-properties", "database-access",
+    ))
     parser.add_argument("path", type=Path)
+    parser.add_argument("value", nargs="?")
     args = parser.parse_args()
     try:
         settings = Settings()  # pyright: ignore[reportCallIssue]
@@ -272,8 +374,20 @@ def main() -> None:
                 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
                     for entry in sorted(archive.iterdir()):
                         tar.add(entry, arcname=entry.name)
+        elif args.action == "object-preflight":
+            print(object_preflight(settings, args.path))
+        elif args.action == "restore-objects" and args.value:
+            restore_objects(settings, args.path, args.value)
+        elif args.action in {"create-database", "restore-database-properties"} and args.value:
+            verify(args.path)
+            print(backup_database.commands(
+                settings, args.path, args.value, create=args.action == "create-database",
+            ), end="")
+        elif args.action == "database-access" and args.value:
+            verify(args.path)
+            backup_database.check_access(settings, args.path, args.value, pg_tools(settings)[1])
         else:
-            restore_objects(settings, args.path)
+            parser.error("缺少恢复目标参数")
     except Exception as error:  # noqa: BLE001 - 运维命令不回显连接参数与对象键。
         print(f"在线备份操作失败 {type(error).__name__}", file=sys.stderr)
         raise SystemExit(1) from None
