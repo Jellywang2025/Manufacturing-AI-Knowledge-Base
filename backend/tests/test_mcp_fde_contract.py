@@ -455,6 +455,7 @@ def test_ac06_quality_finds_real_document_and_field_without_new_draft(case: Case
     token_audit(case, token, QUALITY)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_checklist_crud_checkin_and_private_note_are_visible_on_web(case: Case) -> None:
     payload = item_payload(
         read(case.client, case.admin, CHECKLISTS)["items"][0]["stage_code"],
@@ -504,6 +505,7 @@ def test_ac06_checklist_crud_checkin_and_private_note_are_visible_on_web(case: C
     token_audit(case, token, ITEM_CREATE, ITEM_LIST, ITEM_EDIT, NOTE, ITEM_DELETE)
 
 
+@pytest.mark.case_account_logins()
 def test_ac06_bulk_gap_creates_each_concrete_open_record_only_in_bound_space(case: Case) -> None:
     entries = [gap_payload(RECEIPT), gap_payload(ALLOCATION)]
     before = read_list(case.client, case.admin, GAPS)
@@ -803,7 +805,28 @@ DRAFT_SCENARIOS = {
 }
 
 
-@pytest.mark.parametrize("operation", DRAFT_SCENARIOS)
+def draft_operation_parameters(*common_roles: str) -> list[object]:
+    # 数据所有者仍全部存在，只有调用场景入口的员工在准备阶段登录。
+    scenario_roles = {
+        "mapping": ("ALL",),
+        "ruling": ("ALL",),
+        "settlement": (),
+        "acl": ("ALL", "SELF_ONLY"),
+        "transfer": ("ALL", "SELF_ONLY"),
+        "publication": ("ALL",),
+    }
+    return [
+        pytest.param(
+            operation,
+            marks=pytest.mark.case_account_logins(
+                *sorted(set(common_roles).union(scenario_roles[operation]))
+            ),
+        )
+        for operation in DRAFT_SCENARIOS
+    ]
+
+
+@pytest.mark.parametrize("operation", draft_operation_parameters("ALL"))
 @pytest.mark.parametrize("decision", ["confirm", "reject"])
 def test_ac06_sensitive_mcp_action_requires_one_authorized_web_decision(
     case: Case,

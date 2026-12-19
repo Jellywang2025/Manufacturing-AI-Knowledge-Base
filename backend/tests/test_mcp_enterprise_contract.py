@@ -48,6 +48,7 @@ from tests.test_analytics_overview_contract import (
     Account,
     AccountIdentity,
     account,
+    case_account_logins,
     orders,
     read,
     read_list,
@@ -164,12 +165,18 @@ class EnterpriseSeed:
             fixture.business_date,
         )
 
-    def open(self, client: TestClient, environment: dict[str, str]) -> Case:
+    def open(
+        self, client: TestClient, environment: dict[str, str], request: pytest.FixtureRequest,
+    ) -> Case:
+        logins = case_account_logins(request, tuple(scope for scope, _ in self.users))
         token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
         return Case(
             client, headers(token["access_token"], self.workspace),
             headers(token["access_token"], self.other_workspace),
-            {scope: actor.enter(client) for scope, actor in self.users},
+            {
+                scope: actor.enter(client) if scope in logins else actor.without_session()
+                for scope, actor in self.users
+            },
             list(self.owners), self.sales, self.other_workspace,
             self.business_date,
         )
@@ -255,7 +262,7 @@ def case(
         request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, business_date,
         provision,
         EnterpriseSeed.capture,
-        lambda client, seed: seed.open(client, isolated_env),
+        lambda client, seed: seed.open(client, isolated_env, request),
     ) as prepared:
         yield prepared
 
@@ -600,7 +607,12 @@ def test_ac05_existing_workspace_mapping_web_context_and_token_prerequisites(
 
 
 @pytest.mark.parametrize(
-    "obstacle", ["missing_mapping", "unconfirmed_ruling", "broken_primary_keys"]
+    "obstacle",
+    [
+        pytest.param("missing_mapping", marks=pytest.mark.case_account_logins()),
+        pytest.param("unconfirmed_ruling", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("broken_primary_keys", marks=pytest.mark.case_account_logins("ALL")),
+    ],
 )
 def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) -> None:
     if obstacle != "missing_mapping":
@@ -635,6 +647,7 @@ def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) ->
     assert readiness(case)["published"] is False
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None:
     ready_green(case)
     assert readiness(case)["blockers"] == []
@@ -712,6 +725,7 @@ def test_ac05_readiness_exposes_gap_details_only_to_authorized_publishers(case: 
     [({}, 409), ({"warning_revision": None}, 409), ({"warning_revision": "无效版本"}, 422)],
     ids=["omitted", "null", "malformed"],
 )
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_confirmation_rejects_missing_or_invalid_revision(
     case: Case, revision_fields: JsonObject, expected_status: int
 ) -> None:
@@ -735,6 +749,7 @@ def test_ac05_yellow_confirmation_rejects_missing_or_invalid_revision(
     ) == (expected_status, False, False, audit_before)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_edit_revokes_revision_seen_before_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)

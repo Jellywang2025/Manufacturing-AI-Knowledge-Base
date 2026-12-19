@@ -8,7 +8,16 @@ from typing import cast
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
-from test_mcp_fde_contract import API, DRAFT_SCENARIOS, DRAFTS, MAPPINGS, RULINGS, audit, read
+from test_mcp_fde_contract import (
+    API,
+    DRAFT_SCENARIOS,
+    DRAFTS,
+    MAPPINGS,
+    RULINGS,
+    audit,
+    draft_operation_parameters,
+    read,
+)
 from test_mcp_fde_lifecycle import case, local_model, submit_proposal  # noqa: F401
 
 from app.modules.knowledge import service as knowledge
@@ -255,6 +264,7 @@ def test_publication_rechecks_web_session_before_writing(
     assert readiness(scenario)["published"] is enabled
 
 
+@pytest.mark.case_account_logins()
 def test_publication_disable_audits_success_without_fabricating_changes(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -277,7 +287,7 @@ def test_publication_disable_audits_success_without_fabricating_changes(
     assert all(row["diff"] is None for row in records[:2])
 
 
-@pytest.mark.parametrize("operation", DRAFT_SCENARIOS)
+@pytest.mark.parametrize("operation", draft_operation_parameters())
 def test_review_stages_business_and_audit_before_a_single_commit(
     request: pytest.FixtureRequest, operation: str
 ) -> None:
@@ -383,6 +393,7 @@ def test_review_stages_business_and_audit_before_a_single_commit(
         event.remove(Session, "before_commit", observe)
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_acl_audit_write_failure_rolls_back_the_grant_and_pending_draft(
     request: pytest.FixtureRequest,
 ) -> None:

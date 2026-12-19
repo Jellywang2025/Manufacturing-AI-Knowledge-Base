@@ -482,6 +482,7 @@ def test_ac05_title_only_does_not_claim_a_cutoff_date_location(review_case: Revi
     assert formal(case)["delivery_date"]["value"] == "2031-04-18"
 
 
+@pytest.mark.recognized_review_input
 def test_ac05_human_correction_admits_pending_cross_page_calculation(
     review_case: ReviewCase,
 ) -> None:

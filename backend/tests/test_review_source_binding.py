@@ -29,6 +29,7 @@ __all__ = ["published_library", "review_case"]
         "label_delimiter",
     ],
 )
+@pytest.mark.recognized_review_input
 def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
     review_case: ReviewCase, wrong_field: str
 ) -> None:
@@ -69,6 +70,7 @@ def test_amount_rejects_unrelated_boxes_and_rolls_back_batch(
     assert case.get("calibration-logs") == logs
 
 
+@pytest.mark.recognized_review_input
 def test_amount_accepts_a_value_only_box_despite_old_machine_reading(
     review_case: ReviewCase,
 ) -> None:

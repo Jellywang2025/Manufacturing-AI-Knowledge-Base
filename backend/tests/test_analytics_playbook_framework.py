@@ -303,6 +303,7 @@ def test_legacy_mapping_without_denominator_still_snapshots_visible_framework_or
     } == {"HT-88"}
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -329,6 +330,7 @@ def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     assert batch in snapshot["batch_ids"]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_business_day(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -374,6 +376,7 @@ def test_missing_shipment_scope_keeps_the_contract_reference_without_the_denomin
     assert "SH-FRAME-RESTRICTED" not in str(snapshot)
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_later_same_number_contract_does_not_change_historical_framework_execution(
     playbook_case: PlaybookCase,
 ) -> None:
