@@ -3,14 +3,17 @@ from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from os import environ
 from pathlib import Path
-from sqlite3 import connect
+from sqlite3 import Connection, connect
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 
 from app.core.config import Settings
+
+SQLITE_MEMORY_URL = "sqlite+pysqlite:///:memory:"
 
 
 @dataclass(frozen=True)
@@ -24,10 +27,12 @@ class SqliteCaseFiles:
         name = make_url(environment["DATABASE_URL"]).database
         assert name is not None
         database = Path(name)
-        with (
-            closing(connect(f"{database.as_uri()}?mode=ro", uri=True)) as original,
-            closing(connect(":memory:")) as snapshot,
-        ):
+        with closing(connect(f"{database.as_uri()}?mode=ro", uri=True)) as original:
+            return cls.capture_connection(original, Path(environment["STORAGE_LOCAL_ROOT"]))
+
+    @classmethod
+    def capture_connection(cls, original: Connection, storage: Path) -> "SqliteCaseFiles":
+        with closing(connect(":memory:")) as snapshot:
             original.backup(snapshot)
             assert snapshot.execute(
                 "SELECT 1 FROM worker_task WHERE state IN ('QUEUED', 'RUNNING') LIMIT 1"
@@ -41,29 +46,39 @@ class SqliteCaseFiles:
                 LIMIT 1
             """).fetchone() is None, "基础模板不得携带受每例密钥保护的配置或签发过的令牌"
             data = snapshot.serialize()
-        root = Path(environment["STORAGE_LOCAL_ROOT"])
         return cls(
             data,
             tuple(
-                (path.relative_to(root), path.read_bytes())
-                for path in root.rglob("*")
+                (path.relative_to(storage), path.read_bytes())
+                for path in storage.rglob("*")
                 if path.is_file()
             ),
         )
 
-    def materialize(self, database: Path, storage: Path) -> None:
+    def materialize_objects(self, storage: Path) -> None:
         for relative, contents in self.objects:
             destination = storage / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open("xb") as target:
                 target.write(contents)
+
+    def materialize(self, database: Path, storage: Path) -> None:
+        self.materialize_objects(storage)
         with database.open("xb") as target:
             target.write(self.database)
+
+    def materialize_memory(self, connection: Connection, storage: Path) -> None:
+        with closing(connect(":memory:")) as source:
+            source.deserialize(self.database)
+            source.backup(connection)
+        self.materialize_objects(storage)
 
 
 @dataclass
 class SqliteCaseRestore:
     files: SqliteCaseFiles | None = None
+    use_memory_seed: bool = False
+    memory_files: SqliteCaseFiles | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,19 @@ class SqliteCaseTemplate[Seed]:
 
 type SqliteCaseTemplates = dict[tuple[Callable[..., object], Hashable], SqliteCaseTemplate[Any]]
 type PreparedAdminClient = Callable[[], AbstractContextManager[tuple[TestClient, str]]]
+
+
+def standard_memory_environment(environment: dict[str, str]) -> bool:
+    # 只接受本例明确选择的内存库和标准测试配置。
+    expected = {**environment, "DATABASE_URL": SQLITE_MEMORY_URL}
+    return (
+        environ.get("DATABASE_URL") == SQLITE_MEMORY_URL
+        and not Path(".env").exists()
+        and all(
+            name.casefold() not in Settings.model_fields or value == expected.get(name.upper())
+            for name, value in environ.items()
+        )
+    )
 
 
 @contextmanager
@@ -87,27 +115,33 @@ def prepared_sqlite_case[Seed, Case](
     provision: Callable[[TestClient], Case],
     freeze: Callable[[Case], Seed],
     bind: Callable[[TestClient, Seed], Case],
+    *,
+    memory: bool = False,
 ) -> Iterator[Case]:
     # PostgreSQL、慢检、自定义存储及引导配置按原方式准备数据。
+    database_url = SQLITE_MEMORY_URL if memory else environment["DATABASE_URL"]
     standard = (
-        "DATABASE_URL", "STORAGE_BACKEND", "STORAGE_LOCAL_ROOT",
+        "STORAGE_BACKEND", "STORAGE_LOCAL_ROOT",
         "DUCKDB_DATA_DIR", "APP_SECRET_ENCRYPTION_KEY", "SQLITE_INLINE_WORKER",
         "BOOTSTRAP_FDE_ADMIN_USERNAME", "BOOTSTRAP_FDE_ADMIN_PASSWORD",
     )
     can_restore = (
         request.node.get_closest_marker("slow") is None
         and request.node.path.name != "test_system_04a_security_contract.py"
+        and environ.get("DATABASE_URL") == database_url
         and all(environ.get(name) == environment[name] for name in standard)
-        and make_url(environment["DATABASE_URL"]).get_backend_name() == "sqlite"
+        and make_url(database_url).get_backend_name() == "sqlite"
         and environment["STORAGE_BACKEND"] == "local"
     )
+    if memory and can_restore:
+        can_restore = restore.use_memory_seed and standard_memory_environment(environment)
     if can_restore:
         # 与应用使用同一配置解析，涵盖 dotenv 和不区分大小写的环境变量。
         settings = Settings()  # pyright: ignore[reportCallIssue]
         signing_key = settings.jwt_signing_key
         can_restore = (
             (signing_key is None or not signing_key.get_secret_value())
-            and settings.database_url.get_secret_value() == environment["DATABASE_URL"]
+            and settings.database_url.get_secret_value() == database_url
             and settings.storage_backend == "local"
             and settings.storage_local_root == Path(environment["STORAGE_LOCAL_ROOT"])
             and settings.duckdb_data_dir == Path(environment["DUCKDB_DATA_DIR"])
@@ -123,15 +157,31 @@ def prepared_sqlite_case[Seed, Case](
             yield provision(client)
         return
 
-    key = (freeze, variant)
+    key = (freeze, (variant, SQLITE_MEMORY_URL) if memory else variant)
     if key not in templates:
         with open_client() as client:
             prepared = provision(client)
-            templates[key] = SqliteCaseTemplate(SqliteCaseFiles.capture(environment), freeze(prepared))
+            if memory:
+                app = client.app
+                assert isinstance(app, FastAPI)
+                engine: Engine = app.state.database_engine
+                assert engine.url == make_url(SQLITE_MEMORY_URL)
+                with engine.connect() as connection:
+                    source = connection.connection.driver_connection
+                    assert isinstance(source, Connection)
+                    files = SqliteCaseFiles.capture_connection(
+                        source, Path(environment["STORAGE_LOCAL_ROOT"])
+                    )
+            else:
+                files = SqliteCaseFiles.capture(environment)
+            templates[key] = SqliteCaseTemplate(files, freeze(prepared))
             yield prepared
         return
 
     # 只返回数据标识。各调用方从公开登录接口取本用例自己的身份。
-    restore.files = templates[key].files
+    if memory:
+        restore.memory_files = templates[key].files
+    else:
+        restore.files = templates[key].files
     with open_client() as client:
         yield bind(client, templates[key].seed)

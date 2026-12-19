@@ -13,12 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine, migrate
 from app.infra.worker_queue import Queue
 from tests.sqlite_case_template import (
+    SQLITE_MEMORY_URL,
     PreparedAdminClient,
     SqliteCaseRestore,
     SqliteCaseTemplates,
@@ -82,6 +83,15 @@ def isolated_env(
     fast = request.node.get_closest_marker("slow") is None
 
     def prepare(engine: Engine) -> None:
+        memory_files = sqlite_case_restore.memory_files
+        if fast and memory_files is not None and engine.url == make_url(SQLITE_MEMORY_URL):
+            # 生产连接仍在下一个监听器启用外键和事务模式。
+            def seed_first_connection(connection: SQLiteConnection, _record: object) -> None:
+                memory_files.materialize_memory(connection, tmp_path / "storage")
+
+            event.listen(engine, "connect", seed_first_connection, insert=True, once=True)
+            sqlite_case_restore.memory_files = None
+            return
         path = engine.url.database
         if engine.dialect.name == "sqlite" and path and Path(path) == target:
             if fast:

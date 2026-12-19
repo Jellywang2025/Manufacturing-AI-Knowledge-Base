@@ -41,7 +41,13 @@ from test_system_contract import (
 )
 
 from app.modules.knowledge.preview import PDF_LOCK
-from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
+from tests.sqlite_case_template import (
+    SQLITE_MEMORY_URL,
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+    standard_memory_environment,
+)
 
 PDF = Path(__file__).with_name("fixtures") / "document_review" / "mixed-delivery.pdf"
 FILENAME = "设备交付核对样本.pdf"
@@ -251,16 +257,20 @@ def review_case(
         return prepared
 
     with knowledge_library.library_database(monkeypatch):
+        memory = sqlite_case_restore.use_memory_seed
+        database_url = SQLITE_MEMORY_URL if memory else isolated_env["DATABASE_URL"]
         can_prepare_input = (
             request.node.get_closest_marker("recognized_review_input") is not None
             and request.node.get_closest_marker("slow") is None
-            and environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"]
+            and environ.get("DATABASE_URL") == database_url
+            and (not memory or standard_memory_environment(isolated_env))
         )
         if can_prepare_input:
             with prepared_sqlite_case(
                 request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
                 "recognized", provision_recognized, RecognizedReviewSeed.capture,
                 lambda client, seed: seed.open(client, isolated_env, monkeypatch),
+                memory=memory,
             ) as prepared:
                 yield prepared
             return
