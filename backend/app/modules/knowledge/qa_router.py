@@ -620,6 +620,7 @@ class AskRequest:
         query = None
         self.phase = "query_vector"
         vector_authority_budget: float | None = None
+        wire_authority_deadline: float | None = None
 
         def transport_preflight() -> None:
             nonlocal vector_authority_budget
@@ -627,20 +628,31 @@ class AskRequest:
             vector_authority_budget = self.local_deadline() - perf_counter()
 
         @contextmanager
-        def authorize_vector() -> Iterator[None]:
-            nonlocal vector_authority_budget
+        def authorize_budget() -> Iterator[None]:
+            nonlocal vector_authority_budget, wire_authority_deadline
             started = perf_counter()
-            if self.gateway.uses_local_embeddings or vector_authority_budget is None:
+            if self.gateway.uses_local_embeddings:
                 vector_authority_budget = self.local_deadline() - started
-            deadline = started + vector_authority_budget
+            if vector_authority_budget is None or vector_authority_budget <= 0:
+                raise qa_index.RetrievalTimeout
+            wire_authority_deadline = started + vector_authority_budget
             try:
-                with self.factory() as db:
-                    self.verify_snapshot(db, pending, waited_sources, deadline)
+                yield
             finally:
                 elapsed = perf_counter() - started
                 self.vector_authorize_elapsed += elapsed
                 vector_authority_budget -= elapsed
             if vector_authority_budget <= 0:
+                raise qa_index.RetrievalTimeout
+
+        @contextmanager
+        def authorize_vector() -> Iterator[None]:
+            deadline = wire_authority_deadline
+            if deadline is None:
+                raise qa_index.RetrievalTimeout
+            with self.factory() as db:
+                self.verify_snapshot(db, pending, waited_sources, deadline)
+            if perf_counter() >= deadline:
                 raise qa_index.RetrievalTimeout
             yield
 
@@ -656,6 +668,7 @@ class AskRequest:
                     local_timeout=min(0.3, self.local_deadline() - perf_counter()),
                     network_time=self.measure_external,
                     transport_preflight=transport_preflight,
+                    authorize_budget=authorize_budget,
                     deferred_observations=self.deferred_observations,
                 )
             except ModelUnavailable:

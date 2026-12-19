@@ -2,6 +2,7 @@
 
 from asyncio import run
 from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractContextManager, nullcontext
 from functools import lru_cache
 from json import dumps
 from math import hypot, isfinite
@@ -61,11 +62,12 @@ class EmbedClient:
         *,
         timeout: float = 5.0,
         authorize: Callable[[], None] | None = None,
+        authorize_budget: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> list[list[float]]:
         try:
             if not self.token or not 1 <= len(texts) <= MAX_BATCH:
                 raise ValueError
-            payload = run(self._request(texts, timeout, authorize))
+            payload = run(self._request(texts, timeout, authorize, authorize_budget))
             result = EmbeddingResponse.model_validate_json(payload)
             if (
                 result.model != EMBEDDING_MODEL
@@ -78,7 +80,11 @@ class EmbedClient:
             raise EmbeddingUnavailable from None
 
     async def _request(
-        self, texts: list[str], timeout: float, authorize: Callable[[], None] | None
+        self,
+        texts: list[str],
+        timeout: float,
+        authorize: Callable[[], None] | None,
+        authorize_budget: Callable[[], AbstractContextManager[None]] | None,
     ) -> bytearray:
         request_bytes = dumps({"texts": texts}, ensure_ascii=False).encode()
         headers = {
@@ -88,8 +94,9 @@ class EmbedClient:
         }
 
         async def body() -> AsyncIterator[bytes]:
-            if authorize is not None:
-                await anyio.to_thread.run_sync(authorize, abandon_on_cancel=True)
+            with authorize_budget() if authorize_budget is not None else nullcontext():
+                if authorize is not None:
+                    await anyio.to_thread.run_sync(authorize, abandon_on_cancel=True)
             if anyio.current_time() >= anyio.current_effective_deadline():
                 raise TimeoutError
             yield request_bytes

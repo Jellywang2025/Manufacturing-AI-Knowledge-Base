@@ -7,6 +7,7 @@ from contextlib import (
     ExitStack,
     asynccontextmanager,
     contextmanager,
+    nullcontext,
     suppress,
 )
 from datetime import datetime
@@ -224,10 +225,12 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
         stream: httpx.AsyncByteStream,
         authorize: AuthorizeBody,
         network_time: Callable[[float], None] | None = None,
+        authorize_budget: AuthorizeBody | None = None,
     ):
         self.stream = stream
         self.authorize = authorize
         self.network_time = network_time
+        self.authorize_budget = authorize_budget
         self.finished = Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -254,22 +257,27 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
                 return error
             return None
 
-        guard = create_task(anyio.to_thread.run_sync(hold, abandon_on_cancel=True))
+        guard = None
         try:
             started = perf_counter()
             try:
-                error = await ready
+                with self.authorize_budget() if self.authorize_budget is not None else nullcontext():
+                    guard = create_task(anyio.to_thread.run_sync(hold, abandon_on_cancel=True))
+                    error = await ready
+                    if error is not None:
+                        raise error
             finally:
                 if self.network_time is not None:
                     self.network_time(started - perf_counter())
-            if error is not None:
-                raise error
             check_model_deadline()
             async for block in self.stream:
                 yield block
         finally:
             self.finished.set()
-            if ready.done() and not ready.cancelled() and (error := await guard) is not None:
+            if (
+                guard is not None and ready.done() and not ready.cancelled()
+                and (error := await guard) is not None
+            ):
                 raise error
 
     async def aclose(self) -> None:
@@ -545,6 +553,7 @@ class ModelGateway:
         authorize_body: AuthorizeBody | None = None,
         network_time: Callable[[float], None] | None = None,
         transport_preflight: Callable[[], None] | None = None,
+        authorize_budget: AuthorizeBody | None = None,
     ) -> AsyncIterator[AsyncOpenAI]:
         if not self.available(config):
             raise ModelUnavailable
@@ -562,6 +571,16 @@ class ModelGateway:
         bodies = ExitStack()
         body_guard = authorize_body or authorize
 
+        @contextmanager
+        def wire_budget() -> Iterator[None]:
+            nonlocal denied
+            try:
+                with authorize_budget() if authorize_budget is not None else nullcontext():
+                    yield
+            except Exception as error:
+                denied = error
+                raise
+
         async def check_authority() -> None:
             nonlocal denied
             check_model_deadline()
@@ -576,7 +595,8 @@ class ModelGateway:
             if event == "http11.send_request_headers.started":
                 started = perf_counter()
                 try:
-                    await check_authority()
+                    with wire_budget():
+                        await check_authority()
                 finally:
                     if network_time is not None:
                         network_time(started - perf_counter())
@@ -610,7 +630,8 @@ class ModelGateway:
                 if not isinstance(request.stream, httpx.AsyncByteStream):
                     raise ModelResponseLimit
                 body = AuthorizedRequestBody(
-                    request.stream, partial(hold_body_authority, body_guard), network_time
+                    request.stream, partial(hold_body_authority, body_guard), network_time,
+                    wire_budget if authorize_budget is not None else None,
                 )
                 bodies.callback(body.finished.set)
                 request.stream = body
@@ -709,11 +730,13 @@ class ModelGateway:
         network_time: Callable[[float], None] | None = None,
         prompt_version: str = "embedding-v1",
         transport_preflight: Callable[[], None] | None = None,
+        authorize_budget: AuthorizeBody | None = None,
     ) -> Any:
         # 一个取消域覆盖连接、响应体、结构化回退和重试。
         with anyio.fail_after(timeout):
             async with self._async_client(
-                config, authorize, response_limit, authorize_body, network_time, transport_preflight
+                config, authorize, response_limit, authorize_body, network_time,
+                transport_preflight, authorize_budget,
             ) as client:
                 create = (
                     client.embeddings.create
@@ -753,6 +776,7 @@ class ModelGateway:
         remote_timeout: float = MODEL_REQUEST_SECONDS,
         network_time: Callable[[float], None] | None = None,
         transport_preflight: Callable[[], None] | None = None,
+        authorize_budget: AuthorizeBody | None = None,
         deferred_observations: list[Callable[[], None]] | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
@@ -772,7 +796,8 @@ class ModelGateway:
                 if local_timeout <= 0:
                     raise EmbeddingUnavailable
                 return self._local.embed(
-                    texts, timeout=local_timeout, authorize=authorize_local_body if guard else None
+                    texts, timeout=local_timeout, authorize=authorize_local_body if guard else None,
+                    authorize_budget=authorize_budget,
                 )
             endpoint = endpoint.model_copy(update={"model_name": model})
             payload = {"model": model, "input": texts, "encoding_format": "float"}
@@ -788,6 +813,7 @@ class ModelGateway:
                     authorize_body,
                     network_time,
                     transport_preflight=transport_preflight,
+                    authorize_budget=authorize_budget,
                 )
             )
             entries = sorted(response.data, key=lambda entry: entry.index)

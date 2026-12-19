@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from asyncio import AbstractEventLoop, get_running_loop
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -481,7 +482,9 @@ def compact(value: str) -> str:
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("fault", ["pool", "slow_acl", "before_headers", "before_body", "retry"])
+@pytest.mark.parametrize(
+    "fault", ["pool", "slow_acl", "before_headers", "before_body", "retry", "dispatch_headers", "dispatch_body"]
+)
 def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
     open_client: OpenClient,
     isolated_env: dict[str, str],
@@ -519,16 +522,19 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
             assert isinstance(engine.pool, QueuePool)
             timed_authority = Event()
             authority_delayed = Event()
+            dispatch_loop: AbstractEventLoop | None = None
+            dispatch_delayed = Event()
             upstream.rate_limited_embeddings = int(fault == "retry")
             header_writes = 0
             handle = httpx.AsyncHTTPTransport.handle_async_request
+            run_sync = anyio.to_thread.run_sync
 
             async def transport(http: httpx.AsyncHTTPTransport, request: httpx.Request):
                 if request.url.path == "/v1/embeddings":
                     original = request.extensions["trace"]
 
                     async def trace(name, details):
-                        nonlocal header_writes
+                        nonlocal header_writes, dispatch_loop
                         if name == "http11.send_request_headers.complete":
                             header_writes += 1
                         if (fault, name) in {
@@ -537,10 +543,23 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                             ("retry", "http11.send_request_headers.complete"),
                         }:
                             timed_authority.set()
+                        if (fault, name) in {
+                            ("dispatch_headers", "http11.send_request_headers.started"),
+                            ("dispatch_body", "http11.send_request_headers.complete"),
+                        }:
+                            dispatch_loop = get_running_loop()
                         await original(name, details)
 
                     request.extensions["trace"] = trace
                 return await handle(http, request)
+
+            async def delay_authorization_dispatch(function, *args, **kwargs):
+                nonlocal dispatch_loop
+                if get_running_loop() is dispatch_loop:
+                    dispatch_loop = None
+                    dispatch_delayed.set()
+                    await anyio.sleep(0.55)
+                return await run_sync(function, *args, **kwargs)
 
             def delay_before_rollback(connection) -> None:
                 if not timed_authority.is_set():
@@ -572,6 +591,8 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         elif fault == "slow_acl":
                             held = contention.enter_context(app.state.database_engine.begin())
                             held.exec_driver_sql("LOCK TABLE sys_user IN ACCESS EXCLUSIVE MODE")
+                        elif fault in {"dispatch_headers", "dispatch_body"}:
+                            scenario.setattr(anyio.to_thread, "run_sync", delay_authorization_dispatch)
                         else:
                             event.listen(engine, "rollback", delay_before_rollback)
                             contention.callback(event.remove, engine, "rollback", delay_before_rollback)
@@ -584,11 +605,12 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         assert_status(failed, 409)
                         assert failed.json()["detail"] == "问答检索暂忙，请稍后重试"
                         assert "CF-2621" not in failed.text and 0.30 <= elapsed < 4
-                        assert header_writes == int(fault in {"before_body", "retry"})
+                        assert header_writes == int(fault in {"before_body", "retry", "dispatch_body"})
                         assert len(upstream.embeddings) == embeddings_before + int(fault == "retry")
                         assert upstream.rate_limited_embeddings == 0
                         assert len(upstream.prompts) == prompts_before
                         assert authority_delayed.is_set() == (fault in {"before_headers", "before_body", "retry"})
+                        assert dispatch_delayed.is_set() == (fault in {"dispatch_headers", "dispatch_body"})
                         assert engine.pool.checkedout() == (1 if fault == "pool" else 0)
                     assert engine.pool.checkedout() == 0
                     with engine.connect() as connection:
@@ -596,6 +618,7 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                             assert connection.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 1
                     # 撤掉故障注入后仍用同一个问答工厂完成检索和持久化。
                     scenario.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+                    scenario.setattr(anyio.to_thread, "run_sync", run_sync)
                     recovery = client.post(endpoint, headers=users.parent.auth, json=form)
                     assert_status(recovery, 201)
                     assert recovery.json()["citations"][0]["document_id"] == doc
