@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from logging import Handler, LogRecord, getLogger
 from pathlib import Path
@@ -14,14 +15,18 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from knowledge_qa_support import qa_database, recognized, upload_original
+from pydantic import SecretStr
 from sqlalchemy import event, text
+from sqlalchemy.pool import QueuePool
 from test_04b_qa_security_contract import assert_status, stream_answer, stream_events
 from test_contract_link_transfer_contract import contract_pdf
 from test_knowledge_library_contract import create_space, document_url, library_users, user_access
 from test_system_contract import OpenClient, admin_token, create_workspace
 
-from app.infra.model_gateway import ModelInvocation
-from evals.rag.replay import VERSION, replay_model
+from app.core.config import Settings
+from app.infra.db import make_engine, make_session_factory
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation
+from evals.rag.replay import REFUSAL, VERSION, replay_model
 from tests.test_mcp_enterprise_contract import serve_http
 
 ROOT = Path(__file__).resolve().parents[1] / "evals" / "rag"
@@ -223,6 +228,7 @@ def test_stream_delivers_first_model_chunk_before_completion(
     open_client: OpenClient,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
 ) -> None:
     with replay_model() as upstream:
         monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
@@ -271,11 +277,8 @@ def test_stream_delivers_first_model_chunk_before_completion(
                         assert first and upstream.first_stream_frame.wait(1)
                         assert not upstream.resume_stream.is_set()
                         assert upstream.provider_first_frame_ms is not None
-                        getLogger(__name__).info(
-                            "rag_ready_wire_first_text_ms=%.3f provider_first_frame_ms=%.3f",
-                            (perf_counter() - started) * 1000,
-                            upstream.provider_first_frame_ms,
-                        )
+                        record_property("ready_wire_first_text_ms", (perf_counter() - started) * 1000)
+                        record_property("provider_first_frame_ms", upstream.provider_first_frame_ms)
                     finally:
                         upstream.resume_stream.set()
                     tail = list(lines)
@@ -358,6 +361,39 @@ def test_stream_delivers_first_model_chunk_before_completion(
 
 def compact(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split())
+
+
+@pytest.mark.slow
+def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
+    isolated_env: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    with qa_database() as database, replay_model() as upstream:
+        settings = Settings(
+            database_url=SecretStr(database),
+            app_secret_encryption_key=SecretStr(isolated_env["APP_SECRET_ENCRYPTION_KEY"]),
+            llm_mock_mode=False,
+        )
+        engine = make_engine(settings)
+        factory = make_session_factory(engine)
+        assert isinstance(engine.pool, QueuePool)
+        gateway = ModelGateway(settings, factory)
+        config = ModelConfig(base_url=upstream.origin, model_name="synthetic")
+        try:
+            ModelInvocation.__table__.create(engine)
+            with engine.begin() as held:
+                held.execute(text("LOCK TABLE ai_model_invocation IN ACCESS EXCLUSIVE MODE"))
+                assert gateway.answer(config, "合成问题", "") == REFUSAL
+                assert engine.pool.checkedout() == 1
+                assert "模型调用观测写入失败" in caplog.text
+            assert gateway.answer(config, "合成问题", "") == REFUSAL
+            with factory() as db:
+                row = db.query(ModelInvocation).filter_by(kind="chat").one()
+                assert row.error_code is None and row.usage == {
+                    "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16,
+                }
+            assert engine.pool.checkedout() == 0
+        finally:
+            engine.dispose()
 
 
 @pytest.mark.slow

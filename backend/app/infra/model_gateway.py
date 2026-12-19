@@ -27,7 +27,7 @@ import httpx
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, AsyncStream
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from sqlalchemy import JSON, DateTime, String
+from sqlalchemy import JSON, DateTime, String, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from tenacity import (
     AsyncRetrying,
@@ -438,6 +438,11 @@ class ModelGateway:
         def write() -> None:
             try:
                 with factory.begin() as db:
+                    if db.get_bind().dialect.name == "postgresql":
+                        db.execute(select(
+                            func.set_config("lock_timeout", "600ms", True),
+                            func.set_config("statement_timeout", "900ms", True),
+                        ))
                     db.add_all(rows)
             except Exception:  # noqa: BLE001 - 观测写入不得回显数据库错误详情。
                 logger.error("模型调用观测写入失败 kind=%s count=%d", kind, len(rows))

@@ -246,7 +246,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
             assert "模型调用观测等待超时" in caplog.text
 
             def reject_observation(_connection, _cursor, statement, *_parameters):
-                if "INSERT INTO model_invocations" in statement:
+                if statement.startswith(f"INSERT INTO {ModelInvocation.__tablename__}"):
                     raise OperationalError("hidden-database-value", None, RuntimeError())
 
             event.listen(engine, "before_cursor_execute", reject_observation)
