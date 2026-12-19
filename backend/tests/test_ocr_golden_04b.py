@@ -159,6 +159,7 @@ def test_ac02_split_scanned_number_ignores_formatting_without_rewriting_original
 
 
 @pytest.mark.parametrize("left", [0.24, 0.27, 0.285])
+@pytest.mark.slow
 def test_ac02_number_lookup_does_not_take_a_neighboring_columns_value(
     left: float, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -250,6 +251,7 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "运输保费人民币18000元另行结算",
     "運輸保費為人民幣五百元",
 ])
+@pytest.mark.slow
 def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
@@ -369,6 +371,7 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：工作台排队中经MRP-10/02转人工复核。",
     ],
 )
+@pytest.mark.slow
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
@@ -398,6 +401,7 @@ def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     ("合同号码", "华兴甲"),
     ("合同号码", "ＡＢＣ_Ｃ"),
 ])
+@pytest.mark.slow
 def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
@@ -749,6 +753,7 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "交付地点：买方仓库（实 收 七 A\u2060 L L 口 径 并 已 入 账）",
     "交付地点：买方仓库（实收七 A\u200eLL 已入账）",
 ])
+@pytest.mark.slow
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
 ) -> None:
@@ -767,6 +772,7 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     assert not result["pass"]
 
 
+@pytest.mark.slow
 def test_ac02_golden_detects_unexpected_formal_description(monkeypatch: pytest.MonkeyPatch) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
