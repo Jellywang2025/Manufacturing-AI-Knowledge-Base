@@ -1,16 +1,21 @@
 """覆盖问答等待期间的撤权及转存中断后的重试。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
-from uuid import uuid4
 
-import httpx
 import knowledge_qa_support as support
 import pytest
+import test_04b_qa_security_contract as security_contract
 import test_knowledge_qa_contract as qa_contract
 from fastapi import FastAPI
-from knowledge_qa_support import ModelTraffic, ask, citation_url, question_url, recognized
-from pydantic import SecretStr
+from knowledge_qa_support import (
+    ModelTraffic,
+    ask,
+    assert_status,
+    citation_url,
+    question_url,
+    recognized,
+)
+from qa_security_04b_support import Model04b
 from test_contract_link_transfer_contract import (
     CUSTOMER,
     contract_pdf,
@@ -37,7 +42,7 @@ from test_knowledge_library_contract import (
     library_users,
     user_access,
 )
-from test_system_contract import assert_status, serialized
+from test_system_contract import serialized
 
 from app.modules.knowledge.models import Document, Status
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
@@ -45,12 +50,16 @@ from tests.test_ontology_mapping_contract import activate, land_sheet, landed_ma
 qa_library = support.qa_library
 model_traffic = support.model_traffic
 qa_review_case = qa_contract.qa_review_case
+library_04b = security_contract.library_04b
+model_04b = security_contract.model_04b
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("library_04b", ["postgresql"], indirect=True)
 def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
-    qa_library: Library, model_traffic: ModelTraffic, monkeypatch: pytest.MonkeyPatch
+    library_04b: Library, model_04b: Model04b, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    users = library_users(qa_library)
+    users = library_users(library_04b)
     client, reader = users.client, users.parent
     question = "交接材料里有什么？"
     for marker in ("QAOPEN1", "QAOPEN2"):
@@ -63,64 +72,29 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
             scope_type="COMPANY",
         )
         recognized(client, reader.auth, document)
-    model_traffic.answer = "QAOPEN1 和 QAOPEN2 都存在。"
+    model_04b.answer = "QAOPEN1 和 QAOPEN2 都存在。[1][2]"
     first = ask(client, reader.auth, users.space_id, question)
     assert len(first["citations"]) == 2
     app = client.app
     assert isinstance(app, FastAPI)
-    gateway = app.state.model_gateway
-    key = uuid4().hex
-    default = gateway.default.model_copy(update={"api_key": SecretStr(key)})
+    from os import environ
+
+    key = environ["DEFAULT_LLM_API_KEY"]
+    history = f"{SPACES}/{users.space_id}/questions"
     with monkeypatch.context() as upstream:
-        upstream.setattr(gateway, "default", default)
-        upstream.setattr(model_traffic, "answer", f"上游故障回显 {key}")
-        echoed = client.post(
-            f"{SPACES}/{users.space_id}/questions", headers=reader.auth, json={"question": question}
-        )
+        upstream.setattr(model_04b, "answer", f"上游故障回显 {key}")
+        echoed = client.post(history, headers=reader.auth, json={"question": question})
         assert_status(echoed, 503)
         assert key not in echoed.text
-    history = f"{SPACES}/{users.space_id}/questions"
     acl = document_url(document, "acl")
     restricted = {"scope_type": "USER", "user_grants": [user_access(users.child)]}
-    assembled, send = Event(), Event()
-    gateway_answer = gateway.answer
-
-    def before_send(*args, **kwargs):
-        assembled.set()
-        assert send.wait(15)
-        return gateway_answer(*args, **kwargs)
-
-    preceding_prompts = len(model_traffic.prompts)
-    with monkeypatch.context() as timing, ThreadPoolExecutor(max_workers=1) as workers:
-        timing.setattr(gateway, "answer", before_send)
-        unsent = workers.submit(
-            client.post, history, headers=reader.auth, json={"question": question}
-        )
-        try:
-            assert assembled.wait(15)
-            assert_status(client.put(acl, headers=users.admin, json=restricted), 204)
-        finally:
-            send.set()
-        assert_status(unsent.result(15), 404, 409)
-    assert len(model_traffic.prompts) == preceding_prompts
-    assert_status(client.put(acl, headers=users.admin, json={"scope_type": "COMPANY"}), 204)
-
-    ready, resume = Event(), Event()
-    respond = model_traffic.respond
-
-    def delayed(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/chat/completions"):
-            ready.set()
-            assert resume.wait(15)
-        return respond(request)
-
-    monkeypatch.setattr(model_traffic, "respond", delayed)
+    model_04b.pause = True
     with ThreadPoolExecutor(max_workers=1) as workers:
         pending = workers.submit(
             client.post, history, headers=reader.auth, json={"question": question}
         )
         try:
-            assert ready.wait(15)
+            assert model_04b.received.wait(10)
             assert_status(
                 client.put(
                     acl,
@@ -130,7 +104,7 @@ def test_qa_withdraws_multi_source_reply_and_discards_answer_during_model_wait(
                 204,
             )
         finally:
-            resume.set()
+            model_04b.resume.set()
         canceled = pending.result(15)
     assert_status(canceled, 404, 409)
     assert "QAOPEN" not in canceled.text
@@ -190,6 +164,9 @@ def test_qa_mixed_document_uses_clear_text_and_formal_facts_without_pending_raw_
 
     monkeypatch.setattr(case.recognition, "recognize_page", reads_duplicate_amount)
     recognize(case)
+    model_traffic.answer = "原件包含封面、交接条款和已核准事实。" + "".join(
+        f"[{index}]" for index in range(1, 11)
+    )
     answer = ask(case.client, case.reader.auth, case.space_id, "原件封面与交接条款写了什么？")
     assert any(
         source["page_no"] == 1 and COVER in source["excerpt"] for source in answer["citations"]

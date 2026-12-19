@@ -73,7 +73,7 @@ class ModelTraffic:
     prompts: list[str] = field(default_factory=list)
     embedded: list[str] = field(default_factory=list)
     angles: dict[str, tuple[float, float]] = field(default_factory=dict)
-    answer: str = "已根据本次可用依据答复。"
+    answer: str = "已根据本次可用依据答复。[1][2][3]"
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         assert str(request.url).startswith(f"{MODEL_URL}/"), "合成资料只能发送给本地模型替身"
@@ -94,9 +94,12 @@ class ModelTraffic:
             return httpx.Response(200, json={"object": "list", "data": data})
         assert request.url.path == "/v1/chat/completions", request.url.path
         self.prompts.append(serialized(payload["messages"]))
+        answer = self.answer
+        if payload.get("response_format"):
+            answer = serialized({"answer": answer})
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"role": "assistant", "content": self.answer}}]},
+            json={"choices": [{"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}]},
         )
 
 

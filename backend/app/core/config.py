@@ -28,6 +28,7 @@ class Settings(DatabaseSettings):
     login_ip_limit: int = Field(default=16, ge=2, le=1000)
     login_account_limit: int = Field(default=6, ge=2, le=1000)
     login_lock_base_seconds: int = Field(default=15, ge=1, le=300)
+    trusted_proxy_cidrs: list[str] = Field(default_factory=list)
     bootstrap_fde_admin_username: str = ""
     bootstrap_fde_admin_password: SecretStr = SecretStr("")
     duckdb_data_dir: Path = Path("data/duckdb")
@@ -43,6 +44,11 @@ class Settings(DatabaseSettings):
     default_llm_api_key: SecretStr = SecretStr("")
     default_llm_model: str = ""
     default_embedding_model: str = ""
+    worker_embedding_enabled: bool = False
+    worker_embedding_url: str = ""
+    worker_embedding_token: SecretStr = SecretStr("")
+    worker_embedding_model_dir: Path | None = None
+    worker_embedding_port: int = Field(default=8001, ge=1, le=65535)
     llm_mock_mode: bool = False
     ocr_python: Path | None = None
     ocr_models_dir: Path | None = None

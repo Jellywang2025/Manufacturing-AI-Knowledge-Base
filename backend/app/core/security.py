@@ -4,7 +4,7 @@ import secrets
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from ipaddress import IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from math import ceil
 from threading import Lock
 from time import monotonic
@@ -67,21 +67,34 @@ class SessionTokens:
         )
 
     def verify(self, token: str) -> tuple[int, int]:
+        session = self.session(token)
+        return session.user_id, session.version
+
+    def session(self, token: str) -> "WebSession":
         try:
             payload = jwt.decode(
                 token,
                 self._key,
                 algorithms=["HS256"],
                 issuer=JWT_ISSUER,
-                options={"require": ["sub", "iss", "iat", "exp", "ver"]},
+                options={"require": ["sub", "iss", "iat", "exp", "ver", "jti"]},
             )
             user_id = int(payload["sub"])
             version = payload["ver"]
             if user_id <= 0 or type(version) is not int or version < 0:
                 raise ValueError
-            return user_id, version
-        except (jwt.InvalidTokenError, ValueError):
+            identifier = hashlib.sha256(payload["jti"].encode("utf-8")).hexdigest()
+            return WebSession(user_id, version, identifier, datetime.fromtimestamp(payload["exp"], UTC))
+        except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError, OSError):
             raise ValueError("登录凭证无效或已过期") from None
+
+
+@dataclass(frozen=True, slots=True)
+class WebSession:
+    user_id: int
+    version: int
+    identifier: str
+    expires_at: datetime
 
 
 def hash_mcp_token(token: str) -> str:
@@ -153,11 +166,38 @@ class LoginGuard:
         self.window = settings.login_window_seconds
         self.limits = {"ip": settings.login_ip_limit, "account": settings.login_account_limit}
         self.base_delay = settings.login_lock_base_seconds
+        self.trusted_proxies = tuple(ip_network(value, strict=False) for value in settings.trusted_proxy_cidrs)
         self._limit_keys = 32_768
         self._in_flight = 0
         self._buckets: dict[LoginKey, LoginBucket] = {}
         self._lock = Lock()
         self._sweep_after = 0.0
+
+    def client_ip(self, peer: str, forwarded: list[str]) -> str:
+        def parse(value: str) -> IPv4Address | IPv6Address:
+            if "%" in value:
+                raise ValueError
+            address = ip_address(value)
+            return (address.ipv4_mapped or address) if isinstance(address, IPv6Address) else address
+
+        try:
+            direct = parse(peer)
+        except ValueError:
+            return "unknown"
+        if (
+            not any(direct in network for network in self.trusted_proxies)
+            or len(forwarded) != 1
+            or len(forwarded[0]) > 4096
+        ):
+            return str(direct)
+        try:
+            hops = [parse(value.strip()) for value in forwarded[0].split(",")]
+        except ValueError:
+            return str(direct)
+        for hop in reversed(hops):
+            if not any(hop in network for network in self.trusted_proxies):
+                return str(hop)
+        return str(direct)
 
     def _expire_failures(self, state: LoginBucket, now: float) -> None:
         while state.failures and state.failures[0] <= now - self.window:

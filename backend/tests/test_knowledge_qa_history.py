@@ -10,7 +10,14 @@ import knowledge_qa_support as support
 import pytest
 import test_knowledge_qa_contract as qa_contract
 from fastapi import FastAPI
-from knowledge_qa_support import MODEL_URL, ModelTraffic, ask, citation_url, question_url
+from knowledge_qa_support import (
+    MODEL_URL,
+    ModelTraffic,
+    ask,
+    assert_status,
+    citation_url,
+    question_url,
+)
 from test_document_review_contract import (
     AMOUNT_LINE,
     ReviewCase,
@@ -25,7 +32,6 @@ from test_system_contract import (
     JsonObject,
     OpenClient,
     admin_token,
-    assert_status,
     create_workspace,
 )
 
@@ -93,7 +99,7 @@ def test_ac08_rescan_preserves_authorized_history_without_restoring_retrieval(
     assert Decimal(str(total["value"])) == 780000
     assert Decimal(str(payment["value"])) == 156000
     question = "这份合同的总金额和预付款是多少？"
-    model_traffic.answer = "合同总金额为78万元，预付款为15.6万元。"
+    model_traffic.answer = "合同总金额为78万元，预付款为15.6万元。[1][2][3]"
     old = ask(client, auth, case.space_id, question)
     sources = {item["evidence_id"]: item for item in old["citations"]}
     old_total, old_payment = sources[total["id"]], sources[payment["id"]]
@@ -205,7 +211,7 @@ def test_ac08_rescan_preserves_authorized_history_without_restoring_retrieval(
 
     recognize(case, force=True)
     history_is_readable()
-    model_traffic.answer = "合同总金额为18万元，按30%计算预付款为5.4万元。"
+    model_traffic.answer = "合同总金额为18万元，按30%计算预付款为5.4万元。[1][2][3]"
     fresh = ask(client, auth, case.space_id, question)
     assert {current["contract_total"]["id"], current["advance_payment"]["id"]} <= {
         item["evidence_id"] for item in fresh["citations"]

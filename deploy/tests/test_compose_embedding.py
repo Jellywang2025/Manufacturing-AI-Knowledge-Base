@@ -5,6 +5,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from secrets import token_urlsafe
 
 DEPLOY = Path(__file__).resolve().parents[1]
 ENV_FILE = DEPLOY / ".env.example"
@@ -66,6 +67,44 @@ class ComposeEmbeddingTest(unittest.TestCase):
                         self.assertEqual(services["worker"]["image"], "fixture-offline")
                         self.assertNotEqual(services["app"]["image"], "fixture-offline")
         self.assertEqual(template.get("DEFAULT_EMBEDDING_MODEL"), "")
+
+    def test_offline_embedding_port_is_private_and_light_uses_external_models(self) -> None:
+        env = {
+            key: value for key, value in os.environ.items() if not key.startswith(("COMPOSE_", "WORKER_"))
+        }
+        env.update({
+            "WORKER_EMBEDDING_TOKEN": token_urlsafe(32),
+            "EMBEDDING_MODEL_HOST_DIR": str(DEPLOY),
+        })
+        for overlay in ("embedding", "light"):
+            with self.subTest(overlay=overlay):
+                result = subprocess.run(
+                    [
+                        "docker", "compose", "-p", "makb-embedding-config-test",
+                        "--env-file", str(ENV_FILE), "-f", str(DEPLOY / "docker-compose.yml"),
+                        "-f", str(DEPLOY / f"docker-compose.{overlay}.yml"), "config", "--format", "json",
+                    ],
+                    env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 0)
+                services = json.loads(result.stdout)["services"]
+                self.assertEqual(set(services), {"app", "worker", "postgres", "minio"})
+                app, worker = services["app"], services["worker"]
+                self.assertFalse(worker.get("ports"))
+                self.assertIn("--no-proxy-headers", app["command"])
+                self.assertNotIn("WORKER_EMBEDDING_ENABLED", app["environment"])
+                if overlay == "embedding":
+                    self.assertEqual(worker["environment"]["WORKER_EMBEDDING_ENABLED"], "true")
+                    self.assertEqual(
+                        app["environment"]["WORKER_EMBEDDING_URL"], "http://worker:8001/internal/embed"
+                    )
+                    model, = [
+                        volume for volume in worker["volumes"] if volume["target"] == "/opt/embedding/model"
+                    ]
+                    self.assertTrue(model["read_only"])
+                else:
+                    self.assertEqual(worker["environment"]["WORKER_EMBEDDING_ENABLED"], "false")
+                    self.assertEqual(app["environment"]["WORKER_EMBEDDING_URL"], "")
 
 
 if __name__ == "__main__":

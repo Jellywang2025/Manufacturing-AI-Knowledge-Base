@@ -97,18 +97,20 @@ def after_revocation(
     workspace: int,
     *,
     accepted: bool,
+    revoked: set[str] | None = None,
 ) -> tuple[dict[str, int], float]:
     started = monotonic()
     while True:
         outcomes = access(client, protocol, web, mcp, workspace)
         elapsed = monotonic() - started
-        if set(outcomes.values()) <= DENIED or elapsed >= 1 or not accepted:
+        targeted = (outcomes[key] for key in (revoked or set(outcomes)))
+        if set(targeted) <= DENIED or elapsed >= 1 or not accepted:
             return outcomes, elapsed
         sleep(0.025)
 
 
 @pytest.mark.parametrize("action", ["disable", "logout"])
-def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
+def test_ac01_web_logout_and_account_disable_revoke_the_expected_credentials(
     case: enterprise.Case, action: str
 ) -> None:
     enterprise.ready_green(case)
@@ -148,7 +150,8 @@ def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
         else:
             changed = client.post(LOGOUT, headers=second_session)
         old_access, elapsed = after_revocation(
-            client, protocol, web, mcp, case.workspace, accepted=changed.status_code in SUCCESS
+            client, protocol, web, mcp, case.workspace, accepted=changed.status_code in SUCCESS,
+            revoked={"web-2"} if action == "logout" else None,
         )
         assert_status(client.get(ME, headers=colleague.auth), 200)
         assert mcp_status(protocol, colleague_token, case.workspace) == 200
@@ -178,14 +181,16 @@ def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
             }
         )
         expected = {"mutation": SUCCESS, "fresh-login": {200}, "fresh-web": {200}}
-        expected.update({name: DENIED for name in old_access})
-        expected.update({f"still-revoked:{name}": DENIED for name in old_access})
+        for name in old_access:
+            status = DENIED if action == "disable" or name == "web-2" else {200}
+            expected[name] = status
+            expected[f"still-revoked:{name}"] = status
         if action == "disable":
             expected.update({"disabled-login": DENIED, "enable": SUCCESS})
 
         failures = {key: status for key, status in observed.items() if status not in expected[key]}
         assert not failures, f"{action} 的状态与权限契约不符（HTTP 状态）{failures}"
-        assert elapsed <= 1, f"{action} 完成后 {elapsed:.3f} 秒才确认全部旧凭据已拒绝"
+        assert elapsed <= 1, f"{action} 完成后 {elapsed:.3f} 秒才确认目标凭据已拒绝"
 
 
 @pytest.fixture

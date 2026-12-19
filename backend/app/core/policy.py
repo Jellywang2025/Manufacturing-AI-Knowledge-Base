@@ -4,11 +4,11 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import Select, String, and_, cast, literal, or_, select
+from sqlalchemy import Select, String, and_, bindparam, cast, false, literal, or_, select, true
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
-from app.core.security import TOKEN_PREFIX, SessionTokens, hash_mcp_token
+from app.core.security import TOKEN_PREFIX, SessionTokens, WebSession, hash_mcp_token
 from app.infra.db import Database
 from app.modules.system.models import (
     AuditLog,
@@ -20,6 +20,7 @@ from app.modules.system.models import (
     RolePermission,
     User,
     UserRole,
+    WebSessionRevocation,
     Workspace,
     as_utc,
     utc_now,
@@ -43,6 +44,7 @@ class PermissionContext:
     credential_type: Literal["web", "mcp", "fde_mcp"]
     role_names: tuple[str, ...] = ()
     web_auth_version: int | None = field(default=None, repr=False, compare=False)
+    web_session_id: str | None = field(default=None, repr=False, compare=False)
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions
@@ -163,16 +165,92 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
 
 
-def _web_user(db: Session, request: Request, token: str) -> tuple[User, int]:
+def current_web_credential_condition(context: PermissionContext) -> ColumnElement[bool]:
+    if context.credential_type != "web" or context.web_session_id is None:
+        return true()
+    return ~select(WebSessionRevocation.identifier).where(
+        WebSessionRevocation.identifier == context.web_session_id,
+    ).exists()
+
+
+def _ancestor_ids(path: str) -> set[int]:
+    return {int(item) for item in path.split(",") if item != "0"}
+
+
+# 预先组装查询结构。本次会话、租户和角色参数仍在每次鉴权时绑定并现查。
+_WEB_DEPARTMENT = aliased(Department, name="web_credential_department")
+_WEB_SESSION_REVOKED = select(WebSessionRevocation.identifier).where(
+    WebSessionRevocation.identifier == bindparam("web_identifier")
+).exists()
+_WEB_USER_QUERY = (
+    select(User, _WEB_DEPARTMENT.ancestors)
+    .outerjoin(_WEB_DEPARTMENT, and_(
+        _WEB_DEPARTMENT.id == User.dept_id,
+        _WEB_DEPARTMENT.workspace_id == User.workspace_id,
+        _WEB_DEPARTMENT.is_active,
+        _WEB_DEPARTMENT.deleted_at.is_(None),
+    ))
+    .where(
+        User.id == bindparam("web_user_id"),
+        User.auth_version == bindparam("web_auth_version"),
+        User.is_active,
+        User.deleted_at.is_(None),
+        or_(User.dept_id.is_(None), _WEB_DEPARTMENT.id.is_not(None)),
+        ~_WEB_SESSION_REVOKED,
+    )
+    .execution_options(populate_existing=True)
+)
+_ACTIVE_ANCESTORS = select(Department.id).where(
+    Department.workspace_id == bindparam("department_workspace"),
+    Department.id.in_(bindparam("ancestor_ids", expanding=True)),
+    Department.is_active,
+    Department.deleted_at.is_(None),
+)
+_WEB_ACTIVE_ANCESTORS = _ACTIVE_ANCESTORS.where(~_WEB_SESSION_REVOKED)
+_ACTIVE_ROLE_PERMISSIONS = (
+    select(Role.id, Role.name, Role.data_scope, RolePermission.permission_code)
+    .outerjoin(RolePermission, RolePermission.role_id == Role.id)
+    .where(Role.workspace_id == bindparam("role_workspace"), Role.is_active, Role.deleted_at.is_(None))
+    .order_by(Role.id)
+)
+_BOUND_ROLE_PERMISSIONS = _ACTIVE_ROLE_PERMISSIONS.where(Role.id == bindparam("bound_role"))
+_MEMBER_ROLE_PERMISSIONS = _ACTIVE_ROLE_PERMISSIONS.join(UserRole, UserRole.role_id == Role.id).where(
+    UserRole.user_id == bindparam("role_user")
+)
+
+
+def _active_ancestors(
+    db: Session, workspace_id: int, ids: set[int], *, web_identifier: str | None = None,
+) -> set[int]:
+    if not ids:
+        return set()
+    params = {"department_workspace": workspace_id, "ancestor_ids": tuple(ids)}
+    if web_identifier is not None:
+        return set(db.scalars(_WEB_ACTIVE_ANCESTORS, {**params, "web_identifier": web_identifier}))
+    return set(db.scalars(_ACTIVE_ANCESTORS, params))
+
+
+def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSession]:
     session_tokens: SessionTokens = request.app.state.session_tokens
     try:
-        user_id, version = session_tokens.verify(token)
+        session = session_tokens.session(token)
     except ValueError:
         raise _unauthorized() from None
-    user = db.get(User, user_id, populate_existing=True)
-    if user is None or user.auth_version != version or not active_user(db, user):
+    row = db.execute(_WEB_USER_QUERY, {
+        "web_user_id": session.user_id,
+        "web_auth_version": session.version,
+        "web_identifier": session.identifier,
+    }).one_or_none()
+    if row is None:
         raise _unauthorized()
-    return user, version
+    user, path = row
+    if path is not None:
+        ancestors = _ancestor_ids(path)
+        if user.workspace_id is None or _active_ancestors(
+            db, user.workspace_id, ancestors, web_identifier=session.identifier,
+        ) != ancestors:
+            raise _unauthorized()
+    return user, session
 
 
 def get_web_user(
@@ -185,6 +263,48 @@ def get_web_user(
     return _web_user(db, request, credentials.credentials)[0]
 
 
+def _department_scopes(
+    db: Session, workspace_id: int | None, dept_id: int | None,
+    scopes: set[DataScope], custom_role_ids: list[int],
+) -> tuple[frozenset[int], frozenset[int]]:
+    if workspace_id is None or (dept_id is None and not custom_role_ids):
+        return frozenset(), frozenset()
+    child = false() if dept_id is None else or_(
+        Department.ancestors.like(f"%,{dept_id},%"),
+        Department.ancestors.like(f"%,{dept_id}"),
+    )
+    allowed: list[ColumnElement[bool]] = []
+    if dept_id is not None and scopes & {DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD}:
+        allowed.append(Department.id == dept_id)
+    if DataScope.DEPT_AND_CHILD in scopes:
+        allowed.append(child)
+    if custom_role_ids:
+        allowed.append(Department.id.in_(select(RoleDepartment.dept_id).where(
+            RoleDepartment.role_id.in_(custom_role_ids)
+        )))
+    in_scope = or_(false(), *allowed)
+    rows = db.execute(
+        select(Department.id, Department.ancestors, child.label("child"), in_scope.label("in_scope"))
+        .where(
+            Department.workspace_id == workspace_id,
+            Department.is_active,
+            Department.deleted_at.is_(None),
+            or_(child, in_scope),
+        )
+    )
+    candidates = [(id_, _ancestor_ids(path), child, in_scope) for id_, path, child, in_scope in rows]
+    # 祖先必须全部存在且启用，单查「没有已停用的祖先」无法排除缺失记录。
+    active = _active_ancestors(db, workspace_id, {id_ for _, parents, _, _ in candidates for id_ in parents})
+    children, allowed_ids = set(), set()
+    for id_, parents, is_child, is_allowed in candidates:
+        if parents <= active:
+            if is_child:
+                children.add(id_)
+            if is_allowed:
+                allowed_ids.add(id_)
+    return frozenset(children), frozenset(allowed_ids)
+
+
 def _build_context(
     db: Session,
     workspace_id: int | None,
@@ -192,89 +312,48 @@ def _build_context(
     token: McpToken | None,
     *,
     web_auth_version: int | None = None,
+    web_session_id: str | None = None,
 ) -> PermissionContext:
     admin = bool(user and user.is_fde_admin and token is None)
     user_id = user.id if user else None
     dept_id = user.dept_id if user else None
-    child_ids = (
-        frozenset(
-            dept.id
-            for dept in descendants(db, workspace_id, dept_id)
-            if active_department(db, workspace_id, dept.id)
-        )
-        if workspace_id is not None and dept_id is not None
-        else frozenset()
-    )
-
-    roles: Sequence[Role] = ()
-    if not admin:
-        query = (
-            select(Role)
-            .where(Role.workspace_id == workspace_id, Role.is_active, Role.deleted_at.is_(None))
-            .order_by(Role.id)
-        )
-        if token and token.bound_role_id is not None:
-            roles = db.scalars(query.where(Role.id == token.bound_role_id)).all()
-            if not roles:
-                raise _unauthorized()
-        elif user_id is not None:
-            roles = db.scalars(
-                query.join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
-            ).all()
-    role_ids = tuple(role.id for role in roles)
-    permissions = (
-        frozenset(
-            db.scalars(
-                select(RolePermission.permission_code).where(RolePermission.role_id.in_(role_ids))
-            )
-        )
-        if roles
-        else frozenset()
-    )
-    scopes = {DataScope(role.data_scope) for role in roles} or {DataScope.SELF_ONLY}
+    roles: dict[int, tuple[str, DataScope]] = {}
+    permissions: set[str] = set()
+    bound_role = token.bound_role_id if token else None
+    if not admin and (bound_role is not None or user_id is not None):
+        if bound_role is not None:
+            rows = db.execute(_BOUND_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "bound_role": bound_role})
+        else:
+            rows = db.execute(_MEMBER_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "role_user": user_id})
+        for id_, name, scope, permission in rows:
+            roles[id_] = name, DataScope(scope)
+            if permission is not None:
+                permissions.add(permission)
+        if bound_role is not None and not roles:
+            raise _unauthorized()
+    scopes = {scope for _, scope in roles.values()} or {DataScope.SELF_ONLY}
     if admin:
         scopes = {DataScope.ALL}
     effective_scope = next(scope for scope in DataScope if scope in scopes)
 
     # 多角色按授权范围取并集，后续查数须使用 allowed_dept_ids 和 include_self。
-    allowed_dept_ids: set[int] = set()
-    if DataScope.CUSTOM_DEPT in scopes:
-        custom_role_ids = [role.id for role in roles if role.data_scope == DataScope.CUSTOM_DEPT]
-        allowed_dept_ids.update(
-            db.scalars(
-                select(Department.id)
-                .join(RoleDepartment, RoleDepartment.dept_id == Department.id)
-                .where(
-                    Department.workspace_id == workspace_id,
-                    Department.is_active,
-                    Department.deleted_at.is_(None),
-                    RoleDepartment.role_id.in_(custom_role_ids),
-                )
-            )
-        )
-    if dept_id is not None and scopes & {DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD}:
-        allowed_dept_ids.add(dept_id)
-    if DataScope.DEPT_AND_CHILD in scopes:
-        allowed_dept_ids.update(child_ids)
-
-    if workspace_id is not None:
-        allowed_dept_ids = {
-            dept for dept in allowed_dept_ids if active_department(db, workspace_id, dept)
-        }
+    custom_role_ids = [id_ for id_, (_, scope) in roles.items() if scope == DataScope.CUSTOM_DEPT]
+    child_ids, allowed_dept_ids = _department_scopes(db, workspace_id, dept_id, scopes, custom_role_ids)
     return PermissionContext(
         workspace_id,
         user_id,
         admin,
-        role_ids,
+        tuple(roles),
         dept_id,
         child_ids,
         effective_scope,
-        permissions,
-        frozenset(allowed_dept_ids),
+        frozenset(permissions),
+        allowed_dept_ids,
         user_id is not None and DataScope.SELF_ONLY in scopes,
         "mcp" if token else "web",
-        role_names=tuple(role.name for role in roles),
+        role_names=tuple(name for name, _ in roles.values()),
         web_auth_version=web_auth_version,
+        web_session_id=web_session_id,
     )
 
 
@@ -322,16 +401,21 @@ def get_permission_context(
         db.commit()
         return context
 
-    user, version = _web_user(db, request, credential)
+    user, session = _web_user(db, request, credential)
     if user.must_change_password:
         raise HTTPException(403, "请先修改初始密码")
     if user.is_fde_admin:
         if target is not None and db.get(Workspace, target) is None:
             raise HTTPException(404, "工作空间不存在")
-        return _build_context(db, target, user, None, web_auth_version=version)
+        return _build_context(
+            db, target, user, None, web_auth_version=session.version, web_session_id=session.identifier
+        )
     if user.workspace_id is None or (target is not None and target != user.workspace_id):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(db, user.workspace_id, user, None, web_auth_version=version)
+    return _build_context(
+        db, user.workspace_id, user, None,
+        web_auth_version=session.version, web_session_id=session.identifier,
+    )
 
 
 def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
@@ -367,6 +451,10 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
         or user.auth_version != context.web_auth_version
     ):
         raise _unauthorized()
+    if context.credential_type == "web" and user is not None and context.web_session_id is not None:
+        db = Session.object_session(user)
+        if db is not None and db.get(WebSessionRevocation, context.web_session_id) is not None:
+            raise _unauthorized()
 
 
 def require_fresh_web_authority(

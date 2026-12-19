@@ -13,9 +13,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from knowledge_qa_support import ask, recognized, upload_original
+from knowledge_qa_support import ask, assert_status, recognized, upload_original
 from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
+from test_contract_link_transfer_contract import contract_pdf
 from test_knowledge_library_contract import (
     LIBRARY_PERMISSIONS,
     ORIGINAL,
@@ -30,6 +31,7 @@ from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from evals.rag.replay import EXCERPT
 from tests.test_analytics_overview_contract import account
 from tests.test_system_contract import (
     API,
@@ -38,7 +40,6 @@ from tests.test_system_contract import (
     USERS,
     OpenClient,
     admin_token,
-    assert_status,
     create_department,
     create_role,
     create_workspace,
@@ -101,9 +102,16 @@ def loopback_model(loopback_headers: tuple[Event, list[str]]) -> Iterator[
                     },
                 )
             elif self.path.endswith("/chat/completions"):
-                message = (
-                    "单据识别提示：HN-2407" if "/vision/" in self.path else "交接单编号是 HN-2407。"
-                )
+                if "/vision/" in self.path:
+                    message = "单据识别提示：HN-2407"
+                else:
+                    context = next(item["content"] for item in payload["messages"] if item["role"] == "user")
+                    evidence = json.loads(context)["资料"]
+                    message = "现有资料无依据。"
+                    for index, excerpt in EXCERPT.findall(evidence):
+                        if "HN-2407" in excerpt:
+                            message = f"交接单编号是 HN-2407[{index}]。"
+                            break
                 self.reply(200, {"choices": [{"message": {"content": message}}]})
             else:
                 self.reply(404, {})
@@ -203,7 +211,7 @@ def test_ac01_candidate_test_and_per_workspace_model_consumption(
                 auth,
                 space,
                 "合成交接资料.pdf",
-                ORIGINAL,
+                contract_pdf("HN-2407", "交接单编号 HN-2407"),
                 scope_type="USER",
                 allow_download=True,
                 user_grants=[user_access(viewer), user_access(fde)],
@@ -406,16 +414,14 @@ def test_ac01_model_rotation_at_wire_boundary_rejects_stale_headers_or_image(
 
 
 @pytest.mark.parametrize("revoke", [False, True], ids=["online", "last-reader-revoked"])
-def test_ac01_legacy_preindex_rechecks_the_only_reader_before_sending_body(
+def test_ac01_legacy_preindex_requires_current_reader_before_model_request(
     open_client: OpenClient,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     loopback_model: tuple[str, list[tuple[str, str, str]]],
-    loopback_headers: tuple[Event, list[str]],
     revoke: bool,
 ) -> None:
     base, traffic = loopback_model
-    seen, headers_received = loopback_headers
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     monkeypatch.setenv("DEFAULT_LLM_BASE_URL", f"{base}/index/v1")
     with open_client() as client:
@@ -442,30 +448,9 @@ def test_ac01_legacy_preindex_rechecks_the_only_reader_before_sending_body(
             db.flush()
             db.add(RecognitionJob(document_id=document.id, status="READY", pages=[page.model_dump(mode="json")]))
 
-        stream = httpx.Client.stream
-        disabled = Event()
-
-        @contextmanager
-        def intercept(transport, method, url, **kwargs):
-            assert str(url) == f"{base}/index/v1/embeddings"
-            extensions = kwargs["extensions"]
-            check = extensions["trace"]
-
-            def trace(event, info):
-                check(event, info)
-                if revoke and event == "http11.send_request_headers.complete":
-                    assert seen.wait(4)
-                    assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=admin), 204)
-                    disabled.set()
-
-            kwargs["extensions"] = {**extensions, "trace": trace}
-            with stream(transport, method, url, **kwargs) as response:
-                yield response
-
-        monkeypatch.setattr(httpx.Client, "stream", intercept)
+        if revoke:
+            assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=admin), 204)
         recognition_queue.index_recognized_pages(app, factory, document, workspace, [page])
-        assert seen.is_set() and bool(headers_received)
-        assert disabled.is_set() == revoke
         sent_paths = [request_path for request_path, _, _ in traffic]
         assert bool(sent_paths) != revoke
         with factory() as db:

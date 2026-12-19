@@ -1,6 +1,6 @@
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from hashlib import sha256
@@ -8,16 +8,25 @@ from json import dumps, loads
 from math import dist, sqrt
 from typing import Any, NamedTuple
 
-from sqlalchemy import Select, cast, literal, select
+from sqlalchemy import Select, cast, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import (
+    PermissionContext,
+    active_user_condition,
+    current_web_credential_condition,
+)
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
-from app.modules.knowledge.models import Access, Document, Space, SpaceMember
+from app.modules.knowledge.models import Access, Document, Scope, Space, SpaceMember, UserGrant
 from app.modules.knowledge.ocr_release import scan_material_text
-from app.modules.knowledge.permissions import formal_document_condition, readable_document_ids
+from app.modules.knowledge.permissions import (
+    READ,
+    document_access,
+    formal_document_condition,
+    readable_document_ids,
+)
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_extraction import (
     AMOUNT_FIELDS,
@@ -30,8 +39,7 @@ from app.modules.knowledge.review_extraction import (
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.review_types import RecognitionPage, SourceAnchor
-from app.modules.knowledge.service import member_access, read_eligible_user_ids
-from app.modules.system.models import Role, User, Workspace
+from app.modules.system.models import Role, RolePermission, User, UserRole, Workspace
 
 CHUNK_CHARS = 1200
 RESULT_LIMIT = 8
@@ -301,7 +309,9 @@ def formal_source(row: FormalEvidence) -> Source | None:
 
 
 def readable_formal_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
-    return readable_document_ids(context, space_id).where(formal_document_condition())
+    return readable_document_ids(context, space_id).where(
+        formal_document_condition(), current_web_credential_condition(context),
+    )
 
 
 def eligible_documents(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
@@ -318,42 +328,73 @@ def materials(
     eligible = eligible_documents(context, space_id)
     if ids is not None:
         eligible = eligible.where(Document.id.in_(ids))
+    return material_for_documents(db, eligible, formal_evidence_query(context))
+
+
+def load_worker_materials(db: Session, document_id: int) -> Callable[[], list[Material]]:
+    # 调用者已验证真实读者资格。工作进程只载入指定原件当前的正式事实。
+    eligible = select(Document.id).where(Document.id == document_id, formal_document_condition())
+    formal = (
+        select(FormalEvidence)
+        .join(ReviewFact, ReviewFact.current_evidence_id == FormalEvidence.id)
+        .where(ReviewFact.active)
+    )
+    return load_material_rows(db, eligible, formal)
+
+
+def material_for_documents(
+    db: Session, eligible: Select[tuple[int]], formal: Select[tuple[FormalEvidence]],
+) -> list[Material]:
+    return load_material_rows(db, eligible, formal)()
+
+
+def load_material_rows(
+    db: Session, eligible: Select[tuple[int]], formal: Select[tuple[FormalEvidence]],
+) -> Callable[[], list[Material]]:
     documents = db.execute(
         select(Document.id, Document.filename, RecognitionJob.pages)
         .join(RecognitionJob, RecognitionJob.document_id == Document.id)
         .where(Document.id.in_(eligible))
         .order_by(Document.id)
     ).all()
-    exclusions: dict[int, ReviewExclusions] = defaultdict(ReviewExclusions)
-    for row in db.scalars(select(ReviewFact).where(ReviewFact.document_id.in_(eligible))):
-        exclusions[row.document_id].add(row.field, row.data)
-    facts: dict[int, list[Source]] = defaultdict(list)
-    if exclusions:
+    review_rows = db.scalars(select(ReviewFact).where(ReviewFact.document_id.in_(eligible))).all()
+    old_rows: Sequence[FormalEvidence] = ()
+    formal_rows: Sequence[FormalEvidence] = ()
+    if review_rows:
         # 包含旧证据框。更正可移动原文定位，旧框和重复旧表述仍不得回到正文。
-        for row in db.scalars(
+        old_rows = db.scalars(
             select(FormalEvidence).where(FormalEvidence.document_id.in_(eligible))
-        ):
+        ).all()
+        formal_rows = db.scalars(
+            formal.where(FormalEvidence.document_id.in_(eligible)).order_by(FormalEvidence.id)
+        ).all()
+
+    def assemble() -> list[Material]:
+        # 这里只读已载入的行，工作进程可以在释放连接后再校验页面和切块。
+        exclusions: dict[int, ReviewExclusions] = defaultdict(ReviewExclusions)
+        facts: dict[int, list[Source]] = defaultdict(list)
+        for row in review_rows:
             exclusions[row.document_id].add(row.field, row.data)
-        for row in db.scalars(
-            formal_evidence_query(context)
-            .where(FormalEvidence.document_id.in_(eligible))
-            .order_by(FormalEvidence.id)
-        ):
+        for row in old_rows:
+            exclusions[row.document_id].add(row.field, row.data)
+        for row in formal_rows:
             if source := formal_source(row):
                 facts[row.document_id].append(source)
-    result = []
-    for document_id, filename, pages in documents:
-        for group in groups(facts[document_id]):
-            result.append(Material(document_id, filename, group))
-        result.extend(
-            recognized_material(
-                document_id,
-                filename,
-                (RecognitionPage.model_validate(page) for page in pages),
-                exclusions.get(document_id),
+        result = []
+        for document_id, filename, pages in documents:
+            for group in groups(facts[document_id]):
+                result.append(Material(document_id, filename, group))
+            result.extend(
+                recognized_material(
+                    document_id,
+                    filename,
+                    (RecognitionPage.model_validate(page) for page in pages),
+                    exclusions.get(document_id),
+                )
             )
-        )
-    return result
+        return result
+
+    return assemble
 
 
 def groups(sources: list[Source]) -> Iterable[tuple[Source, ...]]:
@@ -397,22 +438,40 @@ def lock_readers(db: Session, workspace_id: int, user_ids: set[int] | Select[tup
     ).all()
 
 
-def eligible_for_index(db: Session, document: Document, workspace_id: int) -> bool:
-    if (
-        db.scalar(
-            select(Document.id).where(Document.id == document.id, formal_document_condition())
+def index_has_readers():
+    company_readers = (
+        select(User.id).select_from(User)
+        .join(SpaceMember, SpaceMember.user_id == User.id)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .join(RolePermission, RolePermission.role_id == Role.id)
+        .where(
+            SpaceMember.space_id == Space.id, User.workspace_id == Space.workspace_id,
+            ~User.is_fde_admin, active_user_condition(),
+            Role.workspace_id == Space.workspace_id, Role.is_active, Role.deleted_at.is_(None),
+            RolePermission.permission_code == READ,
+            document_access(User.id, User.dept_id) == Access.READ,
         )
-        is None
-    ):
-        return False
-    members = (
-        select(SpaceMember.user_id)
-        .join(User, User.id == SpaceMember.user_id)
-        .where(SpaceMember.space_id == document.space_id, ~User.must_change_password)
+        .correlate(Document, Space).exists()
     )
-    readers = read_eligible_user_ids(db, workspace_id, members)
-    access = member_access(db, document.space_id, document_id=document.id, user_ids=readers)
-    return Access.READ in access.values()
+    explicitly_authorized_admin = (
+        select(UserGrant.user_id).join(User, User.id == UserGrant.user_id)
+        .where(
+            UserGrant.document_id == Document.id, UserGrant.access == Access.READ,
+            User.is_fde_admin, active_user_condition(), Document.scope_type != Scope.UNSET,
+        )
+        .correlate(Document).exists()
+    )
+    return or_(company_readers, explicitly_authorized_admin)
+
+
+def eligible_for_index(db: Session, document: Document, workspace_id: int) -> bool:
+    return db.scalar(
+        select(Document.id).join(Space, Space.id == Document.space_id).where(
+            Document.id == document.id, Space.workspace_id == workspace_id,
+            formal_document_condition(), index_has_readers(),
+        )
+    ) is not None
 
 
 def cached_digests(db: Session, items: dict[str, Material], dimensions: int) -> set[str]:
@@ -425,29 +484,21 @@ def cached_digests(db: Session, items: dict[str, Material], dimensions: int) -> 
     )
 
 
-def store_vectors(db: Session, items: Iterable[tuple[str, Material, list[float]]]) -> None:
+def store_vectors(db: Session, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
     postgres = db.get_bind().dialect.name == "postgresql"
-    vector_type = Vector(vector_schema(db.connection())) if postgres else None
     insert = pg_insert(Embedding) if postgres else sqlite_insert(Embedding)
-    rows = []
-    for digest, item, vector in items:
-        serialized = dumps(vector, separators=(",", ":"))
-        rows.append(
-            {
-                "document_id": item.document_id,
-                "digest": digest,
-                "dimensions": len(vector),
-                "vector": cast(literal(serialized), vector_type) if vector_type else serialized,
-            }
+    if postgres:
+        vector_type = Vector(vector_schema(db.connection()))
+        rows = [{**row, "vector": cast(literal(row["vector"]), vector_type)} for row in rows]
+    db.execute(
+        insert.values(rows).on_conflict_do_update(
+            index_elements=[Embedding.document_id, Embedding.digest],
+            set_={"dimensions": insert.excluded.dimensions, "vector": insert.excluded.vector},
+            where=Embedding.dimensions != insert.excluded.dimensions,
         )
-    if rows:
-        db.execute(
-            insert.values(rows).on_conflict_do_update(
-                index_elements=[Embedding.document_id, Embedding.digest],
-                set_={"dimensions": insert.excluded.dimensions, "vector": insert.excluded.vector},
-                where=Embedding.dimensions != insert.excluded.dimensions,
-            )
-        )
+    )
 
 
 def rank(
@@ -465,13 +516,11 @@ def rank(
     )
     if db.get_bind().dialect.name == "postgresql":
         schema = vector_schema(db.connection())
-        # 固定排序的输入集合，避免向量算子从不合格资料计算距离或提前截断。
-        eligible = vectors.cte("authorized_material").prefix_with("MATERIALIZED")
         vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(schema))
-        distance = eligible.c.vector.op(f"OPERATOR({quoted_schema(schema)}.<=>)")(vector)
-        keys = db.scalars(
-            select(eligible.c.digest).order_by(distance, eligible.c.digest).limit(RESULT_LIMIT)
-        )
+        distance = Embedding.vector.op(f"OPERATOR({quoted_schema(schema)}.<=>)")(vector)
+        keys = db.scalars(vectors.with_only_columns(
+            Embedding.digest,
+        ).order_by(distance, Embedding.digest).limit(RESULT_LIMIT))
         return [items[key] for key in keys]
     # SQLite 的本地入口也只使用当前正式可读的向量。
     normalized_query = normalized_vector(query)

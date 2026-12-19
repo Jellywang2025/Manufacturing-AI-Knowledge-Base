@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from knowledge_qa_support import (
     ModelTraffic,
     ask,
+    assert_status,
     citation_url,
     question_url,
     recognized,
@@ -44,7 +45,7 @@ from test_knowledge_library_contract import (
     list_documents,
     user_access,
 )
-from test_system_contract import JsonObject, ObjectId, assert_status, serialized
+from test_system_contract import JsonObject, ObjectId, serialized
 
 qa_library = support.qa_library
 model_traffic = support.model_traffic
@@ -153,7 +154,7 @@ def test_ac03_same_document_following_four_current_scopes_and_original_protectio
     )
     ready = recognized(client, users.parent.auth, doc)
     assert MARKER in serialized(ready)
-    model_traffic.answer = f"交接原件包含识别标记 {MARKER}。"
+    model_traffic.answer = f"交接原件包含识别标记 {MARKER}。[1]"
     for employee in (users.secretary, users.child):
         assert_filename_only(users, employee, doc)
     assert filename not in serialized(list_documents(users, users.colleague))
@@ -325,7 +326,7 @@ def test_ac08_corrected_old_answer_and_citation_follow_current_access(
     assert_source(before["evidence"], 2, AMOUNT_LINE)
 
     question = "这份合同的总金额和预付款是多少？"
-    model_traffic.answer = "合同总金额为78万元，预付款为15.6万元。"
+    model_traffic.answer = "合同总金额为78万元，预付款为15.6万元。[1][2][3]"
     old = ask(client, auth, case.space_id, question)
     assert "78万元" in old["answer"]
     assert re.search(r"780000|78\s*万", model_traffic.prompts[-1])
@@ -350,7 +351,7 @@ def test_ac08_corrected_old_answer_and_citation_follow_current_access(
     assert Decimal(str(by_field["advance_payment"]["new_value"])) == 54000
 
     model_traffic.prompts.clear()
-    model_traffic.answer = "合同总金额为18万元，按30%计算预付款为5.4万元。"
+    model_traffic.answer = "合同总金额为18万元，按30%计算预付款为5.4万元。[1][2][3]"
     new = ask(client, auth, case.space_id, question)
     assert new["id"] != old["id"]
     assert "18万元" in new["answer"] and "5.4万元" in new["answer"]

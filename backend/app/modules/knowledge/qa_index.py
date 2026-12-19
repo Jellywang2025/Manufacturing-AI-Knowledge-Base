@@ -1,0 +1,616 @@
+"""问答索引的新鲜度、异步补索引与授权混合查询。"""
+
+import re
+import unicodedata
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from json import dumps, loads
+from math import fsum
+from threading import Condition
+from time import perf_counter
+from typing import Any, NamedTuple
+
+from sqlalchemy import (
+    ARRAY,
+    Float,
+    Integer,
+    Select,
+    String,
+    and_,
+    any_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    tuple_,
+    union_all,
+)
+from sqlalchemy.engine import Row
+from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
+
+from app.core.policy import PermissionContext
+from app.infra.embed_client import EMBEDDING_DIMENSIONS
+from app.infra.pgvector import Vector, quoted_schema, search_schemas
+from app.infra.worker_queue import Task, enqueue, ticks, utc_now
+from app.modules.knowledge.models import Document, Space
+from app.modules.knowledge.permissions import formal_document_condition
+from app.modules.knowledge.qa_material import (
+    Material,
+    Source,
+    index_has_readers,
+    readable_formal_document_ids,
+    store_vectors,
+)
+from app.modules.knowledge.qa_models import Embedding, IndexedDocument
+from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
+from app.modules.system.models import AuditLog
+
+MIN_SIMILARITY = 0.55
+RESULT_LIMIT = 10
+POOL_LIMIT = 32
+WORD = re.compile(r"[a-z0-9]+(?:[-./][a-z0-9]+)*|[\u3400-\u9fff]+")
+CHINESE = re.compile(r"[\u3400-\u9fff]")
+GENERAL_TERMS = frozenset(
+    [
+        "请问",
+        "请按",
+        "请核",
+        "请确",
+        "请查",
+        "说明",
+        "一下",
+        "多少",
+        "是什",
+        "什么",
+        "何处",
+        "如何",
+        "哪些",
+        "这个",
+        "这份",
+        "这些",
+        "相关",
+        "信息",
+        "可以",
+        "能否",
+        "告诉",
+        "刚才",
+        "提到",
+        "再次",
+        "确认",
+        "复核",
+    ]
+)
+
+
+class Stamp(NamedTuple):
+    recognition_id: int
+    document_version: str
+    fact_revision: int
+
+
+@dataclass(frozen=True)
+class Match:
+    item: Material
+    stamp: Stamp
+
+
+def search_terms(value: str) -> set[str]:
+    terms: set[str] = set()
+    for word in WORD.findall(unicodedata.normalize("NFKC", value).casefold()):
+        if CHINESE.match(word):
+            terms.update(word[index : index + 2] for index in range(len(word) - 1))
+        else:
+            clean = re.sub(r"[^a-z0-9]", "", word)
+            if len(clean) > 1:
+                terms.add(clean[:120])
+    return terms - GENERAL_TERMS
+
+
+# 只复用查询结构，空间和可读资料条件每次现取。
+_CURRENT_FACT_REVISION = (
+    select(func.coalesce(func.sum(ReviewFact.revision), 0))
+    .where(ReviewFact.document_id == Document.id)
+    .correlate(Document)
+    .scalar_subquery()
+)
+_CURRENT_SOURCE_ROWS = (
+    select(
+        Document.id.label("document_id"),
+        func.coalesce(RecognitionJob.worker_task_id, 0).label("recognition_id"),
+        Document.version.label("document_version"),
+        _CURRENT_FACT_REVISION.label("fact_revision"),
+    )
+    .join(RecognitionJob, RecognitionJob.document_id == Document.id)
+    .join(Space, Space.id == Document.space_id)
+    .where(RecognitionJob.status == "READY", formal_document_condition())
+)
+
+
+def current_sources(workspace_id: int) -> Select:
+    # 识别代次覆盖重扫。复核事实修订覆盖更正与撤回。
+    return _CURRENT_SOURCE_ROWS.where(Space.workspace_id == workspace_id)
+
+
+def source_stamps(
+    db: Session,
+    workspace: int,
+    documents: set[int],
+    context: PermissionContext | None = None,
+    space: int | None = None,
+) -> dict[int, Stamp]:
+    if not documents:
+        return {}
+    query = current_sources(workspace).where(Document.id.in_(documents))
+    if context is not None:
+        assert space is not None
+        query = query.where(Document.id.in_(readable_formal_document_ids(context, space)))
+    return {
+        doc: Stamp(recognition_id, version, revision)
+        for doc, recognition_id, version, revision in db.execute(query)
+    }
+
+
+def matches_index(columns, model_revision: str):
+    return (
+        (IndexedDocument.document_id == columns.document_id)
+        & (IndexedDocument.recognition_id == columns.recognition_id)
+        & (IndexedDocument.document_version == columns.document_version)
+        & (IndexedDocument.fact_revision == columns.fact_revision)
+        & (IndexedDocument.model_revision == model_revision)
+    )
+
+
+class InlineIndexChanges:
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._generation = 0
+
+    def current(self) -> int:
+        with self._condition:
+            return self._generation
+
+    def publish(self) -> None:
+        with self._condition:
+            self._generation += 1
+            self._condition.notify_all()
+
+    def wait(self, previous: int, timeout: float) -> int:
+        with self._condition:
+            self._condition.wait_for(lambda: self._generation != previous, timeout=timeout)
+            return self._generation
+
+
+@dataclass(frozen=True)
+class IndexBatch:
+    sources: dict[int, Stamp]
+    existing: int
+    enqueued: int
+    tasks: dict[int, int]
+    more: bool
+    has_eligible: bool
+
+
+def queue_missing(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    *,
+    allowed: Select | None = None,
+    limit: int = 12,
+) -> bool:
+    return bool(
+        schedule_missing(db, workspace, model_revision, allowed=allowed, limit=limit).sources
+    )
+
+
+def schedule_missing(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    *,
+    allowed: Select | None = None,
+    limit: int = 12,
+) -> IndexBatch:
+    current = current_sources(workspace)
+    if allowed is not None:
+        current = current.where(Document.id.in_(allowed))
+    else:
+        current = current.where(index_has_readers())
+    # 正常已索引请求直接核验当前资料和索引代次。确需补索引时才构造任务查询的派生表。
+    eligible = current.with_only_columns(Document.id)
+    indexed = (
+        select(IndexedDocument.document_id)
+        .where(matches_index(current.selected_columns, model_revision))
+        .correlate(Document, RecognitionJob)
+        .exists()
+    )
+    has_eligible, has_missing = db.execute(
+        select(eligible.exists(), eligible.where(~indexed).exists())
+    ).one()
+    if not has_missing:
+        return IndexBatch(
+            sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
+        )
+    source = current.subquery()
+    unindexed = (
+        select(source)
+        .outerjoin(IndexedDocument, matches_index(source.c, model_revision))
+        .where(IndexedDocument.document_id.is_(None))
+    )
+    running = Task.state.in_(("QUEUED", "RUNNING"))
+    task_revision = Task.payload["model_revision"].as_string()
+    # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
+    credential_revision = (
+        select(func.coalesce(func.max(AuditLog.id), 0))
+        .where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action == "model.update",
+            AuditLog.diff["after"]["kind"].as_string().in_(("embedding", "chat")),
+            AuditLog.diff["after"]["credential_changed"].as_boolean().is_(True),
+        )
+        .scalar_subquery()
+    )
+    task_credential = Task.payload["credential_revision"].as_string()
+    same_credential = task_credential == cast(credential_revision, String)
+    same_generation = (
+        (Task.payload["document_version"].as_string() == source.c.document_version)
+        & (Task.payload["fact_revision"].as_string() == cast(source.c.fact_revision, String))
+        & (task_revision == model_revision)
+    )
+    # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
+    running_task = and_(running, or_(task_revision.is_(None), same_generation))
+    failed_task = and_(
+        same_generation,
+        same_credential,
+        Task.state.in_(("FAILED", "DEAD_LETTER")),
+        Task.available_at > ticks(utc_now()) - 300_000,
+    )
+    task = (
+        select(Task.id)
+        .where(
+            Task.workspace_id == workspace,
+            Task.kind == "index_recognition",
+            Task.payload["document_id"].as_integer() == source.c.document_id,
+            func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
+            == source.c.recognition_id,
+            or_(running_task, failed_task),
+        )
+        .correlate(source)
+        .order_by(case((running, 0), else_=1), Task.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    missing = (
+        unindexed.add_columns(task.label("task"))
+        .order_by(source.c.document_id)
+        .limit(limit + 1)
+    )
+    candidates = db.execute(missing).all()
+    sources, tasks = {}, {}
+    existing = enqueued = 0
+    for document_id, recognition_id, version, facts, active in candidates[:limit]:
+        sources[document_id] = Stamp(recognition_id, version, facts)
+        if active is None:
+            lock = select(Document.id).where(Document.id == document_id)
+            if db.scalar(lock.with_for_update(skip_locked=True)) is None:
+                continue
+            active = db.scalar(
+                select(task).select_from(source).where(source.c.document_id == document_id)
+            )
+            if active is None:
+                active = enqueue(
+                    db,
+                    workspace,
+                    "index_recognition",
+                    {
+                        "document_id": document_id,
+                        "recognition_id": recognition_id,
+                        "document_version": version,
+                        "fact_revision": str(facts),
+                        "model_revision": model_revision,
+                        "credential_revision": str(db.scalar(select(credential_revision))),
+                    },
+                )
+                enqueued += 1
+                tasks[document_id] = active
+                continue
+        existing += 1
+        tasks[document_id] = active
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, bool(has_eligible))
+
+
+def index_batch_status(
+    db: Session,
+    revision: str,
+    batch: IndexBatch,
+) -> tuple[bool, bool]:
+    ready = (
+        select(IndexedDocument.document_id).where(
+            IndexedDocument.model_revision == revision,
+            tuple_(
+                IndexedDocument.document_id,
+                IndexedDocument.recognition_id,
+                IndexedDocument.document_version,
+                IndexedDocument.fact_revision,
+            ).in_([(document, *stamp) for document, stamp in batch.sources.items()]),
+        )
+    ).cte()
+    completed = select(func.count()).select_from(ready).scalar_subquery()
+    failed: ColumnElement[bool] = literal(False)
+    if batch.tasks:
+        missing_tasks = [
+            and_(Task.id == task, literal(document).not_in(select(ready.c.document_id)))
+            for document, task in batch.tasks.items()
+        ]
+        failed = select(Task.id).where(
+            Task.state.in_(("DEAD_LETTER", "FAILED")), or_(*missing_tasks)
+        ).exists()
+    ready_count, failed_task = db.execute(select(completed, failed)).one()
+    return ready_count == len(batch.sources), bool(failed_task)
+
+
+def expire_ineligible_indexes(db: Session, workspace: int) -> None:
+    obsolete = (
+        select(Document.id)
+        .join(Space, Space.id == Document.space_id)
+        .join(IndexedDocument, IndexedDocument.document_id == Document.id)
+        .where(Space.workspace_id == workspace, ~formal_document_condition())
+        .order_by(Document.id)
+        .limit(24)
+        .with_for_update(of=Document, skip_locked=True)
+    )
+    keys = db.scalars(obsolete).all()
+    if keys:
+        db.execute(delete(Embedding).where(Embedding.document_id.in_(keys)))
+        db.execute(delete(IndexedDocument).where(IndexedDocument.document_id.in_(keys)))
+
+
+def index_rows(
+    entries: Iterable[tuple[Material, list[float]]],
+    model_revision: str,
+) -> list[dict[str, Any]]:
+    # 分词、摘要及向量序列化无需持有数据库连接。
+    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
+    return [
+        {
+            "document_id": item.document_id,
+            "digest": key,
+            "dimensions": len(vector),
+            "vector": dumps(vector, separators=(",", ":")),
+            "terms": " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
+            "sources": [list(source) for source in item.sources],
+        }
+        for key, (item, vector) in items.items()
+    ]
+
+
+def replace_index(
+    db: Session,
+    document_id: int,
+    stamp: Stamp,
+    model_revision: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    db.execute(delete(Embedding).where(Embedding.document_id == document_id))
+    store_vectors(db, rows)
+    db.merge(
+        IndexedDocument(
+            document_id=document_id,
+            recognition_id=stamp.recognition_id,
+            document_version=stamp.document_version,
+            fact_revision=stamp.fact_revision,
+            model_revision=model_revision,
+        )
+    )
+
+
+def permitted_sources(
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    documents: set[int] | None,
+) -> Select:
+    readable = readable_formal_document_ids(context, space)
+    if documents is not None:
+        readable = readable.where(Document.id.in_(documents))
+    source = (
+        current_sources(context.selected_workspace()).where(Document.id.in_(readable)).subquery()
+    )
+    return select(source).join(IndexedDocument, matches_index(source.c, model_revision))
+
+
+class RetrievalTimeout(Exception):
+    pass
+
+
+def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) -> None:
+    if deadline is None and not hnsw:
+        return
+    if deadline is not None and perf_counter() >= deadline:
+        raise RetrievalTimeout
+    postgres = db.get_bind().dialect.name == "postgresql"
+    connection = db.connection() if postgres else None
+    settings = []
+    if deadline is not None:
+        budget = int((deadline - perf_counter()) * 1000)
+        if budget <= 0:
+            raise RetrievalTimeout
+        settings.append(func.set_config("statement_timeout", str(budget), True))
+    if hnsw:
+        settings.append(func.set_config("hnsw.iterative_scan", "strict_order", True))
+    if connection is not None:
+        connection.execute(select(*settings))
+
+
+def postgres_candidates(
+    db: Session,
+    base: Select,
+    allowed_ids,
+    terms: set[str],
+    query: Sequence[float] | None,
+    deadline: float | None,
+) -> tuple[dict[tuple[int, str], float], dict[tuple[int, str], Row]]:
+    if query is None and not terms:
+        return {}, {}
+    vector_namespace, trgm_namespace = search_schemas(db.connection())
+    columns = (Embedding.document_id, Embedding.digest)
+    branches: list[Select] = []
+    use_hnsw = query is not None and len(query) == EMBEDDING_DIMENSIONS
+    if query is not None:
+        dim = len(query)
+        if use_hnsw:
+            expression = cast(Embedding.vector, Vector(vector_namespace, EMBEDDING_DIMENSIONS))
+            # HNSW 排序直接读取部分表达式索引，按授权和代次先过滤，再计入 LIMIT。
+            dense = select(*columns).where(
+                Embedding.document_id == any_(cast(allowed_ids, ARRAY(Integer))),
+                Embedding.terms.is_not(None),
+                Embedding.dimensions == literal_column("512"),
+            )
+        else:
+            expression = Embedding.vector
+            dense = base.where(Embedding.dimensions == dim)
+        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(vector_namespace))
+        distance = expression.op(
+            f"OPERATOR({quoted_schema(vector_namespace)}.<=>)", return_type=None
+        )(vector)
+        branches.append(
+            dense.with_only_columns(
+                *columns,
+                literal(True).label("dense"),
+                distance.label("metric"),
+                literal(None, type_=Embedding.terms.type).label("doc_terms"),
+            )
+            .order_by(distance)
+            .limit(POOL_LIMIT)
+        )
+
+    if terms:
+        lexemes = func.to_tsvector(literal_column("'simple'"), Embedding.terms)
+        expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
+        phrase = " ".join(sorted(terms))
+        similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
+        branches.append(
+            base.with_only_columns(
+                *columns,
+                literal(False).label("dense"),
+                cast(similarity, Float).label("metric"),
+                Embedding.terms.label("doc_terms"),
+            )
+            .where(
+                or_(
+                    lexemes.bool_op("@@")(expression),
+                    Embedding.terms.bool_op(f"OPERATOR({quoted_schema(trgm_namespace)}.%)")(phrase),
+                )
+            )
+            .order_by(
+                func.ts_rank_cd(lexemes, expression).desc(),
+                similarity.desc(),
+                Embedding.document_id,
+                Embedding.digest,
+            )
+            .limit(POOL_LIMIT)
+        )
+
+    candidates = (union_all(*branches) if len(branches) > 1 else branches[0]).subquery()
+    # 两路各自限制候选数。只在同一条授权查询中读取这些候选的引文数据。
+    statement = base.join(
+        candidates,
+        and_(Embedding.document_id == candidates.c.document_id, Embedding.digest == candidates.c.digest),
+    ).add_columns(candidates.c.dense, candidates.c.metric, candidates.c.doc_terms)
+    cap_statement(db, deadline, hnsw=use_hnsw)
+    scores: dict[tuple[int, str], float] = {}
+    excerpts: dict[tuple[int, str], Row] = {}
+    for row in db.execute(statement):
+        if row.dense:
+            weight = 1 - float(row.metric)
+            if weight < MIN_SIMILARITY:
+                continue
+        else:
+            weight = max(lexical_weight(terms, row.doc_terms), row.metric if row.metric >= 0.4 else 0.0)
+        if weight:
+            key = row.document_id, row.digest
+            scores[key] = scores.get(key, 0.0) + weight
+            excerpts[key] = row
+    return scores, excerpts
+
+
+def lexical_weight(query: set[str], lexemes: str) -> float:
+    common = query.intersection(lexemes.split())
+    numbers = {term for term in common if any(char.isdigit() for char in term)}
+    if numbers:
+        return 1.2
+    if len(common) >= min(2, len(query)) and common:
+        return 0.5 + len(common) / len(query)
+    return 0.0
+
+
+def rank(
+    db: Session,
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    question: str,
+    query: Sequence[float] | None,
+    *,
+    documents: set[int] | None = None,
+    deadline: float | None = None,
+) -> list[Match]:
+    source_query = permitted_sources(context, space, model_revision, documents)
+    source = (
+        source_query.cte("qa_current_sources")
+        if db.get_bind().dialect.name == "postgresql"
+        else source_query.subquery()
+    )
+    base = (
+        select(
+            Embedding.document_id,
+            Embedding.digest,
+            Embedding.sources,
+            Document.filename,
+            source.c.recognition_id,
+            source.c.document_version,
+            source.c.fact_revision,
+        )
+        .select_from(Embedding)
+        .join(source, source.c.document_id == Embedding.document_id)
+        .join(Document, Document.id == Embedding.document_id)
+        .where(Embedding.terms.is_not(None))
+    )
+    terms = search_terms(question)
+    if db.get_bind().dialect.name == "postgresql":
+        allowed_ids = select(func.array_agg(source.c.document_id)).scalar_subquery()
+        scores, excerpts = postgres_candidates(db, base, allowed_ids, terms, query, deadline)
+    else:
+        sqlite_rows = db.execute(base.add_columns(Embedding.terms, Embedding.dimensions, Embedding.vector))
+        scores = {}
+        excerpts = {}
+        for row in sqlite_rows:
+            if deadline is not None and perf_counter() >= deadline:
+                raise RetrievalTimeout
+            score = lexical_weight(terms, row.terms)
+            if query is not None and row.dimensions == len(query):
+                similarity = fsum(
+                    left * right for left, right in zip(query, loads(row.vector), strict=True)
+                )
+                if similarity >= MIN_SIMILARITY:
+                    score += similarity
+            if score:
+                key = row.document_id, row.digest
+                scores[key] = score
+                excerpts[key] = row
+    matches = []
+    for key in sorted(scores, key=lambda item: (-scores[item], item))[:RESULT_LIMIT]:
+        row = excerpts[key]
+        sources = tuple(
+            Source(page, tuple(box), text, evidence) for page, box, text, evidence in row.sources
+        )
+        matches.append(Match(
+            Material(row.document_id, row.filename, sources),
+            Stamp(row.recognition_id, row.document_version, row.fact_revision),
+        ))
+    return matches

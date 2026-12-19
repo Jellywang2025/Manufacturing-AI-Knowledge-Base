@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher, mask_secret
 from app.core.policy import active_department, active_user, descendants
-from app.core.security import hash_password, issue_mcp_token, verify_password
+from app.core.security import WebSession, hash_password, issue_mcp_token, verify_password
 from app.infra.model_gateway import (
     ModelConfig,
     ModelGateway,
@@ -30,6 +30,7 @@ from app.modules.system.models import (
     SystemConfig,
     User,
     UserRole,
+    WebSessionRevocation,
     Workspace,
     as_utc,
     utc_now,
@@ -166,17 +167,18 @@ def lock_session_owner(db: Session, user: User) -> User:
     return current
 
 
-def logout(db: Session, user: User, workspace_id: int | None) -> None:
-    current = lock_session_owner(db, user)
-    current.auth_version += 1
-    audit(
-        db,
-        current.id,
-        workspace_id if current.is_fde_admin else current.workspace_id,
-        "auth.logout",
-        before={"auth_version": current.auth_version - 1},
-        after={"auth_version": current.auth_version},
-    )
+def logout(db: Session, user: User, workspace_id: int | None, session: WebSession) -> None:
+    lock_organization(db, user.workspace_id)
+    current = db.get(User, user.id, with_for_update=True, populate_existing=True)
+    if current is None or current.auth_version != session.version or not active_user(db, current):
+        raise HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
+    db.execute(delete(WebSessionRevocation).where(WebSessionRevocation.expires_at <= utc_now()))
+    if db.get(WebSessionRevocation, session.identifier) is None:
+        db.add(WebSessionRevocation(identifier=session.identifier, expires_at=session.expires_at))
+        audit(
+            db, current.id, workspace_id if current.is_fde_admin else current.workspace_id,
+            "auth.logout",
+        )
     db.commit()
 
 
@@ -568,13 +570,20 @@ def effective_model(
             gateway.visual_default,
             "environment",
         )
-    chat, chat_source = stored_model(db, workspace_id, cipher, "chat") or (
+    if kind == "chat":
+        return stored_model(db, workspace_id, cipher, kind) or (gateway.default, "environment")
+    chat_key, embedding_key = MODEL_CONFIG_KEYS["chat"], MODEL_CONFIG_KEYS["embedding"]
+    slots = dict(db.execute(
+        select(SystemConfig.key, SystemConfig.encrypted_value).where(
+            SystemConfig.workspace_id == workspace_id,
+            SystemConfig.key.in_((chat_key, embedding_key)),
+        )
+    ).tuples().all())
+    chat, chat_source = _decode_model(slots.get(chat_key), cipher) or (
         gateway.default,
         "environment",
     )
-    if kind == "chat":
-        return chat, chat_source
-    embedding = stored_model(db, workspace_id, cipher, "embedding")
+    embedding = _decode_model(slots.get(embedding_key), cipher)
     if kind == "embedding":
         return embedding or (
             chat.model_copy(update={"model_name": gateway.embedding_model(chat)}),
@@ -588,11 +597,18 @@ def effective_model(
 def stored_model(
     db: Session, workspace_id: int, cipher: CredentialCipher, kind: ModelKind
 ) -> tuple[ModelConfig, str] | None:
-    stored = db.get(SystemConfig, (workspace_id, MODEL_CONFIG_KEYS[kind]), populate_existing=True)
-    if stored is None:
+    encrypted = db.scalar(select(SystemConfig.encrypted_value).where(
+        SystemConfig.workspace_id == workspace_id,
+        SystemConfig.key == MODEL_CONFIG_KEYS[kind],
+    ))
+    return _decode_model(encrypted, cipher)
+
+
+def _decode_model(encrypted: str | None, cipher: CredentialCipher) -> tuple[ModelConfig, str] | None:
+    if encrypted is None:
         return None
     try:
-        return ModelConfig.model_validate_json(cipher.decrypt(stored.encrypted_value)), "workspace"
+        return ModelConfig.model_validate_json(cipher.decrypt(encrypted)), "workspace"
     except ValueError:
         raise HTTPException(500, "无法读取模型配置，请联系管理员") from None
 

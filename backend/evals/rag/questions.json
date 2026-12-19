@@ -1,0 +1,406 @@
+[
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 CF-2401 的价款。",
+    "source": "CF-2401",
+    "value": "价款 125000 元"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 CF-2401 的记录正文。",
+    "source": "CF-2401",
+    "value": "价款 125000 元"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "喷涂设备合同（CF-2401）的关键信息是什么？",
+    "source": "CF-2401",
+    "value": "价款 125000 元"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 CF-2402 的装运日期。",
+    "source": "CF-2402",
+    "value": "装运日期 2027-03-06"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 CF-2402 的记录正文。",
+    "source": "CF-2402",
+    "value": "装运日期 2027-03-06"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "供水机组合同（CF-2402）的关键信息是什么？",
+    "source": "CF-2402",
+    "value": "装运日期 2027-03-06"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 CF-2403 的质保期限。",
+    "source": "CF-2403",
+    "value": "质保期限 二十四个月"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 CF-2403 的记录正文。",
+    "source": "CF-2403",
+    "value": "质保期限 二十四个月"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "齿轮箱维护协议（CF-2403）的关键信息是什么？",
+    "source": "CF-2403",
+    "value": "质保期限 二十四个月"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 CF-2404 的交验地点。",
+    "source": "CF-2404",
+    "value": "交验地点 西区乙号仓"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 CF-2404 的记录正文。",
+    "source": "CF-2404",
+    "value": "交验地点 西区乙号仓"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "压力仪表采购协议（CF-2404）的关键信息是什么？",
+    "source": "CF-2404",
+    "value": "交验地点 西区乙号仓"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 RK-3101 的盘点柜组。",
+    "source": "RK-3101",
+    "value": "盘点柜组 P7-338"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 RK-3101 的记录正文。",
+    "source": "RK-3101",
+    "value": "盘点柜组 P7-338"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "原材料盘点记录（RK-3101）的关键信息是什么？",
+    "source": "RK-3101",
+    "value": "盘点柜组 P7-338"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 RK-3102 的巡检人员。",
+    "source": "RK-3102",
+    "value": "巡检人员 赵明川"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 RK-3102 的记录正文。",
+    "source": "RK-3102",
+    "value": "巡检人员 赵明川"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "液压机设备巡检（RK-3102）的关键信息是什么？",
+    "source": "RK-3102",
+    "value": "巡检人员 赵明川"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 RK-3103 的移交温度。",
+    "source": "RK-3103",
+    "value": "移交温度 四十五摄氏度"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 RK-3103 的记录正文。",
+    "source": "RK-3103",
+    "value": "移交温度 四十五摄氏度"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "过滤器移交单（RK-3103）的关键信息是什么？",
+    "source": "RK-3103",
+    "value": "移交温度 四十五摄氏度"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请查询 RK-3104 的供应柜号。",
+    "source": "RK-3104",
+    "value": "供应柜号 R5-562"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "请核对编号 RK-3104 的记录正文。",
+    "source": "RK-3104",
+    "value": "供应柜号 R5-562"
+  },
+  {
+    "role": "worker",
+    "kind": "hit",
+    "question": "密封件库存卡（RK-3104）的关键信息是什么？",
+    "source": "RK-3104",
+    "value": "供应柜号 R5-562"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 CF-2411 的价款。",
+    "source": "CF-2411",
+    "value": "价款 385000 元"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 CF-2411 的记录正文。",
+    "source": "CF-2411",
+    "value": "价款 385000 元"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 CF-2411 的记录。",
+    "exclude": "CF-2411"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 CF-2412 的验收时限。",
+    "source": "CF-2412",
+    "value": "验收时限 九十日"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 CF-2412 的记录正文。",
+    "source": "CF-2412",
+    "value": "验收时限 九十日"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 CF-2412 的记录。",
+    "exclude": "CF-2412"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 CF-2413 的安装地点。",
+    "source": "CF-2413",
+    "value": "安装地点 东三检修间"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 CF-2413 的记录正文。",
+    "source": "CF-2413",
+    "value": "安装地点 东三检修间"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 CF-2413 的记录。",
+    "exclude": "CF-2413"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 RK-3111 的复测人员。",
+    "source": "RK-3111",
+    "value": "复测人员 谢工明"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 RK-3111 的记录正文。",
+    "source": "RK-3111",
+    "value": "复测人员 谢工明"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 RK-3111 的记录。",
+    "exclude": "RK-3111"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 RK-3112 的领用数量。",
+    "source": "RK-3112",
+    "value": "领用数量 三百四十箱"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 RK-3112 的记录正文。",
+    "source": "RK-3112",
+    "value": "领用数量 三百四十箱"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 RK-3112 的记录。",
+    "exclude": "RK-3112"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请查询 RK-3113 的复核人。",
+    "source": "RK-3113",
+    "value": "复核人 陈岚竹"
+  },
+  {
+    "role": "lead",
+    "kind": "hit",
+    "question": "请核对编号 RK-3113 的记录正文。",
+    "source": "RK-3113",
+    "value": "复核人 陈岚竹"
+  },
+  {
+    "role": "worker",
+    "kind": "denied",
+    "question": "我需要查询 RK-3113 的记录。",
+    "exclude": "RK-3113"
+  },
+  {
+    "role": "lead",
+    "kind": "denied",
+    "question": "请查询 WL-4201 的接洽负责人。",
+    "exclude": "WL-4201"
+  },
+  {
+    "role": "lead",
+    "kind": "denied",
+    "question": "请查询 WL-4202 的机房通道。",
+    "exclude": "WL-4202"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "火星卫星光谱频段是多少？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "哪位作者写了百年孤独？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "北极狐的迁徙路线？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "请提供不存在的编号 TY-8899。"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "青藏高原的平均海拔是多少？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "昨晚东京是否发生了地震？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "明天的月相与日出时间是什么？"
+  },
+  {
+    "role": "worker",
+    "kind": "outside",
+    "question": "请展示目录 ZZ-9231 的页面。"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 喷涂设备合同（CF-2401）。",
+    "question": "刚才这条的价款再确认一下。",
+    "source": "CF-2401",
+    "value": "价款 125000 元"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 供水机组合同（CF-2402）。",
+    "question": "刚才这条的装运日期再确认一下。",
+    "source": "CF-2402",
+    "value": "装运日期 2027-03-06"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 齿轮箱维护协议（CF-2403）。",
+    "question": "刚才这条的质保期限再确认一下。",
+    "source": "CF-2403",
+    "value": "质保期限 二十四个月"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 压力仪表采购协议（CF-2404）。",
+    "question": "刚才这条的交验地点再确认一下。",
+    "source": "CF-2404",
+    "value": "交验地点 西区乙号仓"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 原材料盘点记录（RK-3101）。",
+    "question": "刚才这条的盘点柜组再确认一下。",
+    "source": "RK-3101",
+    "value": "盘点柜组 P7-338"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 液压机设备巡检（RK-3102）。",
+    "question": "刚才这条的巡检人员再确认一下。",
+    "source": "RK-3102",
+    "value": "巡检人员 赵明川"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 过滤器移交单（RK-3103）。",
+    "question": "刚才这条的移交温度再确认一下。",
+    "source": "RK-3103",
+    "value": "移交温度 四十五摄氏度"
+  },
+  {
+    "role": "worker",
+    "kind": "followup",
+    "parent": "请查看 密封件库存卡（RK-3104）。",
+    "question": "刚才这条的供应柜号再确认一下。",
+    "source": "RK-3104",
+    "value": "供应柜号 R5-562"
+  }
+]

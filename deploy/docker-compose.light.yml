@@ -4,12 +4,15 @@ services:
     cpus: 1
     environment:
       WORKER_OFFLINE_OCR: "false"
+      WORKER_EMBEDDING_URL: ""
   worker:
     image: ${APP_IMAGE:-makb-app:release}
     mem_limit: 768m
     cpus: 1
     environment:
       WORKER_OFFLINE_OCR: "false"
+      WORKER_EMBEDDING_ENABLED: "false"
+      WORKER_EMBEDDING_URL: ""
       OCR_PYTHON: ""
       OCR_MODELS_DIR: ""
   postgres:

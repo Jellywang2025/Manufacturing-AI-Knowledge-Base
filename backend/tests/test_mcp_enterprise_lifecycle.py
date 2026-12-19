@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -400,28 +400,28 @@ def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
 ) -> None:
     contract.ready_green(case)
     _, token = issue(case, "ALL")
-    stream = httpx.Client.stream
-    unpublished = Event()
+    handle = httpx.AsyncHTTPTransport.handle_async_request
+    unpublished, headers_checked = Event(), Event()
 
-    @contextmanager
-    def intercept(transport, method, url, **kwargs):
-        if str(url).endswith("/chat/completions"):
-            extensions = kwargs["extensions"]
-            check = extensions["trace"]
+    async def intercept(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            check = request.extensions["trace"]
 
-            def trace(event, info):
+            async def trace(event, info):
                 if event == "connection.connect_tcp.complete" and not unpublished.is_set():
-                    assert_status(case.client.put(
+                    revoked = case.client.put(
                         PUBLICATION, headers=case.admin, json={"published": False},
-                    ), 204)
+                    )
+                    assert revoked.status_code == 204
                     unpublished.set()
-                check(event, info)
+                if event == "http11.send_request_headers.started":
+                    headers_checked.set()
+                await check(event, info)
 
-            kwargs["extensions"] = {**extensions, "trace": trace}
-        with stream(transport, method, url, **kwargs) as response:
-            yield response
+            request.extensions["trace"] = trace
+        return await handle(transport, request)
 
-    monkeypatch.setattr(httpx.Client, "stream", intercept)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercept)
 
     async def verify(origin: str) -> None:
         async with mcp_session("http-sse", origin, token) as session:
@@ -431,7 +431,7 @@ def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
 
     with serve_http() as origin:
         asyncio.run(verify(origin))
-    assert unpublished.is_set()
+    assert unpublished.is_set() and headers_checked.is_set()
     assert not received_model_headers.is_set() and not waiting_model[0].is_set()
 
 
@@ -445,39 +445,40 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
     _, token = issue(case, "ALL")
     got_body, respond, _ = waiting_model
     respond.set()
-    stream = httpx.Client.stream
+    handle = httpx.AsyncHTTPTransport.handle_async_request
     lock_mapping = playbook_service.lock_mapping
-    inside_wire_guard, split_guard = Event(), Event()
+    inside_wire_guard, split_guard, headers_authorized = Event(), Event(), Event()
 
     def observe_mapping_lock(db: Session, workspace: int, *, write: bool = False) -> None:
         if inside_wire_guard.is_set():
             # 旧独立配置事务开始前提交取消发布，检验已释放的首个事务是否留空窗。
-            assert_status(case.client.put(
+            revoked = case.client.put(
                 PUBLICATION, headers=case.admin, json={"published": False},
-            ), 204)
+            )
+            assert revoked.status_code == 204
             split_guard.set()
         lock_mapping(db, workspace, write=write)
 
-    @contextmanager
-    def intercept(transport, method, url, **kwargs):
-        if str(url).endswith("/chat/completions"):
-            extensions = kwargs["extensions"]
-            check = extensions["trace"]
+    async def intercept(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            check = request.extensions["trace"]
 
-            def trace(event, info):
-                if event == "http11.send_request_headers.started":
-                    inside_wire_guard.set()
+            async def trace(event, info):
+                if event != "http11.send_request_headers.started":
+                    await check(event, info)
+                    return
+                inside_wire_guard.set()
                 try:
-                    check(event, info)
+                    await check(event, info)
+                    headers_authorized.set()
                 finally:
                     inside_wire_guard.clear()
 
-            kwargs["extensions"] = {**extensions, "trace": trace}
-        with stream(transport, method, url, **kwargs) as response:
-            yield response
+            request.extensions["trace"] = trace
+        return await handle(transport, request)
 
     monkeypatch.setattr(playbook_service, "lock_mapping", observe_mapping_lock)
-    monkeypatch.setattr(httpx.Client, "stream", intercept)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercept)
 
     async def verify(origin: str) -> None:
         async with mcp_session("http-sse", origin, token) as session:
@@ -489,6 +490,7 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
 
     with serve_http() as origin:
         asyncio.run(verify(origin))
+    assert headers_authorized.is_set()
     assert received_model_headers.is_set() and got_body.is_set()
 
 
