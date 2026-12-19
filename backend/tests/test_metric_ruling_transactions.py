@@ -16,6 +16,7 @@ from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, Rulin
 from app.modules.ontology.ruling_service import CONFIRM, CREATE
 from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User, Workspace
 from tests.raw_warehouse_support import backend_pid, isolated_raw_database, wait_for_blocked_session
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates
 from tests.test_knowledge_upload_atomicity import short_upload_session
 from tests.test_metric_ruling_contract import (
     BEFORE_SWITCH,
@@ -29,6 +30,7 @@ from tests.test_metric_ruling_contract import (
     RulingCase,
     confirm,
     create_card,
+    prepared_ruling_case,
     provision_ruling_case,
     read,
     snapshot,
@@ -43,8 +45,16 @@ def case(
     open_client: OpenClient,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[RulingCase]:
     postgres_url = os.environ.get("MAKB_RULING_TEST_POSTGRES_URL")
+    if request.param == "configured" and not postgres_url:
+        with prepared_ruling_case(
+            request, open_client, isolated_env, sqlite_case_restore, sqlite_case_templates,
+        ) as prepared:
+            yield prepared
+        return
     if request.param == "sqlite-memory":
         monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
     isolated = (

@@ -1,6 +1,7 @@
 """工单 #12 的公开 HTTP 契约，覆盖 AC-02 和 AC-09 的计算方法日志。"""
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -9,10 +10,12 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_ingestion_raw_contract import Auth
 from tests.test_ontology_mapping_contract import MAPPINGS, activate, land_sheet, landed_mapping
 from tests.test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     ROLES,
     JsonObject,
@@ -66,7 +69,78 @@ class RulingCase:
     batch: JsonObject
 
 
-def land_delivery_batch(client: TestClient, auth: Auth) -> tuple[JsonObject, JsonObject]:
+@dataclass(frozen=True)
+class RulingIdentity:
+    username: str
+    id: ObjectId
+    workspace: ObjectId
+    permissions: frozenset[str]
+
+    def login(self, client: TestClient) -> Auth:
+        access_token = login(client, self.username, EMPLOYEE_PASSWORD)["access_token"]
+        session = headers(access_token, self.workspace)
+        profile = client.get(f"{API}/auth/me", headers=session)
+        assert_status(profile, 200)
+        assert profile.json()["user_id"] == self.id
+        assert profile.json()["workspace_id"] == self.workspace
+        assert profile.json()["data_scope"] == "ALL"
+        assert set(profile.json()["permissions"]) == self.permissions
+        return session
+
+
+@dataclass(frozen=True)
+class RulingSeed:
+    clerk: RulingIdentity
+    owner: RulingIdentity
+    ungranted: RulingIdentity
+    outsider: RulingIdentity
+    role_id: ObjectId
+    sales: ObjectId
+    warehouse: ObjectId
+    mapping_id: ObjectId
+    batch_id: ObjectId
+
+
+@dataclass(frozen=True)
+class RulingSetup:
+    client: TestClient
+    seed: RulingSeed
+    admin: Auth | None = None
+
+    def open(self, environment: dict[str, str]) -> RulingCase:
+        seed = self.seed
+        workspace = seed.owner.workspace
+        admin = self.admin
+        if admin is None:
+            session = login(self.client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+            admin = headers(session["access_token"], workspace)
+        clerk, owner, ungranted, outsider = (
+            actor.login(self.client) for actor in (seed.clerk, seed.owner, seed.ungranted, seed.outsider)
+        )
+        response = self.client.get(f"{API}/ingestion/batches/{seed.batch_id}", headers=admin)
+        assert_status(response, 200)
+        batch = response.json()
+        assert (batch["status"], batch["row_count"], batch["sheet_name"]) == (
+            "completed", 3, DISPATCH_SHEET,
+        )
+        card_input = {
+            "name": CARD_NAME,
+            "metric_code": "delivered_quantity",
+            "owner_user_id": seed.owner.id,
+            "mapping_version_id": seed.mapping_id,
+            "batch_id": batch["batch_id"],
+            "positions": [
+                {"department_id": seed.sales, "method": SHIP},
+                {"department_id": seed.warehouse, "method": SIGN},
+            ],
+        }
+        return RulingCase(
+            self.client, admin, clerk, owner, ungranted, outsider, workspace, seed.role_id,
+            card_input, batch,
+        )
+
+
+def land_delivery_batch(client: TestClient, auth: Auth) -> tuple[ObjectId, ObjectId]:
     draft = landed_mapping(client, auth, merged=False)
     order_batch = land_sheet(
         client,
@@ -127,37 +201,22 @@ def land_delivery_batch(client: TestClient, auth: Auth) -> tuple[JsonObject, Jso
         }
     )
     mapping = activate(client, auth, draft)
-    response = client.get(f"{API}/ingestion/batches/{dispatch_batch}", headers=auth)
-    assert_status(response, 200)
-    batch = response.json()
-    assert (batch["status"], batch["row_count"], batch["sheet_name"]) == (
-        "completed",
-        3,
-        DISPATCH_SHEET,
-    )
-    return mapping, batch
+    return mapping["id"], dispatch_batch
 
 
-def employee_session(
+def provision_actor(
     client: TestClient,
     auth: Auth,
     workspace_id: ObjectId,
     username: str,
     department_id: ObjectId,
     role: JsonObject,
-) -> tuple[ObjectId, Auth]:
+) -> RulingIdentity:
     user = create_employee(client, auth, employee_payload(username, department_id, role["id"]))
-    session = headers(login(client, username, EMPLOYEE_PASSWORD)["access_token"], workspace_id)
-    profile = client.get(f"{API}/auth/me", headers=session)
-    assert_status(profile, 200)
-    assert profile.json()["user_id"] == user["id"]
-    assert profile.json()["workspace_id"] == workspace_id
-    assert profile.json()["data_scope"] == "ALL"
-    assert set(profile.json()["permissions"]) == set(role["permissions"])
-    return user["id"], session
+    return RulingIdentity(username, user["id"], workspace_id, frozenset(role["permissions"]))
 
 
-def provision_ruling_case(client: TestClient, isolated_env: dict[str, str]) -> RulingCase:
+def provision_ruling_setup(client: TestClient, isolated_env: dict[str, str]) -> RulingSetup:
     token = admin_token(client, isolated_env)
     workspace = create_workspace(client, token, "ruling-factory", "交付口径工厂")["id"]
     other_workspace = create_workspace(client, token, "other-factory", "另一家工厂")["id"]
@@ -182,10 +241,10 @@ def provision_ruling_case(client: TestClient, isolated_env: dict[str, str]) -> R
             "name": "无裁决权限",
         },
     )
-    _, clerk = employee_session(client, admin, workspace, "销售经办陈敏", sales, role)
-    owner_id, owner = employee_session(client, admin, workspace, OWNER, warehouse, role)
-    _, ungranted = employee_session(client, admin, workspace, "同厂无权人员", sales, ungranted_role)
-    _, outsider = employee_session(
+    clerk = provision_actor(client, admin, workspace, "销售经办陈敏", sales, role)
+    owner = provision_actor(client, admin, workspace, OWNER, warehouse, role)
+    ungranted = provision_actor(client, admin, workspace, "同厂无权人员", sales, ungranted_role)
+    outsider = provision_actor(
         client,
         other_admin,
         other_workspace,
@@ -193,34 +252,53 @@ def provision_ruling_case(client: TestClient, isolated_env: dict[str, str]) -> R
         other_warehouse,
         other_role,
     )
-    mapping, batch = land_delivery_batch(client, admin)
-    card_input = {
-        "name": CARD_NAME,
-        "metric_code": "delivered_quantity",
-        "owner_user_id": owner_id,
-        "mapping_version_id": mapping["id"],
-        "batch_id": batch["batch_id"],
-        "positions": [
-            {"department_id": sales, "method": SHIP},
-            {"department_id": warehouse, "method": SIGN},
-        ],
-    }
-    return RulingCase(
-        client,
-        admin,
-        clerk,
-        owner,
-        ungranted,
-        outsider,
-        workspace,
-        role["id"],
-        card_input,
-        batch,
+    mapping_id, batch_id = land_delivery_batch(client, admin)
+    seed = RulingSeed(
+        clerk, owner, ungranted, outsider, role["id"], sales, warehouse, mapping_id, batch_id,
     )
+    return RulingSetup(client, seed, admin)
+
+
+def provision_ruling_case(client: TestClient, isolated_env: dict[str, str]) -> RulingCase:
+    return provision_ruling_setup(client, isolated_env).open(isolated_env)
+
+
+def ruling_seed(setup: RulingSetup) -> RulingSeed:
+    return setup.seed
+
+
+@contextmanager
+def prepared_ruling_case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[RulingCase]:
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "ruling",
+        lambda client: provision_ruling_setup(client, isolated_env), ruling_seed, RulingSetup,
+    ) as prepared:
+        # 模板只保存业务数据和身份编号。员工登录及权限断言发生在每次恢复之后。
+        yield prepared.open(isolated_env)
 
 
 @pytest.fixture
-def ruling_case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[RulingCase]:
+def ruling_case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[RulingCase]:
+    with prepared_ruling_case(
+        request, open_client, isolated_env, sqlite_case_restore, sqlite_case_templates,
+    ) as prepared:
+        yield prepared
+
+
+@pytest.fixture
+def fresh_ruling_case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[RulingCase]:
     with open_client() as client:
         yield provision_ruling_case(client, isolated_env)
 
@@ -259,8 +337,10 @@ def snapshot(case: RulingCase, card: str, date: str, *, method: str | None = Non
     return response.json()
 
 
-def test_batch_and_active_mapping_are_ready_in_the_public_baseline(ruling_case: RulingCase) -> None:
-    case = ruling_case
+def test_batch_and_active_mapping_are_ready_in_the_public_baseline(
+    fresh_ruling_case: RulingCase,
+) -> None:
+    case = fresh_ruling_case
     sources = read(case.client, case.admin, f"{MAPPINGS}/sources").json()
     source = next(item for item in sources if item["table_name"] == case.batch["target_table"])
     assert set(source["columns"]) >= set(DISPATCH_FIELDS.values())
@@ -313,11 +393,16 @@ def test_ac02_only_designated_owner_can_confirm_even_with_shared_role(
 
 
 def test_ac02_effective_date_history_and_explicit_recalculation_survive_restart(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> None:
-    with open_client() as client:
-        case = provision_ruling_case(client, isolated_env)
+    with prepared_ruling_case(
+        request, open_client, isolated_env, sqlite_case_restore, sqlite_case_templates,
+    ) as case:
+        client = case.client
         card = create_card(case)
         original = confirm(case, card, SHIP, FIRST_DAY)
         published = snapshot(case, card, BEFORE_SWITCH)

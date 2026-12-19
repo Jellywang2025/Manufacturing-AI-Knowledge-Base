@@ -61,6 +61,7 @@ EXPECTED_PATHS = {"direct", "framework", "make_to_order", "merged"}
 type Cell = str | int | None
 type Rows = list[tuple[Cell, ...]]
 type Factories = tuple[TestClient, Auth, Auth]
+type LandedSources = tuple[tuple[str, tuple[str, ...], ObjectId], ...]
 
 
 def factory_ids(fixture: Factories) -> tuple[int, int]:
@@ -134,13 +135,13 @@ def land_sheet(
     return batch["batch_id"]
 
 
-def landed_mapping(
+def land_mapping_sources(
     client: TestClient,
     auth: Auth,
     *,
     merged: bool,
     allocated_second: int = 30,
-) -> JsonObject:
+) -> LandedSources:
     contract = "framework" if merged else "direct"
     production = "merged" if merged else "make_to_order"
     sales: Rows = [("0007", "HT-01", "CRM-01", "C-01", "P-01", 60, 600, "2026-05-12")]
@@ -204,6 +205,15 @@ def landed_mapping(
             [("AL-01", "WO-01", "0007", 60), ("AL-02", "WO-01", "0012", allocated_second)],
         )
 
+    sources = []
+    for table, (headings, rows) in sheets.items():
+        columns = headings.split()
+        batch = land_sheet(client, auth, table, columns, rows)
+        sources.append((table, tuple(columns), batch))
+    return tuple(sources)
+
+
+def mapping_draft(sources: LandedSources, *, merged: bool) -> JsonObject:
     field_names = {
         "手工合同号": "contract_no",
         "销售单号": "sales_order_no",
@@ -213,9 +223,7 @@ def landed_mapping(
         "分配件数": "allocated_quantity",
     }
     bindings: list[JsonObject] = []
-    for table, (headings, rows) in sheets.items():
-        columns = headings.split()
-        batch = land_sheet(client, auth, table, columns, rows)
+    for table, columns, batch in sources:
         binding: JsonObject = {
             "object": "sales_orders" if table == "sales_order_lines" else table,
             "source": {"table_name": f"raw_{table}"},
@@ -253,7 +261,19 @@ def landed_mapping(
         )
     else:
         joins.append(join("work_orders", "销售单号", "sales_orders", "sales_order_no"))
-    return {"enabled_paths": [contract, production], "bindings": bindings, "joins": joins}
+    paths = ["framework", "merged"] if merged else ["direct", "make_to_order"]
+    return {"enabled_paths": paths, "bindings": bindings, "joins": joins}
+
+
+def landed_mapping(
+    client: TestClient,
+    auth: Auth,
+    *,
+    merged: bool,
+    allocated_second: int = 30,
+) -> JsonObject:
+    sources = land_mapping_sources(client, auth, merged=merged, allocated_second=allocated_second)
+    return mapping_draft(sources, merged=merged)
 
 
 def validate(client: TestClient, auth: Auth, mapping: JsonObject) -> JsonObject:
