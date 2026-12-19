@@ -66,11 +66,12 @@ LOCATION_TERM = (
     r"中心|通道|月[台臺]|[车車][间間]|工作[间間]|[厂廠]区)"
 )
 # 街道和建筑名可包含币名，库位数字也可与币名相同。
-CURRENCY_AS_VALUE = rf"{CURRENCY_MARKER}(?![ \t]*(?:大[道街厦廈]|街道|路|街|巷|[广廣][场場]|[园園][区區]|{LOCATION_TERM}))"
+CURRENCY_VENUE = r"(?:大[道街厦廈]|街道|路|街|巷|广场|廣場|[园園厂廠]区|[车車][间間]|工作[间間]|[仓倉][库庫]|[柜櫃][台臺])"
+CURRENCY_AS_VALUE = rf"{CURRENCY_MARKER}(?![ \t]*{CURRENCY_VENUE})"
+MONEY_RECORD = r"(?:[实實已应應需待拟擬][付收入]|支付|付款|收款|[到入退出进進记記][账帳賬帐]|入[款金]|[货貨][币幣][收付])"
 MONEY_RELATION = (
     r"(?:[<>≤≥≦≧=≈±]|最[高低]|更[高低多少]|[低高少多大小][于於]|超[过過]|不[超足]|"
-    r"[约約]|至少|至多|[达達]到|[实實已应應需待拟擬][付收入]|支付|付款|收款|折合|[换換]算|"
-    r"[到入退出进進记記][账帳賬帐]|入[款金]|[货貨][币幣][收付]|"
+    rf"[约約]|至少|至多|[达達]到|{MONEY_RECORD}|折合|[换換]算|"
     rf"(?:[结結]算|[报報][价價])(?!\s*{LOCATION_TERM}))"
 )
 MONEY_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
@@ -124,6 +125,7 @@ CRITICAL_TEXT = re.compile(
     rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
     rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
     r"(?:[签簽][订訂署]|付款|[验驗]收|交付|[交供到][货貨])(?:日期|[时時][间間]|期限)|"
+    rf"{MONEY_RECORD}\s*{MONEY_QUANTITY}\s*{CURRENCY_MARKER}|"
     rf"{MONEY_QUANTITY}\s*(?:[元圆圓]|{CURRENCY_AS_VALUE})|"
     rf"{CURRENCY_AS_VALUE}\s*{MONEY_QUANTITY}{CURRENCY_NUMBER_END}|"
     rf"{SPOKEN_NUMBER}{CURRENCY_CONTEXT}{CURRENCY_AS_VALUE}|"
@@ -195,6 +197,14 @@ OTHER_AGREEMENT_AMOUNT = re.compile(
 )
 
 
+HAN_SPACING = re.compile(r"(?<=[\u3400-\u9fff])[^\S\r\n]+(?=[\u3400-\u9fff])")
+
+
+def canonical_scan_text(value: str) -> str:
+    """只规范判断用字串，保留识别结果中的扫描间距和原框。"""
+    return HAN_SPACING.sub("", normalize("NFKC", value)).strip()
+
+
 def is_critical_clause(text: str) -> bool:
     # 只有完整、独立的费用或前合同金额能越过扫描关键值门槛。夹带文字保留原框待核。
     previous = OTHER_AGREEMENT_AMOUNT.fullmatch(text)
@@ -208,7 +218,7 @@ def scan_material_text(text: str) -> str:
     clauses = CLAUSE_SEPARATOR.split(text)
     retained = []
     for index in range(0, len(clauses), 2):
-        clause = normalize("NFKC", clauses[index]).strip()
+        clause = canonical_scan_text(clauses[index])
         if clause and not is_critical_clause(clause):
             retained.append("".join(clauses[index:index + 2]))
     return "".join(retained).strip()

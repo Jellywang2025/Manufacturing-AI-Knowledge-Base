@@ -15,6 +15,7 @@ from app.modules.knowledge.ocr_release import (
     DESCRIPTION_CONFIDENCE,
     DESCRIPTION_LABELS,
     adjoining_code,
+    canonical_scan_text,
     ends_with_contract_number_label,
     number_anchor_text,
 )
@@ -422,7 +423,7 @@ NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁
 NUMBER_IN_PROGRESS = (
     r"(?:目前|已(?:[经經])?|尚|仍|[暂暫]){0,2}"
     rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{NUMBER_WAITING}"
-    r"(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?)?|"
+    r"(?:[\u3400-\u9fff]{0,8}(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?))?|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
@@ -469,7 +470,7 @@ def scan_text_fact(line: CandidateLine, *, hold_critical: bool = False) -> Fact 
             line.sources, reason=reason,
         )
     if field := DESCRIPTION_LABELS.get(label):
-        valid = 1 <= len(value) <= 160 and not CRITICAL_TEXT.search(value)
+        valid = 1 <= len(value) <= 160 and not CRITICAL_TEXT.search(canonical_scan_text(value))
         return fact(
             field, label, value if valid else None, line.sources,
             reason=None if valid else "描述含关键值或缺少清晰文字，需对照原件核准",

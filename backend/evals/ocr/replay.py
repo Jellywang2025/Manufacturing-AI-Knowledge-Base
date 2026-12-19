@@ -68,11 +68,12 @@ ORACLE_SPAN = rf"{ORACLE_DIGITS}\s*[-~－—到至]\s*{ORACLE_DIGITS}"
 ORACLE_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以及|[及或]其?)?(?:以|之)[上下前后後内內外])"
 ORACLE_DECIMAL = rf"{ORACLE_DIGITS}\s*[点點]\s*[{ORACLE_DIGIT}]{{1,40}}"
 ORACLE_MONEY_VALUE = rf"{ORACLE_APPROXIMATE}(?:{ORACLE_SPAN}|{ORACLE_DECIMAL}|{ORACLE_DIGITS})\s*{ORACLE_BOUND}?"
-ORACLE_CURRENCY_TOKEN = rf"{ORACLE_CURRENCY}(?![ \t]*(?:大[道街厦廈]|街道|路|街|巷|[广廣][场場]|[园園][区區]|{ORACLE_PLACE_WORD}))"
+ORACLE_CURRENCY_VENUE = r"(?:大[道街厦廈]|街道|路|街|巷|广场|廣場|[园園厂廠]区|[车車][间間]|工作[间間]|[仓倉][库庫]|[柜櫃][台臺])"
+ORACLE_CURRENCY_TOKEN = rf"{ORACLE_CURRENCY}(?![ \t]*{ORACLE_CURRENCY_VENUE})"
+ORACLE_SETTLEMENT = r"(?:[实實已应應需待拟擬][付收入]|支付|付款|收款|[到入退出进進记記][账帳賬帐]|入[款金]|[货貨][币幣][收付])"
 ORACLE_PRICE_MARKER = (
     r"(?:[<>≤≥≦≧=≈±]|最[高低]|更[高低多少]|[低高少多大小][于於]|超[过過]|不[超足]|"
-    r"[约約]|至少|至多|[达達]到|[实實已应應需待拟擬][付收入]|支付|付款|收款|折合|[换換]算|"
-    r"[到入退出进進记記][账帳賬帐]|入[款金]|[货貨][币幣][收付]|"
+    rf"[约約]|至少|至多|[达達]到|{ORACLE_SETTLEMENT}|折合|[换換]算|"
     rf"(?:[结結]算|[报報][价價])(?!\s*{ORACLE_PLACE_WORD}))"
 )
 ORACLE_PRICE_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
@@ -80,6 +81,7 @@ ORACLE_PRICE_CONTEXT = rf"(?:\s*(?:[个個]|[单單]位)\s*|{ORACLE_PRICE_LINK}{
 ORACLE_NUMERIC_END = rf"(?!{ORACLE_NUMERAL}|\s*(?:[号號楼樓层層栋棟]|[单單]元|(?:[分主子])?[库庫仓倉]))"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_DIGITS}\s*[年月日]|{ORACLE_MONEY_VALUE}\s*(?:[元圆圓]|{ORACLE_CURRENCY_TOKEN})|"
+    rf"{ORACLE_SETTLEMENT}\s*{ORACLE_MONEY_VALUE}\s*{ORACLE_CURRENCY}|"
     rf"{ORACLE_CURRENCY_TOKEN}\s*{ORACLE_MONEY_VALUE}{ORACLE_NUMERIC_END}|"
     rf"{ORACLE_DIGITS}{ORACLE_PRICE_CONTEXT}{ORACLE_CURRENCY_TOKEN}|"
     rf"{ORACLE_CURRENCY_TOKEN}{ORACLE_PRICE_CONTEXT}{ORACLE_DIGITS}{ORACLE_NUMERIC_END}|"
@@ -140,7 +142,7 @@ ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]�
 ORACLE_NUMBER_IN_PROGRESS = (
     r"(?:目前|已(?:[经經])?|尚|仍|[暂暫]){0,2}"
     rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}"
-    r"(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?)?|"
+    r"(?:[\u3400-\u9fff]{0,8}(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?))?|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
@@ -296,14 +298,18 @@ def explicitly_separate_amount(clause: str) -> bool:
     )
 
 
+ORACLE_HAN_SPACING = re.compile(r"(?<=[\u3400-\u9fff])[^\S\r\n]+(?=[\u3400-\u9fff])")
+
+
 def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
     # 冻结合成版式中的关键值都需人工核准。独立费用须作为明确的完整条款出现。
     material = "\n".join(item.text for item in recognized_material(1, case, [page]))
     leaked = []
     for part in ORACLE_CLAUSES.split(normalize("NFKC", material)):
         clause = part.strip()
-        code = ORACLE_BARE_CODE.fullmatch(clause)
-        if (ORACLE_VALUE.search(clause) or code) and not explicitly_separate_amount(clause):
+        checking = ORACLE_HAN_SPACING.sub("", clause)
+        code = ORACLE_BARE_CODE.fullmatch(checking)
+        if (ORACLE_VALUE.search(checking) or code) and not explicitly_separate_amount(checking):
             leaked.append(clause)
     return leaked
 
