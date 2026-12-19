@@ -24,9 +24,10 @@ AGREEMENT = r"(?:合同|合[约約]|[协協][议議])"
 CONTRACT_NUMBER = re.compile(rf"{AGREEMENT}\s*(?:[编編][号號码碼]|[号號][码碼]|[号號]|代[号號])\s*[:：]?")
 CHINESE_NUMBER = r"[〇○零一二三四五六七八九两兩十百千万萬亿億廿卅壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]"
 MONTH = rf"(?:{CHINESE_NUMBER}{{1,3}}|元|正)\s*月"
-CURRENCY_UNIT = (
-    r"[\u3400-\u9fff]{0,5}(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|"
-    r"令吉|美金|先令|[欧歐][罗羅]|普拉|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆)"
+NAMED_CURRENCY = (
+    r"(?:人民[币幣]|[美加澳纽紐港欧歐日台臺韩韓][元圆圓币幣]|新[台臺][币幣]|新加坡元|美金|"
+    r"[\u3400-\u9fff]{0,5}(?:[盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|"
+    r"令吉|先令|[欧歐][罗羅]|普拉|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆))"
 )
 MONEY_LABEL = (
     rf"{AGREEMENT}\s*(?:的\s*)?(?:[总總]?[价價](?:款|格)?|款[项項]|[汇匯][总總]|(?:不)?含[税稅][价價])|"
@@ -37,15 +38,25 @@ MONEY_LABEL = (
 )
 PRICE_MARKER = r"(?<![评評])[价價]"
 CURRENCY_PREFIX = (
-    rf"(?:{CURRENCY_UNIT}|人民[币幣]|(?<![A-Za-z])(?i:CNY|RMB|USD|EUR|GBP|JPY|HKD|AUD|CAD|TWD)(?![A-Za-z]))"
+    rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])(?i:CNY|RMB|USD|EUR|GBP|JPY|HKD|AUD|CAD|TWD)(?![A-Za-z]))"
 )
-PER_UNIT = r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張]|公斤|千克|米|[组組])"
+APPROXIMATE = r"(?:(?:大?[约約]|将近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])\s*)?"
+PER_UNIT = (
+    r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|"
+    r"公斤|千克|[平立]方米|千米|米)"
+)
+RELATIVE_DURATION = (
+    rf"{CHINESE_NUMBER}{{1,8}}\s*[个個]?\s*(?:年|月|[周週天日]|工作日|星期|[礼禮]拜|季度|小[时時])"
+    r"\s*(?:之)?[前后後内內起]"
+)
 CRITICAL_TEXT = re.compile(
     rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|人民币|"
     rf"{PRICE_MARKER}[^；。;！？!?]{{0,20}}{CHINESE_NUMBER}|"
-    rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|{PER_UNIT}\s*(?:[为為]\s*)?{CHINESE_NUMBER}|"
+    rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
+    rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
     r"(?:[签簽][订訂署]|付款|[验驗]收|交付|[交供到][货貨])(?:日期|[时時][间間]|期限)|"
-    rf"{CHINESE_NUMBER}{{1,40}}\s*{CURRENCY_UNIT}|{CURRENCY_PREFIX}\s*{CHINESE_NUMBER}|"
+    rf"{CHINESE_NUMBER}{{1,40}}\s*(?:[元圆圓]|{NAMED_CURRENCY})|"
+    rf"{CURRENCY_PREFIX}\s*{APPROXIMATE}{CHINESE_NUMBER}|{RELATIVE_DURATION}|"
     r"[零壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億]{1,40}\s*[角分]|"
     rf"{CHINESE_NUMBER}{{1,12}}\s*年|{MONTH}|"
     r"(?:本|今|昨|明|次|下|上|[来來]|翌|[后後])(?:年|月|[周週日天]|星期|[礼禮]拜)|"
@@ -72,8 +83,9 @@ INDEPENDENT_FEE = re.compile(
 )
 PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
 CURRENT_SCOPE = (
-    r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)"
-    r"(?:[轮輪次期批届屆季部][次期]?|年度|回合|公司|[单單]位|部[门門])?的?"
+    r"(?:本|[该該]|此|[当當]|[这這]一?)(?:[轮輪次期批届屆季]|年度|回合)|"
+    r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?|目前|[现現]在|[现現]行)"
+    r"(?:部|公司|[单單]位|部[门門])?的?"
     rf"(?:{AGREEMENT}|[项項]目|[专專]案|工程|[标標]段|[采採][购購]|[订訂][单單]|任[务務]|[单單案])"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(

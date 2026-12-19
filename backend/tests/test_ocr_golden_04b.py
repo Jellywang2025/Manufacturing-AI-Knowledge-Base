@@ -141,6 +141,7 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：待填写。", "合同号码：待确认", "合同号码：待补录",
         "合同号码：待確認。", "合同号码：待補錄。", "合同号码：待确认／。",
         "合同号码：待-批准。", "合同号码：不適用。", "合同号码：等候編號。",
+        "合同号码：尚無編號。", "合同号码：審批中。", "合同号码：核准待定。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -196,10 +197,15 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "前份採購與本輪專案合同总金额为人民币780000元",
     "前份采购连同当轮的项目合同总金额为人民币780000元",
     "前份采购连同本部项目合同总金额为人民币780000元",
+    "前份采购与目前项目合同总金额为人民币780000元",
+    "前份采购与本期的配套项目合同总金额为人民币780000元",
+    "前份采购与本輪配套專案合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
     "每臺新臺幣兩萬",
     "每臺美元兩萬",
     "每臺usd兩萬",
+    "每臺美元約兩萬",
+    "兩週後交貨",
     "設備總金額為兩萬",
     "設備每臺應付三百亞美尼亞德拉姆",
     "下週五交貨",
@@ -244,10 +250,15 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "前份採購與本輪專案合同总金额为人民币780000元",
     "前份采购连同当轮的项目合同总金额为人民币780000元",
     "前份采购连同本部项目合同总金额为人民币780000元",
+    "前份采购与目前项目合同总金额为人民币780000元",
+    "前份采购与本期的配套项目合同总金额为人民币780000元",
+    "前份采购与本輪配套專案合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
     "每臺新臺幣兩萬",
     "每臺美元兩萬",
     "每臺usd兩萬",
+    "每臺美元約兩萬",
+    "兩週後交貨",
     "設備總金額為兩萬",
     "設備每臺應付三百亞美尼亞德拉姆",
     "下週五交貨",
@@ -281,6 +292,8 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     "交付地点：买方仓库（设备每台三百博茨瓦纳普拉）",
     "交付地点：买方仓库（每臺新臺幣兩萬）",
     "交付地点：买方仓库（每臺美元兩萬）",
+    "交付地点：买方仓库（每臺美元約兩萬）",
+    "交付地点：买方仓库（兩週後交貨）",
     "交付地点：买方仓库（設備總金額為兩萬）",
     "交付地点：买方仓库（設備每臺應付三百亞美尼亞德拉姆）",
     "交付地点：买方仓库（下週五交貨）",
@@ -303,6 +316,7 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("待填写", None), ("待确认", None), ("待补录", None), ("尚未分配", None),
     ("待確認", None), ("待補錄", None), ("待确认／", None),
     ("待-批准", None), ("不適用", None), ("等候編號", None), ("待覆核", None), ("暫待生成", None),
+    ("尚無編號", None), ("審批中", None), ("核准待定", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(
@@ -325,6 +339,22 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
         assert result.status == "CONFIRMED" and result.value == approved
         assert result.evidence[0].text == source.text
         assert result.evidence[0].bbox == source.bbox
+
+
+@pytest.mark.parametrize("description", ["仓储单元一体化设计", "一體化倉儲單元"])
+def test_ac02_unit_description_is_not_a_currency_amount(description: str) -> None:
+    box = (0.1, 0.1, 0.9, 0.2)
+    text = f"产品描述：{description}"
+    page = RecognitionPage.model_validate({
+        "page_no": 1, "source": "LOCAL_CPU",
+        "lines": [{"page_no": 1, "bbox": box, "text": text, "confidence": 0.999}],
+    })
+    [fact] = extract([page])
+    assert fact.field == "product_description"
+    assert fact.status == "READY" and fact.value == description
+    [material] = recognized_material(1, "合成合同", [page])
+    assert material.text == text
+    assert material.sources[0].bbox == box
 
 
 def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
