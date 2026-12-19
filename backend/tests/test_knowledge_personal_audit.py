@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from test_knowledge_department_audit import permission_logs
 from test_knowledge_library_contract import (
     Library,
+    LibraryUsers,
     assert_filename_only,
     assert_readable,
     assert_unavailable,
@@ -35,12 +36,13 @@ from app.modules.system import service as system_service
 from tests.raw_warehouse_support import backend_pid
 
 library = contract.library
+users = contract.library_permission_case
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac09_personal_changes_are_audited_while_department_keeps_read_access(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     departments = [dept_access(users, include_children=True)]
     document_id = upload(users, "COMBINED", department_grants=departments)
     acl_url = document_url(document_id, "acl")
@@ -89,10 +91,10 @@ def test_ac09_personal_changes_are_audited_while_department_keeps_read_access(
     assert (effective["old_personal_access"], effective["new_personal_access"]) == (None, None)
 
 
+@pytest.mark.case_account_logins("parent", "outside_space")
 def test_ac09_batch_personal_changes_include_same_company_users_outside_space(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "USER", user_grants=[user_access(users.parent)])
     acl_url = document_url(document_id, "acl")
     old = users.client.get(acl_url, headers=users.admin).json()
@@ -137,8 +139,10 @@ def test_ac09_batch_personal_changes_include_same_company_users_outside_space(
     assert all(row["subject_user_id"] == users.outside_space.id for row in outsider)
 
 
-def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("parent")
+def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(
+    users: LibraryUsers,
+) -> None:
     document_id = upload(users, "USER", user_grants=[user_access(users.parent)])
     acl_url = document_url(document_id, "acl")
     old = users.client.get(acl_url, headers=users.admin).json()
@@ -161,8 +165,10 @@ def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(librar
     assert permission_logs(users, document_id) == []
 
 
-def test_ac09_without_read_operation_only_personal_configuration_changes(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("no_operation")
+def test_ac09_without_read_operation_only_personal_configuration_changes(
+    users: LibraryUsers,
+) -> None:
     document_id = upload(users, "USER", user_grants=[user_access(users.no_operation)])
     assert_unavailable(users, users.no_operation, document_id)
 
@@ -275,4 +281,4 @@ def test_ac09_concurrent_role_change_is_not_attributed_to_file_save(
     assert (identity["user_id"], identity["workspace_id"]) == (
         users.parent.id, users.workspace_id,
     )
-    assert_unavailable(users, replace(users.parent, auth=reopened), document_id)
+    assert_unavailable(users, replace(users.parent, _auth=reopened), document_id)

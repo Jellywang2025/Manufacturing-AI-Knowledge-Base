@@ -23,6 +23,7 @@ def permission_logs(users: LibraryUsers, document_id: ObjectId) -> list[JsonObje
     return response.json()
 
 
+@pytest.mark.case_account_logins()
 @pytest.mark.parametrize(
     "before,after,previous,current",
     [
@@ -84,6 +85,7 @@ def test_ac09_records_department_grant_without_space_members(
     assert permission_logs(users, document_id) == [entry]
 
 
+@pytest.mark.case_account_logins("parent", "child", "no_operation")
 def test_ac09_batch_department_changes_and_legacy_entries_follow_current_rights(
     users: LibraryUsers,
 ) -> None:

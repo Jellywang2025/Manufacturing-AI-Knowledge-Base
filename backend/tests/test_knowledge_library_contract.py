@@ -5,14 +5,16 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import import_module
+from pathlib import Path
 from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Integer, Select, column, select, values
+from test_analytics_overview_contract import case_account_logins
 from test_system_contract import (
     API,
     CHANGED_PASSWORD,
@@ -33,6 +35,7 @@ from test_system_contract import (
     serialized,
 )
 
+from app.core.config import Settings
 from app.core.policy import PermissionContext
 from app.modules.system.models import DataScope
 from tests.raw_warehouse_support import isolated_raw_database
@@ -41,6 +44,7 @@ from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, p
 SPACES = f"{API}/knowledge/spaces"
 DOCUMENTS = f"{API}/knowledge/documents"
 LIBRARY_PERMISSIONS = ["knowledge:read", "knowledge:upload", "knowledge:download"]
+LIBRARY_ACCOUNTS = ("parent", "child", "secretary", "colleague", "outside_space", "no_operation")
 FILENAME = "设备验收交接.pdf"
 VERSION = "设备交付-第3版"
 
@@ -77,7 +81,12 @@ ORIGINAL = original_pdf()
 class Member:
     id: ObjectId
     username: str
-    auth: dict[str, str]
+    _auth: dict[str, str] | None = field(repr=False)
+
+    @property
+    def auth(self) -> dict[str, str]:
+        assert self._auth is not None, f"用例准备阶段未登录 {self.username}"
+        return self._auth
 
 
 @contextmanager
@@ -113,10 +122,15 @@ def member(
     name: str,
     department_id: ObjectId,
     role_id: ObjectId,
+    *,
+    sign_in: bool = True,
 ) -> Member:
     employee = create_employee(client, admin, employee_payload(name, department_id, role_id))
-    session = login(client, name, EMPLOYEE_PASSWORD)
-    return Member(employee["id"], name, headers(session["access_token"], workspace_id))
+    auth = (
+        headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], workspace_id)
+        if sign_in else None
+    )
+    return Member(employee["id"], name, auth)
 
 
 def create_space(
@@ -148,7 +162,7 @@ class LibraryUsers:
 type Library = tuple[TestClient, str, ObjectId]
 
 
-def library_users(library: Library) -> LibraryUsers:
+def library_users(library: Library, logins: frozenset[str] | None = None) -> LibraryUsers:
     client, token, workspace_id = library
     admin = headers(token, workspace_id)
     admin_id = library_admin_id(client, admin)
@@ -159,16 +173,19 @@ def library_users(library: Library) -> LibraryUsers:
         client, admin, role_payload("SELF_ONLY", permissions=LIBRARY_PERMISSIONS)
     )
     no_operation_role = create_role(client, admin, role_payload("ALL"))
-    parent = member(client, workspace_id, admin, "acl_parent", department["id"], reader_role["id"])
-    team = member(client, workspace_id, admin, "acl_child", child["id"], reader_role["id"])
-    secretary = member(client, workspace_id, admin, "acl_secretary", other["id"], reader_role["id"])
-    colleague = member(client, workspace_id, admin, "acl_colleague", other["id"], reader_role["id"])
-    outside = member(
-        client, workspace_id, admin, "acl_outside", department["id"], reader_role["id"]
-    )
-    no_operation = member(
-        client, workspace_id, admin, "acl_no_operation", department["id"], no_operation_role["id"]
-    )
+    def prepare(account: str, department_id: ObjectId, role_id: ObjectId) -> Member:
+        name = "acl_outside" if account == "outside_space" else f"acl_{account}"
+        return member(
+            client, workspace_id, admin, name, department_id, role_id,
+            sign_in=logins is None or account in logins,
+        )
+
+    parent = prepare("parent", department["id"], reader_role["id"])
+    team = prepare("child", child["id"], reader_role["id"])
+    secretary = prepare("secretary", other["id"], reader_role["id"])
+    colleague = prepare("colleague", other["id"], reader_role["id"])
+    outside = prepare("outside_space", department["id"], reader_role["id"])
+    no_operation = prepare("no_operation", department["id"], no_operation_role["id"])
     space = create_space(
         client, admin, "生产设备交付", [parent, team, secretary, colleague, no_operation]
     )
@@ -213,17 +230,20 @@ class LibrarySeed:
             tuple((member.id, member.username) for member in members),
         )
 
-    def open(self, client: TestClient, environment: dict[str, str]) -> LibraryUsers:
+    def open(
+        self, client: TestClient, environment: dict[str, str], logins: frozenset[str],
+    ) -> LibraryUsers:
         token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
         admin = headers(token["access_token"], self.workspace)
         admin_id = library_admin_id(client, admin)
 
-        def restore_member(identity: ObjectId, name: str) -> Member:
-            session = login(client, name, EMPLOYEE_PASSWORD)
-            return Member(identity, name, headers(session["access_token"], self.workspace))
-
         parent, child, secretary, colleague, outside, no_operation = (
-            restore_member(identity, name) for identity, name in self.identities
+            Member(
+                identity, name,
+                headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], self.workspace)
+                if account in logins else None,
+            )
+            for account, (identity, name) in zip(LIBRARY_ACCOUNTS, self.identities, strict=True)
         )
         return LibraryUsers(
             client, admin, admin_id, self.workspace, self.space, self.department,
@@ -234,19 +254,41 @@ class LibrarySeed:
 @pytest.fixture(name="users")
 def library_permission_case(
     request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch, sqlite_case_restore: SqliteCaseRestore,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sqlite_case_restore: SqliteCaseRestore,
     sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[LibraryUsers]:
     def provision(client: TestClient) -> LibraryUsers:
         token, workspace = provision_library(client, isolated_env)
-        return library_users((client, token, workspace))
+        return library_users((client, token, workspace), logins)
 
-    with library_database(monkeypatch), prepared_sqlite_case(
-        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
-        "library_permissions", provision, LibrarySeed.capture,
-        lambda client, seed: seed.open(client, isolated_env),
-    ) as prepared:
-        yield prepared
+    with library_database(monkeypatch):
+        database_url = f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}"
+        standard = (
+            request.node.get_closest_marker("slow") is None
+            and os.environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"] == database_url
+            and isolated_env["STORAGE_BACKEND"] == "local"
+            and Path(isolated_env["STORAGE_LOCAL_ROOT"]) == tmp_path / "storage"
+            and Path(isolated_env["DUCKDB_DATA_DIR"]) == tmp_path / "duckdb"
+            and not Path(".env").exists()
+            and all(
+                key.casefold() not in Settings.model_fields
+                or value == isolated_env.get(key.upper())
+                for key, value in os.environ.items()
+            )
+        )
+        logins = (
+            case_account_logins(request, LIBRARY_ACCOUNTS) if standard else frozenset(LIBRARY_ACCOUNTS)
+        )
+        if not standard:
+            with open_client() as client:
+                yield provision(client)
+            return
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            "library_permissions", provision, LibrarySeed.capture,
+            lambda client, seed: seed.open(client, isolated_env, logins),
+        ) as prepared:
+            yield prepared
 
 
 def user_access(member: Member, access: str = "READ") -> JsonObject:
@@ -394,6 +436,7 @@ def test_ac03_file_scope_and_space_gate(
         assert_unavailable(users, employee, document_id)
 
 
+@pytest.mark.case_account_logins("parent", "child", "secretary", "colleague")
 def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(users: LibraryUsers) -> None:
     ordinary = upload(users, "USER", actor=users.parent, user_grants=[user_access(users.parent)])
     assert_readable(users, users.parent, ordinary)
@@ -413,6 +456,7 @@ def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(users: Lib
     assert FILENAME not in serialized(list_documents(users, users.colleague))
 
 
+@pytest.mark.case_account_logins("parent")
 def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(users: LibraryUsers) -> None:
     document_id = upload(users, "COMPANY")
     assert_readable(users, users.parent, document_id)
@@ -432,6 +476,7 @@ def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(users: Libra
     assert_unavailable(users, partner, document_id)
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac03_protected_preview_is_personalized_without_delivering_original(
     users: LibraryUsers,
 ) -> None:
@@ -465,6 +510,7 @@ def test_ac03_protected_preview_is_personalized_without_delivering_original(
     assert original.content == ORIGINAL
 
 
+@pytest.mark.case_account_logins("parent")
 @pytest.mark.parametrize(
     "version,status",
     [(None, "ACTIVE"), (VERSION, "UNKNOWN")],
@@ -479,6 +525,7 @@ def test_ac04_unknown_document_remains_readable_with_exclusion_notice(
     assert detail["excluded_from_formal_qa"] is True
 
 
+@pytest.mark.case_account_logins("parent", "child", "secretary", "colleague")
 def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(users: LibraryUsers) -> None:
     document_id = upload(users, "UNSET", actor=users.parent)
     for employee in (users.parent, users.child, users.secretary, users.colleague):
@@ -486,6 +533,7 @@ def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(users: Li
         assert_unavailable(users, employee, document_id)
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac09_permission_change_is_audited_and_old_links_follow_current_rights(
     users: LibraryUsers,
 ) -> None:
