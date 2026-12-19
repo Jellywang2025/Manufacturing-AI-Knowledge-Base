@@ -7,6 +7,7 @@ from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from psycopg.errors import QueryCanceled
 from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -354,7 +355,7 @@ async def decisions(
         async with db_session(request) as db:
             await run_in_threadpool(finalize, db)
     except OperationalError as error:
-        if deadline is not None and lock_timed_out(error):
+        if deadline is not None and (lock_timed_out(error) or isinstance(error.orig, QueryCanceled)):
             raise date_unavailable() from None
         raise
     finally:
