@@ -7,7 +7,7 @@ import re
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -78,7 +78,8 @@ ORACLE_PRICE_MARKER = (
 )
 ORACLE_PRICE_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
 ORACLE_PRICE_CONTEXT = rf"(?:\s*(?:[个個]|[单單]位)\s*|{ORACLE_PRICE_LINK}{ORACLE_PRICE_MARKER}{ORACLE_PRICE_LINK})"
-ORACLE_NUMERIC_END = rf"(?!{ORACLE_NUMERAL}|\s*(?:[号號楼樓层層栋棟]|[单單]元|(?:[分主子])?[库庫仓倉]))"
+ORACLE_INVENTORY_POSITION = "(?:[号號楼樓层層栋棟]|[单單]元|(?:[分主子])?[库庫仓倉]|(?:[排列组組个個])?(?:[货貨][架位]|[储儲]位|[柜櫃][架位]|工位|[车車]位))"
+ORACLE_NUMERIC_END = rf"(?!{ORACLE_NUMERAL}|\s*{ORACLE_INVENTORY_POSITION})"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_DIGITS}\s*[年月日]|{ORACLE_MONEY_VALUE}\s*(?:[元圆圓]|{ORACLE_CURRENCY_TOKEN})|"
     rf"{ORACLE_SETTLEMENT}\s*{ORACLE_MONEY_VALUE}\s*{ORACLE_CURRENCY}|"
@@ -133,7 +134,7 @@ ORACLE_MISSING_NUMBER = (
 )
 ORACLE_NUMBER_WORKFLOW = (
     r"(?:申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|[复複覆]核|分配|[编編]制|核[发發]|"
-    r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗])"
+    r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗]|批[复復覆准]|答[复復覆]|[审審]定)"
 )
 ORACLE_NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
 ORACLE_NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
@@ -143,6 +144,7 @@ ORACLE_NUMBER_IN_PROGRESS = (
     r"(?:目前|已(?:[经經])?|尚|仍|[暂暫]){0,2}"
     rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}"
     rf"(?:[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WAITING})?"
+    rf"(?:[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW})?"
     r"(?:[\u3400-\u9fff]{0,8}(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?))?|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
@@ -308,7 +310,8 @@ def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
     leaked = []
     for part in ORACLE_CLAUSES.split(normalize("NFKC", material)):
         clause = part.strip()
-        checking = ORACLE_HAN_SPACING.sub("", clause)
+        visible = "".join(character for character in clause if category(character) != "Cf")
+        checking = ORACLE_HAN_SPACING.sub("", visible)
         code = ORACLE_BARE_CODE.fullmatch(checking)
         if (ORACLE_VALUE.search(checking) or code) and not explicitly_separate_amount(checking):
             leaked.append(clause)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from app.modules.knowledge.ocr_currency import CHINESE_CURRENCY_NAMES, ISO_CURRENCY_CODES
 
@@ -77,7 +77,8 @@ MONEY_RELATION = (
 )
 MONEY_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
 CURRENCY_CONTEXT = rf"(?:\s*(?:[个個]|[单單]位)\s*|{MONEY_LINK}{MONEY_RELATION}{MONEY_LINK})"
-CURRENCY_NUMBER_END = rf"(?!{CHINESE_NUMBER}|\s*(?:[号號楼樓层層栋棟]|[单單]元|(?:[分主子])?[库庫仓倉]))"
+STORAGE_LOCATION_NUMBER = "(?:[号號楼樓层層栋棟]|[单單]元|(?:[分主子])?[库庫仓倉]|(?:[排列组組个個])?(?:[货貨][架位]|[储儲]位|[柜櫃][架位]|工位|[车車]位))"
+CURRENCY_NUMBER_END = rf"(?!{CHINESE_NUMBER}|\s*{STORAGE_LOCATION_NUMBER})"
 APPROXIMATE_VALUE = (
     rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{SPOKEN_NUMBER})\s*(?:{NUMERIC_BOUND}|[内內外])?|"
     rf"{NUMERIC_INTERVAL}|{SPOKEN_NUMBER}\s*{NUMERIC_BOUND}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
@@ -203,7 +204,8 @@ HAN_SPACING = re.compile(r"(?<=[\u3400-\u9fff])[^\S\r\n]+(?=[\u3400-\u9fff])")
 
 def canonical_scan_text(value: str) -> str:
     """只规范判断用字串，保留识别结果中的扫描间距和原框。"""
-    return HAN_SPACING.sub("", normalize("NFKC", value)).strip()
+    visible = "".join(character for character in normalize("NFKC", value) if category(character) != "Cf")
+    return HAN_SPACING.sub("", visible).strip()
 
 
 def is_critical_clause(text: str) -> bool:
