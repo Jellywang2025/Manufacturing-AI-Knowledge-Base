@@ -42,13 +42,15 @@ class EmbedClient:
         self.url = url
         self.token = token
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(self, texts: list[str], *, timeout: float = 5.0) -> list[list[float]]:
         try:
             if not self.token or not 1 <= len(texts) <= MAX_BATCH:
                 raise ValueError
             with (
                 httpx.Client(
-                    timeout=httpx.Timeout(5, connect=1), follow_redirects=False, trust_env=False
+                    timeout=httpx.Timeout(timeout, connect=min(timeout, 1.0)),
+                    follow_redirects=False,
+                    trust_env=False,
                 ) as client,
                 client.stream(
                     "POST",

@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import knowledge_qa_support as support
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from knowledge_qa_support import (
     ModelTraffic,
@@ -55,7 +56,7 @@ from app.modules.knowledge.models import Space
 from app.modules.knowledge.qa_material import lock_material
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.ontology import mapping_service
-from app.modules.system.models import AuditLog, Workspace
+from app.modules.system.models import AuditLog, Role, Workspace
 from app.modules.system.service import audit
 from tests.raw_warehouse_support import backend_pid
 from tests.test_knowledge_upload_atomicity import short_upload_session
@@ -128,6 +129,26 @@ def linked_document(client: TestClient, auth: dict[str, str], doc: ObjectId) -> 
         f"合同资料应提供关联核对状态，HTTP {response.status_code}: {response.text}"
     )
     return response.json()
+
+
+def test_contract_list_disregards_inactive_company_scope(qa_library: Library) -> None:
+    client, token, workspace = qa_library
+    admin = headers(token, workspace)
+    department = create_department(client, admin, "合同流转组")["id"]
+    scoped = create_role(client, admin, role_payload(
+        "SELF_ONLY", permissions=["ontology:mapping:read"],
+    ))["id"]
+    company = create_role(client, admin, role_payload("ALL"))["id"]
+    from tests.test_analytics_overview_contract import account
+
+    reader = account(client, admin, "ledger_reader", department, [scoped, company])
+    assert_status(client.get(CONTRACTS, headers=reader.auth), 200)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    with app.state.session_factory.begin() as db:
+        # 模拟旧账保留的绑定。访问检查须使用角色当前状态。
+        db.get_one(Role, company).is_active = False
+    assert_status(client.get(CONTRACTS, headers=reader.auth), 403)
 
 
 def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_handles_ambiguity(

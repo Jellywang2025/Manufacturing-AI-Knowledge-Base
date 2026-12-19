@@ -13,7 +13,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, active_user_condition
+from app.core.policy import (
+    PermissionContext,
+    active_user_condition,
+    current_web_credential_condition,
+)
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
 from app.modules.knowledge.models import Access, Document, Scope, Space, SpaceMember, UserGrant
 from app.modules.knowledge.permissions import (
@@ -302,7 +306,9 @@ def formal_source(row: FormalEvidence) -> Source | None:
 
 
 def readable_formal_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
-    return readable_document_ids(context, space_id).where(formal_document_condition())
+    return readable_document_ids(context, space_id).where(
+        formal_document_condition(), current_web_credential_condition(context),
+    )
 
 
 def eligible_documents(context: PermissionContext, space_id: int) -> Select[tuple[int]]:

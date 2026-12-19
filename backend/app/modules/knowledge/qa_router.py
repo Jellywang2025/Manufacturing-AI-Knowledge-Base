@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.policy import (
     PermissionContext,
     bearer,
+    current_web_credential_condition,
     get_permission_context,
     get_web_context,
     require_web_permission,
@@ -68,6 +69,7 @@ def visible_questions(context: PermissionContext, space_id: int) -> Select[tuple
     return select(Question).where(
         Question.space_id == space_id,
         Question.asked_by == context.user_id,
+        current_web_credential_condition(context),
         ~missing_source,
         ~missing_basis,
     )
@@ -180,6 +182,7 @@ class Prepared:
     parent_question: str | None
     matches: list[qa_index.Match] = field(default_factory=list)
     basis: dict[int, qa_index.Stamp] = field(default_factory=dict)
+    topic: str | None = None
 
     def excerpts(self) -> str:
         return "\n\n".join(
@@ -191,6 +194,31 @@ class Prepared:
 MODEL_ERROR = "问答服务暂不可用，请联系管理员检查模型配置后重试"
 MARKER = re.compile(r"\[([0-9]+)\]")
 PARTIAL_MARKER = re.compile(r"\[[0-9]*$")
+REFERENCE = re.compile(
+    r"^(?:刚才(?:提到的|说的|这[条份笔个]的|的)|上(?:一)?轮(?:的|提到的)|"
+    r"前面(?:的|提到的)|上述|这[条份笔个]的|that\b|the previous\b)",
+    re.IGNORECASE,
+)
+DOCUMENT_CODE = re.compile(r"(?i)\b(?=[a-z0-9./-]*[0-9])[a-z][a-z0-9./-]{2,}\b")
+RESTATEMENT = re.compile(
+    r"^(?:再(?:说|讲|确认)(?:一下|一遍)?|详细(?:说明|解释)(?:一下)?|内容)[？?。！!]*$"
+)
+FOLLOWUP_SUFFIX = re.compile(r"(?:再确认(?:一下|一遍)?|是什么|是多少|是哪里)[？?。！!]*$")
+
+
+def uses_prior_topic(question: str) -> bool:
+    return REFERENCE.match(question) is not None
+
+
+def supports_followup(question: str, match: qa_index.Match) -> bool:
+    field = REFERENCE.sub("", question, count=1).strip()
+    if RESTATEMENT.fullmatch(field):
+        return True
+    text = match.item.text
+    if field.startswith(("编号", "单号", "号码")) and DOCUMENT_CODE.search(text):
+        return True
+    terms = qa_index.search_terms(FOLLOWUP_SUFFIX.sub("", field))
+    return bool(qa_index.lexical_weight(terms, " ".join(qa_index.search_terms(text))))
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -299,6 +327,28 @@ class AskRequest:
         db.expire_all()
         return self.access(db)
 
+    def prior_topic(
+        self,
+        db: Session,
+        context: PermissionContext,
+        parent_id: int,
+        question: str,
+    ) -> str:
+        visible = visible_questions(context, self.space_id)
+        while uses_prior_topic(question):
+            ancestor = db.scalar(visible.where(Question.id == parent_id))
+            if ancestor is None:
+                raise changed()
+            previous = ancestor.parent_question_id
+            if previous is None or previous >= parent_id:
+                break
+            parent_id = previous
+            preceding = db.scalar(visible.where(Question.id == parent_id))
+            if preceding is None:
+                raise changed()
+            question = preceding.question
+        return question
+
     def keep(
         self,
         db: Session,
@@ -330,46 +380,69 @@ class AskRequest:
         yield
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
-        with self.factory() as db:
+        deadline = monotonic() + 0.45
+        with self.factory.begin() as db:
             context = self.access(db)
             parent, parent_basis = self.parent(db, context, parent_id)
             config = self.config(db, context)
-            pending = Prepared(config, question, parent_id, parent, basis=parent_basis)
+            topic = (
+                self.prior_topic(db, context, parent_id, parent)
+                if parent_id is not None and parent is not None and uses_prior_topic(question)
+                else None
+            )
+            pending = Prepared(config, question, parent_id, parent, basis=parent_basis, topic=topic)
             allowed = material.eligible_documents(context, self.space_id)
             if db.scalar(allowed.limit(1)) is None:
                 return pending
-        query_text = f"{parent}\n{question}" if parent is not None else question
-        revision = self.gateway.embedding_revision(config)
+            revision = self.gateway.embedding_revision(config)
+            queued = qa_index.queue_missing(
+                db, context.selected_workspace(), revision, allowed=allowed
+            )
+        notify_inline = getattr(self.request.app.state, "notify_inline_index", None)
+        if queued and notify_inline is not None:
+            notify_inline()
+        query_text = f"{topic}\n{question}" if topic is not None else question
         query = None
         if self.gateway.embedding_available(config):
             (query,) = self.gateway.embeddings(
-                config, [query_text], authorize=partial(self.outbound, pending)
+                config,
+                [query_text],
+                authorize=partial(self.outbound, pending),
+                local_timeout=max(0.05, deadline - monotonic()),
             )
         elif not self.gateway.mock_mode:
             raise ModelUnavailable
-        # 补索引只投递，不在请求进程切块或向量化资料。短暂等待正在完成的索引任务。
-        deadline = monotonic() + 2.0
-        enqueued = False
+        # 不持入队锁。缺索引时只在请求预算余量内观察 Worker，避免假装已经搜过待索引资料。
         while True:
-            with self.factory.begin() as db:
+            with self.factory() as db:
                 context = self.access(db)
                 if self.config(db, context) != config:
                     raise changed()
-                if not enqueued:
-                    enqueued = qa_index.queue_missing(
+                matches = qa_index.rank(db, context, self.space_id, revision, question, query)
+                if topic is not None:
+                    matches = [match for match in matches if supports_followup(question, match)]
+                waiting = (
+                    queued
+                    and not matches
+                    and qa_index.indexing_pending(
                         db,
                         context.selected_workspace(),
                         revision,
-                        allowed=material.eligible_documents(context, self.space_id),
+                        material.eligible_documents(context, self.space_id),
                     )
-                matches = qa_index.rank(db, context, self.space_id, revision, query_text, query)
-            if matches or not enqueued or monotonic() >= deadline:
+                )
+            if not waiting:
                 break
-            sleep(0.06)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise HTTPException(
+                    409, "资料正在建立问答索引，请稍后重试", headers=service.NO_STORE
+                )
+            sleep(min(0.035, remaining))
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}
         if any(basis[doc] != stamp for doc, stamp in parent_basis.items()):
             raise changed()
-        return Prepared(config, question, parent_id, parent, matches, basis)
+        return Prepared(config, question, parent_id, parent, matches, basis, topic)
 
     def save(self, prepared: Prepared, answer: str) -> dict[str, Any]:
         filtered, indices = cited_answer(answer, len(prepared.matches))
@@ -447,7 +520,7 @@ class AskRequest:
                     prepared.config,
                     prepared.question,
                     prepared.excerpts(),
-                    prepared.parent_question,
+                    prepared.topic,
                     authorize=partial(self.outbound, prepared),
                 )
                 try:

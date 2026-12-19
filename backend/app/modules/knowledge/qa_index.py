@@ -218,6 +218,17 @@ def queue_missing(
     return bool(candidates)
 
 
+def indexing_pending(db: Session, workspace: int, revision: str, allowed: Select) -> bool:
+    source = current_sources(workspace).where(Document.id.in_(allowed)).subquery()
+    missing = (
+        select(source.c.document_id)
+        .outerjoin(IndexedDocument, queued_or_current(source, revision))
+        .where(IndexedDocument.document_id.is_(None))
+        .limit(1)
+    )
+    return db.scalar(missing) is not None
+
+
 def expire_ineligible_indexes(db: Session, workspace: int) -> None:
     obsolete = (
         select(Document.id)

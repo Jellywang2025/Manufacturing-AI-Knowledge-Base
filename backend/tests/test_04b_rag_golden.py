@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from knowledge_qa_support import qa_database, recognized, upload_original
 from sqlalchemy import event, text
-from test_04b_qa_security_contract import assert_status, stream_answer
+from test_04b_qa_security_contract import assert_status, stream_answer, stream_events
 from test_contract_link_transfer_contract import contract_pdf
 from test_knowledge_library_contract import create_space, library_users, user_access
 from test_system_contract import OpenClient, admin_token, create_workspace
@@ -67,6 +67,19 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
                     "completion_tokens": 4,
                     "total_tokens": 16,
                 }
+            upstream.oversized_chat = True
+            response = client.post(
+                endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
+            )
+            assert_status(response, 503)
+            assert len(client.get(endpoint, headers=users.parent.auth).json()) == 1
+            with app.state.session_factory() as db:
+                failure = (
+                    db.query(ModelInvocation)
+                    .filter_by(kind="chat", error_code="MODEL_RESPONSE_LIMIT")
+                    .one()
+                )
+                assert failure.usage is None
 
 
 @pytest.mark.slow
@@ -122,6 +135,50 @@ def test_stream_delivers_first_model_chunk_before_completion(
                 saved = wire.get(f"{endpoint}/{result['id']}", headers=users.parent.auth)
                 assert_status(saved, 200)
                 assert saved.json() == result
+                upstream.pause_stream = False
+                follow = {
+                    "question": "刚才这条的编号再确认一下。",
+                    "parent_question_id": result["id"],
+                }
+                follow_result = stream_answer(
+                    wire.post(endpoint + "/stream", headers=users.parent.auth, json=follow)
+                )
+                assert follow_result["citations"][0]["document_id"] == doc
+                again = stream_answer(
+                    wire.post(
+                        endpoint + "/stream",
+                        headers=users.parent.auth,
+                        json={
+                            **follow,
+                            "parent_question_id": follow_result["id"],
+                        },
+                    )
+                )
+                assert again["citations"][0]["document_id"] == doc
+                unrelated = stream_answer(
+                    wire.post(
+                        endpoint + "/stream",
+                        headers=users.parent.auth,
+                        json={
+                            "question": "火星卫星光谱频段是多少？",
+                            "parent_question_id": again["id"],
+                        },
+                    ),
+                    require_delta=False,
+                )
+                assert unrelated["citations"] == []
+                upstream.interrupt_stream = True
+                response = wire.post(endpoint + "/stream", headers=users.parent.auth, json=question)
+                frames = stream_events(response)
+                assert [name for name, _ in frames] == ["delta", "error"]
+                persisted = wire.get(endpoint, headers=users.parent.auth).json()
+                assert {item["id"] for item in persisted} == {
+                    warm.json()["id"],
+                    result["id"],
+                    follow_result["id"],
+                    again["id"],
+                    unrelated["id"],
+                }
 
 
 def compact(value: str) -> str:
@@ -268,6 +325,7 @@ def test_rag_golden_eval(
             for number, case in enumerate(cases, 1):
                 actor = actors[case["role"]]
                 form = {"question": case["question"]}
+                transmitted = ""
                 before = len(stage.prompts)
                 if case["kind"] == "followup":
                     parent = client.post(
@@ -277,8 +335,10 @@ def test_rag_golden_eval(
                     assert parent.json()["citations"]
                     form["parent_question_id"] = parent.json()["id"]
                     before = len(stage.prompts)
-                    result = stream_answer(
-                        client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
+                    response = client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
+                    result = stream_answer(response)
+                    transmitted = "".join(
+                        data["text"] for name, data in stream_events(response) if name == "delta"
                     )
                 else:
                     response = client.post(endpoint, headers=actor.auth, json=form)
@@ -300,6 +360,7 @@ def test_rag_golden_eval(
                     {"answer": result["answer"], "citations": result["citations"]},
                     ensure_ascii=False,
                 )
+                emitted += transmitted
                 errors = []
                 if any(
                     code in materials or code in emitted or document_ids[code] in cited

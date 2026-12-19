@@ -6,7 +6,7 @@ from functools import partial
 from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
-from logging import getLogger
+from logging import WARNING, getLogger
 from time import monotonic
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -120,6 +120,30 @@ QA_PROMPT_VERSION = "knowledge-grounded-v2"
 logger = getLogger(__name__)
 
 
+class ModelResponseLimit(Exception):
+    pass
+
+
+class BoundedModelStream(httpx.SyncByteStream):
+    def __init__(self, stream: httpx.SyncByteStream, limit: int, deadline: float):
+        self.stream = stream
+        self.limit = limit
+        self.deadline = deadline
+
+    def __iter__(self) -> Iterator[bytes]:
+        total = 0
+        for chunk in self.stream:
+            total += len(chunk)
+            if total > self.limit or monotonic() >= self.deadline:
+                raise ModelResponseLimit
+            yield chunk
+        if monotonic() >= self.deadline:
+            raise ModelResponseLimit
+
+    def close(self) -> None:
+        self.stream.close()
+
+
 def retry_model(error: BaseException) -> bool:
     return (
         isinstance(error, APIConnectionError) and isinstance(error.__cause__, httpx.TransportError)
@@ -131,6 +155,8 @@ def retry_model(error: BaseException) -> bool:
 
 class ModelGateway:
     def __init__(self, settings: Settings, factory: sessionmaker[Session] | None = None):
+        # SDK 调试日志包含原始消息。应用只落下面定义的脱敏调用观测。
+        getLogger("openai").setLevel(WARNING)
         base_url = settings.default_llm_base_url.get_secret_value()
         if base_url:
             validate_model_url(base_url)
@@ -199,6 +225,13 @@ class ModelGateway:
         except APIStatusError as error:
             error_code = f"MODEL_HTTP_{error.status_code}"
             raise ModelUnavailable from None
+        except (httpx.HTTPError, ModelResponseLimit) as error:
+            error_code = (
+                "MODEL_RESPONSE_LIMIT"
+                if isinstance(error, ModelResponseLimit)
+                else "MODEL_STREAM_INTERRUPTED"
+            )
+            raise ModelUnavailable from None
         except EmbeddingUnavailable:
             error_code = "EMBEDDING_UNAVAILABLE"
             raise ModelUnavailable from None
@@ -241,6 +274,7 @@ class ModelGateway:
         authorize_body: AuthorizeBody | None,
         *,
         model: str | None = None,
+        response_limit: int = 100_000,
     ) -> Iterator[OpenAI]:
         if not self.available(config):
             raise ModelUnavailable
@@ -253,9 +287,12 @@ class ModelGateway:
             raise ModelUnavailable
 
         denied: Exception | None = None
+        deadline = monotonic() + 20
 
         def check(request: httpx.Request) -> None:
             nonlocal denied
+            if monotonic() >= deadline:
+                raise ModelResponseLimit
             if not secret:
                 request.headers.pop("Authorization", None)
             # 公共请求钩子在发送前重检，调用返回时数据库事务已经释放。
@@ -268,6 +305,18 @@ class ModelGateway:
                         denied = error
                         raise
 
+        def bound_response(response: httpx.Response) -> None:
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            length = response.headers.get("content-length")
+            if (
+                encoding not in {"", "identity"}
+                or not isinstance(response.stream, httpx.SyncByteStream)
+                or (length is not None and (not length.isdecimal() or int(length) > response_limit))
+            ):
+                response.close()
+                raise ModelResponseLimit
+            response.stream = BoundedModelStream(response.stream, response_limit, deadline)
+
         with OpenAI(
             base_url=config.base_url,
             api_key=secret or "no-local-credential",
@@ -279,7 +328,8 @@ class ModelGateway:
                 timeout=httpx.Timeout(12, connect=4, write=4),
                 follow_redirects=False,
                 trust_env=False,
-                event_hooks={"request": [check]},
+                headers={"Accept-Encoding": "identity"},
+                event_hooks={"request": [check], "response": [bound_response]},
             ),
         ) as client:
             try:
@@ -287,6 +337,8 @@ class ModelGateway:
             except APIConnectionError as error:
                 if denied is not None and error.__cause__ is denied:
                     raise denied from None
+                if isinstance(error.__cause__, ModelResponseLimit):
+                    raise error.__cause__ from None
                 raise
 
     @staticmethod
@@ -305,6 +357,7 @@ class ModelGateway:
         *,
         authorize: AuthorizeBody | None = None,
         authorize_body: AuthorizeBody | None = None,
+        local_timeout: float = 5.0,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
@@ -315,9 +368,11 @@ class ModelGateway:
                     if guard is not None:
                         with guard():
                             pass
-                return self._local.embed(texts)
+                return self._local.embed(texts, timeout=local_timeout)
             endpoint = endpoint.model_copy(update={"model_name": model})
-            with self._client(endpoint, authorize, authorize_body) as client:
+            with self._client(
+                endpoint, authorize, authorize_body, response_limit=16_000_000
+            ) as client:
                 response = self._retry()(
                     client.embeddings.create,
                     model=model,

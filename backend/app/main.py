@@ -1,4 +1,4 @@
-from asyncio import Event, Lock, create_task, wait_for
+from asyncio import Event, Lock, create_task, gather, get_running_loop, wait_for
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from logging import getLogger
@@ -100,10 +100,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         shutdown = Event()
+        recognition_pending = Event()
+        index_pending = Event()
 
-        def local_recognition() -> bool:
+        def local_job(kind: str) -> bool:
             queue = Queue(factory, lease_seconds=25_000)
-            claim = queue.claim(kinds=("recognize", "index_recognition"))
+            claim = queue.claim(kinds=(kind,))
             if claim is None:
                 return False
             if claim.kind == "recognize":
@@ -112,29 +114,39 @@ def create_app(
                 execute_index(_application, queue, claim)
             return True
 
-        async def process_local_sqlite() -> None:
+        async def process_local_sqlite(kind: str, wake: Event) -> None:
             while not shutdown.is_set():
+                wake.clear()
                 try:
-                    if await run_in_threadpool(local_recognition):
+                    if await run_in_threadpool(local_job, kind):
                         continue
                 except Exception as error:  # noqa: BLE001 - 后台任务失败不应结束资料库服务
                     getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
                 try:
-                    await wait_for(shutdown.wait(), timeout=0.4)
+                    await wait_for(wake.wait(), timeout=0.4)
                 except TimeoutError:
                     continue
 
         try:
             await run_in_threadpool(prepare_database)
-            worker = None
+            workers = ()
             if engine.dialect.name == "sqlite" and settings.sqlite_inline_worker:
-                worker = create_task(process_local_sqlite())
+                loop = get_running_loop()
+                _application.state.notify_inline_index = lambda: loop.call_soon_threadsafe(
+                    index_pending.set
+                )
+                workers = (
+                    create_task(process_local_sqlite("recognize", recognition_pending)),
+                    create_task(process_local_sqlite("index_recognition", index_pending)),
+                )
             try:
                 yield
             finally:
-                if worker is not None:
+                if workers:
                     shutdown.set()
-                    await worker
+                    recognition_pending.set()
+                    index_pending.set()
+                    await gather(*workers)
         finally:
             await run_in_threadpool(engine.dispose)
 
@@ -144,6 +156,7 @@ def create_app(
     app.state.database_engine = engine
     app.state.worker_uses_postgres = engine.dialect.name == "postgresql"
     app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
+    app.state.notify_inline_index = None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
     app.state.login_guard = LoginGuard(settings)

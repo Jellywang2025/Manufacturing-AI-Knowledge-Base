@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import Select, String, and_, cast, literal, or_, select
+from sqlalchemy import Select, String, and_, cast, literal, or_, select, true
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
@@ -163,6 +163,14 @@ def workspace_target(request: Request) -> int | None:
 
 def _unauthorized() -> HTTPException:
     return HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
+
+
+def current_web_credential_condition(context: PermissionContext) -> ColumnElement[bool]:
+    if context.credential_type != "web" or context.web_session_id is None:
+        return true()
+    return ~select(WebSessionRevocation.identifier).where(
+        WebSessionRevocation.identifier == context.web_session_id,
+    ).exists()
 
 
 def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSession]:

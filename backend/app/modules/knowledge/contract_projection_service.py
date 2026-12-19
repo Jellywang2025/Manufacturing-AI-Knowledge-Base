@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_credential_condition
 from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.permissions import current_operation_condition
@@ -75,7 +75,7 @@ class ProjectedContract:
 def require_contract_access(
     db: Session, context: PermissionContext, *, document_permission: str | None = None
 ) -> None:
-    conditions = [current_operation_condition(context, MAPPING_READ)]
+    conditions = [current_operation_condition(context, MAPPING_READ), current_web_credential_condition(context)]
     if not context.is_fde_admin:
         # 原始台账没有可靠部门归属，沿用映射模块的全公司数据权限边界。
         all_company = (
@@ -85,6 +85,8 @@ def require_contract_access(
                 UserRole.user_id == context.user_id,
                 Role.workspace_id == context.workspace_id,
                 Role.data_scope == DataScope.ALL,
+                Role.is_active,
+                Role.deleted_at.is_(None),
             )
             .exists()
         )

@@ -39,11 +39,13 @@ class Replay:
     prompts: list[dict[str, str]] = field(default_factory=list)
     formats: list[str] = field(default_factory=list)
     rejected_formats: set[str] = field(default_factory=set)
+    oversized_chat: bool = False
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
     pause_embedding: bool = False
     embedding_received: Event = field(default_factory=Event)
     resume_embedding: Event = field(default_factory=Event)
     pause_stream: bool = False
+    interrupt_stream: bool = False
     first_stream_frame: Event = field(default_factory=Event)
     resume_stream: Event = field(default_factory=Event)
 
@@ -101,6 +103,9 @@ def replay_model() -> Iterator[Replay]:
                 )
             )
             replay.prompts.append(prompt)
+            if replay.oversized_chat:
+                self.reply(b" " * 110_000, "application/json")
+                return
             requested = set(CODE.findall(prompt["问题"] + " " + prompt.get("上轮问题", "")))
             answer = REFUSAL
             for index, excerpt in EXCERPT.findall(prompt["资料"]):
@@ -126,7 +131,15 @@ def replay_model() -> Iterator[Replay]:
                 ]
                 wire = [f"data: {json.dumps(frame, ensure_ascii=False)}\n\n" for frame in frames]
                 wire.append("data: [DONE]\n\n")
-                if replay.pause_stream:
+                if replay.interrupt_stream:
+                    first = wire[0].encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(first) + 64))
+                    self.end_headers()
+                    self.wfile.write(first)
+                    self.wfile.flush()
+                elif replay.pause_stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
