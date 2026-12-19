@@ -83,7 +83,6 @@ def test_ac02_scanned_labeled_value_survives_overlap_detection(
     })
     assert not list(recognized_material(1, "采购合同", [page]))
 
-
     [fact] = extract([page])
     assert fact.status == "PENDING"
     assert [source.text for source in fact.evidence] == ["采购合同编号：", "AB-CD"]
@@ -103,20 +102,47 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     }
 
 
-def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings() -> None:
+@pytest.mark.parametrize("fee", ["人民币18000元支付运输保费", "运输保费为人民币18000元"])
+def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
     pages[0].lines.append(SourceLine(
-        page_no=1, bbox=(0.1, 0.91, 0.9, 0.95), text="人民币18000元支付运输保费", confidence=1,
+        page_no=1, bbox=(0.1, 0.91, 0.9, 0.95), text=fee, confidence=1,
     ))
+    assert any(fee in item.text for item in recognized_material(1, "合成合同", pages))
     assert evaluate(pages)["pass"]
-    # 人为构造字段只定位到标签，独立检查仍保留原分母。
+
+
+@pytest.mark.parametrize("label_only", ["合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD"])
+def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    # 标签和缺值占位都不能算成找到值框，关键字段分母保持冻结。
     matching = next(item for item in pages[0].lines if "HX-A407" in item.text)
-    matching.text = "合同编号："
+    matching.text = label_only
     number_without_value = evaluate(pages)
     assert number_without_value["critical_denominator"] == 6
     assert number_without_value["critical_located_candidates"] == 5
     assert not number_without_value["pass"]
+
+
+@pytest.mark.parametrize("critical", [
+    "合同价税总计人民币780000元（含运费）",
+    "运输保费三百元于二千零二十七年一月十八日交货时结算",
+    "前一份合同运费为500元并于二〇三一年七月二日完成本批交货",
+])
+def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str) -> None:
+    ordinary = "运输保费为人民币500元"
+    box = (0.1, 0.1, 0.9, 0.2)
+    original = f"{critical}；{ordinary}"
+    page = RecognitionPage.model_validate({
+        "page_no": 1, "source": "LOCAL_CPU",
+        "lines": [{"page_no": 1, "bbox": box, "text": original, "confidence": 0.999}],
+    })
+    [material] = recognized_material(1, "合成合同", [page])
+    assert material.text == ordinary
+    assert material.sources[0].bbox == box
+    assert page.lines[0].text == original
 
 
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(

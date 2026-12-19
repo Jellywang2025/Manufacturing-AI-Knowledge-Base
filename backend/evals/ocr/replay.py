@@ -21,13 +21,21 @@ from app.modules.knowledge.review_types import RecognitionPage
 HERE = Path(__file__).resolve().parent
 CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
-ORACLE_VALUE = re.compile(r"\d|[壹贰叁肆伍陆柒捌玖拾佰仟万元〇零一二三四五六七八九十]+[年月日元]")
-ORACLE_CODE = re.compile(r"[A-Z]{1,8}[-/][A-Z./-]{1,40}")
-ORACLE_CLAUSES = re.compile(r"[\n；。;！？!]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
+ORACLE_VALUE = re.compile(r"\d|[壹贰叁肆伍陆柒捌玖拾佰仟万〇零一二三四五六七八九十百千]+[年月日元]")
+ORACLE_CODE = re.compile(r"(?=[A-Za-z0-9./-]*[0-9-])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
+ORACLE_CLAUSES = re.compile(r"[\n；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
+ORACLE_AMOUNT = r"(?:人民币\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)"
+ORACLE_FEE_YUAN = r"(?:运输|物流)?(?:保费|保险费)|运费|运输费|装卸费|手续费|仓储费"
 ORACLE_INDEPENDENT_FEE = re.compile(
-    r"(?:人民币)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?元"
-    r"(?:另?支付|用于|缴纳)(?:运输|物流|装卸|包装)?(?:保费|运费|费用)"
+    rf"(?:{ORACLE_AMOUNT}\s*(?:另?支付|用于|缴纳)\s*(?:{ORACLE_FEE_YUAN})|"
+    rf"(?:{ORACLE_FEE_YUAN})\s*(?:金额)?\s*(?:为|另付|支付|计|:|=)\s*{ORACLE_AMOUNT})"
 )
+ORACLE_LOCATED = {
+    "contract_number": ORACLE_CODE,
+    # 关键值能定位但读错时仍须停放行，例如原生输出把 3 读成 B。
+    "contract_total": re.compile(r"(?:人民币\s*)?[A-Z]?[0-9][0-9,.]*\s*(?:万元|元)"),
+    "signed_date": re.compile(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]"),
+}
 
 
 class Row(NamedTuple):
@@ -74,11 +82,11 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
     return recognize(render_corpus(), True, provider)
 
 
-def located_value(row: Row, line_text: str) -> str:
-    text = normalize("NFKC", line_text).strip()
-    if ":" in text:
-        return text.partition(":")[2].strip()
-    return text.removeprefix(row.label).strip()
+def has_located_value(row: Row, line_text: str) -> bool:
+    original = normalize("NFKC", line_text).strip()
+    _, label, value = original.partition(row.label)
+    text = value.lstrip(": ").strip() if label else original
+    return ORACLE_LOCATED[row.field].fullmatch(text) is not None
 
 
 def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
@@ -124,7 +132,7 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
             if critical:
                 critical_total += 1
                 if result is not None:
-                    critical_detected += int(any(located_value(row, item.text) for item in result.evidence))
+                    critical_detected += int(any(has_located_value(row, item.text) for item in result.evidence))
                 if status == "READY":
                     # 冻结样本是扫描件，原值须经人工核准才能成为正式证据。
                     critical_false_releases.append((case, row.field, row.value, reading))

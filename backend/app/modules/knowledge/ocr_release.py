@@ -21,55 +21,39 @@ DESCRIPTION_LABELS = {
 }
 DESCRIPTION_FIELDS = frozenset(DESCRIPTION_LABELS.values())
 CONTRACT_NUMBER = re.compile(r"(?:本)?合同\s*(?:编号|号码|号)\s*[:：]?")
+CALENDAR_NUMBER = r"[〇○零一二三四五六七八九两十百千廿卅壹贰叁肆伍陆柒捌玖拾佰仟\d]"
 CRITICAL_TEXT = re.compile(
-    r"[\d￥¥%]|合同\s*(?:编号|号码|号)|(?:金|数)额|总价|单价|小计|预付款|人民币|"
+    r"[\d￥¥%]|合同\s*(?:编号|号码|号)|(?:金|数)额|总价|总额|单价|价税(?:总|合)计|共计|小计|预付款|人民币|"
     r"(?:签订|签署|付款|验收|交付|交货|供货)(?:日期|时间|期限)|"
-    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}\s*[元圆角分]|"
-    r"[一二三四五六七八九〇零十百千万]{2,}\s*[年月日元圆]"
+    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+\s*[元圆角分]|"
+    r"[一二三四五六七八九十百千万两]+\s*[元圆]|"
+    rf"{CALENDAR_NUMBER}+\s*月\s*{CALENDAR_NUMBER}+\s*[日号]"
 )
-
-
 STANDALONE_CODE = re.compile(r"[^\W_][\w./\-]{0,119}")
+CODE_WITH_SEPARATOR = re.compile(r"[A-Za-z]{1,16}(?:[./-][A-Za-z0-9]+)+")
 CLAUSE_SEPARATOR = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
-AMOUNT_LABEL = re.compile(
-    r"(?:合同|协议)\s*(?:的\s*)?(?:总?价款|款项|总?金额|总价|总额|汇总|(?:不)?含税价(?:格)?)|"
-    r"总价款|总金额|总价|总额|含税价|价税合计|共计|合计|预付(?:款|金额|比例)|"
-    r"首付(?:款|金额|比例|占比)|单价|小计"
+AMOUNT = r"(?:人民币\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)"
+FEE_LABEL = (
+    r"(?:(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金|"
+    r"(?:运输|物流)?(?:保险费|保费)|运输费|运费|装卸费|手续费|仓储费)"
 )
-DATE_LABEL = re.compile(r"(?:签订|签署|付款|验收|交付|交货|供货)(?:日期|时间|期限)")
-OTHER_AGREEMENT = re.compile(
-    r"(?:上一|另一|前一)(?:份|笔|宗|个)?[^:，,。；;]{0,12}?合同|(?:历史|既往|旧)合同"
+INDEPENDENT_FEE = re.compile(
+    rf"(?:{FEE_LABEL}\s*(?:金额)?\s*(?:为|另付|支付|计|:|=)\s*{AMOUNT}|"
+    rf"{AMOUNT}\s*(?:另?支付|用于|缴纳)\s*{FEE_LABEL})"
 )
-CURRENT_AGREEMENT = re.compile(r"(?:本|当前|该|新)(?:合同|协议)")
-INCIDENTAL_CHARGE = re.compile(r"押金|保证金|保险费|保费|运输费|运费|装卸费|手续费|仓储费")
-AMOUNT_TOKEN = re.compile(
-    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|"
-    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+\s*[元圆角分]"
-)
-CALENDAR_TOKEN = re.compile(
-    r"(?:\d{4}|[〇○零一二三四五六七八九两壹贰叁肆伍陆柒捌玖]{4})\s*年.{1,15}[月日号]|"
-    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+OTHER_AGREEMENT_AMOUNT = re.compile(
+    r"(?:已结清的)?(?:\d{4}年)?"
+    r"(?:(?:上一|另一|前一)(?:份|笔|宗|个)?(?:设备|物料|货物)?(?:采购|供货|购销)?|历史|既往|旧)"
+    r"合同\s*(?:的\s*)?(?:总?价款|款项|总?金额|总价|总额)\s*(?:为|:|=)?\s*"
+    rf"{AMOUNT}"
 )
 
 
 def is_critical_clause(text: str) -> bool:
-    if CONTRACT_NUMBER.search(text) or DATE_LABEL.search(text):
-        return True
-    amounts = list(AMOUNT_LABEL.finditer(text))
-    if amounts:
-        other = OTHER_AGREEMENT.search(text)
-        return not (
-            len(amounts) == 1 and other is not None and other.start() <= amounts[0].start()
-            and len(AMOUNT_TOKEN.findall(text[amounts[0].end():])) == 1
-            and not CURRENT_AGREEMENT.search(text)
-        )
-    if (
-        INCIDENTAL_CHARGE.search(text) and not CALENDAR_TOKEN.search(text)
-        and not CURRENT_AGREEMENT.search(text)
-    ):
-        # 一个金额与独立费用可对应。金额并列或夹带日期时保留复核。
-        return len(AMOUNT_TOKEN.findall(text)) > 1
-    return CRITICAL_TEXT.search(text) is not None
+    # 只有完整、独立的费用或前合同金额能越过扫描关键值门槛。夹带文字保留原框待核。
+    if INDEPENDENT_FEE.fullmatch(text) or OTHER_AGREEMENT_AMOUNT.fullmatch(text):
+        return False
+    return CRITICAL_TEXT.search(text) is not None or CODE_WITH_SEPARATOR.fullmatch(text) is not None
 
 
 def scan_material_text(text: str) -> str:
