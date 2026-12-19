@@ -23,8 +23,10 @@ CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
 ORACLE_NUMERAL = r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿〇零一二三四五六七八九两十百千廿卅]"
 ORACLE_VALUE = re.compile(
-    rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日元圆]|美元|美金|欧元|英镑|港币|日圆|法郎)|"
-    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)"
+    rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日元圆圓]|[美加澳新纽紐港欧歐日台臺韩韓][元币圓]|"
+    r"新加坡元|美金|英镑|英鎊|法郎|卢布|泰铢)|"
+    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)|货款|材料款|工程款|"
+    r"(?:本|今|明|次|下)(?:年|月)"
 )
 ORACLE_CODE = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
 ORACLE_CODE_PLACEHOLDERS = {"NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE"}
@@ -34,18 +36,22 @@ ORACLE_YUAN = re.compile(
     rf"{ORACLE_NUMERAL}{{1,40}}\s*[元圆](?:整|正)?)"
 )
 ORACLE_FEE = (
-    r"(?:(?:运输|物流)?(?:保费|保险费)|运费|运输费|装卸费|手续费|仓储费|"
+    r"(?:(?:运输|物流)?(?:保费|保险费)|运费|运输费|物流费|装卸费|包装费|手续费|仓储费|"
     r"(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金)"
 )
+ORACLE_FEE_MODIFIER = r"(?:另行?|另外|单独)?"
+ORACLE_FEE_PAYMENT = rf"{ORACLE_FEE_MODIFIER}(?:支付|付款?|缴纳|计列?|计算|用于)"
 ORACLE_FEE_BEFORE_AMOUNT = re.compile(
-    rf"(?:另付|支付|缴纳)?\s*{ORACLE_FEE}\s*(?:金额)?\s*[:=为计]?\s*(?:另付|支付)?"
+    rf"(?:{ORACLE_FEE_PAYMENT})?\s*{ORACLE_FEE}\s*(?:金额)?\s*(?:[:=为]|{ORACLE_FEE_PAYMENT})?"
 )
-ORACLE_FEE_AFTER_AMOUNT = re.compile(rf"(?:另?支付|用于|缴纳)\s*{ORACLE_FEE}")
-ORACLE_PRIOR_AMOUNT = re.compile(
-    r"(?:已结清的)?(?:\d{4}年)?(?:上一|另一|前一|历史|既往|旧)"
-    r"(?:份|笔|宗|个)?(?:设备|物料|货物)?(?:采购|供货|购销)?合同"
-    r"\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?"
+ORACLE_FEE_AFTER_AMOUNT = re.compile(rf"{ORACLE_FEE_PAYMENT}\s*{ORACLE_FEE}")
+ORACLE_AGREEMENT_AMOUNT = re.compile(
+    r"(?:合同|合约|协议)\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?$"
 )
+ORACLE_PREVIOUS_SCOPE = re.compile(
+    r"(?:已结清的)?(?:\d{4}年)?(?:(?:上一|另一|前一)[份笔宗个]\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
+)
+ORACLE_AMBIGUOUS_SCOPE = re.compile(r"(?:合同|合约|协议)|[及与或并]|(?:本|该|新|当前)$")
 ORACLE_LOCATED = {
     "contract_number": ORACLE_CODE,
     # 关键值能定位但读错时仍须停放行，例如原生输出把 3 读成 B。
@@ -100,8 +106,8 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
 
 def has_located_value(row: Row, line_text: str) -> bool:
     original = normalize("NFKC", line_text).strip()
-    _, label, value = original.partition(row.label)
-    text = value.lstrip(": ").strip() if label else original
+    _, colon, suffix = original.partition(":")
+    text = suffix.strip() if colon else original.removeprefix(row.label).strip()
     return (
         ORACLE_LOCATED[row.field].fullmatch(text) is not None
         and re.sub(r"[^A-Z0-9]", "", text.upper()) not in ORACLE_CODE_PLACEHOLDERS
@@ -117,9 +123,17 @@ def explicitly_separate_amount(clause: str) -> bool:
     before, after = clause[:amount.start()].strip(), clause[amount.end():].strip()
     if not before:
         return ORACLE_FEE_AFTER_AMOUNT.fullmatch(after) is not None
-    return not after and (
-        ORACLE_FEE_BEFORE_AMOUNT.fullmatch(before) is not None
-        or ORACLE_PRIOR_AMOUNT.fullmatch(before) is not None
+    if after:
+        return False
+    if ORACLE_FEE_BEFORE_AMOUNT.fullmatch(before):
+        return True
+    agreement = ORACLE_AGREEMENT_AMOUNT.search(before)
+    if agreement is None:
+        return False
+    prior = before[:agreement.start()].rstrip()
+    return (
+        ORACLE_PREVIOUS_SCOPE.fullmatch(prior) is not None
+        and ORACLE_AMBIGUOUS_SCOPE.search(prior) is None
     )
 
 
