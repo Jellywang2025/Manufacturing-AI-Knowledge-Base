@@ -1,7 +1,13 @@
 # V2 全量决议 × PRD-v2 × Spec 落地追踪勾销总账
 
-> **账本用途**：根治跨多轮开发“口头承诺多、写代码时漏项”的顽疾。本表将 **7 张专题桌全部 33 项决议（`D1.1 ~ D7.4`）**、**2 场专家会诊全部 8 项细节（`EX-A1 ~ EX-B4`）**、**2026-12-18 原型演练评审 6 项定调（`PR-01 ~ PR-06`）** 与 **[PRD-v2](../PRD-v2.md) 全部 18 项需求（`ENHANCE FR-01~12` + `NEW FR-13~18`）** 100% 绑定至 `spec/planned/` 六期小步快跑版本（`04a / 04b / 05 / 06a / 06b / 07`）的具体 **Spec 与 AC 编号**，做到 **65 / 65 精准绑定、0 项悬空**。
+> **账本用途**：根治跨多轮开发“口头承诺多、写代码时漏项”的顽疾。本表将 **7 张专题桌全部 33 项决议（`D1.1 ~ D7.4`）**、**2 场专家会诊全部 8 项细节（`EX-A1 ~ EX-B4`）**、**2026-12-18 原型演练评审 6 项定调（`PR-01 ~ PR-06`）** 与 **[PRD-v2](../PRD-v2.md) 全部 18 项需求（`ENHANCE FR-01~12` + `NEW FR-13~18`）** 100% 绑定至[规格索引](../../spec/README.md)中的六期小步快跑版本（`04a / 04b / 05 / 06a / 06b / 07`）的具体 **Spec 与 AC 编号**，做到 **65 / 65 精准绑定、0 项悬空**。
 > **强制勾销纪律**：每期 Spec 合入 `main` 前，`ultra` 跨模块终审与父会话必须逐条核对本表并回填「状态 (`✅ 已勾销`) + 合入 SHA + 老板亲验结论」，未勾销不准归档。
+
+## 0.0.4a 验收记录
+
+[Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) 的 AC-01 至 AC-03 已通过独立跨模块终审。[集成 PR #30](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/30) 合入 `main` 的提交为 [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5)。本次核对 11 项，D2.4、D3.5、D6.3 整项勾销，其余 8 项只勾销本期范围。65 项绑定总数不变。
+
+本版由老板授予全流程临时授权，按终审与线上 CI 结果验收。未收到单独的老板亲验结论。
 
 ---
 
@@ -9,7 +15,7 @@
 
 | 编号 | 所属桌 | 老板锁定决议摘要 | 精确绑定 Spec 与 AC | 当前状态 | 归档 SHA / 验收证据 |
 | :---: | :---: | :--- | :--- | :---: | :--- |
-| `D1.1` | 桌 1 | 商业重心：双轨先止血再聚焦（补齐交付侧与留存侧 P0 痛点） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-01~03 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01~03 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-01~05 | 📝 Spec 已写 | 待提交与执行勾销 |
+| `D1.1` | 桌 1 | 商业重心：双轨先止血再聚焦（补齐交付侧与留存侧 P0 痛点） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-01~03 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01~03 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-01~05 | 04a 已勾销，余项待验 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 后端安全、PG 原始层、Worker 与运维基础通过。04b 和 05 继续交付业务与体验 |
 | `D1.2` | 桌 1 | 首个 HITL 提案卡双实例并列验证（大额逾期回款 + 订单交期承诺失效） | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D1.3` | 桌 1 | 站内「待我拍板收件箱」+ 统一消息出口（适配企业微信 + 飞书 + 钉钉卡片） | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-02, AC-03 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D1.4` | 桌 1 | 死守绝不自动直改财务正式账底线，动作落叠加层与受控草稿/协作流（已与 `ADR-0006` 同步对齐） | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-02 + [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-01 | 📝 Spec 已写 | 待提交与执行勾销 |
@@ -17,13 +23,13 @@
 | `D2.1` | 桌 2 | `ontology_core` 剥离为仓库内强边界独立子包（对接 PG raw schema、零反向依赖） | [Spec-06a](../../spec/planned/06a-ontology-core-multi-metric-and-commitments.md) AC-01, AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D2.2` | 桌 2 | 现有 4 类人工闸门 + 新业务提案卡统一收口独立 Harness 控制层 | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D2.3` | 桌 2 | 统一 `EventBusPort` + Outbox 防丢，单厂复用统一 PG `SKIP LOCKED` 队列，预留 0 改码切 MQ | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
-| `D2.4` | 桌 2 | 彻底清理僵尸字典表 `sys_dict_type/data`（并提前消 2 处循环依赖与跨层调路由） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-02 | 📝 Spec 已写 | 已前移至 04a 优先消债 |
+| `D2.4` | 桌 2 | 彻底清理僵尸字典表 `sys_dict_type/data`（并提前消 2 处循环依赖与跨层调路由） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-02 | ✅ 已勾销 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 清理字典表，消除两处循环依赖，草案改用共享业务服务。依赖和路由检查通过 |
 | `D2.5` | 桌 2 | 补「交付承诺」一等对象 + 拆清签约/付款（第三方代付）/联系人；订单行预留 | [Spec-06a](../../spec/planned/06a-ontology-core-multi-metric-and-commitments.md) AC-03 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D3.1` | 桌 3 | 前端锁定 `Ant Design 5 + ProComponents` + `TanStack Query` + `React.lazy` | [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-01 | 📝 Spec 已写 | 一步到位三中心骨架 |
-| `D3.2` | 桌 3 | 关系库 SQLAlchemy 多方言 + `sqlglot`、`dlt` 接入**飞书多维表格**（防回环）、PG 统一队列定时同步（取代 `APScheduler`） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-03 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01 | 📝 Spec 已写 | 已排雷对齐方案 A |
+| `D3.2` | 桌 3 | 关系库 SQLAlchemy 多方言 + `sqlglot`、`dlt` 接入**飞书多维表格**（防回环）、PG 统一队列定时同步（取代 `APScheduler`） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-03 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01 | 04a 已勾销，余项待验 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · PG 队列定时同步、计划热更新及双副本互斥通过。多方言与飞书接入留 04b |
 | `D3.3` | 桌 3 | 普通 Office（`.docx/.xlsx/.pptx`）采用纯 Python 轻库原生解析（`Docling` 专攻扫描 PDF） | [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-02 | 📝 Spec 已写 | 修正主镜像依赖事实 |
 | `D3.4` | 桌 3 | 引入 `FastEmbed`（纯 CPU `bge-small-zh-v1.5`，仅 `worker` 单点常驻供 `app` 调用）+ PG 混合检索 + `pgvector` HNSW | [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-02 | 📝 Spec 已写 | 防双份内存 OOM |
-| `D3.5` | 桌 3 | 拓扑微扩为 4 容器（独立 `worker` + PG 独立 `ws_raw_<id>` schema 替跨容器 DuckDB + `mem_limit`） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-02, AC-03 | 📝 Spec 已写 | 方案 A 彻底消锁死 |
+| `D3.5` | 桌 3 | 拓扑微扩为 4 容器（独立 `worker` + PG 独立 `ws_raw_<id>` schema 替跨容器 DuckDB + `mem_limit`） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-02, AC-03 | ✅ 已勾销 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 四容器实跑，按空间隔离原始层。10 万行写入与同空间 Web、MCP 读取重叠 |
 | `D4.1` | 桌 4 | 经营分析升级「参数化语义路由 + PostgreSQL 确定性算死 + 受约束自然语言综合」 | [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D4.2` | 桌 4 | 知识问答一次补齐多轮追问 + SSE 流式 + 阈值拒答与严格真 Citation 核验 | [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-02 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-03 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D4.3` | 桌 4 | `LLM_MOCK_MODE=true` 改造为基于授权切片的确定性本地演示问答（消 503） | [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
@@ -34,10 +40,10 @@
 | `D5.3` | 桌 5 | 首页经营风险 KPI 驾驶舱 + 跨页业务导流 + 修清 4 处前端 Bug | [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-01, AC-02 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D5.4` | 桌 5 | 顶栏 `Ctrl+K` 升级为权限受控的订单/合同/文档/菜单四合一快搜 | [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-05 | 📝 Spec 已写 | 待提交与执行勾销 |
 | `D6.1` | 桌 6 | 同步接入飞书/钉钉/企微 OAuth 单点登录（纯断网厂保留本地账号双轨） | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-03 | 📝 Spec 已写 | 待提交与执行勾销 |
-| `D6.2` | 桌 6 | 清理 Windows `resource` 与 `x86_64` 硬编码；国产库与 ARM64 按真厂按需接 | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-03 | 📝 Spec 已写 | 待提交与执行勾销 |
-| `D6.3` | 桌 6 | 升级为 `pg_dump` 在线热备调度（原 DuckDB 停机冷备随方案 A 消除）+ 校验告警 + Windows PowerShell 兼容 | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-03 | 📝 Spec 已写 | 随方案 A 升级热备 |
+| `D6.2` | 桌 6 | 清理 Windows `resource` 与 `x86_64` 硬编码；国产库与 ARM64 按真厂按需接 | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-03 | 04a 已勾销，余项待验 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · Windows 原生降级与 Linux 架构路径通过。国产库和 ARM64 实机适配按需验证 |
+| `D6.3` | 桌 6 | 升级为 `pg_dump` 在线热备调度（原 DuckDB 停机冷备随方案 A 消除）+ 校验告警 + Windows PowerShell 兼容 | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-03 | ✅ 已勾销 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 在线备份、定时告警、校验、独立恢复、回滚及 PowerShell 和 Bash 脚本通过 |
 | `D6.4` | 桌 6 | 实现「沙箱 → 客户内网配置脱敏迁移包」一键导出与导入 | [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-05 | 📝 Spec 已写 | 待提交与执行勾销 |
-| `D6.5` | 桌 6 | 升级合规级审计台账（IP、`request_id`、姓名、全中文动作、字段 diff、分页导出） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-01 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-04 | 📝 Spec 已写 | 待提交与执行勾销 |
+| `D6.5` | 桌 6 | 升级合规级审计台账（IP、`request_id`、姓名、全中文动作、字段 diff、分页导出） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-01 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-04 | 04a 已勾销，余项待验 | [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 后端审计追溯、Diff、筛选、分页与 CSV 导出通过。界面留 05 |
 | `D7.1` | 桌 7 | 7 桌锁定后直接与老板共创完整 V2 PRD，统一对齐后续 Spec 底座设计 | 治理阶段 | ✅ **已勾销** | 已合入 `74470dc` |
 | `D7.2` | 桌 7 | 6 条新协作铁律与分级提速门禁正式写入 `AGENTS.md` / `working-agreement.md` | 治理阶段 | ✅ **已勾销** | 已合入 `ef1c72d`（2026-12-18 提速增强） |
 | `D7.3` | 桌 7 | 修复历史文档漂移与断链，沉淀 `ADR-0006/0007` 与 `docs/tech-lock.md` | 治理阶段 | ✅ **已勾销** | 已合入 `ef1c72d`（2026-12-18 排雷更新） |
@@ -56,7 +62,7 @@
 | `EX-B1` | 外部集成专家 | Tier 1 内置（企微/飞书含多维表防回环/钉钉/金蝶云星空）+ 通用模板引擎 + Tier 2 预置模板包 | [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-01 | 📝 Spec 已写 |
 | `EX-B2` | 身份安全专家 | 飞书/钉钉/企微 OAuth 严格白名单匹配已建档激活账号，未建档/停用一律拦截，严禁自动建号 | [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-03 | 📝 Spec 已写 |
 | `EX-B3` | AI 评测专家 | 超范围拒答引导登 Data Gap + 4 套 Golden Eval 硬通过线（越权0/忠实95/路由90/非关键70/回放误触0） | [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-02 + [Spec-06b](../../spec/planned/06b-rules-harness-hitl-and-im-sso.md) AC-03 + [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-02/05 | 📝 Spec 已写 |
-| `EX-B4` | 性能稳定专家 | 单机 16G 推荐（8G 轻量档）SLA（10 万行分页 ≤1s、分析 ≤3s、本地检索 ≤0.5s、落仓 ≤30s、外部熔断 ≤10s） | [Spec-04a](../../spec/implement/04a-backend-hardening-pg-raw-and-worker.md) AC-01/02 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01/02/03 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-04 + [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-01 | 📝 Spec 已写 |
+| `EX-B4` | 性能稳定专家 | 单机 16G 推荐（8G 轻量档）SLA（10 万行分页 ≤1s、分析 ≤3s、本地检索 ≤0.5s、落仓 ≤30s、外部熔断 ≤10s） | [Spec-04a](../../spec/archived/04a-backend-hardening-pg-raw-and-worker.md) AC-01/02 + [Spec-04b](../../spec/planned/04b-connectors-ai-upgrade-exports-and-sandbox.md) AC-01/02/03 + [Spec-05](../../spec/planned/05-frontend-antd-history-panorama-and-demo-sandbox.md) AC-04 + [Spec-07](../../spec/planned/07-external-actions-free-exploration-and-margin-pack.md) AC-01 | 04a 已勾销，余项待验 · [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 10 万行审计分页、落仓和经营查询达标。其余 SLA 由 04b、05 和 07 继续验收 |
 
 ---
 
@@ -64,14 +70,14 @@
 
 | PRD 编号 | 模块名称 | 后端主落期与 AC | 前端/体验主落期与 AC | 关联止血与工程硬项 |
 | :---: | :--- | :--- | :--- | :--- |
-| `ENHANCE FR-01` | 账号全生命周期、安全闭环与合规审计 | `Spec-04a` AC-01 | `Spec-05` AC-03, AC-04 | 真 Logout、登录限流、安全头、diff 审计 |
+| `ENHANCE FR-01` | 账号全生命周期、安全闭环与合规审计 | `Spec-04a` AC-01 | `Spec-05` AC-03, AC-04 | 真 Logout、登录限流、安全头、diff 审计。04a 已勾销，余项待验 · [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 账号生命周期、真登出、限流、安全头和审计后端通过。组织与审计页面留 05 |
 | `ENHANCE FR-02` | FDE 治理增强与一键实景演示工作空间 | `Spec-04b` AC-03 | `Spec-05` AC-05 | FDE 弹窗一键建「华兴精密机械」四层岗位实景空间 |
-| `ENHANCE FR-03` | 异构 ERP、飞书多维表格与智能上传 | `Spec-04a` AC-02/03 + `Spec-04b` AC-01 | `Spec-05` AC-03 | PG `ws_raw_<id>`、SQLAlchemy 多方言、`dlt` 飞书多维表防回环、统一 PG 队列调度 |
+| `ENHANCE FR-03` | 异构 ERP、飞书多维表格与智能上传 | `Spec-04a` AC-02/03 + `Spec-04b` AC-01 | `Spec-05` AC-03 | PG `ws_raw_<id>`、SQLAlchemy 多方言、`dlt` 飞书多维表防回环、统一 PG 队列调度。04a 已勾销，余项待验 · [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · PG 原始层和计划同步通过。04b 接入异构来源，05 补齐界面 |
 | `ENHANCE FR-04` | 体检历史趋势、四路补录与源头整改建议单 | `Spec-04b` AC-01 | `Spec-05` AC-03, AC-04 | PG SQL 体检下推、`custom` 复检、PDF/Word 整改单 |
 | `ENHANCE FR-05` | 开放本体对象映射、版本 Diff 与轻表单 | `Spec-06a` AC-01, AC-02 | `Spec-05` AC-04 + `Spec-06a` AC-02 | `ontology_core` 独立子包、`dagre` + `react-diff-viewer` |
 | `ENHANCE FR-06` | 通用多指标口径裁决中心 | `Spec-06a` AC-02 | `Spec-06a` AC-02 | 拔除 `delivered_quantity` 硬编码、同屏合法双曲线 |
 | `ENHANCE FR-07` | 全办公格式文档、中文水印与文档生命周期 | `Spec-04b` AC-02 | `Spec-05` AC-01, AC-03 | 纯 Python Office 轻库、`fonts-wqy-microhei` 水印、修 `--accent-soft` |
-| `ENHANCE FR-08` | 分层放行 OCR、透明复核与稳定不阻塞 | `Spec-04a` AC-03 + `Spec-04b` AC-02 | `Spec-05` AC-03 | 独立 `worker`、PG `SKIP LOCKED`、`max_retries=3`、保留 `stderr` |
+| `ENHANCE FR-08` | 分层放行 OCR、透明复核与稳定不阻塞 | `Spec-04a` AC-03 + `Spec-04b` AC-02 | `Spec-05` AC-03 | 独立 `worker`、PG `SKIP LOCKED`、`max_retries=3`、保留 `stderr`。04a 已勾销，余项待验 · [`8ef0f3d333`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) · 独立 Worker、死信、诊断和正常件可用性通过。04b、05 继续识别与复核体验 |
 | `ENHANCE FR-09` | 多轮流式零假引用问答、断网可用与合同台账 | `Spec-04b` AC-02 | `Spec-05` AC-03 | `FastEmbed` 单点 `worker` + HNSW + 异步索引消持锁 + 本地演示问答 |
 | `ENHANCE FR-10` | 首页经营风险驾驶舱与跨页业务导流 | `Spec-04b` AC-03 | `Spec-05` AC-02 | 4 张 KPI 汇总卡、明细直达原文/归因/提案 |
 | `ENHANCE FR-11` | 受控自然语言追问、多格式报告与撤回分享 | `Spec-04b` AC-03 / `Spec-07` AC-02 | `Spec-05` AC-03 / `Spec-07` AC-02 | `WeasyPrint`（前端传图/后端 SVG）+ `python-docx` + `openai` SDK + PG 参数化 `sql_guard` |
