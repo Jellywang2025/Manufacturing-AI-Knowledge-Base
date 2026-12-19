@@ -198,6 +198,7 @@ def call_message(tool: str, arguments: JsonObject | None = None) -> JsonObject:
     }
 
 
+@pytest.mark.mcp_warehouse
 def test_ac06_enterprise_catalogue_and_existing_private_workbench_are_isolated(case: Case) -> None:
     ready_green(case)
     _, enterprise = issue(case, "ALL")

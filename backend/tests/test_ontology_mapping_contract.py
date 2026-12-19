@@ -14,6 +14,7 @@ import yaml
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_ingestion_raw_contract import (
     DATASOURCES,
     FIXTURE_DIR,
@@ -25,6 +26,7 @@ from tests.test_ingestion_raw_contract import (
 )
 from tests.test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -61,11 +63,33 @@ type Rows = list[tuple[Cell, ...]]
 type Factories = tuple[TestClient, Auth, Auth]
 
 
+def factory_ids(fixture: Factories) -> tuple[int, int]:
+    _, direct, merged = fixture
+    return int(direct["X-Workspace-Id"]), int(merged["X-Workspace-Id"])
+
+
 @pytest.fixture
-def factories(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Factories]:
-    with open_client() as client:
+def factories(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[Factories]:
+    def provision(client: TestClient) -> Factories:
         direct, merged = provision_factories(client, isolated_env)
-        yield client, direct, merged
+        return client, direct, merged
+
+    def bind(client: TestClient, spaces: tuple[int, int]) -> Factories:
+        session = login(client, isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        token = session["access_token"]
+        return client, headers(token, spaces[0]), headers(token, spaces[1])
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "mapping",
+        provision, factory_ids, bind,
+    ) as prepared:
+        yield prepared
 
 
 def provision_factories(client: TestClient, env: dict[str, str]) -> tuple[Auth, Auth]:

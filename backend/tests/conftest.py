@@ -21,6 +21,11 @@ from app.infra.worker_queue import Queue
 from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "mcp_warehouse: 预置已落仓和裁决的 MCP 背景数据")
+    config.addinivalue_line("markers", "recognized_review_input: 预置视觉复核用的已识别资料")
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     # PostgreSQL 问答夹具包含真实资料识别、向量索引和外发回放。
     for item in items:

@@ -139,6 +139,7 @@ def test_protocol_closes_transport_writer_after_input_eof() -> None:
     asyncio.run(close_session())
 
 
+@pytest.mark.mcp_warehouse
 def test_input_eof_drains_the_last_accepted_business_response(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -200,6 +201,7 @@ def test_input_eof_drains_the_last_accepted_business_response(
 
 
 @pytest.mark.parametrize("change", ["revoke", "unpublish"])
+@pytest.mark.mcp_warehouse
 def test_queued_business_response_rechecks_authority_at_handoff(
     case: Case, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -283,6 +285,7 @@ def test_queued_business_response_rechecks_authority_at_handoff(
     assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
 
 
+@pytest.mark.mcp_warehouse
 def test_failed_delivery_audit_withholds_response_and_records_denial(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -384,6 +387,7 @@ def waiting_model(
             thread.join()
 
 
+@pytest.mark.mcp_warehouse
 def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
     case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
     monkeypatch: pytest.MonkeyPatch,
@@ -425,6 +429,7 @@ def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
     assert not received_model_headers.is_set() and not waiting_model[0].is_set()
 
 
+@pytest.mark.mcp_warehouse
 def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
     case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
     monkeypatch: pytest.MonkeyPatch,
@@ -484,6 +489,7 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
     "transport",
     ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
 )
+@pytest.mark.mcp_warehouse
 def test_sdk_cancelled_tool_has_one_terminal_audit(
     case: Case, waiting_model: tuple[Event, Event, Event], transport: str
 ) -> None:
@@ -557,6 +563,7 @@ def test_sdk_cancelled_tool_has_one_terminal_audit(
     assert all(marker not in response for marker in (private_input, private_reason, token))
 
 
+@pytest.mark.mcp_warehouse
 def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,6 +620,7 @@ def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
     assert delivered["id"] != after["id"] and delivered["action"] == "mcp.call.query_orders.allowed"
 
 
+@pytest.mark.mcp_warehouse
 def test_closed_connection_marks_undelivered_call_aborted(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -655,6 +663,7 @@ def test_closed_connection_marks_undelivered_call_aborted(
     assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
 
 
+@pytest.mark.mcp_warehouse
 def test_model_exception_keeps_one_denied_tool_audit(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -683,6 +692,7 @@ def test_model_exception_keeps_one_denied_tool_audit(
     assert calls == ["mcp.call.search_documents.denied"]
 
 
+@pytest.mark.mcp_warehouse
 def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissions(
     case: Case,
 ) -> None:
@@ -833,6 +843,7 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
 
 
 @pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.mcp_warehouse
 def test_expired_credential_is_rejected_by_existing_sdk_session(
     case: Case, tmp_path: Path, transport: str
 ) -> None:
@@ -881,6 +892,7 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
     "routing",
     ["standard", "invalid-workspace", "oversized-body", "revoke-during-body", "reopen-sse"],
 )
+@pytest.mark.mcp_warehouse
 def test_revoked_sse_request_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")

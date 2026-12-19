@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
+from os import environ
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -163,7 +164,7 @@ class ReviewSeed:
     identities: tuple[tuple[ObjectId, str], ...]
 
     @classmethod
-    def capture(cls, parties: ReviewParties) -> "ReviewSeed":
+    def capture(cls, parties: ReviewParties | ReviewCase) -> "ReviewSeed":
         return cls(
             int(parties.admin["X-Workspace-Id"]), parties.space_id,
             tuple(
@@ -184,6 +185,26 @@ class ReviewSeed:
         return ReviewParties(
             client, headers(token["access_token"], self.workspace), self.space_id,
             uploader, reviewer, reader, outsider,
+        )
+
+
+@dataclass(frozen=True)
+class RecognizedReviewSeed:
+    parties: ReviewSeed
+    document: ObjectId
+
+    @classmethod
+    def capture(cls, case: ReviewCase) -> "RecognizedReviewSeed":
+        return cls(ReviewSeed.capture(case), case.document_id)
+
+    def open(
+        self, client: TestClient, environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    ) -> ReviewCase:
+        people = self.parties.open(client, environment)
+        provider = configure_review_recognition(client, monkeypatch, PDF.read_bytes())
+        return ReviewCase(
+            client, people.admin, people.space_id, self.document, people.uploader,
+            people.reviewer, people.reader, people.outsider, provider,
         )
 
 
@@ -224,11 +245,31 @@ def review_case(
         create_space(client, admin, "售后服务", [outsider])
         return ReviewParties(client, admin, space_id, uploader, reviewer, reader, outsider)
 
-    with knowledge_library.library_database(monkeypatch), prepared_sqlite_case(
-        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "review",
-        provision, ReviewSeed.capture, lambda client, seed: seed.open(client, isolated_env),
-    ) as prepared:
-        yield upload_review_input(prepared, monkeypatch)
+    def provision_recognized(client: TestClient) -> ReviewCase:
+        prepared = upload_review_input(provision(client), monkeypatch)
+        recognize(prepared)
+        return prepared
+
+    with knowledge_library.library_database(monkeypatch):
+        can_prepare_input = (
+            request.node.get_closest_marker("recognized_review_input") is not None
+            and request.node.get_closest_marker("slow") is None
+            and environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"]
+        )
+        if can_prepare_input:
+            with prepared_sqlite_case(
+                request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+                "recognized", provision_recognized, RecognizedReviewSeed.capture,
+                lambda client, seed: seed.open(client, isolated_env, monkeypatch),
+            ) as prepared:
+                yield prepared
+            return
+
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            "review", provision, ReviewSeed.capture, lambda client, seed: seed.open(client, isolated_env),
+        ) as prepared:
+            yield upload_review_input(prepared, monkeypatch)
 
 
 def upload_review_input(
@@ -240,23 +281,7 @@ def upload_review_input(
     )
 
     original = PDF.read_bytes()
-    provider = PageRecognition(original)
-    # 拟定的应用装配口，仅替换外部识别器，真实产品读取原件、分流、决策和建索引。
-    app = client.app
-    assert isinstance(app, FastAPI)
-    app.state.ocr_provider = provider
-
-    def forbid_http(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
-        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
-
-    async def forbid_async_http(
-        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
-
-    # TestClient 使用 ASGI 传输，正常登录和业务请求不经过 HTTPTransport。
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbid_http)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_async_http)
+    provider = configure_review_recognition(client, monkeypatch, original)
     response = client.post(
         f"{SPACES}/{space_id}/documents",
         headers=uploader.auth,
@@ -282,6 +307,29 @@ def upload_review_input(
     return ReviewCase(
         client, admin, space_id, document_id, uploader, reviewer, reader, outsider, provider
     )
+
+
+def configure_review_recognition(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, original: bytes,
+) -> PageRecognition:
+    provider = PageRecognition(original)
+    # 拟定的应用装配口，仅替换外部识别器，真实产品读取原件、分流、决策和建索引。
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.ocr_provider = provider
+
+    def forbid_http(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
+
+    async def forbid_async_http(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
+
+    # TestClient 使用 ASGI 传输，正常登录和业务请求不经过 HTTPTransport。
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbid_http)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_async_http)
+    return provider
 
 
 def recognize(case: ReviewCase, *, force: bool = False) -> dict[int, JsonObject]:

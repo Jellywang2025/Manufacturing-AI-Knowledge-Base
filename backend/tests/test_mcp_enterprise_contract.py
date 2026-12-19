@@ -9,7 +9,7 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -135,13 +135,15 @@ class Case:
     owners: list[tuple[ObjectId, ObjectId]]
     sales: ObjectId
     other_workspace: ObjectId
+    business_date: date | None = None
 
     @property
     def workspace(self) -> int:
         return int(self.admin["X-Workspace-Id"])
 
     def day(self, offset: int) -> str:
-        return (datetime.now(BUSINESS_TZ).date() + timedelta(days=offset)).isoformat()
+        today = self.business_date or datetime.now(BUSINESS_TZ).date()
+        return (today + timedelta(days=offset)).isoformat()
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,7 @@ class EnterpriseSeed:
     sales: ObjectId
     users: tuple[tuple[str, AccountIdentity], ...]
     owners: tuple[tuple[ObjectId, ObjectId], ...]
+    business_date: date | None
 
     @classmethod
     def capture(cls, fixture: Case) -> "EnterpriseSeed":
@@ -158,6 +161,7 @@ class EnterpriseSeed:
             fixture.workspace, fixture.other_workspace, fixture.sales,
             tuple((scope, actor.identity) for scope, actor in fixture.users.items()),
             tuple(fixture.owners),
+            fixture.business_date,
         )
 
     def open(self, client: TestClient, environment: dict[str, str]) -> Case:
@@ -167,6 +171,7 @@ class EnterpriseSeed:
             headers(token["access_token"], self.other_workspace),
             {scope: actor.enter(client) for scope, actor in self.users},
             list(self.owners), self.sales, self.other_workspace,
+            self.business_date,
         )
 
 
@@ -179,6 +184,15 @@ def case(
     sqlite_case_restore: SqliteCaseRestore,
     sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[Case]:
+    business_date = (
+        datetime.now(BUSINESS_TZ).date()
+        if (
+            request.node.get_closest_marker("mcp_warehouse") is not None
+            and request.node.get_closest_marker("slow") is None
+            and os.environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"]
+        ) else None
+    )
+
     def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "mcp-ac05-a", "脱敏泵厂甲")["id"]
@@ -232,10 +246,13 @@ def case(
             (users["SELF_ONLY"].id, finance),
             (users["UNION"].id, planning),
         ]
-        return Case(client, admin, other_admin, users, owners, sales, other)
+        prepared = Case(client, admin, other_admin, users, owners, sales, other, business_date)
+        if business_date is not None:
+            confirm_ruling(prepared, land_warehouse(prepared))
+        return prepared
 
     with prepared_sqlite_case(
-        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "enterprise",
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, business_date,
         provision,
         EnterpriseSeed.capture,
         lambda client, seed: seed.open(client, isolated_env),
@@ -426,7 +443,8 @@ def publish(case: Case, *, confirm: bool = False) -> httpx.Response:
 
 
 def ready_green(case: Case) -> None:
-    confirm_ruling(case, land_warehouse(case))
+    if case.business_date is None:
+        confirm_ruling(case, land_warehouse(case))
     assert readiness(case)["status"] == "green"  # 拟定 status 及 green/yellow/red 序列化值。
     assert_status(publish(case), 200, 204)
     assert readiness(case)["published"] is True
@@ -816,6 +834,7 @@ def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) 
     "transport",
     ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
 )
+@pytest.mark.mcp_warehouse
 def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(
     case: Case,
     tmp_path: Path,
@@ -887,6 +906,7 @@ def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revoca
     assert_no_plaintext(serialized(audit) + serialized(persisted), token)
 
 
+@pytest.mark.mcp_warehouse
 def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
     case: Case,
 ) -> None:

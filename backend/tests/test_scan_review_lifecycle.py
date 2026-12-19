@@ -57,6 +57,7 @@ def revoke_manage(case: ReviewCase) -> None:
     )
 
 
+@pytest.mark.recognized_review_input
 @pytest.mark.parametrize(
     ("stage", "change", "expected"),
     [

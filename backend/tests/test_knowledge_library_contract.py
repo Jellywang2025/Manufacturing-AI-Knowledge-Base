@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Integer, Select, column, select, values
 from test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -35,6 +36,7 @@ from test_system_contract import (
 from app.core.policy import PermissionContext
 from app.modules.system.models import DataScope
 from tests.raw_warehouse_support import isolated_raw_database
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 
 SPACES = f"{API}/knowledge/spaces"
 DOCUMENTS = f"{API}/knowledge/documents"
@@ -149,10 +151,7 @@ type Library = tuple[TestClient, str, ObjectId]
 def library_users(library: Library) -> LibraryUsers:
     client, token, workspace_id = library
     admin = headers(token, workspace_id)
-    # 从真实列表入口先确认应用已接通资料库，再用现有组织接口构造角色。
-    assert_status(client.get(SPACES, headers=admin), 200)
-    admin_profile = client.get(f"{API}/auth/me", headers=admin)
-    assert_status(admin_profile, 200)
+    admin_id = library_admin_id(client, admin)
     department = create_department(client, admin, "生产部")
     child = create_department(client, admin, "装配班", department["id"])
     other = create_department(client, admin, "办公室")
@@ -176,7 +175,7 @@ def library_users(library: Library) -> LibraryUsers:
     return LibraryUsers(
         client,
         admin,
-        admin_profile.json()["user_id"],
+        admin_id,
         workspace_id,
         space,
         department["id"],
@@ -187,6 +186,67 @@ def library_users(library: Library) -> LibraryUsers:
         outside,
         no_operation,
     )
+
+
+def library_admin_id(client: TestClient, admin: dict[str, str]) -> ObjectId:
+    assert_status(client.get(SPACES, headers=admin), 200)
+    profile = client.get(f"{API}/auth/me", headers=admin)
+    assert_status(profile, 200)
+    return profile.json()["user_id"]
+
+
+@dataclass(frozen=True)
+class LibrarySeed:
+    workspace: ObjectId
+    space: ObjectId
+    department: ObjectId
+    identities: tuple[tuple[ObjectId, str], ...]
+
+    @classmethod
+    def capture(cls, users: LibraryUsers) -> "LibrarySeed":
+        members = (
+            users.parent, users.child, users.secretary, users.colleague,
+            users.outside_space, users.no_operation,
+        )
+        return cls(
+            users.workspace_id, users.space_id, users.department_id,
+            tuple((member.id, member.username) for member in members),
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> LibraryUsers:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        admin = headers(token["access_token"], self.workspace)
+        admin_id = library_admin_id(client, admin)
+
+        def restore_member(identity: ObjectId, name: str) -> Member:
+            session = login(client, name, EMPLOYEE_PASSWORD)
+            return Member(identity, name, headers(session["access_token"], self.workspace))
+
+        parent, child, secretary, colleague, outside, no_operation = (
+            restore_member(identity, name) for identity, name in self.identities
+        )
+        return LibraryUsers(
+            client, admin, admin_id, self.workspace, self.space, self.department,
+            parent, child, secretary, colleague, outside, no_operation,
+        )
+
+
+@pytest.fixture(name="users")
+def library_permission_case(
+    request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch, sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[LibraryUsers]:
+    def provision(client: TestClient) -> LibraryUsers:
+        token, workspace = provision_library(client, isolated_env)
+        return library_users((client, token, workspace))
+
+    with library_database(monkeypatch), prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+        "library_permissions", provision, LibrarySeed.capture,
+        lambda client, seed: seed.open(client, isolated_env),
+    ) as prepared:
+        yield prepared
 
 
 def user_access(member: Member, access: str = "READ") -> JsonObject:
@@ -301,9 +361,8 @@ def assert_filename_only(users: LibraryUsers, member: Member, document_id: Objec
     ids=["公司", "仅本部门", "部门含下级", "指定个人", "组合且个人排除优先"],
 )
 def test_ac03_file_scope_and_space_gate(
-    library: Library, scope_type: str, include_children: bool, allowed: tuple[str, ...]
+    users: LibraryUsers, scope_type: str, include_children: bool, allowed: tuple[str, ...]
 ) -> None:
-    users = library_users(library)
     selected = [user_access(users.secretary)] if scope_type in {"USER", "COMBINED"} else []
     if scope_type == "COMBINED":
         selected.append(user_access(users.child, "DENY"))
@@ -335,8 +394,7 @@ def test_ac03_file_scope_and_space_gate(
         assert_unavailable(users, employee, document_id)
 
 
-def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(library: Library) -> None:
-    users = library_users(library)
+def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(users: LibraryUsers) -> None:
     ordinary = upload(users, "USER", actor=users.parent, user_grants=[user_access(users.parent)])
     assert_readable(users, users.parent, ordinary)
     delegated = upload(
@@ -355,12 +413,12 @@ def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(library: L
     assert FILENAME not in serialized(list_documents(users, users.colleague))
 
 
-def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(library: Library) -> None:
-    users = library_users(library)
+def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(users: LibraryUsers) -> None:
     document_id = upload(users, "COMPANY")
     assert_readable(users, users.parent, document_id)
 
-    client, token, _ = library
+    client = users.client
+    token = users.admin["Authorization"].removeprefix("Bearer ")
     other_workspace = create_workspace(client, token, "acl-partner", "协作工厂")
     other_id = other_workspace["id"]
     other_admin = headers(token, other_id)
@@ -375,9 +433,8 @@ def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(library: Lib
 
 
 def test_ac03_protected_preview_is_personalized_without_delivering_original(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "COMPANY", allow_download=False)
     # 预览是受控内容响应。实际水印视觉位置在固定提交的界面复检当中检查。
     rendered = []
@@ -414,17 +471,15 @@ def test_ac03_protected_preview_is_personalized_without_delivering_original(
     ids=["版本不明", "有效状态不明"],
 )
 def test_ac04_unknown_document_remains_readable_with_exclusion_notice(
-    library: Library, version: str | None, status: str
+    users: LibraryUsers, version: str | None, status: str
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "COMPANY", version=version, status=status)
     assert_readable(users, users.parent, document_id)
     detail = users.client.get(document_url(document_id), headers=users.parent.auth).json()
     assert detail["excluded_from_formal_qa"] is True
 
 
-def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(library: Library) -> None:
-    users = library_users(library)
+def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(users: LibraryUsers) -> None:
     document_id = upload(users, "UNSET", actor=users.parent)
     for employee in (users.parent, users.child, users.secretary, users.colleague):
         assert FILENAME not in serialized(list_documents(users, employee))
@@ -432,9 +487,8 @@ def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(library: 
 
 
 def test_ac09_permission_change_is_audited_and_old_links_follow_current_rights(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(
         users, "USER", user_grants=[user_access(users.parent), user_access(users.child)]
     )
