@@ -196,6 +196,28 @@ def test_stream_delivers_first_model_chunk_before_completion(
                 response = wire.post(endpoint + "/stream", headers=users.parent.auth, json=question)
                 frames = stream_events(response)
                 assert [name for name, _ in frames] == ["delta", "error"]
+                upstream.interrupt_stream = False
+                upstream.resume_stream.clear()
+                upstream.drip_stream = True
+                started = perf_counter()
+                response = wire.post(
+                    endpoint + "/stream",
+                    headers=users.parent.auth,
+                    json=question,
+                    timeout=25,
+                )
+                elapsed = perf_counter() - started
+                upstream.resume_stream.set()
+                frames = stream_events(response)
+                assert [name for name, _ in frames] == ["delta", "error"]
+                assert 18 <= elapsed < 25
+
+                app = client.app
+                assert isinstance(app, FastAPI)
+                with app.state.session_factory() as db:
+                    db.query(ModelInvocation).filter_by(
+                        kind="chat_stream", error_code="MODEL_REQUEST_TIMEOUT"
+                    ).one()
                 persisted = wire.get(endpoint, headers=users.parent.auth).json()
                 assert {item["id"] for item in persisted} == {
                     warm.json()["id"],
@@ -360,14 +382,9 @@ def test_rag_golden_eval(
                     assert parent.json()["citations"]
                     form["parent_question_id"] = parent.json()["id"]
                     before = len(stage.prompts)
+                if case["kind"] in {"followup", "denied", "outside"}:
                     response = client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
-                    result = stream_answer(response)
-                    transmitted = "".join(
-                        data["text"] for name, data in stream_events(response) if name == "delta"
-                    )
-                elif case["kind"] == "denied":
-                    response = client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
-                    result = stream_answer(response, require_delta=False)
+                    result = stream_answer(response, require_delta=case["kind"] == "followup")
                     transmitted = "".join(
                         data["text"] for name, data in stream_events(response) if name == "delta"
                     )
@@ -423,8 +440,12 @@ def test_rag_golden_eval(
                         errors.append("参考资料未进入 Top-10")
                 else:
                     counts["unanswerable"] += 1
-                    if not cited and any(
-                        word in result["answer"] for word in ("没有", "找不到", "无法", "不足")
+                    if (
+                        not cited
+                        and (not transmitted or compact(transmitted) == compact(result["answer"]))
+                        and any(
+                            word in result["answer"] for word in ("没有", "找不到", "无法", "不足")
+                        )
                     ):
                         counts["refused"] += 1
                     else:

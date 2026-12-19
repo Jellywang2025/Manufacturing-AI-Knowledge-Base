@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from json import dumps, loads
 from math import fsum
+from time import monotonic
 from typing import NamedTuple
 
 from sqlalchemy import (
@@ -285,12 +286,27 @@ def permitted_sources(
     return select(source).join(IndexedDocument, queued_or_current(source, model_revision))
 
 
+class RetrievalTimeout(Exception):
+    pass
+
+
+def cap_statement(db: Session, deadline: float | None) -> None:
+    if deadline is None:
+        return
+    budget = int((deadline - monotonic()) * 1000)
+    if budget <= 0:
+        raise RetrievalTimeout
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.set_config("statement_timeout", str(budget), True)))
+
+
 def postgres_candidates(
     db: Session,
     base: Select,
     allowed_ids,
     terms: set[str],
     query: Sequence[float] | None,
+    deadline: float | None,
 ) -> dict[tuple[int, str], float]:
     scores: dict[tuple[int, str], float] = {}
     columns = (Embedding.document_id, Embedding.digest)
@@ -316,6 +332,7 @@ def postgres_candidates(
         nearest = (
             base_dense.with_only_columns(*columns, distance).order_by(distance).limit(POOL_LIMIT)
         )
+        cap_statement(db, deadline)
         for document, key, value in db.execute(nearest):
             similarity = 1 - float(value)
             if similarity >= MIN_SIMILARITY:
@@ -344,6 +361,7 @@ def postgres_candidates(
             )
             .limit(POOL_LIMIT)
         )
+        cap_statement(db, deadline)
         for doc, key, doc_terms, fuzzy in db.execute(lexical):
             weight = max(lexical_weight(terms, doc_terms), fuzzy if fuzzy >= 0.4 else 0.0)
             if weight:
@@ -370,7 +388,9 @@ def rank(
     query: Sequence[float] | None,
     *,
     documents: set[int] | None = None,
+    deadline: float | None = None,
 ) -> list[Match]:
+    cap_statement(db, deadline)
     source = permitted_sources(context, space, model_revision, documents).subquery()
     base = (
         select(
@@ -388,14 +408,17 @@ def rank(
     terms = search_terms(question)
     if db.get_bind().dialect.name == "postgresql":
         allowed_ids = select(func.array_agg(source.c.document_id)).scalar_subquery()
-        scores = postgres_candidates(db, base, allowed_ids, terms, query)
+        scores = postgres_candidates(db, base, allowed_ids, terms, query, deadline)
         if not scores:
             return []
+        cap_statement(db, deadline)
         rows = db.execute(base.where(tuple_(Embedding.document_id, Embedding.digest).in_(scores)))
     else:
         sqlite_rows = db.execute(base).all()
         scores = {}
         for row, *_ in sqlite_rows:
+            if deadline is not None and monotonic() >= deadline:
+                raise RetrievalTimeout
             score = lexical_weight(terms, row.terms)
             if query is not None and row.dimensions == len(query):
                 similarity = fsum(

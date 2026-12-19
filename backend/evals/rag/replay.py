@@ -42,6 +42,7 @@ class Replay:
     rejected_formats: set[str] = field(default_factory=set)
     oversized_chat: bool = False
     drip_chat: bool = False
+    drip_stream: bool = False
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
     pause_embedding: bool = False
     embedding_received: Event = field(default_factory=Event)
@@ -153,6 +154,18 @@ def replay_model() -> Iterator[Replay]:
                     self.end_headers()
                     self.wfile.write(first)
                     self.wfile.flush()
+                elif replay.drip_stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(wire[0].encode())
+                    self.wfile.flush()
+                    try:
+                        while not replay.resume_stream.wait(0.25):
+                            self.wfile.write(b": upstream alive\n\n")
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
                 elif replay.pause_stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")

@@ -1,6 +1,7 @@
+from asyncio import CancelledError, run
 from base64 import b64encode
-from collections.abc import AsyncIterator, Callable, Generator, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -8,12 +9,12 @@ from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
 import httpx
-from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, OpenAI, Stream
+from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, AsyncStream
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import JSON, DateTime, String
@@ -21,7 +22,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from tenacity import (
     AsyncRetrying,
-    Retrying,
     retry_if_exception,
     stop_after_attempt,
     wait_exponential,
@@ -35,6 +35,7 @@ from app.infra.embed_client import (
     EMBEDDING_MODEL_REVISION,
     EmbedClient,
     EmbeddingUnavailable,
+    model_tls,
     normalize_vectors,
 )
 from app.modules.system.models import utc_now
@@ -131,26 +132,6 @@ class ModelResponseLimit(Exception):
     pass
 
 
-class BoundedModelStream(httpx.SyncByteStream):
-    def __init__(self, stream: httpx.SyncByteStream, limit: int, deadline: float):
-        self.stream = stream
-        self.limit = limit
-        self.deadline = deadline
-
-    def __iter__(self) -> Iterator[bytes]:
-        total = 0
-        for chunk in self.stream:
-            total += len(chunk)
-            if total > self.limit or monotonic() >= self.deadline:
-                raise ModelResponseLimit
-            yield chunk
-        if monotonic() >= self.deadline:
-            raise ModelResponseLimit
-
-    def close(self) -> None:
-        self.stream.close()
-
-
 class BoundedAsyncModelStream(httpx.AsyncByteStream):
     def __init__(self, stream: httpx.AsyncByteStream, limit: int):
         self.stream = stream
@@ -168,27 +149,28 @@ class BoundedAsyncModelStream(httpx.AsyncByteStream):
         await self.stream.aclose()
 
 
-class AuthorizedRequestBody(httpx.SyncByteStream):
-    def __init__(self, stream: httpx.SyncByteStream, authorize: AuthorizeBody):
+class AuthorizedRequestBody(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream, authorize: AuthorizeBody):
         self.stream = stream
         self.authorize = authorize
         self.permission = ExitStack()
 
-    def __iter__(self) -> Iterator[bytes]:
+    async def __aiter__(self) -> AsyncIterator[bytes]:
         self.permission.enter_context(self.authorize())
         try:
-            yield from self.stream
+            async for block in self.stream:
+                yield block
         finally:
             self.permission.close()
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
         try:
             self.permission.close()
         finally:
-            self.stream.close()
+            await self.stream.aclose()
 
 
-class StreamingModelRequestClient(httpx.Client):
+class StreamingModelRequestClient(httpx.AsyncClient):
     def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
         request = super().build_request(method, url, **kwargs)
         # 让任何实际消费请求体的传输适配器都经过授权流，包括使用 Request.read 的适配器。
@@ -312,7 +294,7 @@ class ModelGateway:
         except ModelUnavailable:
             error_code = "MODEL_UNAVAILABLE"
             raise
-        except GeneratorExit:
+        except (CancelledError, GeneratorExit):
             error_code = "MODEL_CANCELLED"
             raise
         except Exception:
@@ -337,124 +319,14 @@ class ModelGateway:
                 except SQLAlchemyError:
                     logger.error("模型调用观测写入失败 kind=%s", kind)
 
-    @contextmanager
-    def _client(
+    @asynccontextmanager
+    async def _async_client(
         self,
         config: ModelConfig,
         authorize: AuthorizeBody | None,
-        authorize_body: AuthorizeBody | None,
-        *,
-        model: str | None = None,
-        response_limit: int = 100_000,
-    ) -> Iterator[OpenAI]:
-        if not self.available(config):
-            raise ModelUnavailable
-        validate_model_url(config.base_url)
-        secret = config.api_key.get_secret_value()
-        if any(
-            contains_model_key(value, secret)
-            for value in (config.base_url, model or config.model_name)
-        ):
-            raise ModelUnavailable
-
-        denied: Exception | None = None
-        deadline = monotonic() + 20
-        bodies = ExitStack()
-
-        def check_authority() -> None:
-            nonlocal denied
-            if authorize is not None:
-                try:
-                    with authorize():
-                        pass
-                except Exception as error:
-                    denied = error
-                    raise
-
-        def check_connected(event: str, _details: dict[str, Any]) -> None:
-            if event == "http11.send_request_headers.started":
-                check_authority()
-
-        def check(request: httpx.Request) -> None:
-            if monotonic() >= deadline:
-                raise ModelResponseLimit
-            if not secret:
-                request.headers.pop("Authorization", None)
-            # 公共请求钩子在发送前重检，调用返回时数据库事务已经释放。
-            check_authority()
-            if authorize_body is not None:
-                request.extensions["trace"] = check_connected
-                if not isinstance(request.stream, httpx.SyncByteStream):
-                    raise ModelResponseLimit
-
-                @contextmanager
-                def guarded_body(guard: AuthorizeBody) -> Iterator[None]:
-                    nonlocal denied
-                    try:
-                        with guard():
-                            yield
-                    except Exception as error:
-                        denied = error
-                        raise
-
-                body = AuthorizedRequestBody(request.stream, partial(guarded_body, authorize_body))
-                bodies.callback(body.close)
-                request.stream = body
-
-        def bound_response(response: httpx.Response) -> None:
-            if declared_body_exceeds(response, response_limit) or not isinstance(
-                response.stream, httpx.SyncByteStream
-            ):
-                response.close()
-                raise ModelResponseLimit
-            response.stream = BoundedModelStream(response.stream, response_limit, deadline)
-
-        with (
-            bodies,
-            OpenAI(
-                base_url=config.base_url,
-                api_key=secret or "no-local-credential",
-                admin_api_key="",
-                organization="",
-                project="",
-                max_retries=0,
-                http_client=(
-                    StreamingModelRequestClient if authorize_body is not None else httpx.Client
-                )(
-                    timeout=httpx.Timeout(12, connect=4, write=4),
-                    follow_redirects=False,
-                    trust_env=False,
-                    headers={"Accept-Encoding": "identity"},
-                    event_hooks={"request": [check], "response": [bound_response]},
-                ),
-            ) as client,
-        ):
-            try:
-                yield client
-            except APIConnectionError as error:
-                if denied is not None and error.__cause__ is denied:
-                    raise denied from None
-                if isinstance(error.__cause__, ModelResponseLimit):
-                    raise error.__cause__ from None
-                raise
-
-    @staticmethod
-    def _retry() -> Retrying:
-        return Retrying(
-            reraise=True,
-            retry=retry_if_exception(retry_model),
-            stop=stop_after_attempt(2),
-            wait=wait_exponential(multiplier=0.15, max=0.4),
-        )
-
-    async def _json_requests(
-        self,
-        config: ModelConfig,
-        authorize: AuthorizeBody | None,
-        operation: str,
-        payloads: list[dict[str, Any]],
         response_limit: int,
-    ) -> Any:
+        authorize_body: AuthorizeBody | None = None,
+    ) -> AsyncIterator[AsyncOpenAI]:
         if not self.available(config):
             raise ModelUnavailable
         validate_model_url(config.base_url)
@@ -468,15 +340,44 @@ class ModelGateway:
                 with authorize():
                     pass
 
-        async def check(request: httpx.Request) -> None:
+        bodies = ExitStack()
+
+        async def check_authority() -> None:
             nonlocal denied
-            if not secret:
-                request.headers.pop("Authorization", None)
             try:
                 await anyio.to_thread.run_sync(authorize_request, abandon_on_cancel=True)
             except Exception as error:
                 denied = error
                 raise
+
+        async def check_connected(event: str, _details: dict[str, Any]) -> None:
+            if event == "http11.send_request_headers.started":
+                await check_authority()
+
+        @contextmanager
+        def hold_body_authority(guard: AuthorizeBody) -> Iterator[None]:
+            nonlocal denied
+            try:
+                with guard():
+                    yield
+            except Exception as error:
+                denied = error
+                raise
+
+        async def check(request: httpx.Request) -> None:
+            if not secret:
+                request.headers.pop("Authorization", None)
+            if authorize is not None:
+                await check_authority()
+                request.extensions["trace"] = check_connected
+            if authorize_body is not None:
+                if not isinstance(request.stream, httpx.AsyncByteStream):
+                    raise ModelResponseLimit
+                body = AuthorizedRequestBody(
+                    request.stream, partial(hold_body_authority, authorize_body)
+                )
+                bodies.callback(body.permission.close)
+                request.stream = body
 
         async def bound(response: httpx.Response) -> None:
             if declared_body_exceeds(response, response_limit) or not isinstance(
@@ -487,8 +388,7 @@ class ModelGateway:
             response.stream = BoundedAsyncModelStream(response.stream, response_limit)
 
         try:
-            # 一个取消域覆盖连接、响应体、结构化回退和重试。
-            with anyio.fail_after(20):
+            with bodies:
                 async with AsyncOpenAI(
                     base_url=config.base_url,
                     api_key=secret or "no-local-credential",
@@ -496,41 +396,66 @@ class ModelGateway:
                     organization="",
                     project="",
                     max_retries=0,
-                    http_client=httpx.AsyncClient(
+                    http_client=(
+                        StreamingModelRequestClient
+                        if authorize_body is not None
+                        else httpx.AsyncClient
+                    )(
                         timeout=httpx.Timeout(12, connect=4, write=4),
+                        verify=model_tls(),
                         follow_redirects=False,
                         trust_env=False,
                         headers={"Accept-Encoding": "identity"},
                         event_hooks={"request": [check], "response": [bound]},
                     ),
                 ) as client:
-                    create = (
-                        client.embeddings.create
-                        if operation == "embedding"
-                        else client.chat.completions.create
-                    )
-
-                    async def send(payload: dict[str, Any]) -> Any:
-                        return await create(**payload)
-
-                    retry = AsyncRetrying(
-                        reraise=True,
-                        retry=retry_if_exception(retry_model),
-                        stop=stop_after_attempt(2),
-                        wait=wait_exponential(multiplier=0.15, max=0.4),
-                    )
-                    for index, payload in enumerate(payloads):
-                        try:
-                            return await retry(send, payload)
-                        except APIStatusError as error:
-                            if index == len(payloads) - 1 or error.status_code not in {400, 422}:
-                                raise
+                    yield client
         except APIConnectionError as error:
             if denied is not None and error.__cause__ is denied:
                 raise denied from None
             if isinstance(error.__cause__, ModelResponseLimit):
                 raise error.__cause__ from None
             raise
+
+    @staticmethod
+    def _async_retry() -> AsyncRetrying:
+        return AsyncRetrying(
+            reraise=True,
+            retry=retry_if_exception(retry_model),
+            stop=stop_after_attempt(2),
+            wait=wait_exponential(multiplier=0.15, max=0.4),
+        )
+
+    async def _json_requests(
+        self,
+        config: ModelConfig,
+        authorize: AuthorizeBody | None,
+        operation: str,
+        payloads: list[dict[str, Any]],
+        response_limit: int,
+        timeout: float,
+        authorize_body: AuthorizeBody | None = None,
+    ) -> Any:
+        # 一个取消域覆盖连接、响应体、结构化回退和重试。
+        with anyio.fail_after(timeout):
+            async with self._async_client(
+                config, authorize, response_limit, authorize_body
+            ) as client:
+                create = (
+                    client.embeddings.create
+                    if operation == "embedding"
+                    else client.chat.completions.create
+                )
+
+                async def send(payload: dict[str, Any]) -> Any:
+                    return await create(**payload)
+
+                for index, payload in enumerate(payloads):
+                    try:
+                        return await self._async_retry()(send, payload)
+                    except APIStatusError as error:
+                        if index == len(payloads) - 1 or error.status_code not in {400, 422}:
+                            raise
         raise ModelUnavailable
 
     def embeddings(
@@ -541,6 +466,7 @@ class ModelGateway:
         authorize: AuthorizeBody | None = None,
         authorize_body: AuthorizeBody | None = None,
         local_timeout: float = 5.0,
+        remote_timeout: float = 20.0,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
@@ -554,20 +480,17 @@ class ModelGateway:
                 return self._local.embed(texts, timeout=local_timeout)
             endpoint = endpoint.model_copy(update={"model_name": model})
             payload = {"model": model, "input": texts, "encoding_format": "float"}
-            if authorize_body is None:
-                response = anyio.run(
-                    self._json_requests,
+            response = run(
+                self._json_requests(
                     endpoint,
                     authorize,
                     "embedding",
                     [payload],
                     16_000_000,
+                    remote_timeout,
+                    authorize_body,
                 )
-            else:
-                with self._client(
-                    endpoint, authorize, authorize_body, response_limit=16_000_000
-                ) as client:
-                    response = self._retry()(client.embeddings.create, **payload)
+            )
             entries = sorted(response.data, key=lambda entry: entry.index)
             if [entry.index for entry in entries] != list(range(len(texts))):
                 raise ValueError
@@ -661,26 +584,17 @@ class ModelGateway:
                 for schema in formats
             ]
         with self._observe("chat", prompt_version, config.model_name, secret) as usage:
-            if authorize_body is None:
-                response = anyio.run(
-                    self._json_requests,
+            response = run(
+                self._json_requests(
                     config,
                     authorize,
                     "chat",
                     payloads,
                     100_000,
+                    20,
+                    authorize_body,
                 )
-            else:
-                with self._client(config, authorize, authorize_body) as client:
-                    for index, args in enumerate(payloads):
-                        try:
-                            response = self._retry()(client.chat.completions.create, **args)
-                            break
-                        except APIStatusError as error:
-                            if index == len(payloads) - 1 or error.status_code not in {400, 422}:
-                                raise
-                    else:
-                        raise ModelUnavailable
+            )
             self._record_usage(usage, response)
             choice = next(iter(response.choices), None)
             if choice is None or getattr(choice, "finish_reason", None) in {
@@ -695,7 +609,7 @@ class ModelGateway:
                 content = AnswerPayload.model_validate_json(content).answer
             return self._answer_text(content, secret)
 
-    def stream_answer(
+    async def stream_answer(
         self,
         config: ModelConfig,
         question: str,
@@ -703,51 +617,65 @@ class ModelGateway:
         parent: str | None,
         *,
         authorize: AuthorizeBody | None = None,
-    ) -> Generator[str, None, None]:
+    ) -> AsyncGenerator[str, None]:
         secret = config.api_key.get_secret_value()
         payload = self._payload(config, question, evidence, parent, qa=True)
-        with (
-            self._observe("chat_stream", QA_PROMPT_VERSION, config.model_name, secret) as usage,
-            self._client(config, authorize, None) as client,
-        ):
-            create = client.chat.completions.create
-            try:
-                result = self._retry()(
-                    create, **payload, stream=True, stream_options={"include_usage": True}
-                )
-            except APIStatusError as error:
-                if error.status_code not in {400, 422}:
-                    raise
-                result = self._retry()(create, **payload, stream=True)
-            stream = cast(Stream[ChatCompletionChunk], result)
-            complete = ""
-            delivered = 0
-            stopped = False
-            with stream:
-                for chunk in stream:
-                    self._record_usage(usage, chunk)
-                    if not chunk.choices:
-                        continue
-                    choice = chunk.choices[0]
-                    stopped = stopped or choice.finish_reason == "stop"
-                    if choice.finish_reason in {"length", "content_filter"}:
-                        raise ValueError
-                    delta = choice.delta.content
-                    if not isinstance(delta, str) or not delta:
-                        continue
-                    complete += delta
-                    if len(complete) > 8000 or contains_model_key(complete, secret):
-                        raise ValueError
-                    # 保留可能是凭据前缀的尾部，避免凭据跨帧回显。
-                    boundary = len(complete)
-                    if secret:
-                        for count in range(min(len(secret) - 1, boundary), 0, -1):
-                            if complete.endswith(secret[:count]):
-                                boundary -= count
-                                break
-                    if boundary > delivered:
-                        yield complete[delivered:boundary]
-                        delivered = boundary
+        deadline = monotonic() + 20
+        with self._observe("chat_stream", QA_PROMPT_VERSION, config.model_name, secret) as usage:
+            async with self._async_client(config, authorize, 100_000) as client:
+
+                async def start(*, include_usage: bool) -> AsyncStream[ChatCompletionChunk]:
+                    if include_usage:
+                        return await client.chat.completions.create(
+                            **payload, stream=True, stream_options={"include_usage": True}
+                        )
+                    return await client.chat.completions.create(**payload, stream=True)
+
+                with anyio.fail_after(max(0, deadline - monotonic())):
+                    try:
+                        stream = await self._async_retry()(start, include_usage=True)
+                    except APIStatusError as error:
+                        if error.status_code not in {400, 422}:
+                            raise
+                        stream = await self._async_retry()(start, include_usage=False)
+                complete = ""
+                delivered = 0
+                stopped = False
+                chunks = aiter(stream)
+                try:
+                    while True:
+                        # 每次读取共用一个绝对截止时间，取消域在向浏览器发送前退出。
+                        try:
+                            with anyio.fail_after(max(0, deadline - monotonic())):
+                                chunk = await anext(chunks)
+                        except StopAsyncIteration:
+                            break
+                        self._record_usage(usage, chunk)
+                        if not chunk.choices:
+                            continue
+                        choice = chunk.choices[0]
+                        stopped = stopped or choice.finish_reason == "stop"
+                        if choice.finish_reason in {"length", "content_filter"}:
+                            raise ValueError
+                        delta = choice.delta.content
+                        if not isinstance(delta, str) or not delta:
+                            continue
+                        complete += delta
+                        if len(complete) > 8000 or contains_model_key(complete, secret):
+                            raise ValueError
+                        # 保留可能是凭据前缀的尾部，避免凭据跨帧回显。
+                        boundary = len(complete)
+                        if secret:
+                            for count in range(min(len(secret) - 1, boundary), 0, -1):
+                                if complete.endswith(secret[:count]):
+                                    boundary -= count
+                                    break
+                        if boundary > delivered:
+                            yield complete[delivered:boundary]
+                            delivered = boundary
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await stream.close()
             if not stopped:
                 raise ValueError
             self._answer_text(complete, secret)
