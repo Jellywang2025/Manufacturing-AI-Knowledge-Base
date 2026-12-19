@@ -403,14 +403,17 @@ UNSPECIFIED_CODE = {
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
     "TBA", "TBC", "UNDERREVIEW", "AWAITINGAPPROVAL", "NOTASSIGNED",
 }
+NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]|代[号號])"
+MISSING_NUMBER = r"(?:尚|[暂暫]|仍)?(?:[无無]|缺少?)"
 UNRESOLVED_NUMBER = re.compile(
     r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
     r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"
     r"[\u3400-\u9fff]{0,8}|"
     r"(?:[编編][号號]|[审審][核批]|核[对對准準]|[确確][认認]|[录錄]入|分配)"
     r"[\u3400-\u9fff]{0,8}(?:中|待定|(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?)"
-    r"(?:[结結]束|完成|通[过過]|[办辦][结結]|[签簽][发發]))|"
-    r"(?:尚|[暂暫]|仍)?(?:[无無]|缺少?)[\u3400-\u9fff]{0,8}(?:[编編][号號码碼]|[号號][码碼]|代[号號])|"
+    r"[\u3400-\u9fff]{0,8}(?:[结結]束|完成|通[过過]|[办辦][结結]|[签簽][发發]))|"
+    rf"{MISSING_NUMBER}[\u3400-\u9fff]{{0,8}}{NUMBER_NAME}|"
+    rf"[\u3400-\u9fff]{{0,8}}{NUMBER_NAME}(?:目前)?{MISSING_NUMBER}|"
     r"不[适適]用[于於][\u3400-\u9fff]{1,8}"
 )
 
