@@ -600,6 +600,7 @@ def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(ca
     )
     assert_status(original, 201)
     document_id = original.json()["id"]
+    contract.recognized(case.client, case.users["ALL"].auth, document_id)
     api = cast(FastAPI, case.client.app)
     with api.state.session_factory() as db:
         receipt = db.get(AttachmentTransfer, (attachment_id, space_id))
