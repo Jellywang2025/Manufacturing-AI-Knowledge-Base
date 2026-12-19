@@ -49,8 +49,9 @@ SPOKEN_QUANTITY = (
     rf"(?<!第)(?:[{CHINESE_DIGITS}几幾数數]\s*[十拾百佰千仟万萬亿億]|"
     rf"[十拾]\s*[{CHINESE_DIGITS}]|[十拾百佰千仟]\s*[万萬亿億]|[万萬]\s*[亿億])"
 )
-ISO_CURRENCY_PATTERN = "|".join(ISO_CURRENCY_CODES)
-CURRENCY_MARKER = rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])(?i:{ISO_CURRENCY_PATTERN}|RMB)(?![A-Za-z]))"
+# OCR 可能在同一币种代码的字母间插入空白，仍保持代码两端的字母边界。
+ISO_CURRENCY_PATTERN = "|".join(r"[ \t]*".join(code) for code in (*ISO_CURRENCY_CODES, "RMB"))
+CURRENCY_MARKER = rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])(?i:{ISO_CURRENCY_PATTERN})(?![A-Za-z]))"
 APPROXIMATION_WORD = (
     r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接近|超[过過]|逾|至少|至多|不到|不足|近|[≈~]|"
     r"(?:不(?:得|能|可)?)?[低高大小多少][于於]|[达達]到?|[<>≤≥]=?)"

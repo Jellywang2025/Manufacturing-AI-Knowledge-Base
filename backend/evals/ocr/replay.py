@@ -25,9 +25,9 @@ MIN_RELEASE = 0.70
 ORACLE_DIGIT = "壹贰貳叁參肆伍陆陸柒捌玖〇零一二三四五六七八九两兩"
 ORACLE_NUMERAL = rf"[{ORACLE_DIGIT}拾佰仟万萬亿億十百千廿卅]"
 ORACLE_STANDARD_CURRENCIES = "|".join(r"[ \t]*".join(name) for name in CHINESE_CURRENCY_NAMES)
-ORACLE_ISO_CODES = "|".join(ISO_CURRENCY_CODES)
+ORACLE_ISO_CODES = "|".join(r"[ \t]*".join(code) for code in (*ISO_CURRENCY_CODES, "RMB"))
 ORACLE_CURRENCY = (
-    rf"(?:{ORACLE_STANDARD_CURRENCIES}|(?<![A-Za-z])(?i:{ORACLE_ISO_CODES}|RMB)(?![A-Za-z])|"
+    rf"(?:{ORACLE_STANDARD_CURRENCIES}|(?<![A-Za-z])(?i:{ORACLE_ISO_CODES})(?![A-Za-z])|"
     r"人民[币幣]|(?:美[国國]?|加(?:拿大)?|澳(?:大利[亚亞]|洲|[门門])?|[纽紐](?:西[兰蘭])?|"
     r"新(?:西[兰蘭]|加坡|[台臺])?|香?港|[欧歐]|日(?:本)?|[台臺][湾灣]?|[韩韓][国國]?)[元圆圓币幣]|美金|"
     r"[\u3400-\u9fff]{0,5}(?:[盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|"
@@ -138,10 +138,11 @@ ORACLE_NUMBER_WORKFLOW = (
 ORACLE_NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
 ORACLE_NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 ORACLE_NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
-ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦])"
+ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
 ORACLE_NUMBER_IN_PROGRESS = (
     r"(?:目前|已(?:[经經])?|尚|仍|[暂暫]){0,2}"
     rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}"
+    rf"(?:[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WAITING})?"
     r"(?:[\u3400-\u9fff]{0,8}(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?))?|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
