@@ -45,16 +45,15 @@ def search_schemas(connection: Connection) -> tuple[str, str]:
     # 已迁移的数据库在连接使用期间保持扩展命名空间，避免每次排序查两遍系统表。
     key = "qa_extension_schemas"
     if key not in connection.info:
-        schemas = dict(
-            connection.execute(
-                text("""
+        located = connection.execute(
+            text("""
             SELECT ext.extname, ns.nspname
             FROM pg_catalog.pg_extension ext
             JOIN pg_catalog.pg_namespace ns ON ns.oid = ext.extnamespace
             WHERE ext.extname IN ('vector', 'pg_trgm')
         """)
-            ).all()
-        )
+        ).all()
+        schemas: dict[str, str] = {extension: namespace for extension, namespace in located}
         if "vector" not in schemas or "pg_trgm" not in schemas:
             raise RuntimeError("数据库缺少问答检索扩展")
         connection.info[key] = (schemas["vector"], schemas["pg_trgm"])
