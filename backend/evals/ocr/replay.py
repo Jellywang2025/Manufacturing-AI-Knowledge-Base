@@ -140,10 +140,21 @@ ORACLE_NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|�
 ORACLE_NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 ORACLE_NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
 ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+ORACLE_NUMBER_ASPECT = (
+    rf"(?:目前|[当當]前|[现現]在|[届屆][时時]|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
+    rf"{ORACLE_NUMBER_ACTIVE}|{ORACLE_NUMBER_UNFINISHED})"
+)
+ORACLE_NUMBER_LINK = r"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?"
+ORACLE_ACTION = re.compile(rf"(?P<waiting>{ORACLE_NUMBER_WAITING})|{ORACLE_NUMBER_WORKFLOW}")
+ORACLE_ACTION_PREFIX = re.compile(
+    rf"{ORACLE_NUMBER_ASPECT}{ORACLE_NUMBER_LINK}"
+    rf"(?:(?:[^\W_]{{1,24}}[中内內上里裏]|[A-Za-z][A-Za-z0-9]{{0,19}}){ORACLE_NUMBER_LINK})?$"
+)
+ORACLE_WAITING_CONTINUATION = re.compile(
+    rf"中|[阶階]段|[状狀][态態]|{ORACLE_NUMBER_WAITING}|{ORACLE_NUMBER_UNFINISHED}{ORACLE_NUMBER_WORKFLOW}"
+)
 ORACLE_NUMBER_IN_PROGRESS = (
-    rf"(?:目前|[当當]前|[现現]在|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
-    rf"{ORACLE_NUMBER_ACTIVE}|{ORACLE_NUMBER_UNFINISHED}){{0,3}}"
-    rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}\w*|"
+    rf"{ORACLE_NUMBER_ASPECT}{{0,3}}{ORACLE_NUMBER_LINK}{ORACLE_NUMBER_WAITING}\w*|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
@@ -261,6 +272,15 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
     return recognize(render_corpus(), True, provider)
 
 
+def reports_unfinished_workflow(text: str) -> bool:
+    for action in ORACLE_ACTION.finditer(text):
+        if ORACLE_ACTION_PREFIX.search(text[:action.start()]):
+            return True
+        if action["waiting"] and ORACLE_WAITING_CONTINUATION.match(text, action.end()):
+            return True
+    return False
+
+
 def has_located_value(row: Row, line_text: str) -> bool:
     original = normalize("NFKC", line_text).strip()
     _, colon, suffix = original.partition(":")
@@ -273,6 +293,7 @@ def has_located_value(row: Row, line_text: str) -> bool:
         ORACLE_LOCATED[row.field].fullmatch(text) is not None
         and placeholder.upper() not in ORACLE_CODE_PLACEHOLDERS
         and ORACLE_UNASSIGNED_CODE.fullmatch(placeholder) is None
+        and (row.field != "contract_number" or not reports_unfinished_workflow(text))
     )
 
 

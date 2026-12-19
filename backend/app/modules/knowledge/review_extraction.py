@@ -420,11 +420,22 @@ NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[
 NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
 NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+NUMBER_ASPECT = (
+    rf"(?:目前|[当當]前|[现現]在|[届屆][时時]|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
+    rf"{NUMBER_ACTIVE}|{NUMBER_UNFINISHED})"
+)
+NUMBER_ASPECT_LINK = r"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?"
+NUMBER_PROCESS_LOCATION = r"(?:[^\W_]{1,24}[中内內上里裏]|[A-Za-z][A-Za-z0-9]{0,19})"
+NUMBER_PHASE = r"(?:中|[阶階]段|[状狀][态態])"
+NUMBER_PROCESS_NOTE = re.compile(
+    # 流程叙述有时态配动作，或等待配后续动作。部件分隔符仍保留在编号中。
+    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?"
+    rf"(?:{NUMBER_WAITING}|{NUMBER_WORKFLOW})|"
+    rf"{NUMBER_WAITING}(?:{NUMBER_PHASE}|{NUMBER_WAITING}|{NUMBER_UNFINISHED}{NUMBER_WORKFLOW})"
+)
 NUMBER_IN_PROGRESS = (
     # 以等待状态开头的整段是流程说明，后续等待事项不会使它成为合同编号。
-    rf"(?:目前|[当當]前|[现現]在|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
-    rf"{NUMBER_ACTIVE}|{NUMBER_UNFINISHED}){{0,3}}"
-    rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{NUMBER_WAITING}\w*|"
+    rf"{NUMBER_ASPECT}{{0,3}}{NUMBER_ASPECT_LINK}{NUMBER_WAITING}\w*|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
@@ -447,6 +458,7 @@ def valid_contract_number(value: str) -> bool:
         CONTRACT_ID_VALUE.fullmatch(value) is not None
         and marker not in UNSPECIFIED_NUMBER and marker.upper() not in UNSPECIFIED_CODE
         and UNRESOLVED_NUMBER.fullmatch(marker) is None
+        and NUMBER_PROCESS_NOTE.search(value) is None
     )
 
 
