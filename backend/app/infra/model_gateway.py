@@ -1,13 +1,20 @@
-from asyncio import CancelledError, run
+from asyncio import CancelledError, create_task, get_running_loop, run
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
+from threading import Event
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
@@ -153,21 +160,43 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
     def __init__(self, stream: httpx.AsyncByteStream, authorize: AuthorizeBody):
         self.stream = stream
         self.authorize = authorize
-        self.permission = ExitStack()
+        self.finished = Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        self.permission.enter_context(self.authorize())
+        loop = get_running_loop()
+        ready = loop.create_future()
+
+        def signal(error: Exception | None) -> None:
+            if not ready.done():
+                ready.set_result(error)
+
+        def hold() -> Exception | None:
+            try:
+                with self.authorize():
+                    loop.call_soon_threadsafe(signal, None)
+                    self.finished.wait()
+            except Exception as error:  # noqa: BLE001 - 授权失败须原样交还请求。
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(signal, error)
+                return error
+            return None
+
+        guard = create_task(anyio.to_thread.run_sync(hold, abandon_on_cancel=True))
         try:
+            if (error := await ready) is not None:
+                raise error
+            if anyio.current_time() >= anyio.current_effective_deadline():
+                raise TimeoutError
             async for block in self.stream:
                 yield block
         finally:
-            self.permission.close()
+            self.finished.set()
+            if ready.done() and not ready.cancelled() and (error := await guard) is not None:
+                raise error
 
     async def aclose(self) -> None:
-        try:
-            self.permission.close()
-        finally:
-            await self.stream.aclose()
+        self.finished.set()
+        await self.stream.aclose()
 
 
 class StreamingModelRequestClient(httpx.AsyncClient):
@@ -235,6 +264,10 @@ class ModelGateway:
     def mock_mode(self) -> bool:
         return self._mock
 
+    @property
+    def uses_local_embeddings(self) -> bool:
+        return self._local is not None
+
     def embedding_model(self, config: ModelConfig) -> str:
         if config.embedding_override is not None:
             return config.embedding_override.model_name
@@ -263,6 +296,8 @@ class ModelGateway:
         prompt_version: str,
         model_name: str,
         secret: str,
+        *,
+        defer: list[ModelInvocation] | None = None,
     ) -> Iterator[dict[str, int]]:
         started = monotonic()
         usage: dict[str, int] = {}
@@ -301,23 +336,45 @@ class ModelGateway:
             error_code = "MODEL_INTERRUPTED"
             raise
         finally:
-            if self._factory is not None:
-                try:
-                    with self._factory.begin() as db:
-                        db.add(
-                            ModelInvocation(
-                                kind=kind,
-                                prompt_version=prompt_version,
-                                model_name=""
-                                if contains_model_key(model_name, secret)
-                                else model_name,
-                                latency_ms=round((monotonic() - started) * 1000),
-                                usage=usage or None,
-                                error_code=error_code,
-                            )
-                        )
-                except SQLAlchemyError:
-                    logger.error("模型调用观测写入失败 kind=%s", kind)
+            row = ModelInvocation(
+                kind=kind,
+                prompt_version=prompt_version,
+                model_name="" if contains_model_key(model_name, secret) else model_name,
+                latency_ms=round((monotonic() - started) * 1000),
+                usage=usage or None,
+                error_code=error_code,
+            )
+            if defer is None:
+                self._record_invocation(row)
+            else:
+                defer.append(row)
+
+    def _record_invocation(self, row: ModelInvocation) -> None:
+        if self._factory is not None:
+            try:
+                with self._factory.begin() as db:
+                    db.add(row)
+            except SQLAlchemyError:
+                logger.error("模型调用观测写入失败 kind=%s", row.kind)
+
+    @asynccontextmanager
+    async def _observe_stream(self, config: ModelConfig) -> AsyncIterator[dict[str, int]]:
+        observations: list[ModelInvocation] = []
+        try:
+            with self._observe(
+                "chat_stream",
+                QA_PROMPT_VERSION,
+                config.model_name,
+                config.api_key.get_secret_value(),
+                defer=observations,
+            ) as usage:
+                yield usage
+        finally:
+            if observations:
+                with anyio.move_on_after(1, shield=True):
+                    await anyio.to_thread.run_sync(
+                        self._record_invocation, observations[0], abandon_on_cancel=True
+                    )
 
     @asynccontextmanager
     async def _async_client(
@@ -376,7 +433,7 @@ class ModelGateway:
                 body = AuthorizedRequestBody(
                     request.stream, partial(hold_body_authority, authorize_body)
                 )
-                bodies.callback(body.permission.close)
+                bodies.callback(body.finished.set)
                 request.stream = body
 
         async def bound(response: httpx.Response) -> None:
@@ -621,7 +678,7 @@ class ModelGateway:
         secret = config.api_key.get_secret_value()
         payload = self._payload(config, question, evidence, parent, qa=True)
         deadline = monotonic() + 20
-        with self._observe("chat_stream", QA_PROMPT_VERSION, config.model_name, secret) as usage:
+        async with self._observe_stream(config) as usage:
             async with self._async_client(config, authorize, 100_000) as client:
 
                 async def start(*, include_usage: bool) -> AsyncStream[ChatCompletionChunk]:

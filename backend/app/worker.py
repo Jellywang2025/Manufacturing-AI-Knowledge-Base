@@ -8,16 +8,18 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from threading import Event
+from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
+from cryptography.fernet import InvalidToken
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.infra import worker_health
 from app.infra.db import migrate
-from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, ticks
+from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, limit_lock_wait, ticks
 from app.main import create_app
 from app.modules.ingestion import schedule
 from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
@@ -61,13 +63,19 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
 
 def run_child(app: FastAPI, queue: Queue, task_id: int, token: str) -> None:
     with queue.factory() as db:
-        task = db.scalar(select(Task).where(
-            Task.id == task_id, Task.state == "RUNNING", Task.token == token,
-            Task.lease_until > ticks(queue.clock()),
-        ))
+        task = db.scalar(
+            select(Task).where(
+                Task.id == task_id,
+                Task.state == "RUNNING",
+                Task.token == token,
+                Task.lease_until > ticks(queue.clock()),
+            )
+        )
         if task is None:
             return
-        claim = Claim(task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline)
+        claim = Claim(
+            task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline
+        )
     execute(app, queue, claim)
 
 
@@ -81,7 +89,10 @@ def stop_child(child: subprocess.Popen) -> None:
     elif child.poll() is None:
         subprocess.run(
             ["taskkill", "/PID", str(child.pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
         )
         if child.poll() is None:
             child.terminate()
@@ -142,8 +153,11 @@ def run(app: FastAPI, queue: Queue) -> None:
     identifier = uuid4().hex
     provider = app.state.ocr_provider
     offline = (
-        app.state.settings.worker_offline_ocr and provider.python is not None
-        and provider.python.is_file() and provider.models is not None and provider.models.is_dir()
+        app.state.settings.worker_offline_ocr
+        and provider.python is not None
+        and provider.python.is_file()
+        and provider.models is not None
+        and provider.models.is_dir()
     )
     kinds = tuple(kind for kind in LIMITS if offline or kind != "date_pages")
     last_maintenance = 0.0
@@ -155,9 +169,12 @@ def run(app: FastAPI, queue: Queue) -> None:
             schedule.queue_due(queue)
             queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
             recognition_dates.reap_expired(queue)
-            queue_qa_backfill(app, queue)
             last_maintenance = monotonic()
 
+    backfill = Thread(
+        target=run_qa_backfill, args=(app, queue, shutdown), name="qa-backfill", daemon=True
+    )
+    backfill.start()
     try:
         while not shutdown.is_set():
             try:
@@ -171,21 +188,42 @@ def run(app: FastAPI, queue: Queue) -> None:
                 logger.warning("调度暂时不可用 kind=%s", type(error).__name__)
             shutdown.wait(0.35)
     finally:
+        shutdown.set()
+        backfill.join(timeout=2)
         with queue.factory.begin() as db:
             db.execute(delete(Presence).where(Presence.id == identifier))
 
 
-def queue_qa_backfill(app: FastAPI, queue: Queue) -> None:
+def run_qa_backfill(app: FastAPI, queue: Queue, shutdown: Event) -> None:
+    while not shutdown.is_set():
+        try:
+            queue_qa_backfill(app, queue, shutdown)
+        except SQLAlchemyError as error:
+            logger.warning("问答补索引暂不可用 kind=%s", type(error).__name__)
+        shutdown.wait(2)
+
+
+def queue_qa_backfill(app: FastAPI, queue: Queue, shutdown: Event) -> None:
     gateway = app.state.model_gateway
     cipher = app.state.credential_cipher
     with queue.factory() as db:
         workspaces = db.scalars(select(Workspace.id).order_by(Workspace.id)).all()
     for workspace in workspaces:
-        with queue.factory.begin() as db:
-            config, _ = effective_model(db, workspace, cipher, gateway)
-            qa_index.expire_ineligible_indexes(db, workspace)
-            if gateway.embedding_available(config) or gateway.mock_mode:
-                qa_index.queue_missing(db, workspace, gateway.embedding_revision(config), limit=4)
+        if shutdown.is_set():
+            return
+        try:
+            with queue.factory.begin() as db:
+                limit_lock_wait(db)
+                qa_index.expire_ineligible_indexes(db, workspace)
+                config, _ = effective_model(db, workspace, cipher, gateway)
+                if gateway.embedding_available(config) or gateway.mock_mode:
+                    qa_index.queue_missing(
+                        db, workspace, gateway.embedding_revision(config), limit=4
+                    )
+        except (InvalidToken, SQLAlchemyError, ValueError) as error:
+            logger.warning(
+                "工作空间问答补索引暂不可用 workspace=%d kind=%s", workspace, type(error).__name__
+            )
 
 
 def embeddings_lifetime(app: FastAPI):

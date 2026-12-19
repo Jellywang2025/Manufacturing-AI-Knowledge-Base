@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from json import dumps, loads
 from math import fsum
-from time import monotonic
+from time import perf_counter
 from typing import NamedTuple
 
 from sqlalchemy import (
@@ -156,6 +156,14 @@ def queued_or_current(sources, model_revision: str):
     )
 
 
+@dataclass(frozen=True)
+class IndexBatch:
+    sources: dict[int, Stamp]
+    existing: int
+    enqueued: int
+    tasks: dict[int, int]
+
+
 def queue_missing(
     db: Session,
     workspace: int,
@@ -164,14 +172,27 @@ def queue_missing(
     allowed: Select | None = None,
     limit: int = 12,
 ) -> bool:
+    return bool(
+        schedule_missing(db, workspace, model_revision, allowed=allowed, limit=limit).sources
+    )
+
+
+def schedule_missing(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    *,
+    allowed: Select | None = None,
+    limit: int = 12,
+) -> IndexBatch:
     current = current_sources(workspace)
     if allowed is not None:
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
     source = current.subquery()
-    # 重试耗尽后给维护人员保留诊断窗口。新的识别代次可立即入队。
-    pending = (
+    # 冷却窗口内保留该代次最后一次失败，避免提问循环创建失败任务。
+    task = (
         select(Task.id)
         .where(
             Task.workspace_id == workspace,
@@ -187,47 +208,61 @@ def queue_missing(
                 ),
             ),
         )
-        .exists()
+        .correlate(source)
+        .order_by(Task.state.in_(("QUEUED", "RUNNING")).desc(), Task.id.desc())
+        .limit(1)
+        .scalar_subquery()
     )
     missing = (
-        select(source.c.document_id, source.c.recognition_id, pending.label("pending"))
+        select(source, task.label("task"))
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
-        .order_by(pending, source.c.document_id)
+        .order_by(source.c.document_id)
         .limit(limit)
     )
-    candidates = db.execute(missing).all()
-    for document_id, recognition_id, exists in candidates:
-        if exists:
-            continue
-        # 锁文档只覆盖去重和入队。另一个请求或识别任务可能刚发过同一工作。
-        lock = select(Document.id).where(Document.id == document_id)
-        if db.scalar(lock.with_for_update(skip_locked=True)) is None:
-            continue
-        if not db.scalar(
-            select(pending).select_from(source).where(source.c.document_id == document_id)
-        ):
-            enqueue(
-                db,
-                workspace,
-                "index_recognition",
-                {
-                    "document_id": document_id,
-                    "recognition_id": recognition_id,
-                },
+    sources, tasks = {}, {}
+    existing = enqueued = 0
+    for document_id, recognition_id, version, facts, active in db.execute(missing).all():
+        sources[document_id] = Stamp(recognition_id, version, facts)
+        if active is None:
+            lock = select(Document.id).where(Document.id == document_id)
+            if db.scalar(lock.with_for_update(skip_locked=True)) is None:
+                continue
+            active = db.scalar(
+                select(task).select_from(source).where(source.c.document_id == document_id)
             )
-    return bool(candidates)
+            if active is None:
+                active = enqueue(
+                    db,
+                    workspace,
+                    "index_recognition",
+                    {"document_id": document_id, "recognition_id": recognition_id},
+                )
+                enqueued += 1
+                tasks[document_id] = active
+                continue
+        existing += 1
+        tasks[document_id] = active
+    return IndexBatch(sources, existing, enqueued, tasks)
 
 
-def indexing_pending(db: Session, workspace: int, revision: str, allowed: Select) -> bool:
-    source = current_sources(workspace).where(Document.id.in_(allowed)).subquery()
-    missing = (
-        select(source.c.document_id)
-        .outerjoin(IndexedDocument, queued_or_current(source, revision))
-        .where(IndexedDocument.document_id.is_(None))
-        .limit(1)
+def missing_indexes(
+    db: Session,
+    revision: str,
+    sources: dict[int, Stamp],
+) -> set[int]:
+    ready = db.scalars(
+        select(IndexedDocument.document_id).where(
+            IndexedDocument.model_revision == revision,
+            tuple_(
+                IndexedDocument.document_id,
+                IndexedDocument.recognition_id,
+                IndexedDocument.document_version,
+                IndexedDocument.fact_revision,
+            ).in_([(document, *stamp) for document, stamp in sources.items()]),
+        )
     )
-    return db.scalar(missing) is not None
+    return set(sources).difference(ready)
 
 
 def expire_ineligible_indexes(db: Session, workspace: int) -> None:
@@ -293,7 +328,7 @@ class RetrievalTimeout(Exception):
 def cap_statement(db: Session, deadline: float | None) -> None:
     if deadline is None:
         return
-    budget = int((deadline - monotonic()) * 1000)
+    budget = int((deadline - perf_counter()) * 1000)
     if budget <= 0:
         raise RetrievalTimeout
     if db.get_bind().dialect.name == "postgresql":
@@ -417,7 +452,7 @@ def rank(
         sqlite_rows = db.execute(base).all()
         scores = {}
         for row, *_ in sqlite_rows:
-            if deadline is not None and monotonic() >= deadline:
+            if deadline is not None and perf_counter() >= deadline:
                 raise RetrievalTimeout
             score = lexical_weight(terms, row.terms)
             if query is not None and row.dimensions == len(query):

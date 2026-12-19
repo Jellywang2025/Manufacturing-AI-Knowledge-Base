@@ -4,7 +4,10 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from logging import Handler, LogRecord, getLogger
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 
 import httpx
@@ -14,7 +17,7 @@ from knowledge_qa_support import qa_database, recognized, upload_original
 from sqlalchemy import event, text
 from test_04b_qa_security_contract import assert_status, stream_answer, stream_events
 from test_contract_link_transfer_contract import contract_pdf
-from test_knowledge_library_contract import create_space, library_users, user_access
+from test_knowledge_library_contract import create_space, document_url, library_users, user_access
 from test_system_contract import OpenClient, admin_token, create_workspace
 
 from app.infra.model_gateway import ModelInvocation
@@ -22,6 +25,93 @@ from evals.rag.replay import VERSION, replay_model
 from tests.test_mcp_enterprise_contract import serve_http
 
 ROOT = Path(__file__).resolve().parents[1] / "evals" / "rag"
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+@pytest.mark.parametrize("outcome", ["sync", "stream", "revoked", "timeout"])
+def test_cold_first_question_observes_the_worker_index_without_warming_up(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    waiting = Event()
+
+    class IndexObserver(Handler):
+        def emit(self, record: LogRecord) -> None:
+            if record.getMessage().startswith("qa_index_wait_started "):
+                waiting.set()
+
+    with replay_model() as upstream:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        upstream.pause_embedding = True
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-cold", "异步首问回放")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent", "child"}))
+            source = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2608.pdf",
+                contract_pdf("CF-2608", "吊具返工批次 CF-2608"),
+                scope_type="USER",
+                user_grants=[user_access(users.parent)],
+            )
+            recognized(client, users.parent.auth, source)
+            assert upstream.embedding_received.wait(5)
+            assert len(upstream.embeddings) == 1
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            route = endpoint + "/stream" if outcome == "stream" else endpoint
+            logger = getLogger("uvicorn.error.app.modules.knowledge.qa_router")
+            listener = IndexObserver()
+            old_level = logger.level
+            logger.addHandler(listener)
+            logger.setLevel("INFO")
+            try:
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    future = worker.submit(
+                        client.post,
+                        route,
+                        headers=users.parent.auth,
+                        json={"question": "CF-2608 对应哪个吊具返工批次？"},
+                    )
+                    try:
+                        assert waiting.wait(5)
+                        assert not future.done() and not upstream.prompts
+                        assert len(upstream.embeddings) == 1
+                        if outcome == "revoked":
+                            assert_status(
+                                client.put(
+                                    document_url(source, "acl"),
+                                    headers=users.admin,
+                                    json={
+                                        "scope_type": "USER",
+                                        "user_grants": [user_access(users.child)],
+                                    },
+                                ),
+                                204,
+                            )
+                        if outcome != "timeout":
+                            upstream.resume_embedding.set()
+                        response = future.result(timeout=13)
+                    finally:
+                        upstream.resume_embedding.set()
+            finally:
+                logger.removeHandler(listener)
+                logger.setLevel(old_level)
+            if outcome in {"revoked", "timeout"}:
+                assert_status(response, 409)
+                assert "CF-2608" not in response.text and not upstream.prompts
+                assert client.get(endpoint, headers=users.parent.auth).json() == []
+            else:
+                assert_status(response, 200 if outcome == "stream" else 201)
+                answer = stream_answer(response) if outcome == "stream" else response.json()
+                assert {item["document_id"] for item in answer["citations"]} == {source}
+                assert "CF-2608" in answer["answer"]
+                assert len(upstream.prompts) == 1
 
 
 @pytest.mark.slow

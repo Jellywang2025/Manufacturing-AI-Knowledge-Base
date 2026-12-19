@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from json import dumps
 from logging import getLogger
-from time import monotonic, sleep
+from time import perf_counter, sleep
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -27,6 +27,7 @@ from app.core.policy import (
 )
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.infra.worker_queue import Task
 from app.modules.knowledge import qa_index, review_service, service
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge.models import Document
@@ -36,10 +37,12 @@ from app.modules.knowledge.router import Read, no_store
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import effective_model
 
-logger = getLogger(__name__)
+logger = getLogger("uvicorn.error").getChild(__name__)
 router = APIRouter(prefix="/knowledge", tags=["知识空间问答"], dependencies=[Depends(no_store)])
 qa_read = require_web_permission(READ)
 NO_EVIDENCE = "当前空间没有可用于回答这个问题的资料。"
+INDEX_WAIT_SECONDS = 8.0
+INDEX_ERROR = "问答索引暂未就绪，请稍后重试"
 
 
 class QuestionInput(Input):
@@ -243,6 +246,10 @@ class AskRequest:
     def __init__(
         self, request: Request, credentials: HTTPAuthorizationCredentials | None, space_id: int
     ) -> None:
+        self.started = perf_counter()
+        self.index_wait = 0.0
+        self.external_vector = 0.0
+        self.first_sent = False
         self.request = request
         self.credentials = credentials
         self.space_id = space_id
@@ -383,31 +390,101 @@ class AskRequest:
         yield
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
-        started = monotonic()
+        started = perf_counter()
         outcome = "failed"
         try:
-            prepared = self.retrieve(question, parent_id, started + 0.45)
+            prepared = self.retrieve(question, parent_id)
             outcome = "complete"
             return prepared
         except qa_index.RetrievalTimeout:
-            outcome = "timeout"
-            raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
+            outcome = "ranking_timeout"
+            raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE) from None
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
-            outcome = "timeout"
-            raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
+            outcome = "ranking_timeout"
+            raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE) from None
         except HTTPException as error:
             outcome = f"http_{error.status_code}"
             raise
         finally:
+            elapsed = perf_counter() - started
             logger.info(
-                "qa_retrieval elapsed_ms=%.3f status=%s", (monotonic() - started) * 1000, outcome
+                "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
+                "total_preflight_ms=%.3f status=%s",
+                (elapsed - self.index_wait - self.external_vector) * 1000,
+                self.index_wait * 1000,
+                self.external_vector * 1000,
+                elapsed * 1000,
+                outcome,
             )
 
-    def retrieve(self, question: str, parent_id: int | None, deadline: float) -> Prepared:
+    def verify_snapshot(
+        self, db: Session, pending: Prepared, sources: dict[int, qa_index.Stamp]
+    ) -> PermissionContext:
+        context = self.access(db)
+        if self.config(db, context) != pending.config:
+            raise changed()
+        if self.parent(db, context, pending.parent_id) != (pending.parent_question, pending.basis):
+            raise changed()
+        if (
+            sources
+            and qa_index.source_stamps(
+                db, context.selected_workspace(), set(sources), context, self.space_id
+            )
+            != sources
+        ):
+            raise changed()
+        return context
+
+    def await_indexes(self, revision: str, batch: qa_index.IndexBatch) -> None:
+        started = perf_counter()
+        deadline = started + INDEX_WAIT_SECONDS
+        outcome = "timeout"
+        logger.info("qa_index_wait_started existing=%d enqueued=%d", batch.existing, batch.enqueued)
+        try:
+            notify_inline = getattr(self.request.app.state, "notify_inline_index", None)
+            if notify_inline is not None:
+                notify_inline()
+            while perf_counter() < deadline:
+                with self.factory() as db:
+                    qa_index.cap_statement(db, deadline)
+                    missing = qa_index.missing_indexes(db, revision, batch.sources)
+                    if not missing:
+                        outcome = "ready"
+                        return
+                    active = {batch.tasks[doc] for doc in missing if doc in batch.tasks}
+                    if (
+                        active
+                        and db.scalar(
+                            select(Task.id)
+                            .where(Task.id.in_(active), Task.state.in_(("DEAD_LETTER", "FAILED")))
+                            .limit(1)
+                        )
+                        is not None
+                    ):
+                        outcome = "failed"
+                        break
+                # 轮询只看本批代次的索引元数据，无事务跨等待、向量调用或生成。
+                sleep(max(0, min(0.075, deadline - perf_counter())))
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) != "57014":
+                raise
+        except qa_index.RetrievalTimeout:
+            pass
+        finally:
+            self.index_wait = perf_counter() - started
+            logger.info(
+                "qa_index_wait elapsed_ms=%.3f existing=%d enqueued=%d status=%s",
+                self.index_wait * 1000,
+                batch.existing,
+                batch.enqueued,
+                outcome,
+            )
+        raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE)
+
+    def retrieve(self, question: str, parent_id: int | None) -> Prepared:
         with self.factory.begin() as db:
-            qa_index.cap_statement(db, deadline)
             context = self.access(db)
             parent, parent_basis = self.parent(db, context, parent_id)
             config = self.config(db, context)
@@ -430,79 +507,64 @@ class AskRequest:
                 allowed = allowed.where(Document.id.in_(parent_documents))
             if db.scalar(allowed.limit(1)) is None:
                 return pending
+            if not (self.gateway.embedding_available(config) or self.gateway.mock_mode):
+                raise ModelUnavailable
             revision = self.gateway.embedding_revision(config)
-            qa_index.cap_statement(db, deadline)
-            queued = qa_index.queue_missing(
+            batch = qa_index.schedule_missing(
                 db, context.selected_workspace(), revision, allowed=allowed
             )
-        notify_inline = getattr(self.request.app.state, "notify_inline_index", None)
-        if queued and notify_inline is not None:
-            notify_inline()
-        query_text = f"{topic}\n{question}" if topic is not None else question
+        if batch.sources:
+            try:
+                self.await_indexes(revision, batch)
+            except HTTPException:
+                with self.factory() as db:
+                    self.verify_snapshot(db, pending, batch.sources)
+                raise
+
         query = None
+        guard_elapsed = 0.0
+
+        @contextmanager
+        def authorize_vector() -> Iterator[None]:
+            nonlocal guard_elapsed
+            guard_started = perf_counter()
+            try:
+                with self.factory() as db:
+                    self.verify_snapshot(db, pending, batch.sources)
+            finally:
+                guard_elapsed += perf_counter() - guard_started
+            yield
+
         if self.gateway.embedding_available(config):
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise qa_index.RetrievalTimeout
+            query_text = f"{topic}\n{question}" if topic is not None else question
+            vector_started = perf_counter()
             try:
                 (query,) = self.gateway.embeddings(
-                    config,
-                    [query_text],
-                    authorize=partial(self.outbound, pending),
-                    local_timeout=remaining * 0.7,
-                    remote_timeout=remaining * 0.7,
+                    config, [query_text], authorize=authorize_vector, local_timeout=0.3
                 )
             except ModelUnavailable:
-                # 向量失败已在网关落盘，本轮在同一授权范围继续词法检索。
+                # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。
                 pass
-        elif not self.gateway.mock_mode:
-            raise ModelUnavailable
-        # 不持入队锁。缺索引时只在请求预算余量内观察 Worker，避免假装已经搜过待索引资料。
-        while True:
-            if monotonic() >= deadline:
-                if queued:
-                    raise HTTPException(
-                        409, "资料正在建立问答索引，请稍后重试", headers=service.NO_STORE
-                    )
-                raise qa_index.RetrievalTimeout
-            with self.factory() as db:
-                qa_index.cap_statement(db, deadline)
-                context = self.access(db)
-                if self.config(db, context) != config:
-                    raise changed()
-                matches = qa_index.rank(
-                    db,
-                    context,
-                    self.space_id,
-                    revision,
-                    question,
-                    query,
-                    documents=parent_documents,
-                    deadline=deadline,
-                )
-                qa_index.cap_statement(db, deadline)
-                if topic is not None:
-                    matches = [match for match in matches if supports_followup(question, match)]
-                waiting = (
-                    queued
-                    and not matches
-                    and qa_index.indexing_pending(
-                        db,
-                        context.selected_workspace(),
-                        revision,
-                        allowed,
-                    )
-                )
-            if not waiting:
-                break
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise HTTPException(
-                    409, "资料正在建立问答索引，请稍后重试", headers=service.NO_STORE
-                )
-            sleep(min(0.035, remaining))
-        if monotonic() >= deadline:
-            raise qa_index.RetrievalTimeout
+            finally:
+                if not self.gateway.uses_local_embeddings:
+                    self.external_vector = max(0.0, perf_counter() - vector_started - guard_elapsed)
+
+        with self.factory() as db:
+            deadline = perf_counter() + 0.5
+            qa_index.cap_statement(db, deadline)
+            context = self.verify_snapshot(db, pending, batch.sources)
+            matches = qa_index.rank(
+                db,
+                context,
+                self.space_id,
+                revision,
+                question,
+                query,
+                documents=parent_documents,
+                deadline=deadline,
+            )
+        if topic is not None:
+            matches = [match for match in matches if supports_followup(question, match)]
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}
         if any(basis[doc] != stamp for doc, stamp in parent_basis.items()):
             raise changed()
@@ -557,6 +619,23 @@ class AskRequest:
             f"{match.item.text}[{index}]" for index, match in enumerate(prepared.matches[:3], 1)
         )
 
+    def record_first(self, protocol: str) -> None:
+        if not self.first_sent:
+            logger.info(
+                "qa_first elapsed_ms=%.3f protocol=%s",
+                (perf_counter() - self.started) * 1000,
+                protocol,
+            )
+            self.first_sent = True
+
+    def record_complete(self, protocol: str, status: str) -> None:
+        logger.info(
+            "qa_complete elapsed_ms=%.3f protocol=%s status=%s",
+            (perf_counter() - self.started) * 1000,
+            protocol,
+            status,
+        )
+
     def ask(self, question: str) -> dict[str, Any]:
         prepared = self.prepare(question)
         if not prepared.matches or self.gateway.mock_mode:
@@ -575,11 +654,13 @@ class AskRequest:
             pass
 
     async def events(self, prepared: Prepared) -> AsyncIterator[str]:
+        status = "interrupted"
         try:
             if not prepared.matches or self.gateway.mock_mode:
                 answer = self.local_answer(prepared)
                 result = await run_in_threadpool(self.save, prepared, answer)
                 if prepared.matches:
+                    self.record_first("sse")
                     yield event("delta", {"text": result["answer"]})
             else:
                 answer = ""
@@ -601,13 +682,20 @@ class AskRequest:
                         publish, _ = cited_answer(pending[:boundary], len(prepared.matches))
                         if publish:
                             await run_in_threadpool(self.publishable, prepared)
+                            self.record_first("sse")
                             yield event("delta", {"text": publish})
                 result = await run_in_threadpool(self.save, prepared, answer)
                 if held:
+                    self.record_first("sse")
                     yield event("delta", {"text": held})
+            self.record_first("sse")
+            status = "complete"
             yield event("done", result)
         except (HTTPException, ModelUnavailable):
+            status = "failed"
             yield event("error", {"message": "问答未完成，请重新提问"})
+        finally:
+            self.record_complete("sse", status)
 
 
 def event(name: str, values: dict[str, Any]) -> str:
@@ -623,9 +711,16 @@ async def ask(
 ) -> dict[str, Any]:
     action = AskRequest(request, credentials, space_id)
     try:
-        return await run_in_threadpool(action.ask, form.question)
+        result = await run_in_threadpool(action.ask, form.question)
     except ModelUnavailable:
+        action.record_complete("sync", "failed")
         raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
+    except HTTPException:
+        action.record_complete("sync", "failed")
+        raise
+    action.record_first("sync")
+    action.record_complete("sync", "complete")
+    return result
 
 
 @router.post("/spaces/{space_id}/questions/stream")
@@ -639,7 +734,11 @@ async def ask_stream(
     try:
         prepared = await run_in_threadpool(action.prepare, form.question, form.parent_question_id)
     except ModelUnavailable:
+        action.record_complete("sse", "failed")
         raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
+    except HTTPException:
+        action.record_complete("sse", "failed")
+        raise
     return StreamingResponse(
         action.events(prepared),
         media_type="text/event-stream",
