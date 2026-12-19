@@ -461,11 +461,15 @@ class ModelGateway:
             return None
         kind = rows[-1].kind
         result: Future[None] = Future()
+        queued_at = monotonic()
 
         def write() -> None:
             if not result.set_running_or_notify_cancel():
                 return
             try:
+                queued_seconds = monotonic() - queued_at
+                if queued_seconds >= OBSERVATION_WAIT_SECONDS:
+                    logger.warning("模型调用观测排队 kind=%s wait_ms=%d", kind, round(queued_seconds * 1000))
                 with factory.begin() as db:
                     if db.get_bind().dialect.name == "postgresql":
                         db.execute(select(

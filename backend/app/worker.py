@@ -34,6 +34,7 @@ LIMITS = {
     "datasource_sync": 120,
     "backup": 3600,
 }
+INDEX_SHUTDOWN_DRAIN_SECONDS = 6
 
 
 def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
@@ -129,6 +130,14 @@ def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable
                 lease_deadline = monotonic() + queue.lease_ms / 1000
             maintenance()
             worker_health.pulse()
+        if shutdown.is_set() and not timed_out and claim.kind == "index_recognition":
+            # 仅正常停机时给任务子进程清退已接纳的观测。仍遵守已有任务截止和租约。
+            remaining = min(deadline, lease_deadline) - monotonic()
+            if remaining > 0 and child.poll() is None:
+                try:
+                    child.wait(timeout=min(remaining, INDEX_SHUTDOWN_DRAIN_SECONDS))
+                except subprocess.TimeoutExpired:
+                    logger.warning("问答索引停机等待超时 id=%d", claim.id)
     finally:
         stop_child(child)
         if shutdown.is_set():

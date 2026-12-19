@@ -4,6 +4,7 @@ import os
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from time import perf_counter, sleep
 from typing import cast
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from fastapi import FastAPI
 from sqlalchemy import func, select, text
 from test_04b_qa_security_contract import assert_status
 
+from app.infra.model_gateway import ModelInvocation
 from app.infra.worker_queue import Queue, Task, enqueue, finish
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
@@ -22,7 +24,7 @@ from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 from app.modules.system.audit import audit
 from app.modules.system.models import SystemConfig
 from app.modules.system.service import MODEL_CONFIG_KEYS
-from app.worker import execute, queue_qa_backfill
+from app.worker import execute, queue_qa_backfill, supervise
 from evals.rag.replay import replay_model
 from tests.test_knowledge_library_contract import Member, create_space
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
@@ -43,7 +45,11 @@ from tests.test_system_contract import (
 pytestmark = [pytest.mark.slow, pytest.mark.usefixtures("warehouse_database")]
 
 
-@pytest.mark.parametrize("revocation", ["none", "before-claim", "headers", "response"])
+@pytest.mark.parametrize("revocation", [
+    "none", "before-claim", "headers", "response",
+    pytest.param("shutdown", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
+    pytest.param("shutdown-model-failure", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
+])
 def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
     open_client: OpenClient,
     isolated_env: dict[str, str],
@@ -168,6 +174,45 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                     resume_body.set()
                     upstream.resume_embedding.set()
                 pending.result(timeout=6)
+        elif revocation.startswith("shutdown"):
+            failed_model = revocation == "shutdown-model-failure"
+            if failed_model:
+                upstream.rate_limited_embeddings = 2
+            shutdown = Event()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                with factory.begin() as held:
+                    held.execute(text("LOCK TABLE ai_model_invocation IN ACCESS EXCLUSIVE MODE"))
+                    pending = worker.submit(supervise, queue, claim, shutdown, lambda: None)
+                    try:
+                        deadline = perf_counter() + 12
+                        while perf_counter() < deadline:
+                            # 实际任务子进程已提交写入请求，数据库因测试显式持锁尚未接纳。
+                            if held.scalar(text("""
+                                SELECT EXISTS (
+                                    SELECT 1 FROM pg_locks
+                                    WHERE relation = 'ai_model_invocation'::regclass
+                                      AND mode = 'RowExclusiveLock' AND NOT granted
+                                )
+                            """)):
+                                break
+                            sleep(0.02)
+                        else:
+                            pytest.fail("任务子进程未到达模型观测的真实写入时序")
+                        shutdown.set()
+                        sleep(0.25)
+                    finally:
+                        shutdown.set()
+                pending.result(timeout=8)
+            with factory() as db:
+                invocation = db.scalars(select(ModelInvocation).where(ModelInvocation.kind == "embedding")).one()
+                assert invocation.model_name == "workspace-vector"
+                assert invocation.error_code == ("MODEL_HTTP_429" if failed_model else None)
+                assert invocation.latency_ms > 0
+            assert len(upstream.embeddings) == (2 if failed_model else 1)
+            with factory() as db:
+                count = db.scalar(select(func.count(Embedding.digest)).where(Embedding.document_id == doc_id))
+            assert count == int(not failed_model)
+            return
         else:
             execute(app, queue, claim)
         assert len(upstream.embeddings) == int(revocation in {"none", "response"})

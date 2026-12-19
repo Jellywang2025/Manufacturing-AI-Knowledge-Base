@@ -789,6 +789,7 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
             } for row in rows if row.error_code is None)
             assert len(stream_rows) == 1
             assert stream_rows[0].error_code is None
+            assert "模型调用观测排队" in caplog.text
             upstream.oversized_chat = False
             assert gateway.answer(config, "合成问题己", "") == REFUSAL
             with factory() as db:
