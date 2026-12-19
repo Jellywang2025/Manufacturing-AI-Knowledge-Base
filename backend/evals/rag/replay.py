@@ -45,6 +45,7 @@ class Replay:
     drip_stream: bool = False
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
     pause_embedding: bool = False
+    embedding_wait_seconds: float = 10.0
     embedding_received: Event = field(default_factory=Event)
     resume_embedding: Event = field(default_factory=Event)
     pause_stream: bool = False
@@ -77,7 +78,7 @@ def replay_model() -> Iterator[Replay]:
                 replay.embeddings.append((form["model"], form["input"]))
                 if replay.pause_embedding:
                     replay.embedding_received.set()
-                    if not replay.resume_embedding.wait(10):
+                    if not replay.resume_embedding.wait(replay.embedding_wait_seconds):
                         self.send_error(504)
                         return
                 self.json_reply(

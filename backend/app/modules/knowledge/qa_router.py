@@ -41,7 +41,7 @@ logger = getLogger("uvicorn.error").getChild(__name__)
 router = APIRouter(prefix="/knowledge", tags=["知识空间问答"], dependencies=[Depends(no_store)])
 qa_read = require_web_permission(READ)
 NO_EVIDENCE = "当前空间没有可用于回答这个问题的资料。"
-INDEX_WAIT_SECONDS = 8.0
+INDEX_WAIT_SECONDS = 20.0
 INDEX_ERROR = "问答索引暂未就绪，请稍后重试"
 
 

@@ -47,6 +47,7 @@ def test_cold_first_question_observes_the_worker_index_without_warming_up(
         monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
         monkeypatch.setenv("LLM_MOCK_MODE", "false")
         upstream.pause_embedding = True
+        upstream.embedding_wait_seconds = 25
         with open_client() as client:
             token = admin_token(client, isolated_env)
             workspace = create_workspace(client, token, "rag-cold", "异步首问回放")["id"]
@@ -96,7 +97,10 @@ def test_cold_first_question_observes_the_worker_index_without_warming_up(
                             )
                         if outcome != "timeout":
                             upstream.resume_embedding.set()
-                        response = future.result(timeout=13)
+                        started = perf_counter()
+                        response = future.result(timeout=24)
+                        if outcome == "timeout":
+                            assert 18 <= perf_counter() - started < 24
                     finally:
                         upstream.resume_embedding.set()
             finally:

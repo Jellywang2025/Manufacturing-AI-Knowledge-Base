@@ -51,6 +51,7 @@ class EmbedClient:
     def __init__(self, url: str, token: str):
         self.url = url
         self.token = token
+        self.tls = model_tls()
 
     def embed(self, texts: list[str], *, timeout: float = 5.0) -> list[list[float]]:
         try:
@@ -73,7 +74,7 @@ class EmbedClient:
             async with (
                 httpx.AsyncClient(
                     timeout=httpx.Timeout(timeout, connect=min(timeout, 1.0)),
-                    verify=model_tls(),
+                    verify=self.tls,
                     follow_redirects=False,
                     trust_env=False,
                 ) as client,
