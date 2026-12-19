@@ -24,12 +24,13 @@ CONTRACT_NUMBER = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号�
 CHINESE_NUMBER = r"[〇○零一二三四五六七八九两十百千万亿廿卅壹贰叁肆伍陆柒捌玖拾佰仟]"
 MONTH = rf"(?:{CHINESE_NUMBER}{{1,3}}|元|正)\s*月"
 CURRENCY_UNIT = (
-    r"[\u3400-\u9fff]{0,5}(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|令吉|美金)"
+    r"[\u3400-\u9fff]{0,5}(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|"
+    r"令吉|美金|里亚尔|里亞爾|第纳尔|第納爾|迪拉姆)"
 )
 MONEY_LABEL = (
     r"(?:合同|合约|协议)\s*(?:的\s*)?(?:总?价(?:款|格)?|款项|汇总|(?:不)?含税价)|"
     r"(?:金|数)额|总额|总价|含税价|单价|价税(?:总|合)计|共计|合计|小计|"
-    r"预付|首付|应付|货款|材料款|工程款|价款|成交价"
+    r"预付|首付|应付|货款|材料款|工程款|价款|价格|报价|价值|价钱|(?:售|成交|结算)[价價]"
 )
 CRITICAL_TEXT = re.compile(
     rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|人民币|"
@@ -52,13 +53,14 @@ FEE_LABEL = (
 )
 FEE_ACTION = r"(?:(?:另(?:行|外)?|单独)?(?:付(?:款)?|支付|缴纳|计(?:列|算)?|结算)|用于)"
 INDEPENDENT_FEE = re.compile(
-    rf"(?:{FEE_ACTION}?\s*{FEE_LABEL}\s*(?:金额)?\s*(?:为|:|=|{FEE_ACTION})?\s*{AMOUNT}|"
+    rf"(?:{FEE_ACTION}?\s*{FEE_LABEL}\s*(?:金额)?\s*(?:为|:|=|{FEE_ACTION})?\s*{AMOUNT}\s*{FEE_ACTION}?|"
     rf"{AMOUNT}\s*{FEE_ACTION}\s*{FEE_LABEL})"
 )
+PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔宗个]?|[上另前][份笔宗个])"
+CURRENT_SCOPE = r"(?:本|新|该|此|当前|这)(?:合同|合约|协议|项目|工程|标段|采购|订单|任务|单|次|期|批)"
 OTHER_AGREEMENT_AMOUNT = re.compile(
     r"(?:已结清的)?(?:\d{4}年)?"
-    r"(?:(?:上一|另一|前一)(?:份|笔|宗|个)?\s*"
-    r"(?:(?!合同|合约|协议|版本|副本|(?:本|新|该|当前)(?:次|期|批|合同|合约|协议))"
+    rf"(?:{PREVIOUS_REFERENCE}\s*(?:(?!合同|合约|协议|版本|副本|{CURRENT_SCOPE})"
     r"[\u3400-\u9fff]){0,16}|历史|既往|旧)"
     r"(?:合同|合约|协议)\s*(?:的\s*)?(?:总?价款|款项|总?金额|总价|总额)\s*(?:为|:|=)?\s*"
     rf"{AMOUNT}"
@@ -88,12 +90,20 @@ def line_text(line: SourceLine) -> str:
 
 
 def ends_with_contract_number_label(text: str) -> bool:
+    text = number_anchor_text(text)
     tag = CONTRACT_NUMBER.search(text)
     return tag is not None and tag.end() == len(text)
 
 
+def number_anchor_text(text: str) -> str:
+    # 只规范用于判断的文本，原文和原框仍完整保留。
+    return normalize("NFKC", text).strip().rstrip("。,.，;；!！?？").rstrip()
+
+
 def adjoining_code(label: SourceLine, line: SourceLine) -> bool:
-    if label is line or label.page_no != line.page_no or not STANDALONE_CODE.fullmatch(line_text(line)):
+    if label is line or label.page_no != line.page_no:
+        return False
+    if not STANDALONE_CODE.fullmatch(number_anchor_text(line.text)):
         return False
     x1, y1, x2, y2 = label.bbox
     left, top, _, bottom = line.bbox

@@ -24,12 +24,14 @@ MIN_RELEASE = 0.70
 ORACLE_NUMERAL = r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿〇零一二三四五六七八九两十百千廿卅]"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日]|[\u3400-\u9fff]{{0,5}}"
-    r"(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|令吉|美金))|"
-    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)|货款|材料款|工程款|价款|成交价|"
+    r"(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|令吉|美金|"
+    r"里亚尔|里亞爾|第纳尔|第納爾|迪拉姆))|"
+    r"(?:合同|合约|协议)(?:的)?(?:款项|总价|总额)|"
+    r"货款|材料款|工程款|价款|价格|报价|价值|价钱|(?:售|成交|结算)[价價]|"
     r"(?:本|今|明|次|下|上|来|翌)(?:年|月|周)|(?:正|元)月"
 )
 ORACLE_CODE = re.compile(r"[^\W_][\w./-]{0,119}")
-ORACLE_BARE_CODE = re.compile(r"[a-zA-Z0-9]+(?:[./-][a-zA-Z0-9]+)+")
+ORACLE_BARE_CODE = re.compile(r"[a-zA-Z0-9]+(?:[./_-][a-zA-Z0-9]+)*")
 ORACLE_ID_LABEL = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号码|代号|号)\s*:?\s*")
 ORACLE_CODE_PLACEHOLDERS = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "PENDING",
@@ -54,10 +56,12 @@ ORACLE_AGREEMENT_AMOUNT = re.compile(
     r"(?:合同|合约|协议)\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?$"
 )
 ORACLE_PREVIOUS_SCOPE = re.compile(
-    r"(?:已结清的)?(?:\d{4}年)?(?:(?:上一|另一|前一)[份笔宗个]?\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
+    r"(?:已结清的)?(?:\d{4}年)?(?:"
+    r"(?:(?:上一|另一|前一)[份笔宗个]?|[上另前][份笔宗个])\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
 )
 ORACLE_AMBIGUOUS_SCOPE = re.compile(
-    r"合同|合约|协议|版本|副本|(?:本|新|该|当前)(?:次|期|批|$)"
+    r"合同|合约|协议|版本|副本|"
+    r"(?:本|新|该|此|当前|这)(?:项目|工程|标段|采购|订单|任务|单|次|期|批|$)"
 )
 ORACLE_LOCATED = {
     "contract_number": ORACLE_CODE,
@@ -134,10 +138,10 @@ def explicitly_separate_amount(clause: str) -> bool:
     before, after = clause[:amount.start()].strip(), clause[amount.end():].strip()
     if not before:
         return ORACLE_FEE_AFTER_AMOUNT.fullmatch(after) is not None
+    if ORACLE_FEE_BEFORE_AMOUNT.fullmatch(before):
+        return not after or re.fullmatch(ORACLE_FEE_PAYMENT, after) is not None
     if after:
         return False
-    if ORACLE_FEE_BEFORE_AMOUNT.fullmatch(before):
-        return True
     agreement = ORACLE_AGREEMENT_AMOUNT.search(before)
     if agreement is None:
         return False

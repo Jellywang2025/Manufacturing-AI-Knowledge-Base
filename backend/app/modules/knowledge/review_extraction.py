@@ -16,6 +16,7 @@ from app.modules.knowledge.ocr_release import (
     DESCRIPTION_LABELS,
     adjoining_code,
     ends_with_contract_number_label,
+    number_anchor_text,
 )
 from app.modules.knowledge.review_types import (
     PARAMETER,
@@ -393,7 +394,16 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
 
 
 CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
-UNSPECIFIED_NUMBER = {"无", "空", "未知", "待定", "待核", "暂无", "同上", "不明", "未填"}
+UNSPECIFIED_NUMBER = {"无", "空", "未知", "待定", "待核", "待补", "暂无", "同上", "不明", "未填", "未定"}
+UNSPECIFIED_CODE = {"NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "PENDING"}
+
+
+def valid_contract_number(value: str) -> bool:
+    code = re.sub(r"[^A-Z0-9]", "", value.upper())
+    return (
+        CONTRACT_ID_VALUE.fullmatch(value) is not None
+        and value not in UNSPECIFIED_NUMBER and code not in UNSPECIFIED_CODE
+    )
 
 
 def scan_text_fact(line: CandidateLine, *, hold_critical: bool = False) -> Fact | None:
@@ -405,8 +415,11 @@ def scan_text_fact(line: CandidateLine, *, hold_critical: bool = False) -> Fact 
     if hold_critical:
         reason = quality_issue(line.sources) or "扫描件关键值须对照原件核准"
     if ends_with_contract_number_label(label):
-        valid = CONTRACT_ID_VALUE.fullmatch(value) and value not in UNSPECIFIED_NUMBER
-        return fact("contract_number", "合同编号", value if valid else None, line.sources, reason=reason)
+        value = number_anchor_text(value)
+        return fact(
+            "contract_number", "合同编号", value if valid_contract_number(value) else None,
+            line.sources, reason=reason,
+        )
     if label in {"签订日期", "签署日期", "签订时间"}:
         token = DATE.fullmatch(value)
         return fact(
@@ -1116,9 +1129,7 @@ def correction_value(field: str, value: str) -> str:
     value = normalized(value).strip()
     if field == "signed_date" or field in DATE_FIELDS:
         return date.fromisoformat(value).isoformat()
-    if field == "contract_number" and (
-        not CONTRACT_ID_VALUE.fullmatch(value) or value in UNSPECIFIED_NUMBER
-    ):
+    if field == "contract_number" and not valid_contract_number(value):
         raise ValueError("请填写可核对的合同编号")
     if not numeric_field(field):
         return value
@@ -1131,7 +1142,7 @@ def correction_value(field: str, value: str) -> str:
 
 
 def selected_source_value(field: str, source: SourceLine) -> str | None:
-    text = normalized(source.text).rstrip("。,.，;；!！?？").rstrip()
+    text = number_anchor_text(source.text)
     clean = source.model_copy(
         update={
             "confidence": 1, "red_ratio": 0, "crossed_out": False,
@@ -1143,7 +1154,7 @@ def selected_source_value(field: str, source: SourceLine) -> str | None:
     if observed and observed.field == field and observed.value is not None:
         return observed.value
     if field == "contract_number":
-        return text if CONTRACT_ID_VALUE.fullmatch(text) and text not in UNSPECIFIED_NUMBER else None
+        return text if valid_contract_number(text) else None
     if field == "signed_date" or field in DATE_FIELDS:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
             return date.fromisoformat(text).isoformat()

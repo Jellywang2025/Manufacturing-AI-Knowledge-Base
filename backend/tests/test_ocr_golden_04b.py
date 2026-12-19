@@ -10,7 +10,8 @@ import pytest
 from app.modules.knowledge.qa_material import formal_source, recognized_material
 from app.modules.knowledge.review_extraction import extract
 from app.modules.knowledge.review_models import FormalEvidence
-from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from app.modules.knowledge.review_service import decision_value
+from app.modules.knowledge.review_types import RecognitionPage, ReviewDecision, SourceLine
 from evals.ocr.replay import HERE, evaluate, render_corpus
 from tests.test_knowledge_library_contract import (
     SPACES,
@@ -71,21 +72,22 @@ def test_ac02_legacy_scan_excludes_raw_critical_values_but_keeps_formal_evidence
 
 
 @pytest.mark.parametrize("value_box", [(0.1, 0.149, 0.33, 0.182), (0.297, 0.1, 0.5, 0.135)])
+@pytest.mark.parametrize("value", ["AB-CD", "ABC。", "华兴甲。", "ＡＢＣ_Ｃ。"])
 def test_ac02_scanned_labeled_value_survives_overlap_detection(
-    value_box: tuple[float, float, float, float],
+    value_box: tuple[float, float, float, float], value: str,
 ) -> None:
     page = RecognitionPage.model_validate({
         "page_no": 1, "source": "LOCAL_CPU",
         "lines": [
             {"page_no": 1, "bbox": (0.1, 0.1, 0.3, 0.15), "text": "采购合同编号：", "confidence": 1},
-            {"page_no": 1, "bbox": value_box, "text": "AB-CD", "confidence": 1},
+            {"page_no": 1, "bbox": value_box, "text": value, "confidence": 1},
         ],
     })
     assert not list(recognized_material(1, "采购合同", [page]))
 
     [fact] = extract([page])
     assert fact.status == "PENDING"
-    assert [source.text for source in fact.evidence] == ["采购合同编号：", "AB-CD"]
+    assert [source.text for source in fact.evidence] == ["采购合同编号：", value]
     assert fact.evidence[-1].bbox == value_box
 
 
@@ -116,7 +118,9 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "前一份服务采购合同总金额为人民币780000元",
     "另一采购合同总金额为人民币780000元",
     "前一份设备供应及安装合同总金额为人民币780000元",
+    "前份服务采购合同总金额为人民币780000元",
     "运输保费另行结算人民币18000元",
+    "运输保费人民币18000元另行结算",
 ])
 def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
@@ -173,6 +177,8 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "本批货物应于六月交付",
     "本合同成交价为三百万越南盾",
     "设备价款为三百瑞士法郎",
+    "设备售价为三百沙特里亚尔",
+    "另一笔采购与本项目合同总金额为人民币780000元",
     "前一份合同与本采购合同总金额780000元",
     "另一份合同的副本按本合同总金额为人民币780000元",
     "合同签订于二〇二七年元月十八日",
@@ -202,6 +208,9 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "本批货物应于明年初交付",
     "本合同成交价为三百万越南盾",
     "设备价款为三百瑞士法郎",
+    "设备售价为三百沙特里亚尔",
+    "另一笔采购与本项目合同总金额为人民币780000元",
+    "ABC",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -221,9 +230,12 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     assert not result["pass"]
 
 
-def test_ac02_description_cannot_release_an_unverified_delivery_month() -> None:
+@pytest.mark.parametrize("text", [
+    "交付地点：六月交付至客户仓库",
+    "交付地点：买方仓库（设备售价为三百沙特里亚尔）",
+])
+def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
-    text = "交付地点：六月交付至客户仓库"
     page = RecognitionPage.model_validate({
         "page_no": 1, "source": "LOCAL_CPU",
         "lines": [{"page_no": 1, "bbox": box, "text": text, "confidence": 0.999}],
@@ -233,6 +245,32 @@ def test_ac02_description_cannot_release_an_unverified_delivery_month() -> None:
     assert fact.status == "PENDING" and fact.value is None
     assert fact.evidence[0].text == text and fact.evidence[0].bbox == box
     assert not list(recognized_material(1, "合成合同", [page]))
+
+
+@pytest.mark.parametrize(("number", "approved"), [
+    ("N-A", None), ("TBD", None), ("待补", None), ("未定", None),
+    ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
+])
+def test_ac02_review_rejects_placeholder_contract_numbers(
+    number: str, approved: str | None,
+) -> None:
+    source = SourceLine(
+        page_no=1, bbox=(0.1, 0.1, 0.9, 0.2), text=f"合同号码：{number}。", confidence=0.999,
+    )
+    [candidate] = extract([RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[source])])
+    assert candidate.status == "PENDING"
+    correction = ReviewDecision.model_validate({
+        "item_id": 1, "action": "CORRECT", "value": number,
+        "source": {"page_no": 1, "bbox": source.bbox, "text": source.text},
+    })
+    if approved is None:
+        with pytest.raises(ValueError, match="请填写可核对的合同编号"):
+            decision_value(candidate, correction)
+    else:
+        result = decision_value(candidate, correction)
+        assert result.status == "CONFIRMED" and result.value == approved
+        assert result.evidence[0].text == source.text
+        assert result.evidence[0].bbox == source.bbox
 
 
 def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
