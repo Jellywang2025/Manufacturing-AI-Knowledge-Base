@@ -570,13 +570,20 @@ def effective_model(
             gateway.visual_default,
             "environment",
         )
-    chat, chat_source = stored_model(db, workspace_id, cipher, "chat") or (
+    if kind == "chat":
+        return stored_model(db, workspace_id, cipher, kind) or (gateway.default, "environment")
+    chat_key, embedding_key = MODEL_CONFIG_KEYS["chat"], MODEL_CONFIG_KEYS["embedding"]
+    slots = dict(db.execute(
+        select(SystemConfig.key, SystemConfig.encrypted_value).where(
+            SystemConfig.workspace_id == workspace_id,
+            SystemConfig.key.in_((chat_key, embedding_key)),
+        )
+    ).tuples().all())
+    chat, chat_source = _decode_model(slots.get(chat_key), cipher) or (
         gateway.default,
         "environment",
     )
-    if kind == "chat":
-        return chat, chat_source
-    embedding = stored_model(db, workspace_id, cipher, "embedding")
+    embedding = _decode_model(slots.get(embedding_key), cipher)
     if kind == "embedding":
         return embedding or (
             chat.model_copy(update={"model_name": gateway.embedding_model(chat)}),
@@ -590,11 +597,18 @@ def effective_model(
 def stored_model(
     db: Session, workspace_id: int, cipher: CredentialCipher, kind: ModelKind
 ) -> tuple[ModelConfig, str] | None:
-    stored = db.get(SystemConfig, (workspace_id, MODEL_CONFIG_KEYS[kind]), populate_existing=True)
-    if stored is None:
+    encrypted = db.scalar(select(SystemConfig.encrypted_value).where(
+        SystemConfig.workspace_id == workspace_id,
+        SystemConfig.key == MODEL_CONFIG_KEYS[kind],
+    ))
+    return _decode_model(encrypted, cipher)
+
+
+def _decode_model(encrypted: str | None, cipher: CredentialCipher) -> tuple[ModelConfig, str] | None:
+    if encrypted is None:
         return None
     try:
-        return ModelConfig.model_validate_json(cipher.decrypt(stored.encrypted_value)), "workspace"
+        return ModelConfig.model_validate_json(cipher.decrypt(encrypted)), "workspace"
     except ValueError:
         raise HTTPException(500, "无法读取模型配置，请联系管理员") from None
 
