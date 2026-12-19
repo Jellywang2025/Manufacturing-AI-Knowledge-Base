@@ -402,6 +402,7 @@ UNSPECIFIED_CODE = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
     "TBA", "TBC", "UNDERREVIEW", "AWAITINGAPPROVAL", "NOTASSIGNED",
+    "PROCESSING", "INPROGRESS", "UNDERPROCESSING", "REJECTED", "AWAITINGREVIEW",
 }
 NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]?|代[号號])"
 MISSING_NUMBER = (
@@ -415,9 +416,12 @@ NUMBER_WORKFLOW = (
 )
 NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
 NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
+NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
 NUMBER_IN_PROGRESS = (
+    r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
-    rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}(?:中|[阶階]段|{NUMBER_UNFINISHED}[\u3400-\u9fff]{{0,10}})"
+    rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
+    rf"(?:中|[阶階]段|(?:{NUMBER_DECLINED}|{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,10}})"
 )
 UNRESOLVED_NUMBER = re.compile(
     rf"{NUMBER_IN_PROGRESS}|"
