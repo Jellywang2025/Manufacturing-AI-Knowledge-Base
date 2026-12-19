@@ -23,7 +23,6 @@ from app.core.policy import (
     current_web_credential_condition,
     get_permission_context,
     get_web_context,
-    get_web_user,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -254,6 +253,7 @@ class AskRequest:
         self.index_wait = 0.0
         self.external_vector = 0.0
         self.first_sent = False
+        self.phase = "eligibility"
         self.request = request
         self.credentials = credentials
         self.space_id = space_id
@@ -412,7 +412,11 @@ class AskRequest:
             outcome = "ranking_timeout"
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except DBAPIError as error:
-            if getattr(error.orig, "sqlstate", None) != "57014":
+            sqlstate = getattr(error.orig, "sqlstate", None)
+            if sqlstate == "40001":
+                outcome = "sources_changed"
+                raise changed() from None
+            if sqlstate != "57014":
                 raise
             outcome = "ranking_timeout"
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
@@ -423,12 +427,13 @@ class AskRequest:
             elapsed = perf_counter() - self.preflight_started
             logger.info(
                 "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
-                "total_preflight_ms=%.3f status=%s",
+                "total_preflight_ms=%.3f status=%s phase=%s",
                 (elapsed - self.index_wait - max(0, self.external_vector)) * 1000,
                 self.index_wait * 1000,
                 max(0, self.external_vector) * 1000,
                 elapsed * 1000,
                 outcome,
+                self.phase,
             )
 
     def local_deadline(self) -> float:
@@ -533,14 +538,15 @@ class AskRequest:
                 if not parent_documents:
                     return pending
                 allowed = allowed.where(Document.id.in_(parent_documents))
-            if db.scalar(allowed.limit(1)) is None:
-                return pending
             if not (self.gateway.embedding_available(config) or self.gateway.mock_mode):
                 raise ModelUnavailable
             revision = self.gateway.embedding_revision(config)
             batch = qa_index.schedule_missing(
                 db, context.selected_workspace(), revision, allowed=allowed
             )
+            if not batch.sources and db.scalar(allowed.limit(1)) is None:
+                return pending
+        self.phase = "index_wait"
         wait_deadline = perf_counter() + INDEX_WAIT_SECONDS
         waited_sources: dict[int, qa_index.Stamp] = {}
         while batch.sources:
@@ -565,12 +571,7 @@ class AskRequest:
                 )
 
         query = None
-
-        @contextmanager
-        def authorize_vector_headers() -> Iterator[None]:
-            with self.factory() as db:
-                get_web_user(self.request, db, self.credentials)
-            yield
+        self.phase = "query_vector"
 
         @contextmanager
         def authorize_vector() -> Iterator[None]:
@@ -591,11 +592,7 @@ class AskRequest:
                 (query,) = self.gateway.embeddings(
                     config,
                     [query_text],
-                    authorize=(
-                        authorize_vector
-                        if self.gateway.uses_local_embeddings
-                        else authorize_vector_headers
-                    ),
+                    authorize=authorize_vector if self.gateway.uses_local_embeddings else None,
                     authorize_body=(
                         None if self.gateway.uses_local_embeddings else authorize_vector
                     ),
@@ -606,20 +603,35 @@ class AskRequest:
                 # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。
                 pass
 
-        with self.factory() as db:
-            deadline = self.local_deadline()
-            qa_index.cap_statement(db, deadline)
-            context = self.verify_snapshot(db, pending, waited_sources)
-            matches = qa_index.rank(
-                db,
-                context,
-                self.space_id,
-                revision,
-                question,
-                query,
-                documents=parent_documents,
-                deadline=deadline,
-            )
+        self.phase = "ranking"
+        while True:
+            with self.factory.begin() as db:
+                if db.get_bind().dialect.name == "postgresql":
+                    db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                deadline = self.local_deadline()
+                qa_index.cap_statement(db, deadline)
+                context = self.verify_snapshot(db, pending, waited_sources)
+                allowed = material.eligible_documents(context, self.space_id)
+                if parent_documents is not None:
+                    allowed = allowed.where(Document.id.in_(parent_documents))
+                batch = qa_index.schedule_missing(
+                    db, context.selected_workspace(), revision, allowed=allowed
+                )
+                if not batch.sources:
+                    matches = qa_index.rank(
+                        db,
+                        context,
+                        self.space_id,
+                        revision,
+                        question,
+                        query,
+                        documents=parent_documents,
+                        deadline=deadline,
+                    )
+                    break
+            self.check_local_budget()
+            waited_sources.update(batch.sources)
+            self.await_indexes(revision, batch, wait_deadline)
         if topic is not None:
             matches = [match for match in matches if supports_followup(question, match)]
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}

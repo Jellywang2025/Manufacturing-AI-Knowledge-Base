@@ -1,7 +1,9 @@
 """应用和任务子进程共用的内网向量客户端。"""
 
 from asyncio import run
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
+from json import dumps
 from math import hypot, isfinite
 from ssl import SSLContext
 
@@ -53,11 +55,17 @@ class EmbedClient:
         self.token = token
         self.tls = model_tls()
 
-    def embed(self, texts: list[str], *, timeout: float = 5.0) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        timeout: float = 5.0,
+        authorize: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
         try:
             if not self.token or not 1 <= len(texts) <= MAX_BATCH:
                 raise ValueError
-            payload = run(self._request(texts, timeout))
+            payload = run(self._request(texts, timeout, authorize))
             result = EmbeddingResponse.model_validate_json(payload)
             if (
                 result.model != EMBEDDING_MODEL
@@ -69,7 +77,23 @@ class EmbedClient:
         except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, OverflowError):
             raise EmbeddingUnavailable from None
 
-    async def _request(self, texts: list[str], timeout: float) -> bytearray:
+    async def _request(
+        self, texts: list[str], timeout: float, authorize: Callable[[], None] | None
+    ) -> bytearray:
+        payload = dumps({"texts": texts}, ensure_ascii=False).encode()
+        headers = {
+            "X-Internal-Token": self.token,
+            "Content-Type": "application/json",
+            "Content-Length": str(len(payload)),
+        }
+
+        async def body() -> AsyncIterator[bytes]:
+            if authorize is not None:
+                await anyio.to_thread.run_sync(authorize, abandon_on_cancel=True)
+            if anyio.current_time() >= anyio.current_effective_deadline():
+                raise TimeoutError
+            yield payload
+
         with anyio.fail_after(timeout):
             async with (
                 httpx.AsyncClient(
@@ -81,8 +105,8 @@ class EmbedClient:
                 client.stream(
                     "POST",
                     self.url,
-                    json={"texts": texts},
-                    headers={"X-Internal-Token": self.token},
+                    content=body(),
+                    headers=headers,
                 ) as response,
             ):
                 response.raise_for_status()

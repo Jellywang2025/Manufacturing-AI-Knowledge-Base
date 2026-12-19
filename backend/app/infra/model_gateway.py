@@ -580,15 +580,18 @@ class ModelGateway:
         secret = self._local.token if self._local else endpoint.api_key.get_secret_value()
         with self._observe("embedding", "embedding-v1", model, secret) as usage:
             if self._local is not None:
-                deadline = perf_counter() + local_timeout
-                for guard in (authorize, authorize_body):
+                guard = authorize_body or authorize
+
+                def authorize_local_body() -> None:
                     if guard is not None:
                         with guard():
                             pass
-                remaining = deadline - perf_counter()
-                if remaining <= 0:
+
+                if local_timeout <= 0:
                     raise EmbeddingUnavailable
-                return self._local.embed(texts, timeout=remaining)
+                return self._local.embed(
+                    texts, timeout=local_timeout, authorize=authorize_local_body if guard else None
+                )
             endpoint = endpoint.model_copy(update={"model_name": model})
             payload = {"model": model, "input": texts, "encoding_format": "float"}
             response = run(
@@ -786,7 +789,7 @@ class ModelGateway:
                             yield complete[delivered:boundary]
                             delivered = boundary
                 finally:
-                    with anyio.move_on_after(1, shield=True):
+                    with anyio.move_on_after(max(0, deadline - monotonic()), shield=True):
                         await stream.close()
             if not stopped:
                 raise ValueError

@@ -374,6 +374,7 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
                 )
                 db.execute(text("ANALYZE kb_qa_embedding"))
             timings = []
+            vector_statements = []
             plans = []
 
             def start(_conn, _cursor, statement, _parameters, state, _many):
@@ -384,11 +385,7 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
                 if hasattr(state, "qa_started"):
                     timings.append((statement, perf_counter() - state.qa_started))
                 if "<=>" in statement:
-                    with cursor.connection.cursor() as diagnostic:
-                        diagnostic.execute(
-                            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, parameters
-                        )
-                        plans.append(diagnostic.fetchone()[0])
+                    vector_statements.append((statement, parameters))
 
             engine = app.state.database_engine
             event.listen(engine, "before_cursor_execute", start)
@@ -400,6 +397,14 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
                 event.remove(engine, "after_cursor_execute", finish)
             assert_status(result, 201)
             assert {row["document_id"] for row in result.json()["citations"]} == {doc}
+            # EXPLAIN ANALYZE 会重跑 SQL，放到请求结束后，保留正常 HTTP 计时。
+            with engine.begin() as conn:
+                conn.exec_driver_sql("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+                for statement, parameters in vector_statements:
+                    explained = conn.exec_driver_sql(
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, parameters
+                    )
+                    plans.append(explained.scalar_one())
             (tmp_path / "qa-hnsw-plan.json").write_text(
                 json.dumps(plans, indent=2), encoding="utf-8"
             )
