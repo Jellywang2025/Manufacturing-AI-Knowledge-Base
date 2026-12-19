@@ -15,12 +15,14 @@ from httpx import Response
 
 from app.infra.raw_warehouse import RawFilter
 from tests.raw_warehouse_support import raw_at, rows_at
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_ingestion_raw_contract import Auth
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_ontology_mapping_contract import MAPPINGS, Rows, activate, land_sheet, validate
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -100,10 +102,27 @@ class Account:
     workspace: ObjectId
     auth: Auth
 
+    @property
+    def identity(self) -> "AccountIdentity":
+        return AccountIdentity(self.username, self.id, self.workspace)
+
     def sign_in(self, client: TestClient) -> Auth:
         return headers(
             login(client, self.username, EMPLOYEE_PASSWORD)["access_token"], self.workspace
         )
+
+
+@dataclass(frozen=True)
+class AccountIdentity:
+    username: str
+    id: ObjectId
+    workspace: ObjectId
+
+    def enter(self, client: TestClient) -> Account:
+        auth = headers(login(client, self.username, EMPLOYEE_PASSWORD)["access_token"], self.workspace)
+        profile = read(client, auth, f"{API}/auth/me")
+        assert (profile["user_id"], profile["workspace_id"]) == (self.id, self.workspace)
+        return Account(self.username, self.id, self.workspace, auth)
 
 
 def account(
@@ -119,10 +138,7 @@ def account(
         {**employee_payload(name, dept, role_ids[0]), "role_ids": role_ids},
     )
     workspace = int(admin["X-Workspace-Id"])
-    auth = headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], workspace)
-    profile = read(client, auth, f"{API}/auth/me")
-    assert (profile["user_id"], profile["workspace_id"]) == (user["id"], workspace)
-    return Account(name, user["id"], workspace, auth)
+    return AccountIdentity(name, user["id"], workspace).enter(client)
 
 
 @dataclass(frozen=True)
@@ -359,10 +375,50 @@ def land_case(
     return mapping, fields, batches["shipments"]
 
 
+@dataclass(frozen=True)
+class OverviewSeed:
+    users: tuple[AccountIdentity, AccountIdentity, AccountIdentity, AccountIdentity]
+    today: date
+    fields: tuple[tuple[str, frozenset[str]], ...]
+    mapping_id: ObjectId
+    shipment_batch: ObjectId
+    ruling_id: ObjectId
+
+    @classmethod
+    def capture(cls, fixture: Case) -> "OverviewSeed":
+        return cls(
+            (
+                fixture.reader.identity, fixture.editor.identity,
+                fixture.outsider.identity, fixture.scoped.identity,
+            ),
+            fixture.today,
+            tuple((name, frozenset(fields)) for name, fields in fixture.fields.items()),
+            fixture.mapping_id,
+            fixture.shipment_batch,
+            fixture.ruling_id,
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> Case:
+        reader, editor, outsider, scoped = (actor.enter(client) for actor in self.users)
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return Case(
+            client, headers(token["access_token"], reader.workspace),
+            headers(token["access_token"], outsider.workspace), reader, editor, outsider, scoped,
+            self.today, {name: set(fields) for name, fields in self.fields},
+            self.mapping_id, self.shipment_batch, self.ruling_id,
+        )
+
+
 @pytest.fixture
-def case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Case]:
-    with open_client() as client:
-        today = datetime.now(BUSINESS_TZ).date()
+def case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[Case]:
+    today = datetime.now(BUSINESS_TZ).date()
+    def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "overview-pump", "脱敏泵业")
         other = create_workspace(client, token, "overview-other", "脱敏异厂")
@@ -469,7 +525,7 @@ def case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Case
         assert Decimal(snapshot.json()["value"]) == 130
         card_detail = read(client, editor.auth, card_path)
         assert set(card_detail["provenance"]["raw_doc_nos"]) == {"SH-101", "SH-102", "SH-103"}
-        yield Case(
+        return Case(
             client,
             admin,
             other_admin,
@@ -483,6 +539,14 @@ def case(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Case
             batch,
             version.json()["id"],
         )
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
+        provision,
+        OverviewSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env),
+    ) as prepared:
+        yield prepared
 
 
 def test_public_prerequisites_and_source_documents(

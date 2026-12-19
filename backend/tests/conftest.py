@@ -18,6 +18,7 @@ from sqlalchemy.engine import Engine
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine, migrate
 from app.infra.worker_queue import Queue
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -34,9 +35,19 @@ def configure_temporary_sqlite(connection: SQLiteConnection, _record: object) ->
 
 
 @pytest.fixture
+def sqlite_case_restore() -> SqliteCaseRestore:
+    return SqliteCaseRestore()
+
+
+@pytest.fixture(scope="session")
+def sqlite_case_templates() -> SqliteCaseTemplates:
+    return {}
+
+
+@pytest.fixture
 def isolated_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_sqlite_schema: Path,
-    request: pytest.FixtureRequest,
+    request: pytest.FixtureRequest, sqlite_case_restore: SqliteCaseRestore,
 ) -> dict[str, str]:
     target = tmp_path / "test.db"
     environment = {
@@ -67,7 +78,11 @@ def isolated_env(
                 event.listen(engine, "connect", configure_temporary_sqlite, insert=True)
             if not target.exists():
                 # 每用例使用独立文件，真实应用仍初始化权限目录和首位账号。
-                copyfile(empty_sqlite_schema, target)
+                if sqlite_case_restore.files is None:
+                    copyfile(empty_sqlite_schema, target)
+                else:
+                    sqlite_case_restore.files.materialize(target, tmp_path / "storage")
+                    sqlite_case_restore.files = None
                 return
         migrate(engine)
 

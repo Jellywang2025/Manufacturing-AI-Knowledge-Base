@@ -40,11 +40,13 @@ from test_fde_checklist_contract import (
 from test_knowledge_library_contract import Member, create_space, document_url
 from test_knowledge_qa_contract import handover_pdf
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     OVERVIEW,
     VIEW,
     Account,
+    AccountIdentity,
     account,
     orders,
     read,
@@ -57,6 +59,7 @@ from tests.test_ontology_mapping_contract import Rows, activate, land_sheet, val
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     MCP_TOKENS,
     JsonObject,
     ObjectId,
@@ -68,6 +71,7 @@ from tests.test_system_contract import (
     create_role,
     create_workspace,
     headers,
+    login,
     mcp_token_payload,
     persisted_rows,
     role_payload,
@@ -140,13 +144,42 @@ class Case:
         return (datetime.now(BUSINESS_TZ).date() + timedelta(days=offset)).isoformat()
 
 
+@dataclass(frozen=True)
+class EnterpriseSeed:
+    workspace: ObjectId
+    other_workspace: ObjectId
+    sales: ObjectId
+    users: tuple[tuple[str, AccountIdentity], ...]
+    owners: tuple[tuple[ObjectId, ObjectId], ...]
+
+    @classmethod
+    def capture(cls, fixture: Case) -> "EnterpriseSeed":
+        return cls(
+            fixture.workspace, fixture.other_workspace, fixture.sales,
+            tuple((scope, actor.identity) for scope, actor in fixture.users.items()),
+            tuple(fixture.owners),
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> Case:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return Case(
+            client, headers(token["access_token"], self.workspace),
+            headers(token["access_token"], self.other_workspace),
+            {scope: actor.enter(client) for scope, actor in self.users},
+            list(self.owners), self.sales, self.other_workspace,
+        )
+
+
 @pytest.fixture
 def case(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
     local_model: list[str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[Case]:
-    with open_client() as client:
+    def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "mcp-ac05-a", "脱敏泵厂甲")["id"]
         other = create_workspace(client, token, "mcp-ac05-b", "脱敏泵厂乙")["id"]
@@ -199,7 +232,15 @@ def case(
             (users["SELF_ONLY"].id, finance),
             (users["UNION"].id, planning),
         ]
-        yield Case(client, admin, other_admin, users, owners, sales, other)
+        return Case(client, admin, other_admin, users, owners, sales, other)
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "enterprise",
+        provision,
+        EnterpriseSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env),
+    ) as prepared:
+        yield prepared
 
 
 @dataclass(frozen=True)

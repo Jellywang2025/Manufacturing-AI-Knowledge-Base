@@ -1,5 +1,6 @@
 """工单 #14：从企业资料库公共入口验收识别、复核及校准。"""
 
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,7 +18,6 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_knowledge_library_contract import (
     SPACES,
-    Library,
     Member,
     create_space,
     document_url,
@@ -25,17 +25,22 @@ from test_knowledge_library_contract import (
     user_access,
 )
 from test_system_contract import (
+    CHANGED_PASSWORD,
+    EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
+    OpenClient,
     assert_status,
     create_department,
     create_role,
     headers,
+    login,
     role_payload,
     serialized,
 )
 
 from app.modules.knowledge.preview import PDF_LOCK
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 
 PDF = Path(__file__).with_name("fixtures") / "document_review" / "mixed-delivery.pdf"
 FILENAME = "设备交付核对样本.pdf"
@@ -140,33 +145,99 @@ class ReviewCase:
         return [item for item in response.json() if item["document_id"] == self.document_id]
 
 
+@dataclass(frozen=True)
+class ReviewParties:
+    client: TestClient
+    admin: dict[str, str]
+    space_id: ObjectId
+    uploader: Member
+    reviewer: Member
+    reader: Member
+    outsider: Member
+
+
+@dataclass(frozen=True)
+class ReviewSeed:
+    workspace: ObjectId
+    space_id: ObjectId
+    identities: tuple[tuple[ObjectId, str], ...]
+
+    @classmethod
+    def capture(cls, parties: ReviewParties) -> "ReviewSeed":
+        return cls(
+            int(parties.admin["X-Workspace-Id"]), parties.space_id,
+            tuple(
+                (person.id, person.username)
+                for person in (parties.uploader, parties.reviewer, parties.reader, parties.outsider)
+            ),
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> ReviewParties:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        uploader, reviewer, reader, outsider = (
+            Member(
+                user, name,
+                headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], self.workspace),
+            )
+            for user, name in self.identities
+        )
+        return ReviewParties(
+            client, headers(token["access_token"], self.workspace), self.space_id,
+            uploader, reviewer, reader, outsider,
+        )
+
+
 @pytest.fixture
-def review_case(published_library: Library, monkeypatch: pytest.MonkeyPatch) -> ReviewCase:
-    client, token, workspace_id = published_library
-    admin = headers(token, workspace_id)
-    department = create_department(client, admin, "设备部")
-    uploader_role = create_role(
-        client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read", "knowledge:upload"])
+def review_case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[ReviewCase]:
+    def provision(client: TestClient) -> ReviewParties:
+        token, workspace_id = knowledge_library.provision_library(client, isolated_env)
+        admin = headers(token, workspace_id)
+        department = create_department(client, admin, "设备部")
+        uploader_role = create_role(
+            client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read", "knowledge:upload"])
+        )
+        # 复用既有角色操作权限与文件阅读授权，为本用例选择具体经办角色。
+        reviewer_role = create_role(
+            client, admin, role_payload("ALL", permissions=["knowledge:read", "knowledge:manage"])
+        )
+        reader_role = create_role(
+            client, admin, role_payload("DEPT_ONLY", permissions=["knowledge:read"])
+        )
+        uploader = member(
+            client, workspace_id, admin, "ocr_uploader", department["id"], uploader_role["id"]
+        )
+        reviewer = member(
+            client, workspace_id, admin, "ocr_reviewer", department["id"], reviewer_role["id"]
+        )
+        reader = member(client, workspace_id, admin, "ocr_reader", department["id"], reader_role["id"])
+        outsider = member(
+            client, workspace_id, admin, "ocr_outsider", department["id"], reviewer_role["id"]
+        )
+        space_id = create_space(client, admin, "设备交付", [uploader, reviewer, reader])
+        create_space(client, admin, "售后服务", [outsider])
+        return ReviewParties(client, admin, space_id, uploader, reviewer, reader, outsider)
+
+    with knowledge_library.library_database(monkeypatch), prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "review",
+        provision, ReviewSeed.capture, lambda client, seed: seed.open(client, isolated_env),
+    ) as prepared:
+        yield upload_review_input(prepared, monkeypatch)
+
+
+def upload_review_input(
+    prepared: ReviewParties, monkeypatch: pytest.MonkeyPatch,
+) -> ReviewCase:
+    client, admin, space_id = prepared.client, prepared.admin, prepared.space_id
+    uploader, reviewer, reader, outsider = (
+        prepared.uploader, prepared.reviewer, prepared.reader, prepared.outsider,
     )
-    # 复用既有角色操作权限与文件阅读授权，为本用例选择具体经办角色。
-    reviewer_role = create_role(
-        client, admin, role_payload("ALL", permissions=["knowledge:read", "knowledge:manage"])
-    )
-    reader_role = create_role(
-        client, admin, role_payload("DEPT_ONLY", permissions=["knowledge:read"])
-    )
-    uploader = member(
-        client, workspace_id, admin, "ocr_uploader", department["id"], uploader_role["id"]
-    )
-    reviewer = member(
-        client, workspace_id, admin, "ocr_reviewer", department["id"], reviewer_role["id"]
-    )
-    reader = member(client, workspace_id, admin, "ocr_reader", department["id"], reader_role["id"])
-    outsider = member(
-        client, workspace_id, admin, "ocr_outsider", department["id"], reviewer_role["id"]
-    )
-    space_id = create_space(client, admin, "设备交付", [uploader, reviewer, reader])
-    create_space(client, admin, "售后服务", [outsider])
 
     original = PDF.read_bytes()
     provider = PageRecognition(original)

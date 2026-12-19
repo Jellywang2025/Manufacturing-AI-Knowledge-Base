@@ -16,6 +16,7 @@ from knowledge_qa_support import ModelTraffic, recognized, upload_original
 from test_contract_link_transfer_contract import contract_records, linked_document
 from test_knowledge_library_contract import Member, create_space, document_url, user_access
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     INSUFFICIENT,
@@ -24,6 +25,7 @@ from tests.test_analytics_overview_contract import (
     SUPPLEMENT,
     VIEW,
     Account,
+    AccountIdentity,
     account,
     checked,
     land_case,
@@ -34,6 +36,7 @@ from tests.test_ingestion_raw_contract import Auth
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     JsonObject,
     ObjectId,
     OpenClient,
@@ -42,6 +45,7 @@ from tests.test_system_contract import (
     create_role,
     create_workspace,
     headers,
+    login,
     role_payload,
     serialized,
 )
@@ -171,19 +175,61 @@ def active_version(client: TestClient, auth: Auth, card: str, method: str, day: 
     return version.json()["id"]
 
 
+@dataclass(frozen=True)
+class PlaybookWarehouseRefs:
+    sales: ObjectId
+    mapping: ObjectId
+    shipment_batch: ObjectId
+    ruling: ObjectId
+    card: str
+
+
+@dataclass(frozen=True)
+class PlaybookWarehouse:
+    client: TestClient
+    admin: Auth
+    actors: tuple[Account, ...]
+    refs: PlaybookWarehouseRefs
+
+
+@dataclass(frozen=True)
+class PlaybookSeed:
+    workspace: ObjectId
+    identities: tuple[AccountIdentity, ...]
+    refs: PlaybookWarehouseRefs
+
+    @classmethod
+    def capture(cls, warehouse: PlaybookWarehouse) -> "PlaybookSeed":
+        return cls(
+            int(warehouse.admin["X-Workspace-Id"]),
+            tuple(actor.identity for actor in warehouse.actors),
+            warehouse.refs,
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> PlaybookWarehouse:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return PlaybookWarehouse(
+            client, headers(token["access_token"], self.workspace),
+            tuple(actor.enter(client) for actor in self.identities), self.refs,
+        )
+
+
 @pytest.fixture
 def playbook_case(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
     model_traffic: ModelTraffic,
     monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[PlaybookCase]:
     monkeypatch.setenv("DEFAULT_LLM_BASE_URL", external_model.MODEL_URL)
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     model_traffic.answer = MODEL_ADVICE
     today = datetime.now(BUSINESS_TZ).date()
 
-    with open_client() as client:
+    def provision(client: TestClient) -> PlaybookWarehouse:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "playbook-case", "合成经营案例工厂")["id"]
         other = create_workspace(client, token, "playbook-peer", "其他经营案例工厂")["id"]
@@ -293,6 +339,17 @@ def playbook_case(
         checked(confirmed, 200, 201)
         assert (confirmed.json()["version_id"], Decimal(confirmed.json()["value"])) == (ruling, 130)
 
+        return PlaybookWarehouse(
+            client, admin, (chair, manager, employee, dept, custom, union, denied, outsider),
+            PlaybookWarehouseRefs(sales, mapping["id"], shipment_batch, ruling, card),
+        )
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
+        provision, PlaybookSeed.capture, lambda client, seed: seed.open(client, isolated_env),
+    ) as warehouse:
+        client, admin = warehouse.client, warehouse.admin
+        chair, manager, employee, dept, custom, union, denied, outsider = warehouse.actors
         chairman, staff, lead = [
             Member(user.id, user.username, user.auth)
             for user in (
@@ -369,12 +426,12 @@ def playbook_case(
             union,
             denied,
             outsider,
-            sales,
+            warehouse.refs.sales,
             today,
-            mapping["id"],
-            shipment_batch,
-            ruling,
-            card,
+            warehouse.refs.mapping,
+            warehouse.refs.shipment_batch,
+            warehouse.refs.ruling,
+            warehouse.refs.card,
             contract["id"],
             documents,
             model_traffic,
