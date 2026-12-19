@@ -5,7 +5,7 @@
 """
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -55,6 +55,7 @@ TERM, CONFLICT, TRIGGER = "payment_term", "amount_conflict", "trigger_date"
 MANUAL = "人工补录说明"
 DAYS = (7, 8, 12, 13, 15, 16, 30, 31, 60, 61, 90, 91)
 BUSINESS_TZ = timezone(timedelta(hours=8))
+OVERVIEW_ROLES = ("reader", "editor", "outsider", "scoped")
 
 # 拟定新增可选映射。异名原始列用来验证读取来自已生效映射。
 OWNERSHIP = {"owner_user_id": "责任人编号", "department_id": "责任部门编号"}
@@ -100,7 +101,12 @@ class Account:
     username: str
     id: ObjectId
     workspace: ObjectId
-    auth: Auth
+    _auth: Auth | None = field(repr=False)
+
+    @property
+    def auth(self) -> Auth:
+        assert self._auth is not None, f"用例准备阶段未登录 {self.username}"
+        return self._auth
 
     @property
     def identity(self) -> "AccountIdentity":
@@ -118,11 +124,31 @@ class AccountIdentity:
     id: ObjectId
     workspace: ObjectId
 
+    def without_session(self) -> Account:
+        return Account(self.username, self.id, self.workspace, None)
+
     def enter(self, client: TestClient) -> Account:
         auth = headers(login(client, self.username, EMPLOYEE_PASSWORD)["access_token"], self.workspace)
         profile = read(client, auth, f"{API}/auth/me")
         assert (profile["user_id"], profile["workspace_id"]) == (self.id, self.workspace)
         return Account(self.username, self.id, self.workspace, auth)
+
+
+def case_account_logins(request: pytest.FixtureRequest, roles: tuple[str, ...]) -> frozenset[str]:
+    marker = request.node.get_closest_marker("case_account_logins")
+    logins = frozenset(marker.args if marker is not None else roles)
+    assert logins <= set(roles), "业务夹具标记包含未知角色"
+    return logins
+
+
+def restore_accounts(
+    client: TestClient, roles: tuple[str, ...], identities: tuple[AccountIdentity, ...],
+    logins: frozenset[str],
+) -> tuple[Account, ...]:
+    return tuple(
+        actor.enter(client) if role in logins else actor.without_session()
+        for role, actor in zip(roles, identities, strict=True)
+    )
 
 
 def account(
@@ -398,8 +424,10 @@ class OverviewSeed:
             fixture.ruling_id,
         )
 
-    def open(self, client: TestClient, environment: dict[str, str]) -> Case:
-        reader, editor, outsider, scoped = (actor.enter(client) for actor in self.users)
+    def open(
+        self, client: TestClient, environment: dict[str, str], logins: frozenset[str],
+    ) -> Case:
+        reader, editor, outsider, scoped = restore_accounts(client, OVERVIEW_ROLES, self.users, logins)
         token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
         return Case(
             client, headers(token["access_token"], reader.workspace),
@@ -418,6 +446,8 @@ def case(
     sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[Case]:
     today = datetime.now(BUSINESS_TZ).date()
+    logins = case_account_logins(request, OVERVIEW_ROLES)
+
     def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "overview-pump", "脱敏泵业")
@@ -544,11 +574,12 @@ def case(
         request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
         provision,
         OverviewSeed.capture,
-        lambda client, seed: seed.open(client, isolated_env),
+        lambda client, seed: seed.open(client, isolated_env, logins),
     ) as prepared:
         yield prepared
 
 
+@pytest.mark.case_account_logins()
 def test_public_prerequisites_and_source_documents(
     case: Case, isolated_env: dict[str, str]
 ) -> None:
@@ -635,6 +666,7 @@ def test_ac01_warning_days_change_both_lists_and_are_isolated_by_workspace(case:
     assert short_window["HT-TODAY"]["status"] == UPCOMING
 
 
+@pytest.mark.case_account_logins()
 def test_ac01_order_labels_and_amounts_preserve_the_shipment_evidence(case: Case) -> None:
     data = read(case.client, case.admin, OVERVIEW)
     data_orders = orders(data)
@@ -663,6 +695,7 @@ def test_ac01_order_labels_and_amounts_preserve_the_shipment_evidence(case: Case
     assert data_orders["0007"]["promised_date"] == case.day(-3)
 
 
+@pytest.mark.case_account_logins()
 def test_ac01_unconfirmed_letter_is_reference_and_merged_residual_is_unallocated(
     case: Case,
 ) -> None:
@@ -685,6 +718,7 @@ def test_ac01_unconfirmed_letter_is_reference_and_merged_residual_is_unallocated
     assert reference["label"] == "未生效参考函件"
 
 
+@pytest.mark.case_account_logins()
 def test_ac02_receivables_use_due_day_and_complete_evidence(case: Case) -> None:
     data = read(case.client, case.admin, OVERVIEW)
     case.require_mapped("contracts", TERMS)

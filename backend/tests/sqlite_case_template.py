@@ -73,6 +73,7 @@ class SqliteCaseTemplate[Seed]:
 
 
 type SqliteCaseTemplates = dict[tuple[Callable[..., object], Hashable], SqliteCaseTemplate[Any]]
+type PreparedAdminClient = Callable[[], AbstractContextManager[tuple[TestClient, str]]]
 
 
 @contextmanager

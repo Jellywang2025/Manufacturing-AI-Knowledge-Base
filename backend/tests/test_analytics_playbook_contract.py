@@ -28,10 +28,12 @@ from tests.test_analytics_overview_contract import (
     Account,
     AccountIdentity,
     account,
+    case_account_logins,
     checked,
     land_case,
     read,
     read_list,
+    restore_accounts,
 )
 from tests.test_ingestion_raw_contract import Auth
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
@@ -63,6 +65,10 @@ PRIVATE_AMOUNT = "827461.35"  # 仅写在合成机密文件，不进入业务台
 UNKNOWN_TEXT = "未定版合同备注WZ841"
 PUBLIC_TEXT = "合同总金额：1200元"
 MODEL_ADVICE = "建议按合同核对责任人和下次跟进日期。"
+PLAYBOOK_ROLES = (
+    "chair", "manager", "employee", "dept_reader", "custom_reader", "union_reader",
+    "domain_denied", "outsider",
+)
 
 model_traffic = external_model.model_traffic
 
@@ -208,10 +214,11 @@ class PlaybookSeed:
 
     def open(
         self, client: TestClient, environment: dict[str, str], traffic: ModelTraffic,
+        logins: frozenset[str],
     ) -> PlaybookCase:
         token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
-        chair, manager, employee, dept, custom, union, denied, outsider = (
-            actor.enter(client) for actor in self.identities
+        chair, manager, employee, dept, custom, union, denied, outsider = restore_accounts(
+            client, PLAYBOOK_ROLES, self.identities, logins,
         )
         return PlaybookCase(
             client, headers(token["access_token"], self.workspace),
@@ -240,6 +247,7 @@ def playbook_case(
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     model_traffic.answer = MODEL_ADVICE
     today = datetime.now(BUSINESS_TZ).date()
+    logins = case_account_logins(request, PLAYBOOK_ROLES)
 
     def provision(client: TestClient) -> PlaybookCase:
         token = admin_token(client, isolated_env)
@@ -442,7 +450,7 @@ def playbook_case(
     with prepared_sqlite_case(
         request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
         provision, PlaybookSeed.capture,
-        lambda client, seed: seed.open(client, isolated_env, model_traffic),
+        lambda client, seed: seed.open(client, isolated_env, model_traffic, logins),
     ) as prepared:
         yield prepared
 

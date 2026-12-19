@@ -18,12 +18,18 @@ from sqlalchemy.engine import Engine
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine, migrate
 from app.infra.worker_queue import Queue
-from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates
+from tests.sqlite_case_template import (
+    PreparedAdminClient,
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+)
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "mcp_warehouse: 预置已落仓和裁决的 MCP 背景数据")
     config.addinivalue_line("markers", "recognized_review_input: 预置视觉复核用的已识别资料")
+    config.addinivalue_line("markers", "case_account_logins(*roles): 恢复业务夹具后在用例前登录指定角色")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -151,3 +157,36 @@ def open_client(
                 assert not worker.is_alive(), "PostgreSQL 测试 Worker 未退出"
 
     return start_app
+
+
+def admin_database_seed(_: tuple[TestClient, str]) -> None:
+    # 管理员账号在 SQLite 状态中，应用及会话不属于模板。
+    return None
+
+
+@pytest.fixture
+def prepared_admin_client(
+    request: pytest.FixtureRequest, open_client: Callable[[], AbstractContextManager[TestClient]],
+    isolated_env: dict[str, str], sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> PreparedAdminClient:
+    """供不验收认证生命周期的业务用例复用首次引导状态。"""
+    from tests.test_system_contract import CHANGED_PASSWORD, admin_token, login
+
+    username = isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"]
+    bootstrap = SecretStr(isolated_env["BOOTSTRAP_FDE_ADMIN_PASSWORD"])
+
+    def resume(client: TestClient, _seed: None) -> tuple[TestClient, str]:
+        session = login(client, username, CHANGED_PASSWORD)
+        return client, session["access_token"]
+
+    @contextmanager
+    def start_authenticated() -> Iterator[tuple[TestClient, str]]:
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            (username, bootstrap), lambda client: (client, admin_token(client, isolated_env)),
+            admin_database_seed, resume,
+        ) as authenticated:
+            yield authenticated
+
+    return start_authenticated

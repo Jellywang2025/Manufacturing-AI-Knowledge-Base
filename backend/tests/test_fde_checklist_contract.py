@@ -29,6 +29,8 @@ from test_system_contract import (
     role_payload,
 )
 
+from tests.sqlite_case_template import PreparedAdminClient
+
 CHECKLISTS = f"{API}/fde/checklists"
 ITEMS = f"{CHECKLISTS}/items"
 NOTES = f"{CHECKLISTS}/notes"
@@ -193,10 +195,9 @@ def test_ac01_private_workbench_diff_and_audit_visibility(
 
 
 def test_ac03_workspace_creation_clones_five_otc_stages(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        token = admin_token(client, isolated_env)
+    with prepared_admin_client() as (client, token):
         auth_a = factory_auth(client, token)
         checklist_a = get_json(client, auth_a, CHECKLISTS)
         auth_b = factory_auth(client, token, "factory-b")
@@ -247,10 +248,10 @@ def test_ac03_workspace_creation_clones_five_otc_stages(
 
 
 def test_ac03_custom_item_create_edit_read_and_delete(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         seeded = get_json(client, auth, CHECKLISTS)["items"]
         payload = item_payload(seeded[0]["stage_code"])
         item = create_item(client, auth, payload)
@@ -285,10 +286,10 @@ def test_ac03_custom_item_create_edit_read_and_delete(
 
 
 def test_ac03_completion_marks_actor_and_timestamp_and_pending_clears_both(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         actor_id = get_json(client, auth, f"{API}/auth/me")["user_id"]
         item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
         path = f"{ITEMS}/{item_id}"
@@ -311,10 +312,10 @@ def test_ac03_completion_marks_actor_and_timestamp_and_pending_clears_both(
 
 
 def test_ac03_progress_excludes_skipped_and_handles_all_skipped_and_empty(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         original = get_json(client, auth, CHECKLISTS)["items"]
         stage_code = original[0]["stage_code"]
         completed = create_item(client, auth, item_payload(stage_code))
