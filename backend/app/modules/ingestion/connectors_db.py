@@ -318,11 +318,18 @@ def _read(
     query: str,
     *,
     streaming: bool = False,
+    driver_keys: bool = False,
 ) -> tuple[list[str], list[tuple[object, ...]]]:
     if streaming:
         connection = connection.execution_options(stream_results=True)
     with connection.exec_driver_sql(query, execution_options={"no_parameters": True}) as result:
-        columns = list(result.keys())
+        cursor = result.cursor
+        if driver_keys:
+            if cursor is None or cursor.description is None:
+                raise SourceInputError("无法读取源查询的列名")
+            columns = [entry[0] for entry in cursor.description]
+        else:
+            columns = list(result.keys())
         rows = [tuple(row) for row in result.fetchmany(MAX_ROWS + 1)]
     if len(rows) > MAX_ROWS:
         raise SourceInputError("单批最多处理 100,000 行，请分批落仓")
@@ -447,6 +454,7 @@ def fetch_increment(
         password,
         incremental_query(query, db_type, field, after, through, empty=empty),
         allow_local_fixture=allow_local_fixture,
+        driver_keys=db_type == "oracle",
     )
     columns, rows = grid
     slots = [index for index, name in enumerate(columns) if name.casefold() == field.casefold()]
@@ -497,6 +505,7 @@ def _fetch(
     query: str,
     *,
     allow_local_fixture: bool,
+    driver_keys: bool = False,
 ) -> tuple[list[str], list[tuple[object, ...]]]:
     url, password = connection_url(db_type, uri, password)
     path = None
@@ -514,7 +523,9 @@ def _fetch(
             url.set(drivername=_DRIVERS[db_type], password=password),
             path,
         ) as db:
-            return _read(db, query, streaming=db_type in {"postgresql", "mysql"})
+            return _read(
+                db, query, streaming=db_type in {"postgresql", "mysql"}, driver_keys=driver_keys
+            )
     except (SQLAlchemyError, OSError, ValueError) as exc:
         if isinstance(exc, SourceInputError):
             raise

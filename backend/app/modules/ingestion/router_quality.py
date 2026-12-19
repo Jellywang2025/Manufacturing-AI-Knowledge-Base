@@ -29,6 +29,7 @@ from app.modules.ingestion.quality_models import DataGap, QualityIssue, QualityR
 from app.modules.ingestion.quality_results import get_run, quality_view
 from app.modules.ingestion.quality_schemas import (
     Confirmation,
+    CustomAtCheck,
     FileFormat,
     GapAtCheck,
     GapInput,
@@ -117,6 +118,7 @@ class CheckEvidence:
     raw_batches: dict[str, list[int]]
     allocation_batches: dict[str, list[int]]
     gap_snapshot: list[GapAtCheck]
+    custom_snapshot: list[CustomAtCheck]
 
 
 def _record_check(
@@ -140,6 +142,7 @@ def _record_check(
         raw_batches=evidence.raw_batches,
         allocation_batches=evidence.allocation_batches,
         gap_snapshot=[gap.model_dump() for gap in evidence.gap_snapshot],
+        custom_batch_snapshot=[binding.model_dump() for binding in evidence.custom_snapshot],
     )
     db.add(run)
     db.flush()
@@ -168,7 +171,11 @@ def _evaluate(
     for batch_id, (kind, table) in targets.items():
         if kind == gaps.ALLOCATION:
             allocation_batches[table].append(batch_id)
-    evidence = CheckEvidence(batches, dict(allocation_batches), gap_snapshot)
+    custom_snapshot = [
+        CustomAtCheck(table_name=table, field_name=field, batches=sources)
+        for (table, field), sources in custom.items()
+    ]
+    evidence = CheckEvidence(batches, dict(allocation_batches), gap_snapshot, custom_snapshot)
     if raw.postgres:
         return quality_pg.assess(raw, batches, targets, custom), evidence
     tables, supplements = engine.read_evidence(raw, batches, targets, custom)

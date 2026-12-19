@@ -161,6 +161,12 @@ def validate_sync(source: Source, config: SyncInput) -> None:
         relational.connection_url(source.db_type, source.connection, source.password)
 
 
+def document_column(source: Source, config: SyncInput, grid: RawGrid) -> str | None:
+    if source.options is not None:
+        return (config.doc_no_column if grid[1] else None) or "feishu_record_id"
+    return config.doc_no_column
+
+
 def _cursor_key(config: SyncInput) -> str:
     if config.incremental_column is None:
         return config.target_table.casefold()

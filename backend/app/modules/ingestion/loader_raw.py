@@ -82,7 +82,9 @@ def _grid(rows: Iterable[Sequence[object]]) -> RawGrid:
     columns: list[str] = []
     values: list[tuple[object, ...]] = []
     for row in rows:
-        if not any(value is not None and value != "" for value in row):
+        if not row or (
+            row[0] in (None, "") and not any(value is not None and value != "" for value in row[1:])
+        ):
             continue
         if not columns:
             header = list(row)

@@ -11,10 +11,10 @@ from sqlalchemy.orm import Session
 
 from app.infra.raw_warehouse import RawFilter, RawWorkspace
 from app.modules.ingestion.data_gap_service import ALLOCATION, RECEIPT
-from app.modules.ingestion.quality_engine import PRIMARY_KEYS, valid_allocation
+from app.modules.ingestion.quality_engine import PRIMARY_KEYS, custom_values, valid_allocation
 from app.modules.ingestion.quality_models import QualityIssue
 from app.modules.ingestion.quality_results import get_run
-from app.modules.ingestion.quality_schemas import GapAtCheck
+from app.modules.ingestion.quality_schemas import CustomAtCheck, GapAtCheck
 from app.modules.ingestion.quality_values import decimal_value, text_value
 from app.modules.system.models import Department, User
 
@@ -31,6 +31,7 @@ class RemediationBasis(BaseModel):
     raw_doc_no: str
     field_name: str
     sales_order_nos: list[str]
+    unverified_order_nos: list[str]
     batch_ids: list[int]
     related_sources: list[RemediationSource]
 
@@ -70,11 +71,16 @@ class Evidence:
         raw: RawWorkspace,
         batches: dict[str, list[int]],
         allocation_batches: dict[str, list[int]],
+        custom_snapshot: Sequence[CustomAtCheck],
         issues: Sequence[QualityIssue],
     ):
         self.raw = raw
         self.batches = batches
         self.allocation_batches = allocation_batches
+        self.custom = {
+            (entry.table_name, entry.field_name): entry.batches for entry in custom_snapshot
+        }
+        self.corrections: dict[tuple[str, str], dict[str, tuple[object, str, int]]] = {}
         targets: dict[str, set[str]] = defaultdict(set)
         for issue in issues:
             targets[issue.table_name].add(issue.raw_doc_no)
@@ -91,18 +97,50 @@ class Evidence:
         batches = self.batches.get(table, [])
         if not batches:
             return []
+        fields = set(columns) | set(filters)
+        replacements = {}
+        for name in fields:
+            key = (table, name)
+            if key not in self.custom:
+                continue
+            if key not in self.corrections:
+                self.corrections[key] = custom_values(self.raw, self.custom[key])
+            if self.corrections[key]:
+                replacements[name] = self.corrections[key]
         known = {name.casefold() for name in self.raw.columns(table)} | {
             "raw_doc_no",
             "ingest_batch_id",
         }
-        relation = tuple(
+        relation = [
             RawFilter(name, choices)
             for name, choices in filters.items()
             if name in known and choices
-        )
+        ]
+        for name, choices in filters.items():
+            documents = {
+                key
+                for key, (value, _, _) in replacements.get(name, {}).items()
+                if text_value(value) in choices
+            }
+            if documents:
+                relation.append(RawFilter("raw_doc_no", documents))
         if not relation:
             return []
-        return list(self.raw.rows(table, columns, batches, organization=relation))
+        if not replacements:
+            return list(self.raw.rows(table, columns, batches, organization=relation))
+
+        key = PRIMARY_KEYS.get(table, "raw_doc_no")
+        selected = tuple(dict.fromkeys((*columns, *filters, "raw_doc_no", key)))
+        rows = []
+        for cells in self.raw.rows(table, selected, batches, organization=relation):
+            record = dict(zip(selected, cells, strict=True))
+            doc = text_value(record["raw_doc_no"]) or text_value(record[key])
+            for name, corrections in replacements.items():
+                if doc in corrections and not text_value(record[name]):
+                    record[name] = corrections[doc][0]
+            if any(text_value(record[name]) in choices for name, choices in filters.items()):
+                rows.append(tuple(record[name] for name in columns))
+        return rows
 
     def _documents(self, table: str, identifiers: set[str]) -> dict[str, list[EvidenceRow]]:
         key = PRIMARY_KEYS.get(table, "raw_doc_no")
@@ -274,6 +312,7 @@ class Evidence:
                     raw_doc_no=issue.raw_doc_no,
                     field_name=issue.field_name,
                     sales_order_nos=sorted(found),
+                    unverified_order_nos=[],
                     batch_ids=sorted(batches),
                     related_sources=[
                         RemediationSource(sales_order_no=order, table_name=table, batch_id=batch)
@@ -281,6 +320,25 @@ class Evidence:
                     ],
                 )
             )
+        candidates = {number for entry in result for number in entry.sales_order_nos}
+        ledger = self._order_index(candidates)
+        for entry in result:
+            entry.unverified_order_nos = sorted(set(entry.sales_order_nos) - ledger.keys())
+            entry.sales_order_nos = [number for number in entry.sales_order_nos if number in ledger]
+            confirmed = set(entry.sales_order_nos)
+            related = {
+                (source.sales_order_no, source.table_name, source.batch_id)
+                for source in entry.related_sources
+                if source.sales_order_no in confirmed
+            }
+            for number in confirmed:
+                batch_id = ledger[number][1]
+                if isinstance(batch_id, int):
+                    related.add((number, "raw_sales_orders", batch_id))
+            entry.related_sources = [
+                RemediationSource(sales_order_no=number, table_name=table, batch_id=batch)
+                for number, table, batch in sorted(related)
+            ]
         return result
 
     def amounts(self, orders: set[str]) -> dict[str, Decimal | None]:
@@ -378,6 +436,7 @@ def build_remediation_order_payload(
         RawWorkspace(db.connection(), workspace_id),
         batches,
         run.allocation_batches or {},
+        [CustomAtCheck.model_validate(item) for item in run.custom_batch_snapshot or []],
         [issue for issue in issues if issue.id in matched_ids],
     )
     mapped = {
@@ -402,7 +461,7 @@ def build_remediation_order_payload(
             reasons.append("缺口未绑定体检字段")
         elif not batches.get(target):
             reasons.append("体检未保存该目标的落仓证据")
-        if any(not trace.sales_order_nos for trace in traces):
+        if any(not trace.sales_order_nos or trace.unverified_order_nos for trace in traces):
             reasons.append("部分异常单据没有可核验的销售订单关联")
         if gap.gap_type == ALLOCATION and traces:
             reasons.append("已关联订单可计，合产未分配部分涉及的订单仍待确认")

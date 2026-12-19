@@ -126,3 +126,9 @@ class GapAtCheck(BaseModel):
     owner_name: str
     target_table: str | None
     target_field: str | None
+
+
+class CustomAtCheck(BaseModel):
+    table_name: str
+    field_name: str
+    batches: dict[str, list[int]]

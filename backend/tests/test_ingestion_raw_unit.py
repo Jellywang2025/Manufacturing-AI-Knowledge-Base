@@ -169,7 +169,8 @@ def test_whole_otc_workbook_preserves_each_sheets_document_trace(
 
     with raw_at(isolated_env, workspace) as raw:
         records = rows_at(
-            raw, "raw_otc_whole_book",
+            raw,
+            "raw_otc_whole_book",
             (*columns, "raw_doc_no", "source_system", "ingest_batch_id", "ingested_at"),
         )
 
@@ -221,7 +222,9 @@ def test_enterprise_grants_allow_read_and_upload_in_own_workspace(
 
 
 def test_storage_failure_keeps_archived_input_and_failed_batch(
-    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def unavailable(*_: object) -> None:
         raise OSError("fixture warehouse failure")
@@ -241,16 +244,31 @@ def test_storage_failure_keeps_archived_input_and_failed_batch(
 @pytest.mark.parametrize(
     ("db_type", "uri", "driver", "query"),
     [
-        ("mssql", "mssql://reader@example.invalid/erp", "mssql+pymssql",
-         "SELECT TOP 10 [单号] FROM dbo.orders"),
-        ("mysql", "mysql://reader@example.invalid/erp", "mysql+pymysql",
-         "SELECT `单号` FROM orders LIMIT 10"),
-        ("oracle", "oracle://reader@example.invalid/?service_name=erp", "oracle+oracledb",
-         'SELECT "单号" FROM orders FETCH FIRST 10 ROWS ONLY'),
+        (
+            "mssql",
+            "mssql://reader@example.invalid/erp",
+            "mssql+pymssql",
+            "SELECT TOP 10 [单号] FROM dbo.orders",
+        ),
+        (
+            "mysql",
+            "mysql://reader@example.invalid/erp",
+            "mysql+pymysql",
+            "SELECT `单号` FROM orders LIMIT 10",
+        ),
+        (
+            "oracle",
+            "oracle://reader@example.invalid/?service_name=erp",
+            "oracle+oracledb",
+            'SELECT "单号" FROM orders FETCH FIRST 10 ROWS ONLY',
+        ),
     ],
 )
 def test_ac01_uses_locked_pure_drivers_and_validates_source_dialect(
-    db_type: DbType, uri: str, driver: str, query: str,
+    db_type: DbType,
+    uri: str,
+    driver: str,
+    query: str,
 ) -> None:
     url, _ = connection_url(db_type, uri)
     assert url.drivername == driver
@@ -258,3 +276,44 @@ def test_ac01_uses_locked_pure_drivers_and_validates_source_dialect(
 
     with pytest.raises(SourceInputError, match="只读查询"):
         readonly_query("UPDATE orders SET note = '测试'", db_type)
+
+
+def test_ac01_oracle_increment_keeps_raw_driver_identifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from pydantic import SecretStr
+
+    from app.core.config import Settings
+    from app.modules.ingestion import connectors_db
+
+    native = MagicMock()
+    result = native.exec_driver_sql.return_value.__enter__.return_value
+    result.cursor.description = [("CHANGEID",)]
+    result.keys.return_value = ["changeid"]
+    result.fetchmany.side_effect = [[(21,)], [(22,)]]
+
+    @contextmanager
+    def mock_connection(*_args, **_kwargs):
+        yield native
+
+    monkeypatch.setattr(connectors_db, "_source_connection", mock_connection)
+    settings = Settings(
+        database_url=SecretStr("sqlite:///:memory:"), app_secret_encryption_key=SecretStr("fixture")
+    )
+    args = (
+        settings,
+        1,
+        "oracle",
+        "oracle://reader@mock.invalid/?service_name=erp",
+        "",
+        "SELECT changeid FROM orders",
+        "changeid",
+    )
+    first, cursor = connectors_db.fetch_increment(*args, None, allow_local_fixture=False)
+    assert first[1] == [(21,)] and cursor == connectors_db.IntegerCursor("CHANGEID", 21)
+    second, _ = connectors_db.fetch_increment(*args, cursor, allow_local_fixture=False)
+    assert second[1] == [(22,)]
+    assert 'source_rows."CHANGEID" > 21' in native.exec_driver_sql.call_args.args[0]

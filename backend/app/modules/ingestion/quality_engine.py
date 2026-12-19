@@ -132,14 +132,7 @@ def read_evidence(
     for (name, field_name), batches in (custom or {}).items():
         if name not in tables or not batches:
             continue
-        records: list[EvidenceRows] = []
-        for source, ids in batches.items():
-            raw.require_batches(source, ids)
-            records.append(EvidenceRows(raw, source, ids, (
-                "ingest_batch_id", "document_no", "supplement_value",
-            )))
-        replacements = _latest(chain.from_iterable(records), "document_no")
-        tables[name] = _CustomRows(tables[name], name, field_name, replacements)
+        tables[name] = _CustomRows(tables[name], name, field_name, custom_values(raw, batches))
     supplied: dict[str, list[EvidenceRows]] = defaultdict(list)
     for (gap_type, name), ids in grouped.items():
         raw.require_batches(name, ids)
@@ -155,20 +148,36 @@ def quality_fields(table: str, custom: CustomTargets) -> tuple[str, ...]:
     return tuple(dict.fromkeys([*base, *(field for name, field in custom if name == table)]))
 
 
+def custom_values(
+    raw: RawWorkspace, batches: dict[str, list[int]],
+) -> dict[str, tuple[object, str, int]]:
+    values: dict[str, tuple[object, str, int]] = {}
+    for table, ids in batches.items():
+        raw.require_batches(table, ids)
+        for batch, key, value in raw.rows(
+            table, ("ingest_batch_id", "document_no", "supplement_value"), ids,
+        ):
+            name = text_value(key)
+            prior = values.get(name)
+            if name and isinstance(batch, int) and (prior is None or batch >= prior[2]):
+                values[name] = (value, table, batch)
+    return values
+
+
 @dataclass(frozen=True)
 class _CustomRows:
     rows: Iterable[Row]
     table: str
     field: str
-    values: dict[tuple[str, ...], Row]
+    values: dict[str, tuple[object, str, int]]
 
     def __iter__(self) -> Iterator[Row]:
         key = PRIMARY_KEYS.get(self.table, "raw_doc_no")
         for row in self.rows:
             number = text_value(row.get("raw_doc_no")) or text_value(row.get(key))
-            supplied = self.values.get((number,))
+            supplied = self.values.get(number)
             if supplied is not None and not text_value(row.get(self.field)):
-                yield {**row, self.field: supplied["supplement_value"]}
+                yield {**row, self.field: supplied[0]}
             else:
                 yield row
 

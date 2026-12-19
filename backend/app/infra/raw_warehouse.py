@@ -60,9 +60,16 @@ def fingerprint_fields(columns: Sequence[str]) -> tuple[tuple[int, str], ...]:
     return tuple((position, f'["{name.translate(_JSON_ESCAPE)}","') for position, name in ordered)
 
 
+def _fingerprint_text(value: object) -> str:
+    text = str(value)
+    if text.isprintable() and '"' not in text and "\\" not in text:
+        return text
+    return text.translate(_JSON_ESCAPE)
+
+
 def fingerprint(values: Sequence[object], fields: Sequence[tuple[int, str]]) -> str:
     payload = ",".join(
-        prefix + str(value).translate(_JSON_ESCAPE) + '"]'
+        prefix + _fingerprint_text(value) + '"]'
         for position, prefix in fields
         if (value := values[position]) is not None
     )

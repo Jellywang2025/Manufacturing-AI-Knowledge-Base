@@ -82,7 +82,8 @@ def test_ac01_bitable_pages_write_one_receipt_and_resume(
             assert token == "page2"
             return page([*initial[499:], record("loopback", 1000, origin="local-a")])
         conditions = body["filter"]["conditions"]
-        assert conditions[0]["value"] == ["ExactDate", "1099" if phase == 4 else "999"]
+        lower = {4: "1099", 5: "1199"}.get(phase, "999")
+        assert conditions[0]["value"] == ["ExactDate", lower]
         if phase == 1:
             return httpx.Response(503)
         if phase == 3:
@@ -147,7 +148,38 @@ def test_ac01_bitable_pages_write_one_receipt_and_resume(
         phase = 4
         next_batch = client.post(endpoint, json=target, headers=auth)
         assert next_batch.status_code == 201 and next_batch.json()["row_count"] == 2
+        from datetime import UTC, datetime, timedelta
+        from typing import cast
+
+        from fastapi import FastAPI
+
+        from app.infra.worker_queue import Queue
+        from app.modules.ingestion.schedule import queue_due
+        from app.worker import execute
+
+        phase = 5
+        schedule_url = endpoint.removesuffix("/sync") + "/schedule"
+        configured = client.put(
+            schedule_url,
+            headers=auth,
+            json={
+                "enabled": True,
+                "interval_seconds": 1,
+                "sync": target | {"doc_no_column": "name"},
+            },
+        )
+        assert configured.status_code == 200
+        app = cast(FastAPI, client.app)
+        when = datetime.now(UTC) + timedelta(seconds=5)
+        queue = Queue(app.state.session_factory, clock=lambda: when)
+        queue_due(queue)
+        task = queue.claim(kinds=("datasource_sync",))
+        assert task is not None
+        execute(app, queue, task)
+        plan = client.get(schedule_url, headers=auth).json()
+        assert plan["last_run_status"] == "SUCCEEDED"
         with raw_at(isolated_env, a) as raw:
+            assert raw.receipt("raw_mock_bitable", plan["last_batch_id"]) == (0, None)
             assert raw.receipt("raw_mock_bitable", first_id) == (514, None)
             assert raw.receipt("raw_mock_bitable", second_id) == (2, None)
             assert list(
@@ -189,7 +221,7 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
                 "shipment_no",
                 (
                     b"shipment_no,sales_order_no,shipped_date,customer_signed_at\n"
-                    b"S-A,A,2026-05-22,\nS-B,B,2026-05-22,\n"
+                    b"S-A,A,2026-05-22,\nS-B,B,2026-05-22,\nS-M,MISSING,2026-05-22,\n"
                 ),
             ),
         ):
@@ -234,7 +266,7 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
         assert not quality_issues(run, "accuracy", "raw_sales_orders", "A", "promised_date")
         assert (
             len([issue for issue in run["issues"] if issue["issue_type"] == "missing_receipt_date"])
-            == 2
+            == 3
         )
 
         with raw_at(isolated_env, a) as raw, Session(raw.connection) as db:
@@ -252,13 +284,23 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
                 item for item in payload.items if item.gap_id == contract.json()["id"]
             )
             assert contract_item.evidence[0].related_sources[0].sales_order_no == "A"
+            receipt_item = next(
+                item for item in payload.items if item.gap_id == standard.json()["id"]
+            )
+            assert not receipt_item.order_count_complete
+            assert any(
+                evidence.unverified_order_nos == ["MISSING"] for evidence in receipt_item.evidence
+            )
             print(f"remediation_sample={payload.model_dump_json()}")
             with pytest.raises(HTTPException, match="体检记录不存在"):
                 build_remediation_order_payload(db, int(b), check_id=payload.check_id)
 
         for gap_id, data in (
             (custom.json()["id"], b"document_no,supplement_value\nA,Sales\n"),
-            (standard.json()["id"], b"shipment_no,signed_date\nS-A,2026-05-23\nS-B,2026-05-23\n"),
+            (
+                standard.json()["id"],
+                (b"shipment_no,signed_date\nS-A,2026-05-23\nS-B,2026-05-23\nS-M,2026-05-23\n"),
+            ),
         ):
             with patch.object(
                 RawWorkspace, "rows", side_effect=AssertionError("复检规则必须由 PG 执行")
@@ -429,7 +471,7 @@ def test_ac01_legacy_gap_binds_prior_completed_rows_and_allocation_evidence(
             (
                 "raw_work_orders",
                 "work_order_no",
-                b"work_order_no,product_code,production_mode,completed_quantity\nW,P,merged,8\n",
+                b"work_order_no,product_code,production_mode,completed_quantity\nW,,merged,8\n",
             ),
             (
                 "raw_production_allocations",
@@ -467,6 +509,24 @@ def test_ac01_legacy_gap_binds_prior_completed_rows_and_allocation_evidence(
             },
         )
         assert bound.status_code == 200
+        product = client.post(
+            GAPS,
+            headers=auth,
+            json=gap_payload("custom")
+            | {
+                "target_table": "raw_work_orders",
+                "target_field": "product_code",
+            },
+        )
+        assert product.status_code == 201
+        corrected = client.post(
+            f"{GAPS}/{product.json()['id']}/supplements",
+            headers=auth,
+            files={
+                "file": ("product.csv", b"document_no,supplement_value\nW,P\n"),
+            },
+        )
+        assert corrected.status_code == 201
         supplied = client.post(
             f"{GAPS}/{allocation.json()['id']}/supplements",
             headers=auth,

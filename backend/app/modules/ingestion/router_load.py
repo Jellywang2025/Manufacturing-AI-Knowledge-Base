@@ -384,9 +384,8 @@ def _sync_source(
     try:
         authorize_write()
         land_scheduled_batch(
-            db, context, batch, grid, (payload.doc_no_column if grid[1] or not source.options else None) or (
-                "feishu_record_id" if source.options else None
-            ), lambda: authorize_write(publish=True), writer=bitable.land if source.options else None,
+            db, context, batch, grid, sources.document_column(source, payload, grid),
+            lambda: authorize_write(publish=True), writer=bitable.land if source.options else None,
         )
         db.commit()
     except (ValueError, SQLAlchemyError, OSError, HTTPException) as error:

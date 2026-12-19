@@ -179,7 +179,6 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             finish(task, "SUCCEEDED")
 
         land_scheduled_batch(
-            db, context, batch, grid, config.doc_no_column or (
-                "feishu_record_id" if source.options else None
-            ), authorize_write, writer=bitable.land if source.options else None,
+            db, context, batch, grid, sources.document_column(source, config, grid),
+            authorize_write, writer=bitable.land if source.options else None,
         )
