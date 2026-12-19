@@ -14,6 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import StringConstraints
 from sqlalchemy import Select, select
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -398,6 +399,8 @@ class AskRequest:
                 limit_lock_wait(db)
                 qa_index.cap_statement(db, perf_counter() + 2)
                 self.keep(db, prepared)
+        except (PoolTimeout, qa_index.RetrievalTimeout):
+            raise changed() from None
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
                 raise changed() from None
@@ -412,15 +415,15 @@ class AskRequest:
             self.check_local_budget()
             outcome = "complete"
             return prepared
-        except qa_index.RetrievalTimeout:
-            outcome = "ranking_timeout"
+        except (qa_index.RetrievalTimeout, PoolTimeout) as error:
+            outcome = "pool_timeout" if isinstance(error, PoolTimeout) else "ranking_timeout"
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except DBAPIError as error:
             sqlstate = getattr(error.orig, "sqlstate", None)
             if sqlstate == "40001":
                 outcome = "sources_changed"
                 raise changed() from None
-            if sqlstate != "57014":
+            if sqlstate not in {"55P03", "57014"}:
                 raise
             outcome = "ranking_timeout"
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
@@ -456,21 +459,25 @@ class AskRequest:
         self.external_vector += seconds
 
     def verify_snapshot(
-        self, db: Session, pending: Prepared, sources: dict[int, qa_index.Stamp]
+        self, db: Session, pending: Prepared, sources: dict[int, qa_index.Stamp], deadline: float
     ) -> PermissionContext:
+        qa_index.cap_statement(db, deadline)
         context = self.access(db)
+        qa_index.cap_statement(db, deadline)
         if self.config(db, context) != pending.config:
             raise changed()
-        if self.parent(db, context, pending.parent_id) != (pending.parent_question, pending.basis):
-            raise changed()
-        if (
-            sources
-            and qa_index.source_stamps(
+        if pending.parent_id is not None:
+            qa_index.cap_statement(db, deadline)
+            if self.parent(db, context, pending.parent_id) != (pending.parent_question, pending.basis):
+                raise changed()
+        if sources:
+            qa_index.cap_statement(db, deadline)
+            if qa_index.source_stamps(
                 db, context.selected_workspace(), set(sources), context, self.space_id
-            )
-            != sources
-        ):
-            raise changed()
+            ) != sources:
+                raise changed()
+        if perf_counter() >= deadline:
+            raise qa_index.RetrievalTimeout
         return context
 
     def await_indexes(
@@ -551,8 +558,7 @@ class AskRequest:
                 outcome,
             )
         with self.factory() as db:
-            qa_index.cap_statement(db, self.local_deadline())
-            self.verify_snapshot(db, pending, expected)
+            self.verify_snapshot(db, pending, expected, self.local_deadline())
         self.check_local_budget()
         raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE)
 
@@ -560,6 +566,7 @@ class AskRequest:
         with self.factory.begin() as db:
             qa_index.cap_statement(db, self.local_deadline())
             context = self.access(db)
+            qa_index.cap_statement(db, self.local_deadline())
             parent, parent_basis = self.parent(db, context, parent_id)
             config = self.config(db, context)
             topic = (
@@ -582,6 +589,7 @@ class AskRequest:
             if not (self.gateway.embedding_available(config) or self.gateway.mock_mode):
                 raise ModelUnavailable
             revision = self.gateway.embedding_revision(config)
+            qa_index.cap_statement(db, self.local_deadline())
             batch = qa_index.schedule_missing(
                 db, context.selected_workspace(), revision, allowed=allowed
             )
@@ -597,8 +605,8 @@ class AskRequest:
             if not batch.more:
                 break
             with self.factory.begin() as db:
+                current = self.verify_snapshot(db, pending, waited_sources, self.local_deadline())
                 qa_index.cap_statement(db, self.local_deadline())
-                current = self.verify_snapshot(db, pending, waited_sources)
                 allowed = material.eligible_documents(current, self.space_id)
                 if parent_documents is not None:
                     allowed = allowed.where(Document.id.in_(parent_documents))
@@ -608,23 +616,22 @@ class AskRequest:
 
         query = None
         self.phase = "query_vector"
-        vector_authority_budget = self.local_deadline() - perf_counter()
+        vector_authority_budget: float | None = None
 
         @contextmanager
         def authorize_vector() -> Iterator[None]:
             nonlocal vector_authority_budget
             started = perf_counter()
-            deadline = (
-                self.local_deadline()
-                if self.gateway.uses_local_embeddings
-                else started + vector_authority_budget
-            )
+            if self.gateway.uses_local_embeddings or vector_authority_budget is None:
+                vector_authority_budget = self.local_deadline() - started
+            deadline = started + vector_authority_budget
             try:
                 with self.factory() as db:
-                    qa_index.cap_statement(db, deadline)
-                    self.verify_snapshot(db, pending, waited_sources)
+                    self.verify_snapshot(db, pending, waited_sources, deadline)
             finally:
                 vector_authority_budget -= perf_counter() - started
+            if vector_authority_budget <= 0:
+                raise qa_index.RetrievalTimeout
             yield
 
         if self.gateway.embedding_available(config):
@@ -644,12 +651,13 @@ class AskRequest:
 
         self.phase = "ranking"
         while True:
+            self.check_local_budget()
             with self.factory.begin() as db:
                 if db.get_bind().dialect.name == "postgresql":
                     db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
                 deadline = self.local_deadline()
+                context = self.verify_snapshot(db, pending, waited_sources, deadline)
                 qa_index.cap_statement(db, deadline)
-                context = self.verify_snapshot(db, pending, waited_sources)
                 allowed = material.eligible_documents(context, self.space_id)
                 if parent_documents is not None:
                     allowed = allowed.where(Document.id.in_(parent_documents))
@@ -799,7 +807,7 @@ class AskRequest:
             self.record_first("sse")
             status = "complete"
             yield event("done", result)
-        except (HTTPException, ModelUnavailable):
+        except (HTTPException, ModelUnavailable, PoolTimeout):
             status = "failed"
             yield event("error", {"message": "问答未完成，请重新提问"})
         finally:
@@ -823,6 +831,9 @@ async def ask(
     except ModelUnavailable:
         action.record_complete("sync", "failed")
         raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
+    except PoolTimeout:
+        action.record_complete("sync", "failed")
+        raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
     except HTTPException:
         action.record_complete("sync", "failed")
         raise

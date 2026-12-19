@@ -6,6 +6,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from logging import Handler, LogRecord, getLogger
 from pathlib import Path
 from threading import Event, Lock
@@ -17,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from knowledge_qa_support import qa_database, recognized, upload_original
 from pydantic import SecretStr
-from sqlalchemy import event, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.pool import QueuePool
 from test_04b_qa_security_contract import assert_status, stream_answer, stream_events
 from test_contract_link_transfer_contract import contract_pdf
@@ -446,6 +447,122 @@ def test_outbound_query_embedding_rechecks_parent_access_at_each_wire_boundary(
 
 def compact(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fault", ["pool", "slow_acl", "before_headers", "before_body"])
+def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+    fault: str,
+) -> None:
+    with qa_database() as database, replay_model() as upstream:
+        monkeypatch.setenv("DATABASE_URL", database)
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-pg-deadline", "问答超时复验")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent"}))
+            doc = upload_original(
+                client, users.admin, users.space_id, "CF-2621.pdf",
+                contract_pdf("CF-2621", "环规合成编号 CF-2621"), scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, doc)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            form = {"question": "环规 CF-2621 的编号是什么？"}
+            started = perf_counter()
+            warm = client.post(endpoint, headers=users.parent.auth, json=form)
+            record_property("baseline_http_ms", round((perf_counter() - started) * 1000, 3))
+            if warm.status_code == 409:
+                pytest.fail(f"无故障基线问答未通过 {warm.json().get('detail')}")
+            assert_status(warm, 201)
+            assert warm.json()["citations"][0]["document_id"] == doc
+            app = client.app
+            assert isinstance(app, FastAPI)
+
+            # 仅测试侧替换此问答入口的工厂，真实共享应用池和产品设置照常运行。
+            engine = create_engine(database, pool_size=1, max_overflow=0, pool_timeout=0.65)
+            assert isinstance(engine.pool, QueuePool)
+            timed_authority = Event()
+            authority_delayed = Event()
+            header_writes = 0
+            handle = httpx.AsyncHTTPTransport.handle_async_request
+
+            async def transport(http: httpx.AsyncHTTPTransport, request: httpx.Request):
+                if request.url.path == "/v1/embeddings":
+                    original = request.extensions["trace"]
+
+                    async def trace(name, details):
+                        nonlocal header_writes
+                        if name == "http11.send_request_headers.complete":
+                            header_writes += 1
+                        if (fault, name) in {
+                            ("before_headers", "http11.send_request_headers.started"),
+                            ("before_body", "http11.send_request_headers.complete"),
+                        }:
+                            timed_authority.set()
+                        await original(name, details)
+
+                    request.extensions["trace"] = trace
+                return await handle(http, request)
+
+            def delay_before_rollback(connection) -> None:
+                if not timed_authority.is_set():
+                    return
+                timed_authority.clear()
+                # 每条语句均在 PG 的单语句预算内，合计耗尽同一次授权预算。
+                with connection.connection.driver_connection.cursor() as cursor:
+                    cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+                    budget_ms, = cursor.fetchone()
+                    assert 0 < budget_ms <= 500
+                    for _ in range(3):
+                        cursor.execute("SELECT pg_sleep(%s)", (budget_ms * 0.00048,))
+                authority_delayed.set()
+
+            try:
+                with monkeypatch.context() as scenario:
+                    scenario.setattr(app.state, "session_factory", make_session_factory(engine))
+                    embeddings_before = len(upstream.embeddings)
+                    prompts_before = len(upstream.prompts)
+                    with ExitStack() as contention:
+                        scenario.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+                        if fault == "pool":
+                            contention.enter_context(engine.connect())
+                        elif fault == "slow_acl":
+                            held = contention.enter_context(app.state.database_engine.begin())
+                            held.exec_driver_sql("LOCK TABLE sys_user IN ACCESS EXCLUSIVE MODE")
+                        else:
+                            event.listen(engine, "rollback", delay_before_rollback)
+                            contention.callback(event.remove, engine, "rollback", delay_before_rollback)
+                        started = perf_counter()
+                        failed = client.post(endpoint + "/stream", headers=users.parent.auth, json=form)
+                        elapsed = perf_counter() - started
+                        record_property("fault_ms", round(elapsed * 1000, 3))
+                        record_property("embedding_header_writes", header_writes)
+                        record_property("embedding_bodies", len(upstream.embeddings) - embeddings_before)
+                        assert_status(failed, 409)
+                        assert failed.json()["detail"] == "问答检索暂忙，请稍后重试"
+                        assert "CF-2621" not in failed.text and 0.30 <= elapsed < 4
+                        assert header_writes == (1 if fault == "before_body" else 0)
+                        assert len(upstream.embeddings) == embeddings_before
+                        assert len(upstream.prompts) == prompts_before
+                        assert authority_delayed.is_set() == (fault in {"before_headers", "before_body"})
+                        assert engine.pool.checkedout() == (1 if fault == "pool" else 0)
+                    assert engine.pool.checkedout() == 0
+                    with engine.connect() as connection:
+                        for table in ("kb_qa_question", "kb_qa_citation", "kb_qa_question_basis"):
+                            assert connection.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 1
+                    # 撤掉故障注入后仍用同一个问答工厂完成检索和持久化。
+                    scenario.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+                    recovery = client.post(endpoint, headers=users.parent.auth, json=form)
+                    assert_status(recovery, 201)
+                    assert recovery.json()["citations"][0]["document_id"] == doc
+                    assert engine.pool.checkedout() == 0
+            finally:
+                engine.dispose()
 
 
 @pytest.mark.slow
