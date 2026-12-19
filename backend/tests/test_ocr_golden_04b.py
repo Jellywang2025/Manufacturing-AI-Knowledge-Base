@@ -120,6 +120,8 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "前一份设备供应及安装合同总金额为人民币780000元",
     "前份服务采购合同总金额为人民币780000元",
     "前份目前已结清的采购合同总金额为人民币780000元",
+    "前份目前已全部结清的采购合同总金额为人民币780000元",
+    "前份目前已经办理结清的采购合同总金额为人民币780000元",
     "另一份现在已归档的设备采购合同总金额为人民币780000元",
     "另一份切割及本色阳极氧化合同总金额为人民币780000元",
     "另一份装配与本地调试合同总金额为人民币780000元",
@@ -146,6 +148,7 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同号码：尚無編號。", "合同号码：審批中。", "合同号码：核准待定。",
         "合同号码：尚無正式編號。", "合同号码：审批流程中。", "合同号码：等待主管批准。",
         "合同号码：尚无正式号码。", "合同号码：审批流程尚未结束。",
+        "合同号码：暂缺正式号码。", "合同号码：审批流程还没结束。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -207,6 +210,7 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "前份采购与当前配套项目合同总金额为人民币780000元",
     "前份采购与现阶段实施的工程合同总金额为人民币780000元",
     "前份采购与其它范围的项目合同总金额为人民币780000元",
+    "前份采购连同不同范围的项目合同总金额为人民币780000元",
     "前份采购与本期的配套项目合同总金额为人民币780000元",
     "前份采购与本輪配套專案合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
@@ -218,6 +222,10 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "加拿大元兩萬",
     "哈萨克斯坦坚戈两万",
     "汤加潘加两万",
+    "哈萨克斯坦坚戈约九",
+    "汤加潘加约九",
+    "半天到货",
+    "三天即可交货",
     "半天交货",
     "半周交货",
     "兩週後交貨",
@@ -273,6 +281,7 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "前份采购与当前配套项目合同总金额为人民币780000元",
     "前份采购与现阶段实施的工程合同总金额为人民币780000元",
     "前份采购与其它范围的项目合同总金额为人民币780000元",
+    "前份采购连同不同范围的项目合同总金额为人民币780000元",
     "前份采购与本期的配套项目合同总金额为人民币780000元",
     "前份采购与本輪配套專案合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
@@ -284,6 +293,10 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "加拿大元兩萬",
     "哈萨克斯坦坚戈两万",
     "汤加潘加两万",
+    "哈萨克斯坦坚戈约九",
+    "汤加潘加约九",
+    "半天到货",
+    "三天即可交货",
     "半天交货",
     "半周交货",
     "兩週後交貨",
@@ -327,6 +340,10 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     "交付地点：买方仓库（加拿大元兩萬）",
     "交付地点：买方仓库（哈萨克斯坦坚戈两万）",
     "交付地点：买方仓库（汤加潘加两万）",
+    "交付地点：买方仓库（哈萨克斯坦坚戈约九）",
+    "交付地点：买方仓库（汤加潘加约九）",
+    "交付地点：买方仓库（半天到货）",
+    "交付地点：买方仓库（三天即可交货）",
     "交付地点：买方仓库（半天交货）",
     "交付地点：买方仓库（半周交货）",
     "交付地点：买方仓库（兩週後交貨）",
@@ -357,6 +374,7 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("尚無編號", None), ("審批中", None), ("核准待定", None),
     ("尚無正式編號", None), ("审批流程中", None), ("等待主管批准", None),
     ("尚无正式号码", None), ("审批流程尚未结束", None),
+    ("暂缺正式号码", None), ("审批流程还没结束", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(
@@ -381,16 +399,23 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
         assert result.evidence[0].bbox == source.bbox
 
 
-@pytest.mark.parametrize("description", ["仓储单元一体化设计", "一體化倉儲單元"])
-def test_ac02_unit_description_is_not_a_currency_amount(description: str) -> None:
+@pytest.mark.parametrize(("label", "field", "description"), [
+    ("产品描述", "product_description", "仓储单元一体化设计"),
+    ("产品描述", "product_description", "一體化倉儲單元"),
+    ("包装要求", "packaging", "万万不可倒置"),
+    ("包装要求", "packaging", "萬萬不可倒置"),
+])
+def test_ac02_description_uses_number_words_in_context(
+    label: str, field: str, description: str,
+) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
-    text = f"产品描述：{description}"
+    text = f"{label}：{description}"
     page = RecognitionPage.model_validate({
         "page_no": 1, "source": "LOCAL_CPU",
         "lines": [{"page_no": 1, "bbox": box, "text": text, "confidence": 0.999}],
     })
     [fact] = extract([page])
-    assert fact.field == "product_description"
+    assert fact.field == field
     assert fact.status == "READY" and fact.value == description
     [material] = recognized_material(1, "合成合同", [page])
     assert material.text == text

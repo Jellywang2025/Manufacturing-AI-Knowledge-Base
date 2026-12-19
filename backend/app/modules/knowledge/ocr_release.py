@@ -22,7 +22,8 @@ DESCRIPTION_LABELS = {
 DESCRIPTION_FIELDS = frozenset(DESCRIPTION_LABELS.values())
 AGREEMENT = r"(?:合同|合[约約]|[协協][议議])"
 CONTRACT_NUMBER = re.compile(rf"{AGREEMENT}\s*(?:[编編][号號码碼]|[号號][码碼]|[号號]|代[号號])\s*[:：]?")
-CHINESE_NUMBER = r"[〇○零一二三四五六七八九两兩十百千万萬亿億廿卅壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]"
+CHINESE_DIGITS = "〇○零一二三四五六七八九两兩壹贰貳叁參肆伍陆陸柒捌玖"
+CHINESE_NUMBER = rf"[{CHINESE_DIGITS}十拾廿卅百佰千仟万萬亿億]"
 MONTH = rf"(?:{CHINESE_NUMBER}{{1,3}}|元|正)\s*月"
 CURRENCY_REGION = (
     r"(?:美[国國]?|加(?:拿大)?|澳(?:大利[亚亞]|洲|[门門])?|[纽紐](?:西[兰蘭])?|"
@@ -41,12 +42,17 @@ MONEY_LABEL = (
     r"[费費]用|[报報]酬|酬金|酬[劳勞]|收[费費]|成本"
 )
 PRICE_MARKER = r"(?<![评評])[价價]"
-SPOKEN_QUANTITY = rf"(?<!第)(?:{CHINESE_NUMBER}|[几幾数數])\s*[十拾百佰千仟万萬亿億]"
+SPOKEN_QUANTITY = (
+    rf"(?<!第)(?:[{CHINESE_DIGITS}几幾数數]\s*[十拾百佰千仟万萬亿億]|"
+    rf"[十拾]\s*[{CHINESE_DIGITS}]|[十拾百佰千仟]\s*[万萬亿億]|[万萬]\s*[亿億])"
+)
 CURRENCY_PREFIX = (
     rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])"
     r"(?i:CNY|RMB|USD|EUR|GBP|JPY|HKD|AUD|CAD|TWD|NZD|SGD|KRW|MOP|CHF)(?![A-Za-z]))"
 )
-APPROXIMATE = r"(?:(?:大?[约約]|将近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])\s*)?"
+APPROXIMATION_WORD = r"(?:大?[约約]|[将將]近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])"
+APPROXIMATE = rf"(?:{APPROXIMATION_WORD}\s*)?"
+APPROXIMATE_VALUE = rf"{APPROXIMATION_WORD}\s*{CHINESE_NUMBER}+(?=\s*(?:$|[)）。，,；;!！？?]))"
 PER_UNIT = (
     r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|"
     r"公斤|千克|[平立]方米|千米|米)"
@@ -56,11 +62,12 @@ DURATION = (
     r"(?:年|月|[周週天日]|工作日|星期|[礼禮]拜|季度|小[时時])\s*半?"
 )
 RELATIVE_DURATION = (
-    rf"{DURATION}\s*(?:(?:之)?[前后後内內起]|交[货貨]|交付|供[货貨]|[发發][货貨]|"
-    r"[签簽][订訂署]|付款|[验驗]收)"
+    rf"{DURATION}\s*(?:(?:之)?[前后後内內起]|"
+    r"[^。；;!?！？,，\n]{0,16}(?:[交供到发發][货貨]|交付|送[达達]|交接|移交|完工|"
+    r"[签簽][订訂署]|付款|[验驗]收))"
 )
 CRITICAL_TEXT = re.compile(
-    rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|{SPOKEN_QUANTITY}|人民币|"
+    rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|{SPOKEN_QUANTITY}|{APPROXIMATE_VALUE}|人民币|"
     rf"{PRICE_MARKER}[^；。;！？!?]{{0,20}}{CHINESE_NUMBER}|"
     rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
     rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
@@ -97,8 +104,10 @@ CURRENT_SCOPE = (
     # 现在的结清或归档状态可以描述前合同。并列指向当前或不同范围时，金额继续待核。
     r"(?:目前|[当當]前|[现現](?:在|[时時]|行|[阶階]段)|正在)"
     r"(?!\s*(?:已(?:[经經])?|[业業]已|早已|[刚剛][刚剛]?)"
+    r"(?:全部|均|整体|整體|[办辦]理|正式|完成){0,3}"
     r"(?:[结結]清|[归歸][档檔]|[终終]止|完[结結]|履行完[毕畢]))|"
-    r"(?:[、与與和及暨或并並]|[连連]同)\s*(?:其[他它]|另[一外行]|某[项項个個])|"
+    r"(?:[、与與和及暨或并並]|[连連]同)\s*"
+    r"(?:其[他它]|另[一外行]|某[项項个個]|不同的?(?:范[围圍]|[项項]目|[标標]段|主体|批次))|"
     r"(?:本|[该該]|此|[当當](?:前)?|[这這]一?)(?:[轮輪次期批届屆季]|年度|回合)|"
     r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)"
     r"(?:部|公司|[单單]位|部[门門])?的?"
