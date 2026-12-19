@@ -193,7 +193,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
         def record_observation_commit(_session) -> None:
             nonlocal commits
             commits += 1
-            if commits == 2:
+            if commits == 3:
                 observations_committed.set()
 
         @contextmanager
@@ -232,7 +232,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
                     for _ in range(2):
                         assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
                     assert not observations_committed.is_set()
-                    assert "模型调用观测写入繁忙" in caplog.text
+                    assert "模型调用观测等待超时" in caplog.text
                 finally:
                     authorized.set()
             assert guard_exited.wait(4)
@@ -242,6 +242,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
                     kind="chat", error_code="MODEL_REQUEST_TIMEOUT"
                 ).one()
                 assert 19_000 <= timeout.latency_ms < 22_000 and timeout.usage is None
+                assert db.query(ModelInvocation).filter_by(kind="chat", error_code=None).count() == 2
             assert engine.pool.checkedout() == 0
             assert "模型调用观测等待超时" in caplog.text
 
@@ -262,6 +263,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
             assert engine.pool.checkedout() == 0
             assert len(bodies) == 4 and all(bodies[1:])
         finally:
+            gateway.close_observations()
             event.remove(factory, "after_commit", record_observation_commit)
             server.shutdown()
             thread.join(5)
