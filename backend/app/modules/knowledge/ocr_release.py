@@ -242,19 +242,32 @@ def number_anchor_text(text: str) -> str:
     return normalize("NFKC", text).strip().rstrip("。,.，;；!！?？").rstrip()
 
 
-def adjoining_code(label: SourceLine, line: SourceLine) -> bool:
-    if label is line or label.page_no != line.page_no:
-        return False
-    if not STANDALONE_CODE.fullmatch(number_anchor_text(line.text)):
-        return False
+def adjoining_number_values(label: SourceLine, lines: list[SourceLine]) -> list[SourceLine]:
     x1, y1, x2, y2 = label.bbox
-    left, top, _, bottom = line.bbox
-    side_by_side = (
-        left > x1 and -0.02 <= left - x2 <= 0.05
-        and min(y2, bottom) - max(y1, top) >= (y2 - y1) * 0.55
-    )
-    next_line = top > y1 and -0.01 <= top - y2 <= 0.05 and abs(left - x1) <= 0.05
-    return side_by_side or next_line
+    height = y2 - y1
+    on_right = []
+    below = []
+    for line in lines:
+        if label is line or label.page_no != line.page_no:
+            continue
+        left, top, _, bottom = line.bbox
+        overlap = min(y2, bottom) - max(y1, top)
+        if left > x1 and left >= x2 - 0.02 and overlap >= height * 0.55:
+            on_right.append(line)
+        elif (
+            top > y1 and -0.01 <= top - y2 <= max(0.05, 2 * height)
+            and x1 - 0.05 <= left <= max(x2, x1 + 0.05)
+        ):
+            below.append(line)
+
+    # 允许跨过表格留白。每个方向只检查第一个框，避免跨过另一个字段。
+    for axis, candidates in enumerate((on_right, below)):
+        if candidates:
+            nearest = min(line.bbox[axis] for line in candidates)
+            leading = [line for line in candidates if line.bbox[axis] - nearest <= 0.01]
+            if all(STANDALONE_CODE.fullmatch(number_anchor_text(line.text)) for line in leading):
+                return leading
+    return []
 
 
 def mark_scan_review(lines: list[SourceLine]) -> None:
@@ -264,6 +277,5 @@ def mark_scan_review(lines: list[SourceLine]) -> None:
         line.scan_whole_line = line.scan_whole_line or not scan_material_text(line.text)
     for label in lines:
         if ends_with_contract_number_label(line_text(label)):
-            for candidate in lines:
-                if adjoining_code(label, candidate):
-                    candidate.scan_whole_line = True
+            for candidate in adjoining_number_values(label, lines):
+                candidate.scan_whole_line = True

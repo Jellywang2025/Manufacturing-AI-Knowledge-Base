@@ -150,20 +150,24 @@ ORACLE_NUMBER_ASPECT = (
     rf"{ORACLE_NUMBER_ACTIVE}|{ORACLE_NUMBER_UNFINISHED})"
 )
 ORACLE_NUMBER_LINK = r"(?:[在由从從经經]|[处處][于於]|[进進]入|[转轉][入为為])?"
-ORACLE_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]{0,19}(?:[./_-][A-Za-z0-9]{1,16}){0,3}"
+ORACLE_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]*(?:[./_-][A-Za-z0-9]+)*"
+ORACLE_ACTOR = r"(?:由|[经經]|交由?|提交[给給])[\w./-]{1,80}"
 ORACLE_ACTION = re.compile(rf"(?P<waiting>{ORACLE_NUMBER_WAITING})|{ORACLE_NUMBER_WORKFLOW}")
 ORACLE_ACTION_PREFIX = re.compile(
     rf"{ORACLE_NUMBER_ASPECT}{ORACLE_NUMBER_LINK}"
-    rf"(?:(?:[^\W_]{{1,24}}[中内內上里裏]|{ORACLE_SYSTEM_NAME}){ORACLE_NUMBER_LINK})?$"
+    rf"(?:(?:[^\W_]{{1,24}}[中内內上里裏]|{ORACLE_SYSTEM_NAME}){ORACLE_NUMBER_LINK}|{ORACLE_ACTOR})?$"
 )
-ORACLE_PHASE_WORD = r"(?:中(?!心)|[阶階]段|[状狀][态態])"
+ORACLE_PHASE_WORD = r"(?:中(?![心控])|[阶階]段|[状狀][态態])"
 ORACLE_PHASE = rf"{ORACLE_PHASE_WORD}(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
 ORACLE_ACTION_PHASE = re.compile(ORACLE_PHASE)
 ORACLE_ASPECT_CONTEXT = re.compile(rf"{ORACLE_NUMBER_ASPECT}[\w./-]{{0,40}}$")
-ORACLE_WAITING_CONTINUATION = re.compile(
+ORACLE_STEP_LINK = (
     r"(?:随[后後]|隨後|然[后後]|[之以]?[后後]|[并並]且?|[继繼][续續]|再|[转轉][入为為]|[进進]入|[开開]始){0,3}"
-    rf"(?:{ORACLE_PHASE}|{ORACLE_NUMBER_WAITING}|{ORACLE_NUMBER_WORKFLOW}|"
-    rf"(?:{ORACLE_PHASE_WORD}|{ORACLE_NUMBER_UNFINISHED})[^\W_]{{0,24}}?{ORACLE_NUMBER_WORKFLOW})"
+)
+ORACLE_WAITING_CONTINUATION = re.compile(
+    rf"{ORACLE_STEP_LINK}(?:{ORACLE_PHASE}|{ORACLE_NUMBER_WAITING}|{ORACLE_NUMBER_WORKFLOW}|"
+    rf"{ORACLE_PHASE_WORD}{ORACLE_STEP_LINK}(?:{ORACLE_NUMBER_WAITING}|(?:{ORACLE_ACTOR})?{ORACLE_NUMBER_WORKFLOW})|"
+    rf"{ORACLE_NUMBER_UNFINISHED}[^\W_]{{0,24}}?{ORACLE_NUMBER_WORKFLOW})"
 )
 ORACLE_NUMBER_IN_PROGRESS = (
     rf"{ORACLE_NUMBER_ASPECT}{{0,3}}{ORACLE_NUMBER_LINK}{ORACLE_NUMBER_WAITING}\w*|"

@@ -8,6 +8,7 @@ from unicodedata import normalize
 
 import pytest
 
+from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.knowledge.qa_material import formal_source, recognized_material
 from app.modules.knowledge.review_extraction import Fact, extract
 from app.modules.knowledge.review_models import FormalEvidence
@@ -90,6 +91,46 @@ def test_ac02_scanned_labeled_value_survives_overlap_detection(
     assert fact.status == "PENDING"
     assert [source.text for source in fact.evidence] == ["采购合同编号：", value]
     assert fact.evidence[-1].bbox == value_box
+
+
+@pytest.mark.parametrize("value_box", [(0.34, 0.10, 0.55, 0.15), (0.4, 0.10, 0.55, 0.15), (0.20, 0.21, 0.38, 0.25)])
+@pytest.mark.parametrize("stored", [True, False])
+def test_ac02_associates_the_first_value_in_a_widely_spaced_scan_row(
+    stored: bool, value_box: tuple[float, float, float, float],
+) -> None:
+    lines = [
+        SourceLine(page_no=1, bbox=(0.1, 0.10, 0.28, 0.15), text="合同号码：", confidence=0.999),
+        SourceLine(page_no=1, bbox=value_box, text="ABC。", confidence=0.999),
+        SourceLine(page_no=1, bbox=(0.58, 0.10, 0.71, 0.15), text="产品描述：", confidence=0.999),
+        SourceLine(page_no=1, bbox=(0.73, 0.10, 0.92, 0.15), text="工业泵", confidence=0.999),
+    ]
+    # 新页经正常扫描入口标记，旧页由 JSON 读入补判，均不改动原来的文本和原框。
+    page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=lines)
+    if stored:
+        page = RecognitionPage.model_validate_json(page.model_dump_json())
+    else:
+        mark_scan_review(page.lines)
+    result = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
+    assert "ABC" not in result
+    assert "工业泵" in result
+    number = next(item for item in extract([page]) if item.field == "contract_number")
+    assert number.status == "PENDING"
+    assert [source.text for source in number.evidence] == ["合同号码：", "ABC。"]
+    assert number.evidence[-1].bbox == lines[1].bbox
+
+
+def test_ac02_different_field_in_the_same_row_interrupts_number_lookup() -> None:
+    lines = [
+        SourceLine(page_no=1, bbox=(0.10, 0.10, 0.28, 0.15), text="合同号码：", confidence=0.999),
+        SourceLine(page_no=1, bbox=(0.33, 0.10, 0.50, 0.15), text="产品描述：", confidence=0.999),
+        SourceLine(page_no=1, bbox=(0.52, 0.10, 0.80, 0.15), text="工业泵", confidence=0.999),
+    ]
+    page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=lines)
+    mark_scan_review(page.lines)
+    result = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
+    assert "工业泵" in result
+    number = next(item for item in extract([page]) if item.field == "contract_number")
+    assert [source.text for source in number.evidence] == ["合同号码："]
 
 
 def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
@@ -245,6 +286,12 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：仓储平台暂挂状态由管理员编制。",
         "合同编号：WMS排队中随后由法务确认。",
         "合同编号：ERP正在OA-B2/3同步生成。",
+        "合同编号：采购平台排队中由OA-2027.06复核。",
+        "合同编号：对接系统正在由采购平台复核。",
+        "合同编号：Q-ERP正在SAP-B1-2027.06/3派号。",
+        "合同编号：仓储平台暂挂状态由OA-B1编制。",
+        "合同编号：WMS排队中随后由OA-B1确认。",
+        "合同编号：工作台排队中经MRP-10/02转人工复核。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -272,6 +319,7 @@ def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     ("合同号码", "排队中心HX-07"),
     ("合同号码", "HX-华兴排队中文组-A-07"),
     ("合同号码", "Q-ERP-SAP-B1"),
+    ("合同号码", "HX-华兴排队中控复核组-A-07"),
     ("合同号码", "华兴甲"),
     ("合同号码", "ＡＢＣ_Ｃ"),
 ])
@@ -894,6 +942,13 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("仓储平台暂挂状态由管理员编制", None),
     ("WMS排队中随后由法务确认", None),
     ("ERP正在OA-B2/3同步生成", None),
+    ("采购平台排队中由OA-2027.06复核", None),
+    ("对接系统正在由采购平台复核", None),
+    ("Q-ERP正在SAP-B1-2027.06/3派号", None),
+    ("仓储平台暂挂状态由OA-B1编制", None),
+    ("WMS排队中随后由OA-B1确认", None),
+    ("工作台排队中经MRP-10/02转人工复核", None),
+    ("HX-华兴排队中控复核组-A-07", "HX-华兴排队中控复核组-A-07"),
     ("HX-华兴排队中文组-A-07", "HX-华兴排队中文组-A-07"),
     ("Q-ERP-SAP-B1", "Q-ERP-SAP-B1"),
     ("HX-华兴排队中心-A-07", "HX-华兴排队中心-A-07"),
@@ -955,6 +1010,10 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
     "采购平台排队中由财务复核",
     "对接系统正在由OA-2027.06复核",
     "仓储平台暂挂状态由管理员编制",
+    "采购平台排队中由OA-2027.06复核",
+    "对接系统正在由采购平台复核",
+    "Q-ERP正在SAP-B1-2027.06/3派号",
+    "仓储平台暂挂状态由OA-B1编制",
 ])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(

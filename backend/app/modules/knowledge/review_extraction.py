@@ -14,7 +14,7 @@ from app.modules.knowledge.ocr_release import (
     CRITICAL_TEXT,
     DESCRIPTION_CONFIDENCE,
     DESCRIPTION_LABELS,
-    adjoining_code,
+    adjoining_number_values,
     canonical_scan_text,
     ends_with_contract_number_label,
     number_anchor_text,
@@ -260,7 +260,7 @@ def page_lines(page: RecognitionPage) -> list[CandidateLine]:
         text = normalized(line.text)
         sources = [line]
         if page.source == "LOCAL_CPU" and ends_with_contract_number_label(text):
-            neighbors = [other for other in lines if adjoining_code(line, other)]
+            neighbors = adjoining_number_values(line, lines)
             sources.extend(neighbors)
             text = text.rstrip(":") + ":"
             if len(neighbors) == 1:
@@ -430,20 +430,23 @@ NUMBER_ASPECT = (
     rf"{NUMBER_ACTIVE}|{NUMBER_UNFINISHED})"
 )
 NUMBER_ASPECT_LINK = r"(?:[在由从從经經]|[处處][于於]|[进進]入|[转轉][入为為])?"
-NUMBER_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]{0,19}(?:[./_-][A-Za-z0-9]{1,16}){0,3}"
+NUMBER_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]*(?:[./_-][A-Za-z0-9]+)*"
 NUMBER_PROCESS_LOCATION = rf"(?:[^\W_]{{1,24}}[中内內上里裏]|{NUMBER_SYSTEM_NAME})"
-NUMBER_PHASE_WORD = r"(?:中(?!心)|[阶階]段|[状狀][态態])"
+NUMBER_PHASE_WORD = r"(?:中(?![心控])|[阶階]段|[状狀][态態])"
 NUMBER_PHASE = rf"{NUMBER_PHASE_WORD}(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
 NUMBER_STEP = rf"(?:{NUMBER_WAITING}|{NUMBER_WORKFLOW})"
 NUMBER_STEP_LINK = (
     r"(?:随[后後]|隨後|然[后後]|[之以]?[后後]|[并並]且?|[继繼][续續]|再|[转轉][入为為]|[进進]入|[开開]始){0,3}"
 )
+NUMBER_ACTOR_STEP = rf"(?:由|[经經]|交由?|提交[给給])[\w./-]{{1,80}}?{NUMBER_WORKFLOW}"
 NUMBER_PROCESS_NOTE = re.compile(
-    # 有明确时态或连续操作的流程叙述待核，「排队中心」等名称保留。
-    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?{NUMBER_STEP}|"
+    # 时态、地点及明确的执行方可以说明操作。组织名里分散的动词不能组成说明。
+    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?"
+    rf"(?:{NUMBER_STEP}|{NUMBER_ACTOR_STEP})|"
     rf"{NUMBER_ASPECT}[\w./-]{{0,40}}?{NUMBER_STEP}{NUMBER_PHASE}|"
     rf"{NUMBER_WAITING}{NUMBER_STEP_LINK}(?:{NUMBER_PHASE}|{NUMBER_STEP}|"
-    rf"(?:{NUMBER_PHASE_WORD}|{NUMBER_UNFINISHED})[^\W_]{{0,24}}?{NUMBER_WORKFLOW})"
+    rf"{NUMBER_PHASE_WORD}{NUMBER_STEP_LINK}(?:{NUMBER_STEP}|{NUMBER_ACTOR_STEP})|"
+    rf"{NUMBER_UNFINISHED}[^\W_]{{0,24}}?{NUMBER_WORKFLOW})"
 )
 NUMBER_IN_PROGRESS = (
     # 以等待状态开头的整段是流程说明，后续等待事项不会使它成为合同编号。
