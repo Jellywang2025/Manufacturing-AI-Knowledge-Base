@@ -23,9 +23,10 @@ ENV PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never \
 WORKDIR /srv/backend
 COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
-# PDFium 的 Linux 中文替代字体，供预览和电子文字原框共用。
+# PDFium 中文预览及 WeasyPrint 导出使用同一中文字体。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-wqy-microhei=0.2.0-beta-3.1 \
+    && apt-get install -y --no-install-recommends \
+        fonts-wqy-microhei=0.2.0-beta-3.1 libpangoft2-1.0-0 libharfbuzz-subset0 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=pg-client /pg-client /opt/pg-client
 RUN LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_dump --version \

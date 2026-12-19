@@ -3,11 +3,11 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from secrets import token_urlsafe
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from mcp import types
 from mcp.server import Server
@@ -15,7 +15,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -181,15 +181,43 @@ def revoke(token_id: Id, db: Database, context: Admin) -> None:
 
 
 @router.get("/drafts")
-def drafts(db: Database, context: Admin) -> list[draft_service.DraftSummary]:
-    rows = db.scalars(
-        select(GovernanceDraft)
-        .where(
-            GovernanceDraft.workspace_id == context.selected_workspace(),
-            GovernanceDraft.status == "PENDING",
+def drafts(
+    db: Database,
+    context: Admin,
+    response: Response,
+    status: Literal["PENDING", "CONFIRMED", "REJECTED", "all"] | None = None,
+    start: Annotated[AwareDatetime | None, Query(alias="from")] = None,
+    end: Annotated[AwareDatetime | None, Query(alias="to")] = None,
+    operator_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+    limit: Annotated[int | None, Query(gt=0, le=100)] = None,
+    offset: Annotated[int | None, Query(ge=0, le=2_147_483_647)] = None,
+) -> list[draft_service.DraftSummary]:
+    draft_service.require_current_admin(db, context)
+    if start is not None and end is not None and start > end:
+        raise HTTPException(422, "开始时间不能晚于结束时间")
+    workspace = context.selected_workspace()
+    query = select(GovernanceDraft).where(GovernanceDraft.workspace_id == workspace)
+    if status != "all":
+        query = query.where(GovernanceDraft.status == (status or "PENDING"))
+    if start is not None:
+        query = query.where(GovernanceDraft.created_at >= as_utc(start))
+    if end is not None:
+        query = query.where(GovernanceDraft.created_at <= as_utc(end))
+    if operator_id is not None:
+        issued_by = select(FdeToken.id).where(
+            FdeToken.workspace_id == workspace, FdeToken.user_id == operator_id
         )
-        .order_by(GovernanceDraft.id.desc())
-    )
+        query = query.where(
+            or_(GovernanceDraft.decided_by == operator_id, GovernanceDraft.token_id.in_(issued_by))
+        )
+    page = query.order_by(GovernanceDraft.id.desc())
+    if any(value is not None for value in (status, start, end, operator_id, limit, offset)):
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        rows = list(db.scalars(page.limit(limit or 20).offset(offset or 0)))
+    else:
+        rows = list(db.scalars(page))
+        total = len(rows)
+    response.headers["X-Total-Count"] = str(total)
     return [draft_service.summary(row) for row in rows]
 
 

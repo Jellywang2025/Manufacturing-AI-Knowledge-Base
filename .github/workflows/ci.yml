@@ -129,10 +129,10 @@ jobs:
           version: '0.12.10'
           python-version: '3.12'
       - run: uv sync --locked
-      - name: Prepare PDF font and isolated PostgreSQL
+      - name: Prepare PDF rendering and isolated PostgreSQL
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei libpangoft2-1.0-0 libharfbuzz-subset0
           export POSTGRES_USER=makb_ci
           export POSTGRES_DB=makb_ci
           POSTGRES_PASSWORD="$(openssl rand -hex 24)"

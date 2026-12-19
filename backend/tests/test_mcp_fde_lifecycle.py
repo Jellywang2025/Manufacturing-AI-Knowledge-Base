@@ -48,6 +48,45 @@ def submit_proposal(case: Case, kind: str, arguments: contract.JsonObject) -> co
 
 
 @pytest.mark.case_account_logins("ALL")
+def test_fde_draft_history_filters_before_count_and_page(case: Case) -> None:
+    scenario = contract.mapping_draft(case)
+    drafts = [submit_proposal(case, "mapping", scenario.arguments) for _ in range(3)]
+    ids = [row["id"] for row in drafts]
+    path = contract.DRAFTS
+    for key, decision in zip(ids, ("confirm", "reject"), strict=False):
+        assert_status(case.client.post(f"{path}/{key}/{decision}", headers=case.admin), 200)
+    pending = case.client.get(path, headers=case.admin)
+    assert_status(pending, 200)
+    assert [row["id"] for row in pending.json()] == ids[2:]
+    page = case.client.get(path, headers=case.admin, params={"status": "all", "limit": 2})
+    assert_status(page, 200)
+    assert page.headers["X-Total-Count"] == "3"
+    assert [row["status"] for row in page.json()] == ["PENDING", "REJECTED"]
+
+    approved = contract.read(case.client, case.admin, f"{path}/{ids[0]}")
+    for query in (
+        {"status": "CONFIRMED", "offset": 1},
+        {
+            "status": "all",
+            "from": approved["created_at"],
+            "to": approved["created_at"],
+            "offset": 1,
+        },
+    ):
+        empty = case.client.get(path, headers=case.admin, params=query)
+        assert_status(empty, 200)
+        assert empty.json() == []
+        assert empty.headers["X-Total-Count"] == "1"
+    other = case.client.get(path, headers=case.other_admin, params={"status": "all"})
+    assert_status(other, 200)
+    assert other.json() == []
+    assert other.headers["X-Total-Count"] == "0"
+    assert_status(
+        case.client.get(path, headers=case.users["ALL"].auth, params={"status": "all"}), 403
+    )
+
+
+@pytest.mark.case_account_logins("ALL")
 def test_mapping_draft_cannot_replace_a_mapping_activated_after_submission(case: Case) -> None:
     scenario = contract.mapping_draft(case)
     draft = submit_proposal(case, "mapping", scenario.arguments)
