@@ -182,6 +182,19 @@ class AuthorizedRequestBody(httpx.SyncByteStream):
         self.stream.close()
 
 
+class StreamingModelRequestClient(httpx.Client):
+    def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
+        request = super().build_request(method, url, **kwargs)
+        # 让任何实际消费请求体的传输适配器都经过授权流，包括使用 Request.read 的适配器。
+        return httpx.Request(
+            request.method,
+            request.url,
+            headers=request.headers,
+            stream=request.stream,
+            extensions=request.extensions,
+        )
+
+
 def declared_body_exceeds(response: httpx.Response, limit: int) -> bool:
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     length = response.headers.get("content-length")
@@ -394,7 +407,9 @@ class ModelGateway:
             organization="",
             project="",
             max_retries=0,
-            http_client=httpx.Client(
+            http_client=(
+                StreamingModelRequestClient if authorize_body is not None else httpx.Client
+            )(
                 timeout=httpx.Timeout(12, connect=4, write=4),
                 follow_redirects=False,
                 trust_env=False,
