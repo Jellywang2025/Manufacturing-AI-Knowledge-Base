@@ -12,9 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.infra.worker_queue import Claim, Queue, Task, finish
+from app.infra.worker_queue import Claim, Queue, Task, finish, ticks
 from app.infra.worker_queue import enqueue as enqueue_task
 from app.modules.knowledge.models import Document, Space, SpaceMember
+from app.modules.knowledge.ocr_release import DESCRIPTION_FIELDS
+from app.modules.knowledge.office_parser import MIME_TYPES, office_pages
 from app.modules.knowledge.qa_material import (
     MODEL_BATCH,
     eligible_for_index,
@@ -30,24 +32,49 @@ from app.modules.knowledge.recognition import (
     RecognitionError,
     recognize,
 )
-from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.review_extraction import critical_field, extract
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import publish_scan
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.service import NAMESPACE
+from app.modules.system.models import utc_now
 from app.modules.system.service import effective_model
 
 logger = getLogger(__name__)
 
 
+def recognition_snapshot(db: Session, document_id: int) -> tuple[RecognitionJob, Task | None] | None:
+    row = db.execute(
+        select(RecognitionJob, Task)
+        .outerjoin(Task, Task.id == RecognitionJob.worker_task_id)
+        .where(RecognitionJob.document_id == document_id)
+    ).one_or_none()
+    return (row[0], row[1]) if row is not None else None
+
+
+def recognition_state(job: RecognitionJob, task: Task | None) -> tuple[str, int, int]:
+    status = job.status
+    if task is not None:
+        if task.state == "QUEUED":
+            return "QUEUED", 0, 0
+        if task.state == "RUNNING":
+            now = ticks(utc_now())
+            if task.lease_until is None or task.lease_until <= now:
+                return "QUEUED", 0, 0
+            if job.progress_attempt != task.attempt:
+                return "PROCESSING", 0, 0
+            status = "PROCESSING"
+        elif task.state in {"DEAD_LETTER", "FAILED", "CANCELLED"}:
+            status = task.state
+    if status == "READY" and job.total_pages == 0:
+        # 旧记录无进度列，完成页数从保留的页快照读取。
+        return status, len(job.pages), len(job.pages)
+    return status, job.current_page, job.total_pages
+
+
 def status(db: Session, job: RecognitionJob) -> str:
     task = db.get(Task, job.worker_task_id) if job.worker_task_id is not None else None
-    if task is not None:
-        if task.state in {"DEAD_LETTER", "FAILED"}:
-            return task.state
-        if task.state == "RUNNING":
-            return "PROCESSING"
-    return job.status
+    return recognition_state(job, task)[0]
 
 
 def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) -> RecognitionJob:
@@ -61,6 +88,7 @@ def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) ->
     job.status = "QUEUED"
     job.force_ocr = force
     job.error = None
+    job.current_page = job.total_pages = job.progress_attempt = 0
     return job
 
 
@@ -145,6 +173,30 @@ def index_recognized_pages(
         logger.info("资料问答向量暂未预生成 document_id=%d", document.id)
 
 
+class StaleRecognition(Exception):
+    pass
+
+
+def recognition_progress(
+    queue: Queue, claim: Claim, document_id: int, completed: int, total: int,
+) -> None:
+    with queue.factory.begin() as db:
+        document = db.scalar(select(Document.id).join(Space).where(
+            Document.id == document_id, Space.workspace_id == claim.workspace_id,
+            Document.deleted_at.is_(None), Document.superseded_by_id.is_(None),
+        ).with_for_update(of=Document))
+        task = queue.owned(db, claim)
+        if task is None:
+            raise StaleRecognition()
+        job = db.get(RecognitionJob, document_id)
+        if document is not None and job is not None and job.worker_task_id == claim.id:
+            job.current_page, job.total_pages = completed, total
+            job.progress_attempt = task.attempt
+            return
+        finish(task, "CANCELLED")
+    raise StaleRecognition()
+
+
 def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
     document_id = int(claim.payload["document_id"])
     workspace = claim.workspace_id
@@ -160,14 +212,23 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
             db.rollback()
             queue.succeed(claim)
             return
-        object_key, version, space_id, force = (
+        object_key, version, space_id, force, media_type = (
             document.object_key, document.version, document.space_id, job.force_ocr,
+            document.media_type,
         )
     storage: StorageProvider = app.state.storage_provider
     provider = cast(OcrProvider | OfflineOcr, app.state.ocr_provider)
     try:
-        pages = recognize(storage.get(NAMESPACE, workspace, object_key), force, provider)
-        facts = extract(pages)
+        progress = partial(recognition_progress, queue, claim, document_id)
+        progress(0, 0)
+        original = storage.get(NAMESPACE, workspace, object_key)
+        if media_type in MIME_TYPES.values():
+            pages, facts = office_pages(original, media_type), []
+        else:
+            pages = recognize(original, force, provider, on_progress=progress)
+            facts = extract(pages)
+    except StaleRecognition:
+        return
     except OcrChildError as failure:
         queue.fail(claim, failure.diagnostic, retryable=True)
         return
@@ -186,7 +247,8 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
             select(Document).join(Space).where(
                 Document.id == document_id, Document.space_id == space_id,
                 Space.workspace_id == workspace, Document.object_key == object_key,
-                Document.version == version,
+                Document.version == version, Document.deleted_at.is_(None),
+                Document.superseded_by_id.is_(None),
             ).with_for_update(of=Document)
         )
         task = queue.owned(db, claim)
@@ -203,10 +265,16 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
         publish_scan(db, document, facts, rescan=bool(job.pages))
         job.pages = [page.model_dump(mode="json") for page in pages]
         job.status, job.error = "READY", None
-        if not facts:
-            enqueue_task(db, workspace, "index_recognition", {
-                "document_id": document_id, "recognition_id": claim.id,
-            })
+        job.current_page = job.total_pages = len(pages)
+        job.critical_pending = sum(
+            item.status == "PENDING" and critical_field(item.field) for item in facts
+        )
+        job.noncritical_released = sum(
+            item.status == "READY" and item.field in DESCRIPTION_FIELDS for item in facts
+        )
+        enqueue_task(db, workspace, "index_recognition", {
+            "document_id": document_id, "recognition_id": claim.id,
+        })
         finish(task, "SUCCEEDED")
 
 

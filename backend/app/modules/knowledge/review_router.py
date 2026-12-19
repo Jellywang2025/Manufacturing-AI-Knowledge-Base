@@ -32,7 +32,7 @@ from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, Recogniti
 from app.modules.knowledge.recognition_dates import read_pages as read_queued_date_pages
 from app.modules.knowledge.recognition_dates import unavailable as date_unavailable
 from app.modules.knowledge.review_extraction import Fact
-from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
+from app.modules.knowledge.review_models import ReviewFact
 from app.modules.knowledge.review_types import (
     BatchDecision,
     RecognitionInput,
@@ -54,7 +54,7 @@ require_visual_read = require_web_permission(READ)
 class VisualSource:
     context: PermissionContext
     document: Document
-    watermark: tuple[int, str | None] | None
+    watermark: tuple[int, str, str | None] | None
     config: ModelConfig | None
 
 
@@ -81,9 +81,7 @@ def visual_source(
         raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
     watermark = None
     if render_locally and not document.allow_download:
-        viewer = service.actor_id(context)
-        name = db.scalar(select(User.username).where(User.id == viewer))
-        watermark = (viewer, name)
+        watermark = service.preview_identity(db, context)
     config = None
     if render_locally:
         configured, source = effective_model(
@@ -178,9 +176,14 @@ def visual_hints(
 @router.get("/documents/{document_id}/recognition")
 def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
-    job = db.get(RecognitionJob, document_id)
-    if job is None:
-        return {"status": "UNPROCESSED", "pages": [], "tables": []}
+    snapshot = recognition_queue.recognition_snapshot(db, document_id)
+    if snapshot is None:
+        return {
+            "status": "UNPROCESSED", "pages": [], "tables": [],
+            "current_page": 0, "total_pages": 0,
+            "critical_pending": 0, "noncritical_released": 0,
+        }
+    job, task = snapshot
     pages = [RecognitionPage.model_validate(page) for page in job.pages]
     facts = [
         Fact.model_validate(row.data)
@@ -188,11 +191,13 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     ]
     tables = document_tables(pages, facts)
     service.readable_document(db, context, document_id)
-    status = recognition_queue.status(db, job)
+    status, current_page, total_pages = recognition_queue.recognition_state(job, task)
     error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
     return {
         "status": "FAILED" if status == "DEAD_LETTER" else status,
         "pages": job.pages, "tables": tables, "error": error,
+        "current_page": current_page, "total_pages": total_pages,
+        "critical_pending": job.critical_pending, "noncritical_released": job.noncritical_released,
     }
 
 
@@ -203,7 +208,8 @@ def request_recognition(
     context: Read,
     db: Database,
 ) -> dict[str, str]:
-    review_service.writable_document(db, context, document_id)
+    document = review_service.writable_document(db, context, document_id)
+    service.require_latest(document)
     job = recognition_queue.enqueue(db, context.selected_workspace(), document_id, force=form.force_ocr)
     db.commit()
     return {"status": job.status}

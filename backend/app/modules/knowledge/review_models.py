@@ -18,6 +18,11 @@ class RecognitionJob(Base):
     force_ocr: Mapped[bool] = mapped_column(default=False)
     pages: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(String(240))
+    progress_attempt: Mapped[int] = mapped_column(default=0, server_default="0")
+    current_page: Mapped[int] = mapped_column(default=0, server_default="0")
+    total_pages: Mapped[int] = mapped_column(default=0, server_default="0")
+    critical_pending: Mapped[int] = mapped_column(default=0, server_default="0")
+    noncritical_released: Mapped[int] = mapped_column(default=0, server_default="0")
 
 
 class ReviewFact(Base):

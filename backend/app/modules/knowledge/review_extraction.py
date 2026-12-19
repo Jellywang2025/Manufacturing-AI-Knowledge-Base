@@ -10,6 +10,15 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, Field
 
+from app.modules.knowledge.ocr_release import (
+    CRITICAL_TEXT,
+    DESCRIPTION_CONFIDENCE,
+    DESCRIPTION_LABELS,
+    adjoining_number_values,
+    canonical_scan_text,
+    ends_with_contract_number_label,
+    number_anchor_text,
+)
 from app.modules.knowledge.review_types import (
     PARAMETER,
     RecognitionPage,
@@ -195,14 +204,18 @@ class CandidateLine:
     sources: list[SourceLine]
 
 
-def quality_issue(sources: list[SourceLine]) -> str | None:
+def quality_issue(
+    sources: list[SourceLine], *, minimum_confidence: float = CONFIDENCE,
+) -> str | None:
     if not sources:
         return "未定位到字段原文"
     if any(line.red_ratio >= STAMP_RATIO for line in sources):
         return "原文区域疑似章印盖字"
     if any(line.crossed_out for line in sources):
         return "原文疑似有划线或手写标记覆盖"
-    if any(line.confidence < CONFIDENCE for line in sources):
+    if any(line.review_required or line.scan_whole_line for line in sources):
+        return "扫描件关键值须对照原件核准"
+    if any(line.confidence < minimum_confidence for line in sources):
         return "原文识别置信度不足"
     return None
 
@@ -216,8 +229,11 @@ def fact(
     context: list[SourceLine] | None = None,
     reason: str | None = None,
     dependencies: list[str] | None = None,
+    minimum_confidence: float = CONFIDENCE,
 ) -> Fact:
-    problem = reason or quality_issue(sources)
+    problem = reason or quality_issue(sources, minimum_confidence=minimum_confidence)
+    if problem is None and critical_field(field) and any(line.from_scan for line in sources):
+        problem = "扫描件关键值须对照原件核准"
     return Fact(
         field=field,
         label=label,
@@ -243,7 +259,13 @@ def page_lines(page: RecognitionPage) -> list[CandidateLine]:
     for line in lines:
         text = normalized(line.text)
         sources = [line]
-        if text.endswith(":"):
+        if page.source == "LOCAL_CPU" and ends_with_contract_number_label(text):
+            neighbors = adjoining_number_values(line, lines)
+            sources.extend(neighbors)
+            text = number_anchor_text(text).rstrip(":") + ":"
+            if len(neighbors) == 1:
+                text += number_anchor_text(neighbors[0].text)
+        elif text.endswith(":"):
             x1, y1, x2, y2 = line.bbox
             neighbor = min(
                 (
@@ -370,6 +392,119 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
         [quantity, unit_price],
         rf"{quoted}数量\s*(?:[×xX*]|乘以)\s*{quoted}单价",
     )
+
+
+CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
+UNSPECIFIED_NUMBER = {
+    "无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳",
+    "见附件", "見附件", "不适用", "不適用", "免填",
+}
+UNSPECIFIED_CODE = {
+    "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
+    "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
+    "TBA", "TBC", "UNDERREVIEW", "AWAITINGAPPROVAL", "NOTASSIGNED",
+    "PROCESSING", "INPROGRESS", "UNDERPROCESSING", "REJECTED", "AWAITINGREVIEW",
+    "QUEUED", "WAITING", "ONHOLD", "ONQUEUE", "SCHEDULED", "DEFERRED", "AWAITING",
+}
+NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]?|代[号號])"
+NUMBER_ASSIGNMENT = (
+    r"(?:分配|生成|[创創]建|[下核派分][发發]|派[号號]|取[号號]|[编編]制|填[报報]|[发發][布放]|"
+    r"[审審]批|[复複覆]核)"
+)
+MISSING_NUMBER = (
+    r"(?:尚|[暂暫]|仍|[还還])?(?:[无無]|缺少?|"
+    rf"(?:未|[没沒]有?|待)[\u3400-\u9fff]{{0,6}}{NUMBER_ASSIGNMENT})"
+)
+NUMBER_WORKFLOW = (
+    rf"(?:{NUMBER_ASSIGNMENT}|申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|"
+    r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗]|批[复復覆准]|答[复復覆]|[审審]定|同步)"
+)
+NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
+NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
+NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
+NUMBER_WAITING = (
+    r"(?:排[队隊](?!中心)|候[审審核批]|[暂暫][停缓緩挂掛]|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+)
+NUMBER_ASPECT = (
+    rf"(?:目前|[当當]前|[现現]在|[届屆][时時]|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
+    rf"{NUMBER_ACTIVE}|{NUMBER_UNFINISHED})"
+)
+NUMBER_ASPECT_LINK = r"(?:[在由从從经經]|[处處][于於]|[进進]入|[转轉][入为為])?"
+NUMBER_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]*(?:[./_-][A-Za-z0-9]+)*"
+NUMBER_PROCESS_LOCATION = rf"(?:[^\W_]{{1,24}}[中内內上里裏]|{NUMBER_SYSTEM_NAME})"
+NUMBER_PHASE_WORD = r"(?:中(?![心控])|[阶階]段|[状狀][态態])"
+NUMBER_PHASE = rf"{NUMBER_PHASE_WORD}(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
+NUMBER_STEP = rf"(?:{NUMBER_WAITING}|{NUMBER_WORKFLOW})"
+NUMBER_STEP_LINK = (
+    r"(?:随[后後]|隨後|然[后後]|[之以]?[后後]|[并並]且?|[继繼][续續]|再|[转轉][入为為]|[进進]入|[开開]始){0,3}"
+)
+NUMBER_ACTOR_STEP = rf"(?:由|[经經]|交由?|提交[给給])[\w./-]{{1,80}}?{NUMBER_WORKFLOW}"
+NUMBER_PROCESS_NOTE = re.compile(
+    # 时态、地点及明确的执行方可以说明操作。组织名里分散的动词不能组成说明。
+    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?"
+    rf"(?:{NUMBER_STEP}|{NUMBER_ACTOR_STEP})|"
+    rf"{NUMBER_ASPECT}[\w./-]{{0,40}}?{NUMBER_STEP}{NUMBER_PHASE}|"
+    rf"{NUMBER_WAITING}{NUMBER_STEP_LINK}(?:{NUMBER_PHASE}|{NUMBER_STEP}|"
+    rf"{NUMBER_PHASE_WORD}{NUMBER_STEP_LINK}(?:{NUMBER_STEP}|{NUMBER_ACTOR_STEP})|"
+    rf"{NUMBER_UNFINISHED}[^\W_]{{0,24}}?{NUMBER_WORKFLOW})"
+)
+NUMBER_IN_PROGRESS = (
+    # 以等待状态开头的整段是流程说明，后续等待事项不会使它成为合同编号。
+    rf"{NUMBER_ASPECT}{{0,3}}{NUMBER_ASPECT_LINK}{NUMBER_WAITING}\w*|"
+    r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
+    rf"(?:{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
+    rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
+    rf"(?:中|[阶階]段|(?:{NUMBER_DECLINED}|{NUMBER_WAITING}|{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,10}})"
+)
+UNRESOLVED_NUMBER = re.compile(
+    rf"{NUMBER_IN_PROGRESS}|"
+    r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
+    r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"
+    r"[\u3400-\u9fff]{0,8}|"
+    rf"{MISSING_NUMBER}[\u3400-\u9fff]{{0,8}}{NUMBER_NAME}|"
+    rf"[\u3400-\u9fff]{{0,8}}{NUMBER_NAME}(?:目前)?(?:{MISSING_NUMBER}|{NUMBER_IN_PROGRESS})|"
+    r"不[适適]用[于於][\u3400-\u9fff]{1,8}"
+)
+
+
+def valid_contract_number(value: str) -> bool:
+    marker = re.sub(r"[\W_]+", "", value)
+    return (
+        CONTRACT_ID_VALUE.fullmatch(value) is not None
+        and marker not in UNSPECIFIED_NUMBER and marker.upper() not in UNSPECIFIED_CODE
+        and UNRESOLVED_NUMBER.fullmatch(marker) is None
+        and NUMBER_PROCESS_NOTE.search(value) is None
+    )
+
+
+def scan_text_fact(line: CandidateLine, *, hold_critical: bool = False) -> Fact | None:
+    label, separator, value = line.text.partition(":")
+    if not separator:
+        return None
+    label, value = label.strip(), value.strip().rstrip("。")
+    reason = None
+    if hold_critical:
+        reason = quality_issue(line.sources) or "扫描件关键值须对照原件核准"
+    if ends_with_contract_number_label(label):
+        value = number_anchor_text(value)
+        return fact(
+            "contract_number", "合同编号", value if valid_contract_number(value) else None,
+            line.sources, reason=reason,
+        )
+    if label in {"签订日期", "签署日期", "签订时间"}:
+        token = DATE.fullmatch(value)
+        return fact(
+            "signed_date", "签订日期", calendar_value(token) if token else None,
+            line.sources, reason=reason,
+        )
+    if field := DESCRIPTION_LABELS.get(label):
+        valid = 1 <= len(value) <= 160 and not CRITICAL_TEXT.search(canonical_scan_text(value))
+        return fact(
+            field, label, value if valid else None, line.sources,
+            reason=None if valid else "描述含关键值或缺少清晰文字，需对照原件核准",
+            minimum_confidence=DESCRIPTION_CONFIDENCE,
+        )
+    return None
 
 
 def calendar_value(match: re.Match[str]) -> str | None:
@@ -965,7 +1100,9 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
             if delivery_title:
                 title = line.sources[0]
                 continue
-            result = commercial_fact(line)
+            result = scan_text_fact(line, hold_critical=True) if page.source == "LOCAL_CPU" else None
+            if result is None:
+                result = commercial_fact(line)
             if result is None:
                 paragraph = delivery_paragraph(lines, index, section)
                 if paragraph is None:
@@ -1049,14 +1186,22 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
     return facts
 
 
+def critical_field(field: str) -> bool:
+    return field in DATE_FIELDS or field in {"contract_number", "signed_date", *AMOUNT_FIELDS} or (
+        field.endswith(("_unit_price", "_subtotal", "_amount"))
+    )
+
+
 def numeric_field(field: str) -> bool:
     return field in AMOUNT_FIELDS or field.endswith(("_quantity", "_unit_price", "_subtotal"))
 
 
 def correction_value(field: str, value: str) -> str:
     value = normalized(value).strip()
-    if field in DATE_FIELDS:
+    if field == "signed_date" or field in DATE_FIELDS:
         return date.fromisoformat(value).isoformat()
+    if field == "contract_number" and not valid_contract_number(value):
+        raise ValueError("请填写可核对的合同编号")
     if not numeric_field(field):
         return value
     if not re.fullmatch(NUMBER, value):
@@ -1068,13 +1213,20 @@ def correction_value(field: str, value: str) -> str:
 
 
 def selected_source_value(field: str, source: SourceLine) -> str | None:
-    text = normalized(source.text).rstrip("。,.，;；!！?？").rstrip()
-    clean = source.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+    text = number_anchor_text(source.text)
+    clean = source.model_copy(
+        update={
+            "confidence": 1, "red_ratio": 0, "crossed_out": False,
+            "review_required": False, "from_scan": False, "scan_whole_line": False,
+        },
+    )
     line = CandidateLine(text, [clean])
-    observed = commercial_fact(line) or delivery_fact(line, None)
+    observed = scan_text_fact(line) or commercial_fact(line) or delivery_fact(line, None)
     if observed and observed.field == field and observed.value is not None:
         return observed.value
-    if field in DATE_FIELDS:
+    if field == "contract_number":
+        return text if valid_contract_number(text) else None
+    if field == "signed_date" or field in DATE_FIELDS:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
             return date.fromisoformat(text).isoformat()
         hit = DATE.fullmatch(text)

@@ -68,6 +68,10 @@ class UploadInput(AccessInput):
         return version or None
 
 
+class DocumentStatusInput(Input):
+    status: Status
+
+
 class DocumentView(BaseModel):
     id: int
     filename: str
@@ -77,6 +81,7 @@ class DocumentView(BaseModel):
     space_id: int | None = None
     version: str | None = None
     status: Status | None = None
+    media_type: str | None = None
     allow_download: bool | None = None
     excluded_from_formal_qa: bool | None = None
 

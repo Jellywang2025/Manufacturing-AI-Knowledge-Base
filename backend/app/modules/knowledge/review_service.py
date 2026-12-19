@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
+from app.modules.knowledge.ocr_release import other_labeled_field_lines
 from app.modules.knowledge.permissions import (
     MANAGE,
     current_operation_condition,
@@ -397,6 +398,11 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
         raise ValueError("待核字段请先填写核准值")
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
+    if (
+        current.field in {"contract_number", "signed_date"} and current.status == "PENDING"
+        and "evidence" not in update
+    ):
+        raise ValueError("请框选与核准值对应的原文")
     if "evidence" in update and not current.dependencies:
         source = update["evidence"][0]
         observed = selected_source_value(current.field, source)
@@ -416,6 +422,8 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
                 raise ValueError("原文取值与核准值不一致，请核对原框")
         elif numeric_field(current.field) or current.field in DATE_FIELDS:
             raise ValueError("请在框内原文中填写可核对的金额、数量或日期")
+        elif current.field in {"contract_number", "signed_date"}:
+            raise ValueError("请在框内原文中填写可核对的合同编号或签订日期")
     if conflict and "evidence" in update:
         update["context"] = [*current.context, *current.evidence]
         update["conflicting_evidence"] = False
@@ -683,7 +691,12 @@ def records_actual_arrival(before: str, after: str) -> bool:
 
 def date_classification_line(line: SourceLine) -> SourceLine:
     # 人工应能核对低置信度原图，此处只使用机读行判断文字和位置是否对应字段。
-    return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+    return line.model_copy(
+        update={
+            "confidence": 1, "red_ratio": 0, "crossed_out": False,
+            "review_required": False, "from_scan": False, "scan_whole_line": False,
+        },
+    )
 
 
 def is_date_condition(text: str) -> bool:
@@ -1275,6 +1288,18 @@ def review_wrapped_deadline(
     return updated.model_copy(update={"evidence": evidence, "context": context})
 
 
+def selection_crosses_other_scan_field(selection: SourceAnchor, page: RecognitionPage) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    for line in other_labeled_field_lines(page.lines):
+        left, top, right, bottom = line.bbox
+        if (
+            2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left)
+            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
+        ):
+            return True
+    return False
+
+
 def apply_decisions(
     db: Session,
     context: PermissionContext,
@@ -1309,6 +1334,11 @@ def apply_decisions(
             if decision.source is not None and decision.source.page_no not in pages:
                 raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
+            if current.field == "contract_number" and decision.action == "CORRECT" and decision.source is not None:
+                selection = decision.source
+                page = RecognitionPage.model_validate(pages[selection.page_no])
+                if page.source == "LOCAL_CPU" and selection_crosses_other_scan_field(selection, page):
+                    raise ValueError("请选择合同编号所在原框")
             machine_lines = []
             if (
                 updated.value is not None
@@ -1451,6 +1481,8 @@ def apply_decisions(
     writable_document(db, context, document_id)
     if require_current is not None:
         require_current()
+    if changed:
+        service.enqueue_document_index(db, document, context.selected_workspace())
     db.commit()
 
 
@@ -1511,7 +1543,8 @@ def reference(
         "replacement": evidence_view(replacement) if is_replaced and replacement else None,
         "eligible_for_formal": not is_replaced
         and document.version is not None
-        and document.status == "ACTIVE",
+        and document.status == "ACTIVE"
+        and document.superseded_by_id is None,
     }
 
 

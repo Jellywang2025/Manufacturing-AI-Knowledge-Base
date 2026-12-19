@@ -24,7 +24,7 @@ from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge import review_service, service
 from app.modules.knowledge.models import Document
-from app.modules.knowledge.permissions import READ
+from app.modules.knowledge.permissions import READ, readable_history_document_ids
 from app.modules.knowledge.qa_models import Citation, Question
 from app.modules.knowledge.router import Read, no_store
 from app.modules.system.schemas import Id, Input
@@ -47,7 +47,7 @@ def changed() -> HTTPException:
 
 def visible_questions(context: PermissionContext, space_id: int) -> Select[tuple[Question]]:
     # 重识状态影响新取材；旧回答按引用资料的现时阅读权和正式业务状态回读。
-    readable = material.readable_formal_document_ids(context, space_id)
+    readable = readable_history_document_ids(context, space_id)
     missing_source = (
         select(Citation.id)
         .where(Citation.question_id == Question.id, Citation.document_id.not_in(readable))
