@@ -7,6 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import closing
+from ipaddress import IPv4Network
 from pathlib import Path
 
 import duckdb
@@ -457,7 +458,7 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
         "raise SystemExit(int(bad))"
     )
     compose_file = scripts.parent / "docker-compose.yml"
-    compose_file.write_text(json.dumps({
+    fixture: dict[str, object] = {
         "services": {
             "app": {
                 "image": image, "entrypoint": ["python", "-c", stop_signal],
@@ -498,7 +499,15 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
             },
         },
         "volumes": {"app_data": {}, "object_data": {}, "pg_data": {}},
-    }), encoding="utf-8")
+    }
+    if subnet := os.environ.get("MAKB_TEST_COMPOSE_SUBNET"):
+        network = IPv4Network(subnet)
+        private_blocks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        assert any(network.subnet_of(IPv4Network(block)) for block in private_blocks), (
+            "MAKB_TEST_COMPOSE_SUBNET 必须是 RFC 1918 私有 IPv4 网段"
+        )
+        fixture["networks"] = {"default": {"ipam": {"config": [{"subnet": str(network)}]}}}
+    compose_file.write_text(json.dumps(fixture), encoding="utf-8")
     project = f"makb-ac08-{uuid.uuid4().hex[:12]}"
     overrides = {
         "BACKUP_MODE": "compose", "BACKUP_ENV_FILE": str(env_file),
