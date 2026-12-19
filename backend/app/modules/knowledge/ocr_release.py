@@ -52,10 +52,13 @@ CURRENCY_PREFIX = (
 )
 APPROXIMATION_WORD = r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])"
 APPROXIMATE = rf"(?:{APPROXIMATION_WORD}\s*)?"
+NUMERIC_INTERVAL = rf"{CHINESE_NUMBER}+\s*[到至~－—-]\s*{CHINESE_NUMBER}+"
+BOUNDED_NUMBER = rf"{CHINESE_NUMBER}+\s*(?:左右|上下|正|整|起|(?:以|之)[上下前後后内內外])"
+SPOKEN_DECIMAL = rf"{CHINESE_NUMBER}+\s*[点點]\s*[{CHINESE_DIGITS}]+"
 APPROXIMATE_VALUE = (
-    rf"(?:{APPROXIMATION_WORD}\s*{CHINESE_NUMBER}+(?:\s*[到至~－-]\s*{CHINESE_NUMBER}+)?\s*"
-    rf"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)?[内內外])?|"
-    rf"{CHINESE_NUMBER}+\s*(?:左右|上下|正|整|(?:以|之)[内內外]))(?=\s*(?:$|[)）。，,；;!！？?]))"
+    rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{CHINESE_NUMBER}+)\s*"
+    rf"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)?[上下前後后内內外])?|"
+    rf"{NUMERIC_INTERVAL}|{BOUNDED_NUMBER}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
 )
 PER_UNIT = (
     r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|"
@@ -65,13 +68,26 @@ DURATION = (
     rf"(?:{CHINESE_NUMBER}{{1,8}}|半)\s*[个個]?\s*半?\s*"
     r"(?:年|月|[周週天日夜]|工作日|星期|[礼禮]拜|季度|小[时時]|[昼晝]夜)\s*半?"
 )
-CALENDAR_BOUNDARY = r"(?:[年月季]|[周週])(?:[底初末]|中旬)|午夜|正午|黎明"
-RELATIVE_DURATION = (
-    rf"(?:{DURATION}|{CALENDAR_BOUNDARY})\s*(?:(?:之)?[前后後内內起]|"
-    r"[^。；;!?！？,，\n]{0,16}(?:[交供到发發][货貨]|交付|[送抵到][达達]|[运運送]抵|"
-    r"交接|移交|完工|[签簽][订訂署]|付款|[验驗]收))"
+CALENDAR_BOUNDARY = (
+    r"(?:[年月季]|[周週])(?:[底初末]|中旬)|"
+    r"(?:今|明|昨|次|翌|[后後])(?:早|晨|午|晚|夜)|"
+    r"(?:上|中|下|正)午|午夜|凌晨|黎明|傍晚|"
+    r"(?:元旦|除夕|春[节節]|元宵|清明|端午|中秋|[国國][庆慶]|"
+    r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假日)(?:假期)?"
 )
-DELIVERY_DEADLINE = rf"(?:[交到供]期|交付期限|[交到供][货貨]期限)[^。；;!?！？,，\n]{{0,12}}(?:{DURATION}|{CALENDAR_BOUNDARY})"
+TIMED_ACTION = (
+    r"(?:[交供到发發][货貨]|交付|[送抵到][达達]|[送运運][抵到至]|到[仓倉]|"
+    r"交接|移交|完工|[签簽][订訂署]|付款|[验驗]收)"
+)
+RELATIVE_TIMING = (
+    rf"{DURATION}\s*(?:之)?[前后後内內起]|"
+    rf"(?:{DURATION}|{CALENDAR_BOUNDARY})[^。；;!?！？,，\n]{{0,16}}{TIMED_ACTION}|"
+    rf"(?:^|\()\s*(?:{CALENDAR_BOUNDARY})(?:\s*(?:之)?[前后後内內])?\s*(?=$|\))"
+)
+TIMING_CONSTRAINT = (
+    rf"(?:[交到供]期|{TIMED_ACTION}(?:日期|[时時][限间間]|期限|[周週]期))"
+    rf"[^。；;!?！？,，\n]{{0,12}}(?:{DURATION}|{CALENDAR_BOUNDARY})"
+)
 CRITICAL_TEXT = re.compile(
     rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|{SPOKEN_QUANTITY}|{APPROXIMATE_VALUE}|人民币|"
     rf"{PRICE_MARKER}[^；。;！？!?]{{0,20}}{CHINESE_NUMBER}|"
@@ -81,7 +97,7 @@ CRITICAL_TEXT = re.compile(
     rf"{CHINESE_NUMBER}{{1,40}}\s*(?:[元圆圓]|{NAMED_CURRENCY})|"
     rf"{CURRENCY_PREFIX}\s*{APPROXIMATE}{CHINESE_NUMBER}|"
     rf"(?<![单單])[元圆圓币幣]\s*{APPROXIMATE}{CHINESE_NUMBER}{{2,40}}|"
-    rf"{RELATIVE_DURATION}|{DELIVERY_DEADLINE}|"
+    rf"{RELATIVE_TIMING}|{TIMING_CONSTRAINT}|"
     r"[零壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億]{1,40}\s*[角分]|"
     rf"{CHINESE_NUMBER}{{1,12}}\s*年|{MONTH}|"
     r"(?:本|今|昨|明|次|下|上|[来來]|翌|[后後])(?:年|月|[周週日天]|星期|[礼禮]拜)|"
@@ -107,6 +123,9 @@ INDEPENDENT_FEE = re.compile(
     rf"{AMOUNT}\s*{FEE_ACTION}\s*{FEE_LABEL})"
 )
 PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
+STRONG_SCOPE_JOIN = r"(?:[连連]同|加上|另加|加[计計])"
+SCOPE_JOIN = rf"(?:[、与與和及暨或并並]|以及|{STRONG_SCOPE_JOIN})"
+CURRENT_REFERENCE = r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)(?:部|公司|[单單]位|部[门門])?的?"
 CURRENT_SCOPE = (
     # 现在的结清或归档状态可以描述前合同。并列指向当前或不同范围时，金额继续待核。
     r"(?:目前|[当當]前|[现現](?:在|[时時]|行|[阶階]段)|正在)"
@@ -117,14 +136,15 @@ CURRENT_SCOPE = (
     r"(?:其[他它]|另[一外行]|某[项項个個]|"
     r"(?:不同|[独獨]立)的?(?:范[围圍]|[项項]目|[标標]段|主体|批次|[区區]域|地[区區]|地域))|"
     r"(?:本|[该該]|此|[当當](?:前)?|[这這]一?)(?:[轮輪次期批届屆季]|年度|回合)|"
-    r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)"
-    r"(?:部|公司|[单單]位|部[门門])?的?"
-    rf"(?:{AGREEMENT}|[项項]目|[专專]案|工程|[标標]段|[采採][购購]|[订訂][单單]|任[务務]|[单單案])"
+    rf"{CURRENT_REFERENCE}"
+    r"(?:[项項]目|[专專]案|工程|[标標]段|[采採][购購]|[订訂][单單]|任[务務]|[单單案])"
 )
 AMBIGUOUS_TITLE = re.compile(
-    rf"{AGREEMENT}|版本|副本|{CURRENT_SCOPE}|"
-    r"(?:[、与與和及暨或并並]|[连連]同|以及|加上)\s*[\u3400-\u9fff]{0,12}"
-    r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)"
+    rf"{AGREEMENT}|版本|副本|{CURRENT_SCOPE}|{STRONG_SCOPE_JOIN}|"
+    rf"{SCOPE_JOIN}\s*[\u3400-\u9fff]{{0,12}}"
+    r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
+    # 最后的合同字样不在标题组中，因此显式判断紧挨它的指示词。
+    rf"(?:{PREVIOUS_REFERENCE}|{SCOPE_JOIN}|[采採][购購]|供[货貨]|服[务務])\s*{CURRENT_REFERENCE}$"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(
     r"(?:已[结結]清的)?(?:\d{4}年)?"
