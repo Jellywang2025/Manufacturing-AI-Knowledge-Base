@@ -407,31 +407,41 @@ UNSPECIFIED_CODE = {
     "QUEUED", "WAITING", "ONHOLD", "ONQUEUE", "SCHEDULED", "DEFERRED", "AWAITING",
 }
 NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]?|代[号號])"
+NUMBER_ASSIGNMENT = (
+    r"(?:分配|生成|[创創]建|[下核派分][发發]|派[号號]|取[号號]|[编編]制|填[报報]|[发發][布放]|"
+    r"[审審]批|[复複覆]核)"
+)
 MISSING_NUMBER = (
     r"(?:尚|[暂暫]|仍|[还還])?(?:[无無]|缺少?|"
-    r"(?:未|[没沒]有?|待)[\u3400-\u9fff]{0,6}"
-    r"(?:分配|下[发發]|核[发發]|[编編]制|填[报報]|[发發]布|[发發]放|[审審]批|[复複覆]核|生成))"
+    rf"(?:未|[没沒]有?|待)[\u3400-\u9fff]{{0,6}}{NUMBER_ASSIGNMENT})"
 )
 NUMBER_WORKFLOW = (
-    r"(?:申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|[复複覆]核|分配|[编編]制|核[发發]|"
+    rf"(?:{NUMBER_ASSIGNMENT}|申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|"
     r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗]|批[复復覆准]|答[复復覆]|[审審]定)"
 )
 NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
 NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
-NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+NUMBER_WAITING = (
+    r"(?:排[队隊](?!中心)|候[审審核批]|[暂暫][停缓緩]|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+)
 NUMBER_ASPECT = (
     rf"(?:目前|[当當]前|[现現]在|[届屆][时時]|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
     rf"{NUMBER_ACTIVE}|{NUMBER_UNFINISHED})"
 )
 NUMBER_ASPECT_LINK = r"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?"
 NUMBER_PROCESS_LOCATION = r"(?:[^\W_]{1,24}[中内內上里裏]|[A-Za-z][A-Za-z0-9]{0,19})"
-NUMBER_PHASE = r"(?:中|[阶階]段|[状狀][态態])"
+NUMBER_PHASE = r"(?:中|[阶階]段|[状狀][态態])(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
+NUMBER_STEP = rf"(?:{NUMBER_WAITING}|{NUMBER_WORKFLOW})"
+NUMBER_STEP_LINK = (
+    r"(?:随[后後]|隨後|然[后後]|[之以]?[后後]|[并並]且?|[继繼][续續]|再|[转轉][入为為]|[进進]入|[开開]始){0,3}"
+)
 NUMBER_PROCESS_NOTE = re.compile(
-    # 流程叙述有时态配动作，或等待配后续动作。部件分隔符仍保留在编号中。
-    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?"
-    rf"(?:{NUMBER_WAITING}|{NUMBER_WORKFLOW})|"
-    rf"{NUMBER_WAITING}(?:{NUMBER_PHASE}|{NUMBER_WAITING}|{NUMBER_UNFINISHED}{NUMBER_WORKFLOW})"
+    # 有明确时态或连续操作的流程叙述待核，「排队中心」等名称保留。
+    rf"{NUMBER_ASPECT}{NUMBER_ASPECT_LINK}(?:{NUMBER_PROCESS_LOCATION}{NUMBER_ASPECT_LINK})?{NUMBER_STEP}|"
+    rf"{NUMBER_ASPECT}[\w./-]{{0,40}}?{NUMBER_STEP}{NUMBER_PHASE}|"
+    rf"{NUMBER_WAITING}{NUMBER_STEP_LINK}(?:{NUMBER_PHASE}|{NUMBER_STEP}|"
+    rf"{NUMBER_UNFINISHED}[^\W_]{{0,12}}?{NUMBER_WORKFLOW})"
 )
 NUMBER_IN_PROGRESS = (
     # 以等待状态开头的整段是流程说明，后续等待事项不会使它成为合同编号。
