@@ -40,8 +40,8 @@ from app.modules.knowledge.permissions import formal_document_condition
 from app.modules.knowledge.qa_material import (
     Material,
     Source,
-    eligible_documents,
     index_has_readers,
+    readable_formal_document_ids,
     store_vectors,
 )
 from app.modules.knowledge.qa_models import Embedding, IndexedDocument
@@ -146,7 +146,7 @@ def source_stamps(
     query = current_sources(workspace).where(Document.id.in_(documents))
     if context is not None:
         assert space is not None
-        query = query.where(Document.id.in_(eligible_documents(context, space)))
+        query = query.where(Document.id.in_(readable_formal_document_ids(context, space)))
     return {
         doc: Stamp(recognition_id, version, revision)
         for doc, recognition_id, version, revision in db.execute(query)
@@ -190,6 +190,7 @@ class IndexBatch:
     enqueued: int
     tasks: dict[int, int]
     more: bool
+    has_eligible: bool
 
 
 def queue_missing(
@@ -224,9 +225,14 @@ def schedule_missing(
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
     )
-    # 已齐备的工作空间无需构造和执行失败冷却、任务查找及入队查询。
-    if db.scalar(unindexed.with_only_columns(source.c.document_id).limit(1)) is None:
-        return IndexBatch(sources={}, existing=0, enqueued=0, tasks={}, more=False)
+    # 同一语句确定有没有可用资料及是否要补索引。已齐备时跳过任务查询。
+    has_eligible, has_missing = db.execute(
+        select(select(source.c.document_id).exists(), unindexed.exists())
+    ).one()
+    if not has_missing:
+        return IndexBatch(
+            sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
+        )
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
     # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
@@ -305,7 +311,7 @@ def schedule_missing(
                 continue
         existing += 1
         tasks[document_id] = active
-    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit)
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, bool(has_eligible))
 
 
 def index_batch_status(
@@ -385,7 +391,7 @@ def permitted_sources(
     model_revision: str,
     documents: set[int] | None,
 ) -> Select:
-    readable = eligible_documents(context, space)
+    readable = readable_formal_document_ids(context, space)
     if documents is not None:
         readable = readable.where(Document.id.in_(documents))
     source = (

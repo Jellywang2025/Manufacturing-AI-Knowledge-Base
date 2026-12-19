@@ -577,7 +577,7 @@ class AskRequest:
                 else None
             )
             pending = Prepared(config, question, parent_id, parent, basis=parent_basis, topic=topic)
-            allowed = material.eligible_documents(context, self.space_id)
+            allowed = material.readable_formal_document_ids(context, self.space_id)
             parent_documents = None
             if topic is not None:
                 parent_documents = set(
@@ -595,7 +595,7 @@ class AskRequest:
             batch = qa_index.schedule_missing(
                 db, context.selected_workspace(), revision, allowed=allowed
             )
-            if not batch.sources and db.scalar(allowed.limit(1)) is None:
+            if not batch.has_eligible:
                 return pending
         self.eligibility_elapsed = perf_counter() - self.preflight_started
         self.phase = "index_wait"
@@ -610,7 +610,7 @@ class AskRequest:
             with self.factory.begin() as db:
                 current = self.verify_snapshot(db, pending, waited_sources, self.local_deadline())
                 qa_index.cap_statement(db, self.local_deadline())
-                allowed = material.eligible_documents(current, self.space_id)
+                allowed = material.readable_formal_document_ids(current, self.space_id)
                 if parent_documents is not None:
                     allowed = allowed.where(Document.id.in_(parent_documents))
                 batch = qa_index.schedule_missing(
