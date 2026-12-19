@@ -23,6 +23,7 @@ from app.core.policy import (
     current_web_credential_condition,
     get_permission_context,
     get_web_context,
+    get_web_user,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -566,6 +567,12 @@ class AskRequest:
         query = None
 
         @contextmanager
+        def authorize_vector_headers() -> Iterator[None]:
+            with self.factory() as db:
+                get_web_user(self.request, db, self.credentials)
+            yield
+
+        @contextmanager
         def authorize_vector() -> Iterator[None]:
             with self.factory() as db:
                 deadline = (
@@ -584,7 +591,14 @@ class AskRequest:
                 (query,) = self.gateway.embeddings(
                     config,
                     [query_text],
-                    authorize=authorize_vector,
+                    authorize=(
+                        authorize_vector
+                        if self.gateway.uses_local_embeddings
+                        else authorize_vector_headers
+                    ),
+                    authorize_body=(
+                        None if self.gateway.uses_local_embeddings else authorize_vector
+                    ),
                     local_timeout=min(0.3, self.local_deadline() - perf_counter()),
                     network_time=self.measure_external,
                 )
