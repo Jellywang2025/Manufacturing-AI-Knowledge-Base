@@ -36,6 +36,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# 并行快检时由空闲进程接手排队用例，业务夹具仍在各进程内复用。
+addopts = "--dist=worksteal"
 markers = [
     "slow: 重型 PDF、OCR、全旅程、Golden Eval 与真实 PostgreSQL",
     "system_postgres: 使用系统 PostgreSQL 插件创建独占数据库的慢检",
