@@ -119,12 +119,15 @@ def document_access(
     )
 
 
-def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
-    department = (
+def current_department(context: PermissionContext) -> ColumnElement[int | None]:
+    return (
         select(User.dept_id)
         .where(User.id == context.user_id, User.workspace_id == context.workspace_id)
         .scalar_subquery()
     )
+
+
+def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
     company_member = (
         select(User.id)
         .where(
@@ -139,10 +142,12 @@ def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
         .join(Space, Space.id == Document.space_id)
         .where(
             space_condition(context),
+            Document.deleted_at.is_(None),
             true() if context.is_fde_admin else company_member,
             current_operation_condition(context, READ),
-            document_access(context.user_id, department, company_member=not context.is_fde_admin)
-            == Access.READ,
+            document_access(
+                context.user_id, current_department(context), company_member=not context.is_fde_admin,
+            ) == Access.READ,
         )
     )
 
@@ -154,4 +159,7 @@ def readable_document_ids(context: PermissionContext, space_id: int) -> Select[t
 
 def formal_document_condition() -> ColumnElement[bool]:
     """叠加在可读条件上，索引消费方仍须判断内容是否已处理及适用。"""
-    return and_(Document.version.is_not(None), Document.status == Status.ACTIVE)
+    return and_(
+        Document.version.is_not(None), Document.status == Status.ACTIVE,
+        Document.deleted_at.is_(None), Document.superseded_by_id.is_(None),
+    )

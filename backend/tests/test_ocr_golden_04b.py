@@ -1,0 +1,67 @@
+import json
+import os
+from pathlib import Path
+from time import monotonic, sleep
+
+import pytest
+
+from app.modules.knowledge.review_types import RecognitionPage
+from evals.ocr.replay import HERE, evaluate, render_corpus
+from tests.test_knowledge_library_contract import (
+    SPACES,
+    LibraryUsers,
+    document_url,
+    library,  # noqa: F401
+    library_permission_case,  # noqa: F401
+)
+
+
+@pytest.mark.slow
+def test_ac02_gate_replays_real_ocr_for_two_contract_layouts() -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    result = evaluate([RecognitionPage.model_validate(record) for record in raw])
+    assert result["critical_denominator"] == result["critical_located_candidates"] == 6
+    assert result["critical_false_releases"] == []
+    assert result["noncritical_denominator"] == 8
+    assert result["pass"], result
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+@pytest.mark.case_account_logins("parent")
+def test_ac02_live_scans_publish_only_after_last_page(users: LibraryUsers) -> None:
+    if os.getenv("MAKB_OCR_GOLDEN_LIVE") != "1":
+        pytest.skip("本用例须使用装有冻结离线模型的 Worker 运行环境")
+    assert Path(os.environ["OCR_PYTHON"]).is_file() and Path(os.environ["OCR_MODELS_DIR"]).is_dir()
+    uploaded = users.client.post(
+        f"{SPACES}/{users.space_id}/documents", headers=users.admin,
+        files={"file": ("合成合同扫描.tiff", render_corpus())},
+        data={"metadata": json.dumps({"scope_type": "COMPANY", "version": "1", "status": "ACTIVE"})},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["id"]
+    path = document_url(document_id, "recognition")
+    statuses = set()
+    deadline = monotonic() + 140
+    while True:
+        response = users.client.get(path, headers=users.parent.auth)
+        assert response.status_code == 200, response.text
+        current = response.json()
+        progress = (current["current_page"], current["total_pages"])
+        statuses.add((current["status"], progress))
+        if current["status"] == "READY":
+            break
+        assert current["status"] in {"QUEUED", "PROCESSING"} and monotonic() < deadline, current
+        sleep(0.15)
+    # 两份合同放在同一上传中时，重名字段冲突不得发布成正式结果。
+    assert ("PROCESSING", (1, 2)) in statuses, statuses
+    assert progress == (2, 2)
+    assert current["critical_pending"] == 3
+    assert current["noncritical_released"] == 0
+    assert all(page["source"] == "LOCAL_CPU" and page["lines"] for page in current["pages"])
+    assert evaluate([RecognitionPage.model_validate(page) for page in current["pages"]])["pass"]
+    evidence = users.client.get(
+        document_url(document_id, "formal-evidence"), headers=users.parent.auth,
+    )
+    assert evidence.status_code == 200 and evidence.json() == []
+    print("公开接口状态", sorted(statuses))

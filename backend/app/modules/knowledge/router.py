@@ -6,7 +6,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from minio.error import MinioException
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -17,10 +17,11 @@ from app.infra.db import Database
 from app.infra.minio_client import StorageProvider
 from app.modules.knowledge import preview, service
 from app.modules.knowledge.document_acl_service import stage_document_acl
-from app.modules.knowledge.models import Document, Space, SpaceMember
+from app.modules.knowledge.models import Access, Document, Space, SpaceMember, Status
 from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, space_condition
 from app.modules.knowledge.schemas import (
     AccessInput,
+    DocumentStatusInput,
     DocumentView,
     MembershipView,
     PermissionLogView,
@@ -125,12 +126,31 @@ def grant_options(
     response_model=list[DocumentView],
     response_model_exclude_none=True,
 )
-def documents(space_id: Id, context: Catalog, db: Database) -> list[DocumentView]:
+def documents(
+    space_id: Id,
+    context: Catalog,
+    db: Database,
+    response: Response,
+    q: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    status: Status | None = None,
+    media_type: Annotated[str | None, Query(max_length=128)] = None,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+) -> list[DocumentView]:
     service.space_for(db, context, space_id)
     query = service.document_query(context).where(Document.space_id == space_id)
+    access = query.selected_columns["access"]
+    if q is not None:
+        query = query.where(Document.filename.icontains(q, autoescape=True))
+    if status is not None:
+        query = query.where(access == Access.READ, Document.status == status)
+    if media_type is not None:
+        query = query.where(access == Access.READ, Document.media_type == media_type)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    response.headers["X-Total-Count"] = str(total)
     return [
-        service.document_view(doc, access, context)
-        for doc, access in db.execute(query.order_by(Document.id.desc()))
+        service.document_view(doc, level, context)
+        for doc, level in db.execute(query.order_by(Document.id.desc()).limit(limit).offset(offset))
     ]
 
 
@@ -149,6 +169,10 @@ async def upload_parts(
 ) -> tuple[UploadInput, str, bytes]:
     # 拒绝未获空间权限的请求后，再读取文件。
     await run_in_threadpool(service.space_for, db, context, space_id)
+    return await read_upload_parts(request)
+
+
+async def read_upload_parts(request: Request) -> tuple[UploadInput, str, bytes]:
     if request.headers.get("content-type", "").split(";", 1)[0].lower() != "multipart/form-data":
         raise HTTPException(415, "请选择要上传的文件")
     parser = MultiPartParser(
@@ -194,7 +218,7 @@ def upload(
     credentials: Bearer,
 ) -> dict[str, int]:
     form, filename, data = parts
-    media_type = preview.validate_file(data)
+    media_type = preview.validate_file(data, filename)
     storage: StorageProvider = request.app.state.storage_provider
     try:
         document_id = service.upload_document(
@@ -204,6 +228,47 @@ def upload(
     except (MinioException, HTTPError, OSError):
         raise HTTPException(503, "文件暂时无法存储，请重试") from None
     return {"id": document_id}
+
+
+@router.post("/documents/{document_id}/versions", status_code=201)
+async def replace_document(
+    document_id: Id, request: Request, context: Upload, db: Database, credentials: Bearer,
+) -> dict[str, int]:
+    source = await run_in_threadpool(service.editable_document, db, context, document_id)
+    space_id = source.space_id
+    form, filename, data = await read_upload_parts(request)
+    media_type = await run_in_threadpool(preview.validate_file, data, filename)
+    storage: StorageProvider = request.app.state.storage_provider
+    try:
+        replacement = await run_in_threadpool(
+            service.upload_document, db, context, space_id, form, storage, filename, media_type, data,
+            authorize=partial(current_upload_authority, request, db, context, credentials),
+            replace_id=document_id,
+        )
+    except (MinioException, HTTPError, OSError):
+        raise HTTPException(503, "文件暂时无法存储，请重试") from None
+    return {"id": replacement}
+
+
+@router.put("/documents/{document_id}/status", status_code=204)
+def update_document_status(
+    document_id: Id, form: DocumentStatusInput, request: Request,
+    context: Manage, db: Database, credentials: Bearer,
+) -> None:
+    service.change_lifecycle(
+        db, context, document_id, status=form.status,
+        authorize=partial(current_web_authority, request, db, context, credentials),
+    )
+
+
+@router.delete("/documents/{document_id}", status_code=204)
+def delete_document(
+    document_id: Id, request: Request, context: Manage, db: Database, credentials: Bearer,
+) -> None:
+    service.change_lifecycle(
+        db, context, document_id, status=None,
+        authorize=partial(current_web_authority, request, db, context, credentials),
+    )
 
 
 @router.get(
@@ -234,16 +299,15 @@ def online_preview(
 ) -> Response:
     doc = service.readable_document(db, context, document_id)
     data = original(request, context, doc)
-    viewer_id = service.actor_id(context)
-    username = db.scalar(select(User.username).where(User.id == viewer_id))
+    viewer = service.preview_identity(db, context)
     protected = not doc.allow_download
     body, count, bounds = preview.render_page(
-        data, doc.media_type, page, (viewer_id, username) if protected else None
+        data, doc.media_type, page, viewer if protected else None
     )
     # 渲染期间如果权限被收回，阻止返回已生成的页面；新启用保护则重新盖水印。
     doc = service.readable_document(db, context, document_id)
     if not doc.allow_download and not protected:
-        body, count, bounds = preview.render_page(data, doc.media_type, page, (viewer_id, username))
+        body, count, bounds = preview.render_page(data, doc.media_type, page, viewer)
         service.readable_document(db, context, document_id)
     return Response(
         body,

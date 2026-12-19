@@ -63,6 +63,7 @@ class SourceLine(SourceAnchor):
     confidence: float = Field(ge=0, le=1)
     red_ratio: float = Field(default=0, ge=0, le=1)
     crossed_out: bool = False
+    review_required: bool = Field(default=False, exclude_if=lambda required: not required)
     manual: bool = False
 
 

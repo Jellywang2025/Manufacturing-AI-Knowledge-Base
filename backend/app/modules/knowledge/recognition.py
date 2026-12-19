@@ -2,7 +2,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from io import BytesIO
 from itertools import pairwise
@@ -16,6 +16,7 @@ from typing import Any, Protocol
 import pypdfium2 as pdfium
 from PIL import Image, ImageChops, ImageOps
 
+from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.knowledge.preview import IMAGE_FORMATS, PDF_LOCK
 from app.modules.knowledge.review_types import (
     PARAMETER,
@@ -51,6 +52,7 @@ class OcrChildError(RecognitionError):
 
 def run_ocr_child(
     argv: list[str], environment: Mapping[str, str], work: Path, page_count: int,
+    *, on_page_count: Callable[[int], None] | None = None,
 ) -> int:
     tail = bytearray()
     stderr_size = 0
@@ -80,6 +82,8 @@ def run_ocr_child(
                 progress = len(list(work.glob("*.json")))
                 if progress > completed:
                     deadline, completed = monotonic() + 90, progress
+                    if on_page_count is not None:
+                        on_page_count(completed)
                 if child.poll() is None and monotonic() >= deadline:
                     stalled = True
                     break
@@ -473,7 +477,8 @@ class OfflineOcr:
         self.models = models
 
     def recognize_pages(
-        self, original: bytes, page_numbers: Iterable[int]
+        self, original: bytes, page_numbers: Iterable[int], *,
+        on_page_count: Callable[[int], None] | None = None,
     ) -> list[RecognitionPage]:
         numbers = list(page_numbers)
         if not numbers:
@@ -522,7 +527,7 @@ class OfflineOcr:
                         str(work),
                         *(str(number) for number in numbers),
                     ],
-                    environment, work, len(numbers),
+                    environment, work, len(numbers), on_page_count=on_page_count,
             )
             if code != 0:
                 error = {
@@ -536,6 +541,7 @@ class OfflineOcr:
                 page = RecognitionPage.model_validate_json(raw)
                 with Image.open(work / f"{page_no}.png") as image:
                     with_stamp_flags(page.lines, image)
+                mark_scan_review(page.lines)
                 pages.append(page)
             return pages
 
@@ -544,21 +550,33 @@ def recognize(
     original: bytes,
     force: bool,
     provider: OcrProvider | OfflineOcr,
+    *, on_progress: Callable[[int, int], None] | None = None,
 ) -> list[RecognitionPage]:
     inspected = inspect_pages(original, force=force)
+    total = len(inspected)
     pending = [page_no for page_no, lines in inspected.items() if not lines]
-    pages = [
-        RecognitionPage(
+    pages: list[RecognitionPage] = []
+
+    def progress(completed: int) -> None:
+        if on_progress is not None:
+            on_progress(completed, total)
+
+    progress(0)
+    for number, lines in inspected.items():
+        if not lines:
+            continue
+        pages.append(RecognitionPage(
             page_no=number,
             source="ELECTRONIC",
             lines=with_stamp_flags(lines, raster(original, number)),
             tables=electronic_tables(lines),
-        )
-        for number, lines in inspected.items()
-        if lines
-    ]
+        ))
+        progress(len(pages))
     if isinstance(provider, OfflineOcr):
-        pages.extend(provider.recognize_pages(original, pending))
+        electronic_count = len(pages)
+        pages.extend(provider.recognize_pages(
+            original, pending, on_page_count=lambda count: progress(electronic_count + count),
+        ))
     else:
         for number in pending:
             raw = provider.recognize_page(original, number, engine="LOCAL_CPU")
@@ -570,6 +588,7 @@ def recognize(
                     lines=with_stamp_flags(lines, raster(original, number)),
                 )
             )
+            progress(len(pages))
     pages.sort(key=lambda page: page.page_no)
     inherited_section = None
     for prior, page in pairwise(pages):

@@ -1,11 +1,14 @@
+from functools import lru_cache
 from io import BytesIO
 from math import isfinite
+from pathlib import Path
 from threading import Lock
 
 import pypdfium2 as pdfium
 from fastapi import HTTPException
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from app.modules.knowledge import office_parser
 from app.modules.knowledge.service import NO_STORE
 from app.modules.system.models import utc_now
 
@@ -21,7 +24,14 @@ def invalid_file() -> HTTPException:
     return HTTPException(422, "请选择可打开的 PDF、JPG、PNG 或 TIFF 文件", headers=NO_STORE)
 
 
-def validate_file(data: bytes) -> str:
+def validate_file(data: bytes, filename: str = "") -> str:
+    kind = office_parser.media_type(filename)
+    if kind is not None:
+        try:
+            office_parser.office_pages(data, kind)
+        except office_parser.OfficeError as error:
+            raise HTTPException(422, str(error), headers=NO_STORE) from None
+        return kind
     try:
         if data.startswith(b"%PDF-"):
             with PDF_LOCK, pdfium.PdfDocument(data) as document:
@@ -39,6 +49,8 @@ def validate_file(data: bytes) -> str:
 
 
 def raster_page(data: bytes, media_type: str, page_no: int) -> tuple[Image.Image, int]:
+    if media_type in office_parser.MIME_TYPES.values():
+        return office_raster_page(data, media_type, page_no)
     if media_type == PDF:
         with PDF_LOCK, pdfium.PdfDocument(data) as document:
             count = len(document)
@@ -69,25 +81,60 @@ def raster_page(data: bytes, media_type: str, page_no: int) -> tuple[Image.Image
         return image.convert("RGBA"), count
 
 
-def stamp(image: Image.Image, user_id: int, username: str | None) -> None:
-    # 账号编号在所有部署环境都可绘制，并能通过权限日志追溯到实际账号。
-    label = f"UID {user_id}"
-    if username and username.isascii() and username.isprintable():
-        label = f"{username[:24]} · {label}"
-    timestamp = utc_now().strftime("%Y-%m-%d %H:%M UTC")
-    font_size = max(20, min(64, image.width // 36))
-    font = ImageFont.load_default(size=font_size)
-    width = int(max(font.getlength(label), font.getlength(timestamp))) + 4 * font_size
-    tile = Image.new("RGBA", (width, 4 * font_size))
-    ink = ImageDraw.Draw(tile)
-    ink.text((width // 2, font_size), label, font=font, anchor="mt", fill=(31, 41, 55, 116))
-    ink.text(
-        (width // 2, 2 * font_size + 4),
-        timestamp,
-        font=font,
-        anchor="mt",
-        fill=(31, 41, 55, 95),
+@lru_cache(maxsize=1)
+def chinese_font_path() -> Path:
+    candidates = (
+        Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("C:/Windows/Fonts/msyh.ttc"),
     )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise HTTPException(503, "中文预览字体缺失，请联系管理员", headers=NO_STORE)
+
+
+def office_raster_page(data: bytes, media_type: str, page_no: int) -> tuple[Image.Image, int]:
+    pages = office_parser.office_pages(data, media_type)
+    if not 1 <= page_no <= len(pages):
+        raise HTTPException(404, "该页不存在", headers=NO_STORE)
+    width, height = office_parser.PAGE_WIDTH, office_parser.PAGE_HEIGHT
+    image = Image.new("RGBA", (width, height), "white")
+    ink = ImageDraw.Draw(image)
+    font_path = chinese_font_path()
+    font = ImageFont.truetype(font_path, size=office_parser.FONT_SIZE)
+    available = width - 2 * office_parser.PAGE_MARGIN
+    for line in pages[page_no - 1].lines:
+        x, y = line.bbox[:2]
+        length = font.getlength(line.text)
+        line_font = font
+        if length > available:
+            line_font = ImageFont.truetype(font_path, max(1, int(font.size * available / length)))
+        ink.text((x * width, y * height), line.text, font=line_font, fill="#142234", anchor="lt")
+    return image, len(pages)
+
+
+def stamp(image: Image.Image, user_id: int, username: str, display_name: str | None) -> None:
+    # 现有员工账号标识用作工号，保留内部 UID 供审计追溯。
+    labels = (
+        "".join(char for char in (display_name or username) if char.isprintable())[:24],
+        f"工号 {username[:40]} · UID {user_id}",
+        utc_now().strftime("%Y-%m-%d %H:%M UTC"),
+    )
+    font_size = max(16, min(36, image.width // 36))
+    font = ImageFont.truetype(chinese_font_path(), size=font_size)
+    tile_width = max(font.getlength(label) for label in labels)
+    if tile_width > image.width * 0.75:
+        font_size = max(12, int(font_size * image.width * 0.75 / tile_width))
+        font = ImageFont.truetype(chinese_font_path(), size=font_size)
+    width = int(max(font.getlength(label) for label in labels)) + 2 * font_size
+    tile = Image.new("RGBA", (width, 5 * font_size))
+    ink = ImageDraw.Draw(tile)
+    for index, label in enumerate(labels, start=1):
+        ink.text(
+            (width // 2, index * font_size + 3 * (index - 1)), label, font=font,
+            anchor="mt", fill=(31, 41, 55, 137),
+        )
     tile = tile.rotate(24, expand=True, resample=Image.Resampling.BICUBIC)
     step_x, step_y = width, max(4 * font_size, tile.height // 2)
     start_x = ((image.width - tile.width) // 2) % step_x - step_x
@@ -101,7 +148,7 @@ def render_page(
     data: bytes,
     media_type: str,
     page_no: int,
-    viewer: tuple[int, str | None] | None,
+    viewer: tuple[int, str, str | None] | None,
     *,
     max_edge: int | None = None,
 ) -> tuple[bytes, int, str]:

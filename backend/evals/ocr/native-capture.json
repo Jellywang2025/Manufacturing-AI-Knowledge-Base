@@ -1,0 +1,260 @@
+[
+  {
+    "page_no": 1,
+    "source": "LOCAL_CPU",
+    "lines": [
+      {
+        "page_no": 1,
+        "text": "设备购销合同",
+        "bbox": [
+          0.31022726842599324,
+          0.05493951259515224,
+          0.5079545368519864,
+          0.08316531971988514
+        ],
+        "confidence": 0.99934,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "合同编号：HX-A407",
+        "bbox": [
+          0.07159090855324915,
+          0.15675402519030449,
+          0.2857954631480136,
+          0.17691531450320513
+        ],
+        "confidence": 0.99958,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "合同总金额：18000元",
+        "bbox": [
+          0.07102273157400679,
+          0.24798385750534188,
+          0.3073863657870034,
+          0.27066531450320513
+        ],
+        "confidence": 0.99986,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "签订日期：2031年4月18日",
+        "bbox": [
+          0.07045454868050509,
+          0.33971773587740384,
+          0.35625,
+          0.362399172008547
+        ],
+        "confidence": 0.999,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "产品描述：耐用工业泵",
+        "bbox": [
+          0.07045454868050509,
+          0.43346771501068376,
+          0.31363636578700343,
+          0.45514110076121794
+        ],
+        "confidence": 0.99925,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "包装要求：木箱防潮",
+        "bbox": [
+          0.07159090855324915,
+          0.5257056290064103,
+          0.28806819472202033,
+          0.545866928752671
+        ],
+        "confidence": 0.99924,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "运输方式：专车直送",
+        "bbox": [
+          0.07045454868050509,
+          0.6184475577590811,
+          0.28863636578700336,
+          0.6386088575053419
+        ],
+        "confidence": 0.99924,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 1,
+        "text": "交付地点：厂区仓库",
+        "bbox": [
+          0.06988636578700338,
+          0.709173344017094,
+          0.29090909736101017,
+          0.7323588575053419
+        ],
+        "confidence": 0.9961,
+        "red_ratio": 0.05690512090244039,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      }
+    ],
+    "tables": [],
+    "elapsed_seconds": 9.42,
+    "peak_memory_bytes": 1804832768
+  },
+  {
+    "page_no": 2,
+    "source": "LOCAL_CPU",
+    "lines": [
+      {
+        "page_no": 2,
+        "text": "设备购销合同",
+        "bbox": [
+          0.31022726842599324,
+          0.05493951259515224,
+          0.5073863894440407,
+          0.08316531971988514
+        ],
+        "confidence": 0.99927,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "合同编号：HX-B208",
+        "bbox": [
+          0.05738636578700339,
+          0.15675402519030449,
+          0.27159092629602716,
+          0.17691531450320513
+        ],
+        "confidence": 0.99939,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "合同总金额：B9000元",
+        "bbox": [
+          0.523863657870034,
+          0.15524192875267093,
+          0.75625,
+          0.17842742137419873
+        ],
+        "confidence": 0.96177,
+        "red_ratio": 0.07168478260869565,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "签订日期：2032年5月21日",
+        "bbox": [
+          0.05511364012725593,
+          0.2807459643763355,
+          0.3414772920830305,
+          0.30342740050747863
+        ],
+        "confidence": 0.99933,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": true,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "产品描述：压力控制阀",
+        "bbox": [
+          0.5244318525920543,
+          0.28276208600427355,
+          0.7653409262960271,
+          0.3029233857505342
+        ],
+        "confidence": 0.99949,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "包装要求：防撞护套",
+        "bbox": [
+          0.057954548680505084,
+          0.40826610076121794,
+          0.27443182893501694,
+          0.42842740050747863
+        ],
+        "confidence": 0.99959,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "运输方式：陆路运输",
+        "bbox": [
+          0.5232954631480136,
+          0.40826610076121794,
+          0.7420454631480136,
+          0.42842740050747863
+        ],
+        "confidence": 0.99906,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      },
+      {
+        "page_no": 2,
+        "text": "交付地点：装配车间",
+        "bbox": [
+          0.0568181828935017,
+          0.5337701572516026,
+          0.27386363421299664,
+          0.553931415264423
+        ],
+        "confidence": 0.9996,
+        "red_ratio": 0.0,
+        "crossed_out": false,
+        "review_required": false,
+        "manual": false
+      }
+    ],
+    "tables": [],
+    "elapsed_seconds": 10.144,
+    "peak_memory_bytes": 2738618368
+  }
+]

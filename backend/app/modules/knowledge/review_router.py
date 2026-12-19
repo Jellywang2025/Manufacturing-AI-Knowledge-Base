@@ -54,7 +54,7 @@ require_visual_read = require_web_permission(READ)
 class VisualSource:
     context: PermissionContext
     document: Document
-    watermark: tuple[int, str | None] | None
+    watermark: tuple[int, str, str | None] | None
     config: ModelConfig | None
 
 
@@ -81,9 +81,7 @@ def visual_source(
         raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
     watermark = None
     if render_locally and not document.allow_download:
-        viewer = service.actor_id(context)
-        name = db.scalar(select(User.username).where(User.id == viewer))
-        watermark = (viewer, name)
+        watermark = service.preview_identity(db, context)
     config = None
     if render_locally:
         configured, source = effective_model(
@@ -180,7 +178,11 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
     job = db.get(RecognitionJob, document_id)
     if job is None:
-        return {"status": "UNPROCESSED", "pages": [], "tables": []}
+        return {
+            "status": "UNPROCESSED", "pages": [], "tables": [],
+            "current_page": 0, "total_pages": 0,
+            "critical_pending": 0, "noncritical_released": 0,
+        }
     pages = [RecognitionPage.model_validate(page) for page in job.pages]
     facts = [
         Fact.model_validate(row.data)
@@ -193,6 +195,9 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     return {
         "status": "FAILED" if status == "DEAD_LETTER" else status,
         "pages": job.pages, "tables": tables, "error": error,
+        "current_page": job.current_page or (len(job.pages) if status == "READY" else 0),
+        "total_pages": job.total_pages or (len(job.pages) if status == "READY" else 0),
+        "critical_pending": job.critical_pending, "noncritical_released": job.noncritical_released,
     }
 
 
@@ -203,7 +208,8 @@ def request_recognition(
     context: Read,
     db: Database,
 ) -> dict[str, str]:
-    review_service.writable_document(db, context, document_id)
+    document = review_service.writable_document(db, context, document_id)
+    service.require_latest(document)
     job = recognition_queue.enqueue(db, context.selected_workspace(), document_id, force=form.force_ocr)
     db.commit()
     return {"status": job.status}

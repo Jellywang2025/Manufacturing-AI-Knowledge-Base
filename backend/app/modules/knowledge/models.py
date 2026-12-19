@@ -58,13 +58,17 @@ class Document(Base):
     space_id: Mapped[int] = mapped_column(ForeignKey("kb_space.id"), index=True)
     filename: Mapped[str] = mapped_column(String(255))
     object_key: Mapped[str] = mapped_column(String(80), unique=True)
-    media_type: Mapped[str] = mapped_column(String(32))
+    media_type: Mapped[str] = mapped_column(String(128))
     uploaded_by: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     version: Mapped[str | None] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(16))
     scope_type: Mapped[str] = mapped_column(String(16))
     allow_download: Mapped[bool]
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    superseded_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("kb_document.id", name="fk_kb_document_superseded_by_id")
+    )
 
 
 class UserGrant(Base):

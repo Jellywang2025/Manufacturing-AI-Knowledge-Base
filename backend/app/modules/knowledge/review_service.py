@@ -397,6 +397,11 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
         raise ValueError("待核字段请先填写核准值")
     if not update.get("evidence", current.evidence):
         raise ValueError("请先定位字段原文")
+    if (
+        current.field in {"contract_number", "signed_date"} and current.status == "PENDING"
+        and "evidence" not in update
+    ):
+        raise ValueError("请框选与核准值对应的原文")
     if "evidence" in update and not current.dependencies:
         source = update["evidence"][0]
         observed = selected_source_value(current.field, source)
@@ -416,6 +421,8 @@ def decision_value(current: Fact, decision: ReviewDecision) -> Fact:
                 raise ValueError("原文取值与核准值不一致，请核对原框")
         elif numeric_field(current.field) or current.field in DATE_FIELDS:
             raise ValueError("请在框内原文中填写可核对的金额、数量或日期")
+        elif current.field in {"contract_number", "signed_date"}:
+            raise ValueError("请在框内原文中填写可核对的合同编号或签订日期")
     if conflict and "evidence" in update:
         update["context"] = [*current.context, *current.evidence]
         update["conflicting_evidence"] = False
@@ -1451,6 +1458,8 @@ def apply_decisions(
     writable_document(db, context, document_id)
     if require_current is not None:
         require_current()
+    if changed:
+        service.enqueue_document_index(db, document, context.selected_workspace())
     db.commit()
 
 
@@ -1511,7 +1520,8 @@ def reference(
         "replacement": evidence_view(replacement) if is_replaced and replacement else None,
         "eligible_for_formal": not is_replaced
         and document.version is not None
-        and document.status == "ACTIVE",
+        and document.status == "ACTIVE"
+        and document.superseded_by_id is None,
     }
 
 
