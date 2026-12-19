@@ -162,6 +162,7 @@ class IndexBatch:
     existing: int
     enqueued: int
     tasks: dict[int, int]
+    more: bool
 
 
 def queue_missing(
@@ -218,11 +219,12 @@ def schedule_missing(
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
         .order_by(source.c.document_id)
-        .limit(limit)
+        .limit(limit + 1)
     )
+    candidates = db.execute(missing).all()
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for document_id, recognition_id, version, facts, active in db.execute(missing).all():
+    for document_id, recognition_id, version, facts, active in candidates[:limit]:
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
@@ -243,7 +245,7 @@ def schedule_missing(
                 continue
         existing += 1
         tasks[document_id] = active
-    return IndexBatch(sources, existing, enqueued, tasks)
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit)
 
 
 def missing_indexes(

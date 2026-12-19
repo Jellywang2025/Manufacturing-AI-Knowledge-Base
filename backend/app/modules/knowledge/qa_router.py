@@ -27,7 +27,7 @@ from app.core.policy import (
 )
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.infra.worker_queue import Task
+from app.infra.worker_queue import Task, limit_lock_wait
 from app.modules.knowledge import qa_index, review_service, service
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge.models import Document
@@ -42,7 +42,9 @@ router = APIRouter(prefix="/knowledge", tags=["知识空间问答"], dependencie
 qa_read = require_web_permission(READ)
 NO_EVIDENCE = "当前空间没有可用于回答这个问题的资料。"
 INDEX_WAIT_SECONDS = 20.0
+LOCAL_RETRIEVAL_SECONDS = 0.5
 INDEX_ERROR = "问答索引暂未就绪，请稍后重试"
+RETRIEVAL_ERROR = "问答检索暂忙，请稍后重试"
 
 
 class QuestionInput(Input):
@@ -247,6 +249,7 @@ class AskRequest:
         self, request: Request, credentials: HTTPAuthorizationCredentials | None, space_id: int
     ) -> None:
         self.started = perf_counter()
+        self.preflight_started = self.started
         self.index_wait = 0.0
         self.external_vector = 0.0
         self.first_sent = False
@@ -385,39 +388,62 @@ class AskRequest:
 
     @contextmanager
     def outbound(self, prepared: Prepared) -> Iterator[None]:
-        with self.factory() as db:
-            self.keep(db, prepared)
+        try:
+            with self.factory() as db:
+                limit_lock_wait(db)
+                qa_index.cap_statement(db, perf_counter() + 2)
+                self.keep(db, prepared)
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
+                raise changed() from None
+            raise
         yield
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
-        started = perf_counter()
+        self.preflight_started = perf_counter()
         outcome = "failed"
         try:
             prepared = self.retrieve(question, parent_id)
+            self.check_local_budget()
             outcome = "complete"
             return prepared
         except qa_index.RetrievalTimeout:
             outcome = "ranking_timeout"
-            raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE) from None
+            raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
             outcome = "ranking_timeout"
-            raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE) from None
+            raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except HTTPException as error:
             outcome = f"http_{error.status_code}"
             raise
         finally:
-            elapsed = perf_counter() - started
+            elapsed = perf_counter() - self.preflight_started
             logger.info(
                 "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
                 "total_preflight_ms=%.3f status=%s",
-                (elapsed - self.index_wait - self.external_vector) * 1000,
+                (elapsed - self.index_wait - max(0, self.external_vector)) * 1000,
                 self.index_wait * 1000,
-                self.external_vector * 1000,
+                max(0, self.external_vector) * 1000,
                 elapsed * 1000,
                 outcome,
             )
+
+    def local_deadline(self) -> float:
+        return (
+            self.preflight_started
+            + LOCAL_RETRIEVAL_SECONDS
+            + self.index_wait
+            + max(0, self.external_vector)
+        )
+
+    def check_local_budget(self) -> None:
+        if perf_counter() >= self.local_deadline():
+            raise qa_index.RetrievalTimeout
+
+    def measure_external(self, seconds: float) -> None:
+        self.external_vector += seconds
 
     def verify_snapshot(
         self, db: Session, pending: Prepared, sources: dict[int, qa_index.Stamp]
@@ -437,9 +463,8 @@ class AskRequest:
             raise changed()
         return context
 
-    def await_indexes(self, revision: str, batch: qa_index.IndexBatch) -> None:
+    def await_indexes(self, revision: str, batch: qa_index.IndexBatch, deadline: float) -> None:
         started = perf_counter()
-        deadline = started + INDEX_WAIT_SECONDS
         outcome = "timeout"
         logger.info("qa_index_wait_started existing=%d enqueued=%d", batch.existing, batch.enqueued)
         try:
@@ -473,10 +498,11 @@ class AskRequest:
         except qa_index.RetrievalTimeout:
             pass
         finally:
-            self.index_wait = perf_counter() - started
+            elapsed = perf_counter() - started
+            self.index_wait += elapsed
             logger.info(
                 "qa_index_wait elapsed_ms=%.3f existing=%d enqueued=%d status=%s",
-                self.index_wait * 1000,
+                elapsed * 1000,
                 batch.existing,
                 batch.enqueued,
                 outcome,
@@ -485,6 +511,7 @@ class AskRequest:
 
     def retrieve(self, question: str, parent_id: int | None) -> Prepared:
         with self.factory.begin() as db:
+            qa_index.cap_statement(db, self.local_deadline())
             context = self.access(db)
             parent, parent_basis = self.parent(db, context, parent_id)
             config = self.config(db, context)
@@ -513,46 +540,62 @@ class AskRequest:
             batch = qa_index.schedule_missing(
                 db, context.selected_workspace(), revision, allowed=allowed
             )
-        if batch.sources:
+        wait_deadline = perf_counter() + INDEX_WAIT_SECONDS
+        waited_sources: dict[int, qa_index.Stamp] = {}
+        while batch.sources:
+            self.check_local_budget()
+            waited_sources.update(batch.sources)
             try:
-                self.await_indexes(revision, batch)
+                self.await_indexes(revision, batch, wait_deadline)
             except HTTPException:
                 with self.factory() as db:
-                    self.verify_snapshot(db, pending, batch.sources)
+                    self.verify_snapshot(db, pending, waited_sources)
                 raise
+            if not batch.more:
+                break
+            with self.factory.begin() as db:
+                qa_index.cap_statement(db, self.local_deadline())
+                current = self.verify_snapshot(db, pending, waited_sources)
+                allowed = material.eligible_documents(current, self.space_id)
+                if parent_documents is not None:
+                    allowed = allowed.where(Document.id.in_(parent_documents))
+                batch = qa_index.schedule_missing(
+                    db, current.selected_workspace(), revision, allowed=allowed
+                )
 
         query = None
-        guard_elapsed = 0.0
 
         @contextmanager
         def authorize_vector() -> Iterator[None]:
-            nonlocal guard_elapsed
-            guard_started = perf_counter()
-            try:
-                with self.factory() as db:
-                    self.verify_snapshot(db, pending, batch.sources)
-            finally:
-                guard_elapsed += perf_counter() - guard_started
+            with self.factory() as db:
+                deadline = (
+                    self.local_deadline()
+                    if self.gateway.uses_local_embeddings
+                    else perf_counter() + LOCAL_RETRIEVAL_SECONDS
+                )
+                qa_index.cap_statement(db, deadline)
+                self.verify_snapshot(db, pending, waited_sources)
             yield
 
         if self.gateway.embedding_available(config):
+            self.check_local_budget()
             query_text = f"{topic}\n{question}" if topic is not None else question
-            vector_started = perf_counter()
             try:
                 (query,) = self.gateway.embeddings(
-                    config, [query_text], authorize=authorize_vector, local_timeout=0.3
+                    config,
+                    [query_text],
+                    authorize=authorize_vector,
+                    local_timeout=min(0.3, self.local_deadline() - perf_counter()),
+                    network_time=self.measure_external,
                 )
             except ModelUnavailable:
                 # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。
                 pass
-            finally:
-                if not self.gateway.uses_local_embeddings:
-                    self.external_vector = max(0.0, perf_counter() - vector_started - guard_elapsed)
 
         with self.factory() as db:
-            deadline = perf_counter() + 0.5
+            deadline = self.local_deadline()
             qa_index.cap_statement(db, deadline)
-            context = self.verify_snapshot(db, pending, batch.sources)
+            context = self.verify_snapshot(db, pending, waited_sources)
             matches = qa_index.rank(
                 db,
                 context,

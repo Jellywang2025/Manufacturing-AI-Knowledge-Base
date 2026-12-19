@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -9,12 +10,14 @@ from fastapi import FastAPI
 from sqlalchemy import func, select, text
 from test_04b_qa_security_contract import assert_status
 
-from app.infra.worker_queue import Queue, enqueue
+from app.infra.worker_queue import Queue, Task, enqueue
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
-from app.worker import execute
+from app.modules.system.models import SystemConfig
+from app.modules.system.service import MODEL_CONFIG_KEYS
+from app.worker import execute, queue_qa_backfill
 from evals.rag.replay import replay_model
 from tests.test_knowledge_library_contract import Member, create_space
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
@@ -113,3 +116,45 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
             assert db.scalar(select(func.count(Embedding.digest)).where(
                 Embedding.document_id == doc_id,
             )) == int(revocation == "none")
+
+
+def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_config(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
+    with open_client() as client:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        factory = app.state.session_factory
+        token = admin_token(client, isolated_env)
+        broken = int(create_workspace(client, token, "qa-config-error", "坏配置空间")["id"])
+        healthy = int(create_workspace(client, token, "qa-config-healthy", "正常资料空间")["id"])
+        auth = headers(token, healthy)
+        department = create_department(client, auth, "综合")["id"]
+        role = create_role(client, auth, role_payload("ALL", permissions=["knowledge:read"]))["id"]
+        reader = account(client, auth, "backfill_reader", department, [role])
+        space = create_space(client, auth, "待补索引资料", [Member(reader.id, reader.username, reader.auth)])
+        creator = client.get(f"{API}/auth/me", headers=auth).json()["user_id"]
+        with factory.begin() as db:
+            db.add(SystemConfig(
+                workspace_id=broken,
+                key=MODEL_CONFIG_KEYS["chat"],
+                encrypted_value=app.state.credential_cipher.encrypt("invalid synthetic JSON"),
+            ))
+            document = Document(
+                space_id=space, filename="source.pdf", object_key=uuid4().hex,
+                media_type="application/pdf", uploaded_by=creator, version="V1",
+                status="ACTIVE", scope_type="COMPANY", allow_download=False,
+            )
+            db.add(document)
+            db.flush()
+            doc_id = document.id
+            db.add(RecognitionJob(document_id=doc_id, status="READY", pages=[]))
+
+        queue = Queue(factory)
+        queue_qa_backfill(app, queue, Event())
+        with factory() as db:
+            scheduled = db.scalars(select(Task).where(Task.kind == "index_recognition")).all()
+            assert [(row.workspace_id, row.payload["document_id"]) for row in scheduled] == [
+                (healthy, doc_id)
+            ]

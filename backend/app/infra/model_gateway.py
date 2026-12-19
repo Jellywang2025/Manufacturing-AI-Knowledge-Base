@@ -15,7 +15,7 @@ from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
 from threading import Event
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -139,14 +139,42 @@ class ModelResponseLimit(Exception):
     pass
 
 
+class TimedModelTransport(httpx.AsyncHTTPTransport):
+    def __init__(self, observe: Callable[[float], None]):
+        super().__init__(verify=model_tls(), trust_env=False)
+        self.observe = observe
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        started = perf_counter()
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            self.observe(perf_counter() - started)
+
+
 class BoundedAsyncModelStream(httpx.AsyncByteStream):
-    def __init__(self, stream: httpx.AsyncByteStream, limit: int):
+    def __init__(
+        self,
+        stream: httpx.AsyncByteStream,
+        limit: int,
+        network_time: Callable[[float], None] | None = None,
+    ):
         self.stream = stream
         self.limit = limit
+        self.network_time = network_time
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         total = 0
-        async for chunk in self.stream:
+        iterator = aiter(self.stream)
+        while True:
+            started = perf_counter()
+            try:
+                chunk = await anext(iterator)
+            except StopAsyncIteration:
+                break
+            finally:
+                if self.network_time is not None:
+                    self.network_time(perf_counter() - started)
             total += len(chunk)
             if total > self.limit:
                 raise ModelResponseLimit
@@ -157,9 +185,15 @@ class BoundedAsyncModelStream(httpx.AsyncByteStream):
 
 
 class AuthorizedRequestBody(httpx.AsyncByteStream):
-    def __init__(self, stream: httpx.AsyncByteStream, authorize: AuthorizeBody):
+    def __init__(
+        self,
+        stream: httpx.AsyncByteStream,
+        authorize: AuthorizeBody,
+        network_time: Callable[[float], None] | None = None,
+    ):
         self.stream = stream
         self.authorize = authorize
+        self.network_time = network_time
         self.finished = Event()
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -183,7 +217,13 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
 
         guard = create_task(anyio.to_thread.run_sync(hold, abandon_on_cancel=True))
         try:
-            if (error := await ready) is not None:
+            started = perf_counter()
+            try:
+                error = await ready
+            finally:
+                if self.network_time is not None:
+                    self.network_time(started - perf_counter())
+            if error is not None:
                 raise error
             if anyio.current_time() >= anyio.current_effective_deadline():
                 raise TimeoutError
@@ -383,6 +423,7 @@ class ModelGateway:
         authorize: AuthorizeBody | None,
         response_limit: int,
         authorize_body: AuthorizeBody | None = None,
+        network_time: Callable[[float], None] | None = None,
     ) -> AsyncIterator[AsyncOpenAI]:
         if not self.available(config):
             raise ModelUnavailable
@@ -398,6 +439,7 @@ class ModelGateway:
                     pass
 
         bodies = ExitStack()
+        body_guard = authorize_body or authorize
 
         async def check_authority() -> None:
             nonlocal denied
@@ -409,7 +451,12 @@ class ModelGateway:
 
         async def check_connected(event: str, _details: dict[str, Any]) -> None:
             if event == "http11.send_request_headers.started":
-                await check_authority()
+                started = perf_counter()
+                try:
+                    await check_authority()
+                finally:
+                    if network_time is not None:
+                        network_time(started - perf_counter())
 
         @contextmanager
         def hold_body_authority(guard: AuthorizeBody) -> Iterator[None]:
@@ -427,11 +474,11 @@ class ModelGateway:
             if authorize is not None:
                 await check_authority()
                 request.extensions["trace"] = check_connected
-            if authorize_body is not None:
+            if body_guard is not None:
                 if not isinstance(request.stream, httpx.AsyncByteStream):
                     raise ModelResponseLimit
                 body = AuthorizedRequestBody(
-                    request.stream, partial(hold_body_authority, authorize_body)
+                    request.stream, partial(hold_body_authority, body_guard), network_time
                 )
                 bodies.callback(body.finished.set)
                 request.stream = body
@@ -442,7 +489,7 @@ class ModelGateway:
             ):
                 await response.aclose()
                 raise ModelResponseLimit
-            response.stream = BoundedAsyncModelStream(response.stream, response_limit)
+            response.stream = BoundedAsyncModelStream(response.stream, response_limit, network_time)
 
         try:
             with bodies:
@@ -454,12 +501,13 @@ class ModelGateway:
                     project="",
                     max_retries=0,
                     http_client=(
-                        StreamingModelRequestClient
-                        if authorize_body is not None
-                        else httpx.AsyncClient
+                        StreamingModelRequestClient if body_guard is not None else httpx.AsyncClient
                     )(
                         timeout=httpx.Timeout(12, connect=4, write=4),
                         verify=model_tls(),
+                        transport=TimedModelTransport(network_time)
+                        if network_time is not None
+                        else None,
                         follow_redirects=False,
                         trust_env=False,
                         headers={"Accept-Encoding": "identity"},
@@ -492,11 +540,12 @@ class ModelGateway:
         response_limit: int,
         timeout: float,
         authorize_body: AuthorizeBody | None = None,
+        network_time: Callable[[float], None] | None = None,
     ) -> Any:
         # 一个取消域覆盖连接、响应体、结构化回退和重试。
         with anyio.fail_after(timeout):
             async with self._async_client(
-                config, authorize, response_limit, authorize_body
+                config, authorize, response_limit, authorize_body, network_time
             ) as client:
                 create = (
                     client.embeddings.create
@@ -524,17 +573,22 @@ class ModelGateway:
         authorize_body: AuthorizeBody | None = None,
         local_timeout: float = 5.0,
         remote_timeout: float = 20.0,
+        network_time: Callable[[float], None] | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
         secret = self._local.token if self._local else endpoint.api_key.get_secret_value()
         with self._observe("embedding", "embedding-v1", model, secret) as usage:
             if self._local is not None:
+                deadline = perf_counter() + local_timeout
                 for guard in (authorize, authorize_body):
                     if guard is not None:
                         with guard():
                             pass
-                return self._local.embed(texts, timeout=local_timeout)
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    raise EmbeddingUnavailable
+                return self._local.embed(texts, timeout=remaining)
             endpoint = endpoint.model_copy(update={"model_name": model})
             payload = {"model": model, "input": texts, "encoding_format": "float"}
             response = run(
@@ -546,6 +600,7 @@ class ModelGateway:
                     16_000_000,
                     remote_timeout,
                     authorize_body,
+                    network_time,
                 )
             )
             entries = sorted(response.data, key=lambda entry: entry.index)
@@ -731,7 +786,7 @@ class ModelGateway:
                             yield complete[delivered:boundary]
                             delivered = boundary
                 finally:
-                    with anyio.CancelScope(shield=True):
+                    with anyio.move_on_after(1, shield=True):
                         await stream.close()
             if not stopped:
                 raise ValueError

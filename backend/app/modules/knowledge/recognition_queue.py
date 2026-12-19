@@ -3,15 +3,17 @@ from contextlib import contextmanager
 from functools import partial
 from itertools import batched
 from logging import getLogger
+from time import perf_counter
 from typing import cast
 
 from fastapi import FastAPI
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.infra.worker_queue import Claim, Queue, Task, finish
+from app.infra.worker_queue import Claim, Queue, Task, finish, limit_lock_wait
 from app.infra.worker_queue import enqueue as enqueue_task
 from app.modules.knowledge import qa_index
 from app.modules.knowledge.models import Document, Space, SpaceMember, UserGrant
@@ -101,10 +103,17 @@ def index_recognized_pages(
 
     @contextmanager
     def outbound(config: ModelConfig, expected: qa_index.Stamp) -> Iterator[None]:
-        with factory() as db:
-            lock_current(db)
-            if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db) != expected:
-                raise IndexChanged
+        try:
+            with factory() as db:
+                limit_lock_wait(db)
+                qa_index.cap_statement(db, perf_counter() + 2)
+                lock_current(db)
+                if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db) != expected:
+                    raise IndexChanged
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
+                raise ModelUnavailable from None
+            raise
         yield
 
     with factory() as db:

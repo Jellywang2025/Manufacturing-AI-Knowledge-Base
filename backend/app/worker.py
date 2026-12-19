@@ -220,7 +220,7 @@ def queue_qa_backfill(app: FastAPI, queue: Queue, shutdown: Event) -> None:
                     qa_index.queue_missing(
                         db, workspace, gateway.embedding_revision(config), limit=4
                     )
-        except (InvalidToken, SQLAlchemyError, ValueError) as error:
+        except (HTTPException, InvalidToken, SQLAlchemyError, ValueError) as error:
             logger.warning(
                 "工作空间问答补索引暂不可用 workspace=%d kind=%s", workspace, type(error).__name__
             )

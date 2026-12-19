@@ -124,6 +124,20 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
                     config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=authorize
                 )
             assert received.wait(5) and bodies[1] == b""
+
+            @contextmanager
+            def unified_authority() -> Iterator[None]:
+                if expired:
+                    raise HTTPException(401, "授权已到期")
+                with authorize_headers():
+                    yield
+
+            expired = False
+            headers_written.clear()
+            received.clear()
+            with pytest.raises(HTTPException, match="授权已到期"):
+                gateway.answer(config, "合成问题", "不可发送", authorize=unified_authority)
+            assert received.wait(5) and bodies[2] == b""
             config_changed = True
             headers_written.clear()
             received.clear()
