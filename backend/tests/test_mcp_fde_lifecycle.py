@@ -47,6 +47,7 @@ def submit_proposal(case: Case, kind: str, arguments: contract.JsonObject) -> co
         return asyncio.run(submit(origin))
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_mapping_draft_cannot_replace_a_mapping_activated_after_submission(case: Case) -> None:
     scenario = contract.mapping_draft(case)
     draft = submit_proposal(case, "mapping", scenario.arguments)
@@ -61,6 +62,7 @@ def test_mapping_draft_cannot_replace_a_mapping_activated_after_submission(case:
     assert scenario.current() == expected
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_parallel_web_confirmations_apply_one_mapping_version(case: Case) -> None:
     scenario = contract.mapping_draft(case)
     draft = submit_proposal(case, "mapping", scenario.arguments)
@@ -133,6 +135,7 @@ def test_transfer_distinguishes_removed_source_from_missing_object(
     assert not any(row["action"] == "knowledge.document.transfer" for row in contract.audit(case))
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_transfer_draft_never_reuses_a_deleted_attachment(case: Case) -> None:
     space = contract.enterprise_space(case)
     item = contract.read(case.client, case.admin, contract.CHECKLISTS)["items"][0]
@@ -275,6 +278,7 @@ def test_parallel_distinct_mapping_drafts_respect_the_same_active_version(case: 
     scenario.check_effect()
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_transfer_draft_detects_changes_to_an_existing_document_acl(case: Case) -> None:
     scenario = contract.transfer_draft(case)
     first = submit_proposal(case, "transfer", scenario.arguments)
@@ -337,6 +341,7 @@ def test_large_http_raw_batch_replay_returns_the_original_receipt(case: Case) ->
     assert len([row for row in stored if row["target_table"] == "raw_fde_large_receipt"]) == 1
 
 
+@pytest.mark.case_account_logins()
 def test_raw_receipt_resumes_after_a_transient_archive_failure(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -583,6 +588,7 @@ def test_fde_archive_write_without_receipt_can_be_reconciled(
         asyncio.run(verify(origin))
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_transfer_reuses_legacy_null_download_as_the_same_restricted_document(case: Case) -> None:
     scenario = contract.transfer_draft(case)
     attachment_id = scenario.arguments["attachment_id"]

@@ -521,12 +521,17 @@ def test_existing_public_data_scope_and_document_anchors_are_available(
 @pytest.mark.parametrize(
     ("actor", "scope", "raw_orders", "shipments", "unshipped"),
     [
-        ("chair", "ALL", {"0007", "0012", "0019", "0030"}, {"SH-101", "SH-102", "SH-103"}, 165),
-        ("manager", "DEPT_AND_CHILD", {"0007", "0012"}, {"SH-101", "SH-102"}, 155),
-        ("dept_reader", "DEPT_ONLY", {"0007"}, {"SH-101"}, 150),
-        ("custom_reader", "CUSTOM_DEPT", {"0007"}, {"SH-101"}, 150),
-        ("employee", "SELF_ONLY", {"0012"}, {"SH-102"}, 5),
-        ("union_reader", "CUSTOM_DEPT", {"0007", "0019"}, {"SH-101", "SH-103"}, 150),
+        pytest.param(
+            actor, scope, orders, shipments, unshipped, marks=pytest.mark.case_account_logins(actor)
+        )
+        for actor, scope, orders, shipments, unshipped in (
+            ("chair", "ALL", {"0007", "0012", "0019", "0030"}, {"SH-101", "SH-102", "SH-103"}, 165),
+            ("manager", "DEPT_AND_CHILD", {"0007", "0012"}, {"SH-101", "SH-102"}, 155),
+            ("dept_reader", "DEPT_ONLY", {"0007"}, {"SH-101"}, 150),
+            ("custom_reader", "CUSTOM_DEPT", {"0007"}, {"SH-101"}, 150),
+            ("employee", "SELF_ONLY", {"0012"}, {"SH-102"}, 5),
+            ("union_reader", "CUSTOM_DEPT", {"0007", "0019"}, {"SH-101", "SH-103"}, 150),
+        )
     ],
 )
 def test_ac03_fulfillment_is_calculated_from_each_authorized_data_scope(
@@ -564,6 +569,7 @@ def test_ac03_fulfillment_is_calculated_from_each_authorized_data_scope(
         assert "缺签收凭据" in serialized(result)
 
 
+@pytest.mark.case_account_logins("chair", "manager", "employee")
 def test_ac03_receivables_validate_book_values_and_prune_confidential_model_input(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -606,6 +612,7 @@ def test_ac03_receivables_validate_book_values_and_prune_confidential_model_inpu
     assert MODEL_ADVICE in restricted["narrative"]
 
 
+@pytest.mark.case_account_logins("chair", "employee", "outsider", "domain_denied")
 def test_ac03_rejects_unapproved_query_input_and_sensitive_domain_without_side_effects(
     playbook_case: PlaybookCase,
 ) -> None:

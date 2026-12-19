@@ -198,6 +198,7 @@ def test_acl_validates_web_session_after_waiting_for_space_lock(
 
 @pytest.mark.parametrize("entry", ["web", "draft"])
 @pytest.mark.parametrize("change", ["enable", "confirm_warnings", "disable"])
+@pytest.mark.case_account_logins("ALL")
 def test_publication_rechecks_web_session_before_writing(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, entry: str, change: str,
 ) -> None:

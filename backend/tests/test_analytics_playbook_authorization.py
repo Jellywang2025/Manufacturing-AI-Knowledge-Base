@@ -132,6 +132,7 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
             thread.join(5)
 
 
+@pytest.mark.case_account_logins("chair")
 def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_read_transaction(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -289,6 +290,7 @@ def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks
 
 
 @pytest.mark.parametrize("stage", ["body", "response"])
+@pytest.mark.case_account_logins("chair")
 def test_web_otc_rejects_a_session_that_expires_during_inference(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
 ) -> None:
@@ -325,6 +327,7 @@ def test_web_otc_authenticates_before_validating_the_form(open_client: OpenClien
 
 
 @pytest.mark.parametrize("stage", ["body", "response"])
+@pytest.mark.case_account_logins("chair")
 def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
 ) -> None:
@@ -400,6 +403,7 @@ def test_web_recheck_does_not_lock_another_readers_private_document(
             playbook_service.verify_web_result(db, context, result, state.storage_provider)
 
 
+@pytest.mark.case_account_logins("chair")
 def test_ac01_contract_evidence_compares_private_record_identity(playbook_case: PlaybookCase) -> None:
     case = playbook_case
     state = cast(FastAPI, case.client.app).state

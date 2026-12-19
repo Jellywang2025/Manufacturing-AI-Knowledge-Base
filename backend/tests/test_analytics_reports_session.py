@@ -40,6 +40,7 @@ def change_password(
     )
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_sqlite_old_web_session_stays_revoked_after_password_change(
     playbook_case: PlaybookCase,
 ) -> None:

@@ -199,6 +199,7 @@ def call_message(tool: str, arguments: JsonObject | None = None) -> JsonObject:
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_enterprise_catalogue_and_existing_private_workbench_are_isolated(case: Case) -> None:
     ready_green(case)
     _, enterprise = issue(case, "ALL")
@@ -222,6 +223,7 @@ def test_ac06_enterprise_catalogue_and_existing_private_workbench_are_isolated(c
         asyncio.run(verify(origin))
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_enterprise_token_gets_403_on_governance_list_and_direct_call(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     before = read(case.client, case.admin, CHECKLISTS)
@@ -247,6 +249,7 @@ def test_ac06_enterprise_token_gets_403_on_governance_list_and_direct_call(case:
     )
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_governance_drafts_have_an_admin_web_queue(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     publisher = gap_publisher(case, can_read_gap=False)
@@ -261,6 +264,7 @@ def test_ac06_governance_drafts_have_an_admin_web_queue(case: Case) -> None:
     assert admin_view.json() == []
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_only_fde_web_can_issue_revoke_and_list_workspace_tokens(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     publisher = gap_publisher(case, can_read_gap=False)
@@ -334,6 +338,7 @@ def test_ac06_only_fde_web_can_issue_revoke_and_list_workspace_tokens(case: Case
     assert_no_plaintext(serialized(rows), token.value)
 
 
+@pytest.mark.case_account_logins()
 def test_ac06_fde_token_expires_and_never_accepts_year_long_access(case: Case) -> None:
     long_request = expiry(timedelta(days=365))
     long_response = case.client.post(
@@ -363,7 +368,10 @@ def test_ac06_fde_token_expires_and_never_accepts_year_long_access(case: Case) -
 
 @pytest.mark.parametrize(
     "transport",
-    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins()),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
 )
 def test_ac06_governance_protocol_reads_its_space_without_publication(
     case: Case, transport: str
@@ -396,6 +404,7 @@ def test_ac06_governance_protocol_reads_its_space_without_publication(
     token_audit(case, token, ITEM_LIST)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_cross_surface_call_is_denied_on_live_governance_session(case: Case) -> None:
     enterprise_id, enterprise = issue(case, "ALL")
     before = read(case.client, case.admin, CHECKLISTS)
@@ -899,6 +908,7 @@ def test_ac06_sensitive_mcp_action_requires_one_authorized_web_decision(
     token_audit(case, token, DRAFT_TOOLS[operation])
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_governance_protocol_cannot_bypass_web_for_business_mutations(case: Case) -> None:
     landed = land_warehouse(case)
     before_mapping = read_list(case.client, case.admin, f"{MAPPINGS}/versions")

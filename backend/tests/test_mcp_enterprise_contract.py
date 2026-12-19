@@ -581,6 +581,7 @@ async def assert_tool_denied(session: ClientSession, tool: str, arguments: JsonO
     assert result.isError, f"企业消费面必须拒绝 {tool}"
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_existing_workspace_mapping_web_context_and_token_prerequisites(
     case: Case,
     tmp_path: Path,
@@ -655,6 +656,7 @@ def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None
     assert other["status"] == "red" and not other["published"]
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     register_gap(case)
@@ -692,6 +694,7 @@ def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     assert created["user_id"] == publisher.id
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_readiness_exposes_gap_details_only_to_authorized_publishers(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)
@@ -771,6 +774,7 @@ def test_ac05_yellow_edit_revokes_revision_seen_before_confirmation(case: Case) 
     assert warning_revision(after) != previously_seen
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_yellow_edit_pauses_live_mcp_until_fresh_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)
@@ -847,7 +851,10 @@ def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) 
 
 @pytest.mark.parametrize(
     "transport",
-    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
 )
 @pytest.mark.mcp_warehouse
 def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(

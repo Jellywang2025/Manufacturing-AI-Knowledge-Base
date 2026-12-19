@@ -63,6 +63,7 @@ case = contract.case
 local_model = contract.local_model
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_batch_releases_warehouse_before_publication_can_see_completion(
     case: Case, isolated_env: dict[str, str],
 ) -> None:
@@ -140,6 +141,7 @@ def test_protocol_closes_transport_writer_after_input_eof() -> None:
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_input_eof_drains_the_last_accepted_business_response(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -202,6 +204,7 @@ def test_input_eof_drains_the_last_accepted_business_response(
 
 @pytest.mark.parametrize("change", ["revoke", "unpublish"])
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_queued_business_response_rechecks_authority_at_handoff(
     case: Case, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -286,6 +289,7 @@ def test_queued_business_response_rechecks_authority_at_handoff(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_failed_delivery_audit_withholds_response_and_records_denial(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -388,6 +392,7 @@ def waiting_model(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
     case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
     monkeypatch: pytest.MonkeyPatch,
@@ -430,6 +435,7 @@ def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
     case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
     monkeypatch: pytest.MonkeyPatch,
@@ -487,7 +493,10 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
 
 @pytest.mark.parametrize(
     "transport",
-    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL", "SELF_ONLY")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
 )
 @pytest.mark.mcp_warehouse
 def test_sdk_cancelled_tool_has_one_terminal_audit(
@@ -564,6 +573,7 @@ def test_sdk_cancelled_tool_has_one_terminal_audit(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -621,6 +631,7 @@ def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_closed_connection_marks_undelivered_call_aborted(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -664,6 +675,7 @@ def test_closed_connection_marks_undelivered_call_aborted(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_model_exception_keeps_one_denied_tool_audit(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -693,6 +705,7 @@ def test_model_exception_keeps_one_denied_tool_audit(
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissions(
     case: Case,
 ) -> None:
@@ -727,7 +740,10 @@ def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissi
 
 @pytest.mark.parametrize(
     "transport",
-    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
 )
 def test_open_session_revalidates_publication_and_token(case: Case, transport: str) -> None:
     landed = land_warehouse(case)
@@ -844,7 +860,10 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
 
 @pytest.mark.parametrize(
     "transport",
-    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
 )
 @pytest.mark.mcp_warehouse
 def test_expired_credential_is_rejected_by_existing_sdk_session(
@@ -896,6 +915,7 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
     ["standard", "invalid-workspace", "oversized-body", "revoke-during-body", "reopen-sse"],
 )
 @pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_revoked_sse_request_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")

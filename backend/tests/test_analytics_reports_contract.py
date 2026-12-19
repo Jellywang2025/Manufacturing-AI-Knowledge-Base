@@ -71,6 +71,7 @@ def export_snapshot(case: PlaybookCase, path: str) -> JsonObject:
     return exported.json()["snapshot"]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_ac04_fresh_report_library_has_a_private_list_entry_point(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -130,6 +131,7 @@ def test_ac04_saved_analysis_stays_private_and_the_export_is_an_immutable_snapsh
     assert export_snapshot(case, path) == snapshot
 
 
+@pytest.mark.case_account_logins("chair", "employee", "manager", "outsider", "dept_reader", "custom_reader")
 def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_selected_grant(
     playbook_case: PlaybookCase,
 ) -> None:
