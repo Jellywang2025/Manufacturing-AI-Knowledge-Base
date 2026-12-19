@@ -251,7 +251,10 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     assert uppercase not in model_traffic.prompts[-1]
     assert payable not in model_traffic.prompts[-1]
     assert other in model_traffic.prompts[-1]
-    assert delivery in model_traffic.prompts[-1] or "2027-01-18" in model_traffic.prompts[-1]
+    # 同框运输保费是独立条款。扫描交货日期仍需核准才能进入取材。
+    for unverified in (delivery, "2027-01-18"):
+        assert unverified not in model_traffic.prompts[-1]
+        assert unverified not in serialized(answer)
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(
