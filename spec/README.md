@@ -17,7 +17,7 @@
 - `Spec-01` = **`0.0.1`**（已验收归档）
 - `Spec-02` = **`0.0.2`**（已验收归档）
 - `Spec-03` = **`0.0.3`**（已验收归档）
-- `Spec-04a` = **`0.0.4a`**（实施中 · 后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环）
+- `Spec-04a` = **`0.0.4a`**（已验收归档 · 后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环）
 - `Spec-04b` = **`0.0.4b`**（规划中 · 多源接入、AI 可信升级、多格式导出与一键沙箱引擎）
 - `Spec-05` = **`0.0.5`**（规划中 · 前端 Ant Design 5 一步到位三中心壳层、统一对话基础壳与全站历史全景）
 - `Spec-06a` = **`0.0.6a`**（规划中 · `ontology_core` 独立子包、通用多指标裁决与交付承诺/多主体）
@@ -26,7 +26,7 @@
 
 ### 当前实施中的规格（`implement/`）
 
-1. [Spec-04a（版本 `0.0.4a`）：后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环](implement/04a-backend-hardening-pg-raw-and-worker.md)
+暂无。
 
 ### 规划中的规格（`planned/`）
 
@@ -47,3 +47,5 @@
 2. [Spec-02（版本 `0.0.2`）业务对象与表格映射、统计口径裁决、企业文档权限与扫描识别](archived/02-ontology-mapping-ruling-and-document-acl.md)
 
 3. [Spec-03（版本 `0.0.3`）OTC 经营分析工作台、场景指导书与双面受控 MCP 出口](archived/03-otc-analysis-playbook-and-mcp-server.md)
+
+4. [Spec-04a（版本 `0.0.4a`）：后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环](archived/04a-backend-hardening-pg-raw-and-worker.md)

@@ -2,7 +2,7 @@
 
 - 名称：`backend-hardening-pg-raw-and-worker`
 - 版本：`0.0.4a`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：2026-12-15 老板确认 7 张专题桌 33 项决议与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 老板拍板架构排雷与提速方案——拆小原 `Spec-04` 为 `04a/04b`、采用 **方案 A（PostgreSQL 独立 `ws_raw_<ws_id>` schema 替代跨容器 DuckDB）**、提前清理循环依赖与僵尸表、引入 CI `fast/slow` 分层提速，并于 2026-12-19 批准冻结移入 `spec/implement/` 启动交付。
 
 ## 目标和范围
@@ -46,9 +46,32 @@
 - **强制复用校验（Tech Lock）**：严格执行 [Tech Lock](../../docs/tech-lock.md)——原始落仓迁入 PostgreSQL 16 独立 schema（禁用跨容器 DuckDB 文件锁）；单一 PG `SKIP LOCKED` 队列同时承接长任务与定时调度（禁止引入 `APScheduler` / Redis / Celery）。
 - **务实安全边界**：守住请求入口鉴权 + 查询强制 `PermissionContext` + 高敏提交前新鲜度重检三道铁闸，禁止为毫秒级流式中途撤权魔改 SDK 内部类或跨外部 HTTP 持 DB 锁。
 - **全局 DoD 自检**：用户/部门/角色补齐完整 CRUD/停用/筛选分页/权限回收；全仓循环依赖 = 0；存量 V1 契约测试在 PG raw schema 迁移后 100% 通过。
-- **设计期有界 POC 计划（执行前必跑，暂未启动）**：验证 ① `ws_raw_<ws_id>` 动态 schema 建表、10 万行批量 `COPY` 落仓耗时（≤ 30s）与 `sql_guard` 参数化 PostgreSQL 查询兼容；② 4 容器 `mem_limit` 配置在 16G 宿主机下的稳态运行验证。
+- **设计期有界 POC（已在独立环境通过）**：验证 ① `ws_raw_<ws_id>` 动态 schema 建表、10 万行批量 `COPY` 落仓耗时（≤ 30s）与 `sql_guard` 参数化 PostgreSQL 查询兼容；② 4 容器 `mem_limit` 配置在 16G 宿主机下的稳态运行验证。
 - **已被否决的备选方案及原因**：否决继续在 `app` 与 `worker` 间共享 DuckDB 文件加文件锁（物理不支持跨进程一写多读）；否决引入 `APScheduler` 与双套队列制造重复运维；否决把循环依赖清理拖到 `Spec-06`。
 
 ## 切片与证据
 
-当前状态为 `implement`。按分级提速规范拆分为 **3 张高内聚后端切片工单**（对应 AC-01 ~ AC-03，其中仅 AC-01 高危权限红线保留独立 `ultra` 红灯，AC-02/03 编码自带 TDD + OCR 审查，全部合齐后跑 1 次 `ultra` 跨模块终审），由独立顶层工作树「`0.0.4a 父会话统筹`」交付并以单一集成 PR 合入 `main`，归档时同步勾销 [65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 对应条目。
+[冻结规格](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/blob/dd0d7f0f82f055f6f41a7b5a67e783a278eade41/spec/implement/04a-backend-hardening-pg-raw-and-worker.md) · [里程碑 0.0.4a](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/milestone/4) · [集成 PR #30](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/30) · [线上 CI](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50459063253) · [追踪总账](../../docs/review/02-v2-traceability-ledger.md)
+
+独立终审在 [`8b9d9a0`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8b9d9a0c3e282117cb7ba25bf5d06f4db0032a75) 通过 AC-01 至 AC-03。最终候选为 [`4d290f38cc`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/4d290f38cc836358d8e062336cd42f691db13ab8)，与合入 `main` 的 [`8ef0f3d33369ec066f75afbe5ad26734fab53ff5`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8ef0f3d33369ec066f75afbe5ad26734fab53ff5) 文件树一致。同一终审核对了后续增量，确认 PASS 延续至该候选。Windows 首跑在 726 个通过标记后超时，原命令独占复跑 726 项全部通过，含启动和退出用时 174.88 秒。Ubuntu 推送与 PR 快检分别用时 103.08、105.14 秒。PR 常规 PG 慢检 269 项通过，独占 Chrome、临时 HTTP 联测和正式 Chrome 3 项按环境跳过，沿用本地独立验证记录。SQLite 旅程 47 项、PG 系统并发 16 项全部通过，另用 PG 复跑冻结契约 21/21。Ubuntu 四容器冷构建、在线备份和恢复通过。
+
+设计验证在治理基线 `eaf66a9` 独立进行。PG16 内存盘 10 万行 COPY 含提交为 0.6156 秒，四容器稳态复跑 210 秒。以下业务实测来自独立终审，使用隔离合成数据，模型响应由本地确定性服务提供。
+
+| 切片 | 终审实测 |
+| --- | --- |
+| [#27](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/27) AC-01 | [独立安全契约](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/811171411655826ad99ca653f2d119fbf7e01bad) 在 SQLite、PG16 各从 20 失败、1 通过转为 21/21。10 万行审计三次分页最慢 0.125 秒。旧凭据撤销、提交前复核、Diff 与导出通过。 |
+| [#28](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/28) AC-02 | PG 持久卷与 MinIO 上，Worker 写入 10 万行用时 9.047 秒，写入期间 Web 与企业 MCP 读取分别为 0.125、0.578 秒，另外 99,999 行不可见。V1 迁移重跑、模块依赖和路由边界检查通过。 |
+| [#29](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/29) AC-03 | 真实 Worker 强制中断后 14.344 秒重领。故障件三次后进入死信并保留脱敏诊断。双空间四份离线 OCR 全部就绪。在线备份 10.812 秒，与 114 次写入重叠，独立恢复核对快照中的 88 行及两个十万行批次。 |
+
+首轮终审提交 `8b9d9a0` 的后端 1,058 个唯一节点通过。Windows 快检首轮超时，父树与终审树独占复跑 726 项分别用时 175.87、177.53 秒。常规慢检 268 项通过，1 个条件跳过节点由正式 Chrome 补验正常和零分母两种情况，另有 SQLite 慢检 47 项、PG 系统慢检 16 项。前端常规 87 项通过，7 项条件跳过，另跑实际 HTTP 工作台和 Chrome。订单到回款旅程在 760、960、1440 像素宽度完成 33 个检查点。
+
+## 线上首败与修复
+
+- Ubuntu 单机四路快检两次触及 180 秒上限。CI 改用三台运行器并行，按实际执行的节点编号核对覆盖，仍要求第一片启动至最后一片正常结束的总跨度不超过 180 秒。
+- 企业 MCP 发证时 SQLite 报写锁冲突。两次真实 Web 发证前移到第二个应用启动前，保留全部工具调用与权限断言。原线上持锁方未确定。
+- 旧转存回执用例在 FDE 建立 SSE 会话、写入审计时遇到 SQLite 写锁。双连接实验复现了同类冲突，线上持锁方未确定。用例改由获授权员工等到文档识别就绪，再核对旧回执、复用同一文档和禁止下载。保留原审计和权限断言。
+- PostgreSQL 并发领取在另一副本先行提交时可能返回空结果。现在先释放失效槽位，再按原顺序选其他工作空间，每次调用最多扫描三次。新增活动租约、空槽位和任务行被锁三项真实 PG 回归，后端清单增至 1,061 项，分层为 726、272、47、16。
+- Docker Hub 拒绝拉取原 MinIO 镜像。四容器验收改用同版本官方 [MinIO](https://github.com/minio/minio/releases/tag/RELEASE.2025-09-07T16-13-09Z) 和 [mc](https://github.com/minio/mc/releases/tag/RELEASE.2025-08-13T08-35-41Z) 发行文件，核对固定摘要后本地封装。离线部署可按[镜像准备说明](../../deploy/README-ocr.md)使用自建标签。amd64 已实际运行，arm64 仅完成镜像构建。
+- 线上应用镜像构建曾因 `pg_dump` 依赖 `GLIBC_2.38` 失败。改用与应用同为 Debian Bookworm 的 PostgreSQL 16 客户端，数据库服务仍用 pgvector。两条客户端版本检查及新应用四容器的实际备份恢复均通过。
+
+轻量配置已在 16 GB 宿主上验证。物理 8 GB 主机、ARM64 运行环境和真实企业模型推理未测试。现有前端登出交互及审计页面由 Spec-05 承接。
