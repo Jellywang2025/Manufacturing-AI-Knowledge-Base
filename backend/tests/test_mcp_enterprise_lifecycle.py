@@ -16,7 +16,7 @@ import anyio
 import httpx
 import pytest
 from anyio.streams.memory import MemoryObjectSendStream
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx_sse import aconnect_sse
 from mcp import ClientSession, types
@@ -71,6 +71,7 @@ def test_batch_releases_warehouse_before_publication_can_see_completion(
     old_revision = contract.warning_revision(readiness(case))
     applied = contract.publication_audit_ids(case)
     app = case.client.app
+    assert isinstance(app, FastAPI)
     factory = app.state.session_factory
     release_observations: list[bool] = []
     marker = "AC05-发布前刚落仓的出库单"
@@ -719,6 +720,7 @@ def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissi
     with serve_http() as origin:
         asyncio.run(query_orders(origin))
 
+    assert isinstance(case.client.app, FastAPI)
     with case.client.app.state.session_factory() as db:
         db.add_all(
             AuditLog(workspace_id=case.workspace, action="review.sample") for _ in range(199)

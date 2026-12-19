@@ -18,6 +18,7 @@ from time import monotonic, sleep
 
 import anyio
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
@@ -442,7 +443,7 @@ def warning_revision(state: JsonObject) -> str:
     return revision
 
 
-def publish(case: Case, *, confirm: bool = False) -> httpx.Response:
+def publish(case: Case, *, confirm: bool = False) -> httpx2.Response:
     payload: JsonObject = {"published": True}
     if confirm:
         payload.update(confirm_warnings=True, warning_revision=warning_revision(readiness(case)))

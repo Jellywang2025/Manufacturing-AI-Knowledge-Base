@@ -785,6 +785,7 @@ legacy-migration = [
 [package.dev-dependencies]
 dev = [
     { name = "duckdb" },
+    { name = "httpx2" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-xdist" },
@@ -829,6 +830,7 @@ provides-extras = ["legacy-migration"]
 [package.metadata.requires-dev]
 dev = [
     { name = "duckdb", specifier = ">=1.2,<2" },
+    { name = "httpx2", specifier = ">=2,<3" },
     { name = "pyright", specifier = ">=1.1,<2" },
     { name = "pytest", specifier = ">=8.3,<10" },
     { name = "pytest-xdist", specifier = ">=3.6,<4" },

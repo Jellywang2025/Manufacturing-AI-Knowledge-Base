@@ -11,7 +11,6 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from app.infra.raw_warehouse import RawFilter
 from tests.raw_warehouse_support import raw_at, rows_at
@@ -27,6 +26,7 @@ from tests.test_system_contract import (
     JsonObject,
     ObjectId,
     OpenClient,
+    PublicResponse,
     admin_token,
     assert_status,
     create_department,
@@ -89,7 +89,7 @@ def read_list(client: TestClient, auth: Auth, url: str) -> list[JsonObject]:
     return value
 
 
-def checked(response: Response, *expected: int) -> None:
+def checked(response: PublicResponse, *expected: int) -> None:
     assert response.status_code in expected, (
         f"{response.request.method} {response.request.url.path} HTTP {response.status_code}，"
         f"预期 {expected}；{response.text[:200]}"

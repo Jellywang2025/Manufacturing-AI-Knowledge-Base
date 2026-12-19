@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import cast
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 from test_mcp_fde_contract import (
@@ -332,6 +333,7 @@ def test_review_stages_business_and_audit_before_a_single_commit(
         assert commits == 1
         assert read(scenario_case.client, scenario_case.admin, path)["status"] == "CONFIRMED"
         scenario.check_effect()
+        assert isinstance(scenario_case.client.app, FastAPI)
         with scenario_case.client.app.state.session_factory() as db:
             decisions = db.scalars(
                 select(AuditLog).where(

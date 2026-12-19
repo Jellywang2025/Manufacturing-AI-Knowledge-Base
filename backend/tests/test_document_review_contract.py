@@ -11,6 +11,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import httpx
+import httpx2
 import pypdfium2 as pdfium
 import pytest
 import test_knowledge_library_contract as knowledge_library
@@ -380,7 +381,7 @@ def assert_source(sources: list[JsonObject], page_no: int, expected: JsonObject)
 
 def decide(
     case: ReviewCase, items: list[JsonObject], *, actor: Member | None = None
-) -> httpx.Response:
+) -> httpx2.Response:
     return case.client.post(
         case.url("review-decisions"), headers=(actor or case.reviewer).auth, json={"items": items}
     )

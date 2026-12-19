@@ -40,6 +40,7 @@ legacy-migration = ["duckdb>=1.2,<2"]
 [dependency-groups]
 dev = [
     "duckdb>=1.2,<2",
+    "httpx2>=2,<3",
     "pyright>=1.1,<2",
     "pytest>=8.3,<10",
     "pytest-xdist>=3.6,<4",

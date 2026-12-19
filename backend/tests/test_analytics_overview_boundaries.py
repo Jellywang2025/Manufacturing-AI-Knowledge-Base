@@ -9,7 +9,7 @@ from inspect import signature
 from threading import Event, Lock
 
 import pytest
-from httpx import Response
+from httpx2 import Response
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session

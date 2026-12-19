@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx2 import Response
 
 from app.infra.minio_client import LocalFsStorageProvider
 from tests.raw_warehouse_support import raw_at, rows_at
@@ -996,3 +996,8 @@ def test_ac01_datasource_lifecycle_and_batch_rerun(
     assert client.get(endpoint, headers=auth).status_code == 404
     assert sync(client, auth, source_id).status_code == 404
     assert client.get(f"{BATCHES}/{original_id}", headers=auth).status_code == 200
+    audit = client.get(AUDIT_LOGS, headers=auth)
+    assert_status(audit, 200)
+    labels = {event["action"]: event["action_label"] for event in audit.json()}
+    assert labels["ingestion.datasource.update"] == "修改数据源"
+    assert labels["ingestion.datasource.delete"] == "删除数据源"

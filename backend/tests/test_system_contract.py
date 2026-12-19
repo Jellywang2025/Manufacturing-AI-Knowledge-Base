@@ -15,11 +15,14 @@ import pytest
 import yaml
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx import Response as HttpResponse
+from httpx2 import Response
 
 from tests.raw_warehouse_support import raw_at, rows_at
 
 type OpenClient = Callable[[], AbstractContextManager[TestClient]]
+# TestClient 使用 httpx2，真实 HTTP 联验继续使用 httpx。
+type PublicResponse = Response | HttpResponse
 type ObjectId = int | str
 type JsonObject = dict[str, Any]
 
@@ -58,7 +61,7 @@ PLACEHOLDER = re.compile(
 )
 
 
-def assert_status(response: Response, *expected: int) -> None:
+def assert_status(response: PublicResponse, *expected: int) -> None:
     request = response.request
     assert response.status_code in expected, (
         f"{request.method} {request.url.path} 返回 {response.status_code}，预期 {expected}"

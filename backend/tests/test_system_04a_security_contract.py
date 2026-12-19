@@ -26,6 +26,7 @@ from tests.test_system_contract import (
     ROLES,
     USERS,
     JsonObject,
+    PublicResponse,
     admin_token,
     assert_no_plaintext,
     assert_status,
@@ -54,7 +55,7 @@ ALLOWED_ORIGIN = "https://workbench.example.invalid"
 ABSENT_ORIGIN = "https://other.example.invalid"
 
 
-def sign_in(client: TestClient, username: str, password: str, peer: str = PEER_A) -> httpx.Response:
+def sign_in(client: TestClient, username: str, password: str, peer: str = PEER_A) -> PublicResponse:
     return client.post(
         LOGIN, json={"username": username, "password": password}, headers={"X-Test-Peer": peer}
     )
@@ -311,7 +312,7 @@ def test_ac01_admin_reset_invalidates_previous_password_and_session(
     assert_status(new_login, 200)
 
 
-def expect_security_headers(response: httpx.Response) -> None:
+def expect_security_headers(response: PublicResponse) -> None:
     problems = []
     if not response.headers.get("content-security-policy", "").strip():
         problems.append("Content-Security-Policy")
@@ -376,7 +377,7 @@ def wait_for_lockout(
     wrong_password: str,
     *,
     peer_range: int = 0,
-) -> httpx.Response:
+) -> PublicResponse:
     # 合成错误输入的有界验收预算。以首次出现 429 为信号，不固定命中次数。
     for index in range(32):
         username = f"red27_unknown_{index}" if dimension == "ip" else account_name
