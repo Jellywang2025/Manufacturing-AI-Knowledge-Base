@@ -137,31 +137,33 @@ ORACLE_MISSING_NUMBER = (
 )
 ORACLE_NUMBER_WORKFLOW = (
     rf"(?:{ORACLE_ASSIGNMENT}|申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|"
-    r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗]|批[复復覆准]|答[复復覆]|[审審]定)"
+    r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗]|批[复復覆准]|答[复復覆]|[审審]定|同步)"
 )
 ORACLE_NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
 ORACLE_NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 ORACLE_NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
 ORACLE_NUMBER_WAITING = (
-    r"(?:排[队隊](?!中心)|候[审審核批]|[暂暫][停缓緩]|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
+    r"(?:排[队隊](?!中心)|候[审審核批]|[暂暫][停缓緩挂掛]|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
 )
 ORACLE_NUMBER_ASPECT = (
     rf"(?:目前|[当當]前|[现現]在|[届屆][时時]|已(?:[经經])?|尚|仍|[暂暫]|[还還]|"
     rf"{ORACLE_NUMBER_ACTIVE}|{ORACLE_NUMBER_UNFINISHED})"
 )
-ORACLE_NUMBER_LINK = r"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?"
+ORACLE_NUMBER_LINK = r"(?:[在由从從经經]|[处處][于於]|[进進]入|[转轉][入为為])?"
+ORACLE_SYSTEM_NAME = r"[A-Za-z][A-Za-z0-9]{0,19}(?:[./_-][A-Za-z0-9]{1,16}){0,3}"
 ORACLE_ACTION = re.compile(rf"(?P<waiting>{ORACLE_NUMBER_WAITING})|{ORACLE_NUMBER_WORKFLOW}")
 ORACLE_ACTION_PREFIX = re.compile(
     rf"{ORACLE_NUMBER_ASPECT}{ORACLE_NUMBER_LINK}"
-    rf"(?:(?:[^\W_]{{1,24}}[中内內上里裏]|[A-Za-z][A-Za-z0-9]{{0,19}}){ORACLE_NUMBER_LINK})?$"
+    rf"(?:(?:[^\W_]{{1,24}}[中内內上里裏]|{ORACLE_SYSTEM_NAME}){ORACLE_NUMBER_LINK})?$"
 )
-ORACLE_PHASE = r"(?:中|[阶階]段|[状狀][态態])(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
+ORACLE_PHASE_WORD = r"(?:中(?!心)|[阶階]段|[状狀][态態])"
+ORACLE_PHASE = rf"{ORACLE_PHASE_WORD}(?=$|[./_-]|(?:[之以]?[后後前]|[仍尚又待已]))"
 ORACLE_ACTION_PHASE = re.compile(ORACLE_PHASE)
 ORACLE_ASPECT_CONTEXT = re.compile(rf"{ORACLE_NUMBER_ASPECT}[\w./-]{{0,40}}$")
 ORACLE_WAITING_CONTINUATION = re.compile(
     r"(?:随[后後]|隨後|然[后後]|[之以]?[后後]|[并並]且?|[继繼][续續]|再|[转轉][入为為]|[进進]入|[开開]始){0,3}"
     rf"(?:{ORACLE_PHASE}|{ORACLE_NUMBER_WAITING}|{ORACLE_NUMBER_WORKFLOW}|"
-    rf"{ORACLE_NUMBER_UNFINISHED}[^\W_]{{0,12}}?{ORACLE_NUMBER_WORKFLOW})"
+    rf"(?:{ORACLE_PHASE_WORD}|{ORACLE_NUMBER_UNFINISHED})[^\W_]{{0,24}}?{ORACLE_NUMBER_WORKFLOW})"
 )
 ORACLE_NUMBER_IN_PROGRESS = (
     rf"{ORACLE_NUMBER_ASPECT}{{0,3}}{ORACLE_NUMBER_LINK}{ORACLE_NUMBER_WAITING}\w*|"

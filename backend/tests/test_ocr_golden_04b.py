@@ -238,6 +238,13 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：配送系统暂缓后开始核发。",
         "合同编号：WMS排队待财务下发。",
         "合同编号：OA正在工单中心排队中。",
+        "合同编号：Q-ERP正在SAP-B1派号。",
+        "合同编号：Q-ERP正在SAP-B1派号后下发。",
+        "合同编号：采购平台排队中由财务复核。",
+        "合同编号：对接系统正在由OA-2027.06复核。",
+        "合同编号：仓储平台暂挂状态由管理员编制。",
+        "合同编号：WMS排队中随后由法务确认。",
+        "合同编号：ERP正在OA-B2/3同步生成。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -263,6 +270,8 @@ def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     ("合同号码", "HX-挂起-A-07"),
     ("合同号码", "HX-华兴排队中心-A-07"),
     ("合同号码", "排队中心HX-07"),
+    ("合同号码", "HX-华兴排队中文组-A-07"),
+    ("合同号码", "Q-ERP-SAP-B1"),
     ("合同号码", "华兴甲"),
     ("合同号码", "ＡＢＣ_Ｃ"),
 ])
@@ -878,6 +887,15 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("配送系统暂缓后开始核发", None),
     ("WMS排队待财务下发", None),
     ("OA正在工单中心排队中", None),
+    ("Q-ERP正在SAP-B1派号", None),
+    ("Q-ERP正在SAP-B1派号后下发", None),
+    ("采购平台排队中由财务复核", None),
+    ("对接系统正在由OA-2027.06复核", None),
+    ("仓储平台暂挂状态由管理员编制", None),
+    ("WMS排队中随后由法务确认", None),
+    ("ERP正在OA-B2/3同步生成", None),
+    ("HX-华兴排队中文组-A-07", "HX-华兴排队中文组-A-07"),
+    ("Q-ERP-SAP-B1", "Q-ERP-SAP-B1"),
     ("HX-华兴排队中心-A-07", "HX-华兴排队中心-A-07"),
     ("排队中心HX-07", "排队中心HX-07"),
     ("ERP排队甲", "ERP排队甲"),
@@ -932,6 +950,11 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
     "采购平台挂起后等待同步",
     "系統仍在SAP-B1分配中",
     "R2已排隊然後等候派號",
+    "Q-ERP正在SAP-B1派号",
+    "Q-ERP正在SAP-B1派号后下发",
+    "采购平台排队中由财务复核",
+    "对接系统正在由OA-2027.06复核",
+    "仓储平台暂挂状态由管理员编制",
 ])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(
