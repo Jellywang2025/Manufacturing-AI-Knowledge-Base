@@ -9,10 +9,11 @@ from sqlalchemy.orm import Session
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext, background_web_context, require_fresh_web_authority
 from app.infra.worker_queue import Claim, Queue, Task, enqueue, finish, ticks, utc_now
-from app.modules.ingestion.connectors_db import connection_url, fetch_rows, readonly_query
-from app.modules.ingestion.loader_raw import land_scheduled_batch, target_table
-from app.modules.ingestion.models import Datasource, DatasourceSchedule, IngestionBatch
-from app.modules.ingestion.schemas import DatasourceView, ScheduleInput, ScheduleView, SyncInput
+from app.modules.ingestion import connectors_bitable as bitable
+from app.modules.ingestion import datasources as sources
+from app.modules.ingestion.loader_raw import land_scheduled_batch
+from app.modules.ingestion.models import DatasourceSchedule
+from app.modules.ingestion.schemas import ScheduleInput, ScheduleView, SyncInput
 from app.modules.system.service import audit, lock_organization
 
 CONFIGURE = "ingestion:datasource:create"
@@ -22,18 +23,6 @@ SYNC = "ingestion:datasource:sync"
 def require_schedule_permissions(context: PermissionContext) -> None:
     if context.credential_type != "web" or not all(context.allows(p) for p in (CONFIGURE, SYNC)):
         raise HTTPException(403, "配置同步计划须同时具备数据源配置与同步权限")
-
-
-def source_for(
-    db: Session, workspace: int, datasource_id: int, *, lock: bool = False,
-) -> Datasource:
-    query = select(Datasource).where(
-        Datasource.id == datasource_id, Datasource.workspace_id == workspace,
-    ).execution_options(populate_existing=True)
-    datasource = db.scalar(query.with_for_update(key_share=True) if lock else query)
-    if datasource is None:
-        raise HTTPException(404, "只读数据源不存在")
-    return datasource
 
 
 def view(
@@ -56,7 +45,7 @@ def get(
 ) -> ScheduleView:
     require_schedule_permissions(context)
     workspace = context.selected_workspace()
-    source_for(db, workspace, datasource_id)
+    sources.source_for(db, workspace, datasource_id)
     plan = db.scalar(select(DatasourceSchedule).where(
         DatasourceSchedule.workspace_id == workspace, DatasourceSchedule.datasource_id == datasource_id,
     ))
@@ -76,15 +65,9 @@ def configure(
     require_schedule_permissions(background_web_context(
         db, workspace, actor.id, auth_version=context.web_auth_version,
     ))
-    source = source_for(db, workspace, datasource_id, lock=True)
-    source_type = DatasourceView.model_validate(source).db_type
+    source = sources.source_for(db, workspace, datasource_id, lock=True)
     try:
-        readonly_query(payload.sync.query)
-        target_table(payload.sync.target_table)
-        connection_url(
-            source_type, cipher.decrypt(source.connection_encrypted),
-            cipher.decrypt(source.password_encrypted) if source.password_encrypted else "",
-        )
+        sources.validate_sync(sources.snapshot(source, cipher), payload.sync)
     except ValueError:
         raise HTTPException(422, "请检查只读查询、落仓目标和源库配置") from None
     plan = db.get(DatasourceSchedule, source.id, with_for_update=True)
@@ -101,7 +84,7 @@ def configure(
             plan.actor_id == actor.id,
             plan.enabled == payload.enabled,
             plan.interval_seconds == payload.interval_seconds,
-            cipher.decrypt(plan.sync_encrypted) == payload.sync.model_dump_json(),
+            SyncInput.model_validate_json(cipher.decrypt(plan.sync_encrypted)) == payload.sync,
         )):
             return view(db, cipher, plan)
     plan.actor_id = actor.id
@@ -171,35 +154,30 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
 
     with queue.factory() as db:
         plan, context = current(db)
-        source = source_for(db, workspace, datasource_id)
+        source = sources.snapshot(sources.source_for(db, workspace, datasource_id), cipher)
         config = SyncInput.model_validate_json(cipher.decrypt(plan.sync_encrypted))
+        start = sources.cursor_for(source, config)
     try:
-        grid = fetch_rows(
-            app.state.settings, workspace, DatasourceView.model_validate(source).db_type,
-            cipher.decrypt(source.connection_encrypted),
-            cipher.decrypt(source.password_encrypted) if source.password_encrypted else "",
-            config.query, allow_local_fixture=context.is_fde_admin,
+        grid, advance = sources.read_source(
+            app.state.settings, source, config, start, local_fixture=context.is_fde_admin,
         )
     except ValueError:
         queue.fail(claim, "只读源查询失败，请检查数据源和查询配置", retryable=True)
         return
     with queue.factory.begin() as db:
-        batch = IngestionBatch(
-            workspace_id=workspace, datasource_id=source.id, source_system=source.source_system,
-            target_table=target_table(config.target_table), status="processing",
-        )
+        batch = sources.make_batch(source, config, start, cipher)
 
         def authorize_write() -> None:
             current(db, lock=True)
-            checked = source_for(db, workspace, datasource_id, lock=True)
-            if (source.connection_encrypted, source.password_encrypted, source.db_type) != (
-                checked.connection_encrypted, checked.password_encrypted, checked.db_type,
-            ):
-                raise HTTPException(409, "源库配置已更新")
+            sources.check_source_write(db, source, config, start, advance)
             task = queue.owned(db, claim)
             if task is None:
                 raise HTTPException(409, "同步任务租约已失效")
             task.result = {"batch_id": batch.id}
             finish(task, "SUCCEEDED")
 
-        land_scheduled_batch(db, context, batch, grid, config.doc_no_column, authorize_write)
+        land_scheduled_batch(
+            db, context, batch, grid, config.doc_no_column or (
+                "feishu_record_id" if source.options else None
+            ), authorize_write, writer=bitable.land if source.options else None,
+        )

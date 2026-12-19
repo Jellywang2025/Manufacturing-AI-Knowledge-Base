@@ -412,3 +412,38 @@ def test_ac07_enterprise_role_without_permissions_cannot_read_or_change_a_gap(
     assert_status(client.post(f"{url}/supplements", headers=employee, files={"file": upload}), 403)
     assert read_gap(client, auth, gap["id"]) == gap
     assert raw_objects(isolated_env, workspace) == previous_objects
+
+
+def test_ac01_bound_custom_gap_rechecks_same_order_and_respects_original(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+) -> None:
+    from tests.test_ingestion_raw_contract import UPLOADS
+
+    client, _, auth = workspace_client
+    upload = client.post(
+        UPLOADS, headers=auth,
+        data={"source_system": "合成 ERP", "target_table": "raw_sales_orders",
+              "doc_no_column": "sales_order_no"},
+        files={"file": ("orders.csv", (
+            b"sales_order_no,order_amount,promised_date\nA,12.30,\nB,8.00,2026-05-23\n"
+        ), CSV_MIME)},
+    )
+    assert upload.status_code == 201
+    response = client.post(GAPS, headers=auth, json=gap_payload("custom") | {
+        "target_table": "raw_sales_orders", "target_field": "promised_date",
+    })
+    assert response.status_code == 201
+    gap_id = response.json()["id"]
+    before = run_quality_check(client, auth)
+    assert quality_issues(before, "completeness", "raw_sales_orders", "A", "promised_date")
+    supplied = client.post(
+        f"{GAPS}/{gap_id}/supplements", headers=auth,
+        files={"file": ("valid.csv", b"document_no,supplement_value\nA,2026-05-29\nB,invalid\n",
+                        CSV_MIME)},
+    )
+    assert supplied.status_code == 201
+    after = client.get(f"{INGESTION}/quality/checks/latest", headers=auth)
+    assert after.status_code == 200
+    assert after.json()["id"] > before["id"]
+    assert not quality_issues(after.json(), "completeness", "raw_sales_orders", "A", "promised_date")
+    assert not quality_issues(after.json(), "accuracy", "raw_sales_orders", "B", "promised_date")

@@ -31,6 +31,7 @@ class Settings(DatabaseSettings):
     bootstrap_fde_admin_username: str = ""
     bootstrap_fde_admin_password: SecretStr = SecretStr("")
     duckdb_data_dir: Path = Path("data/duckdb")
+    ingestion_source_dir: Path = Path("data/sources")
     storage_backend: Literal["local", "minio"] = "local"
     storage_local_root: Path = Path("data/objects")
     minio_endpoint: str = "minio:9000"

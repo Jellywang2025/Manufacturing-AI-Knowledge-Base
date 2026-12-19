@@ -18,6 +18,7 @@ from psycopg import sql
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import CTE
 
 TRACE = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 
@@ -453,16 +454,19 @@ class RawWorkspace:
         values: Sequence[str | int],
         *,
         text: bool,
+        unique: bool = False,
     ) -> ColumnElement[bool]:
         if not values:
             return sa.false()
         if self.postgres:
             array = ARRAY(sa.Text()) if text else ARRAY(sa.BigInteger())
-            parameter_value = sa.bindparam(parameter, list(values))
+            parameter_value = sa.bindparam(parameter, list(values), unique=unique)
             return column == sa.any_(
                 sa.cast(parameter_value, cast(sa.types.TypeEngine[Any], array))
             )
-        elements = sa.func.json_each(sa.bindparam(parameter, dumps(values))).table_valued("value")
+        elements = sa.func.json_each(
+            sa.bindparam(parameter, dumps(values), unique=unique),
+        ).table_valued("value")
         return column.in_(sa.select(elements.c.value))
 
     def _batch_layouts(self, table: str, batch_ids: Sequence[int]) -> list[RawLayout]:
@@ -515,6 +519,35 @@ class RawWorkspace:
                 if self.connection.scalar(statement):
                     return True
         return False
+
+    def quality_projection(
+        self, table: str, columns: Sequence[str], batch_ids: Sequence[int],
+    ) -> CTE:
+        """建只读 SQL 投影，逻辑列在旧物理布局不存在时以 NULL 补齐。"""
+        fields = ("ingest_batch_id", "raw_doc_no", *columns)
+        branches = []
+        for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
+            relation = self._relation(layout)
+            actual = {name.casefold(): relation.c[_physical_column(name)] for name in layout.columns}
+            branches.append(
+                sa.select(
+                    *(self._field(relation, actual, field).label(self.quality_field(field))
+                      for field in fields),
+                    relation.c[ROW_NUMBER.value],
+                ).where(self._members(relation.c.ingest_batch_id, "quality_batches", batch_ids,
+                                      text=False, unique=True)),
+            )
+        if branches:
+            return (branches[0] if len(branches) == 1 else sa.union_all(*branches)).cte()
+        return sa.select(
+            sa.cast(sa.null(), sa.BigInteger).label("ingest_batch_id"),
+            *(sa.cast(sa.null(), sa.Text).label(self.quality_field(field)) for field in fields[1:]),
+            sa.cast(sa.null(), sa.BigInteger).label(ROW_NUMBER.value),
+        ).where(sa.false()).cte()
+
+    @staticmethod
+    def quality_field(name: str) -> str:
+        return _physical_column(name)
 
     def rows(
         self,

@@ -93,6 +93,8 @@ class GapInput(BaseModel):
     affected_scope: Detail
     degradation_strategy: Detail
     owner_name: Owner
+    target_table: str | None = Field(default=None, max_length=128)
+    target_field: str | None = Field(default=None, max_length=128)
 
 
 class GapPatch(BaseModel):
@@ -103,6 +105,8 @@ class GapPatch(BaseModel):
     degradation_strategy: Detail | None = None
     owner_name: Owner | None = None
     status: GapStatus | None = None
+    target_table: str | None = Field(default=None, max_length=128)
+    target_field: str | None = Field(default=None, max_length=128)
 
 
 class GapView(GapInput):
@@ -111,3 +115,14 @@ class GapView(GapInput):
     status: GapStatus
     supplement_row_count: int
     supplement_table: str | None
+
+
+class GapAtCheck(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    gap_type: GapType
+    title: str
+    owner_name: str
+    target_table: str | None
+    target_field: str | None

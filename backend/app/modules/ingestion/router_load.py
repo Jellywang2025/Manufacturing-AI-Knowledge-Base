@@ -1,44 +1,50 @@
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from app.core.config import Settings
-from app.core.crypto import CredentialCipher, mask_secret
+from app.core.crypto import CredentialCipher
 from app.core.policy import (
     PermissionContext,
     WebContext,
     bearer,
     get_permission_context,
-    require_current_web_session,
+    require_fresh_web_authority,
     require_web_permission,
 )
 from app.infra.db import Database
 from app.modules.ingestion import cde_catalog, schedule
-from app.modules.ingestion.connectors_db import connection_url, fetch_rows
+from app.modules.ingestion import connectors_bitable as bitable
+from app.modules.ingestion import datasources as sources
 from app.modules.ingestion.loader_raw import (
     MAX_UPLOAD_BYTES,
     Archive,
     RawGrid,
     land_batch,
+    land_scheduled_batch,
     parse_upload,
+    preview_upload,
     target_table,
 )
-from app.modules.ingestion.models import Datasource, IngestionBatch
+from app.modules.ingestion.models import Datasource, DatasourceSchedule, IngestionBatch
 from app.modules.ingestion.schemas import (
     BatchView,
     CdeItem,
     DatasourceInput,
     DatasourceView,
+    DbType,
     Role,
     ScheduleInput,
     ScheduleView,
     SyncInput,
+    UploadPreview,
+    UploadSheet,
 )
-from app.modules.system.models import User
-from app.modules.system.service import audit
+from app.modules.system.models import utc_now
+from app.modules.system.service import audit, lock_organization
 
 PERMISSIONS = {
     "ingestion:read": "查看最小取数清单、数据源与落仓批次",
@@ -153,6 +159,21 @@ def upload_file(
     )
 
 
+@router.post("/uploads/preview")
+def sniff_upload(file: UploadFile, context: Upload) -> UploadPreview:
+    context.selected_workspace()
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "上传文件不得超过 25 MB，请拆分后再上传")
+    try:
+        sheets = preview_upload(file.filename or "", content)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return UploadPreview(sheets=[
+        UploadSheet(sheet_name=name, columns=columns) for name, columns in sheets
+    ])
+
+
 @router.get("/batches")
 def list_batches(db: Database, context: Read) -> list[BatchView]:
     rows = db.scalars(
@@ -178,45 +199,37 @@ def batch_details(batch_id: int, db: Database, context: Read) -> BatchView:
     return BatchView.model_validate(batch)
 
 
-@router.post("/datasources", status_code=201)
-def add_datasource(
-    payload: DatasourceInput, request: Request, db: Database, context: Configure,
-    credentials: Bearer,
-) -> DatasourceView:
-    workspace_id = context.selected_workspace()
-    cipher: CredentialCipher = request.app.state.credential_cipher
+def _source_admin(context: PermissionContext, db: Database) -> None:
+    lock_organization(db, context.selected_workspace())
+    require_fresh_web_authority(db, context, "ingestion:datasource:create")
+
+
+@router.post("/datasources/test")
+def test_source_connection(
+    payload: DatasourceInput, request: Request, context: Configure,
+) -> dict[str, bool]:
     try:
-        uri, password = connection_url(
-            payload.db_type,
-            payload.connection_uri.get_secret_value(),
-            payload.password.get_secret_value() if payload.password else "",
+        sources.verify_candidate(
+            request.app.state.settings, context.selected_workspace(), payload,
+            local_fixture=context.is_fde_admin,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
-    if password and (
-        any(char in password for char in "\r\n")
-        or any(password in label for label in (payload.name, payload.source_system))
-    ):
-        raise HTTPException(422, "请在只读密码输入框中单独填写有效凭据")
-    actor = (
-        db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
-        if context.user_id is not None else None
-    )
-    require_current_web_session(context, actor)
-    current = require_web_permission("ingestion:datasource:create")(
-        get_permission_context(request, db, credentials)
-    )
-    if current.selected_workspace() != workspace_id:
-        raise HTTPException(403, "无权配置当前工作空间的数据源")
-    datasource = Datasource(
-        workspace_id=workspace_id,
-        name=payload.name,
-        source_system=payload.source_system,
-        db_type=payload.db_type,
-        connection_encrypted=cipher.encrypt(uri.render_as_string(hide_password=False)),
-        password_encrypted=cipher.encrypt(password) if password else None,
-        password_masked=mask_secret(password),
-    )
+    return {"reachable": True}
+
+
+@router.post("/datasources", status_code=201)
+def add_datasource(
+    payload: DatasourceInput, request: Request, db: Database, context: Configure,
+) -> DatasourceView:
+    workspace_id = context.selected_workspace()
+    cipher: CredentialCipher = request.app.state.credential_cipher
+    _source_admin(context, db)
+    datasource = Datasource(workspace_id=workspace_id)
+    try:
+        sources.configure_source(datasource, payload, cipher)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     db.add(datasource)
     db.flush()
     audit(
@@ -227,63 +240,165 @@ def add_datasource(
     return DatasourceView.model_validate(datasource)
 
 
-@router.get("/datasources")
-def list_datasources(db: Database, context: WebContext) -> list[DatasourceView]:
+def _can_read_source(context: PermissionContext) -> None:
     if not (context.allows("ingestion:read") or context.allows("ingestion:datasource:sync")):
         raise HTTPException(403, "当前账号缺少操作权限")
-    rows = db.scalars(
-        select(Datasource)
-        .where(
-            Datasource.workspace_id == context.selected_workspace(),
-        )
-        .order_by(Datasource.id)
+
+
+@router.get("/datasources")
+def list_datasources(
+    db: Database, context: WebContext, response: Response,
+    q: Annotated[str | None, Query(max_length=120)] = None, db_type: DbType | None = None,
+    limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[DatasourceView]:
+    _can_read_source(context)
+    query = select(Datasource).where(
+        Datasource.workspace_id == context.selected_workspace(), Datasource.deleted_at.is_(None),
     )
+    if q:
+        query = query.where(or_(Datasource.name.icontains(q, autoescape=True),
+                                Datasource.source_system.icontains(q, autoescape=True)))
+    if db_type:
+        query = query.where(Datasource.db_type == db_type)
+    response.headers["X-Total-Count"] = str(db.scalar(
+        select(func.count()).select_from(query.subquery()),
+    ))
+    rows = db.scalars(query.order_by(Datasource.id).limit(limit).offset(offset))
     return [DatasourceView.model_validate(row) for row in rows]
+
+
+@router.get("/datasources/{datasource_id}")
+def read_datasource(datasource_id: int, db: Database, context: WebContext) -> DatasourceView:
+    _can_read_source(context)
+    return DatasourceView.model_validate(
+        sources.source_for(db, context.selected_workspace(), datasource_id),
+    )
+
+
+@router.put("/datasources/{datasource_id}")
+def edit_datasource(
+    datasource_id: int, payload: DatasourceInput, request: Request, db: Database,
+    context: Configure,
+) -> DatasourceView:
+    workspace = context.selected_workspace()
+    _source_admin(context, db)
+    source = sources.source_for(db, workspace, datasource_id, lock=True)
+    before = {"source_type": source.db_type}
+    try:
+        sources.configure_source(source, payload, request.app.state.credential_cipher)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    plan = db.get(DatasourceSchedule, source.id, with_for_update=True)
+    if plan is not None:
+        config = request.app.state.credential_cipher.decrypt(plan.sync_encrypted)
+        try:
+            sources.validate_sync(
+                sources.snapshot(source, request.app.state.credential_cipher),
+                SyncInput.model_validate_json(config),
+            )
+        except ValueError:
+            plan.enabled = False
+            plan.next_run_at = None
+        plan.version += 1
+    audit(db, context.user_id, workspace, "ingestion.datasource.update", source.id,
+          before=before, after={"source_type": source.db_type})
+    db.commit()
+    return DatasourceView.model_validate(source)
+
+
+@router.delete("/datasources/{datasource_id}", status_code=204)
+def delete_datasource(datasource_id: int, db: Database, context: Configure) -> Response:
+    workspace = context.selected_workspace()
+    _source_admin(context, db)
+    source = sources.source_for(db, workspace, datasource_id, lock=True)
+    source.deleted_at = utc_now()
+    source.version += 1
+    plan = db.get(DatasourceSchedule, source.id, with_for_update=True)
+    if plan is not None:
+        plan.enabled = False
+        plan.next_run_at = None
+        plan.version += 1
+    audit(db, context.user_id, workspace, "ingestion.datasource.delete", source.id,
+          before={"enabled": True}, after={"enabled": False})
+    db.commit()
+    return Response(status_code=204)
+
+
+def _sync_source(
+    request: Request, db: Database, context: PermissionContext, datasource_id: int,
+    payload: SyncInput | None, credentials: HTTPAuthorizationCredentials | None,
+    *, previous: IngestionBatch | None = None,
+) -> BatchView:
+    workspace = context.selected_workspace()
+    cipher: CredentialCipher = request.app.state.credential_cipher
+    settings: Settings = request.app.state.settings
+    source = sources.snapshot(sources.source_for(db, workspace, datasource_id), cipher)
+    previous_id = previous.id if previous else None
+    if previous is not None:
+        if previous.sync_encrypted is None:
+            raise HTTPException(409, "该批次未保存可重跑的同步配置")
+        instructions = sources.SyncInstructions.model_validate_json(
+            cipher.decrypt(previous.sync_encrypted),
+        )
+        if instructions.version != source.version:
+            raise HTTPException(409, "数据源配置已更新，请从当前配置发起同步")
+        payload = instructions.sync
+        start = instructions.start(source)
+    else:
+        assert payload is not None
+        start = sources.cursor_for(source, payload)
+    # 读取外部系统前先结束查询事务，写入时重新验证权限、源配置及游标。
+    db.rollback()
+    try:
+        grid, advance = sources.read_source(
+            settings, source, payload, start, local_fixture=context.is_fde_admin,
+        )
+        batch = sources.make_batch(source, payload, start, cipher, retry_of=previous_id)
+
+        def authorize_write() -> None:
+            current = require_web_permission("ingestion:datasource:sync")(
+                get_permission_context(request, db, credentials),
+            )
+            lock_organization(db, workspace)
+            require_fresh_web_authority(db, current, "ingestion:datasource:sync")
+            if current.selected_workspace() != workspace:
+                raise HTTPException(403, "批次不属于当前工作空间")
+            sources.check_source_write(
+                db, source, payload, start, advance if previous_id is None else None,
+            )
+
+        land_scheduled_batch(
+            db, context, batch, grid, payload.doc_no_column or (
+                "feishu_record_id" if source.options else None
+            ), authorize_write, writer=bitable.land if source.options else None,
+        )
+        db.commit()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return BatchView.model_validate(batch)
 
 
 @router.post("/datasources/{datasource_id}/sync", status_code=201)
 def sync_datasource(
-    datasource_id: int,
-    payload: SyncInput,
-    request: Request,
-    db: Database,
-    context: Sync,
+    datasource_id: int, payload: SyncInput, request: Request, db: Database, context: Sync,
     credentials: Bearer,
 ) -> BatchView:
-    workspace_id = context.selected_workspace()
-    datasource = db.scalar(
-        select(Datasource).where(
-            Datasource.workspace_id == workspace_id,
-            Datasource.id == datasource_id,
-        )
-    )
-    if datasource is None:
-        raise HTTPException(404, "只读数据源不存在")
-    cipher: CredentialCipher = request.app.state.credential_cipher
-    settings: Settings = request.app.state.settings
-    public = DatasourceView.model_validate(datasource)
-    try:
-        target = target_table(payload.target_table)
-        grid = fetch_rows(
-            settings,
-            workspace_id,
-            public.db_type,
-            cipher.decrypt(datasource.connection_encrypted),
-            cipher.decrypt(datasource.password_encrypted) if datasource.password_encrypted else "",
-            payload.query,
-            allow_local_fixture=context.is_fde_admin,
-        )
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
-    batch = IngestionBatch(
-        workspace_id=workspace_id,
-        datasource_id=datasource_id,
-        source_system=datasource.source_system,
-        target_table=target,
-    )
-    return _land(
-        request, db, context, batch, [grid], payload.doc_no_column, credentials, "ingestion:datasource:sync",
-    )
+    return _sync_source(request, db, context, datasource_id, payload, credentials)
+
+
+@router.post("/batches/{batch_id}/rerun", status_code=201)
+def rerun_batch(
+    batch_id: int, request: Request, db: Database, context: Sync, credentials: Bearer,
+) -> BatchView:
+    batch = db.scalar(select(IngestionBatch).where(
+        IngestionBatch.workspace_id == context.selected_workspace(), IngestionBatch.id == batch_id,
+    ))
+    if batch is None:
+        raise HTTPException(404, "落仓批次不存在")
+    if batch.datasource_id is None:
+        raise HTTPException(409, "只有只读数据源同步批次支持重跑")
+    return _sync_source(request, db, context, batch.datasource_id, None, credentials, previous=batch)
 
 
 @router.get("/datasources/{datasource_id}/schedule")

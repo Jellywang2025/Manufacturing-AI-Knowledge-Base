@@ -6,7 +6,7 @@ dependencies = [
     "alembic>=1.13,<2",
     "argon2-cffi>=23.1,<26",
     "cryptography>=44",
-    "duckdb>=1.2,<2",
+    "dlt==1.33.0",
     "fastapi>=0.115,<1",
     "fastembed==0.10.0",
     "httpx>=0.28,<1",
@@ -15,10 +15,13 @@ dependencies = [
     "onnxruntime==1.23.2",
     "openai>=2,<3",
     "openpyxl>=3.1,<4",
+    "oracledb==26.2.0",
     "pillow>=12,<13",
     "psycopg[binary]>=3.2,<4",
     "pydantic>=2.10,<3",
     "pydantic-settings>=2.7,<3",
+    "pymssql==2.4.8",
+    "pymysql==1.2.4",
     "pyjwt>=2.10,<3",
     "pypdfium2>=5,<6",
     "python-docx>=1.2,<2",
@@ -31,8 +34,12 @@ dependencies = [
     "uvicorn>=0.34,<1",
 ]
 
+[project.optional-dependencies]
+legacy-migration = ["duckdb>=1.2,<2"]
+
 [dependency-groups]
 dev = [
+    "duckdb>=1.2,<2",
     "pyright>=1.1,<2",
     "pytest>=8.3,<10",
     "pytest-xdist>=3.6,<4",

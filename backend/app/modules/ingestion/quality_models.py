@@ -1,5 +1,6 @@
 from datetime import datetime
 
+from pydantic import JsonValue
 from sqlalchemy import (
     JSON,
     DateTime,
@@ -25,6 +26,8 @@ class QualityRun(Base):
     overall_score: Mapped[float]
     alignment_rate: Mapped[float]
     dimensions: Mapped[list[dict[str, str | int | float]]] = mapped_column(JSON)
+    raw_batches: Mapped[dict[str, list[int]] | None] = mapped_column(JSON)
+    gap_snapshot: Mapped[list[dict[str, JsonValue]] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -86,6 +89,8 @@ class DataGap(Base):
     affected_scope: Mapped[str] = mapped_column(Text)
     degradation_strategy: Mapped[str] = mapped_column(Text)
     owner_name: Mapped[str] = mapped_column(String(120))
+    target_table: Mapped[str | None] = mapped_column(String(128))
+    target_field: Mapped[str | None] = mapped_column(String(128))
     status: Mapped[GapStatus] = mapped_column(String(20), default="OPEN")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

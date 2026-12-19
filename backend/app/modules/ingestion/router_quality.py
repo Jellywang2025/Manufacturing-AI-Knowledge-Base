@@ -20,6 +20,7 @@ from app.infra.db import Database
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import data_gap_service as gaps
 from app.modules.ingestion import quality_engine as engine
+from app.modules.ingestion import quality_pg
 from app.modules.ingestion import reconciliation_service as reconciliation
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_exports import download_table
@@ -92,14 +93,16 @@ def _authorize_write(
     return current
 
 
-def _raw_batches(db: Session, workspace_id: int) -> dict[str, list[int]]:
+def _raw_batches(
+    db: Session, workspace_id: int, custom: engine.CustomTargets,
+) -> dict[str, list[int]]:
     raw_batches: dict[str, list[int]] = defaultdict(list)
     target = func.lower(IngestionBatch.target_table)
     batch_rows = db.execute(
         select(target, IngestionBatch.id).where(
             IngestionBatch.workspace_id == workspace_id,
             IngestionBatch.status == "completed",
-            target.in_(engine.TABLES),
+            target.in_(set(engine.TABLES) | {table for table, _ in custom}),
         )
     )
     for table, batch_id in batch_rows.tuples():
@@ -111,6 +114,7 @@ def _record_check(
     db: Session,
     context: PermissionContext,
     findings: engine.Findings,
+    raw_batches: dict[str, list[int]],
 ) -> tuple[QualityRun, list[QualityIssue]]:
     workspace_id = context.selected_workspace()
     dimensions = findings.dimensions()
@@ -124,6 +128,8 @@ def _record_check(
         overall_score=round(sum(rates) / len(rates), 2) if rates else 0,
         alignment_rate=next(entry.pass_rate for entry in dimensions if entry.code == "alignment"),
         dimensions=[entry.model_dump() for entry in dimensions],
+        raw_batches=raw_batches,
+        gap_snapshot=[gap.model_dump() for gap in gaps.remediation_gaps(db, workspace_id)],
     )
     db.add(run)
     db.flush()
@@ -141,6 +147,18 @@ def _record_check(
     return run, issues
 
 
+def _evaluate(
+    db: Session, raw: RawWorkspace, workspace_id: int,
+) -> tuple[engine.Findings, dict[str, list[int]]]:
+    custom = gaps.custom_targets(db, workspace_id)
+    batches = _raw_batches(db, workspace_id, custom)
+    targets = gaps.supplement_targets(db, workspace_id)
+    if raw.postgres:
+        return quality_pg.assess(raw, batches, targets, custom), batches
+    tables, supplements = engine.read_evidence(raw, batches, targets, custom)
+    return engine.assess(tables, supplements, custom), batches
+
+
 @router.post("/quality/checks", status_code=201)
 def run_check(
     db: Database, context: QualityExecute, request: Request,
@@ -153,11 +171,8 @@ def run_check(
         # 串行发布体检与补录复检，同工作空间的查询不受这把锁影响。
         raw.lock_writes(gaps.QUALITY_WRITE_KEY)
         authorize(lock_actor=False)
-        tables, supplements = engine.read_evidence(
-            raw, _raw_batches(db, workspace_id), gaps.supplement_targets(db, workspace_id),
-        )
-        findings = engine.assess(tables, supplements)
-        run, issues = _record_check(db, authorize(), findings)
+        findings, batches = _evaluate(db, raw, workspace_id)
+        run, issues = _record_check(db, authorize(), findings, batches)
         db.commit()
     except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
@@ -313,12 +328,9 @@ def upload_supplements(
         )
 
     def refresh_quality(raw: RawWorkspace) -> None:
-        raw_batches = _raw_batches(db, workspace_id)
+        findings, raw_batches = _evaluate(db, raw, workspace_id)
         if raw_batches or get_run(db, workspace_id) is not None:
-            tables, supplements = engine.read_evidence(
-                raw, raw_batches, gaps.supplement_targets(db, workspace_id)
-            )
-            _record_check(db, context, engine.assess(tables, supplements))
+            _record_check(db, context, findings, raw_batches)
 
     return gaps.upload_supplements(
         db,

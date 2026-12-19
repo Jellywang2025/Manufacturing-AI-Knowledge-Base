@@ -1,6 +1,8 @@
 from datetime import datetime
 
+from pydantic import JsonValue
 from sqlalchemy import (
+    JSON,
     BigInteger,
     DateTime,
     ForeignKey,
@@ -28,6 +30,10 @@ class Datasource(Base):
     connection_encrypted: Mapped[str] = mapped_column(Text)
     password_encrypted: Mapped[str | None] = mapped_column(Text)
     password_masked: Mapped[str] = mapped_column(String(8))
+    connector_config: Mapped[dict[str, str] | None] = mapped_column(JSON)
+    sync_cursor: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON)
+    version: Mapped[int] = mapped_column(default=1)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -73,6 +79,8 @@ class IngestionBatch(Base):
     filename: Mapped[str | None] = mapped_column(String(255))
     sheet_name: Mapped[str | None] = mapped_column(String(31))
     fde_request_key: Mapped[str | None] = mapped_column(String(64))
+    sync_encrypted: Mapped[str | None] = mapped_column(Text)
+    retry_of_batch_id: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

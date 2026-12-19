@@ -14,6 +14,7 @@ from app.modules.ingestion.connectors_db import (
     sqlite_rows,
 )
 from app.modules.ingestion.loader_raw import normalize_rows, parse_upload
+from app.modules.ingestion.schemas import DbType
 from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_ingestion_raw_contract import (
     BATCHES,
@@ -235,3 +236,25 @@ def test_storage_failure_keeps_archived_input_and_failed_batch(
         [batch] = client.get(BATCHES, headers=auth).json()
         assert batch["status"] == "failed" and batch["row_count"] == 0
         assert batch["storage_key"].startswith(f"raw-uploads/{workspace}/")
+
+
+@pytest.mark.parametrize(
+    ("db_type", "uri", "driver", "query"),
+    [
+        ("mssql", "mssql://reader@example.invalid/erp", "mssql+pymssql",
+         "SELECT TOP 10 [单号] FROM dbo.orders"),
+        ("mysql", "mysql://reader@example.invalid/erp", "mysql+pymysql",
+         "SELECT `单号` FROM orders LIMIT 10"),
+        ("oracle", "oracle://reader@example.invalid/?service_name=erp", "oracle+oracledb",
+         'SELECT "单号" FROM orders FETCH FIRST 10 ROWS ONLY'),
+    ],
+)
+def test_ac01_uses_locked_pure_drivers_and_validates_source_dialect(
+    db_type: DbType, uri: str, driver: str, query: str,
+) -> None:
+    url, _ = connection_url(db_type, uri)
+    assert url.drivername == driver
+    assert readonly_query(query, db_type)
+
+    with pytest.raises(SourceInputError, match="只读查询"):
+        readonly_query("UPDATE orders SET note = '测试'", db_type)

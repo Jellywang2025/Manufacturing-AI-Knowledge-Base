@@ -592,3 +592,25 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
             if not test_failed:
                 raise
             print(f"测试 Compose 项目待清理：{project}：{error}", file=sys.stderr)
+
+
+def test_ac01_local_backup_and_restore_without_duckdb_setting(
+    isolated_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DUCKDB_DATA_DIR")
+    metadata = tmp_path / "test.db"
+    with closing(sqlite3.connect(metadata)) as db, db:
+        db.execute("CREATE TABLE raw_receipt (value TEXT)")
+        db.execute("INSERT INTO raw_receipt VALUES ('保留原始层')")
+    snapshot = run_script("backup.sh", tmp_path)
+    assert snapshot.returncode == 0, snapshot.stderr
+    archive = Path(snapshot.stdout.strip())
+    assert set(json.loads((archive / "manifest.json").read_text(encoding="utf-8"))["coverage"]) == {
+        "metadata", "objects",
+    }
+    with closing(sqlite3.connect(metadata)) as db, db:
+        db.execute("DELETE FROM raw_receipt")
+    restore = run_script("restore.sh", tmp_path, str(archive))
+    assert restore.returncode == 0, restore.stderr
+    with closing(sqlite3.connect(metadata)) as db:
+        assert db.execute("SELECT value FROM raw_receipt").fetchall() == [("保留原始层",)]

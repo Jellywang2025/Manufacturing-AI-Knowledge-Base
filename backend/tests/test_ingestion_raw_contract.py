@@ -945,3 +945,54 @@ def test_ac05_enterprise_role_without_ingestion_permission_is_forbidden(
     else:
         refused = upload(client, auth, "订单.csv", csv_orders(sqlite_source[1]))
     assert_status(refused, 403)
+
+
+def test_ac01_previews_xlsx_sheets_and_utf8_csv_without_landing(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+) -> None:
+    client, _, auth = workspace_client
+
+    workbook = order_workbook(
+        ("订单", [("SO-01", "C-01", "10")]),
+        ("补充", [("SO-02", "C-02", "20")]),
+    )
+    preview = client.post(f"{UPLOADS}/preview", headers=auth, files={"file": ("orders.xlsx", workbook)})
+    assert preview.status_code == 200, preview.text
+    assert [sheet["sheet_name"] for sheet in preview.json()["sheets"]] == ["订单", "补充"]
+    assert "sales_order_no" in preview.json()["sheets"][0]["columns"]
+
+    csv = client.post(
+        f"{UPLOADS}/preview", headers=auth,
+        files={"file": ("orders.csv", "\ufeff订单号,amount\n第一单,10\n".encode())},
+    )
+    assert csv.status_code == 200, csv.text
+    assert csv.json()["sheets"] == [{"sheet_name": None, "columns": ["订单号", "amount"]}]
+    assert client.get(BATCHES, headers=auth).json() == []
+
+
+def test_ac01_datasource_lifecycle_and_batch_rerun(
+    workspace_client: tuple[TestClient, ObjectId, Auth], sqlite_source: tuple[Path, list[tuple[str, str, str]]],
+) -> None:
+    client, _, auth = workspace_client
+    source, records = sqlite_source
+    payload = datasource_payload(source)
+    probe = client.post(f"{DATASOURCES}/test", headers=auth, json=payload)
+    assert probe.status_code == 200
+    assert probe.json() == {"reachable": True}
+    created = create_datasource(client, auth, payload)
+    source_id = created.json()["datasource_id"]
+    endpoint = f"{DATASOURCES}/{source_id}"
+    edited = client.put(endpoint, headers=auth, json=payload | {"name": "调整后的只读源"})
+    assert edited.status_code == 200
+    assert edited.json()["name"] == "调整后的只读源"
+    loaded = sync(client, auth, source_id)
+    assert loaded.status_code == 201
+    original_id = loaded.json()["batch_id"]
+    rerun = client.post(f"{BATCHES}/{original_id}/rerun", headers=auth)
+    assert rerun.status_code == 201
+    assert rerun.json()["retry_of_batch_id"] == original_id
+    assert rerun.json()["row_count"] == len(records)
+    assert client.delete(endpoint, headers=auth).status_code == 204
+    assert client.get(endpoint, headers=auth).status_code == 404
+    assert sync(client, auth, source_id).status_code == 404
+    assert client.get(f"{BATCHES}/{original_id}", headers=auth).status_code == 200

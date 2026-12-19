@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -14,7 +16,7 @@ from pydantic import (
 from app.modules.system.models import as_utc
 
 type Role = Literal["sales", "production", "warehouse", "finance"]
-type DbType = Literal["postgresql", "sqlite"]
+type DbType = Literal["postgresql", "sqlite", "mssql", "mysql", "oracle", "feishu_bitable"]
 type CellValue = str | int | float | None
 type Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 type ShortText = Annotated[
@@ -37,6 +39,15 @@ class CdeItem(BaseModel):
     plain_guide: str
 
 
+class UploadSheet(BaseModel):
+    sheet_name: str | None
+    columns: list[str]
+
+
+class UploadPreview(BaseModel):
+    sheets: list[UploadSheet]
+
+
 class DatasourceInput(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -45,14 +56,24 @@ class DatasourceInput(BaseModel):
     db_type: DbType
     connection_uri: SecretStr = Field(min_length=1, max_length=2048)
     password: SecretStr | None = Field(default=None, max_length=256)
+    connector_config: BitableOptions | None = None
+
+
+class BitableOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    modified_field: ShortText
+    fingerprint_field: ShortText
+    source_fingerprint: ShortText
 
 
 class SyncInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, max_length=24_000)
+    query: str | None = Field(default=None, min_length=1, max_length=24_000)
     target_table: ShortText
     doc_no_column: ShortText | None = None
+    incremental_column: ShortText | None = None
 
 
 class ScheduleInput(BaseModel):
@@ -78,6 +99,7 @@ class DatasourceView(BaseModel):
     source_system: str
     db_type: DbType
     password_masked: str
+    connector_config: BitableOptions | None = None
 
     @computed_field
     def datasource_id(self) -> int:
@@ -96,6 +118,7 @@ class BatchView(BaseModel):
     storage_key: str | None
     filename: str | None
     sheet_name: str | None
+    retry_of_batch_id: int | None = None
     created_at: datetime
 
     @computed_field

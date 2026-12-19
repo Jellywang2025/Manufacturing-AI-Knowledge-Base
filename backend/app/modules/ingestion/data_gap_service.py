@@ -9,17 +9,18 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
-from app.infra.raw_warehouse import RawWorkspace
-from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
+from app.infra.raw_warehouse import TRACE, RawWorkspace
+from app.modules.ingestion.cde_catalog import CATALOG, CSV_MIME, XLSX_MIME
 from app.modules.ingestion.loader_raw import (
     MAX_UPLOAD_BYTES,
     Archive,
     RawGrid,
     discard_revoked_archive,
     parse_upload,
+    target_table,
 )
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
-from app.modules.ingestion.quality_schemas import GapInput, GapPatch, GapView
+from app.modules.ingestion.quality_schemas import GapAtCheck, GapInput, GapPatch, GapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
 from app.modules.system.models import Workspace, utc_now
 from app.modules.system.service import audit
@@ -89,6 +90,8 @@ def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[G
             affected_scope=gap.affected_scope,
             degradation_strategy=gap.degradation_strategy,
             owner_name=gap.owner_name,
+            target_table=gap.target_table,
+            target_field=gap.target_field,
             status=gap.status,
             supplement_row_count=counts.get(gap.id, 0),
             supplement_table=SUPPLEMENTS[gap.gap_type].table(gap.id) if gap.id in counts else None,
@@ -104,6 +107,15 @@ def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
         .order_by(DataGap.id.desc())
     ).all()
     return gap_views(db, workspace_id, gaps)
+
+
+def remediation_gaps(db: Session, workspace_id: int) -> list[GapAtCheck]:
+    return [GapAtCheck.model_validate(gap) for gap in db.scalars(
+        select(DataGap).where(
+            DataGap.workspace_id == workspace_id,
+            DataGap.deleted_at.is_(None), DataGap.status != "RESOLVED",
+        ).order_by(DataGap.id),
+    )]
 
 
 def create_gap(
@@ -123,7 +135,13 @@ def register_gaps(
     lock_gap_workspace(db, workspace_id)
     if authorize_write is not None:
         context = authorize_write()
-    records = [DataGap(workspace_id=workspace_id, **payload.model_dump()) for payload in payloads]
+    records = []
+    for payload in payloads:
+        data = payload.model_dump()
+        table, field = _target(db, workspace_id, payload.gap_type, payload.target_table,
+                               payload.target_field)
+        data.update(target_table=table, target_field=field)
+        records.append(DataGap(workspace_id=workspace_id, **data))
     db.add_all(records)
     db.flush()
     for gap in records:
@@ -139,12 +157,24 @@ def update_gap(
     authorize_write: Callable[[], PermissionContext],
 ) -> GapView:
     changes = patch.model_dump(exclude_unset=True)
-    if any(value is None for value in changes.values()):
+    if any(value is None for key, value in changes.items() if key not in ("target_table", "target_field")):
         raise HTTPException(422, "缺口信息和状态不能为空")
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     context = authorize_write()
+    if {"target_table", "target_field"} & changes.keys():
+        table, field = _target(
+            db, workspace_id, gap.gap_type, changes.get("target_table", gap.target_table),
+            changes.get("target_field", gap.target_field),
+        )
+        if (table, field) != (gap.target_table, gap.target_field) and db.scalar(
+            select(DataGapSupplement.id).where(
+                DataGapSupplement.workspace_id == workspace_id, DataGapSupplement.gap_id == gap.id,
+            ).limit(1)
+        ) is not None:
+            raise HTTPException(409, "已登记补录的缺口不能更换目标字段")
+        changes.update(target_table=table, target_field=field)
     before = {"status": gap.status, "gap_type": gap.gap_type}
     changed_fields = sorted(name for name, value in changes.items() if getattr(gap, name) != value)
     for key, value in changes.items():
@@ -363,3 +393,48 @@ def supplement_targets(db: Session, workspace_id: int) -> dict[int, tuple[str, s
         batch_id: (gap_type, SUPPLEMENTS[gap_type].table(gap_id))
         for batch_id, gap_type, gap_id in rows.tuples()
     }
+
+
+def _target(
+    db: Session, workspace: int, gap_type: str, table: str | None, field: str | None,
+) -> tuple[str | None, str | None]:
+    if table is None and field is None:
+        return None, None
+    error = "自定义缺口须绑定当前工作空间的原始表和有效目标字段"
+    if gap_type != "custom" or not table or not field:
+        raise HTTPException(422, error)
+    table, field = table.strip().casefold(), field.strip().casefold()
+    try:
+        target_table(table)
+    except ValueError:
+        raise HTTPException(422, error) from None
+    key = next((entry.required_fields[0].field_code for entry in CATALOG
+                if f"raw_{entry.table_code}" == table), None)
+    raw = RawWorkspace(db.connection(), workspace)
+    if (
+        not field.isidentifier() or field in (*TRACE, key)
+        or field.startswith("__raw_") or table not in raw.layouts
+    ):
+        raise HTTPException(422, error)
+    return table, field
+
+
+def custom_targets(db: Session, workspace: int) -> dict[tuple[str, str], dict[str, list[int]]]:
+    bindings: dict[tuple[str, str], dict[str, list[int]]] = {}
+    for gap, batch_id in db.execute(
+        select(DataGap, DataGapSupplement.id).outerjoin(
+            DataGapSupplement,
+            (DataGapSupplement.workspace_id == DataGap.workspace_id)
+            & (DataGapSupplement.gap_id == DataGap.id) & (DataGapSupplement.status == "completed"),
+        ).where(
+            DataGap.workspace_id == workspace, DataGap.gap_type == "custom",
+            DataGap.target_table.is_not(None), DataGap.target_field.is_not(None),
+            DataGap.deleted_at.is_(None) | DataGapSupplement.id.is_not(None),
+        ).order_by(DataGap.id, DataGapSupplement.id),
+    ):
+        if gap.target_table is None or gap.target_field is None:
+            continue
+        target = bindings.setdefault((gap.target_table, gap.target_field), {})
+        if batch_id is not None:
+            target.setdefault(SUPPLEMENTS["custom"].table(gap.id), []).append(batch_id)
+    return bindings
