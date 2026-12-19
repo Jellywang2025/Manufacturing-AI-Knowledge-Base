@@ -394,8 +394,14 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
 
 
 CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
-UNSPECIFIED_NUMBER = {"无", "空", "未知", "待定", "待核", "待补", "暂无", "同上", "不明", "未填", "未定"}
-UNSPECIFIED_CODE = {"NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "PENDING"}
+UNSPECIFIED_NUMBER = {"无", "空", "未知", "暂无", "同上", "不明", "不详", "见附件"}
+UNSPECIFIED_CODE = {
+    "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
+    "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
+}
+UNRESOLVED_NUMBER = re.compile(
+    r"(?:待|尚待|有待|等待|需|尚未|暂未|还未|未)[填补定确核审查登签提录编生设分完处校验][\u3400-\u9fff]{0,4}"
+)
 
 
 def valid_contract_number(value: str) -> bool:
@@ -403,6 +409,7 @@ def valid_contract_number(value: str) -> bool:
     return (
         CONTRACT_ID_VALUE.fullmatch(value) is not None
         and value not in UNSPECIFIED_NUMBER and code not in UNSPECIFIED_CODE
+        and UNRESOLVED_NUMBER.fullmatch(value) is None
     )
 
 

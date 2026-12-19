@@ -133,7 +133,10 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
 
 
 @pytest.mark.parametrize(
-    "label_only", ["合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD", "合同编号：N-A"],
+    "label_only", [
+        "合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD", "合同编号：N-A",
+        "合同编号：待填写。", "合同号码：待确认", "合同号码：待补录",
+    ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
@@ -178,6 +181,10 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "本合同成交价为三百万越南盾",
     "设备价款为三百瑞士法郎",
     "设备售价为三百沙特里亚尔",
+    "设备作价三百肯尼亚先令",
+    "设备作价三百沙特里 亚尔",
+    "本合同费用为二百博茨瓦纳普拉",
+    "前份采购与本轮项目合同总金额为人民币780000元",
     "另一笔采购与本项目合同总金额为人民币780000元",
     "前一份合同与本采购合同总金额780000元",
     "另一份合同的副本按本合同总金额为人民币780000元",
@@ -209,6 +216,10 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "本合同成交价为三百万越南盾",
     "设备价款为三百瑞士法郎",
     "设备售价为三百沙特里亚尔",
+    "设备作价三百肯尼亚先令",
+    "设备作价三百沙特里 亚尔",
+    "本合同费用为二百博茨瓦纳普拉",
+    "前份采购与本轮项目合同总金额为人民币780000元",
     "另一笔采购与本项目合同总金额为人民币780000元",
     "ABC",
 ])
@@ -233,6 +244,8 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
 @pytest.mark.parametrize("text", [
     "交付地点：六月交付至客户仓库",
     "交付地点：买方仓库（设备售价为三百沙特里亚尔）",
+    "交付地点：买方仓库（设备作价三百肯尼亚先令）",
+    "交付地点：买方仓库（设备作价三百沙特里 亚尔）",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -249,6 +262,7 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
 
 @pytest.mark.parametrize(("number", "approved"), [
     ("N-A", None), ("TBD", None), ("待补", None), ("未定", None),
+    ("待填写", None), ("待确认", None), ("待补录", None), ("尚未分配", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(
