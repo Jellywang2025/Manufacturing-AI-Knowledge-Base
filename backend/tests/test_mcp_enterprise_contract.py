@@ -1466,6 +1466,8 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     yellow_documents: Documents,
 ) -> None:
     assert_status(publish(case, confirm=True), 200, 204)
+    # 先完成 Web 发证，再启动连接同一 SQLite 文件的 SSE 应用。
+    tokens = {scope: issue(case, scope)[1] for scope in ("ALL", "SELF_ONLY")}
     args = {
         ORDERS: ({}, "rows"),
         RECEIVABLES: ({}, "rows"),
@@ -1477,8 +1479,7 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     }
 
     async def call() -> None:
-        for scope in ("ALL", "SELF_ONLY"):
-            _, token = issue(case, scope)
+        for scope, token in tokens.items():
             async with mcp_session("http-sse", http_origin, token) as session:
                 for tool, (arguments, result_field) in args.items():
                     value = yellow_call_data(await session.call_tool(tool, arguments), scope)
