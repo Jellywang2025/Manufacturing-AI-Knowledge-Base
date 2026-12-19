@@ -1,6 +1,6 @@
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Generator, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -172,14 +172,20 @@ class AuthorizedRequestBody(httpx.SyncByteStream):
     def __init__(self, stream: httpx.SyncByteStream, authorize: AuthorizeBody):
         self.stream = stream
         self.authorize = authorize
+        self.permission = ExitStack()
 
     def __iter__(self) -> Iterator[bytes]:
-        with self.authorize():
-            pass
-        yield from self.stream
+        self.permission.enter_context(self.authorize())
+        try:
+            yield from self.stream
+        finally:
+            self.permission.close()
 
     def close(self) -> None:
-        self.stream.close()
+        try:
+            self.permission.close()
+        finally:
+            self.stream.close()
 
 
 class StreamingModelRequestClient(httpx.Client):
@@ -205,7 +211,10 @@ def declared_body_exceeds(response: httpx.Response, limit: int) -> bool:
 
 def retry_model(error: BaseException) -> bool:
     return (
-        isinstance(error, APIConnectionError) and isinstance(error.__cause__, httpx.TransportError)
+        isinstance(error, APIConnectionError)
+        and isinstance(
+            error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        )
     ) or (
         isinstance(error, APIStatusError)
         and (error.status_code in {408, 429} or error.status_code >= 500)
@@ -350,6 +359,7 @@ class ModelGateway:
 
         denied: Exception | None = None
         deadline = monotonic() + 20
+        bodies = ExitStack()
 
         def check_authority() -> None:
             nonlocal denied
@@ -382,15 +392,14 @@ class ModelGateway:
                     nonlocal denied
                     try:
                         with guard():
-                            pass
+                            yield
                     except Exception as error:
                         denied = error
                         raise
-                    yield
 
-                request.stream = AuthorizedRequestBody(
-                    request.stream, partial(guarded_body, authorize_body)
-                )
+                body = AuthorizedRequestBody(request.stream, partial(guarded_body, authorize_body))
+                bodies.callback(body.close)
+                request.stream = body
 
         def bound_response(response: httpx.Response) -> None:
             if declared_body_exceeds(response, response_limit) or not isinstance(
@@ -400,23 +409,26 @@ class ModelGateway:
                 raise ModelResponseLimit
             response.stream = BoundedModelStream(response.stream, response_limit, deadline)
 
-        with OpenAI(
-            base_url=config.base_url,
-            api_key=secret or "no-local-credential",
-            admin_api_key="",
-            organization="",
-            project="",
-            max_retries=0,
-            http_client=(
-                StreamingModelRequestClient if authorize_body is not None else httpx.Client
-            )(
-                timeout=httpx.Timeout(12, connect=4, write=4),
-                follow_redirects=False,
-                trust_env=False,
-                headers={"Accept-Encoding": "identity"},
-                event_hooks={"request": [check], "response": [bound_response]},
-            ),
-        ) as client:
+        with (
+            bodies,
+            OpenAI(
+                base_url=config.base_url,
+                api_key=secret or "no-local-credential",
+                admin_api_key="",
+                organization="",
+                project="",
+                max_retries=0,
+                http_client=(
+                    StreamingModelRequestClient if authorize_body is not None else httpx.Client
+                )(
+                    timeout=httpx.Timeout(12, connect=4, write=4),
+                    follow_redirects=False,
+                    trust_env=False,
+                    headers={"Accept-Encoding": "identity"},
+                    event_hooks={"request": [check], "response": [bound_response]},
+                ),
+            ) as client,
+        ):
             try:
                 yield client
             except APIConnectionError as error:
