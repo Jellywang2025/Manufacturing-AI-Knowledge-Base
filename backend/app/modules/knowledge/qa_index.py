@@ -16,6 +16,7 @@ from sqlalchemy import (
     Integer,
     Select,
     String,
+    and_,
     any_,
     cast,
     delete,
@@ -28,6 +29,7 @@ from sqlalchemy import (
     union_all,
 )
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.policy import PermissionContext
 from app.infra.embed_client import EMBEDDING_DIMENSIONS
@@ -302,12 +304,12 @@ def schedule_missing(
     return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit)
 
 
-def missing_indexes(
+def index_batch_status(
     db: Session,
     revision: str,
-    sources: dict[int, Stamp],
-) -> set[int]:
-    ready = db.scalars(
+    batch: IndexBatch,
+) -> tuple[bool, bool]:
+    ready = (
         select(IndexedDocument.document_id).where(
             IndexedDocument.model_revision == revision,
             tuple_(
@@ -315,10 +317,21 @@ def missing_indexes(
                 IndexedDocument.recognition_id,
                 IndexedDocument.document_version,
                 IndexedDocument.fact_revision,
-            ).in_([(document, *stamp) for document, stamp in sources.items()]),
+            ).in_([(document, *stamp) for document, stamp in batch.sources.items()]),
         )
-    )
-    return set(sources).difference(ready)
+    ).cte()
+    completed = select(func.count()).select_from(ready).scalar_subquery()
+    failed: ColumnElement[bool] = literal(False)
+    if batch.tasks:
+        missing_tasks = [
+            and_(Task.id == task, literal(document).not_in(select(ready.c.document_id)))
+            for document, task in batch.tasks.items()
+        ]
+        failed = select(Task.id).where(
+            Task.state.in_(("DEAD_LETTER", "FAILED")), or_(*missing_tasks)
+        ).exists()
+    ready_count, failed_task = db.execute(select(completed, failed)).one()
+    return ready_count == len(batch.sources), bool(failed_task)
 
 
 def expire_ineligible_indexes(db: Session, workspace: int) -> None:

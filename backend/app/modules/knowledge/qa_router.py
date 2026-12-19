@@ -28,7 +28,7 @@ from app.core.policy import (
 )
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.infra.worker_queue import Task, limit_lock_wait
+from app.infra.worker_queue import limit_lock_wait
 from app.modules.knowledge import qa_index, review_service, service
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge.models import Document
@@ -490,7 +490,7 @@ class AskRequest:
     ) -> None:
         attempted_sleep = 0.0
         probes = 0.0
-        poll_interval = 0.075
+        poll_interval = 0.175
         outcome = "timeout"
         logger.info("qa_index_wait_started existing=%d enqueued=%d", batch.existing, batch.enqueued)
         try:
@@ -514,22 +514,11 @@ class AskRequest:
                 try:
                     with self.factory() as db:
                         qa_index.cap_statement(db, min(deadline, self.local_deadline()))
-                        missing = qa_index.missing_indexes(db, revision, batch.sources)
-                        if not missing:
+                        ready, failed = qa_index.index_batch_status(db, revision, batch)
+                        if ready:
                             outcome = "ready"
                             return
-                        active = {batch.tasks[doc] for doc in missing if doc in batch.tasks}
-                        if (
-                            active
-                            and db.scalar(
-                                select(Task.id)
-                                .where(
-                                    Task.id.in_(active), Task.state.in_(("DEAD_LETTER", "FAILED"))
-                                )
-                                .limit(1)
-                            )
-                            is not None
-                        ):
+                        if failed:
                             outcome = "failed"
                             break
                 finally:
@@ -542,7 +531,7 @@ class AskRequest:
                 elapsed_sleep = perf_counter() - sleep_started
                 self.index_wait += elapsed_sleep
                 attempted_sleep += elapsed_sleep
-                poll_interval = min(0.35, poll_interval * 1.5)
+                poll_interval = min(0.60, poll_interval * 1.5)
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
@@ -618,6 +607,11 @@ class AskRequest:
         self.phase = "query_vector"
         vector_authority_budget: float | None = None
 
+        def transport_preflight() -> None:
+            nonlocal vector_authority_budget
+            self.check_local_budget()
+            vector_authority_budget = self.local_deadline() - perf_counter()
+
         @contextmanager
         def authorize_vector() -> Iterator[None]:
             nonlocal vector_authority_budget
@@ -644,6 +638,7 @@ class AskRequest:
                     authorize=authorize_vector,
                     local_timeout=min(0.3, self.local_deadline() - perf_counter()),
                     network_time=self.measure_external,
+                    transport_preflight=transport_preflight,
                 )
             except ModelUnavailable:
                 # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。

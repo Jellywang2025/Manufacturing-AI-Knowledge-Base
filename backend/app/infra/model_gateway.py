@@ -517,6 +517,7 @@ class ModelGateway:
         response_limit: int,
         authorize_body: AuthorizeBody | None = None,
         network_time: Callable[[float], None] | None = None,
+        transport_preflight: Callable[[], None] | None = None,
     ) -> AsyncIterator[AsyncOpenAI]:
         if not self.available(config):
             raise ModelUnavailable
@@ -575,10 +576,19 @@ class ModelGateway:
                 raise
 
         async def check(request: httpx.Request) -> None:
+            nonlocal denied
             if not secret:
                 request.headers.pop("Authorization", None)
+            if transport_preflight is not None:
+                try:
+                    transport_preflight()
+                except Exception as error:
+                    denied = error
+                    raise
             if authorize is not None:
-                await check_authority()
+                # 已通过入口鉴权的问答在实际发头和发正文时各复核一次。
+                if transport_preflight is None:
+                    await check_authority()
                 request.extensions["trace"] = check_connected
             if body_guard is not None:
                 if not isinstance(request.stream, httpx.AsyncByteStream):
@@ -682,11 +692,12 @@ class ModelGateway:
         authorize_body: AuthorizeBody | None = None,
         network_time: Callable[[float], None] | None = None,
         prompt_version: str = "embedding-v1",
+        transport_preflight: Callable[[], None] | None = None,
     ) -> Any:
         # 一个取消域覆盖连接、响应体、结构化回退和重试。
         with anyio.fail_after(timeout):
             async with self._async_client(
-                config, authorize, response_limit, authorize_body, network_time
+                config, authorize, response_limit, authorize_body, network_time, transport_preflight
             ) as client:
                 create = (
                     client.embeddings.create
@@ -725,6 +736,7 @@ class ModelGateway:
         local_timeout: float = 5.0,
         remote_timeout: float = MODEL_REQUEST_SECONDS,
         network_time: Callable[[float], None] | None = None,
+        transport_preflight: Callable[[], None] | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
@@ -756,6 +768,7 @@ class ModelGateway:
                     observations,
                     authorize_body,
                     network_time,
+                    transport_preflight=transport_preflight,
                 )
             )
             entries = sorted(response.data, key=lambda entry: entry.index)
