@@ -447,13 +447,23 @@ def test_ac09_method_log_tracks_each_change_and_obeys_current_access(
     assert_status(denied_creation, 403, 404)
     assert read(case.client, case.clerk, logs).json() == entries
 
-    # 收回原角色的裁决访问权，原登录会话立即失去查看历史日志的权限。
+    # 收回裁决访问权后，先验证旧会话失效，再核对新会话的查看权限。
+    clerk = read(case.client, case.clerk, f"{API}/auth/me").json()
     updated = case.client.put(
         f"{ROLES}/{case.role_id}",
         headers=case.admin,
         json=role_payload("ALL", permissions=["system:dept:read"]),
     )
     assert_status(updated, 200)
-    denied = case.client.get(logs, headers=case.clerk)
+    revoked = case.client.get(logs, headers=case.clerk)
+    assert_status(revoked, 401)
+    assert all(value not in revoked.text for value in protected_values)
+
+    auth = headers(
+        login(case.client, clerk["username"], EMPLOYEE_PASSWORD)["access_token"], case.workspace_id
+    )
+    profile = read(case.client, auth, f"{API}/auth/me").json()
+    assert (profile["user_id"], profile["workspace_id"]) == (clerk["user_id"], case.workspace_id)
+    denied = case.client.get(logs, headers=auth)
     assert_status(denied, 403, 404)
     assert all(value not in denied.text for value in protected_values)
