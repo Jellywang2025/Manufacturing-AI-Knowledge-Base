@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from sqlalchemy import func, select, text
 from test_04b_qa_security_contract import assert_status
 
-from app.infra.worker_queue import Queue, Task, enqueue
+from app.infra.worker_queue import Queue, Task, enqueue, finish
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
@@ -150,11 +150,28 @@ def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_conf
             db.flush()
             doc_id = document.id
             db.add(RecognitionJob(document_id=doc_id, status="READY", pages=[]))
+            stale = enqueue(
+                db, healthy, "index_recognition",
+                {
+                    "document_id": doc_id, "recognition_id": 0,
+                    "document_version": "V1", "fact_revision": "0",
+                    "model_revision": "previous-model",
+                },
+            )
+            old_task = db.get(Task, stale)
+            assert old_task is not None
+            finish(old_task, "DEAD_LETTER", "合成旧模型失败")
 
         queue = Queue(factory)
         queue_qa_backfill(app, queue, Event())
+        queue_qa_backfill(app, queue, Event())
         with factory() as db:
-            scheduled = db.scalars(select(Task).where(Task.kind == "index_recognition")).all()
+            scheduled = db.scalars(select(Task).where(
+                Task.kind == "index_recognition", Task.state == "QUEUED",
+            )).all()
             assert [(row.workspace_id, row.payload["document_id"]) for row in scheduled] == [
                 (healthy, doc_id)
             ]
+            new_payload = scheduled[0].payload
+            assert new_payload["model_revision"] != "previous-model"
+            assert (new_payload["document_version"], new_payload["fact_revision"]) == ("V1", "0")

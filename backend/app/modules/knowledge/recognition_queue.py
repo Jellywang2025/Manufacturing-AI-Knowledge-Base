@@ -81,15 +81,23 @@ def index_recognized_pages(
     published = [page.model_dump(mode="json") for page in pages]
     document_id, space_id = document.id, document.space_id
 
-    def snapshot(db: Session) -> qa_index.Stamp | None:
+    def snapshot(db: Session, config: ModelConfig) -> qa_index.Stamp | None:
         stamp = qa_index.source_stamps(db, workspace_id, {document_id}).get(document_id)
         if stamp is None or not eligible_for_index(db, document, workspace_id):
             return None
-        if claim is not None and (
-            stamp.recognition_id != (claim.payload.get("recognition_id") or 0)
-            or queue is None or queue.owned(db, claim) is None
-        ):
-            return None
+        if claim is not None:
+            payload = claim.payload
+            if (
+                stamp.recognition_id != (payload.get("recognition_id") or 0)
+                or queue is None or queue.owned(db, claim) is None
+            ):
+                return None
+            if payload.get("model_revision") is not None and (
+                payload["model_revision"] != gateway.embedding_revision(config)
+                or payload.get("document_version") != stamp.document_version
+                or payload.get("fact_revision") != str(stamp.fact_revision)
+            ):
+                return None
         return stamp
 
     def lock_current(db: Session) -> None:
@@ -108,7 +116,7 @@ def index_recognized_pages(
                 limit_lock_wait(db)
                 qa_index.cap_statement(db, perf_counter() + 2)
                 lock_current(db)
-                if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db) != expected:
+                if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db, config) != expected:
                     raise IndexChanged
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
@@ -118,7 +126,7 @@ def index_recognized_pages(
 
     with factory() as db:
         config, _ = effective_model(db, workspace_id, cipher, gateway)
-        if (stamp := snapshot(db)) is None:
+        if (stamp := snapshot(db, config)) is None:
             return
         job = db.get(RecognitionJob, document_id, populate_existing=True)
         if job is None or job.pages != published:
@@ -142,7 +150,7 @@ def index_recognized_pages(
             raise ModelUnavailable()
         with factory.begin() as db:
             lock_current(db)
-            if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db) != stamp:
+            if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db, config) != stamp:
                 return
             qa_index.replace_index(db, document_id, stamp, gateway.embedding_revision(config), entries)
     except IndexChanged:

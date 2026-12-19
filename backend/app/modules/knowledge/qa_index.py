@@ -14,6 +14,7 @@ from sqlalchemy import (
     Float,
     Integer,
     Select,
+    String,
     any_,
     cast,
     delete,
@@ -194,7 +195,14 @@ def schedule_missing(
     else:
         current = current.where(index_has_readers())
     source = current.subquery()
-    # 冷却窗口内保留该代次最后一次失败，避免提问循环创建失败任务。
+    running = Task.state.in_(("QUEUED", "RUNNING"))
+    task_revision = Task.payload["model_revision"].as_string()
+    same_generation = (
+        (Task.payload["document_version"].as_string() == source.c.document_version)
+        & (Task.payload["fact_revision"].as_string() == cast(source.c.fact_revision, String))
+        & (task_revision == model_revision)
+    )
+    # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
     task = (
         select(Task.id)
         .where(
@@ -204,15 +212,16 @@ def schedule_missing(
             func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
             == source.c.recognition_id,
             or_(
-                Task.state.in_(("QUEUED", "RUNNING")),
+                running & or_(task_revision.is_(None), same_generation),
                 (
-                    Task.state.in_(("FAILED", "DEAD_LETTER"))
+                    same_generation
+                    & Task.state.in_(("FAILED", "DEAD_LETTER"))
                     & (Task.available_at > ticks(utc_now()) - 300_000)
                 ),
             ),
         )
         .correlate(source)
-        .order_by(Task.state.in_(("QUEUED", "RUNNING")).desc(), Task.id.desc())
+        .order_by(running.desc(), Task.id.desc())
         .limit(1)
         .scalar_subquery()
     )
@@ -240,7 +249,13 @@ def schedule_missing(
                     db,
                     workspace,
                     "index_recognition",
-                    {"document_id": document_id, "recognition_id": recognition_id},
+                    {
+                        "document_id": document_id,
+                        "recognition_id": recognition_id,
+                        "document_version": version,
+                        "fact_revision": str(facts),
+                        "model_revision": model_revision,
+                    },
                 )
                 enqueued += 1
                 tasks[document_id] = active

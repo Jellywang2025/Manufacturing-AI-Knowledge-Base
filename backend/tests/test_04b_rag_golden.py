@@ -368,7 +368,7 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
                     INSERT INTO kb_qa_embedding (document_id, digest, dimensions, vector, terms, sources)
                     SELECT :document, md5(i::text), 512, CAST(:vector AS public.vector),
                            'fixture filler ' || i, CAST(:sources AS json)
-                    FROM generate_series(1, 8192) i
+                    FROM generate_series(1, 16384) i
                 """),
                     {
                         "document": doc,
@@ -376,7 +376,10 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
                         "sources": json.dumps([[1, [0.0, 0.0, 0.5, 0.5], "合成填充块", None]]),
                     },
                 )
-                db.execute(text("ANALYZE kb_qa_embedding"))
+            with app.state.database_engine.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as conn:
+                conn.exec_driver_sql("VACUUM (ANALYZE) kb_qa_embedding")
             timings = []
             vector_statements = []
             plans = []
