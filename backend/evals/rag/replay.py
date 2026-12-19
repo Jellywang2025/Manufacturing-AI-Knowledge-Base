@@ -99,15 +99,15 @@ def replay_model() -> Iterator[Replay]:
             form = json.loads(body)
             if self.path == "/v1/embeddings":
                 replay.embeddings.append((form["model"], form["input"]))
-                if replay.rate_limited_embeddings:
-                    replay.rate_limited_embeddings -= 1
-                    self.send_error(429)
-                    return
                 if replay.pause_embedding:
                     replay.embedding_received.set()
                     if not replay.resume_embedding.wait(replay.embedding_wait_seconds):
                         self.send_error(504)
                         return
+                if replay.rate_limited_embeddings:
+                    replay.rate_limited_embeddings -= 1
+                    self.send_error(429)
+                    return
                 self.json_reply(
                     {
                         "object": "list",

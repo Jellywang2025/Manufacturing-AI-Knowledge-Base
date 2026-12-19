@@ -164,12 +164,11 @@ def index_recognized_pages(
             raise ModelUnavailable()
         revision = gateway.embedding_revision(config)
         rows = qa_index.index_rows(entries, revision)
-        check_shutdown()
+        # 已完整返回的批次仍可提交。取消的调用已在上面退出，不能走到这里。
         with factory.begin() as db:
             lock_current(db)
             if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db, config) != stamp:
                 return
-            check_shutdown()
             qa_index.replace_index(db, document_id, stamp, revision, rows)
     except IndexChanged:
         return

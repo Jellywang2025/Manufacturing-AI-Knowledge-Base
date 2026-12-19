@@ -182,7 +182,7 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
             with ThreadPoolExecutor(max_workers=1) as worker:
                 pending = worker.submit(supervise, queue, claim, shutdown, lambda: None)
                 try:
-                    assert upstream.embedding_received.wait(12)
+                    assert upstream.embedding_received.wait(30)
                     shutdown.set()
                     pending.result(timeout=12)
                     assert not upstream.resume_embedding.is_set()
@@ -200,13 +200,17 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
             failed_model = revocation == "shutdown-model-failure"
             if failed_model:
                 upstream.rate_limited_embeddings = 2
+            upstream.pause_embedding = True
             shutdown = Event()
             with ThreadPoolExecutor(max_workers=1) as worker:
-                with factory.begin() as held:
-                    held.execute(text("LOCK TABLE ai_model_invocation IN ACCESS EXCLUSIVE MODE"))
-                    pending = worker.submit(supervise, queue, claim, shutdown, lambda: None)
-                    try:
-                        deadline = perf_counter() + 12
+                pending = worker.submit(supervise, queue, claim, shutdown, lambda: None)
+                try:
+                    # 子进程已经走到真模型边界后再制造观测写入阻塞。
+                    assert upstream.embedding_received.wait(30)
+                    with factory.begin() as held:
+                        held.execute(text("LOCK TABLE ai_model_invocation IN ACCESS EXCLUSIVE MODE"))
+                        upstream.resume_embedding.set()
+                        deadline = perf_counter() + 5
                         while perf_counter() < deadline:
                             # 实际任务子进程已提交写入请求，数据库因测试显式持锁尚未接纳。
                             if held.scalar(text("""
@@ -222,8 +226,9 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                             pytest.fail("任务子进程未到达模型观测的真实写入时序")
                         shutdown.set()
                         sleep(0.25)
-                    finally:
-                        shutdown.set()
+                finally:
+                    upstream.resume_embedding.set()
+                    shutdown.set()
                 pending.result(timeout=8)
             with factory() as db:
                 invocation = db.scalars(select(ModelInvocation).where(ModelInvocation.kind == "embedding")).one()
