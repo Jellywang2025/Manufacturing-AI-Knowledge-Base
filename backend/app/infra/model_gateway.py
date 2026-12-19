@@ -369,6 +369,17 @@ class ModelGateway:
         return not self._mock and bool(config.base_url and config.model_name.strip())
 
     @contextmanager
+    def _guarded_authority(self, guard: AuthorizeBody) -> Iterator[None]:
+        # 事务迟到时保留容量，直到实际退出，避免取消后积压取连接的线程。
+        if not self._authorization_slots.acquire(blocking=False):
+            raise ModelUnavailable
+        try:
+            with guard():
+                yield
+        finally:
+            self._authorization_slots.release()
+
+    @contextmanager
     def _observe(
         self,
         kind: str,
@@ -527,20 +538,9 @@ class ModelGateway:
             raise ModelUnavailable
         denied: Exception | None = None
 
-        @contextmanager
-        def guarded_authority(guard: AuthorizeBody) -> Iterator[None]:
-            # 事务迟到时保留容量，直到实际退出，避免取消后积压取连接的线程。
-            if not self._authorization_slots.acquire(blocking=False):
-                raise ModelUnavailable
-            try:
-                with guard():
-                    yield
-            finally:
-                self._authorization_slots.release()
-
         def authorize_request() -> None:
             if authorize is not None:
-                with guarded_authority(authorize):
+                with self._guarded_authority(authorize):
                     pass
 
         bodies = ExitStack()
@@ -569,7 +569,7 @@ class ModelGateway:
         def hold_body_authority(guard: AuthorizeBody) -> Iterator[None]:
             nonlocal denied
             try:
-                with guarded_authority(guard):
+                with self._guarded_authority(guard):
                     yield
             except Exception as error:
                 denied = error
@@ -747,7 +747,7 @@ class ModelGateway:
 
                 def authorize_local_body() -> None:
                     if guard is not None:
-                        with guard():
+                        with self._guarded_authority(guard):
                             pass
 
                 if local_timeout <= 0:

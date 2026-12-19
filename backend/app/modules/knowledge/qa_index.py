@@ -219,6 +219,14 @@ def schedule_missing(
     else:
         current = current.where(index_has_readers())
     source = current.subquery()
+    unindexed = (
+        select(source)
+        .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
+        .where(IndexedDocument.document_id.is_(None))
+    )
+    # 已齐备的工作空间无需构造和执行失败冷却、任务查找及入队查询。
+    if db.scalar(unindexed.with_only_columns(source.c.document_id).limit(1)) is None:
+        return IndexBatch(sources={}, existing=0, enqueued=0, tasks={}, more=False)
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
     # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
@@ -240,7 +248,7 @@ def schedule_missing(
         & (task_revision == model_revision)
     )
     # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
-    task = (
+    latest_task = (
         select(Task.id)
         .where(
             Task.workspace_id == workspace,
@@ -248,32 +256,28 @@ def schedule_missing(
             Task.payload["document_id"].as_integer() == source.c.document_id,
             func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
             == source.c.recognition_id,
-            or_(
-                running & or_(task_revision.is_(None), same_generation),
-                (
-                    same_generation
-                    & same_credential
-                    & Task.state.in_(("FAILED", "DEAD_LETTER"))
-                    & (Task.available_at > ticks(utc_now()) - 300_000)
-                ),
-            ),
         )
         .correlate(source)
-        .order_by(running.desc(), Task.id.desc())
+        .order_by(Task.id.desc())
         .limit(1)
-        .scalar_subquery()
     )
+    running_task = latest_task.where(running, or_(task_revision.is_(None), same_generation))
+    failed_task = latest_task.where(
+        same_generation,
+        same_credential,
+        Task.state.in_(("FAILED", "DEAD_LETTER")),
+        Task.available_at > ticks(utc_now()) - 300_000,
+    )
+    task = func.coalesce(running_task.scalar_subquery(), failed_task.scalar_subquery())
     missing = (
-        select(source, task.label("task"), credential_revision.label("credential_revision"))
-        .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
-        .where(IndexedDocument.document_id.is_(None))
+        unindexed.add_columns(task.label("task"))
         .order_by(source.c.document_id)
         .limit(limit + 1)
     )
     candidates = db.execute(missing).all()
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for document_id, recognition_id, version, facts, active, credential in candidates[:limit]:
+    for document_id, recognition_id, version, facts, active in candidates[:limit]:
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
@@ -293,7 +297,7 @@ def schedule_missing(
                         "document_version": version,
                         "fact_revision": str(facts),
                         "model_revision": model_revision,
-                        "credential_revision": str(credential),
+                        "credential_revision": str(db.scalar(select(credential_revision))),
                     },
                 )
                 enqueued += 1

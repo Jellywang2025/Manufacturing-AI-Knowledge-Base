@@ -409,6 +409,9 @@ class AskRequest:
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
         self.preflight_started = perf_counter()
+        self.eligibility_elapsed = 0.0
+        self.vector_elapsed = 0.0
+        self.vector_authorize_elapsed = 0.0
         outcome = "failed"
         try:
             prepared = self.retrieve(question, parent_id)
@@ -434,13 +437,17 @@ class AskRequest:
             elapsed = perf_counter() - self.preflight_started
             logger.info(
                 "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
-                "total_preflight_ms=%.3f status=%s phase=%s",
+                "total_preflight_ms=%.3f status=%s phase=%s "
+                "eligibility_ms=%.3f vector_local_ms=%.3f vector_auth_ms=%.3f",
                 (elapsed - self.index_wait - max(0, self.external_vector)) * 1000,
                 self.index_wait * 1000,
                 max(0, self.external_vector) * 1000,
                 elapsed * 1000,
                 outcome,
                 self.phase,
+                (elapsed if self.phase == "eligibility" else self.eligibility_elapsed) * 1000,
+                self.vector_elapsed * 1000,
+                self.vector_authorize_elapsed * 1000,
             )
 
     def local_deadline(self) -> float:
@@ -584,6 +591,7 @@ class AskRequest:
             )
             if not batch.sources and db.scalar(allowed.limit(1)) is None:
                 return pending
+        self.eligibility_elapsed = perf_counter() - self.preflight_started
         self.phase = "index_wait"
         wait_deadline = perf_counter() + INDEX_WAIT_SECONDS
         waited_sources: dict[int, qa_index.Stamp] = {}
@@ -623,7 +631,9 @@ class AskRequest:
                 with self.factory() as db:
                     self.verify_snapshot(db, pending, waited_sources, deadline)
             finally:
-                vector_authority_budget -= perf_counter() - started
+                elapsed = perf_counter() - started
+                self.vector_authorize_elapsed += elapsed
+                vector_authority_budget -= elapsed
             if vector_authority_budget <= 0:
                 raise qa_index.RetrievalTimeout
             yield
@@ -631,6 +641,7 @@ class AskRequest:
         if self.gateway.embedding_available(config):
             self.check_local_budget()
             query_text = f"{topic}\n{question}" if topic is not None else question
+            vector_started = perf_counter()
             try:
                 (query,) = self.gateway.embeddings(
                     config,
@@ -643,6 +654,8 @@ class AskRequest:
             except ModelUnavailable:
                 # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。
                 pass
+            finally:
+                self.vector_elapsed = perf_counter() - vector_started - max(0, self.external_vector)
 
         self.phase = "ranking"
         while True:

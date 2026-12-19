@@ -328,7 +328,7 @@ def materials(
     return material_for_documents(db, eligible, formal_evidence_query(context))
 
 
-def worker_materials(db: Session, document_id: int) -> list[Material]:
+def load_worker_materials(db: Session, document_id: int) -> Callable[[], list[Material]]:
     # 调用者已验证真实读者资格。工作进程只载入指定原件当前的正式事实。
     eligible = select(Document.id).where(Document.id == document_id, formal_document_condition())
     formal = (
@@ -336,46 +336,62 @@ def worker_materials(db: Session, document_id: int) -> list[Material]:
         .join(ReviewFact, ReviewFact.current_evidence_id == FormalEvidence.id)
         .where(ReviewFact.active)
     )
-    return material_for_documents(db, eligible, formal)
+    return load_material_rows(db, eligible, formal)
 
 
 def material_for_documents(
     db: Session, eligible: Select[tuple[int]], formal: Select[tuple[FormalEvidence]],
 ) -> list[Material]:
+    return load_material_rows(db, eligible, formal)()
+
+
+def load_material_rows(
+    db: Session, eligible: Select[tuple[int]], formal: Select[tuple[FormalEvidence]],
+) -> Callable[[], list[Material]]:
     documents = db.execute(
         select(Document.id, Document.filename, RecognitionJob.pages)
         .join(RecognitionJob, RecognitionJob.document_id == Document.id)
         .where(Document.id.in_(eligible))
         .order_by(Document.id)
     ).all()
-    exclusions: dict[int, ReviewExclusions] = defaultdict(ReviewExclusions)
-    for row in db.scalars(select(ReviewFact).where(ReviewFact.document_id.in_(eligible))):
-        exclusions[row.document_id].add(row.field, row.data)
-    facts: dict[int, list[Source]] = defaultdict(list)
-    if exclusions:
+    review_rows = db.scalars(select(ReviewFact).where(ReviewFact.document_id.in_(eligible))).all()
+    old_rows: Sequence[FormalEvidence] = ()
+    formal_rows: Sequence[FormalEvidence] = ()
+    if review_rows:
         # 包含旧证据框。更正可移动原文定位，旧框和重复旧表述仍不得回到正文。
-        for row in db.scalars(
+        old_rows = db.scalars(
             select(FormalEvidence).where(FormalEvidence.document_id.in_(eligible))
-        ):
-            exclusions[row.document_id].add(row.field, row.data)
-        for row in db.scalars(
+        ).all()
+        formal_rows = db.scalars(
             formal.where(FormalEvidence.document_id.in_(eligible)).order_by(FormalEvidence.id)
-        ):
+        ).all()
+
+    def assemble() -> list[Material]:
+        # 这里只读已载入的行，工作进程可以在释放连接后再校验页面和切块。
+        exclusions: dict[int, ReviewExclusions] = defaultdict(ReviewExclusions)
+        facts: dict[int, list[Source]] = defaultdict(list)
+        for row in review_rows:
+            exclusions[row.document_id].add(row.field, row.data)
+        for row in old_rows:
+            exclusions[row.document_id].add(row.field, row.data)
+        for row in formal_rows:
             if source := formal_source(row):
                 facts[row.document_id].append(source)
-    result = []
-    for document_id, filename, pages in documents:
-        for group in groups(facts[document_id]):
-            result.append(Material(document_id, filename, group))
-        result.extend(
-            recognized_material(
-                document_id,
-                filename,
-                (RecognitionPage.model_validate(page) for page in pages),
-                exclusions.get(document_id),
+        result = []
+        for document_id, filename, pages in documents:
+            for group in groups(facts[document_id]):
+                result.append(Material(document_id, filename, group))
+            result.extend(
+                recognized_material(
+                    document_id,
+                    filename,
+                    (RecognitionPage.model_validate(page) for page in pages),
+                    exclusions.get(document_id),
+                )
             )
-        )
-    return result
+        return result
+
+    return assemble
 
 
 def groups(sources: list[Source]) -> Iterable[tuple[Source, ...]]:

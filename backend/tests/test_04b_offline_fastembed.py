@@ -1,20 +1,28 @@
 """仅在显式提供已预置权重时运行真实离线向量服务。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from json import dumps
 from math import hypot, isclose
 from os import environ
 from pathlib import Path
 from secrets import token_urlsafe
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import QueuePool
 
 from app.core.config import Settings
-from app.infra.embed_client import EmbedClient
+from app.infra.db import make_session_factory
+from app.infra.embed_client import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EmbedClient
 from app.infra.embed_service import create_embedding_service
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 
 
 @pytest.mark.slow
@@ -94,3 +102,82 @@ def test_internal_embedding_rechecks_before_sending_private_input(
         finally:
             server.shutdown()
             worker.join()
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_internal_embedding_limits_abandoned_authorizations_until_connections_return(
+    tmp_path: Path,
+) -> None:
+    release, all_returned, empty_bodies = Event(), Event(), Event()
+    lock = Lock()
+    bodies: list[bytes] = []
+    entered = returned = 0
+    capacity = 16
+    database = f"sqlite:///{(tmp_path / 'authorization.db').as_posix()}"
+    engine = create_engine(database, pool_size=capacity, max_overflow=0)
+    assert isinstance(engine.pool, QueuePool)
+    factory = make_session_factory(engine)
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            with lock:
+                bodies.append(body)
+                if len(bodies) == capacity + 1:
+                    empty_bodies.set()
+            if not body:
+                return
+            data = dumps({
+                "model": EMBEDDING_MODEL,
+                "dimensions": EMBEDDING_DIMENSIONS,
+                "vectors": [[1.0, *([0.0] * (EMBEDDING_DIMENSIONS - 1))]],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    @contextmanager
+    def authorize() -> Iterator[None]:
+        nonlocal entered, returned
+        with factory() as db:
+            db.execute(text("SELECT 1"))
+            with lock:
+                entered += 1
+            assert release.wait(30)
+            yield
+        with lock:
+            returned += 1
+            if returned == capacity:
+                all_returned.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        gateway = ModelGateway(Settings(
+            database_url=SecretStr(database),
+            app_secret_encryption_key=SecretStr(token_urlsafe(32)),
+            worker_embedding_url=f"http://127.0.0.1:{server.server_port}/internal/embed",
+            worker_embedding_token=SecretStr(token_urlsafe(32)),
+        ))
+        config = ModelConfig(base_url="", model_name=EMBEDDING_MODEL)
+        try:
+            assert gateway.uses_local_embeddings
+            for _ in range(capacity + 1):
+                with pytest.raises(ModelUnavailable):
+                    gateway.embeddings(config, ["合成授权验证"], authorize=authorize, local_timeout=0.45)
+            assert entered == capacity == engine.pool.checkedout()
+            assert empty_bodies.wait(4) and bodies == [b""] * (capacity + 1), len(bodies)
+            release.set()
+            assert all_returned.wait(4) and engine.pool.checkedout() == 0
+            vectors = gateway.embeddings(config, ["恢复后的合成检查"], authorize=authorize)
+            assert len(vectors[0]) == EMBEDDING_DIMENSIONS and vectors[0][0] == 1.0
+            assert bodies[-1] and entered == returned == capacity + 1
+            assert engine.pool.checkedout() == 0
+        finally:
+            release.set()
+            server.shutdown()
+            worker.join(5)
+            engine.dispose()

@@ -450,7 +450,7 @@ def compact(value: str) -> str:
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("fault", ["pool", "slow_acl", "before_headers", "before_body"])
+@pytest.mark.parametrize("fault", ["pool", "slow_acl", "before_headers", "before_body", "retry"])
 def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
     open_client: OpenClient,
     isolated_env: dict[str, str],
@@ -488,6 +488,7 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
             assert isinstance(engine.pool, QueuePool)
             timed_authority = Event()
             authority_delayed = Event()
+            upstream.rate_limited_embeddings = int(fault == "retry")
             header_writes = 0
             handle = httpx.AsyncHTTPTransport.handle_async_request
 
@@ -502,6 +503,7 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         if (fault, name) in {
                             ("before_headers", "http11.send_request_headers.started"),
                             ("before_body", "http11.send_request_headers.complete"),
+                            ("retry", "http11.send_request_headers.complete"),
                         }:
                             timed_authority.set()
                         await original(name, details)
@@ -518,8 +520,13 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                     cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
                     budget_ms, = cursor.fetchone()
                     assert 0 < budget_ms <= 500
-                    for _ in range(3):
-                        cursor.execute("SELECT pg_sleep(%s)", (budget_ms * 0.00048,))
+                    if fault == "retry":
+                        # 首次出站正常，只让随后 150ms 的退避耗尽余量。
+                        assert budget_ms >= 100
+                        cursor.execute("SELECT pg_sleep(%s)", ((budget_ms - 90) / 1000,))
+                    else:
+                        for _ in range(3):
+                            cursor.execute("SELECT pg_sleep(%s)", (budget_ms * 0.00048,))
                 authority_delayed.set()
 
             try:
@@ -546,10 +553,11 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         assert_status(failed, 409)
                         assert failed.json()["detail"] == "问答检索暂忙，请稍后重试"
                         assert "CF-2621" not in failed.text and 0.30 <= elapsed < 4
-                        assert header_writes == (1 if fault == "before_body" else 0)
-                        assert len(upstream.embeddings) == embeddings_before
+                        assert header_writes == int(fault in {"before_body", "retry"})
+                        assert len(upstream.embeddings) == embeddings_before + int(fault == "retry")
+                        assert upstream.rate_limited_embeddings == 0
                         assert len(upstream.prompts) == prompts_before
-                        assert authority_delayed.is_set() == (fault in {"before_headers", "before_body"})
+                        assert authority_delayed.is_set() == (fault in {"before_headers", "before_body", "retry"})
                         assert engine.pool.checkedout() == (1 if fault == "pool" else 0)
                     assert engine.pool.checkedout() == 0
                     with engine.connect() as connection:

@@ -21,9 +21,9 @@ from app.modules.knowledge.qa_material import (
     MODEL_BATCH,
     eligible_for_index,
     index_has_readers,
+    load_worker_materials,
     lock_material,
     lock_readers,
-    worker_materials,
 )
 from app.modules.knowledge.recognition import (
     OcrChildError,
@@ -131,7 +131,8 @@ def index_recognized_pages(
         job = db.get(RecognitionJob, document_id, populate_existing=True)
         if job is None or job.pages != published:
             return
-        chunks = worker_materials(db, document_id)
+        assemble = load_worker_materials(db, document_id)
+    chunks = assemble()
     use_vectors = gateway.embedding_available(config)
     if not use_vectors and not gateway.mock_mode:
         raise ModelUnavailable()

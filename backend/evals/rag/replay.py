@@ -42,6 +42,7 @@ class Replay:
     formats: list[str] = field(default_factory=list)
     rejected_formats: set[str] = field(default_factory=set)
     rate_limited_chats: int = 0
+    rate_limited_embeddings: int = 0
     oversized_chat: bool = False
     gzip_chat: bool = False
     drip_chat: bool = False
@@ -90,6 +91,10 @@ def replay_model() -> Iterator[Replay]:
             form = json.loads(body)
             if self.path == "/v1/embeddings":
                 replay.embeddings.append((form["model"], form["input"]))
+                if replay.rate_limited_embeddings:
+                    replay.rate_limited_embeddings -= 1
+                    self.send_error(429)
+                    return
                 if replay.pause_embedding:
                     replay.embedding_received.set()
                     if not replay.resume_embedding.wait(replay.embedding_wait_seconds):
