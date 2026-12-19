@@ -7,14 +7,12 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import Field
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
-    bearer,
     get_permission_context,
     get_web_context,
     require_web_permission,
@@ -39,6 +37,7 @@ from app.modules.analytics.schemas import Input
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.router import no_store
 from app.modules.system.schemas import Id
+from app.web_authority import Bearer, current_web_authority
 
 router = APIRouter(prefix="/analysis", tags=["场景分析与报告"], dependencies=[Depends(no_store)])
 PERMISSIONS = {
@@ -48,6 +47,15 @@ PERMISSIONS = {
 }
 require_playbook_read = require_web_permission(PLAYBOOK_READ)
 ReportRead = Annotated[PermissionContext, Depends(require_web_permission(REPORT_READ))]
+
+
+async def playbook_context(request: Request, credentials: Bearer) -> PermissionContext:
+    async with db_session(request) as db:
+        context = await run_in_threadpool(get_permission_context, request, db, credentials)
+        return require_playbook_read(get_web_context(context))
+
+
+PlaybookRead = Annotated[PermissionContext, Depends(playbook_context)]
 
 
 class RunInput(Input):
@@ -74,23 +82,22 @@ class ShareInput(Input):
 async def run(
     form: RunInput,
     request: Request,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    context: PlaybookRead,
+    credentials: Bearer,
 ) -> RunView:
     state = request.app.state
     storage, gateway, cipher = state.storage_provider, state.model_gateway, state.credential_cipher
 
-    def snapshot(db: Session) -> tuple[PermissionContext, AnalysisResult, GuidanceRequest | None]:
-        context = require_playbook_read(
-            get_web_context(get_permission_context(request, db, credentials))
-        )
+    def snapshot(db: Session) -> tuple[AnalysisResult, GuidanceRequest | None]:
+        current_web_authority(request, db, context, credentials)
         result = playbook_service.calculate_otc_facts(
             context, form.scene, form.business_date, db=db, storage=storage,
         )
         guidance = playbook_service.prepare_guidance(result, db, context, gateway, cipher)
-        return context, result, guidance
+        return result, guidance
 
     async with db_session(request) as db:
-        context, result, guidance = await run_in_threadpool(snapshot, db)
+        result, guidance = await run_in_threadpool(snapshot, db)
 
     def check_guidance(db: Session, prepared: GuidanceRequest, *, body: bool) -> None:
         workspace = context.selected_workspace()
@@ -101,6 +108,8 @@ async def run(
             playbook_service.require_guidance_basis(db, context, result, prepared)
         else:
             playbook_service.require_analysis(db, verify_scope(db, context), result.scene)
+        # 权限行锁可能需要等待，放行前用原令牌重新检查到期时间。
+        current_web_authority(request, db, context, credentials)
 
     async def verify_outbound(prepared: GuidanceRequest, *, body: bool) -> None:
         async with db_session(request) as db:
@@ -134,6 +143,7 @@ async def run(
                 db, context.selected_workspace(), cipher, gateway, guidance.config,
             )
         playbook_service.apply_model_advice(result, guidance, advice)
+        current_web_authority(request, db, context, credentials)
         analysis_id = report_service.record_run(db, context, result)
         db.commit()
         return RunView(analysis_id=analysis_id, **result.model_dump())
