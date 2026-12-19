@@ -37,6 +37,7 @@ from app.modules.knowledge.permissions import (
     MANAGE,
     READ,
     UPLOAD,
+    _space_lookup,
     current_operation_condition,
     document_access,
     readable_document_ids,
@@ -87,15 +88,9 @@ def space_for(
     lock: bool = False,
     operation: str | None = None,
 ) -> Space:
-    query = (
-        select(Space)
-        .where(space_condition(context), Space.id == space_id)
-        .execution_options(populate_existing=True)
-    )
-    if operation is not None:
-        query = query.where(current_operation_condition(context, operation))
-    space = db.scalar(query.with_for_update() if lock else query)
-    if space is None or (lock and db.scalar(query) is None):
+    (query, locked_query), params = _space_lookup(context, space_id, operation)
+    space = db.scalar(locked_query if lock else query, params)
+    if space is None or (lock and db.scalar(query, params) is None):
         raise HTTPException(404, "资料空间不存在或无权访问", headers=NO_STORE)
     return space
 
