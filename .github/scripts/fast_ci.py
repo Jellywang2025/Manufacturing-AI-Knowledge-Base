@@ -16,6 +16,8 @@ from pathlib import Path
 SHARDS = 3
 LIMIT_SECONDS = 180
 LIMIT_NS = LIMIT_SECONDS * 10**9
+# 真实 CI 时间戳为 Unix 纳秒，拒绝把 Unix 秒或毫秒当纳秒的回执。
+MIN_UNIX_NS = 10**18
 
 # 以 6ecb1d2 的完整诊断进程 CPU 秒估算已有模块的开销，新增模块按用例数分配。
 MODULE_COST = {
@@ -58,7 +60,9 @@ class GateError(ValueError):
 
 
 def fingerprint(nodes: list[str]) -> dict:
-    if not nodes or any(not isinstance(node, str) or not node for node in nodes):
+    if not isinstance(nodes, list) or not nodes or any(
+        not isinstance(node, str) or not node for node in nodes
+    ):
         raise GateError("Missing or invalid pytest node IDs")
     if len(set(nodes)) != len(nodes):
         raise GateError("Duplicate pytest node IDs")
@@ -148,7 +152,7 @@ def verify(planned: list[dict], reports: dict, prepare_result: str, matrix_resul
         actual = reports[f"shard_{index}"]
         check_coverage(shard, actual, index)
         start, end = actual.get("start_ns"), actual.get("end_ns")
-        if type(start) is not int or type(end) is not int or not 0 < start < end:
+        if type(start) is not int or type(end) is not int or not MIN_UNIX_NS <= start < end:
             raise GateError(f"Invalid clock readings for fast shard {index}")
         starts.append(start)
         ends.append(end)
@@ -172,6 +176,11 @@ def pytest_runtest_logreport(report):
         _skipped.add(report.nodeid)
 
 
+def pytest_collectreport(report):
+    if report.skipped:
+        _skipped.add(report.nodeid)
+
+
 def pytest_sessionfinish(session):
     if hasattr(session.config, "workerinput"):
         return
@@ -181,7 +190,20 @@ def pytest_sessionfinish(session):
     Path(os.environ["MAKB_FAST_REPORT"]).write_text(json.dumps(report), encoding="utf-8")
 
 
-def run_pytest(args: list[str], *, timed: bool = False) -> tuple[dict, int, int]:
+def read_nodes(report: object) -> list[str]:
+    if not isinstance(report, dict):
+        raise GateError("Malformed pytest report")
+    nodes, skipped = report.get("nodes"), report.get("skipped")
+    if not isinstance(nodes, list) or not isinstance(skipped, list):
+        raise GateError("Malformed pytest report: expected node ID lists")
+    if any(not isinstance(node, str) or not node for node in [*nodes, *skipped]):
+        raise GateError("Malformed pytest report: expected nonempty node IDs")
+    if skipped:
+        raise GateError(f'Pytest skipped: {", ".join(skipped)}')
+    return nodes
+
+
+def run_pytest(args: list[str], *, timed: bool = False) -> tuple[list[str], int, int]:
     command = ["uv", "run", "pytest", "-m", "not slow", *args, "-p", "fast_ci"]
     if timed:
         timeout = shutil.which("timeout")
@@ -197,7 +219,7 @@ def run_pytest(args: list[str], *, timed: bool = False) -> tuple[dict, int, int]
         start_ns = time.time_ns()
         subprocess.run(command, env=env, check=True)
         end_ns = time.time_ns()
-        return json.loads(path.read_text(encoding="utf-8")), start_ns, end_ns
+        return read_nodes(json.loads(path.read_text(encoding="utf-8"))), start_ns, end_ns
 
 
 def job_output(name: str, value: object) -> None:
@@ -215,8 +237,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "plan":
-        report, _, _ = run_pytest(["--collect-only", "-n", "0", "-qq"])
-        planned = plan(report["nodes"])
+        nodes, _, _ = run_pytest(["--collect-only", "-n", "0", "-qq"])
+        planned = plan(nodes)
         for index, shard in enumerate(planned):
             print(f'Fast shard {index}: {shard["count"]} cases in {len(shard["modules"])} modules')
         job_output("plan", planned)
@@ -226,10 +248,8 @@ def main() -> None:
     if args.command == "run":
         check_plan(planned)
         shard = planned[args.shard]
-        report, start_ns, end_ns = run_pytest(["-n", "auto", *shard["modules"]], timed=True)
-        if report["skipped"]:
-            raise GateError(f'Fast shard {args.shard} skipped: {", ".join(report["skipped"])}')
-        actual = fingerprint(report["nodes"])
+        nodes, start_ns, end_ns = run_pytest(["-n", "auto", *shard["modules"]], timed=True)
+        actual = fingerprint(nodes)
         check_coverage(shard, actual, args.shard)
         job_output(f"shard_{args.shard}", {**actual, "start_ns": start_ns, "end_ns": end_ns})
         return

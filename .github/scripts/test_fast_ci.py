@@ -1,6 +1,12 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from fast_ci import GateError, fingerprint, plan, verify
+from fast_ci import GateError, fingerprint, plan, read_nodes, verify
 
 SECOND = 10**9
 START = 1_790_000_000 * SECOND
@@ -42,6 +48,7 @@ class FastGateTest(unittest.TestCase):
         for updates in (
             {"start_ns": "bad"},
             {"start_ns": True},
+            {"start_ns": START // SECOND, "end_ns": START // SECOND + 181},
             {"start_ns": self.results["shard_0"]["end_ns"]},
             {"sha256": "0" * 64},
             {"count": self.results["shard_0"]["count"] - 1},
@@ -66,3 +73,35 @@ class FastGateTest(unittest.TestCase):
         self.plan[1]["modules"].append(self.plan[0]["modules"][0])
         with self.assertRaises(GateError):
             verify(self.plan, self.results, "success", "success")
+
+    def test_malformed_pytest_report_is_rejected(self):
+        self.assertEqual(read_nodes({"nodes": NODES, "skipped": []}), NODES)
+        for report in (
+            {"nodes": dict.fromkeys(NODES), "skipped": []},
+            {"nodes": NODES, "skipped": None},
+            {"nodes": NODES, "skipped": [42]},
+        ):
+            with self.subTest(report=report), self.assertRaises(GateError):
+                read_nodes(report)
+
+    def test_skip_during_real_collection_rejects_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_kept.py").write_text("def test_kept(): pass\n", encoding="utf-8")
+            (root / "test_skipped.py").write_text(
+                'import pytest\npytest.importorskip("ci_probe_missing_module_8e729b")\n',
+                encoding="utf-8",
+            )
+            output = root / "collection.json"
+            env = dict(
+                os.environ,
+                MAKB_FAST_REPORT=str(output),
+                PYTHONPATH=str(Path(__file__).resolve().parent),
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q", "-p", "fast_ci"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("test_kept.py::test_kept", result.stdout)
+            with self.assertRaisesRegex(GateError, "test_skipped.py"):
+                read_nodes(json.loads(output.read_text(encoding="utf-8")))

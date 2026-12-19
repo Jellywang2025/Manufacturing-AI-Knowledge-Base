@@ -34,7 +34,7 @@ jobs:
       - name: Verify and plan the fast shards
         id: fast_plan
         run: |
-          python -B -m unittest discover -s ../.github/scripts -p test_fast_ci.py
+          uv run python -B -m unittest discover -s ../.github/scripts -p test_fast_ci.py
           python -B ../.github/scripts/fast_ci.py plan
   backend-fast:
     name: backend-fast (${{ matrix.shard }})
