@@ -1,3 +1,4 @@
+from os import environ
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,12 @@ from fastapi import FastAPI
 from sqlalchemy import text
 
 from app.modules.system.models import SystemConfig
-from tests.sqlite_case_template import SqliteCaseFiles
+from tests.sqlite_case_template import (
+    SqliteCaseFiles,
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+)
 from tests.test_system_contract import (
     API,
     CHANGED_PASSWORD,
@@ -24,7 +30,9 @@ def test_case_template_replay_keeps_private_state_and_real_credentials(
     open_client: OpenClient, isolated_env: dict[str, str], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("JWT_SIGNING_KEY", raising=False)
+    for key in tuple(environ):
+        if key.casefold() == "jwt_signing_key":
+            monkeypatch.delenv(key)
     with open_client() as client:
         original_token = admin_token(client, isolated_env)
         workspace = create_workspace(client, original_token, "starter", "起始数据")
@@ -72,7 +80,8 @@ def test_case_template_replay_keeps_private_state_and_real_credentials(
 
 
 def test_case_template_rejects_key_bound_configuration(
-    open_client: OpenClient, isolated_env: dict[str, str],
+    request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with open_client() as client:
         token = admin_token(client, isolated_env)
@@ -87,3 +96,20 @@ def test_case_template_rejects_key_bound_configuration(
             db.commit()
         with pytest.raises(AssertionError, match="每例密钥"):
             SqliteCaseFiles.capture(isolated_env)
+
+    # 与真正应用相同，从当前用例目录的 dotenv 配置读取小写签名字段。
+    for key in tuple(environ):
+        if key.casefold() == "jwt_signing_key":
+            monkeypatch.delenv(key)
+    Path(".env").write_text(
+        f"jwt_signing_key={Fernet.generate_key().decode('ascii')}\n", encoding="utf-8"
+    )
+    templates: SqliteCaseTemplates = {}
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, templates, "explicit-signing-key",
+        lambda client: client.get(f"{API}/health").status_code,
+        lambda status: status,
+        lambda _client, status: status,
+    ) as status:
+        assert status == 200
+    assert not templates

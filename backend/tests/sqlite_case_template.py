@@ -10,6 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import make_url
 
+from app.core.config import Settings
+
 
 @dataclass(frozen=True)
 class SqliteCaseFiles:
@@ -97,8 +99,24 @@ def prepared_sqlite_case[Seed, Case](
         and all(environ.get(name) == environment[name] for name in standard)
         and make_url(environment["DATABASE_URL"]).get_backend_name() == "sqlite"
         and environment["STORAGE_BACKEND"] == "local"
-        and not environ.get("JWT_SIGNING_KEY")
     )
+    if can_restore:
+        # 与应用使用同一配置解析，涵盖 dotenv 和不区分大小写的环境变量。
+        settings = Settings()  # pyright: ignore[reportCallIssue]
+        signing_key = settings.jwt_signing_key
+        can_restore = (
+            (signing_key is None or not signing_key.get_secret_value())
+            and settings.database_url.get_secret_value() == environment["DATABASE_URL"]
+            and settings.storage_backend == "local"
+            and settings.storage_local_root == Path(environment["STORAGE_LOCAL_ROOT"])
+            and settings.duckdb_data_dir == Path(environment["DUCKDB_DATA_DIR"])
+            and settings.app_secret_encryption_key.get_secret_value()
+            == environment["APP_SECRET_ENCRYPTION_KEY"]
+            and settings.sqlite_inline_worker
+            and settings.bootstrap_fde_admin_username == environment["BOOTSTRAP_FDE_ADMIN_USERNAME"]
+            and settings.bootstrap_fde_admin_password.get_secret_value()
+            == environment["BOOTSTRAP_FDE_ADMIN_PASSWORD"]
+        )
     if not can_restore:
         with open_client() as client:
             yield provision(client)
