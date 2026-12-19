@@ -1,8 +1,14 @@
 """工单 #21 · AC-04。通过正式登录、分析、报告库与系统审计入口验证留档和分享。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from decimal import Decimal
+from threading import Event
 
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from test_analytics_playbook_contract import (
     COLLECTION,
     PRIVATE_AMOUNT,
@@ -19,7 +25,7 @@ from test_analytics_playbook_contract import playbook_case as playbook_case  # n
 
 from tests.test_analytics_overview_contract import OVERVIEW, checked, read, read_list
 from tests.test_metric_ruling_contract import SIGN
-from tests.test_system_contract import API, AUDIT_LOGS, JsonObject, serialized
+from tests.test_system_contract import API, AUDIT_LOGS, DEPARTMENTS, ROLES, JsonObject, serialized
 
 REPORTS = f"{API}/analysis/reports"  # 拟定资源入口
 REPORT_TITLE = "专项合同回款核对"
@@ -65,6 +71,7 @@ def export_snapshot(case: PlaybookCase, path: str) -> JsonObject:
     return exported.json()["snapshot"]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_ac04_fresh_report_library_has_a_private_list_entry_point(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -73,6 +80,8 @@ def test_ac04_fresh_report_library_has_a_private_list_entry_point(
     assert read_list(case.client, case.employee.auth, REPORTS) == []
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac04_saved_analysis_stays_private_and_the_export_is_an_immutable_snapshot(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -122,6 +131,7 @@ def test_ac04_saved_analysis_stays_private_and_the_export_is_an_immutable_snapsh
     assert export_snapshot(case, path) == snapshot
 
 
+@pytest.mark.case_account_logins("chair", "employee", "manager", "outsider", "dept_reader", "custom_reader")
 def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_selected_grant(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -144,6 +154,7 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
         for row in read_list(client, case.admin, AUDIT_LOGS)
     )
     confirmed = {**target, "acknowledge_restricted": True}
+    checked(client.post(share, headers=case.chair.auth, json=confirmed), 200, 204)
     checked(client.post(share, headers=case.chair.auth, json=confirmed), 200, 204)
     assert read(client, case.employee.sign_in(client), path)["id"] == report_id
     assert report_id in {item["id"] for item in read_list(client, case.employee.auth, REPORTS)}
@@ -187,6 +198,10 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
     (grant,) = shares
     assert (grant["user_id"], grant["resource_id"]) == (case.chair.id, report_id)
     assert datetime.fromisoformat(grant["created_at"]).tzinfo is not None
+    assert grant["diff"] == {
+        "before": {"user_ids": [], "department_ids": []},
+        "after": {"user_ids": [case.employee.id], "department_ids": []},
+    }
 
     # 部门分享用第二份独立快照，验证分享后同部门与对照部门的真实可见差异。
     department_title = "部门回款留档"
@@ -210,3 +225,67 @@ def test_ac04_restricted_sharing_requires_acknowledgment_and_audits_only_the_sel
     checked(client.get(second_path, headers=case.custom_reader.auth), 403, 404)
     checked(client.get(second_path, headers=case.outsider.auth), 403, 404)
     assert read(client, case.chair.auth, path)["snapshot"] == report["snapshot"]
+
+
+@pytest.mark.parametrize("revoke", ["department", "role"])
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_ac01_revocation_defeats_in_flight_report_share_to_an_earlier_account(
+    playbook_case: PlaybookCase,
+    revoke: str,
+) -> None:
+    case = playbook_case
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    engine: Engine = app.state.session_factory.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        pytest.skip("用 PostgreSQL 独立事务测试分享与组织撤权竞争")
+    sender, recipient = case.employee, case.manager
+    assert int(recipient.id) < int(sender.id)
+    payload = run_analysis(case, sender, COLLECTION)
+    saved = case.client.post(
+        REPORTS,
+        headers=sender.auth,
+        json={
+            "analysis_id": payload["analysis_id"],
+            "title": "并发分享验证",
+        },
+    )
+    checked(saved, 200, 201)
+    report_id = saved.json()["id"]
+    if revoke == "department":
+        revoke_path = f"{DEPARTMENTS}/{case.sales}/disable"
+    else:
+        role_id = read(case.client, recipient.auth, f"{API}/auth/me")["role_ids"][0]
+        revoke_path = f"{ROLES}/{role_id}/disable"
+    ready, proceed = Event(), Event()
+
+    def pause_share(_conn, _cursor, statement, _params, _context, _many) -> None:
+        if "pg_advisory_xact_lock(73572100" in statement and not ready.is_set():
+            ready.set()
+            assert proceed.wait(8)
+
+    event.listen(engine, "before_cursor_execute", pause_share)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            share = requests.submit(
+                case.client.post,
+                f"{REPORTS}/{report_id}/share",
+                headers=sender.auth,
+                json={
+                    "user_ids": [recipient.id],
+                    "department_ids": [],
+                    "acknowledge_restricted": True,
+                },
+            )
+            try:
+                assert ready.wait(6)
+                disabled = requests.submit(case.client.post, revoke_path, headers=case.admin)
+                checked(disabled.result(timeout=5), 204)
+            finally:
+                proceed.set()
+            checked(share.result(timeout=6), 401, 403, 404, 422)
+    finally:
+        event.remove(engine, "before_cursor_execute", pause_share)
+    rows = read_list(case.client, case.admin, AUDIT_LOGS)
+    assert all(row["action"] != SHARE_ACTION or row["resource_id"] != report_id for row in rows)

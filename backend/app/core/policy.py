@@ -4,8 +4,9 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, String, and_, cast, literal, or_, select
+from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
 from app.core.security import TOKEN_PREFIX, SessionTokens, hash_mcp_token
 from app.infra.db import Database
@@ -66,6 +67,83 @@ def descendants(db: Session, workspace_id: int, dept_id: int) -> Sequence[Depart
     ).all()
 
 
+def active_department(db: Session, workspace_id: int, dept_id: int) -> bool:
+    department = db.scalar(
+        select(Department)
+        .where(Department.id == dept_id, Department.workspace_id == workspace_id)
+        .execution_options(populate_existing=True)
+    )
+    if not department or not department.is_active or department.deleted_at is not None:
+        return False
+    ancestors = [int(item) for item in department.ancestors.split(",") if item != "0"]
+    if not ancestors:
+        return True
+    active = db.scalars(
+        select(Department.id).where(
+            Department.workspace_id == workspace_id,
+            Department.id.in_(ancestors),
+            Department.is_active,
+            Department.deleted_at.is_(None),
+        )
+    ).all()
+    return set(active) == set(ancestors)
+
+
+def active_user(db: Session, user: User) -> bool:
+    return (
+        user.is_active
+        and user.deleted_at is None
+        and (
+            user.dept_id is None
+            or (
+                user.workspace_id is not None
+                and active_department(db, user.workspace_id, user.dept_id)
+            )
+        )
+    )
+
+
+def active_department_condition(
+    workspace: int | None | SQLCoreOperations[int | None],
+    department_id: int | None | SQLCoreOperations[int | None],
+) -> ColumnElement[bool]:
+    department = aliased(Department)
+    ancestor = aliased(Department)
+    inactive_ancestor = (
+        select(ancestor.id)
+        .where(
+            ancestor.workspace_id == department.workspace_id,
+            (literal(",") + department.ancestors + literal(",")).like(
+                literal("%,") + cast(ancestor.id, String) + literal(",%")
+            ),
+            or_(~ancestor.is_active, ancestor.deleted_at.is_not(None)),
+        )
+        .correlate(department)
+        .exists()
+    )
+    return (
+        select(department.id)
+        .where(
+            department.workspace_id == workspace,
+            department.id == department_id,
+            department.is_active,
+            department.deleted_at.is_(None),
+            ~inactive_ancestor,
+        )
+        .correlate_except(department)
+        .exists()
+    )
+
+
+def active_user_condition() -> ColumnElement[bool]:
+    return and_(
+        User.is_active,
+        User.deleted_at.is_(None),
+        ~User.must_change_password,
+        or_(User.dept_id.is_(None), active_department_condition(User.workspace_id, User.dept_id)),
+    )
+
+
 def workspace_target(request: Request) -> int | None:
     values = [
         *request.headers.getlist("X-Workspace-Id"),
@@ -91,8 +169,8 @@ def _web_user(db: Session, request: Request, token: str) -> tuple[User, int]:
         user_id, version = session_tokens.verify(token)
     except ValueError:
         raise _unauthorized() from None
-    user = db.get(User, user_id)
-    if user is None or user.auth_version != version:
+    user = db.get(User, user_id, populate_existing=True)
+    if user is None or user.auth_version != version or not active_user(db, user):
         raise _unauthorized()
     return user, version
 
@@ -119,14 +197,22 @@ def _build_context(
     user_id = user.id if user else None
     dept_id = user.dept_id if user else None
     child_ids = (
-        frozenset(dept.id for dept in descendants(db, workspace_id, dept_id))
+        frozenset(
+            dept.id
+            for dept in descendants(db, workspace_id, dept_id)
+            if active_department(db, workspace_id, dept.id)
+        )
         if workspace_id is not None and dept_id is not None
         else frozenset()
     )
 
     roles: Sequence[Role] = ()
     if not admin:
-        query = select(Role).where(Role.workspace_id == workspace_id).order_by(Role.id)
+        query = (
+            select(Role)
+            .where(Role.workspace_id == workspace_id, Role.is_active, Role.deleted_at.is_(None))
+            .order_by(Role.id)
+        )
         if token and token.bound_role_id is not None:
             roles = db.scalars(query.where(Role.id == token.bound_role_id)).all()
             if not roles:
@@ -160,6 +246,8 @@ def _build_context(
                 .join(RoleDepartment, RoleDepartment.dept_id == Department.id)
                 .where(
                     Department.workspace_id == workspace_id,
+                    Department.is_active,
+                    Department.deleted_at.is_(None),
                     RoleDepartment.role_id.in_(custom_role_ids),
                 )
             )
@@ -169,6 +257,10 @@ def _build_context(
     if DataScope.DEPT_AND_CHILD in scopes:
         allowed_dept_ids.update(child_ids)
 
+    if workspace_id is not None:
+        allowed_dept_ids = {
+            dept for dept in allowed_dept_ids if active_department(db, workspace_id, dept)
+        }
     return PermissionContext(
         workspace_id,
         user_id,
@@ -196,14 +288,23 @@ def get_permission_context(
     credential = credentials.credentials
     target = workspace_target(request)
     if credential.startswith(TOKEN_PREFIX):
-        token = db.scalar(select(McpToken).where(McpToken.token_hash == hash_mcp_token(credential)))
+        token = db.scalar(
+            select(McpToken)
+            .where(McpToken.token_hash == hash_mcp_token(credential))
+            .execution_options(populate_existing=True)
+        )
         if token is None or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
             raise _unauthorized()
         if target is not None and target != token.workspace_id:
             raise HTTPException(403, "无权访问所选工作空间")
-        user = db.get(User, token.bound_user_id) if token.bound_user_id is not None else None
+        user = (
+            db.get(User, token.bound_user_id, populate_existing=True)
+            if token.bound_user_id is not None
+            else None
+        )
         if token.bound_user_id is not None and (
             user is None
+            or not active_user(db, user)
             or user.is_fde_admin
             or user.must_change_password
             or user.workspace_id != token.workspace_id
@@ -235,16 +336,71 @@ def get_permission_context(
 
 def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
     # 治理凭据的专用入口先复核绑定人的超管状态，再使用同一上下文构建规则。
-    return replace(_build_context(db, workspace_id, user, None), credential_type="fde_mcp")
+    return replace(
+        _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version),
+        credential_type="fde_mcp",
+    )
+
+
+def background_web_context(
+    db: Session, workspace_id: int, user_id: int, *, auth_version: int | None = None,
+) -> PermissionContext:
+    """从服务端登记的操作者重建当前权限，短期请求还必须匹配原会话版本。"""
+    user = db.get(User, user_id, populate_existing=True)
+    if (
+        user is None or not active_user(db, user) or user.must_change_password
+        or (auth_version is not None and user.auth_version != auth_version)
+    ):
+        raise _unauthorized()
+    if (not user.is_fde_admin and user.workspace_id != workspace_id
+            or db.get(Workspace, workspace_id) is None):
+        raise HTTPException(403, "无权访问所选工作空间")
+    return _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version)
 
 
 def require_current_web_session(context: PermissionContext, user: User | None) -> None:
     if context.credential_type == "web" and (
         user is None
+        or not user.is_active
+        or user.deleted_at is not None
         or context.web_auth_version is None
         or user.auth_version != context.web_auth_version
     ):
         raise _unauthorized()
+
+
+def require_fresh_web_authority(
+    db: Session,
+    context: PermissionContext,
+    permission: str | None = None,
+    *,
+    related_users: Select[tuple[int]] | None = None,
+) -> User:
+    if context.credential_type != "web":
+        raise HTTPException(403, "此操作需要使用工作台账号登录")
+    parties = User.id == context.user_id
+    if related_users is not None:
+        parties = or_(parties, User.id.in_(related_users))
+    locked = db.scalars(
+        select(User)
+        .where(parties)
+        .order_by(User.id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    user = next((account for account in locked if account.id == context.user_id), None)
+    require_current_web_session(context, user)
+    if user is None or user.must_change_password or not active_user(db, user):
+        raise _unauthorized()
+    if context.is_fde_admin and user.is_fde_admin:
+        return user
+    if (
+        user.workspace_id != context.workspace_id
+        or permission is None
+        or not _build_context(db, context.workspace_id, user, None).allows(permission)
+    ):
+        raise HTTPException(403, "当前账号缺少操作权限")
+    return user
 
 
 Context = Annotated[PermissionContext, Depends(get_permission_context)]

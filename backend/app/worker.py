@@ -1,0 +1,193 @@
+"""生产 Worker 的独立入口，监督单个有界任务子进程。"""
+
+import argparse
+import logging
+import os
+import signal
+import subprocess
+import sys
+from collections.abc import Callable
+from threading import Event
+from time import monotonic
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException
+from sqlalchemy import delete, select
+
+from app.infra import worker_health
+from app.infra.db import migrate
+from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, ticks
+from app.main import create_app
+from app.modules.ingestion import schedule
+from app.modules.knowledge import recognition_dates, recognition_queue
+
+logger = logging.getLogger("makb.worker")
+LIMITS = {
+    "recognize": 24_000,
+    "index_recognition": 90,
+    "date_pages": 300,
+    "datasource_sync": 120,
+    "backup": 3600,
+}
+
+
+def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
+    try:
+        match claim.kind:
+            case "recognize":
+                recognition_queue.execute_recognition(app, queue, claim)
+            case "index_recognition":
+                recognition_queue.execute_index(app, queue, claim)
+            case "date_pages":
+                recognition_dates.execute(app, queue, claim)
+            case "datasource_sync":
+                schedule.execute(app, queue, claim)
+            case "backup":
+                from app.infra.online_backup import execute_backup
+
+                execute_backup(app.state.settings, queue, claim)
+            case _:
+                queue.fail(claim, "未知任务类型", retryable=False)
+    except HTTPException as error:
+        queue.fail(claim, f"任务当前条件未满足，状态码 {error.status_code}", retryable=False)
+    except Exception as error:  # noqa: BLE001 - 故障记录只使用类型，避免外发敏感输入。
+        logger.error("任务 %s 执行失败 id=%d kind=%s", claim.kind, claim.id, type(error).__name__)
+        queue.fail(claim, f"任务执行失败 {type(error).__name__}", retryable=True)
+
+
+def run_child(app: FastAPI, queue: Queue, task_id: int, token: str) -> None:
+    with queue.factory() as db:
+        task = db.scalar(select(Task).where(
+            Task.id == task_id, Task.state == "RUNNING", Task.token == token,
+            Task.lease_until > ticks(queue.clock()),
+        ))
+        if task is None:
+            return
+        claim = Claim(task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline)
+    execute(app, queue, claim)
+
+
+def stop_child(child: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            child.wait()
+            return
+    elif child.poll() is None:
+        subprocess.run(
+            ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+        )
+        if child.poll() is None:
+            child.terminate()
+    try:
+        child.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        child.kill()
+    finally:
+        if os.name == "posix":
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        child.wait()
+
+
+def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable[[], None]) -> None:
+    deadline = monotonic() + LIMITS.get(claim.kind, 30)
+    lease_deadline = monotonic() + queue.lease_ms / 1000
+    child = subprocess.Popen(
+        [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token],
+        start_new_session=os.name == "posix",
+    )
+    timed_out = False
+    try:
+        while child.poll() is None and not shutdown.wait(1):
+            if monotonic() >= deadline:
+                timed_out = True
+                break
+            renewed = queue.renew(claim)
+            if renewed is False or (renewed is None and monotonic() >= lease_deadline):
+                return
+            if renewed:
+                lease_deadline = monotonic() + queue.lease_ms / 1000
+            maintenance()
+            worker_health.pulse()
+    finally:
+        stop_child(child)
+        if shutdown.is_set():
+            queue.fail(claim, "Worker 结束，执行进程已中断", retryable=True)
+        elif timed_out:
+            queue.fail(claim, "执行进程超时，已终止", retryable=True)
+        elif child.returncode:
+            queue.fail(claim, f"执行进程退出 exit={child.returncode}", retryable=True)
+
+
+def run(app: FastAPI, queue: Queue) -> None:
+    from app.infra.online_backup import queue_backup
+
+    shutdown = Event()
+
+    def stop(_signum: int, _frame: object) -> None:
+        shutdown.set()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    migrate(app.state.database_engine)
+    identifier = uuid4().hex
+    provider = app.state.ocr_provider
+    offline = (
+        app.state.settings.worker_offline_ocr and provider.python is not None
+        and provider.python.is_file() and provider.models is not None and provider.models.is_dir()
+    )
+    kinds = tuple(kind for kind in LIMITS if offline or kind != "date_pages")
+    last_maintenance = 0.0
+
+    def maintenance() -> None:
+        nonlocal last_maintenance
+        if monotonic() - last_maintenance >= 2:
+            announce(queue, identifier, offline_ocr=offline)
+            schedule.queue_due(queue)
+            queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
+            recognition_dates.reap_expired(queue)
+            last_maintenance = monotonic()
+
+    try:
+        while not shutdown.is_set():
+            try:
+                maintenance()
+                claim = queue.claim(kinds=kinds)
+                worker_health.pulse()
+                if claim is not None:
+                    supervise(queue, claim, shutdown, maintenance)
+                    continue
+            except Exception as error:  # noqa: BLE001 - 短暂数据库故障允许重连。
+                logger.warning("调度暂时不可用 kind=%s", type(error).__name__)
+            shutdown.wait(0.35)
+    finally:
+        with queue.factory.begin() as db:
+            db.execute(delete(Presence).where(Presence.id == identifier))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", type=int)
+    parser.add_argument("--token")
+    options = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    app = create_app()
+    queue = Queue(app.state.session_factory)
+    try:
+        if options.task is None:
+            run(app, queue)
+        elif options.token:
+            run_child(app, queue, options.task, options.token)
+        else:
+            parser.error("任务需要相应的租约")
+    finally:
+        app.state.database_engine.dispose()
+
+
+if __name__ == "__main__":
+    main()

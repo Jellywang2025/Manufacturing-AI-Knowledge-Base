@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_system_contract import (
     API,
+    AUDIT_LOGS,
     CHANGED_PASSWORD,
     DEPT_CREATE_PERMISSION,
     EMPLOYEE_PASSWORD,
@@ -15,6 +16,7 @@ from test_system_contract import (
     ObjectId,
     OpenClient,
     admin_token,
+    assert_no_plaintext,
     assert_status,
     create_department,
     create_employee,
@@ -26,6 +28,8 @@ from test_system_contract import (
     mcp_token_payload,
     role_payload,
 )
+
+from tests.sqlite_case_template import PreparedAdminClient
 
 CHECKLISTS = f"{API}/fde/checklists"
 ITEMS = f"{CHECKLISTS}/items"
@@ -120,11 +124,80 @@ def assert_summary(
     assert summary["progress"] == progress
 
 
-def test_ac03_workspace_creation_clones_five_otc_stages(
-    open_client: OpenClient, isolated_env: dict[str, str]
+def test_ac01_private_workbench_diff_and_audit_visibility(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
 ) -> None:
     with open_client() as client:
         token = admin_token(client, isolated_env)
+        auth = factory_auth(client, token)
+        other = factory_auth(client, token, "factory-b")
+        seeded = get_json(client, auth, CHECKLISTS)["items"][0]
+        title, revised, private_note = "封存标题甲", "封存标题乙", "仅保留变更字段的备注内容"
+        item = create_item(client, auth, item_payload(seeded["stage_code"], title=title))
+        patch_item(client, auth, item["id"], title=revised, sort_order=81, status="COMPLETED")
+        patch_item(client, auth, item["id"], title=revised, sort_order=81, status="COMPLETED")
+        note = create_note(client, auth, item["id"], content=private_note)
+        note_url = f"{NOTES}/{note['id']}"
+        assert_status(
+            client.patch(note_url, headers=auth, json={"content": private_note + "更新"}), 200, 204
+        )
+        attachment = upload_attachment(client, auth, item["id"])
+        assert_status(client.get(f"{ATTACHMENTS}/{attachment['id']}/download", headers=auth), 200)
+        assert_status(client.delete(f"{ITEMS}/{item['id']}", headers=auth), 204)
+        emitted = client.get(AUDIT_LOGS, headers=auth)
+        assert_status(emitted, 200)
+        entries = {row["action"]: row for row in emitted.json() if row["action"].startswith("fde.")}
+        expected_changes = {
+            "fde.item.create",
+            "fde.item.update",
+            "fde.item.delete_pending",
+            "fde.item.delete",
+            "fde.note.create",
+            "fde.note.update",
+            "fde.note.delete",
+            "fde.attachment.upload",
+            "fde.attachment.delete",
+            "fde.attachment.download",
+        }
+        assert entries.keys() == expected_changes
+        assert sum(row["action"] == "fde.item.update" for row in emitted.json()) == 1
+        change = entries["fde.item.update"]["diff"]
+        assert change["before"]["status"] == "PENDING" and change["after"]["status"] == "COMPLETED"
+        assert (
+            change["after"]["changed_fields"] == ["title"] and change["after"]["sort_order"] == 81
+        )
+        note_diff = entries["fde.note.update"]["diff"]
+        assert note_diff["before"]["updated_at"] is None and note_diff["after"]["updated_at"]
+        assert entries["fde.attachment.upload"]["diff"]["after"]["size_bytes"] == len(EVIDENCE)
+        assert entries["fde.attachment.download"]["diff"] is None
+        assert_no_plaintext(
+            emitted.text, title, revised, private_note, FILENAME, attachment["storage_key"]
+        )
+
+        dept = create_department(client, auth, "企业审计组")["id"]
+        role = create_role(client, auth, role_payload("ALL", permissions=["system:audit:read"]))[
+            "id"
+        ]
+        create_employee(client, auth, employee_payload("enterprise-auditor", dept, role))
+        actor = login(client, "enterprise-auditor", EMPLOYEE_PASSWORD)
+        auditor = headers(actor["access_token"], auth["X-Workspace-Id"])
+        event = entries["fde.item.update"]
+        for scope in (auditor, other):
+            assert (
+                client.get(AUDIT_LOGS, headers=scope, params={"action": event["action"]}).json()
+                == []
+            )
+            assert_status(client.get(f"{AUDIT_LOGS}/{event['id']}", headers=scope), 404)
+            export = client.get(f"{AUDIT_LOGS}/export", headers=scope)
+            assert_status(export, 200)
+            assert event["request_id"] not in export.text
+
+
+def test_ac03_workspace_creation_clones_five_otc_stages(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
         auth_a = factory_auth(client, token)
         checklist_a = get_json(client, auth_a, CHECKLISTS)
         auth_b = factory_auth(client, token, "factory-b")
@@ -175,10 +248,10 @@ def test_ac03_workspace_creation_clones_five_otc_stages(
 
 
 def test_ac03_custom_item_create_edit_read_and_delete(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         seeded = get_json(client, auth, CHECKLISTS)["items"]
         payload = item_payload(seeded[0]["stage_code"])
         item = create_item(client, auth, payload)
@@ -213,10 +286,10 @@ def test_ac03_custom_item_create_edit_read_and_delete(
 
 
 def test_ac03_completion_marks_actor_and_timestamp_and_pending_clears_both(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         actor_id = get_json(client, auth, f"{API}/auth/me")["user_id"]
         item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
         path = f"{ITEMS}/{item_id}"
@@ -239,10 +312,10 @@ def test_ac03_completion_marks_actor_and_timestamp_and_pending_clears_both(
 
 
 def test_ac03_progress_excludes_skipped_and_handles_all_skipped_and_empty(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    prepared_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with prepared_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         original = get_json(client, auth, CHECKLISTS)["items"]
         stage_code = original[0]["stage_code"]
         completed = create_item(client, auth, item_payload(stage_code))

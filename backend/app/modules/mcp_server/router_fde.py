@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from mcp import types
 from mcp.server import Server
@@ -42,6 +42,7 @@ from app.modules.mcp_server.transport import (
 )
 from app.modules.system.models import AuditLog, McpToken, User, as_utc, utc_now
 from app.modules.system.schemas import Id, Input, Label
+from app.modules.system.service import audit
 
 logger = logging.getLogger(__name__)
 TOKEN_PREFIX = "fde_"
@@ -139,9 +140,15 @@ def issue(form: TokenInput, db: Database, context: Admin) -> IssuedToken:
     )
     db.add(row)
     db.flush()
-    event = audit_entry(row, "token.issue")
-    event.resource_id = row.id
-    db.add(event)
+    audit(
+        db,
+        user.id,
+        workspace,
+        "mcp.fde.token.issue",
+        row.id,
+        fde_mcp_token_id=row.id,
+        after={"expires_at": as_utc(row.expires_at).isoformat(), "revoked_at": None},
+    )
     db.commit()
     return IssuedToken(**token_view(row).model_dump(), plain_token=plain)
 
@@ -158,11 +165,18 @@ def revoke(token_id: Id, db: Database, context: Admin) -> None:
         raise HTTPException(404, "当前工作空间中找不到该治理令牌", headers=NO_STORE)
     user = draft_service.require_current_admin(db, context)
     if row.revoked_at is None:
-        row.revoked_at = utc_now()
-        event = audit_entry(row, "token.revoke")
-        event.user_id = user.id
-        event.resource_id = row.id
-        db.add(event)
+        now = utc_now()
+        row.revoked_at = now
+        audit(
+            db,
+            user.id,
+            row.workspace_id,
+            "mcp.fde.token.revoke",
+            row.id,
+            fde_mcp_token_id=row.id,
+            before={"revoked_at": None},
+            after={"revoked_at": now.isoformat()},
+        )
         db.commit()
 
 
@@ -481,11 +495,8 @@ def fde_protocol_router() -> APIRouter:
     )
 
 
-async def run_fde_stdio() -> None:
-    from app.main import create_app
-
+async def run_fde_stdio(app: FastAPI) -> None:
     sdk_private_logging()
-    app = create_app()
     token = os.environ.get("MAKB_FDE_MCP_TOKEN")
     request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
     credentials = (

@@ -5,18 +5,16 @@ from datetime import UTC, datetime
 import pytest
 import test_knowledge_library_contract as contract
 from test_knowledge_library_contract import (
-    Library,
     LibraryUsers,
     assert_unavailable,
     dept_access,
     document_url,
-    library_users,
     upload,
     user_access,
 )
 from test_system_contract import JsonObject, ObjectId, assert_status, create_department
 
-library = contract.library
+users = contract.library_permission_case
 
 
 def permission_logs(users: LibraryUsers, document_id: ObjectId) -> list[JsonObject]:
@@ -25,6 +23,7 @@ def permission_logs(users: LibraryUsers, document_id: ObjectId) -> list[JsonObje
     return response.json()
 
 
+@pytest.mark.case_account_logins()
 @pytest.mark.parametrize(
     "before,after,previous,current",
     [
@@ -36,9 +35,8 @@ def permission_logs(users: LibraryUsers, document_id: ObjectId) -> list[JsonObje
     ids=["新增部门", "移除部门", "开启含下级", "关闭含下级"],
 )
 def test_ac09_records_department_grant_without_space_members(
-    library: Library, before: bool | None, after: bool | None, previous: str, current: str
+    users: LibraryUsers, before: bool | None, after: bool | None, previous: str, current: str
 ) -> None:
-    users = library_users(library)
     department = create_department(users.client, users.admin, "尚未排班组", users.department_id)
     unchanged = dept_access(users, include_children=False)
     old = [unchanged]
@@ -87,10 +85,10 @@ def test_ac09_records_department_grant_without_space_members(
     assert permission_logs(users, document_id) == [entry]
 
 
+@pytest.mark.case_account_logins("parent", "child", "no_operation")
 def test_ac09_batch_department_changes_and_legacy_entries_follow_current_rights(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     department = create_department(users.client, users.admin, "仓储筹备组")
     another = create_department(users.client, users.admin, "质检筹备组")
     personal_grants = [user_access(users.parent), user_access(users.no_operation, "DENY")]

@@ -10,8 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import LocalFsStorageProvider
+from app.infra.raw_warehouse import TRACE
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_ingestion_quality_contract import (
     dimension_results,
     load_otc_workbook,
@@ -25,7 +26,6 @@ from tests.test_ingestion_raw_contract import (
     INGESTION,
     XLSX_MIME,
     Auth,
-    quote_identifier,
     record_id,
     records_from,
     xlsx_grids,
@@ -175,17 +175,11 @@ def assert_supplement_row(
     table: str,
     expected: Mapping[str, str | int],
 ) -> ObjectId:
-    data_dir = Path(env["DUCKDB_DATA_DIR"])
-    assert (data_dir / f"{workspace}.duckdb").is_file(), "缺少当前工作空间的 DuckDB 文件"
-    manager = DuckDBManager(data_dir)
-    with manager.connect(workspace, read_only=True) as duck:
-        schema, _, name = table.rpartition(".")
-        qualified_name = ".".join(quote_identifier(part) for part in (schema, name) if part)
-        result = duck.execute(f"SELECT * FROM {qualified_name}")
-        assert result.description is not None
-        columns = [column[0] for column in result.description]
+    with raw_at(env, workspace) as raw:
+        _, _, name = table.rpartition(".")
+        columns = (*TRACE, *raw.columns(name))
         assert SUPPLEMENT_COLUMNS <= set(columns), "补录行缺少强制追溯列"
-        rows = [dict(zip(columns, row, strict=True)) for row in result.fetchall()]
+        rows = [dict(zip(columns, row, strict=True)) for row in rows_at(raw, name, columns)]
 
     doc_field = "shipment_no" if "shipment_no" in expected else "work_order_no"
     doc_no = expected[doc_field]
@@ -372,8 +366,8 @@ def test_ac07_workspaces_isolate_gap_details_mutations_templates_and_supplements
         template = export_template(client, auth_a, gap_a["id"], RECEIPT)
         upload = fill_template(template, RECEIPT_ROW, "xlsx")
         a_objects, b_objects = raw_objects(isolated_env, a), raw_objects(isolated_env, b)
-        warehouse = Path(isolated_env["DUCKDB_DATA_DIR"])
-        before_files = set(warehouse.glob("*.duckdb"))
+        with raw_at(isolated_env, a) as raw_a, raw_at(isolated_env, b) as raw_b:
+            before_tables = (set(raw_a.layouts), set(raw_b.layouts))
         url = f"{GAPS}/{gap_a['id']}"
         assert_status(client.get(url, headers=auth_b), 403, 404)
         assert_status(client.patch(url, headers=auth_b, json={"title": "跨厂修改"}), 403, 404)
@@ -388,7 +382,8 @@ def test_ac07_workspaces_isolate_gap_details_mutations_templates_and_supplements
         assert read_gap(client, auth_b, gap_b["id"]) == gap_b
         assert raw_objects(isolated_env, a) == a_objects
         assert raw_objects(isolated_env, b) == b_objects
-        assert set(warehouse.glob("*.duckdb")) == before_files
+        with raw_at(isolated_env, a) as raw_a, raw_at(isolated_env, b) as raw_b:
+            assert (set(raw_a.layouts), set(raw_b.layouts)) == before_tables
 
 
 def test_ac07_enterprise_role_without_permissions_cannot_create_or_list_gaps(

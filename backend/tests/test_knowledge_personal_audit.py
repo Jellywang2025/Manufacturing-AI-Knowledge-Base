@@ -1,15 +1,23 @@
 """AC-09 个人授权配置和实际权限分别留痕。"""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
+from queue import Queue
+from threading import Event
+from time import monotonic
 
 import pytest
 import test_knowledge_library_contract as contract
-from sqlalchemy import event
+from fastapi import FastAPI
+from sqlalchemy import event, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from test_knowledge_department_audit import permission_logs
 from test_knowledge_library_contract import (
     Library,
+    LibraryUsers,
     assert_filename_only,
     assert_readable,
     assert_unavailable,
@@ -19,19 +27,22 @@ from test_knowledge_library_contract import (
     upload,
     user_access,
 )
-from test_system_contract import API, assert_status
+from test_system_contract import API, EMPLOYEE_PASSWORD, assert_status, headers, login
 
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.schemas import AccessInput
+from app.modules.system import service as system_service
+from tests.raw_warehouse_support import backend_pid
 
 library = contract.library
+users = contract.library_permission_case
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac09_personal_changes_are_audited_while_department_keeps_read_access(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     departments = [dept_access(users, include_children=True)]
     document_id = upload(users, "COMBINED", department_grants=departments)
     acl_url = document_url(document_id, "acl")
@@ -80,10 +91,10 @@ def test_ac09_personal_changes_are_audited_while_department_keeps_read_access(
     assert (effective["old_personal_access"], effective["new_personal_access"]) == (None, None)
 
 
+@pytest.mark.case_account_logins("parent", "outside_space")
 def test_ac09_batch_personal_changes_include_same_company_users_outside_space(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "USER", user_grants=[user_access(users.parent)])
     acl_url = document_url(document_id, "acl")
     old = users.client.get(acl_url, headers=users.admin).json()
@@ -128,8 +139,10 @@ def test_ac09_batch_personal_changes_include_same_company_users_outside_space(
     assert all(row["subject_user_id"] == users.outside_space.id for row in outsider)
 
 
-def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("parent")
+def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(
+    users: LibraryUsers,
+) -> None:
     document_id = upload(users, "USER", user_grants=[user_access(users.parent)])
     acl_url = document_url(document_id, "acl")
     old = users.client.get(acl_url, headers=users.admin).json()
@@ -152,8 +165,10 @@ def test_ac09_failed_commit_rolls_back_personal_configuration_and_history(librar
     assert permission_logs(users, document_id) == []
 
 
-def test_ac09_without_read_operation_only_personal_configuration_changes(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("no_operation")
+def test_ac09_without_read_operation_only_personal_configuration_changes(
+    users: LibraryUsers,
+) -> None:
     document_id = upload(users, "USER", user_grants=[user_access(users.no_operation)])
     assert_unavailable(users, users.no_operation, document_id)
 
@@ -170,6 +185,22 @@ def test_ac09_without_read_operation_only_personal_configuration_changes(library
     assert (entry["old_access"], entry["new_access"]) == (None, None)
 
 
+def wait_for_role_to_block_on_acl(engine: Engine, role_pid: int, acl_pid: int) -> str:
+    waiting = text("""
+        SELECT wait_event FROM pg_stat_activity
+        WHERE datname = current_database() AND pid = :role_pid
+          AND wait_event_type = 'Lock' AND :acl_pid = ANY(pg_blocking_pids(pid))
+    """)
+    deadline = monotonic() + 10
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+        while monotonic() < deadline:
+            wait_event = observer.scalar(waiting, {"role_pid": role_pid, "acl_pid": acl_pid})
+            if isinstance(wait_event, str):
+                return wait_event
+    pytest.fail(f"角色事务 {role_pid} 未等待资料 ACL 事务 {acl_pid} 的 PostgreSQL 锁")
+
+
+@pytest.mark.slow
 def test_ac09_concurrent_role_change_is_not_attributed_to_file_save(
     library: Library, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -187,19 +218,67 @@ def test_ac09_concurrent_role_change_is_not_attributed_to_file_save(
     role_form = {name: role[name] for name in ("code", "name", "data_scope")}
     role_form["permissions"] = ["knowledge:upload", "knowledge:download"]
     save = service.save_grants
+    invalidate = system_service.invalidate_users
+    acl_backends: Queue[int] = Queue()
+    role_backends: Queue[int] = Queue()
+    release_acl = Event()
 
-    def revoke_read_between_snapshots(db: Session, document: Document, form: AccessInput) -> None:
-        # 岗位 HTTP 请求在独立事务中提交，文件保存随后继续使用其原来的前后对比口径。
-        updated = users.client.put(
-            f"{API}/system/roles/{role_id}", headers=users.admin, json=role_form
-        )
-        assert_status(updated, 200)
+    def pause_between_snapshots(db: Session, document: Document, form: AccessInput) -> None:
+        acl_backends.put_nowait(backend_pid(db))
+        assert release_acl.wait(30), "未在前后权限快照之间放行 ACL 保存"
         save(db, document, form)
 
-    monkeypatch.setattr(service, "save_grants", revoke_read_between_snapshots)
+    def capture_revocation_session(db: Session, user_ids: set[int]) -> None:
+        assert int(users.parent.id) in user_ids
+        role_backends.put_nowait(backend_pid(db))
+        invalidate(db, user_ids)
+
+    monkeypatch.setattr(service, "save_grants", pause_between_snapshots)
+    monkeypatch.setattr(system_service, "invalidate_users", capture_revocation_session)
     acl_url = document_url(document_id, "acl")
     old = users.client.get(acl_url, headers=users.admin)
     assert_status(old, 200)
-    assert_status(users.client.put(acl_url, headers=users.admin, json=old.json()), 204)
-    assert_unavailable(users, users.parent, document_id)
+
+    app = users.client.app
+    assert isinstance(app, FastAPI)
+    engine: Engine = app.state.session_factory.kw["bind"]
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        saving = requests.submit(users.client.put, acl_url, headers=users.admin, json=old.json())
+        try:
+            acl_pid = acl_backends.get(timeout=10)
+            changing = requests.submit(
+                users.client.put, f"{API}/system/roles/{role_id}", headers=users.admin, json=role_form
+            )
+            role_pid = role_backends.get(timeout=10)
+            assert role_pid != acl_pid
+            lock_event = wait_for_role_to_block_on_acl(engine, role_pid, acl_pid)
+            assert not saving.done() and not changing.done()
+            print(f"PostgreSQL {lock_event}: role_pid={role_pid} blocked_by_acl_pid={acl_pid}")
+        finally:
+            release_acl.set()
+        assert_status(saving.result(timeout=10), 204)
+        updated = changing.result(timeout=10)
+        assert_status(updated, 200)
+        assert set(updated.json()["permissions"]) == set(role_form["permissions"])
+
+    saved = users.client.get(acl_url, headers=users.admin)
+    assert_status(saved, 200)
+    assert saved.json() == old.json()
     assert permission_logs(users, document_id) == []
+
+    revoked = users.client.get(
+        document_url(document_id), headers=users.parent.auth, follow_redirects=False
+    )
+    assert_status(revoked, 401)
+    assert "location" not in revoked.headers
+    reopened = headers(
+        login(users.client, users.parent.username, EMPLOYEE_PASSWORD)["access_token"],
+        users.workspace_id,
+    )
+    profile = users.client.get(f"{API}/auth/me", headers=reopened)
+    assert_status(profile, 200)
+    identity = profile.json()
+    assert (identity["user_id"], identity["workspace_id"]) == (
+        users.parent.id, users.workspace_id,
+    )
+    assert_unavailable(users, replace(users.parent, _auth=reopened), document_id)

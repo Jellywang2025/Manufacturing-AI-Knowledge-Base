@@ -9,14 +9,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.cors import CORSMiddleware
+from starlette.types import ASGIApp
 
+from app.core.audit_actions import AuditActionRegistry
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
-from app.core.security import SessionTokens
+from app.core.security import LoginGuard, SecurityHeaders, SessionTokens
 from app.infra.db import make_engine, make_session_factory, migrate
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
+from app.infra.worker_queue import Queue
 from app.modules.analytics.router_overview import router as overview_router
 from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMISSIONS
 from app.modules.analytics.router_playbook import router as playbook_router
@@ -31,20 +34,36 @@ from app.modules.knowledge.contract_router import router as contract_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
 from app.modules.knowledge.qa_router import router as knowledge_qa_router
 from app.modules.knowledge.recognition import OfflineOcr
-from app.modules.knowledge.recognition_queue import run_one
+from app.modules.knowledge.recognition_queue import execute_index, execute_recognition
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.mcp_server.fde_tools import CATALOG as GOVERNANCE_MCP_TOOLS
 from app.modules.mcp_server.router import router as mcp_router
 from app.modules.mcp_server.router_fde import fde_protocol_router
 from app.modules.mcp_server.router_fde import router as fde_mcp_router
 from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
+from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.mcp_server.transport import enterprise_router
-from app.modules.ontology.router_mapping import PERMISSIONS as MAPPING_PERMISSIONS
+from app.modules.ontology.mapping_service import PERMISSIONS as MAPPING_PERMISSIONS
 from app.modules.ontology.router_mapping import router as mapping_router
-from app.modules.ontology.router_ruling import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.ontology.router_ruling import router as ruling_router
+from app.modules.ontology.ruling_service import PERMISSIONS as RULING_PERMISSIONS
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+
+
+class SecureApplication(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        settings: Settings = self.state.settings
+        # 放在框架错误处理外侧，覆盖预检、鉴权失败、404、422 和未捕获异常。
+        cors = CORSMiddleware(
+            super().build_middleware_stack(),
+            allow_origins=settings.cors_allowed_origins,
+            allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Workspace-Id"],
+            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
+        )
+        return SecurityHeaders(cors, settings)
 
 
 def create_app(
@@ -82,10 +101,21 @@ def create_app(
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         shutdown = Event()
 
-        async def process_recognition() -> None:
+        def local_recognition() -> bool:
+            queue = Queue(factory, lease_seconds=25_000)
+            claim = queue.claim(kinds=("recognize", "index_recognition"))
+            if claim is None:
+                return False
+            if claim.kind == "recognize":
+                execute_recognition(_application, queue, claim)
+            else:
+                execute_index(_application, queue, claim)
+            return True
+
+        async def process_local_sqlite() -> None:
             while not shutdown.is_set():
                 try:
-                    if await run_in_threadpool(run_one, _application, engine, factory):
+                    if await run_in_threadpool(local_recognition):
                         continue
                 except Exception as error:  # noqa: BLE001 - 后台任务失败不应结束资料库服务
                     getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
@@ -96,26 +126,37 @@ def create_app(
 
         try:
             await run_in_threadpool(prepare_database)
-            worker = create_task(process_recognition())
+            worker = None
+            if engine.dialect.name == "sqlite" and settings.sqlite_inline_worker:
+                worker = create_task(process_local_sqlite())
             try:
                 yield
             finally:
-                shutdown.set()
-                await worker
+                if worker is not None:
+                    shutdown.set()
+                    await worker
         finally:
             await run_in_threadpool(engine.dispose)
 
-    app = FastAPI(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
+    app = SecureApplication(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
     app.state.settings = settings
     app.state.session_factory = factory
+    app.state.database_engine = engine
+    app.state.worker_uses_postgres = engine.dialect.name == "postgresql"
     app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
+    app.state.login_guard = LoginGuard(settings)
     app.state.model_gateway = gateway
     app.state.storage_provider = storage
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
-    app.state.duckdb_manager = DuckDBManager(settings.duckdb_data_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
+    app.state.audit_actions = AuditActionRegistry(
+        enterprise_mcp_calls=TOOL_AUDIT_ACTIONS,
+        governance_tools={
+            name: description for name, (_, description) in GOVERNANCE_MCP_TOOLS.items()
+        },
+    )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import closing
+from ipaddress import IPv4Network
 from pathlib import Path
 
 import duckdb
@@ -14,6 +15,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
+from tests.raw_warehouse_support import raw_at, rows_at
 from tests.test_data_gap_contract import (
     ALLOCATION,
     ALLOCATION_ROW,
@@ -184,13 +186,11 @@ def ingest_readonly_source(client: TestClient, auth: Auth, env: dict[str, str], 
     assert source.read_bytes() == source_bytes
     with closing(readonly_sqlite(source)) as db:
         rows = db.execute(query).fetchall()
-    warehouse = Path(env["DUCKDB_DATA_DIR"]) / f"{auth['X-Workspace-Id']}.duckdb"
-    assert warehouse.is_file()
-    with duckdb.connect(str(warehouse), read_only=True) as db:
-        landed = db.execute(
-            "SELECT sales_order_no, contract_no, source_system, raw_doc_no, "
-            "ingest_batch_id, ingested_at FROM raw_sales_orders"
-        ).fetchall()
+    with raw_at(env, auth["X-Workspace-Id"]) as warehouse:
+        landed = rows_at(warehouse, "raw_sales_orders", (
+            "sales_order_no", "contract_no", "source_system", "raw_doc_no",
+            "ingest_batch_id", "ingested_at",
+        ))
     assert len(landed) == len(rows) == 1
     assert landed[0][:5] == (*rows[0], "fixture-erp", "0040", synced.json()["batch_id"])
     assert landed[0][5] is not None
@@ -252,6 +252,12 @@ def files_at(root: Path) -> dict[str, bytes]:
 def restore_drill(root: Path, env: dict[str, str], a: ObjectId, b: ObjectId) -> None:
     duckdb_dir, storage = Path(env["DUCKDB_DATA_DIR"]), Path(env["STORAGE_LOCAL_ROOT"])
     metadata = root / "test.db"
+    # V1 文件备份脚本仍须能携带遗留备份。当前原始行随 SQLite 主库一起备份。
+    duckdb_dir.mkdir(parents=True, exist_ok=True)
+    for workspace in (a, b):
+        with duckdb.connect(str(duckdb_dir / f"{workspace}.duckdb")) as legacy:
+            legacy.execute("CREATE TABLE legacy_archive (workspace_id VARCHAR)")
+            legacy.execute("INSERT INTO legacy_archive VALUES (?)", [str(workspace)])
     warehouse = files_at(duckdb_dir)
     objects = files_at(storage)
     assert warehouse.keys() == {f"{a}.duckdb", f"{b}.duckdb"}
@@ -300,6 +306,7 @@ def restore_drill(root: Path, env: dict[str, str], a: ObjectId, b: ObjectId) -> 
         assert list(db.iterdump()) == before
 
 
+@pytest.mark.slow
 def test_ac01_to_ac08_restore_complete_workspace_state(
     open_client: OpenClient, isolated_env: dict[str, str], tmp_path: Path
 ) -> None:
@@ -391,6 +398,8 @@ def test_ac08_local_dump_failure_leaves_no_partial_archive(
     assert metadata.read_bytes() == dump
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac08_restore_cleans_previous_readonly_object(
     isolated_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -428,6 +437,7 @@ def test_ac08_restore_cleans_previous_readonly_object(
     assert not list(tmp_path.rglob(".makb-restore-*"))
 
 
+@pytest.mark.slow
 def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
     image = os.environ.get("MAKB_TEST_COMPOSE_PYTHON_IMAGE")
     if not image:
@@ -450,7 +460,7 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
         "raise SystemExit(int(bad))"
     )
     compose_file = scripts.parent / "docker-compose.yml"
-    compose_file.write_text(json.dumps({
+    fixture: dict[str, object] = {
         "services": {
             "app": {
                 "image": image, "entrypoint": ["python", "-c", stop_signal],
@@ -491,7 +501,15 @@ def test_ac08_compose_rolls_back_on_app_health_failure(tmp_path: Path) -> None:
             },
         },
         "volumes": {"app_data": {}, "object_data": {}, "pg_data": {}},
-    }), encoding="utf-8")
+    }
+    if subnet := os.environ.get("MAKB_TEST_COMPOSE_SUBNET"):
+        network = IPv4Network(subnet)
+        private_blocks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        assert any(network.subnet_of(IPv4Network(block)) for block in private_blocks), (
+            "MAKB_TEST_COMPOSE_SUBNET 必须是 RFC 1918 私有 IPv4 网段"
+        )
+        fixture["networks"] = {"default": {"ipam": {"config": [{"subnet": str(network)}]}}}
+    compose_file.write_text(json.dumps(fixture), encoding="utf-8")
     project = f"makb-ac08-{uuid.uuid4().hex[:12]}"
     overrides = {
         "BACKUP_MODE": "compose", "BACKUP_ENV_FILE": str(env_file),

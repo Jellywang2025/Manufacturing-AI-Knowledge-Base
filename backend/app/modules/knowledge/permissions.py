@@ -1,7 +1,7 @@
 from sqlalchemy import Select, String, and_, case, cast, false, literal, or_, select, true
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, active_user_condition
 from app.modules.knowledge.models import (
     Access,
     DepartmentGrant,
@@ -44,26 +44,29 @@ def current_operation_condition(context: PermissionContext, permission: str) -> 
     """复查当前操作权限。请求建立后提交的岗位降权应在最终数据查询时生效。"""
     if context.user_id is None or context.workspace_id is None or not context.allows(permission):
         return false()
+    user = select(User.id).where(User.id == context.user_id, active_user_condition())
+    if context.credential_type in {"web", "fde_mcp"}:
+        if context.web_auth_version is None:
+            return false()
+        user = user.where(User.auth_version == context.web_auth_version)
     if context.is_fde_admin:
-        return (
-            select(User.id)
-            .where(User.id == context.user_id, User.is_fde_admin, ~User.must_change_password)
-            .exists()
-        )
+        return user.where(User.is_fde_admin).exists()
+    user = user.where(User.workspace_id == context.workspace_id, ~User.is_fde_admin)
     granted = (
         select(RolePermission.role_id)
         .join(Role, Role.id == RolePermission.role_id)
         .where(
             Role.workspace_id == context.workspace_id,
+            Role.is_active,
+            Role.deleted_at.is_(None),
             Role.id.in_(context.role_ids),
             RolePermission.permission_code == permission,
         )
     )
-    if context.credential_type == "web":
-        granted = granted.join(UserRole, UserRole.role_id == Role.id).where(
-            UserRole.user_id == context.user_id
-        )
-    return granted.exists()
+    granted = granted.join(UserRole, UserRole.role_id == Role.id).where(
+        UserRole.user_id == context.user_id
+    )
+    return and_(user.exists(), granted.exists())
 
 
 def document_access(

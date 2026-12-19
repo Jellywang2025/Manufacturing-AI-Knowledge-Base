@@ -1,24 +1,42 @@
 import shutil
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from app.infra.minio_client import LocalFsStorageProvider
+from app.infra.raw_warehouse import RawWorkspace
+from app.modules.ingestion.models import IngestionBatch
+from app.modules.system.models import User
 from tests import test_ontology_mapping_contract as mapping_contract
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_ingestion_raw_contract import (
     DATASOURCES,
     FIXTURE_DIR,
+    UPLOADS,
+    Auth,
     create_datasource,
     datasource_payload,
 )
 from tests.test_ontology_mapping_contract import (
     MAPPINGS,
     Factories,
+    LandedSources,
+    land_mapping_sources,
     land_sheet,
-    landed_mapping,
+    mapping_draft,
+    provision_factories,
     validate,
 )
 from tests.test_system_contract import (
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
+    JsonObject,
+    OpenClient,
     assert_status,
     create_department,
     create_employee,
@@ -30,13 +48,61 @@ from tests.test_system_contract import (
 )
 
 factories = mapping_contract.factories
+type LandedCase = tuple[TestClient, Auth, JsonObject]
+type LandedSetup = tuple[TestClient, Auth, LandedSources]
+type OpenLandedCase = Callable[[bool], AbstractContextManager[LandedCase]]
+
+
+def landed_seed(setup: LandedSetup) -> tuple[int, LandedSources]:
+    _, auth, sources = setup
+    return int(auth["X-Workspace-Id"]), sources
+
+
+@pytest.fixture
+def open_landed_case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> OpenLandedCase:
+    @contextmanager
+    def open_case(merged: bool) -> Iterator[LandedCase]:
+        def provision(client: TestClient) -> LandedSetup:
+            direct, combined = provision_factories(client, isolated_env)
+            auth = combined if merged else direct
+            return client, auth, land_mapping_sources(client, auth, merged=merged)
+
+        def bind(client: TestClient, seed: tuple[int, LandedSources]) -> LandedSetup:
+            workspace, sources = seed
+            session = login(client, isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+            return client, headers(session["access_token"], workspace), sources
+
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, merged,
+            provision, landed_seed, bind,
+        ) as (client, auth, sources):
+            yield client, auth, mapping_draft(sources, merged=merged)
+
+    return open_case
+
+
+@pytest.fixture
+def direct_mapping(open_landed_case: OpenLandedCase) -> Iterator[LandedCase]:
+    with open_landed_case(False) as prepared:
+        yield prepared
+
+
+@pytest.fixture
+def merged_mapping(open_landed_case: OpenLandedCase) -> Iterator[LandedCase]:
+    with open_landed_case(True) as prepared:
+        yield prepared
 
 
 def test_sql_batch_cannot_claim_the_columns_of_another_batch(
-    factories: Factories, tmp_path: Path
+    direct_mapping: LandedCase, tmp_path: Path
 ) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+    client, auth, draft = direct_mapping
     db = tmp_path / "otc-source.sqlite3"
     shutil.copyfile(FIXTURE_DIR / db.name, db)
     identifier = create_datasource(client, auth, datasource_payload(db)).json()["datasource_id"]
@@ -56,11 +122,18 @@ def test_sql_batch_cannot_claim_the_columns_of_another_batch(
     checked = validate(client, auth, draft)
     assert not checked["valid"]
     assert any("没有独立列记录" in issue["message"] for issue in checked["issues"])
+    endpoint = f"{MAPPINGS}/sources/columns"
+    denied = client.get(
+        endpoint, headers=auth,
+        params={"table_name": "raw_customers", "batch_id": reply.json()["batch_id"]},
+    )
+    assert_status(denied, 422)
+    assert "没有独立列记录" in denied.json()["detail"]
+    assert_status(client.get(endpoint, headers=auth, params={"table_name": "raw_customers"}), 200)
 
 
-def test_excel_batch_does_not_inherit_columns_from_another_upload(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_excel_batch_does_not_inherit_columns_from_another_upload(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     batch = land_sheet(client, auth, "contracts", ["contract_no"], [("HT-02",)])
     binding = next(item for item in draft["bindings"] if item["object"] == "contracts")
     binding["source"].update(batch_id=batch, sheet_name="contracts")
@@ -116,9 +189,95 @@ def test_source_columns_follow_the_requested_batch_and_workspace(
     assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
 
 
-def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+@pytest.mark.parametrize("change", ["none", "session", "archive"])
+def test_web_csv_column_probe_preserves_landed_columns_and_rechecks_access(
+    factories: Factories, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    client, auth, other = factories
+    app = client.app
+    assert isinstance(app, FastAPI)
+    workspace = int(auth["X-Workspace-Id"])
+    table = "raw_csv_archive"
+    upload = client.post(
+        UPLOADS, headers=auth,
+        data={"target_table": table, "source_system": "合成上传", "doc_no_column": "编号"},
+        files={"file": ("原始.csv", "编号,已落仓值\nA-01,7\n".encode(), "text/csv")},
+    )
+    assert_status(upload, 201)
+    batch_id = upload.json()["batch_id"]
+    endpoint = f"{MAPPINGS}/sources/columns"
+    selected = {"table_name": table, "batch_id": batch_id}
+    storage = app.state.storage_provider
+    archive = f"{batch_id}/original.csv"
+    storage.put("raw-uploads", workspace, archive, b"unreadable as CSV original")
+    actual_exists = storage.exists
+    factory = app.state.session_factory
+    user_id = client.get("/api/v1/auth/me", headers=auth).json()["user_id"]
+    probed: list[tuple[str, int, str]] = []
+
+    def reject_file_read(*_args: object) -> bytes:
+        raise AssertionError("字段只能来自已落仓回执")
+
+    def check_file(namespace: str, selected_workspace: int, key: str) -> bool:
+        assert not app.state.sqlite_session_lock.locked()
+        probed.append((namespace, selected_workspace, key))
+        with factory.begin() as db:
+            if change == "session":
+                user = db.get(User, user_id)
+                assert user is not None
+                user.auth_version += 1
+            elif change == "archive":
+                batch = db.get(IngestionBatch, batch_id)
+                assert batch is not None
+                batch.storage_key = storage.object_key(
+                    namespace, other["X-Workspace-Id"], key,
+                )
+        return actual_exists(namespace, selected_workspace, key)
+
+    monkeypatch.setattr(storage, "get", reject_file_read)
+    monkeypatch.setattr(storage, "exists", check_file)
+    assert_status(client.get(endpoint, params=selected), 401)
+    assert_status(client.get(endpoint, headers=other, params=selected), 422)
+    assert_status(client.get(endpoint, headers=auth, params={"table_name": table}), 200)
+    assert probed == []
+    reply = client.get(endpoint, headers=auth, params=selected)
+    assert probed == [("raw-uploads", workspace, archive)]
+    assert_status(reply, {"none": 200, "session": 401, "archive": 422}[change])
+    if change == "none":
+        assert reply.json() == ["编号", "已落仓值"]
+        with factory.begin() as db:
+            raw = RawWorkspace(db.connection(), workspace)
+            db.execute(raw.receipts.delete().where(raw.receipts.c.batch_id == batch_id))
+        assert_status(client.get(endpoint, headers=auth, params=selected), 503)
+        assert len(probed) == 1
+    elif change == "archive":
+        assert reply.json()["detail"] == "无法核实该批次的原始表头，请检查落仓归档"
+        assert_status(client.get(endpoint, headers=auth, params=selected), 422)
+        assert len(probed) == 1
+
+
+def test_mapping_validation_uses_file_batch_receipt_after_archive_removal(
+    direct_mapping: LandedCase, isolated_env: dict[str, str],
+) -> None:
+    client, auth, draft = direct_mapping
+    batch_id = land_sheet(
+        client, auth, "customers", ["customer_no", "customer_name"], [("C-01", "脱敏客户甲")],
+    )
+    binding = next(item for item in draft["bindings"] if item["object"] == "customers")
+    binding["source"].update(batch_id=batch_id, sheet_name="customers")
+    storage = LocalFsStorageProvider(isolated_env["STORAGE_LOCAL_ROOT"])
+    storage.delete("raw-uploads", auth["X-Workspace-Id"], f"{batch_id}/original.xlsx")
+
+    web = client.get(
+        f"{MAPPINGS}/sources/columns", headers=auth, params=binding["source"],
+    )
+    assert_status(web, 422)
+    checked = validate(client, auth, draft)
+    assert checked["valid"], checked["issues"]
+
+
+def test_inactive_bridge_preserves_only_valid_bound_columns(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     batch = land_sheet(
         client, auth, "production_allocations", ["allocation_no", "实际数量"], [("AL-01", 1000)]
     )
@@ -143,9 +302,8 @@ def test_inactive_bridge_preserves_only_valid_bound_columns(factories: Factories
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
-def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     work_batch = land_sheet(
         client,
@@ -180,9 +338,8 @@ def test_enabled_standard_join_cannot_borrow_a_valid_manual_key(factories: Facto
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 422)
 
 
-def test_identical_endpoints_require_each_enabled_standard_scope(factories: Factories) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+def test_identical_endpoints_require_each_enabled_standard_scope(merged_mapping: LandedCase) -> None:
+    client, auth, draft = merged_mapping
     draft["enabled_paths"].append("make_to_order")
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     work_batch = land_sheet(
@@ -239,9 +396,8 @@ def test_identical_endpoints_require_each_enabled_standard_scope(factories: Fact
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
-def test_verified_default_and_named_sheet_are_one_manual_source(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_verified_default_and_named_sheet_are_one_manual_source(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     invoice = next(item for item in draft["bindings"] if item["object"] == "invoices")
     batch = land_sheet(
@@ -281,9 +437,8 @@ def test_verified_default_and_named_sheet_are_one_manual_source(factories: Facto
     assert not validate(client, auth, draft)["valid"]
 
 
-def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_hand_link_checks_correspondence_in_the_landed_rows(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     manual = next(join for join in draft["joins"] if join["from_table"] == "raw_opportunities")
     manual["from_column"] = "opportunity_no"
     checked = validate(client, auth, draft)
@@ -296,9 +451,8 @@ def test_hand_link_checks_correspondence_in_the_landed_rows(factories: Factories
     )
 
 
-def test_configured_hand_link_reports_unassigned_rows(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_configured_hand_link_reports_unassigned_rows(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     shipments = next(item for item in draft["bindings"] if item["object"] == "shipments")
     batch = land_sheet(
         client,
@@ -327,9 +481,8 @@ def test_configured_hand_link_reports_unassigned_rows(factories: Factories) -> N
     )
 
 
-def test_make_to_order_detects_one_work_order_with_two_sales_orders(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_make_to_order_detects_one_work_order_with_two_sales_orders(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     sales = next(
         item
         for item in draft["bindings"]
@@ -364,10 +517,9 @@ def test_make_to_order_detects_one_work_order_with_two_sales_orders(factories: F
 
 
 def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
-    factories: Factories,
+    direct_mapping: LandedCase,
 ) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+    client, auth, draft = direct_mapping
     sales = next(
         item
         for item in draft["bindings"]
@@ -430,9 +582,8 @@ def test_disabled_framework_join_is_retained_without_blocking_direct_orders(
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
-def test_disabled_standard_join_keeps_explicit_manual_key_validation(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_disabled_standard_join_keeps_explicit_manual_key_validation(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     sales = next(
         item
         for item in draft["bindings"]
@@ -475,9 +626,8 @@ def test_disabled_standard_join_keeps_explicit_manual_key_validation(factories: 
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
-def test_conflicting_contract_types_block_the_referenced_contract(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_conflicting_contract_types_block_the_referenced_contract(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     draft["joins"] = [join for join in draft["joins"] if join["from_table"] != "raw_opportunities"]
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     same_no = land_sheet(
@@ -499,9 +649,8 @@ def test_conflicting_contract_types_block_the_referenced_contract(factories: Fac
     )
 
 
-def test_manual_join_using_the_standard_column_name_is_not_hidden(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_manual_join_using_the_standard_column_name_is_not_hidden(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     sales = next(
         item
         for item in draft["bindings"]
@@ -555,10 +704,9 @@ def test_manual_join_using_the_standard_column_name_is_not_hidden(factories: Fac
 
 
 def test_explicit_manual_join_keeps_all_rows_when_it_also_matches_a_standard_relation(
-    factories: Factories,
+    direct_mapping: LandedCase,
 ) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+    client, auth, draft = direct_mapping
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     contracts_batch = land_sheet(
         client,
@@ -605,9 +753,8 @@ def test_explicit_manual_join_keeps_all_rows_when_it_also_matches_a_standard_rel
     assert validate(client, auth, draft)["valid"]
 
 
-def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(factories: Factories) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(direct_mapping: LandedCase) -> None:
+    client, auth, draft = direct_mapping
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     batch = land_sheet(
         client,
@@ -645,10 +792,9 @@ def test_empty_contract_key_cannot_be_classified_as_an_inactive_path(factories: 
 
 
 def test_explicit_manual_join_from_an_inactive_bridge_still_checks_its_source(
-    factories: Factories,
+    direct_mapping: LandedCase,
 ) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+    client, auth, draft = direct_mapping
     batch = land_sheet(
         client,
         auth,
@@ -696,9 +842,8 @@ def test_explicit_manual_join_from_an_inactive_bridge_still_checks_its_source(
     )
 
 
-def test_fractional_allocations_conserve_the_exact_completed_quantity(factories: Factories) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+def test_fractional_allocations_conserve_the_exact_completed_quantity(merged_mapping: LandedCase) -> None:
+    client, auth, draft = merged_mapping
     batch = land_sheet(
         client,
         auth,
@@ -722,10 +867,9 @@ def test_fractional_allocations_conserve_the_exact_completed_quantity(factories:
 
 
 def test_later_allocation_pages_keep_explicit_totals_and_accept_decimal_padding(
-    factories: Factories,
+    merged_mapping: LandedCase,
 ) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+    client, auth, draft = merged_mapping
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     work_rows = [(f"H-{index:03}", "merged", None, "P-01", 1, "2026-05-11") for index in range(100)]
     work_rows.append(("WO-01", "merged", None, "P-01", 100, "2026-05-11"))
@@ -781,10 +925,9 @@ def test_later_allocation_pages_keep_explicit_totals_and_accept_decimal_padding(
 
 
 def test_a_minimum_fraction_above_a_large_completed_quantity_blocks_activation(
-    factories: Factories,
+    merged_mapping: LandedCase,
 ) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+    client, auth, draft = merged_mapping
     largest = "10000000000000000000000000000"
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     work_batch = land_sheet(
@@ -817,10 +960,9 @@ def test_a_minimum_fraction_above_a_large_completed_quantity_blocks_activation(
 
 
 def test_allocation_rejects_a_work_key_shared_with_an_inactive_production_path(
-    factories: Factories,
+    merged_mapping: LandedCase,
 ) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+    client, auth, draft = merged_mapping
     work = next(item for item in draft["bindings"] if item["object"] == "work_orders")
     batch = land_sheet(
         client,
@@ -840,10 +982,9 @@ def test_allocation_rejects_a_work_key_shared_with_an_inactive_production_path(
 
 
 def test_merged_allocation_to_an_inactive_contract_path_blocks_activation(
-    factories: Factories,
+    merged_mapping: LandedCase,
 ) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+    client, auth, draft = merged_mapping
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     contracts_batch = land_sheet(
         client,
@@ -892,10 +1033,9 @@ def test_merged_allocation_to_an_inactive_contract_path_blocks_activation(
 
 
 def test_single_path_ledgers_can_be_declared_when_they_have_no_classifier(
-    factories: Factories,
+    direct_mapping: LandedCase,
 ) -> None:
-    client, auth, _ = factories
-    draft = landed_mapping(client, auth, merged=False)
+    client, auth, draft = direct_mapping
     contracts = next(item for item in draft["bindings"] if item["object"] == "contracts")
     del contracts["fields"]["contract_type"]
     contract_batch = land_sheet(
@@ -928,9 +1068,8 @@ def test_single_path_ledgers_can_be_declared_when_they_have_no_classifier(
     assert_status(client.post(f"{MAPPINGS}/versions", headers=auth, json=draft), 201)
 
 
-def test_allocation_can_use_product_from_explicit_sales_order_lines(factories: Factories) -> None:
-    client, _, auth = factories
-    draft = landed_mapping(client, auth, merged=True)
+def test_allocation_can_use_product_from_explicit_sales_order_lines(merged_mapping: LandedCase) -> None:
+    client, auth, draft = merged_mapping
     sales = next(
         item
         for item in draft["bindings"]

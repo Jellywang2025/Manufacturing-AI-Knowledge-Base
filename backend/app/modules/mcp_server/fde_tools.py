@@ -1,8 +1,6 @@
-import sys
 from base64 import b64decode
 from binascii import Error as Base64Error
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from hashlib import sha256
 from json import dumps
 from typing import Any
@@ -16,13 +14,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager, validate_workspace_segment
 from app.modules.fde_checklist.schemas import ItemInput, ItemPatch, NoteInput
 from app.modules.fde_checklist.service import WorkspaceChecklist
-from app.modules.ingestion import loader_raw, router_quality
+from app.modules.ingestion import loader_raw
 from app.modules.ingestion.data_gap_service import register_gaps
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import QualityIssue
+from app.modules.ingestion.quality_results import get_run, quality_view
 from app.modules.ingestion.quality_schemas import GapInput
 from app.modules.ingestion.schemas import BatchView
 from app.modules.mcp_server.draft_service import DRAFT_TOOLS, PROPOSALS, save_proposal
@@ -113,7 +111,7 @@ def catalogue() -> list[Tool]:
 
 
 def quality_result(db: Session, workspace: int, form: QualityQuery) -> dict[str, Any]:
-    run = router_quality._run(db, workspace, form.run_id)
+    run = get_run(db, workspace, form.run_id)
     if run is None:
         return {"id": None, "issues": []}
     query = select(QualityIssue).where(
@@ -124,30 +122,7 @@ def quality_result(db: Session, workspace: int, form: QualityQuery) -> dict[str,
     issues = list(db.scalars(query.order_by(QualityIssue.id)))
     if form.issue_id is not None and not issues:
         raise HTTPException(404, "在该次体检中找不到这项异常")
-    return router_quality._view(run, issues).model_dump(mode="json")
-
-
-@contextmanager
-def lock_landing(manager: DuckDBManager, workspace: int) -> Iterator[None]:
-    # HTTP 和 stdio 进程共用同厂落仓目录，进程退出时由操作系统释放锁。
-    manager.data_dir.mkdir(parents=True, exist_ok=True)
-    path = manager.data_dir / f"{validate_workspace_segment(workspace)}.fde-landing.lock"
-    if path.is_symlink():
-        raise HTTPException(409, "当前工作空间的落仓锁文件不可用")
-    with path.open("a+b") as stream:
-        stream.seek(0)
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise HTTPException(409, "当前工作空间有落仓请求正在处理，请稍后重试") from None
-        yield
+    return quality_view(run, issues).model_dump(mode="json")
 
 
 def load_files(
@@ -178,17 +153,26 @@ def load_files(
     failures: list[dict[str, Any]] = []
     state = request.app.state
     workspace = context.selected_workspace()
+
+    def mark_not_started(start: int) -> None:
+        failures.extend(
+            {"index": item_index, "batch_id": None, "status": "not_started"}
+            for item_index in range(start, len(inputs) + 1)
+        )
+
+    def mark_revoked(index: int) -> None:
+        failures.append({"index": index, "batch_id": None, "status": "needs_review"})
+        mark_not_started(index + 1)
+
     for index, (item, archive, target, grids) in enumerate(inputs, start=1):
         try:
             authorize_write()
+            db.commit()
         except (HTTPException, SQLAlchemyError):
             if not completed and not failures:
                 raise
             db.rollback()
-            failures.extend(
-                {"index": item_index, "batch_id": None, "status": "not_started"}
-                for item_index in range(index, len(inputs) + 1)
-            )
+            mark_not_started(index)
             break
         fingerprint = dumps(
             [
@@ -209,13 +193,12 @@ def load_files(
                 IngestionBatch.workspace_id == workspace,
                 IngestionBatch.fde_request_key == request_key,
             )
-            .with_for_update()
             .execution_options(populate_existing=True)
         )
         saved = None
         try:
             saved = db.scalar(existing)
-            if saved is None or saved.status == "processing":
+            if saved is None or saved.status in {"processing", "completed"}:
                 batch = (
                     saved
                     if saved is not None
@@ -231,7 +214,6 @@ def load_files(
                 saved = loader_raw.land_batch(
                     db,
                     context,
-                    state.duckdb_manager,
                     state.storage_provider,
                     batch,
                     grids,
@@ -239,16 +221,28 @@ def load_files(
                     archive,
                     authorize_write=authorize_write,
                     record_completed=record_completed,
-                    resume_processing=saved is not None,
                 )
-        except (HTTPException, SQLAlchemyError):
+        except (HTTPException, SQLAlchemyError) as error:
             # 并发重试可能已经登记批次，提交结果未知也可以按工作空间和请求键回查。
             db.rollback()
+            if isinstance(error, HTTPException) and error.status_code in {401, 403}:
+                if not completed and not failures:
+                    raise
+                mark_revoked(index)
+                break
             try:
                 saved = db.scalar(existing)
             except SQLAlchemyError:
                 db.rollback()
         if saved is not None and saved.status == "completed":
+            try:
+                authorize_write()
+            except HTTPException:
+                db.rollback()
+                if not completed and not failures:
+                    raise
+                mark_revoked(index)
+                break
             completed.append(
                 {"index": index, **BatchView.model_validate(saved).model_dump(mode="json")}
             )
@@ -284,8 +278,7 @@ def execute(
             "items": [gap.model_dump(mode="json") for gap in register_gaps(db, context, form.items)]
         }
     if isinstance(form, RawBatch):
-        with lock_landing(request.app.state.duckdb_manager, workspace):
-            return load_files(request, db, context, form, authorize_write, record_completed)
+        return load_files(request, db, context, form, authorize_write, record_completed)
 
     checklist = WorkspaceChecklist(
         db, workspace, context.user_id, request.app.state.storage_provider, commit_on_save=False

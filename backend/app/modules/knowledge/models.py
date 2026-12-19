@@ -29,6 +29,12 @@ class Status(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class UploadState(StrEnum):
+    RESERVED = "reserved"
+    WRITING = "writing"
+    RECLAIMING = "reclaiming"
+
+
 class Space(Base):
     __tablename__ = "kb_space"
     __table_args__ = (UniqueConstraint("workspace_id", "name"),)
@@ -84,6 +90,10 @@ class PendingUpload(Base):
     object_key: Mapped[str] = mapped_column(String(80), primary_key=True)
     space_id: Mapped[int] = mapped_column(ForeignKey("kb_space.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    state: Mapped[str] = mapped_column(String(16), default=UploadState.RESERVED)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reclaim_token: Mapped[str | None] = mapped_column(String(32))
+    writer_settled: Mapped[bool] = mapped_column(default=True)
 
 
 class PermissionLog(Base):

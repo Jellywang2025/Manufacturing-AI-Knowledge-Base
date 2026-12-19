@@ -1,26 +1,36 @@
-from asyncio import to_thread
+from asyncio import CancelledError, create_task, sleep, to_thread
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from threading import Event
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from psycopg.errors import QueryCanceled
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
+    _build_context,
+    active_user,
     bearer,
     get_permission_context,
     get_web_context,
     require_web_permission,
 )
 from app.infra.db import Database, db_session
-from app.infra.model_gateway import ModelGateway
-from app.modules.knowledge import preview, recognition_queue, review_service, service
+from app.infra.model_gateway import ModelConfig, ModelGateway
+from app.infra.worker_queue import lock_timed_out, ticks, utc_now
+from app.modules.knowledge import preview, qa_material, recognition_queue, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import MANAGE, READ, current_operation_condition
 from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, RecognitionError
+from app.modules.knowledge.recognition_dates import read_pages as read_queued_date_pages
+from app.modules.knowledge.recognition_dates import unavailable as date_unavailable
 from app.modules.knowledge.review_extraction import Fact
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_types import (
@@ -34,9 +44,18 @@ from app.modules.knowledge.router import Read, no_store, original
 from app.modules.knowledge.table_review import document_tables
 from app.modules.system.models import User
 from app.modules.system.schemas import Id
+from app.modules.system.service import effective_model
 
 router = APIRouter(prefix="/knowledge", tags=["资料复核"], dependencies=[Depends(no_store)])
 require_visual_read = require_web_permission(READ)
+
+
+@dataclass(frozen=True, slots=True)
+class VisualSource:
+    context: PermissionContext
+    document: Document
+    watermark: tuple[int, str | None] | None
+    config: ModelConfig | None
 
 
 def visual_document(
@@ -56,7 +75,7 @@ def visual_source(
     document_id: int,
     form: VisualInput,
     render_locally: bool,
-) -> tuple[PermissionContext, Document, tuple[int, str | None] | None]:
+) -> VisualSource:
     context, document = visual_document(db, request, credentials, document_id)
     if form.engine == "CLOUD":
         raise HTTPException(403, "离线识别禁止调用云端视觉服务", headers=service.NO_STORE)
@@ -65,25 +84,93 @@ def visual_source(
         viewer = service.actor_id(context)
         name = db.scalar(select(User.username).where(User.id == viewer))
         watermark = (viewer, name)
+    config = None
+    if render_locally:
+        configured, source = effective_model(
+            db,
+            context.selected_workspace(),
+            request.app.state.credential_cipher,
+            request.app.state.model_gateway,
+            "vision",
+        )
+        if source == "workspace":
+            config = configured
     db.expunge(document)
-    return context, document, watermark
+    return VisualSource(context, document, watermark, config)
+
+
+def current_visual_source(
+    db: Session,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    document_id: int,
+    form: VisualInput,
+    render_locally: bool,
+    original_context: PermissionContext,
+) -> VisualSource:
+    try:
+        return visual_source(db, request, credentials, document_id, form, render_locally)
+    except HTTPException as error:
+        if (
+            error.status_code != 401
+            or original_context.is_fde_admin
+            or original_context.user_id is None
+        ):
+            raise
+        # 进入复核后岗位权限被收回，沿用资料不可访问的响应。已作废会话始终拒绝。
+        user = db.get(User, original_context.user_id, populate_existing=True)
+        if user is not None and active_user(db, user) and not user.must_change_password:
+            workspace = original_context.selected_workspace()
+            if user.workspace_id == workspace:
+                latest = _build_context(
+                    db, workspace, user, None, web_auth_version=user.auth_version
+                )
+                if not (latest.allows(READ) and latest.allows(MANAGE)):
+                    raise service.unavailable() from None
+        raise
+
+
+def require_current_visual_source(
+    db: Session, request: Request, credentials: HTTPAuthorizationCredentials | None,
+    form: VisualInput, offline: bool, expected: VisualSource,
+) -> None:
+    workspace = expected.context.selected_workspace()
+    qa_material.lock_material(db, workspace, expected.document.space_id, {expected.document.id})
+    qa_material.lock_readers(db, workspace, {service.actor_id(expected.context)})
+    current = current_visual_source(
+        db, request, credentials, expected.document.id, form, offline, expected.context,
+    )
+    if (
+        current.document.object_key != expected.document.object_key
+        or current.document.media_type != expected.document.media_type
+        or current.document.allow_download != expected.document.allow_download
+        or current.watermark != expected.watermark
+        or current.config != expected.config
+    ):
+        raise HTTPException(409, "资料授权或视觉配置已更新，请重试", headers=service.NO_STORE)
 
 
 def visual_hints(
-    request: Request,
-    context: PermissionContext,
-    document: Document,
-    watermark: tuple[int, str | None] | None,
-    provider: OfflineOcr | OcrProvider,
-    page_no: int,
+    request: Request, credentials: HTTPAuthorizationCredentials | None,
+    form: VisualInput, provider: OfflineOcr | OcrProvider, source: VisualSource, prepared: bytes,
 ) -> list[dict[str, Any]]:
-    data = original(request, context, document)
-    if not isinstance(provider, OfflineOcr):
-        return provider.recognize_page(data, page_no, engine="LOCAL_VISION")
+    offline = isinstance(provider, OfflineOcr)
+    factory: sessionmaker[Session] = request.app.state.session_factory
+
+    @contextmanager
+    def authorize() -> Iterator[None]:
+        with factory() as db:
+            require_current_visual_source(db, request, credentials, form, offline, source)
+        yield
+
+    # 在线程真正运行时复查，避免发送任务在队列中等待时沿用旧授权。
+    with authorize():
+        pass
+    if not offline:
+        return provider.recognize_page(prepared, form.page_no, engine="LOCAL_VISION")
     gateway: ModelGateway = request.app.state.model_gateway
-    raster, _, _ = preview.render_page(data, document.media_type, page_no, watermark, max_edge=1152)
     try:
-        return gateway.local_visual_hints(raster)
+        return gateway.local_visual_hints(prepared, source.config, authorize=authorize)
     except ValueError as error:
         raise HTTPException(503, str(error), headers=service.NO_STORE) from None
 
@@ -101,7 +188,12 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     ]
     tables = document_tables(pages, facts)
     service.readable_document(db, context, document_id)
-    return {"status": job.status, "pages": job.pages, "tables": tables, "error": job.error}
+    status = recognition_queue.status(db, job)
+    error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
+    return {
+        "status": "FAILED" if status == "DEAD_LETTER" else status,
+        "pages": job.pages, "tables": tables, "error": error,
+    }
 
 
 @router.post("/documents/{document_id}/recognition", status_code=202)
@@ -112,7 +204,7 @@ def request_recognition(
     db: Database,
 ) -> dict[str, str]:
     review_service.writable_document(db, context, document_id)
-    job = recognition_queue.enqueue(db, document_id, force=form.force_ocr)
+    job = recognition_queue.enqueue(db, context.selected_workspace(), document_id, force=form.force_ocr)
     db.commit()
     return {"status": job.status}
 
@@ -126,7 +218,7 @@ async def visual_review(
 ) -> dict[str, Any]:
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
     async with db_session(request) as db:
-        context, document, watermark = await run_in_threadpool(
+        source = await run_in_threadpool(
             visual_source,
             db,
             request,
@@ -136,18 +228,29 @@ async def visual_review(
             isinstance(provider, OfflineOcr),
         )
 
-    # 原件读取、渲染与模型等待期间均不持有数据库会话。
+    # 原件读取、渲染与网络调用期间均不持有数据库会话。
     failure = None
     try:
-        suggestions = await to_thread(
-            visual_hints, request, context, document, watermark, provider, form.page_no
-        )
+        prepared = await to_thread(original, request, source.context, source.document)
+        if isinstance(provider, OfflineOcr):
+            prepared, _, _ = await to_thread(
+                preview.render_page,
+                prepared,
+                source.document.media_type,
+                form.page_no,
+                source.watermark,
+                max_edge=1152,
+            )
+        suggestions = await to_thread(visual_hints, request, credentials, form, provider, source, prepared)
     except HTTPException as error:
         suggestions = []
         failure = error
     # 已撤权的会话不应收到本次视觉调用的结果或错误。
     async with db_session(request) as db:
-        await run_in_threadpool(visual_document, db, request, credentials, document_id)
+        await run_in_threadpool(
+            require_current_visual_source, db, request, credentials, form,
+            isinstance(provider, OfflineOcr), source,
+        )
     if failure is not None:
         raise failure
     return {"page_no": form.page_no, "suggestions": suggestions}
@@ -177,14 +280,13 @@ def prepare_decisions(
     credentials: HTTPAuthorizationCredentials | None,
     document_id: int,
     form: BatchDecision,
-) -> tuple[PermissionContext, review_service.DateSourceNeeded, Engine] | None:
+) -> tuple[PermissionContext, review_service.DateSourceNeeded] | None:
     context = require_visual_read(get_web_context(get_permission_context(request, db, credentials)))
     try:
         review_service.apply_decisions(db, context, document_id, form.items)
     except review_service.DateSourceNeeded as needed:
-        engine = cast(Engine, db.get_bind())
         db.expunge(needed.document)
-        return context, needed, engine
+        return context, needed
     return None
 
 
@@ -201,28 +303,66 @@ async def decisions(
         )
     if pending is None:
         return
-    context, needed, engine = pending
+    context, needed = pending
     # 补读期间不占用数据库会话、资料锁或 SQLite 的请求锁。
     failure = None
+    deadline = None
     try:
-        pages = await to_thread(
-            read_date_pages, request, context, needed.document, sorted(needed.pages), engine
-        )
+        provider = request.app.state.ocr_provider
+        if isinstance(provider, OfflineOcr) and request.app.state.worker_uses_postgres:
+            deadline = ticks(utc_now()) + request.app.state.settings.worker_date_timeout_seconds * 1000
+            pages = await read_queued_date_pages(
+                request, context, needed.document, sorted(needed.pages), deadline,
+            )
+        else:
+            pages = await to_thread(
+                read_date_pages, request, context, needed.document, sorted(needed.pages),
+            )
     except HTTPException as error:
         pages = []
         failure = error
-    async with db_session(request) as db:
-        context, _ = await run_in_threadpool(visual_document, db, request, credentials, document_id)
+    cancelled = Event()
+
+    async def watch_disconnect() -> None:
+        while not await request.is_disconnected():
+            await sleep(0.05)
+        cancelled.set()
+
+    def finalize(db: Session) -> None:
+        def check_source() -> None:
+            _, current = visual_document(db, request, credentials, document_id)
+            if current.version != needed.document.version or current.object_key != needed.document.object_key:
+                raise HTTPException(409, "原件已变化，请重新打开资料复核", headers=service.NO_STORE)
+            if cancelled.is_set() or (deadline is not None and ticks(utc_now()) >= deadline):
+                raise date_unavailable()
+
         if failure is not None:
+            visual_document(db, request, credentials, document_id)
             raise failure
-        await run_in_threadpool(
-            review_service.apply_decisions,
-            db,
-            context,
-            document_id,
-            needed.decisions,
-            checked_pages={page.page_no: page for page in pages},
+        if deadline is not None:
+            remaining = max(1, deadline - ticks(utc_now()))
+            db.execute(text("SELECT set_config('lock_timeout', :remaining, true)"), {
+                "remaining": f"{remaining}ms",
+            })
+        check_source()
+        review_service.apply_decisions(
+            db, context, document_id, needed.decisions,
+            checked_pages={page.page_no: page for page in pages}, require_current=check_source,
         )
+
+    watch = create_task(watch_disconnect())
+    try:
+        async with db_session(request) as db:
+            await run_in_threadpool(finalize, db)
+    except OperationalError as error:
+        statement_timed_out = failure is None and isinstance(error.orig, QueryCanceled)
+        if deadline is not None and (lock_timed_out(error) or statement_timed_out):
+            raise date_unavailable() from None
+        raise
+    finally:
+        watch.cancel()
+        with suppress(CancelledError):
+            await watch
 
 
 def read_date_pages(
@@ -230,18 +370,12 @@ def read_date_pages(
     context: PermissionContext,
     document: Document,
     page_numbers: list[int],
-    engine: Engine,
 ) -> list[RecognitionPage]:
     data = original(request, context, document)
     provider = cast(OfflineOcr | OcrProvider, request.app.state.ocr_provider)
     try:
         if isinstance(provider, OfflineOcr):
-            with recognition_queue.document_slot(engine) as acquired:
-                if not acquired:
-                    raise HTTPException(
-                        503, "离线识别正在处理其他资料，请稍后重试", headers=service.NO_STORE
-                    )
-                return provider.recognize_pages(data, page_numbers)
+            return provider.recognize_pages(data, page_numbers)
         return [
             RecognitionPage(
                 page_no=number,

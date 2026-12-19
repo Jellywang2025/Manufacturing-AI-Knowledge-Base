@@ -7,6 +7,15 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
+# PostgreSQL 客户端与 Python 运行镜像统一使用 Debian Bookworm。
+FROM postgres:16-bookworm AS pg-client
+RUN set -eu; \
+    mkdir -p /pg-client/bin /pg-client/lib; \
+    cp /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pg-client/bin/; \
+    ldd /pg-client/bin/pg_dump /pg-client/bin/pg_restore \
+      | awk '$2 == "=>" && $3 ~ /^\// && $1 !~ /^(libc|libm|libpthread|libdl|librt)\.so/ {print $1, $3}' \
+      | sort -u | while read -r name path; do cp -L "$path" "/pg-client/lib/$name"; done
+
 FROM python:3.12-slim-bookworm
 COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
 ENV PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never \
@@ -18,12 +27,16 @@ RUN uv sync --locked --no-dev --no-install-project
 RUN apt-get update \
     && apt-get install -y --no-install-recommends fonts-wqy-microhei=0.2.0-beta-3.1 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=pg-client /pg-client /opt/pg-client
+RUN LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_dump --version \
+    && LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_restore --version
 COPY backend/app/ ./app/
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
 COPY --from=frontend /build/dist /srv/frontend/dist
 RUN useradd --uid 10001 --create-home app \
-    && install -d -o app -g app /data /data/duckdb /data/objects
+    && install -d -o app -g app /data /data/duckdb /data/objects /backups \
+    && install -o app -g app -m 0600 /dev/null /backups/.keep
 USER app
 RUN --network=none --mount=type=bind,source=deploy/tests,target=/checks,readonly \
     PYTHONPATH=/srv/backend python -B /checks/check_pdf_cjk.py

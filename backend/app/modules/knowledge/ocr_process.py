@@ -1,13 +1,15 @@
 """仅在已安装冻结组件的隔离 Python 环境中运行。"""
 
 import json
-
-# 部署运行环境独立于应用的锁文件。
-import resource  # pyright: ignore[reportMissingImports]
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import perf_counter
+
+try:
+    import resource  # pyright: ignore[reportMissingImports]
+except ImportError:
+    resource = None
 
 LOCKED = {"docling": "2.74.0", "rapidocr": "3.6.0", "onnxruntime": "1.23.2"}
 MODELS = {
@@ -137,12 +139,19 @@ def run(models: Path, work: Path, pages: list[int]) -> int:
             "tables": tables,
             "lines": lines,
             "elapsed_seconds": round(perf_counter() - started, 3),
-            "peak_memory_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,  # pyright: ignore[reportAttributeAccessIssue]
+            "peak_memory_bytes": peak_memory_bytes(),
         }
         (work / f"{number}.json").write_text(
             json.dumps(payload, ensure_ascii=False), encoding="utf-8"
         )
     return 0
+
+
+def peak_memory_bytes() -> int | None:
+    if resource is None:
+        return None
+    scale = 1 if sys.platform == "darwin" else 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale  # pyright: ignore[reportAttributeAccessIssue]
 
 
 if __name__ == "__main__":

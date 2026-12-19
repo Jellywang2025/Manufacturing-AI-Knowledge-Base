@@ -1,8 +1,16 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from os import environ
 from pathlib import Path
 from typing import cast
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 from test_fde_checklist_contract import (
     ARCHIVE,
     ATTACHMENTS,
@@ -19,16 +27,77 @@ from test_fde_checklist_contract import (
     item_payload,
     upload_attachment,
 )
-from test_system_contract import API, OpenClient, admin_token, assert_status, headers
+from test_system_contract import (
+    API,
+    CHANGED_PASSWORD,
+    OpenClient,
+    admin_token,
+    assert_status,
+    bootstrap_login,
+    change_bootstrap_password,
+    headers,
+    login,
+)
 
+from app.core.config import Settings
 from app.infra.minio_client import LocalFsStorageProvider
+from app.main import create_app
+from app.modules.fde_checklist.models import ArchiveAttachment
+from app.modules.system.models import AuditLog
+from tests.sqlite_case_template import (
+    PreparedAdminClient,
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+)
+
+
+def freeze_checklist_admin(_client: TestClient) -> None:
+    # 只复制管理员引导后的数据库，正式登录在每例自己的应用上执行。
+    return None
+
+
+@pytest.fixture
+def checklist_admin_client(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> PreparedAdminClient:
+    # 保留自定义应用配置下的原始引导路径。
+    custom_settings = Path(".env").exists() or any(
+        name.casefold() in Settings.model_fields and value != isolated_env.get(name.upper())
+        for name, value in environ.items()
+    )
+    username = isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"]
+
+    def prepare(client: TestClient) -> TestClient:
+        initial = bootstrap_login(client, isolated_env)
+        change_bootstrap_password(client, isolated_env, initial["access_token"])
+        return client
+
+    @contextmanager
+    def start_authenticated() -> Iterator[tuple[TestClient, str]]:
+        if custom_settings:
+            with open_client() as client:
+                yield client, admin_token(client, isolated_env)
+            return
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            username, prepare, freeze_checklist_admin, lambda client, _: client,
+        ) as client:
+            session = login(client, username, CHANGED_PASSWORD)
+            yield client, session["access_token"]
+
+    return start_authenticated
 
 
 def test_completion_retries_keep_the_original_completion_record(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    checklist_admin_client: PreparedAdminClient, isolated_env: dict[str, str]
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with checklist_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         item = get_json(client, auth, CHECKLISTS)["items"][0]
         path = f"{ITEMS}/{item['id']}"
         complete = {"status": "COMPLETED"}
@@ -90,10 +159,12 @@ def test_writes_and_download_are_audited_in_the_selected_workspace(
 
 
 def test_a_failed_checklist_delete_keeps_a_retryable_archive_without_downloads(
-    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    checklist_admin_client: PreparedAdminClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with checklist_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
         note_id = create_note(client, auth, item_id)["id"]
         first = upload_attachment(client, auth, item_id)
@@ -130,10 +201,10 @@ def test_a_failed_checklist_delete_keeps_a_retryable_archive_without_downloads(
 
 
 def test_upload_encodes_the_display_name_and_uses_an_opaque_object_key(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    checklist_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with checklist_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
         upload_path = f"{ITEMS}/{item_id}/attachments"
         response = client.post(
@@ -155,10 +226,10 @@ def test_upload_encodes_the_display_name_and_uses_an_opaque_object_key(
 
 
 def test_checklist_rejects_text_that_postgresql_cannot_store(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    checklist_admin_client: PreparedAdminClient,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with checklist_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         item = get_json(client, auth, CHECKLISTS)["items"][0]
         item_path = f"{ITEMS}/{item['id']}"
         assert_status(
@@ -175,10 +246,12 @@ def test_checklist_rejects_text_that_postgresql_cannot_store(
 
 
 def test_failed_upload_receipt_leaves_no_attachment_object_or_metadata(
-    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    checklist_admin_client: PreparedAdminClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with open_client() as client:
-        auth = factory_auth(client, admin_token(client, isolated_env))
+    with checklist_admin_client() as (client, token):
+        auth = factory_auth(client, token)
         item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
         provider: LocalFsStorageProvider = cast(FastAPI, client.app).state.storage_provider
         put = provider.put
@@ -201,3 +274,72 @@ def test_failed_upload_receipt_leaves_no_attachment_object_or_metadata(
         assert not any(
             path.is_file() for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*")
         )
+
+
+@pytest.mark.parametrize("outcome", ["committed", "rolled_back", "undetermined"])
+def test_upload_compensation_preserves_referenced_objects_when_commit_ack_is_lost(
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    app = create_app()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        auth = factory_auth(client, admin_token(client, isolated_env))
+        item_id = get_json(client, auth, CHECKLISTS)["items"][0]["id"]
+        engine: Engine = app.state.session_factory.kw["bind"]
+        commit = Session.commit
+        fault_delivered = False
+
+        def missing_ack(db: Session) -> None:
+            nonlocal fault_delivered
+            upload = any(
+                isinstance(row, AuditLog) and row.action == "fde.attachment.upload"
+                for row in db.new
+            )
+            if not upload:
+                commit(db)
+                return
+            fault_delivered = True
+            if outcome == "committed":
+                commit(db)
+            else:
+                db.flush()
+            raise SQLAlchemyError("测试注入：提交回执不可用")
+
+        def stop_probe(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+            if (
+                outcome == "undetermined"
+                and fault_delivered
+                and ("SELECT fde_archive_attachment.id" in statement and "object_id" in statement)
+            ):
+                raise SQLAlchemyError("测试注入：提交状态无法查询")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Session, "commit", missing_ack)
+            event.listen(engine, "before_cursor_execute", stop_probe)
+            try:
+                response = client.post(
+                    f"{ITEMS}/{item_id}/attachments",
+                    headers=auth,
+                    files={"file": (FILENAME, EVIDENCE, CONTENT_TYPE)},
+                )
+                assert_status(response, 500)
+                assert fault_delivered
+            finally:
+                event.remove(engine, "before_cursor_execute", stop_probe)
+
+        # 在独立事务确认实际持久化状态，避免沿用异常请求中的 ORM 缓存。
+        with Session(engine) as db:
+            rows = db.scalars(select(ArchiveAttachment)).all()
+            receipts = db.scalars(
+                select(AuditLog).where(AuditLog.action == "fde.attachment.upload")
+            ).all()
+            assert len(rows) == len(receipts) == (1 if outcome == "committed" else 0)
+        files = [
+            path for path in Path(isolated_env["STORAGE_LOCAL_ROOT"]).rglob("*") if path.is_file()
+        ]
+        assert len(files) == (0 if outcome == "rolled_back" else 1)
+        if outcome == "committed":
+            downloaded = client.get(f"{ATTACHMENTS}/{rows[0].id}/download", headers=auth)
+            assert_status(downloaded, 200)
+            assert downloaded.content == EVIDENCE

@@ -53,6 +53,9 @@ def use_date_reread(case: ReviewCase, before_read: Callable[[], None] | None = N
     return calls
 
 
+pytestmark = pytest.mark.slow  # OCR 页面与全量来源回放
+
+
 def test_matching_date_box_does_not_support_a_different_day(review_case: ReviewCase) -> None:
     case = review_case
     calls = use_date_reread(case)

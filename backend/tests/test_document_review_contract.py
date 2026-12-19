@@ -1,10 +1,12 @@
 """工单 #14：从企业资料库公共入口验收识别、复核及校准。"""
 
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
+from os import environ
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -17,7 +19,6 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_knowledge_library_contract import (
     SPACES,
-    Library,
     Member,
     create_space,
     document_url,
@@ -25,17 +26,28 @@ from test_knowledge_library_contract import (
     user_access,
 )
 from test_system_contract import (
+    CHANGED_PASSWORD,
+    EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
+    OpenClient,
     assert_status,
     create_department,
     create_role,
     headers,
+    login,
     role_payload,
     serialized,
 )
 
 from app.modules.knowledge.preview import PDF_LOCK
+from tests.sqlite_case_template import (
+    SQLITE_MEMORY_URL,
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+    standard_memory_environment,
+)
 
 PDF = Path(__file__).with_name("fixtures") / "document_review" / "mixed-delivery.pdf"
 FILENAME = "设备交付核对样本.pdf"
@@ -140,52 +152,146 @@ class ReviewCase:
         return [item for item in response.json() if item["document_id"] == self.document_id]
 
 
+@dataclass(frozen=True)
+class ReviewParties:
+    client: TestClient
+    admin: dict[str, str]
+    space_id: ObjectId
+    uploader: Member
+    reviewer: Member
+    reader: Member
+    outsider: Member
+
+
+@dataclass(frozen=True)
+class ReviewSeed:
+    workspace: ObjectId
+    space_id: ObjectId
+    identities: tuple[tuple[ObjectId, str], ...]
+
+    @classmethod
+    def capture(cls, parties: ReviewParties | ReviewCase) -> "ReviewSeed":
+        return cls(
+            int(parties.admin["X-Workspace-Id"]), parties.space_id,
+            tuple(
+                (person.id, person.username)
+                for person in (parties.uploader, parties.reviewer, parties.reader, parties.outsider)
+            ),
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> ReviewParties:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        uploader, reviewer, reader, outsider = (
+            Member(
+                user, name,
+                headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], self.workspace),
+            )
+            for user, name in self.identities
+        )
+        return ReviewParties(
+            client, headers(token["access_token"], self.workspace), self.space_id,
+            uploader, reviewer, reader, outsider,
+        )
+
+
+@dataclass(frozen=True)
+class RecognizedReviewSeed:
+    parties: ReviewSeed
+    document: ObjectId
+
+    @classmethod
+    def capture(cls, case: ReviewCase) -> "RecognizedReviewSeed":
+        return cls(ReviewSeed.capture(case), case.document_id)
+
+    def open(
+        self, client: TestClient, environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    ) -> ReviewCase:
+        people = self.parties.open(client, environment)
+        provider = configure_review_recognition(client, monkeypatch, PDF.read_bytes())
+        return ReviewCase(
+            client, people.admin, people.space_id, self.document, people.uploader,
+            people.reviewer, people.reader, people.outsider, provider,
+        )
+
+
 @pytest.fixture
-def review_case(published_library: Library, monkeypatch: pytest.MonkeyPatch) -> ReviewCase:
-    client, token, workspace_id = published_library
-    admin = headers(token, workspace_id)
-    department = create_department(client, admin, "设备部")
-    uploader_role = create_role(
-        client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read", "knowledge:upload"])
+def review_case(
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[ReviewCase]:
+    def provision(client: TestClient) -> ReviewParties:
+        token, workspace_id = knowledge_library.provision_library(client, isolated_env)
+        admin = headers(token, workspace_id)
+        department = create_department(client, admin, "设备部")
+        uploader_role = create_role(
+            client, admin, role_payload("SELF_ONLY", permissions=["knowledge:read", "knowledge:upload"])
+        )
+        # 复用既有角色操作权限与文件阅读授权，为本用例选择具体经办角色。
+        reviewer_role = create_role(
+            client, admin, role_payload("ALL", permissions=["knowledge:read", "knowledge:manage"])
+        )
+        reader_role = create_role(
+            client, admin, role_payload("DEPT_ONLY", permissions=["knowledge:read"])
+        )
+        uploader = member(
+            client, workspace_id, admin, "ocr_uploader", department["id"], uploader_role["id"]
+        )
+        reviewer = member(
+            client, workspace_id, admin, "ocr_reviewer", department["id"], reviewer_role["id"]
+        )
+        reader = member(client, workspace_id, admin, "ocr_reader", department["id"], reader_role["id"])
+        outsider = member(
+            client, workspace_id, admin, "ocr_outsider", department["id"], reviewer_role["id"]
+        )
+        space_id = create_space(client, admin, "设备交付", [uploader, reviewer, reader])
+        create_space(client, admin, "售后服务", [outsider])
+        return ReviewParties(client, admin, space_id, uploader, reviewer, reader, outsider)
+
+    def provision_recognized(client: TestClient) -> ReviewCase:
+        prepared = upload_review_input(provision(client), monkeypatch)
+        recognize(prepared)
+        return prepared
+
+    with knowledge_library.library_database(monkeypatch):
+        memory = sqlite_case_restore.use_memory_seed
+        database_url = SQLITE_MEMORY_URL if memory else isolated_env["DATABASE_URL"]
+        can_prepare_input = (
+            request.node.get_closest_marker("recognized_review_input") is not None
+            and request.node.get_closest_marker("slow") is None
+            and environ.get("DATABASE_URL") == database_url
+            and (not memory or standard_memory_environment(isolated_env))
+        )
+        if can_prepare_input:
+            with prepared_sqlite_case(
+                request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+                "recognized", provision_recognized, RecognizedReviewSeed.capture,
+                lambda client, seed: seed.open(client, isolated_env, monkeypatch),
+                memory=memory,
+            ) as prepared:
+                yield prepared
+            return
+
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            "review", provision, ReviewSeed.capture, lambda client, seed: seed.open(client, isolated_env),
+        ) as prepared:
+            yield upload_review_input(prepared, monkeypatch)
+
+
+def upload_review_input(
+    prepared: ReviewParties, monkeypatch: pytest.MonkeyPatch,
+) -> ReviewCase:
+    client, admin, space_id = prepared.client, prepared.admin, prepared.space_id
+    uploader, reviewer, reader, outsider = (
+        prepared.uploader, prepared.reviewer, prepared.reader, prepared.outsider,
     )
-    # 复用既有角色操作权限与文件阅读授权，为本用例选择具体经办角色。
-    reviewer_role = create_role(
-        client, admin, role_payload("ALL", permissions=["knowledge:read", "knowledge:manage"])
-    )
-    reader_role = create_role(
-        client, admin, role_payload("DEPT_ONLY", permissions=["knowledge:read"])
-    )
-    uploader = member(
-        client, workspace_id, admin, "ocr_uploader", department["id"], uploader_role["id"]
-    )
-    reviewer = member(
-        client, workspace_id, admin, "ocr_reviewer", department["id"], reviewer_role["id"]
-    )
-    reader = member(client, workspace_id, admin, "ocr_reader", department["id"], reader_role["id"])
-    outsider = member(
-        client, workspace_id, admin, "ocr_outsider", department["id"], reviewer_role["id"]
-    )
-    space_id = create_space(client, admin, "设备交付", [uploader, reviewer, reader])
-    create_space(client, admin, "售后服务", [outsider])
 
     original = PDF.read_bytes()
-    provider = PageRecognition(original)
-    # 拟定的应用装配口，仅替换外部识别器，真实产品读取原件、分流、决策和建索引。
-    app = client.app
-    assert isinstance(app, FastAPI)
-    app.state.ocr_provider = provider
-
-    def forbid_http(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
-        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
-
-    async def forbid_async_http(
-        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
-
-    # TestClient 使用 ASGI 传输，正常登录和业务请求不经过 HTTPTransport。
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbid_http)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_async_http)
+    provider = configure_review_recognition(client, monkeypatch, original)
     response = client.post(
         f"{SPACES}/{space_id}/documents",
         headers=uploader.auth,
@@ -211,6 +317,29 @@ def review_case(published_library: Library, monkeypatch: pytest.MonkeyPatch) -> 
     return ReviewCase(
         client, admin, space_id, document_id, uploader, reviewer, reader, outsider, provider
     )
+
+
+def configure_review_recognition(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, original: bytes,
+) -> PageRecognition:
+    provider = PageRecognition(original)
+    # 拟定的应用装配口，仅替换外部识别器，真实产品读取原件、分流、决策和建索引。
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.ocr_provider = provider
+
+    def forbid_http(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
+
+    async def forbid_async_http(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        pytest.fail(f"识别契约不应出站访问 {request.url.host}")
+
+    # TestClient 使用 ASGI 传输，正常登录和业务请求不经过 HTTPTransport。
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbid_http)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_async_http)
+    return provider
 
 
 def recognize(case: ReviewCase, *, force: bool = False) -> dict[int, JsonObject]:
@@ -289,6 +418,8 @@ def test_ac05_existing_upload_and_current_acl_expose_complete_mixed_pages(
     assert_status(case.client.get(case.url("preview?page=3"), headers=case.outsider.auth), 403, 404)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_mixed_pdf_uses_independent_facts_and_forced_ocr_reads_every_page(
     review_case: ReviewCase,
 ) -> None:
@@ -361,6 +492,7 @@ def test_ac05_title_only_does_not_claim_a_cutoff_date_location(review_case: Revi
     assert formal(case)["delivery_date"]["value"] == "2031-04-18"
 
 
+@pytest.mark.recognized_review_input
 def test_ac05_human_correction_admits_pending_cross_page_calculation(
     review_case: ReviewCase,
 ) -> None:
@@ -420,6 +552,8 @@ def test_ac07_pending_and_typical_sample_support_confirmation_and_partial_review
     assert "parameter_continuation" not in formal(case)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac08_batch_correction_rebuilds_formal_evidence_and_preserves_old_reference(
     review_case: ReviewCase,
 ) -> None:

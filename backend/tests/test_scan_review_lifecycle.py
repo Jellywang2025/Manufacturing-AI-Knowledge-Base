@@ -26,6 +26,7 @@ from app.infra.db import Database
 from app.main import create_app
 from app.modules.knowledge import preview
 from app.modules.knowledge.recognition import OfflineOcr
+from tests.sqlite_case_template import SQLITE_MEMORY_URL, SqliteCaseRestore
 
 RULINGS = "/api/v1/ontology/rulings"
 SYSTEM = "/api/v1/system"
@@ -37,9 +38,13 @@ def sqlite_mode(
     request: pytest.FixtureRequest,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
 ) -> str:
     if request.param == "memory":
-        monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+        monkeypatch.setenv("DATABASE_URL", SQLITE_MEMORY_URL)
+        sqlite_case_restore.use_memory_seed = (
+            request.node.get_closest_marker("recognized_review_input") is not None
+        )
     return request.param
 
 
@@ -57,6 +62,7 @@ def revoke_manage(case: ReviewCase) -> None:
     )
 
 
+@pytest.mark.recognized_review_input
 @pytest.mark.parametrize(
     ("stage", "change", "expected"),
     [
@@ -66,7 +72,7 @@ def revoke_manage(case: ReviewCase) -> None:
         ("raster", None, 200),
         ("raster", "source_error", 404),
         ("raster", "source_error_revoked", 401),
-        ("model", None, 200),
+        pytest.param("model", None, 200, marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
         ("model", "read", 404),
         ("model", "manage", 404),
         ("model", "session", 401),
@@ -122,7 +128,10 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
 
         monkeypatch.setattr(preview, "render_page", slow_render)
 
-    def local_hints(raster: bytes) -> list[dict[str, str]]:
+    def local_hints(raster: bytes, _config=None, *, authorize=None) -> list[dict[str, str]]:
+        if authorize is not None:
+            with authorize():
+                pass
         assert raster.startswith(b"\x89PNG")
         if stage == "model":
             hold()

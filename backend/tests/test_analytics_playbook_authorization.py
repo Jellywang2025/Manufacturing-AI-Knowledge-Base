@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
+from secrets import token_urlsafe
 from threading import Event, Thread
 from typing import cast
 
@@ -12,18 +13,30 @@ from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from httpcore._sync.http11 import HTTP11Connection
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from starlette.requests import Request
-from test_analytics_playbook_contract import COLLECTION, PlaybookCase
+from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
+from test_contract_link_transfer_contract import contract_records
+from test_knowledge_library_contract import document_url
+from test_knowledge_upload_atomicity import short_upload_session
 
 from app.core.config import Settings
 from app.core.policy import get_permission_context
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
-from app.modules.analytics.playbook_service import AnalysisResult, analyze_otc, calculate_otc_facts
+from app.modules.analytics.playbook_service import (
+    AnalysisResult,
+    DocumentEvidence,
+    analyze_otc,
+    calculate_otc_facts,
+)
+from app.modules.analytics.report_models import AnalysisRun
+from app.modules.knowledge.models import Document
+from app.modules.system.models import User, Workspace
+from tests.test_system_contract import API, MODEL_SETTINGS, OpenClient, assert_status
 
 
 def test_gateway_holds_the_guard_only_across_the_real_http_body(
@@ -119,6 +132,7 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
             thread.join(5)
 
 
+@pytest.mark.case_account_logins("chair")
 def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_read_transaction(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -185,13 +199,13 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
 
         def run() -> AnalysisResult:
             return analyze_otc(
-                context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+                context, COLLECTION, case.today, db=db,
                 storage=state.storage_provider, gateway=state.model_gateway,
                 cipher=state.credential_cipher, authorize_model_body=approve,
             )
 
         calculate_otc_facts(
-            context, COLLECTION, case.today, db=db, manager=state.duckdb_manager,
+            context, COLLECTION, case.today, db=db,
             storage=state.storage_provider,
         )
         assert events == []
@@ -223,3 +237,191 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
         monkeypatch.setattr(state.model_gateway, "available", lambda _config: False)
         assert run().metrics["overdue_receivables"] == 450
         assert events == []
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    if state.session_factory.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("使用 PostgreSQL 行锁验证发送边界")
+    document = case.documents["private"].id
+    sent: list[bytes] = []
+    stage = "headers"
+    config = state.model_gateway.default
+
+    def lock_rows() -> None:
+        # 从独立事务取得排他锁。持有模型校验事务时 NOWAIT 会立即失败。
+        with state.session_factory.begin() as verifier:
+            for table, row in (
+                (Workspace, case.chair.workspace), (Document, document), (User, case.chair.id)
+            ):
+                assert verifier.scalar(select(table.id).where(table.id == row).with_for_update(nowait=True)) == row
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{config.base_url}/chat/completions"
+        lock_rows()
+        if stage == "headers":
+            assert_status(case.client.put(MODEL_SETTINGS, headers=case.admin, json={
+                "base_url": config.base_url,
+                "model_name": config.model_name,
+                "api_key": token_urlsafe(24),
+            }), 204)
+        assert isinstance(request.stream, httpx.SyncByteStream)
+        for block in request.stream:
+            lock_rows()
+            sent.append(block)
+        if stage == "response":
+            assert_status(case.client.post(f"{API}/auth/logout", headers=case.chair.auth), 204)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    payload = {"scene": COLLECTION, "business_date": case.today.isoformat()}
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json=payload), 409)
+    assert not sent
+    stage = "response"
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json=payload), 401)
+    assert sent
+    with state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+@pytest.mark.parametrize("stage", ["body", "response"])
+@pytest.mark.case_account_logins("chair")
+def test_web_otc_rejects_a_session_that_expires_during_inference(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    case = playbook_case
+    app = cast(FastAPI, case.client.app)
+    auth, expire = short_upload_session(app, case.chair.auth, monkeypatch)
+    sent_body = False
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        nonlocal sent_body
+        assert str(request.url) == f"{app.state.model_gateway.default.base_url}/chat/completions"
+        if stage == "body":
+            expire()
+        sent_body = bool(request.read())
+        if stage == "response":
+            expire()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    response = case.client.post(RUNS, headers=auth, json={
+        "scene": COLLECTION, "business_date": case.today.isoformat(),
+    })
+    expired = case.client.get(f"{API}/auth/me", headers=auth)
+    assert expired.status_code == 401
+    assert (response.status_code, sent_body) == (401, stage == "response")
+    with app.state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+def test_web_otc_authenticates_before_validating_the_form(open_client: OpenClient) -> None:
+    with open_client() as client:
+        response = client.post(RUNS, json={"scene": "invalid", "business_date": "invalid"})
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("stage", ["body", "response"])
+@pytest.mark.case_account_logins("chair")
+def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    document = case.documents["private"]
+    link = document_url(document.id, "contract-link")
+    (other,) = contract_records(case.client, case.chair.auth, "HT-01")
+    assert other["id"] != case.contract_record
+    original = case.client.get(document.url, headers=case.chair.auth)
+    assert_status(original, 200)
+    sent: list[bytes] = []
+    moved = Event()
+
+    def relink() -> None:
+        assert_status(case.client.put(link, headers=case.chair.auth, json={"record_id": other["id"]}), 200)
+        moved.set()
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"{state.model_gateway.default.base_url}/chat/completions"
+        if stage == "body":
+            relink()
+        sent.append(request.read())
+        if stage == "response":
+            relink()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    assert_status(case.client.post(RUNS, headers=case.chair.auth, json={
+        "scene": COLLECTION, "business_date": case.today.isoformat(),
+    }), 409)
+    assert moved.is_set() and bool(sent) == (stage == "response")
+    latest = case.client.get(document.url, headers=case.chair.auth)
+    assert_status(latest, 200)
+    assert latest.json() == original.json()
+    changed_link = case.client.get(link, headers=case.chair.auth)
+    assert_status(changed_link, 200)
+    assert changed_link.json()["record_id"] == other["id"]
+    with state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_web_recheck_does_not_lock_another_readers_private_document(
+    playbook_case: PlaybookCase,
+) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    if state.session_factory.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("使用独立 PG 行锁核验同一合同下的资料边界")
+    request = Request({
+        "type": "http", "app": case.client.app,
+        "headers": [(b"x-workspace-id", str(case.employee.workspace).encode())],
+        "query_string": b"",
+    })
+    token = case.employee.auth["Authorization"].removeprefix("Bearer ")
+    with state.session_factory() as db:
+        context = get_permission_context(request, db, HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=token,
+        ))
+        result = calculate_otc_facts(
+            context, COLLECTION, case.today, db=db, storage=state.storage_provider,
+        )
+        visible = {row.document_id for row in result.evidence if isinstance(row, DocumentEvidence)}
+        assert case.documents["public"].id in visible
+        private = case.documents["private"].id
+        assert private not in visible
+        db.rollback()
+        with state.session_factory() as editor:
+            assert editor.get(Document, private, with_for_update=True) is not None
+            db.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            playbook_service.verify_web_result(db, context, result, state.storage_provider)
+
+
+@pytest.mark.case_account_logins("chair")
+def test_ac01_contract_evidence_compares_private_record_identity(playbook_case: PlaybookCase) -> None:
+    case = playbook_case
+    state = cast(FastAPI, case.client.app).state
+    request = Request({
+        "type": "http", "app": case.client.app,
+        "headers": [(b"x-workspace-id", str(case.chair.workspace).encode())], "query_string": b"",
+    })
+    token = case.chair.auth["Authorization"].removeprefix("Bearer ")
+    with state.session_factory() as db:
+        context = get_permission_context(request, db, HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials=token,
+        ))
+        result = calculate_otc_facts(context, COLLECTION, case.today, db=db,
+                                     storage=state.storage_provider)
+        evidence = next(item for item in result.evidence if isinstance(item, DocumentEvidence))
+        assert evidence.contract_record_id == case.contract_record
+        other = evidence.model_copy(update={"contract_record_id": "different-private-record"})
+        assert other.model_dump(mode="json") == evidence.model_dump(mode="json")
+        result.evidence = [other]
+        with pytest.raises(HTTPException, match="合同归属已变化"):
+            playbook_service.verify_web_result(db, context, result, state.storage_provider)

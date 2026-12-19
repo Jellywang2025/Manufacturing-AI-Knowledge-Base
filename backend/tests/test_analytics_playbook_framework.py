@@ -265,7 +265,6 @@ def test_framework_contract_rate_uses_scoped_orders_and_current_delivery_ruling(
             FULFILLMENT,
             case.today,
             db=db,
-            manager=state.duckdb_manager,
             storage=state.storage_provider,
         )
         assert facts.metrics["framework_execution_rate"] == Decimal("0.5")
@@ -304,6 +303,7 @@ def test_legacy_mapping_without_denominator_still_snapshots_visible_framework_or
     } == {"HT-88"}
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -330,6 +330,7 @@ def test_framework_contract_rate_with_zero_denominator_is_unavailable(
     assert batch in snapshot["batch_ids"]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_framework_without_a_verified_signing_date_is_not_counted_for_a_past_business_day(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -375,6 +376,7 @@ def test_missing_shipment_scope_keeps_the_contract_reference_without_the_denomin
     assert "SH-FRAME-RESTRICTED" not in str(snapshot)
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_later_same_number_contract_does_not_change_historical_framework_execution(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -430,6 +432,7 @@ def test_later_same_number_contract_does_not_change_historical_framework_executi
     not os.environ.get("MAKB_S2_UI_FRAMEWORK"),
     reason="需要工单 #21 独占 Chrome 验证脚本",
 )
+@pytest.mark.slow
 def test_chrome_framework_contract_execution_rate(playbook_case: PlaybookCase) -> None:
     assert os.environ.get("MAKB_S2_CHROME_SCRIPT")
     agreed = 0 if os.environ["MAKB_S2_UI_FRAMEWORK"] == "zero" else 200

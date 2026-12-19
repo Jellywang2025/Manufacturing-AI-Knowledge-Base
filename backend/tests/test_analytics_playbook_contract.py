@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from json import loads
 
 import knowledge_qa_support as external_model
 import pytest
@@ -16,6 +17,7 @@ from knowledge_qa_support import ModelTraffic, recognized, upload_original
 from test_contract_link_transfer_contract import contract_records, linked_document
 from test_knowledge_library_contract import Member, create_space, document_url, user_access
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     INSUFFICIENT,
@@ -24,16 +26,20 @@ from tests.test_analytics_overview_contract import (
     SUPPLEMENT,
     VIEW,
     Account,
+    AccountIdentity,
     account,
+    case_account_logins,
     checked,
     land_case,
     read,
     read_list,
+    restore_accounts,
 )
 from tests.test_ingestion_raw_contract import Auth
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
 from tests.test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     JsonObject,
     ObjectId,
     OpenClient,
@@ -42,6 +48,7 @@ from tests.test_system_contract import (
     create_role,
     create_workspace,
     headers,
+    login,
     role_payload,
     serialized,
 )
@@ -58,6 +65,10 @@ PRIVATE_AMOUNT = "827461.35"  # 仅写在合成机密文件，不进入业务台
 UNKNOWN_TEXT = "未定版合同备注WZ841"
 PUBLIC_TEXT = "合同总金额：1200元"
 MODEL_ADVICE = "建议按合同核对责任人和下次跟进日期。"
+PLAYBOOK_ROLES = (
+    "chair", "manager", "employee", "dept_reader", "custom_reader", "union_reader",
+    "domain_denied", "outsider",
+)
 
 model_traffic = external_model.model_traffic
 
@@ -171,19 +182,74 @@ def active_version(client: TestClient, auth: Auth, card: str, method: str, day: 
     return version.json()["id"]
 
 
+@dataclass(frozen=True)
+class PlaybookSeed:
+    workspace: ObjectId
+    identities: tuple[AccountIdentity, ...]
+    sales: ObjectId
+    today: date
+    mapping: ObjectId
+    shipment_batch: ObjectId
+    ruling: ObjectId
+    ruling_card: str
+    contract_record: str
+    documents: tuple[tuple[str, ObjectId, str, str], ...]
+
+    @classmethod
+    def capture(cls, prepared: PlaybookCase) -> "PlaybookSeed":
+        actors = (
+            prepared.chair, prepared.manager, prepared.employee, prepared.dept_reader,
+            prepared.custom_reader, prepared.union_reader, prepared.domain_denied,
+            prepared.outsider,
+        )
+        return cls(
+            int(prepared.admin["X-Workspace-Id"]), tuple(actor.identity for actor in actors),
+            prepared.sales, prepared.today, prepared.mapping, prepared.shipment_batch,
+            prepared.ruling, prepared.ruling_card, prepared.contract_record,
+            tuple(
+                (name, evidence.id, serialized(evidence.source), evidence.url)
+                for name, evidence in prepared.documents.items()
+            ),
+        )
+
+    def open(
+        self, client: TestClient, environment: dict[str, str], traffic: ModelTraffic,
+        logins: frozenset[str],
+    ) -> PlaybookCase:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        chair, manager, employee, dept, custom, union, denied, outsider = restore_accounts(
+            client, PLAYBOOK_ROLES, self.identities, logins,
+        )
+        return PlaybookCase(
+            client, headers(token["access_token"], self.workspace),
+            chair, manager, employee, dept, custom, union, denied, outsider,
+            self.sales, self.today, self.mapping, self.shipment_batch,
+            self.ruling, self.ruling_card, self.contract_record,
+            {
+                name: DocumentEvidence(doc, loads(evidence), url)
+                for name, doc, evidence, url in self.documents
+            },
+            traffic,
+        )
+
+
 @pytest.fixture
 def playbook_case(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
     model_traffic: ModelTraffic,
     monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[PlaybookCase]:
     monkeypatch.setenv("DEFAULT_LLM_BASE_URL", external_model.MODEL_URL)
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     model_traffic.answer = MODEL_ADVICE
     today = datetime.now(BUSINESS_TZ).date()
+    logins = case_account_logins(request, PLAYBOOK_ROLES)
 
-    with open_client() as client:
+    def provision(client: TestClient) -> PlaybookCase:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "playbook-case", "合成经营案例工厂")["id"]
         other = create_workspace(client, token, "playbook-peer", "其他经营案例工厂")["id"]
@@ -358,7 +424,7 @@ def playbook_case(
             422,
         )
 
-        yield PlaybookCase(
+        return PlaybookCase(
             client,
             admin,
             chair,
@@ -379,6 +445,14 @@ def playbook_case(
             documents,
             model_traffic,
         )
+
+    # 快检套用已完成的资料输入。全链路慢检仍现场上传、识别、挂接及校验原文。
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
+        provision, PlaybookSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env, model_traffic, logins),
+    ) as prepared:
+        yield prepared
 
 
 def run_analysis(case: PlaybookCase, actor: Account, scene: str) -> JsonObject:
@@ -409,6 +483,8 @@ def formal_anchor(result: JsonObject, source: DocumentEvidence) -> JsonObject:
     return anchor
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_existing_public_data_scope_and_document_anchors_are_available(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -445,12 +521,17 @@ def test_existing_public_data_scope_and_document_anchors_are_available(
 @pytest.mark.parametrize(
     ("actor", "scope", "raw_orders", "shipments", "unshipped"),
     [
-        ("chair", "ALL", {"0007", "0012", "0019", "0030"}, {"SH-101", "SH-102", "SH-103"}, 165),
-        ("manager", "DEPT_AND_CHILD", {"0007", "0012"}, {"SH-101", "SH-102"}, 155),
-        ("dept_reader", "DEPT_ONLY", {"0007"}, {"SH-101"}, 150),
-        ("custom_reader", "CUSTOM_DEPT", {"0007"}, {"SH-101"}, 150),
-        ("employee", "SELF_ONLY", {"0012"}, {"SH-102"}, 5),
-        ("union_reader", "CUSTOM_DEPT", {"0007", "0019"}, {"SH-101", "SH-103"}, 150),
+        pytest.param(
+            actor, scope, orders, shipments, unshipped, marks=pytest.mark.case_account_logins(actor)
+        )
+        for actor, scope, orders, shipments, unshipped in (
+            ("chair", "ALL", {"0007", "0012", "0019", "0030"}, {"SH-101", "SH-102", "SH-103"}, 165),
+            ("manager", "DEPT_AND_CHILD", {"0007", "0012"}, {"SH-101", "SH-102"}, 155),
+            ("dept_reader", "DEPT_ONLY", {"0007"}, {"SH-101"}, 150),
+            ("custom_reader", "CUSTOM_DEPT", {"0007"}, {"SH-101"}, 150),
+            ("employee", "SELF_ONLY", {"0012"}, {"SH-102"}, 5),
+            ("union_reader", "CUSTOM_DEPT", {"0007", "0019"}, {"SH-101", "SH-103"}, 150),
+        )
     ],
 )
 def test_ac03_fulfillment_is_calculated_from_each_authorized_data_scope(
@@ -488,6 +569,7 @@ def test_ac03_fulfillment_is_calculated_from_each_authorized_data_scope(
         assert "缺签收凭据" in serialized(result)
 
 
+@pytest.mark.case_account_logins("chair", "manager", "employee")
 def test_ac03_receivables_validate_book_values_and_prune_confidential_model_input(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -530,6 +612,7 @@ def test_ac03_receivables_validate_book_values_and_prune_confidential_model_inpu
     assert MODEL_ADVICE in restricted["narrative"]
 
 
+@pytest.mark.case_account_logins("chair", "employee", "outsider", "domain_denied")
 def test_ac03_rejects_unapproved_query_input_and_sensitive_domain_without_side_effects(
     playbook_case: PlaybookCase,
 ) -> None:

@@ -19,10 +19,12 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import LocalFsStorageProvider
+from tests.raw_warehouse_support import raw_at, rows_at
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_system_contract import (
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -405,14 +407,32 @@ def test_ac05_builtin_workbook_and_readonly_source_cover_otc_and_known_gaps() ->
     assert_otc_anomalies_and_no_credentials(tables)
 
 
+def workspace_id(fixture: tuple[TestClient, ObjectId, Auth]) -> ObjectId:
+    return fixture[1]
+
+
 @pytest.fixture
 def workspace_client(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[tuple[TestClient, ObjectId, Auth]]:
-    with open_client() as client:
+    def provision(client: TestClient) -> tuple[TestClient, ObjectId, Auth]:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "factory-a", "工厂 A")["id"]
-        yield client, workspace, headers(token, workspace)
+        return client, workspace, headers(token, workspace)
+
+    def bind(client: TestClient, workspace: ObjectId) -> tuple[TestClient, ObjectId, Auth]:
+        token = login(client, isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return client, workspace, headers(token["access_token"], workspace)
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "ingestion",
+        provision, workspace_id, bind,
+    ) as prepared:
+        yield prepared
 
 
 def records_from(body: Any) -> list[JsonObject]:
@@ -547,26 +567,11 @@ def assert_raw_orders(
     *,
     explicit_doc_no: bool = True,
 ) -> None:
-    data_dir = Path(isolated_env["DUCKDB_DATA_DIR"])
-    assert (data_dir / f"{workspace}.duckdb").is_file(), "缺少当前工作空间的物理 DuckDB 文件"
-    manager = DuckDBManager(data_dir)
-    with manager.connect(workspace, read_only=True) as db:
-        tables = db.execute(
-            "SELECT table_schema FROM information_schema.tables "
-            "WHERE table_name = ? AND table_type = 'BASE TABLE'",
-            [TARGET_TABLE],
-        ).fetchall()
-        assert len(tables) == 1, f"工作空间应有唯一目标原始层表 {TARGET_TABLE}"
-        table = f"{quote_identifier(tables[0][0])}.{quote_identifier(TARGET_TABLE)}"
-        cursor = db.execute(f"SELECT * FROM {table}")
-        assert cursor.description is not None
-        columns = {column[0] for column in cursor.description}
-        metadata = {"source_system", "raw_doc_no", "ingest_batch_id", "ingested_at"}
-        assert set(ORDER_COLUMNS) | metadata <= columns, "原始数据列或强制追溯列缺失"
-        rows = db.execute(
-            f"SELECT sales_order_no, customer_name, remark, source_system, raw_doc_no, "
-            f"ingest_batch_id, ingested_at FROM {table} ORDER BY sales_order_no"
-        ).fetchall()
+    with raw_at(isolated_env, workspace) as raw:
+        assert TARGET_TABLE.casefold() in raw.layouts, "工作空间缺少目标原始表"
+        assert set(ORDER_COLUMNS) <= set(raw.columns(TARGET_TABLE)), "原始数据列缺失"
+        columns = (*ORDER_COLUMNS, "source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
+        rows = sorted(rows_at(raw, TARGET_TABLE, columns), key=lambda row: row[0])
 
     assert [row[:3] for row in rows] == sorted(expected), "原始层须保留源单号与业务列原值"
     for order_no, _, _, source, raw_doc_no, ingest_batch_id, ingested_at in rows:
@@ -681,6 +686,76 @@ def sync(
         headers=auth,
         json={"query": query, "target_table": TARGET_TABLE, "doc_no_column": "sales_order_no"},
     )
+
+
+def test_ac03_sync_schedule_hot_updates_and_keeps_configuration_scoped(
+    workspace_client: tuple[TestClient, ObjectId, Auth],
+    sqlite_source: tuple[Path, list[tuple[str, str, str]]],
+) -> None:
+    client, workspace, auth = workspace_client
+    source, _ = sqlite_source
+    response = create_datasource(client, auth, datasource_payload(source))
+    assert_status(response, 201)
+    source_id = response.json()["datasource_id"]
+    path = f"{DATASOURCES}/{source_id}/schedule"
+    configuration = {
+        "enabled": True,
+        "interval_seconds": 60,
+        "sync": {
+            "query": "SELECT * FROM sales_orders", "target_table": "raw_sales_orders",
+            "doc_no_column": "sales_order_no",
+        },
+    }
+    assert_status(client.get(path, headers=auth), 404)
+    created = client.put(path, headers=auth, json=configuration)
+    assert_status(created, 200)
+    assert created.json()["version"] == 1
+    assert client.get(path, headers=auth).json() == created.json()
+    from datetime import UTC, datetime, timedelta
+    from typing import cast
+
+    from fastapi import FastAPI
+
+    from app.infra.worker_queue import Queue
+    from app.modules.ingestion.schedule import queue_due
+    from app.worker import execute
+
+    app = cast(FastAPI, client.app)
+    when = datetime.now(UTC) + timedelta(seconds=61)
+    queue = Queue(app.state.session_factory, clock=lambda: when)
+    queue_due(queue)
+    queue_due(queue)
+    task = queue.claim(kinds=("datasource_sync",))
+    assert task is not None and queue.claim(kinds=("datasource_sync",)) is None
+    execute(app, queue, task)
+    history = batch_history(client, auth)
+    assert len(history) == 1 and history[0]["row_count"] == 2
+    assert client.get(path, headers=auth).json()["last_run_status"] == "SUCCEEDED"
+
+    when += timedelta(seconds=61)
+    queue_due(queue)
+    stale = queue.claim(kinds=("datasource_sync",))
+    assert stale is not None
+    stopped = client.put(path, headers=auth, json={**configuration, "enabled": False})
+    assert_status(stopped, 200)
+    assert stopped.json()["version"] == 2
+    assert stopped.json()["next_run_at"] is None
+    execute(app, queue, stale)
+    assert batch_history(client, auth) == history
+    assert_status(client.get(path), 401)
+    department = create_department(client, auth, "接任数据组")["id"]
+    role = create_role(client, auth, role_payload("ALL", permissions=[
+        "ingestion:datasource:create", "ingestion:datasource:sync",
+    ]))["id"]
+    create_employee(client, auth, employee_payload("schedule_successor", department, role))
+    successor = headers(
+        login(client, "schedule_successor", EMPLOYEE_PASSWORD)["access_token"], workspace,
+    )
+    unchanged = configuration | {"enabled": False}
+    took_over = client.put(path, headers=successor, json=unchanged)
+    assert_status(took_over, 200)
+    assert took_over.json()["version"] == 3
+    assert client.put(path, headers=successor, json=unchanged).json()["version"] == 3
 
 
 def test_ac05_datasource_password_is_encrypted_masked_and_absent_from_responses_and_audit(

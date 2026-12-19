@@ -9,7 +9,7 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,12 +40,15 @@ from test_fde_checklist_contract import (
 from test_knowledge_library_contract import Member, create_space, document_url
 from test_knowledge_qa_contract import handover_pdf
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     OVERVIEW,
     VIEW,
     Account,
+    AccountIdentity,
     account,
+    case_account_logins,
     orders,
     read,
     read_list,
@@ -57,6 +60,7 @@ from tests.test_ontology_mapping_contract import Rows, activate, land_sheet, val
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     MCP_TOKENS,
     JsonObject,
     ObjectId,
@@ -68,6 +72,7 @@ from tests.test_system_contract import (
     create_role,
     create_workspace,
     headers,
+    login,
     mcp_token_payload,
     persisted_rows,
     role_payload,
@@ -131,22 +136,71 @@ class Case:
     owners: list[tuple[ObjectId, ObjectId]]
     sales: ObjectId
     other_workspace: ObjectId
+    business_date: date | None = None
 
     @property
     def workspace(self) -> int:
         return int(self.admin["X-Workspace-Id"])
 
     def day(self, offset: int) -> str:
-        return (datetime.now(BUSINESS_TZ).date() + timedelta(days=offset)).isoformat()
+        today = self.business_date or datetime.now(BUSINESS_TZ).date()
+        return (today + timedelta(days=offset)).isoformat()
+
+
+@dataclass(frozen=True)
+class EnterpriseSeed:
+    workspace: ObjectId
+    other_workspace: ObjectId
+    sales: ObjectId
+    users: tuple[tuple[str, AccountIdentity], ...]
+    owners: tuple[tuple[ObjectId, ObjectId], ...]
+    business_date: date | None
+
+    @classmethod
+    def capture(cls, fixture: Case) -> "EnterpriseSeed":
+        return cls(
+            fixture.workspace, fixture.other_workspace, fixture.sales,
+            tuple((scope, actor.identity) for scope, actor in fixture.users.items()),
+            tuple(fixture.owners),
+            fixture.business_date,
+        )
+
+    def open(
+        self, client: TestClient, environment: dict[str, str], request: pytest.FixtureRequest,
+    ) -> Case:
+        logins = case_account_logins(request, tuple(scope for scope, _ in self.users))
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return Case(
+            client, headers(token["access_token"], self.workspace),
+            headers(token["access_token"], self.other_workspace),
+            {
+                scope: actor.enter(client) if scope in logins else actor.without_session()
+                for scope, actor in self.users
+            },
+            list(self.owners), self.sales, self.other_workspace,
+            self.business_date,
+        )
 
 
 @pytest.fixture
 def case(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
     local_model: list[str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[Case]:
-    with open_client() as client:
+    business_date = (
+        datetime.now(BUSINESS_TZ).date()
+        if (
+            request.node.get_closest_marker("mcp_warehouse") is not None
+            and request.node.get_closest_marker("slow") is None
+            and os.environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"]
+        ) else None
+    )
+
+    def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "mcp-ac05-a", "脱敏泵厂甲")["id"]
         other = create_workspace(client, token, "mcp-ac05-b", "脱敏泵厂乙")["id"]
@@ -199,7 +253,18 @@ def case(
             (users["SELF_ONLY"].id, finance),
             (users["UNION"].id, planning),
         ]
-        yield Case(client, admin, other_admin, users, owners, sales, other)
+        prepared = Case(client, admin, other_admin, users, owners, sales, other, business_date)
+        if business_date is not None:
+            confirm_ruling(prepared, land_warehouse(prepared))
+        return prepared
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, business_date,
+        provision,
+        EnterpriseSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env, request),
+    ) as prepared:
+        yield prepared
 
 
 @dataclass(frozen=True)
@@ -385,7 +450,8 @@ def publish(case: Case, *, confirm: bool = False) -> httpx.Response:
 
 
 def ready_green(case: Case) -> None:
-    confirm_ruling(case, land_warehouse(case))
+    if case.business_date is None:
+        confirm_ruling(case, land_warehouse(case))
     assert readiness(case)["status"] == "green"  # 拟定 status 及 green/yellow/red 序列化值。
     assert_status(publish(case), 200, 204)
     assert readiness(case)["published"] is True
@@ -515,6 +581,7 @@ async def assert_tool_denied(session: ClientSession, tool: str, arguments: JsonO
     assert result.isError, f"企业消费面必须拒绝 {tool}"
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_existing_workspace_mapping_web_context_and_token_prerequisites(
     case: Case,
     tmp_path: Path,
@@ -541,7 +608,12 @@ def test_ac05_existing_workspace_mapping_web_context_and_token_prerequisites(
 
 
 @pytest.mark.parametrize(
-    "obstacle", ["missing_mapping", "unconfirmed_ruling", "broken_primary_keys"]
+    "obstacle",
+    [
+        pytest.param("missing_mapping", marks=pytest.mark.case_account_logins()),
+        pytest.param("unconfirmed_ruling", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("broken_primary_keys", marks=pytest.mark.case_account_logins("ALL")),
+    ],
 )
 def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) -> None:
     if obstacle != "missing_mapping":
@@ -576,6 +648,7 @@ def test_ac05_red_names_blocker_and_cannot_publish(case: Case, obstacle: str) ->
     assert readiness(case)["published"] is False
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None:
     ready_green(case)
     assert readiness(case)["blockers"] == []
@@ -583,6 +656,7 @@ def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None
     assert other["status"] == "red" and not other["published"]
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     register_gap(case)
@@ -620,6 +694,7 @@ def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     assert created["user_id"] == publisher.id
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_readiness_exposes_gap_details_only_to_authorized_publishers(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)
@@ -653,6 +728,7 @@ def test_ac05_readiness_exposes_gap_details_only_to_authorized_publishers(case: 
     [({}, 409), ({"warning_revision": None}, 409), ({"warning_revision": "无效版本"}, 422)],
     ids=["omitted", "null", "malformed"],
 )
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_confirmation_rejects_missing_or_invalid_revision(
     case: Case, revision_fields: JsonObject, expected_status: int
 ) -> None:
@@ -676,6 +752,7 @@ def test_ac05_yellow_confirmation_rejects_missing_or_invalid_revision(
     ) == (expected_status, False, False, audit_before)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_edit_revokes_revision_seen_before_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)
@@ -697,6 +774,7 @@ def test_ac05_yellow_edit_revokes_revision_seen_before_confirmation(case: Case) 
     assert warning_revision(after) != previously_seen
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_ac05_yellow_edit_pauses_live_mcp_until_fresh_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     gap = register_gap(case)
@@ -771,7 +849,14 @@ def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) 
             assert own_shipment["shipment_no"] == "AC05-SH-3" and own_shipment["signed_date"]
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
+)
+@pytest.mark.mcp_warehouse
 def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(
     case: Case,
     tmp_path: Path,
@@ -843,6 +928,9 @@ def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revoca
     assert_no_plaintext(serialized(audit) + serialized(persisted), token)
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
     case: Case,
 ) -> None:
@@ -1122,6 +1210,8 @@ def test_ac05_existing_web_knowledge_search_filters_formal_anchors_and_fde_archi
     web_document_locations(case, create_documents(case))
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
     case: Case,
 ) -> None:
@@ -1369,11 +1459,15 @@ def yellow_call_data(result: CallToolResult, scope: str) -> JsonObject:
     return value
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     case: Case,
     yellow_documents: Documents,
 ) -> None:
     assert_status(publish(case, confirm=True), 200, 204)
+    # 先完成 Web 发证，再启动连接同一 SQLite 文件的 SSE 应用。
+    tokens = {scope: issue(case, scope)[1] for scope in ("ALL", "SELF_ONLY")}
     args = {
         ORDERS: ({}, "rows"),
         RECEIVABLES: ({}, "rows"),
@@ -1385,8 +1479,7 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     }
 
     async def call() -> None:
-        for scope in ("ALL", "SELF_ONLY"):
-            _, token = issue(case, scope)
+        for scope, token in tokens.items():
             async with mcp_session("http-sse", http_origin, token) as session:
                 for tool, (arguments, result_field) in args.items():
                     value = yellow_call_data(await session.call_tool(tool, arguments), scope)
@@ -1396,6 +1489,8 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
         asyncio.run(call())
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_evidence(
     case: Case,
     yellow_receivables_evidence: dict[str, dict[ObjectId, JsonObject]],

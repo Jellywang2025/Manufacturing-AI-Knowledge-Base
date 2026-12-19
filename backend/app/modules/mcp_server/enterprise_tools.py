@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from mcp.types import Tool, ToolAnnotations
-from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -20,11 +19,15 @@ from app.core.policy import DataScope, PermissionContext
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics.overview_service import build_overview, receivable_totals
+from app.modules.analytics.playbook_evidence import (
+    DocumentEvidence,
+    Scene,
+    require_current_contract_evidence,
+)
 from app.modules.analytics.schemas import READ, Order, Overview
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge import qa_material
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ as KNOWLEDGE_READ
 from app.modules.mcp_server.schemas import (
     TOOL_LABELS,
@@ -203,53 +206,13 @@ def recheck_analysis_evidence(
     result: dict[str, Any],
     records: dict[int, str | None],
 ) -> None:
-    returned = [row for row in result["evidence"] if row["kind"] == "document"]
-    spaces: dict[int, set[int]] = {}
-    if returned:
-        for space_id, document_id in db.execute(
-            select(Document.space_id, Document.id).where(
-                Document.id.in_({row["document_id"] for row in returned})
-            )
-        ):
-            spaces.setdefault(space_id, set()).add(document_id)
-    for space_id, document_ids in sorted(spaces.items()):
-        qa_material.lock_material(db, facts.context.selected_workspace(), space_id, document_ids)
-    if not returned:
-        return
-    numbers = {row["contract_no"] for row in returned}
-    scene = result["scene"]
-    traces = import_module("app.modules.analytics.playbook_traces")
-    warehouse_type = (
-        traces.ReceivablesWarehouse if scene == "receivables" else traces.FulfillmentWarehouse
-    )
-    warehouse = warehouse_type(facts.warehouse, facts.context, facts.mapping, business_day)
-    allowed_records = None
-    if scene == "receivables":
-        allowed_records = {row.id for row in warehouse.contracts(db) if row.signed_on is not None}
-    evidence = import_module("app.modules.analytics.playbook_evidence")
-    current, _, fulfillment_records = evidence.linked_evidence(
-        db,
-        facts.context,
-        warehouse,
-        numbers,
-        scene,
-        allowed_records,
-        business_day,
-    )
-    service = import_module("app.modules.analytics.playbook_service")
-    # 沿用分析域的当前正式关联、可见权限和原文框，确认同一证据仍对应该合同。
-    confirmed = {
-        row["evidence_id"]: service.DocumentEvidence.model_validate(row) for row in current
-    }
-    for row in returned:
-        current_row = confirmed.get(row["evidence_id"])
-        if current_row is None or current_row.model_dump(mode="json") != row:
-            raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
-        original_record = records.get(row["evidence_id"])
-        if current_row.contract_record_id != original_record or (
-            scene == "fulfillment" and fulfillment_records.get(row["contract_no"]) != original_record
-        ):
-            raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
+    # 公开快照省略内部合同 ID，以实际分析时的独立记录恢复其比对值。
+    expected = [
+        DocumentEvidence.model_validate({**row, "contract_record_id": records[row["evidence_id"]]})
+        for row in result["evidence"] if row["kind"] == "document"
+    ]
+    scene: Scene = result["scene"]
+    require_current_contract_evidence(db, facts, business_day, scene, expected)
 
 
 @dataclass(frozen=True)
@@ -305,7 +268,6 @@ class DocumentSearch:
         expected: dict[str, qa_material.Material],
     ) -> Iterator[None]:
         with self.factory() as db, self.confirmed_source(db) as facts:
-            # 模型网关在请求正文传完时释放本作用域，响应等待期间允许令牌吊销。
             identity = facts.context
             if identity != context:
                 raise HTTPException(409, "服务授权或就绪状态已变化，请重新调用")
@@ -317,7 +279,7 @@ class DocumentSearch:
             if current != config or not expected.keys() <= items.keys():
                 raise HTTPException(409, "可用资料或模型设置已变化，请重新检索")
             self.check_lifetime(db)
-            yield
+        yield
 
     def confirm(
         self, db: Session, context: PermissionContext, ranked: RankedDocuments
@@ -345,6 +307,7 @@ class DocumentSearch:
             config,
             [self.form.query],
             authorize=partial(self.outbound, context, config, {}),
+            authorize_body=partial(self.outbound, context, config, {}),
         )
         async with db_session(self.request) as db:
             latest, current, candidates = await run_in_threadpool(self.snapshot, db)
@@ -366,6 +329,7 @@ class DocumentSearch:
                 config,
                 [item.text for item in window.values()],
                 authorize=partial(self.outbound, context, config, window),
+                authorize_body=partial(self.outbound, context, config, window),
             )
             if any(len(vector) != len(query) for vector in vectors):
                 raise ModelUnavailable()

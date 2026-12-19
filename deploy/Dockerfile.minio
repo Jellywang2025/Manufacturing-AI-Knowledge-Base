@@ -1,0 +1,7 @@
+FROM scratch
+ARG TARGETARCH
+COPY --chmod=0555 ${TARGETARCH}/minio ${TARGETARCH}/mc /usr/bin/
+COPY --chmod=0444 minio.LICENSE mc.LICENSE /licenses/
+EXPOSE 9000
+ENTRYPOINT ["/usr/bin/minio"]
+CMD ["server", "/data"]

@@ -1,7 +1,15 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SecretStr,
+    StringConstraints,
+)
 
 from app.modules.system.models import DataScope
 
@@ -10,6 +18,7 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,79}$")]
 Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Password = Annotated[SecretStr, Field(min_length=8, max_length=256)]
+type ModelKind = Literal["chat", "vision", "embedding"]
 
 
 class Input(BaseModel):
@@ -37,6 +46,18 @@ class UserInput(Input):
     password: Password
     dept_id: Id
     role_ids: list[Id] = Field(min_length=1, max_length=100)
+    display_name: Label | None = None
+
+
+class UserUpdate(Input):
+    username: Username | None = None
+    display_name: Label | None = None
+    dept_id: Id | None = None
+    role_ids: list[Id] | None = Field(default=None, max_length=100)
+
+
+class PasswordReset(Input):
+    new_password: Password
 
 
 class LoginInput(Input):
@@ -74,25 +95,34 @@ class WorkspaceView(ORMView):
     name: str
 
 
-class DepartmentView(ORMView):
+class LifecycleView(ORMView):
+    is_active: bool
+    disabled_at: datetime | None
+    deleted_at: datetime | None
+
+
+class DepartmentView(LifecycleView):
     id: int
     name: str
     parent_id: int | None
     ancestors: str
 
 
-class RoleView(WorkspaceView):
+class RoleView(WorkspaceView, LifecycleView):
     data_scope: DataScope
     permissions: list[str]
     custom_dept_ids: list[int]
 
 
-class UserView(ORMView):
+class UserView(LifecycleView):
     id: int
     username: str
+    display_name: str | None
     workspace_id: int | None
     dept_id: int | None
     role_ids: list[int]
+    role_names: list[str]
+    data_scopes: list[DataScope]
 
 
 class TokenView(ORMView):
@@ -117,6 +147,11 @@ class AuditView(ORMView):
     action: str
     resource_id: int | None
     created_at: datetime
+    ip: str | None
+    request_id: str | None
+    actor_name: str | None
+    action_label: str
+    diff: dict[str, dict[str, JsonValue]] | None
 
 
 class LoginView(BaseModel):

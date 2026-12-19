@@ -1,18 +1,28 @@
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from datetime import datetime
+from pathlib import PurePath
 from typing import Annotated
 
-from duckdb import Error as DuckDBError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
+from minio.error import MinioException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext, require_web_permission
-from app.infra.db import Database
+from app.core.policy import (
+    PermissionContext,
+    bearer,
+    get_permission_context,
+    get_web_context,
+    require_web_permission,
+)
+from app.infra.db import Database, db_session
+from app.infra.minio_client import StorageProvider
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.ontology.mapping_models import (
-    CONTRACT_HISTORY,
-    ContractVersionHistory,
     MappingVersion,
 )
 from app.modules.ontology.mapping_schemas import (
@@ -22,23 +32,24 @@ from app.modules.ontology.mapping_schemas import (
     Validation,
     WarehouseSource,
 )
-from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
+from app.modules.ontology.mapping_service import (
+    ACTIVATE,
+    READ,
+    activate_mapping,
+    mapping_warehouse,
+    require_mapping_workspace,
+)
 from app.modules.ontology.mapping_templates import TEMPLATE
 from app.modules.ontology.mapping_validation import validate_mapping
-from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import DataScope, Workspace, as_utc
-from app.modules.system.service import audit
+from app.modules.system.models import as_utc
+from app.web_authority import Bearer, current_web_authority
 
-READ = "ontology:mapping:read"
-ACTIVATE = "ontology:mapping:activate"
-PERMISSIONS = {
-    READ: "查看对象与表映射及校验落仓数据",
-    ACTIVATE: "保存并生效对象与表映射",
-}
-
-ReadPermission = Annotated[PermissionContext, Depends(require_web_permission(READ))]
+require_read = require_web_permission(READ)
+ReadPermission = Annotated[PermissionContext, Depends(require_read)]
 Activate = Annotated[PermissionContext, Depends(require_web_permission(ACTIVATE))]
 router = APIRouter(prefix="/ontology/mappings", tags=["对象与表映射"])
+RAW_ARCHIVE = "raw-uploads"
+UNVERIFIED_HEADER = "无法核实该批次的原始表头，请检查落仓归档"
 
 
 class VersionSummary(BaseModel):
@@ -59,29 +70,11 @@ class VersionView(VersionSummary):
     yaml: str
 
 
-def require_mapping_workspace(context: ReadPermission) -> PermissionContext:
-    # 配置包含全厂数据结构，校验会读取原始台账。原始层没有部门归属，限全公司数据权限。
-    if context.data_scope != DataScope.ALL:
-        raise HTTPException(403, "对象与表映射需要全公司数据权限")
-    context.selected_workspace()
-    return context
+def require_mapping_read(context: ReadPermission) -> PermissionContext:
+    return require_mapping_workspace(context)
 
 
-Read = Annotated[PermissionContext, Depends(require_mapping_workspace)]
-
-
-@contextmanager
-def _warehouse(request: Request, db: Database, context: Read) -> Iterator[Warehouse]:
-    try:
-        with open_warehouse(
-            db,
-            request.app.state.duckdb_manager,
-            request.app.state.storage_provider,
-            context.selected_workspace(),
-        ) as warehouse:
-            yield warehouse
-    except (DuckDBError, OSError, ValueError):
-        raise HTTPException(503, "暂时无法读取工作空间的落仓数据，请稍后重试") from None
+Read = Annotated[PermissionContext, Depends(require_mapping_read)]
 
 
 @router.get("/templates")
@@ -91,27 +84,78 @@ def templates(_context: Read) -> Template:
 
 @router.get("/sources")
 def sources(request: Request, db: Database, context: Read) -> list[WarehouseSource]:
-    with _warehouse(request, db, context) as warehouse:
+    with mapping_warehouse(request, db, context) as warehouse:
         return [table.public_source(name) for name, table in warehouse.tables.items()]
 
 
-@router.get("/sources/columns")
-def source_columns(
-    source: Annotated[SourceRef, Query()],
+def batch_archive_key(batch: IngestionBatch) -> str:
+    stored = batch.storage_key or ""
+    prefix = f"{RAW_ARCHIVE}/{batch.workspace_id}/"
+    if not stored.startswith(prefix):
+        raise HTTPException(422, UNVERIFIED_HEADER)
+    relative = stored.removeprefix(prefix)
+    pieces = relative.split("/")
+    extension = PurePath(batch.filename or "").suffix.lower()
+    if pieces[0] == str(batch.id) and pieces[-1] == f"original{extension}":
+        if len(pieces) == 2:
+            return relative
+        if len(pieces) == 3 and batch.fde_request_key:
+            attempt = pieces[1]
+            if len(attempt) == 32 and all(char in "0123456789abcdef" for char in attempt):
+                return relative
+    raise HTTPException(422, UNVERIFIED_HEADER)
+
+
+def column_snapshot(
+    source: SourceRef,
     request: Request,
-    response: Response,
-    db: Database,
-    context: Read,
-) -> list[str]:
-    with _warehouse(request, db, context) as warehouse:
+    db: Session,
+    credentials: HTTPAuthorizationCredentials | None,
+    initial: PermissionContext | None = None,
+) -> tuple[PermissionContext, list[str], str | None]:
+    if initial is None:
+        current = get_web_context(get_permission_context(request, db, credentials))
+    else:
+        current = current_web_authority(request, db, initial, credentials)
+    context = require_mapping_read(require_read(current))
+    with mapping_warehouse(request, db, context) as warehouse:
         try:
             available = warehouse.columns(source)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
-        response.headers["Cache-Control"] = "no-store"
-        return [
-            column for column in warehouse.tables[source.table_name].columns if column in available
-        ]
+        table = warehouse.tables[source.table_name]
+        archive = batch_archive_key(table.batches[source.batch_id]) if source.batch_id is not None else None
+        return context, [column for column in table.columns if column in available], archive
+
+
+@router.get("/sources/columns")
+async def source_columns(
+    source: Annotated[SourceRef, Query()],
+    request: Request,
+    response: Response,
+    credentials: Bearer,
+) -> list[str]:
+    async with db_session(request) as db:
+        context, columns, archive = await run_in_threadpool(
+            column_snapshot, source, request, db, credentials,
+        )
+    if archive is not None:
+        # 归档只用于确认存在。对象 I/O 前释放数据库会话及 SQLite 请求锁。
+        storage: StorageProvider = request.app.state.storage_provider
+        try:
+            exists = await run_in_threadpool(
+                storage.exists, RAW_ARCHIVE, context.selected_workspace(), archive,
+            )
+        except (OSError, MinioException, HTTPError, ValueError):
+            exists = False
+        async with db_session(request) as db:
+            _, columns, current_archive = await run_in_threadpool(
+                column_snapshot, source, request, db, credentials, context,
+            )
+        if not exists or current_archive != archive:
+            raise HTTPException(422, UNVERIFIED_HEADER)
+    response.headers["Cache-Control"] = "no-store"
+    return columns
 
 
 @router.post("/validate")
@@ -122,7 +166,7 @@ def validate(
     context: Read,
     allocation_page: Annotated[int, Query(ge=1, le=100_000_000)] = 1,
 ) -> Validation:
-    with _warehouse(request, db, context) as warehouse:
+    with mapping_warehouse(request, db, context) as warehouse:
         return validate_mapping(warehouse, draft, allocation_page)
 
 
@@ -148,52 +192,11 @@ def read_version(version_id: int, db: Database, context: Read) -> MappingVersion
     return result
 
 
-def contract_handoff(
-    warehouse: Warehouse, previous: MappingVersion | None
-) -> ContractVersionHistory:
-    if previous is None:
-        return ContractVersionHistory()
-    draft = Draft.model_validate(previous.public_draft)
-    sources = {
-        binding.source.table_name
-        for binding in draft.bindings
-        if binding.object == "contracts" and binding.kind == "main"
-    }
-    batch_ids = {
-        batch_id
-        for table_name in sources
-        if (table := warehouse.tables.get(table_name)) is not None
-        for batch_id in table.batches
-    }
-    return ContractVersionHistory(
-        previous_version_id=previous.id, completed_batch_ids=sorted(batch_ids)
-    )
-
-
 @router.post("/versions", response_model=VersionView, status_code=201)
 def activate(
-    draft: Draft, request: Request, db: Database, context: Read, _write: Activate
+    draft: Draft, request: Request, db: Database, context: Read, _write: Activate,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> MappingVersion:
-    workspace_id = context.selected_workspace()
-    assert context.user_id is not None
-    # 同一空间串行生效，最新记录按递增 ID 确定。历史只有查询入口。
-    db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
-    previous = active_mapping(db, workspace_id)
-    with _warehouse(request, db, context) as warehouse:
-        checked = validate_mapping(warehouse, draft)
-        history = contract_handoff(warehouse, previous)
-    if not checked.valid:
-        raise HTTPException(422, f"映射校验未通过。{checked.issues[0].message}")
-    stored_draft = draft.model_dump(mode="json", exclude_unset=True)
-    stored_draft[CONTRACT_HISTORY] = history.model_dump(mode="json")
-    version = MappingVersion(
-        workspace_id=workspace_id,
-        created_by=context.user_id,
-        draft=stored_draft,
-        yaml=checked.yaml,
-    )
-    db.add(version)
-    db.flush()
-    audit(db, context.user_id, workspace_id, "ontology.mapping.activate", version.id)
+    version = activate_mapping(draft, request, db, context, credentials)
     db.commit()
     return version

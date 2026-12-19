@@ -9,9 +9,17 @@ from minio import Minio
 from minio.error import S3Error
 
 from app.core.config import Settings
-from app.infra.duckdb_manager import validate_workspace_segment
 
 NAMESPACES = frozenset({"fde-archive", "raw-uploads", "enterprise-docs"})
+
+
+def validate_workspace_segment(workspace_id: str | int) -> str:
+    value = str(workspace_id)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", value):
+        raise ValueError("无效的工作空间 ID")
+    if re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", value):
+        raise ValueError("无效的工作空间 ID")
+    return value
 
 
 class StorageProvider(ABC):
@@ -43,6 +51,9 @@ class StorageProvider(ABC):
 
     @abstractmethod
     def get(self, namespace: str, workspace_id: str | int, relative_key: str) -> bytes: ...
+
+    @abstractmethod
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool: ...
 
     @abstractmethod
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None: ...
@@ -88,6 +99,9 @@ class LocalFsStorageProvider(StorageProvider):
 
     def get(self, namespace: str, workspace_id: str | int, relative_key: str) -> bytes:
         return self._path(self.object_key(namespace, workspace_id, relative_key)).read_bytes()
+
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool:
+        return self._path(self.object_key(namespace, workspace_id, relative_key)).is_file()
 
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None:
         self._path(self.object_key(namespace, workspace_id, relative_key)).unlink(missing_ok=True)
@@ -140,6 +154,16 @@ class MinioStorageProvider(StorageProvider):
         finally:
             response.close()
             response.release_conn()
+
+    def exists(self, namespace: str, workspace_id: str | int, relative_key: str) -> bool:
+        key = self.object_key(namespace, workspace_id, relative_key)
+        try:
+            self._client.stat_object(self._bucket, key)
+        except S3Error as exc:
+            if exc.code in {"NoSuchKey", "NoSuchBucket"}:
+                return False
+            raise
+        return True
 
     def delete(self, namespace: str, workspace_id: str | int, relative_key: str) -> None:
         key = self.object_key(namespace, workspace_id, relative_key)

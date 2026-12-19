@@ -1,38 +1,39 @@
 import csv
 import io
-from _thread import LockType
+import logging
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import PurePath
-from threading import Lock
-from weakref import WeakValueDictionary
+from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
-import duckdb
 from fastapi import HTTPException
+from minio.error import MinioException
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
-from sqlalchemy import select
+from sqlalchemy import Delete, delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
+from app.core.policy import PermissionContext, require_current_web_session
 from app.infra.minio_client import StorageProvider
+from app.infra.raw_warehouse import TRACE, RawWorkspace
 from app.modules.ingestion.cde_catalog import CSV_MIME, XLSX_MIME
 from app.modules.ingestion.connectors_db import MAX_ROWS
-from app.modules.ingestion.models import IngestionBatch
-from app.modules.system.models import Workspace, utc_now
+from app.modules.ingestion.models import FdeArchiveAttempt, IngestionBatch
+from app.modules.system.models import User, Workspace, as_utc, utc_now
 from app.modules.system.service import audit
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_COLUMNS = 256
-_TRACE_COLUMNS = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
+ARCHIVE_WRITE_LEASE = timedelta(minutes=10)
+ARCHIVE_RECLAIM_RETRY = timedelta(minutes=1)
 _DOC_COLUMNS = ("doc_no", "单号", "编号")
 _CUSTOMER_COLUMNS = frozenset({"customer_no", "客户编号", "客户单号"})
-_WRITE_LOCKS: WeakValueDictionary[int, LockType] = WeakValueDictionary()
-_WRITE_LOCKS_GUARD = Lock()
+logger = logging.getLogger(__name__)
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
 type NormalizedRow = tuple[tuple[str | None, ...], str]
@@ -68,7 +69,7 @@ def _columns(header: Sequence[object]) -> list[str]:
         not cols
         or len(cols) > MAX_COLUMNS
         or len(lower) != len(cols)
-        or lower.intersection(_TRACE_COLUMNS)
+        or lower.intersection(TRACE)
     ):
         raise ValueError("请检查表头，列名不得重复或占用原始层追溯字段，每批最多 256 列")
     return cols
@@ -86,9 +87,13 @@ def _grid(rows: Iterable[Sequence[object]]) -> RawGrid:
                 header.pop()
             columns = _columns(header)
             continue
-        if any(value is not None and value != "" for value in row[len(columns) :]):
+        width = len(columns)
+        if len(row) > width and any(value is not None and value != "" for value in row[width:]):
             raise ValueError("存在没有表头的数据列，请先补齐列名")
-        values.append(tuple(row[: len(columns)]) + (None,) * max(0, len(columns) - len(row)))
+        if len(row) == width:
+            values.append(tuple(row))
+        else:
+            values.append(tuple(row[:width]) + (None,) * max(0, width - len(row)))
         if len(values) > MAX_ROWS:
             raise ValueError("单批最多处理 100,000 行，请分批落仓")
     return columns, values
@@ -143,9 +148,9 @@ def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -
 
 
 def _source_value(value: object) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime | date | time):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, bytes):
         return value.hex()
@@ -184,60 +189,196 @@ def normalize_rows(
                 keys.sort(key=lambda name: name in _CUSTOMER_COLUMNS)
                 keys = keys[:1]
         candidates = [positions[name] for name in keys]
+        same_layout = indexes == list(range(len(columns)))
         for row in rows:
-            values: list[str | None] = [None] * len(columns)
-            for idx, cell in zip(indexes, row, strict=True):
-                values[idx] = _source_value(cell)
+            if len(row) != len(indexes):
+                raise ValueError("原始行的列数与表头不符")
+            if same_layout:
+                values = tuple(map(_source_value, row))
+            else:
+                aligned: list[str | None] = [None] * len(columns)
+                for idx, cell in zip(indexes, row, strict=True):
+                    aligned[idx] = _source_value(cell)
+                values = tuple(aligned)
             doc_no = next(
                 (value for idx in candidates if (value := values[idx]) and value.strip()), None
             )
-            normalized.append((tuple(values), doc_no or f"row:{len(normalized) + 1}"))
+            normalized.append((values, doc_no or f"row:{len(normalized) + 1}"))
     return columns, normalized
 
 
-def _quote(name: str) -> str:
-    return '"' + _identifier(name) + '"'
-
-
-def _insert_raw(
-    db: duckdb.DuckDBPyConnection,
-    target: str,
-    columns: list[str],
-    batch: IngestionBatch,
-    rows: list[NormalizedRow],
-    *,
-    replace_batch: bool = False,
-) -> None:
-    table = f"main.{_quote(target)}"
-    db.execute(
-        f"CREATE TABLE IF NOT EXISTS {table} (source_system VARCHAR NOT NULL, "
-        "raw_doc_no VARCHAR NOT NULL, ingest_batch_id BIGINT NOT NULL, ingested_at TIMESTAMP NOT NULL)"
-    )
-    existing = db.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_catalog = current_database() "
-        "AND table_schema = 'main' AND lower(table_name) = lower(?)",
-        [target],
-    ).fetchall()
-    present = {str(row[0]).casefold() for row in existing}
-    for column in columns:
-        if column.casefold() not in present:
-            db.execute(f"ALTER TABLE {table} ADD COLUMN {_quote(column)} VARCHAR")
-    if replace_batch:
-        db.execute(f"DELETE FROM {table} WHERE ingest_batch_id = ?", [batch.id])
-    if rows:
-        names = ", ".join(_quote(column) for column in (*columns, *_TRACE_COLUMNS))
-        parameters = ", ".join("?" for _ in (*columns, *_TRACE_COLUMNS))
-        now = utc_now().replace(tzinfo=None)
-        db.executemany(
-            f"INSERT INTO {table} ({names}) VALUES ({parameters})",
-            [(*values, batch.source_system, doc_no, batch.id, now) for values, doc_no in rows],
+def _lock_web_actor(db: Session, context: PermissionContext) -> None:
+    if context.credential_type == "web":
+        actor = (
+            db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
+            if context.user_id is not None else None
         )
+        require_current_web_session(context, actor)
+
+
+def discard_revoked_archive(
+    db: Session,
+    storage: StorageProvider,
+    workspace_id: int,
+    relative_key: str | None,
+    discard_registration: Delete,
+) -> None:
+    # 对象删除失败时，保留登记以便按批次定位未发布的原件。
+    try:
+        if relative_key is not None:
+            storage.delete("raw-uploads", workspace_id, relative_key)
+        db.execute(discard_registration)
+        db.commit()
+    except (OSError, ValueError, MinioException, HTTPError, SQLAlchemyError):
+        db.rollback()
+        logger.warning("撤权落仓的未发布原件暂未清理，保留批次登记等待核查")
+
+
+def _locked_batch(
+    db: Session, workspace_id: int, batch_id: int, request_key: str | None,
+) -> IngestionBatch | None:
+    return db.scalar(
+        select(IngestionBatch).where(
+            IngestionBatch.id == batch_id,
+            IngestionBatch.workspace_id == workspace_id,
+            IngestionBatch.fde_request_key == request_key,
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+
+
+def _archive_time(db: Session) -> datetime:
+    if db.get_bind().dialect.name == "postgresql":
+        value = db.scalar(select(func.clock_timestamp()))
+        if isinstance(value, datetime):
+            return as_utc(value)
+    return utc_now()
+
+
+def _locked_attempt(
+    db: Session, batch: IngestionBatch, attempt_id: str, *, skip_locked: bool = False,
+) -> FdeArchiveAttempt | None:
+    return db.scalar(
+        select(FdeArchiveAttempt).where(
+            FdeArchiveAttempt.id == attempt_id,
+            FdeArchiveAttempt.workspace_id == batch.workspace_id,
+            FdeArchiveAttempt.batch_id == batch.id,
+            FdeArchiveAttempt.fde_request_key == batch.fde_request_key,
+        ).with_for_update(skip_locked=skip_locked).execution_options(populate_existing=True)
+    )
+
+
+def _discard_fde_attempt(
+    db: Session,
+    storage: StorageProvider,
+    workspace_id: int,
+    batch_id: int,
+    request_key: str | None,
+    attempt_id: str | None,
+    *,
+    writer_settled: bool | None = None,
+) -> None:
+    if request_key is None or attempt_id is None:
+        return
+    reclaim_token = uuid4().hex
+    try:
+        with db.begin():
+            batch = _locked_batch(db, workspace_id, batch_id, request_key)
+            if batch is None or batch.status not in {"processing", "completed"}:
+                return
+            pending = _locked_attempt(db, batch, attempt_id, skip_locked=writer_settled is not True)
+            if pending is None:
+                return
+            now = _archive_time(db)
+            if as_utc(pending.retry_after) > now and (
+                writer_settled is None or (writer_settled is False and pending.reclaim_token is not None)
+            ):
+                return
+            relative_key = pending.relative_key
+            extension = PurePath(batch.filename or "").suffix.lower()
+            if extension not in {".csv", ".xlsx"} or relative_key != f"{batch_id}/{attempt_id}/original{extension}":
+                return
+            if RawWorkspace(db.connection(), workspace_id).archive_attempt(batch.target_table, batch_id) == attempt_id:
+                return
+            storage_key = storage.object_key("raw-uploads", workspace_id, relative_key)
+            if db.scalar(select(IngestionBatch.id).where(
+                IngestionBatch.workspace_id == workspace_id,
+                IngestionBatch.storage_key == storage_key,
+            ).limit(1)) is not None:
+                return
+            if writer_settled:
+                pending.writer_settled = True
+            pending.reclaim_token = reclaim_token
+            pending.retry_after = now + ARCHIVE_RECLAIM_RETRY
+
+        storage.delete("raw-uploads", workspace_id, relative_key)
+
+        with db.begin():
+            pending = db.scalar(select(FdeArchiveAttempt).where(
+                FdeArchiveAttempt.id == attempt_id,
+                FdeArchiveAttempt.workspace_id == workspace_id,
+                FdeArchiveAttempt.batch_id == batch_id,
+                FdeArchiveAttempt.fde_request_key == request_key,
+                FdeArchiveAttempt.reclaim_token == reclaim_token,
+            ).with_for_update().execution_options(populate_existing=True))
+            if pending is not None:
+                if pending.writer_settled:
+                    db.delete(pending)
+                else:
+                    # 空删除也不能证明迟到的存储写入已经结束。
+                    pending.retry_after = _archive_time(db) + ARCHIVE_RECLAIM_RETRY
+    except (OSError, ValueError, MinioException, HTTPError, SQLAlchemyError):
+        db.rollback()
+        logger.warning("治理落仓尝试的对象状态未确认，保留原件待核查")
+
+
+def _reclaim_stale_archives(
+    db: Session, storage: StorageProvider, workspace_id: int, batch_id: int, request_key: str,
+) -> None:
+    with db.begin():
+        attempts = list(db.scalars(select(FdeArchiveAttempt.id).where(
+            FdeArchiveAttempt.workspace_id == workspace_id,
+            FdeArchiveAttempt.batch_id == batch_id,
+            FdeArchiveAttempt.fde_request_key == request_key,
+            FdeArchiveAttempt.retry_after <= _archive_time(db),
+        ).order_by(FdeArchiveAttempt.retry_after, FdeArchiveAttempt.id).limit(10)))
+    for attempt_id in attempts:
+        _discard_fde_attempt(db, storage, workspace_id, batch_id, request_key, attempt_id)
+
+
+def land_scheduled_batch(
+    db: Session,
+    context: PermissionContext,
+    batch: IngestionBatch,
+    grid: RawGrid,
+    doc_no_column: str | None,
+    authorize_write: Callable[[], None],
+) -> None:
+    """周期运行不归档外部库原件，落仓、批次和任务回执可一并提交。"""
+    workspace = context.selected_workspace()
+    if batch.workspace_id != workspace:
+        raise HTTPException(403, "批次不属于当前工作空间")
+    columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    db.add(batch)
+    db.flush()
+    RawWorkspace(db.connection(), workspace).land(
+        batch.target_table, columns, batch.id, batch.source_system,
+        utc_now().replace(tzinfo=None), rows, archive_attempt=None,
+    )
+    db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True))
+    authorize_write()
+    before = {
+        "status": batch.status, "batch_id": batch.id, "row_count": batch.row_count,
+        "source_id": batch.datasource_id,
+    }
+    batch.status = "completed"
+    batch.row_count = len(rows)
+    audit(db, context.user_id, workspace, "ingestion.batch.completed", batch.id, before=before,
+          after={**before, "status": batch.status, "row_count": batch.row_count})
 
 
 def land_batch(
     db: Session,
     context: PermissionContext,
-    warehouse: DuckDBManager,
     storage: StorageProvider,
     batch: IngestionBatch,
     grids: list[RawGrid],
@@ -246,94 +387,177 @@ def land_batch(
     *,
     authorize_write: Callable[[], None] | None = None,
     record_completed: Callable[[int], None] | None = None,
-    resume_processing: bool = False,
 ) -> IngestionBatch:
+    if batch.workspace_id != context.selected_workspace():
+        raise HTTPException(403, "批次不属于当前工作空间")
     columns, rows = normalize_rows(
         grids, doc_no_column, excel=archive is not None and archive.extension == ".xlsx"
     )
-    batch.status = "processing"
-    db.add(batch)
-    # 首先登记批次，进程中断后仍可按批次定位已生成的归档或原始行。
+    new_batch = batch.id is None
+    new_web_batch = context.credential_type == "web" and new_batch
+    if new_web_batch:
+        db.scalar(select(Workspace.id).where(Workspace.id == batch.workspace_id).with_for_update(read=True))
+        _lock_web_actor(db, context)
+        if authorize_write is not None:
+            authorize_write()
+    if new_batch:
+        batch.status = "processing"
+        db.add(batch)
+    # 先登记可追溯批次，随后在任何行锁之外保存原件。
     db.commit()
-    can_resume = batch.fde_request_key is not None
+    batch_id, workspace_id = batch.id, batch.workspace_id
+    request_key = batch.fde_request_key
+    can_resume = request_key is not None
+    archive_attempt = owned_attempt = None
+    relative_key = f"{batch_id}/original{archive.extension}" if archive else None
     storage_key = None
-    raw_committed = False
-    with _WRITE_LOCKS_GUARD:
-        lock = _WRITE_LOCKS.get(batch.workspace_id)
-        if lock is None:
-            lock = _WRITE_LOCKS[batch.workspace_id] = Lock()
-    with lock:
-        try:
+    writer_settled = True
+
+    def discard_owned_archive() -> None:
+        _discard_fde_attempt(
+            db, storage, workspace_id, batch_id, request_key, owned_attempt, writer_settled=writer_settled,
+        )
+
+    try:
+        if request_key is not None and not new_batch:
+            _reclaim_stale_archives(db, storage, workspace_id, batch_id, request_key)
+        if archive is not None or can_resume:
+            if can_resume and authorize_write is not None:
+                authorize_write()
+            registered = _locked_batch(db, workspace_id, batch_id, request_key)
+            if registered is None or registered.status not in {"processing", "completed"}:
+                raise HTTPException(409, "落仓登记已变化，请重新提交")
+            _lock_web_actor(db, context)
             if authorize_write is not None:
                 authorize_write()
-            if archive:
-                storage_key = storage.put(
-                    "raw-uploads",
-                    batch.workspace_id,
-                    f"{batch.id}/original{archive.extension}",
-                    archive.content,
-                    content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
-                )
-            # 归档完成后才获取锁，正式可见顺序统一为工作空间、DuckDB、批次提交。
-            db.scalar(
-                select(Workspace.id)
-                .where(Workspace.id == batch.workspace_id)
-                .with_for_update(read=True)
-            )
-            with warehouse.connect(batch.workspace_id) as raw:
-                raw.begin()
-                _insert_raw(
-                    raw, batch.target_table, columns, batch, rows, replace_batch=resume_processing
-                )
-                batch.status = "completed"
-                batch.row_count = len(rows)
-                batch.storage_key = storage_key
-                audit(
-                    db, context.user_id, batch.workspace_id, "ingestion.batch.completed", batch.id
-                )
-                if record_completed is not None:
-                    record_completed(batch.id)
-                db.flush()
-                raw.commit()
-                raw_committed = True
-            # 发布拿到工作空间锁时，完成批次的 DuckDB 写连接须已关闭。
-            db.commit()
-        except Exception:  # noqa: BLE001  落仓跨三种存储，任何故障都应补偿并返回脱敏错误。
-            db.rollback()
-            # 只有元数据确实未完成时才补偿，避免丢失已确认提交的批次。
-            try:
-                current = db.scalar(
-                    select(IngestionBatch).where(
-                        IngestionBatch.id == batch.id,
-                        IngestionBatch.workspace_id == batch.workspace_id,
-                    )
-                )
-                if current is not None and current.status == "completed":
-                    return current
-                if can_resume:
-                    # 保留处理中状态。再次重放会用同一批次事务替换未完成的原始行。
-                    audit(
-                        db,
-                        context.user_id,
-                        batch.workspace_id,
-                        "ingestion.batch.interrupted",
-                        batch.id,
-                    )
-                else:
-                    if raw_committed:
-                        with warehouse.connect(batch.workspace_id) as raw:
-                            raw.execute(
-                                f"DELETE FROM main.{_quote(batch.target_table)} WHERE ingest_batch_id = ?",
-                                [batch.id],
-                            )
-                    batch.status = "failed"
-                    batch.storage_key = storage_key
-                    batch.row_count = 0
-                    audit(
-                        db, context.user_id, batch.workspace_id, "ingestion.batch.failed", batch.id
-                    )
+            if registered.status == "completed":
                 db.commit()
-            except Exception:  # noqa: BLE001  补偿失败仍保留已登记批次供定位。
+                return registered
+            if request_key is not None and archive is not None:
+                raw = RawWorkspace(db.connection(), workspace_id)
+                if raw.receipt(registered.target_table, batch_id) is None:
+                    archive_attempt = owned_attempt = uuid4().hex
+                else:
+                    archive_attempt = raw.archive_attempt(registered.target_table, batch_id)
+                if archive_attempt is not None:
+                    relative_key = f"{batch_id}/{archive_attempt}/original{archive.extension}"
+            if owned_attempt is not None and relative_key is not None:
+                db.add(FdeArchiveAttempt(
+                    id=owned_attempt,
+                    workspace_id=workspace_id,
+                    batch_id=batch_id,
+                    fde_request_key=request_key,
+                    relative_key=relative_key,
+                    retry_after=_archive_time(db) + ARCHIVE_WRITE_LEASE,
+                ))
+                db.commit()
+            else:
                 db.rollback()
-            raise HTTPException(503, "落仓未完成，请查看批次台账后重试") from None
-    return batch
+        if archive is not None and relative_key is not None:
+            writer_settled = False
+            storage_key = storage.put(
+                "raw-uploads",
+                workspace_id,
+                relative_key,
+                archive.content,
+                content_type=CSV_MIME if archive.extension == ".csv" else XLSX_MIME,
+            )
+            writer_settled = True
+        if authorize_write is not None:
+            authorize_write()
+        current = _locked_batch(db, workspace_id, batch_id, request_key)
+        if current is None:
+            raise ValueError("落仓批次不存在")
+        if current.status == "completed":
+            db.rollback()
+            discard_owned_archive()
+            return current
+        attempt = None
+        if owned_attempt is not None:
+            attempt = _locked_attempt(db, current, owned_attempt)
+            if (
+                attempt is None or attempt.reclaim_token is not None
+                or as_utc(attempt.retry_after) <= _archive_time(db)
+                or storage_key != storage.object_key("raw-uploads", workspace_id, attempt.relative_key)
+            ):
+                raise HTTPException(409, "治理归档尝试已失效，请重试")
+        raw = RawWorkspace(db.connection(), workspace_id)
+        receipt = raw.receipt(current.target_table, batch_id)
+        if receipt is None:
+            raw.land(
+                current.target_table, columns, batch_id, current.source_system,
+                utc_now().replace(tzinfo=None), rows,
+                archive_attempt=archive_attempt,
+            )
+        elif not can_resume or receipt != (len(rows), None):
+            raise ValueError("落仓批次已有不同回执")
+        # 只在原始行已写完后串行发布。企业 MCP 在查数期间持同一空间的发布锁，
+        # 若在 COPY 前加锁，查询会一直等待大批次写完。
+        db.scalar(
+            select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True)
+        )
+        _lock_web_actor(db, context)
+        before = {
+            "status": current.status, "batch_id": batch_id, "row_count": current.row_count,
+            "source_id": current.datasource_id,
+        }
+        current.status = "completed"
+        current.row_count = len(rows)
+        current.storage_key = storage_key
+        audit(
+            db, context.user_id, workspace_id, "ingestion.batch.completed", batch_id,
+            before=before, after={**before, "status": current.status, "row_count": len(rows)},
+        )
+        if record_completed is not None:
+            record_completed(batch_id)
+        if authorize_write is not None:
+            authorize_write()
+        if attempt is not None:
+            db.delete(attempt)
+        db.commit()
+    except Exception as error:
+        db.rollback()
+        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+            if can_resume:
+                discard_owned_archive()
+                raise
+            if new_web_batch:
+                discard_revoked_archive(
+                    db, storage, workspace_id, relative_key if storage_key is not None else None,
+                    delete(IngestionBatch).where(
+                        IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace_id,
+                        IngestionBatch.status == "processing",
+                    ),
+                )
+                raise
+        try:
+            current = _locked_batch(db, workspace_id, batch_id, request_key)
+            if current is not None and current.status == "completed":
+                db.rollback()
+                discard_owned_archive()
+                return current
+            if current is None:
+                db.rollback()
+            else:
+                before = {"status": current.status, "batch_id": batch_id, "row_count": current.row_count}
+                if not can_resume:
+                    current.status = "failed"
+                    current.storage_key = storage_key
+                    current.row_count = 0
+                suffix = "interrupted" if can_resume else "failed"
+                audit(
+                    db, context.user_id, workspace_id, f"ingestion.batch.{suffix}", batch_id,
+                    before=before,
+                    after={
+                        "status": current.status, "interrupted": can_resume,
+                        "batch_id": batch_id, "row_count": current.row_count,
+                    },
+                )
+                db.commit()
+        except Exception:  # noqa: BLE001 - 补偿失败仍保留批次台账供定位。
+            db.rollback()
+        discard_owned_archive()
+        if isinstance(error, HTTPException):
+            raise
+        raise HTTPException(503, "落仓未完成，请查看批次台账后重试") from None
+    return current

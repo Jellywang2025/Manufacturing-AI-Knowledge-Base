@@ -45,6 +45,7 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
         {"row_index": trusted_row, "evidence_indices": [private_index, public_index], "action_index": 2}
     )
     path, run = save_run(case)
+    report_urls = (path, f"{path}/export?format=json")
     assert run["attribution"] == {
         "row_index": trusted_row,
         "reason": pool["reason"],
@@ -84,7 +85,7 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
             204,
         )
 
-    def set_scope(account: Account, data_scope: str) -> None:
+    def change_scope_and_sign_in(account: Account, data_scope: str) -> dict[str, str]:
         (role_id,) = read(client, account.auth, f"{API}/auth/me")["role_ids"]
         (role,) = [
             item
@@ -100,18 +101,27 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
             ),
             200,
         )
+        for url in report_urls:
+            checked(client.get(url, headers=account.auth), 401)
+        auth = account.sign_in(client)
+        profile = read(client, auth, f"{API}/auth/me")
+        assert (profile["user_id"], profile["workspace_id"], profile["data_scope"]) == (
+            account.id, account.workspace, data_scope,
+        )
+        return auth
 
     set_readers(case.chair.id, case.employee.id)
-    for url in (path, f"{path}/export?format=json"):
+    for url in report_urls:
         limited = read(client, case.employee.auth, url)
         assert limited["snapshot"] is None
         assert "超出当前可查范围" in limited["data_notice"]
-    set_scope(case.employee, "ALL")
-    employee = read(client, case.employee.auth, path)["snapshot"]
-    assert PRIVATE_AMOUNT in str(employee["evidence"])
+    employee_auth = change_scope_and_sign_in(case.employee, "ALL")
+    for url in report_urls:
+        employee = read(client, employee_auth, url)["snapshot"]
+        assert PRIVATE_AMOUNT in str(employee["evidence"])
     set_readers(case.chair.id)
-    for url in (path, f"{path}/export?format=json"):
-        response = client.get(url, headers=case.employee.auth)
+    for url in report_urls:
+        response = client.get(url, headers=employee_auth)
         checked(response, 200)
         no_material(response.text, PRIVATE_FILE, PRIVATE_AMOUNT)
         snapshot = response.json()["snapshot"]
@@ -120,12 +130,13 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
         (retained_index,) = snapshot["attribution"]["evidence_indices"]
         assert snapshot["evidence"][retained_index]["document_id"] == case.documents["public"].id
     assert read(client, case.chair.auth, path)["snapshot"] == owner_snapshot
-    set_scope(case.chair, "SELF_ONLY")
-    assert read(client, case.chair.auth, path)["snapshot"] is None
+    chair_auth = change_scope_and_sign_in(case.chair, "SELF_ONLY")
+    for url in report_urls:
+        assert read(client, chair_auth, url)["snapshot"] is None
     checked(
         client.post(
             f"{API}/analysis/reports",
-            headers=case.chair.auth,
+            headers=chair_auth,
             json={
                 "analysis_id": run["analysis_id"],
                 "title": "缩权后重新留档",
@@ -136,7 +147,7 @@ def test_shared_snapshot_rechecks_document_access_on_read_and_export(
     checked(
         client.post(
             f"{path}/share",
-            headers=case.chair.auth,
+            headers=chair_auth,
             json={"user_ids": [case.employee.id], "acknowledge_restricted": True},
         ),
         403,

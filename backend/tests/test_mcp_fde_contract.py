@@ -198,6 +198,8 @@ def call_message(tool: str, arguments: JsonObject | None = None) -> JsonObject:
     }
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_enterprise_catalogue_and_existing_private_workbench_are_isolated(case: Case) -> None:
     ready_green(case)
     _, enterprise = issue(case, "ALL")
@@ -221,6 +223,7 @@ def test_ac06_enterprise_catalogue_and_existing_private_workbench_are_isolated(c
         asyncio.run(verify(origin))
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_enterprise_token_gets_403_on_governance_list_and_direct_call(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     before = read(case.client, case.admin, CHECKLISTS)
@@ -246,6 +249,7 @@ def test_ac06_enterprise_token_gets_403_on_governance_list_and_direct_call(case:
     )
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_governance_drafts_have_an_admin_web_queue(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     publisher = gap_publisher(case, can_read_gap=False)
@@ -260,6 +264,7 @@ def test_ac06_governance_drafts_have_an_admin_web_queue(case: Case) -> None:
     assert admin_view.json() == []
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_only_fde_web_can_issue_revoke_and_list_workspace_tokens(case: Case) -> None:
     _, enterprise = issue(case, "ALL")
     publisher = gap_publisher(case, can_read_gap=False)
@@ -310,9 +315,30 @@ def test_ac06_only_fde_web_can_issue_revoke_and_list_workspace_tokens(case: Case
         and row["action"].startswith("mcp.fde.")
     }
     assert {"issue", "revoke"} <= lifecycle  # 拟定治理面动作码；绑定真实操作者与令牌资源。
+    assert_status(case.client.post(revoke, headers=case.admin), 204)
+    (issued_event,) = [
+        row
+        for row in rows
+        if row["action"] == "mcp.fde.token.issue" and row["resource_id"] == token.id
+    ]
+    (revoked_event,) = [
+        row
+        for row in audit(case)
+        if row["action"] == "mcp.fde.token.revoke" and row["resource_id"] == token.id
+    ]
+    assert issued_event["fde_mcp_token_id"] == revoked_event["fde_mcp_token_id"] == token.id
+    assert datetime.fromisoformat(
+        issued_event["diff"]["after"]["expires_at"]
+    ) == datetime.fromisoformat(revoked["expires_at"])
+    assert revoked_event["diff"]["before"] == {"revoked_at": None}
+    assert datetime.fromisoformat(
+        revoked_event["diff"]["after"]["revoked_at"]
+    ) == datetime.fromisoformat(revoked["revoked_at"])
+    assert issued_event["actor_name"] and revoked_event["request_id"]
     assert_no_plaintext(serialized(rows), token.value)
 
 
+@pytest.mark.case_account_logins()
 def test_ac06_fde_token_expires_and_never_accepts_year_long_access(case: Case) -> None:
     long_request = expiry(timedelta(days=365))
     long_response = case.client.post(
@@ -340,7 +366,13 @@ def test_ac06_fde_token_expires_and_never_accepts_year_long_access(case: Case) -
         asyncio.run(verify(origin))
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins()),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
+)
 def test_ac06_governance_protocol_reads_its_space_without_publication(
     case: Case, transport: str
 ) -> None:
@@ -372,6 +404,7 @@ def test_ac06_governance_protocol_reads_its_space_without_publication(
     token_audit(case, token, ITEM_LIST)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_cross_surface_call_is_denied_on_live_governance_session(case: Case) -> None:
     enterprise_id, enterprise = issue(case, "ALL")
     before = read(case.client, case.admin, CHECKLISTS)
@@ -402,6 +435,8 @@ def test_ac06_cross_surface_call_is_denied_on_live_governance_session(case: Case
     assert any(action.endswith(".denied") for action in attempts)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac06_quality_finds_real_document_and_field_without_new_draft(case: Case) -> None:
     load_otc_workbook(case.client, case.admin)
     quality = run_quality_check(case.client, case.admin)
@@ -429,6 +464,7 @@ def test_ac06_quality_finds_real_document_and_field_without_new_draft(case: Case
     token_audit(case, token, QUALITY)
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_checklist_crud_checkin_and_private_note_are_visible_on_web(case: Case) -> None:
     payload = item_payload(
         read(case.client, case.admin, CHECKLISTS)["items"][0]["stage_code"],
@@ -478,6 +514,7 @@ def test_ac06_checklist_crud_checkin_and_private_note_are_visible_on_web(case: C
     token_audit(case, token, ITEM_CREATE, ITEM_LIST, ITEM_EDIT, NOTE, ITEM_DELETE)
 
 
+@pytest.mark.case_account_logins()
 def test_ac06_bulk_gap_creates_each_concrete_open_record_only_in_bound_space(case: Case) -> None:
     entries = [gap_payload(RECEIPT), gap_payload(ALLOCATION)]
     before = read_list(case.client, case.admin, GAPS)
@@ -502,6 +539,8 @@ def test_ac06_bulk_gap_creates_each_concrete_open_record_only_in_bound_space(cas
     token_audit(case, token, GAP_BATCH)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac06_bulk_raw_load_creates_two_archived_traceable_batches(case: Case) -> None:
     names = ("fde_reconciliation_a", "fde_reconciliation_b")
     request_items = [
@@ -775,7 +814,28 @@ DRAFT_SCENARIOS = {
 }
 
 
-@pytest.mark.parametrize("operation", DRAFT_SCENARIOS)
+def draft_operation_parameters(*common_roles: str) -> list[object]:
+    # 数据所有者仍全部存在，只有调用场景入口的员工在准备阶段登录。
+    scenario_roles = {
+        "mapping": ("ALL",),
+        "ruling": ("ALL",),
+        "settlement": (),
+        "acl": ("ALL", "SELF_ONLY"),
+        "transfer": ("ALL", "SELF_ONLY"),
+        "publication": ("ALL",),
+    }
+    return [
+        pytest.param(
+            operation,
+            marks=pytest.mark.case_account_logins(
+                *sorted(set(common_roles).union(scenario_roles[operation]))
+            ),
+        )
+        for operation in DRAFT_SCENARIOS
+    ]
+
+
+@pytest.mark.parametrize("operation", draft_operation_parameters("ALL"))
 @pytest.mark.parametrize("decision", ["confirm", "reject"])
 def test_ac06_sensitive_mcp_action_requires_one_authorized_web_decision(
     case: Case,
@@ -848,6 +908,7 @@ def test_ac06_sensitive_mcp_action_requires_one_authorized_web_decision(
     token_audit(case, token, DRAFT_TOOLS[operation])
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_ac06_governance_protocol_cannot_bypass_web_for_business_mutations(case: Case) -> None:
     landed = land_warehouse(case)
     before_mapping = read_list(case.client, case.admin, f"{MAPPINGS}/versions")

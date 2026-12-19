@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import TYPE_CHECKING, Any
+from typing import Any, Literal
 
+from fastapi import HTTPException
+from pydantic import Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.modules.analytics.overview_service import business_event_date
+from app.modules.analytics.playbook_traces import FulfillmentWarehouse, ReceivablesWarehouse
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.ingestion.quality_values import date_value
-from app.modules.knowledge.contract_router import (
+from app.modules.knowledge.contract_projection_service import (
     ContractRecord,
     automatic,
     displayed_amount,
@@ -28,10 +31,22 @@ from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_extraction import normalized
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
 from app.modules.knowledge.review_service import formal_evidence_query
+from app.modules.knowledge.review_types import SourceAnchor
 from app.modules.knowledge.service import member_access, read_eligible_user_ids
 
-if TYPE_CHECKING:
-    from app.modules.analytics.playbook_service import DocumentEvidence, Scene
+type Scene = Literal["fulfillment", "receivables"]
+
+
+class DocumentEvidence(SourceAnchor):
+    kind: Literal["document"] = "document"
+    document_id: int
+    evidence_id: int
+    filename: str
+    document_version: str
+    contract_no: str
+    contract_record_id: str | None = Field(default=None, exclude=True)
+    label: str
+    restricted: bool
 
 
 def contract_matches(
@@ -143,6 +158,8 @@ def linked_evidence(
     scene: Scene,
     allowed_records: set[str] | None,
     business_date: date,
+    *,
+    document_ids: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, str]]:
     if not numbers:
         return [], False, {}
@@ -172,8 +189,7 @@ def linked_evidence(
     linked: dict[int, ContractRecord] = {}
     by_space: dict[int, set[int]] = defaultdict(set)
     inferred: dict[int, tuple[str, str]] = {}
-    # 自动关联沿用原件合同号及客户校验。此通道仅判定是否存在关联，不输出被裁掉的资料。
-    for doc_id, space_id, saved, pages in db.execute(
+    candidates = (
         select(Document.id, Document.space_id, ContractLink.record_id, RecognitionJob.pages)
         .join(Space, Space.id == Document.space_id)
         .outerjoin(ContractLink, ContractLink.document_id == Document.id)
@@ -186,7 +202,11 @@ def linked_evidence(
                 and_(ContractLink.document_id.is_(None), RecognitionJob.status == "READY"),
             ),
         )
-    ):
+    )
+    # 初次分析需要识别受限依据。复核只检查原有引用，取得人员锁后不扩大资料锁范围。
+    if document_ids is not None:
+        candidates = candidates.where(Document.id.in_(document_ids))
+    for doc_id, space_id, saved, pages in db.execute(candidates):
         identity = saved
         found = original_contract(pages) if saved is None and pages else None
         if found and (record := automatic(records.get(found[0], []), found[1])):
@@ -196,8 +216,8 @@ def linked_evidence(
             by_space[space_id].add(doc_id)
             if found is not None:
                 inferred[doc_id] = found
-    for space_id, document_ids in sorted(by_space.items()):
-        lock_material(db, workspace, space_id, document_ids)
+    for space_id, linked_ids in sorted(by_space.items()):
+        lock_material(db, workspace, space_id, linked_ids)
 
     # 若旧识别结果在等待空间/资料锁时重识，继续使用前先复核归属及有效状态。
     if inferred:
@@ -267,6 +287,38 @@ def linked_evidence(
             }
         )
     return result, bool(formally_active - accessible.keys()), fulfillment_records
+
+
+def require_current_contract_evidence(
+    db: Session,
+    facts: AnalyticsWarehouse,
+    business_day: date,
+    scene: Scene,
+    expected: Sequence[DocumentEvidence],
+) -> None:
+    if not expected:
+        return
+    document_ids = {item.document_id for item in expected}
+    lock_documents(db, facts.context.selected_workspace(), document_ids)
+    warehouse_type = ReceivablesWarehouse if scene == "receivables" else FulfillmentWarehouse
+    warehouse = warehouse_type(facts.warehouse, facts.context, facts.mapping, business_day)
+    allowed_records = None
+    if isinstance(warehouse, ReceivablesWarehouse):
+        allowed_records = {row.id for row in warehouse.contracts(db) if row.signed_on is not None}
+    current, _, fulfillment_records = linked_evidence(
+        db, facts.context, warehouse, {item.contract_no for item in expected}, scene,
+        allowed_records, business_day, document_ids=document_ids,
+    )
+    confirmed = {row["evidence_id"]: DocumentEvidence.model_validate(row) for row in current}
+    for item in expected:
+        match = confirmed.get(item.evidence_id)
+        if match is None or match.model_dump(mode="json") != item.model_dump(mode="json"):
+            raise HTTPException(409, "关联资料或原文定位已变化，请重新分析")
+        original_record = item.contract_record_id
+        if match.contract_record_id != original_record or (
+            scene == "fulfillment" and fulfillment_records.get(item.contract_no) != original_record
+        ):
+            raise HTTPException(409, "关联资料的合同归属已变化，请重新分析")
 
 
 @dataclass(frozen=True)

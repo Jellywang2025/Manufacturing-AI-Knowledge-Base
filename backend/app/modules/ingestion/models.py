@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -30,6 +31,27 @@ class Datasource(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class DatasourceSchedule(Base):
+    __tablename__ = "ingestion_datasource_schedule"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "datasource_id"],
+            ["ingestion_datasource.workspace_id", "ingestion_datasource.id"],
+        ),
+        Index("ix_ingestion_schedule_due", "next_run_at"),
+    )
+
+    datasource_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    workspace_id: Mapped[int]
+    actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+    sync_encrypted: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool]
+    interval_seconds: Mapped[int]
+    version: Mapped[int]
+    next_run_at: Mapped[int | None] = mapped_column(BigInteger)
+    last_task_id: Mapped[int | None]
+
+
 class IngestionBatch(Base):
     __tablename__ = "ingestion_batch"
     __table_args__ = (
@@ -52,3 +74,19 @@ class IngestionBatch(Base):
     sheet_name: Mapped[str | None] = mapped_column(String(31))
     fde_request_key: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class FdeArchiveAttempt(Base):
+    __tablename__ = "ingestion_fde_archive_attempt"
+    __table_args__ = (
+        Index("ix_ingestion_fde_archive_retry", "workspace_id", "batch_id", "retry_after"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
+    batch_id: Mapped[int] = mapped_column(ForeignKey("ingestion_batch.id"))
+    fde_request_key: Mapped[str] = mapped_column(String(64))
+    relative_key: Mapped[str] = mapped_column(String(255))
+    retry_after: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reclaim_token: Mapped[str | None] = mapped_column(String(32))
+    writer_settled: Mapped[bool] = mapped_column(default=False)

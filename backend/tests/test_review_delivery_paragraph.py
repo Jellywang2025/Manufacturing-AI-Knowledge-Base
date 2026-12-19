@@ -49,6 +49,8 @@ class WrappedDeliveryRecognition(PageRecognition):
         return [line.model_dump(mode="json") for line in self.lines if line.page_no == page_no]
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_wrapped_delivery_publishes_only_the_scoped_obligation(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -138,6 +140,8 @@ def test_ac07_confirming_the_wrapped_deadline_keeps_all_original_boxes(
 
 
 @pytest.mark.parametrize("split_date", [False, True], ids=["four-boxes", "date-on-two-lines"])
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac07_correcting_the_wrapped_deadline_keeps_the_full_obligation_and_old_reference(
     request: pytest.FixtureRequest, split_date: bool
 ) -> None:
@@ -278,7 +282,7 @@ def test_ac07_wrapped_deadline_rejects_unrelated_boxes_and_preserves_the_batch(
     [
         ("confirm", "作废"),
         ("correction", "待确认"),
-        ("reread", "作废"),
+        pytest.param("reread", "作废", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
     ],
 )
 @pytest.mark.parametrize("right_neighbor", [False, True])
@@ -386,6 +390,8 @@ def test_ac07_conflicting_deadlines_can_be_resolved_at_an_independent_original_l
     [("过滤装置", "抽气装置"), ("AB 12过滤装置", "A B12过滤装置")],
     ids=["different-goods", "different-model-segments"],
 )
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac07_wrapped_deadline_reread_cannot_replace_the_goods_in_the_same_box(
     request: pytest.FixtureRequest, original_goods: str, other_goods: str
 ) -> None:

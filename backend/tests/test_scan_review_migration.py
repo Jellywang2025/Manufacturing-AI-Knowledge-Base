@@ -179,6 +179,7 @@ def test_scan_downgrade_excludes_writers_between_check_and_drop(
         assert revisions(db) == {"0008"}
 
 
+@pytest.mark.slow
 def test_postgres_downgrade_refuses_snapshot_older_than_committed_scan_history(
     request: pytest.FixtureRequest,
 ) -> None:

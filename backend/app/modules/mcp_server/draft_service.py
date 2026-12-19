@@ -1,4 +1,5 @@
 from datetime import datetime
+from functools import partial
 from typing import Any, Literal
 
 from fastapi import HTTPException, Request
@@ -7,26 +8,30 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, require_current_web_session
-from app.modules.analytics import router_overview, supplement_service
+from app.core.policy import PermissionContext, require_current_web_session, require_fde_admin
+from app.modules.analytics import supplement_service
 from app.modules.analytics.schemas import SupplementInput
+from app.modules.fde_checklist.attachment_transfer import transfer_archive_attachment
 from app.modules.fde_checklist.service import WorkspaceChecklist
-from app.modules.knowledge import router as knowledge_router
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.attachment_transfer import TransferInput, transfer
-from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.attachment_transfer import TransferInput
+from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.permissions import UPLOAD
 from app.modules.knowledge.qa_models import AttachmentTransfer
 from app.modules.knowledge.schemas import AccessInput
-from app.modules.mcp_server import router as enterprise
+from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.mcp_server.models import GovernanceDraft
+from app.modules.mcp_server.publication_service import stage_publication
 from app.modules.mcp_server.schemas import PublicationInput
-from app.modules.ontology import router_mapping, router_ruling
 from app.modules.ontology.mapping_schemas import Draft
+from app.modules.ontology.mapping_service import activate_mapping
 from app.modules.ontology.ruling_schemas import CardInput
+from app.modules.ontology.ruling_service import stage_card
 from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import AuditLog, User, as_utc, utc_now
+from app.modules.system.models import User, as_utc, utc_now
 from app.modules.system.schemas import Id, Input
+from app.modules.system.service import audit
+from app.web_authority import current_web_authority
 
 type Decision = Literal["confirm", "reject"]
 
@@ -157,8 +162,8 @@ def save_proposal(
             mapping=form.mapping, base_mapping_version_id=previous.id if previous else 0
         )
     elif isinstance(form, SettlementProposal) and form.base_version is None:
-        with router_overview.source(request, db, context) as warehouse:
-            contract = router_overview.visible_record(db, warehouse, form.record_id)
+        with supplement_service.overview_source(request, db, context) as warehouse:
+            contract = supplement_service.visible_record(db, warehouse, form.record_id)
             previous_basis = next(
                 iter(supplement_service.revisions_for(db, context, contract.settlement_key)), None
             )
@@ -244,36 +249,47 @@ def decide(
         return detail(db, draft)
     form = DRAFT_SCHEMA[draft.kind].model_validate(draft.arguments)
 
-    def stage_decision() -> None:
+    def pending_decision() -> tuple[User, GovernanceDraft]:
         user = require_current_admin(db, context)
         current = find_draft(db, workspace, draft_id, lock=True)
         if current.status != "PENDING":
             raise HTTPException(409, "该草案已经处理")
+        return user, current
+
+    def stage_decision() -> None:
+        user, current = pending_decision()
+        before = {"status": current.status, "kind": current.kind, "draft_id": current.id}
         current.status = target_status
-        current.decided_at = utc_now()
+        decided_at = utc_now()
+        current.decided_at = decided_at
         current.decided_by = user.id
-        db.add(
-            AuditLog(
-                workspace_id=workspace,
-                user_id=user.id,
-                fde_mcp_token_id=current.token_id,
-                action=f"mcp.fde.draft.{decision}",
-                resource_id=current.id,
-            )
+        audit(
+            db, user.id, workspace, f"mcp.fde.draft.{decision}", current.id,
+            fde_mcp_token_id=current.token_id,
+            before=before,
+            after={
+                "status": current.status, "kind": current.kind, "draft_id": current.id,
+                "decided_by": user.id, "decided_at": decided_at.isoformat(),
+            },
         )
 
     if decision == "confirm" and isinstance(form, ReviewedTransfer):
+        def check_transfer() -> None:
+            pending_decision()
+
         checklist = WorkspaceChecklist(
             db, workspace, context.user_id, request.app.state.storage_provider
         )
         settings = TransferInput.model_validate(
             form.model_dump(exclude={"attachment_id", "source_object_id", "filename", "space_name"})
         )
-        transfer(
+        transfer_archive_attachment(
             checklist,
             context,
             form.attachment_id,
             settings,
+            authorize=partial(current_upload_authority, request, db, context, credentials, admin=True),
+            check_transfer=check_transfer,
             before_transfer=stage_decision,
             expected_object_id=form.source_object_id,
         )
@@ -295,29 +311,34 @@ def apply_proposal(
     form: BaseModel,
     warning_revision: str | None,
 ) -> None:
+    def authorize() -> PermissionContext:
+        return require_fde_admin(current_web_authority(request, db, context, credentials))
+
     # 正式业务入口继续掌握各自的校验、版本规则和审计。它们在同一事务提交草案终态。
     if isinstance(form, ReviewedMapping):
-        workspace = context.selected_workspace()
-        lock_mapping(db, workspace, write=True)
-        current = active_mapping(db, workspace)
-        if form.base_mapping_version_id != (current.id if current else 0):
-            raise HTTPException(409, "生效映射已更新，请重新提交映射草案")
-        router_mapping.activate(form.mapping, request, db, context, context)
+        activate_mapping(
+            form.mapping,
+            request,
+            db,
+            context,
+            credentials,
+            expected_version=form.base_mapping_version_id,
+        )
     elif isinstance(form, RulingProposal):
-        router_ruling.create_card(form.card, request, db, context, context)
+        stage_card(form.card, request, db, context, authorize=authorize)
     elif isinstance(form, SettlementProposal):
         basis = SupplementInput.model_validate(
             form.model_dump(exclude={"record_id"}, exclude_unset=True)
         )
-        router_overview.apply_supplement(form.record_id, request, db, context, basis, [])
+        supplement_service.stage_supplement(form.record_id, request, db, context, basis, credentials)
     elif isinstance(form, AccessProposal):
-        knowledge_router.change_acl(form.document_id, form.acl, context, db)
+        stage_document_acl(form.document_id, form.acl, context, db, authorize=authorize)
     elif isinstance(form, PublicationProposal):
         publication = PublicationInput(
             published=form.published,
             confirm_warnings=warning_revision is not None,
             warning_revision=warning_revision,
         )
-        enterprise.publication(publication, request, db, context, credentials)
+        stage_publication(publication, request, db, context, credentials)
     else:
         raise HTTPException(409, "该草案不支持确认")

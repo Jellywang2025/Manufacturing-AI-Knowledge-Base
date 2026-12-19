@@ -4,16 +4,20 @@ import base64
 import json
 import os
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import import_module
+from pathlib import Path
 from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Integer, Select, column, select, values
+from test_analytics_overview_contract import case_account_logins
 from test_system_contract import (
     API,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -31,12 +35,16 @@ from test_system_contract import (
     serialized,
 )
 
+from app.core.config import Settings
 from app.core.policy import PermissionContext
 from app.modules.system.models import DataScope
+from tests.raw_warehouse_support import isolated_raw_database
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 
 SPACES = f"{API}/knowledge/spaces"
 DOCUMENTS = f"{API}/knowledge/documents"
 LIBRARY_PERMISSIONS = ["knowledge:read", "knowledge:upload", "knowledge:download"]
+LIBRARY_ACCOUNTS = ("parent", "child", "secretary", "colleague", "outside_space", "no_operation")
 FILENAME = "设备验收交接.pdf"
 VERSION = "设备交付-第3版"
 
@@ -73,20 +81,38 @@ ORIGINAL = original_pdf()
 class Member:
     id: ObjectId
     username: str
-    auth: dict[str, str]
+    _auth: dict[str, str] | None = field(repr=False)
+
+    @property
+    def auth(self) -> dict[str, str]:
+        assert self._auth is not None, f"用例准备阶段未登录 {self.username}"
+        return self._auth
+
+
+@contextmanager
+def library_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # 可用独占的临时 PostgreSQL 测试库复跑，连接串由运行环境注入。
+    postgres_url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL")
+    database = isolated_raw_database(postgres_url) if postgres_url else nullcontext()
+    with database as database_url:
+        if database_url is not None:
+            monkeypatch.setenv("DATABASE_URL", database_url)
+        yield
+
+
+def provision_library(client: TestClient, isolated_env: dict[str, str]) -> tuple[str, ObjectId]:
+    token = admin_token(client, isolated_env)
+    workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
+    return token, workspace["id"]
 
 
 @pytest.fixture
 def library(
     open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, str, ObjectId]]:
-    # 可用独占的临时 PostgreSQL 测试库复跑，连接串由运行环境注入。
-    if postgres_url := os.environ.get("MAKB_ACL_TEST_POSTGRES_URL"):
-        monkeypatch.setenv("DATABASE_URL", postgres_url)
-    with open_client() as client:
-        token = admin_token(client, isolated_env)
-        workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
-        yield client, token, workspace["id"]
+    with library_database(monkeypatch), open_client() as client:
+        token, workspace = provision_library(client, isolated_env)
+        yield client, token, workspace
 
 
 def member(
@@ -96,10 +122,15 @@ def member(
     name: str,
     department_id: ObjectId,
     role_id: ObjectId,
+    *,
+    sign_in: bool = True,
 ) -> Member:
     employee = create_employee(client, admin, employee_payload(name, department_id, role_id))
-    session = login(client, name, EMPLOYEE_PASSWORD)
-    return Member(employee["id"], name, headers(session["access_token"], workspace_id))
+    auth = (
+        headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], workspace_id)
+        if sign_in else None
+    )
+    return Member(employee["id"], name, auth)
 
 
 def create_space(
@@ -131,13 +162,10 @@ class LibraryUsers:
 type Library = tuple[TestClient, str, ObjectId]
 
 
-def library_users(library: Library) -> LibraryUsers:
+def library_users(library: Library, logins: frozenset[str] | None = None) -> LibraryUsers:
     client, token, workspace_id = library
     admin = headers(token, workspace_id)
-    # 从真实列表入口先确认应用已接通资料库，再用现有组织接口构造角色。
-    assert_status(client.get(SPACES, headers=admin), 200)
-    admin_profile = client.get(f"{API}/auth/me", headers=admin)
-    assert_status(admin_profile, 200)
+    admin_id = library_admin_id(client, admin)
     department = create_department(client, admin, "生产部")
     child = create_department(client, admin, "装配班", department["id"])
     other = create_department(client, admin, "办公室")
@@ -145,23 +173,26 @@ def library_users(library: Library) -> LibraryUsers:
         client, admin, role_payload("SELF_ONLY", permissions=LIBRARY_PERMISSIONS)
     )
     no_operation_role = create_role(client, admin, role_payload("ALL"))
-    parent = member(client, workspace_id, admin, "acl_parent", department["id"], reader_role["id"])
-    team = member(client, workspace_id, admin, "acl_child", child["id"], reader_role["id"])
-    secretary = member(client, workspace_id, admin, "acl_secretary", other["id"], reader_role["id"])
-    colleague = member(client, workspace_id, admin, "acl_colleague", other["id"], reader_role["id"])
-    outside = member(
-        client, workspace_id, admin, "acl_outside", department["id"], reader_role["id"]
-    )
-    no_operation = member(
-        client, workspace_id, admin, "acl_no_operation", department["id"], no_operation_role["id"]
-    )
+    def prepare(account: str, department_id: ObjectId, role_id: ObjectId) -> Member:
+        name = "acl_outside" if account == "outside_space" else f"acl_{account}"
+        return member(
+            client, workspace_id, admin, name, department_id, role_id,
+            sign_in=logins is None or account in logins,
+        )
+
+    parent = prepare("parent", department["id"], reader_role["id"])
+    team = prepare("child", child["id"], reader_role["id"])
+    secretary = prepare("secretary", other["id"], reader_role["id"])
+    colleague = prepare("colleague", other["id"], reader_role["id"])
+    outside = prepare("outside_space", department["id"], reader_role["id"])
+    no_operation = prepare("no_operation", department["id"], no_operation_role["id"])
     space = create_space(
         client, admin, "生产设备交付", [parent, team, secretary, colleague, no_operation]
     )
     return LibraryUsers(
         client,
         admin,
-        admin_profile.json()["user_id"],
+        admin_id,
         workspace_id,
         space,
         department["id"],
@@ -172,6 +203,92 @@ def library_users(library: Library) -> LibraryUsers:
         outside,
         no_operation,
     )
+
+
+def library_admin_id(client: TestClient, admin: dict[str, str]) -> ObjectId:
+    assert_status(client.get(SPACES, headers=admin), 200)
+    profile = client.get(f"{API}/auth/me", headers=admin)
+    assert_status(profile, 200)
+    return profile.json()["user_id"]
+
+
+@dataclass(frozen=True)
+class LibrarySeed:
+    workspace: ObjectId
+    space: ObjectId
+    department: ObjectId
+    identities: tuple[tuple[ObjectId, str], ...]
+
+    @classmethod
+    def capture(cls, users: LibraryUsers) -> "LibrarySeed":
+        members = (
+            users.parent, users.child, users.secretary, users.colleague,
+            users.outside_space, users.no_operation,
+        )
+        return cls(
+            users.workspace_id, users.space_id, users.department_id,
+            tuple((member.id, member.username) for member in members),
+        )
+
+    def open(
+        self, client: TestClient, environment: dict[str, str], logins: frozenset[str],
+    ) -> LibraryUsers:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        admin = headers(token["access_token"], self.workspace)
+        admin_id = library_admin_id(client, admin)
+
+        parent, child, secretary, colleague, outside, no_operation = (
+            Member(
+                identity, name,
+                headers(login(client, name, EMPLOYEE_PASSWORD)["access_token"], self.workspace)
+                if account in logins else None,
+            )
+            for account, (identity, name) in zip(LIBRARY_ACCOUNTS, self.identities, strict=True)
+        )
+        return LibraryUsers(
+            client, admin, admin_id, self.workspace, self.space, self.department,
+            parent, child, secretary, colleague, outside, no_operation,
+        )
+
+
+@pytest.fixture(name="users")
+def library_permission_case(
+    request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
+) -> Iterator[LibraryUsers]:
+    def provision(client: TestClient) -> LibraryUsers:
+        token, workspace = provision_library(client, isolated_env)
+        return library_users((client, token, workspace), logins)
+
+    with library_database(monkeypatch):
+        database_url = f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}"
+        standard = (
+            request.node.get_closest_marker("slow") is None
+            and os.environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"] == database_url
+            and isolated_env["STORAGE_BACKEND"] == "local"
+            and Path(isolated_env["STORAGE_LOCAL_ROOT"]) == tmp_path / "storage"
+            and Path(isolated_env["DUCKDB_DATA_DIR"]) == tmp_path / "duckdb"
+            and not Path(".env").exists()
+            and all(
+                key.casefold() not in Settings.model_fields
+                or value == isolated_env.get(key.upper())
+                for key, value in os.environ.items()
+            )
+        )
+        logins = (
+            case_account_logins(request, LIBRARY_ACCOUNTS) if standard else frozenset(LIBRARY_ACCOUNTS)
+        )
+        if not standard:
+            with open_client() as client:
+                yield provision(client)
+            return
+        with prepared_sqlite_case(
+            request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+            "library_permissions", provision, LibrarySeed.capture,
+            lambda client, seed: seed.open(client, isolated_env, logins),
+        ) as prepared:
+            yield prepared
 
 
 def user_access(member: Member, access: str = "READ") -> JsonObject:
@@ -286,9 +403,8 @@ def assert_filename_only(users: LibraryUsers, member: Member, document_id: Objec
     ids=["公司", "仅本部门", "部门含下级", "指定个人", "组合且个人排除优先"],
 )
 def test_ac03_file_scope_and_space_gate(
-    library: Library, scope_type: str, include_children: bool, allowed: tuple[str, ...]
+    users: LibraryUsers, scope_type: str, include_children: bool, allowed: tuple[str, ...]
 ) -> None:
-    users = library_users(library)
     selected = [user_access(users.secretary)] if scope_type in {"USER", "COMBINED"} else []
     if scope_type == "COMBINED":
         selected.append(user_access(users.child, "DENY"))
@@ -320,8 +436,8 @@ def test_ac03_file_scope_and_space_gate(
         assert_unavailable(users, employee, document_id)
 
 
-def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("parent", "child", "secretary", "colleague")
+def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(users: LibraryUsers) -> None:
     ordinary = upload(users, "USER", actor=users.parent, user_grants=[user_access(users.parent)])
     assert_readable(users, users.parent, ordinary)
     delegated = upload(
@@ -340,12 +456,13 @@ def test_ac03_upload_can_explicitly_grant_self_or_leave_only_filename(library: L
     assert FILENAME not in serialized(list_documents(users, users.colleague))
 
 
-def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("parent")
+def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(users: LibraryUsers) -> None:
     document_id = upload(users, "COMPANY")
     assert_readable(users, users.parent, document_id)
 
-    client, token, _ = library
+    client = users.client
+    token = users.admin["Authorization"].removeprefix("Bearer ")
     other_workspace = create_workspace(client, token, "acl-partner", "协作工厂")
     other_id = other_workspace["id"]
     other_admin = headers(token, other_id)
@@ -359,10 +476,10 @@ def test_ac03_company_grant_is_confined_to_its_enterprise_workspace(library: Lib
     assert_unavailable(users, partner, document_id)
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac03_protected_preview_is_personalized_without_delivering_original(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "COMPANY", allow_download=False)
     # 预览是受控内容响应。实际水印视觉位置在固定提交的界面复检当中检查。
     rendered = []
@@ -393,33 +510,33 @@ def test_ac03_protected_preview_is_personalized_without_delivering_original(
     assert original.content == ORIGINAL
 
 
+@pytest.mark.case_account_logins("parent")
 @pytest.mark.parametrize(
     "version,status",
     [(None, "ACTIVE"), (VERSION, "UNKNOWN")],
     ids=["版本不明", "有效状态不明"],
 )
 def test_ac04_unknown_document_remains_readable_with_exclusion_notice(
-    library: Library, version: str | None, status: str
+    users: LibraryUsers, version: str | None, status: str
 ) -> None:
-    users = library_users(library)
     document_id = upload(users, "COMPANY", version=version, status=status)
     assert_readable(users, users.parent, document_id)
     detail = users.client.get(document_url(document_id), headers=users.parent.auth).json()
     assert detail["excluded_from_formal_qa"] is True
 
 
-def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(library: Library) -> None:
-    users = library_users(library)
+@pytest.mark.case_account_logins("parent", "child", "secretary", "colleague")
+def test_ac04_unset_scope_grants_no_discovery_or_read_even_to_uploader(users: LibraryUsers) -> None:
     document_id = upload(users, "UNSET", actor=users.parent)
     for employee in (users.parent, users.child, users.secretary, users.colleague):
         assert FILENAME not in serialized(list_documents(users, employee))
         assert_unavailable(users, employee, document_id)
 
 
+@pytest.mark.case_account_logins("parent", "child")
 def test_ac09_permission_change_is_audited_and_old_links_follow_current_rights(
-    library: Library,
+    users: LibraryUsers,
 ) -> None:
-    users = library_users(library)
     document_id = upload(
         users, "USER", user_grants=[user_access(users.parent), user_access(users.child)]
     )
@@ -518,6 +635,9 @@ def test_ac03_database_read_condition_filters_before_rank_limit(library: Library
         allowed_dept_ids=frozenset(),
         include_self=True,
         credential_type="web",
+        web_auth_version=client.app.state.session_tokens.verify(
+            users.parent.auth["Authorization"].removeprefix("Bearer ")
+        )[1],
     )
     contenders = (
         values(column("document_id", Integer), column("score", Integer))

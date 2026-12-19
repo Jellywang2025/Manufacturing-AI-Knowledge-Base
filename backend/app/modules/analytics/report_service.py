@@ -5,9 +5,10 @@ from pydantic import BaseModel
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, active_department_condition, active_user_condition
 from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
 from app.modules.analytics.playbook_evidence import (
+    DocumentEvidence,
     current_document_ids,
     lock_documents,
     share_has_restrictions,
@@ -17,13 +18,11 @@ from app.modules.analytics.playbook_service import (
     RECEIVABLES_DOMAIN,
     RESTRICTED_NOTICE,
     AnalysisResult,
-    DocumentEvidence,
 )
 from app.modules.analytics.report_models import AnalysisReport, AnalysisRun, ReportGrant
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.knowledge.qa_material import lock_readers
-from app.modules.system.models import Department, User, as_utc
-from app.modules.system.service import audit
+from app.modules.system.models import Department, Role, RolePermission, User, UserRole, as_utc
+from app.modules.system.service import audit, lock_organization
 
 REPORT_READ = "analytics:report:read"
 SHARE_ACTION = "analytics.report.share"
@@ -186,14 +185,15 @@ def require_report(
 
 
 def read_report(db: Session, context: PermissionContext, report_id: int) -> ReportDetail:
-    verify_scope(db, context)
     report, run = require_report(db, context, report_id)
     metadata = summary(report, run.scene, run.generated_at, context).model_dump()
     if not can_read_snapshot(context, run):
+        verify_scope(db, context)
         return ReportDetail(**metadata, snapshot=None, data_notice=DATA_SCOPE_NOTICE)
     result = AnalysisResult.model_validate(run.snapshot)
     ids = {row.document_id for row in result.evidence if isinstance(row, DocumentEvidence)}
     lock_documents(db, context.selected_workspace(), ids)
+    verify_scope(db, context)
     allowed = current_document_ids(db, context, ids)
     if ids - allowed:
         retained = [
@@ -222,6 +222,23 @@ def require_snapshot_scope(context: PermissionContext, run: AnalysisRun) -> None
         raise HTTPException(403, "当前经营数据范围无法覆盖该分析")
 
 
+def report_recipient_condition(workspace_id: int):
+    return and_(
+        active_user_condition(),
+        select(UserRole.user_id)
+        .join(Role, Role.id == UserRole.role_id)
+        .join(RolePermission, RolePermission.role_id == Role.id)
+        .where(
+            UserRole.user_id == User.id,
+            Role.workspace_id == workspace_id,
+            Role.is_active,
+            Role.deleted_at.is_(None),
+            RolePermission.permission_code == REPORT_READ,
+        )
+        .exists(),
+    )
+
+
 def share_options(db: Session, context: PermissionContext, report_id: int) -> ShareOptions:
     verify_scope(db, context)
     _, run = require_report(db, context, report_id, owner=True)
@@ -232,7 +249,7 @@ def share_options(db: Session, context: PermissionContext, report_id: int) -> Sh
         .where(
             User.workspace_id == workspace_id,
             User.id != actor(context),
-            ~User.must_change_password,
+            report_recipient_condition(workspace_id),
         )
         .order_by(User.username)
     )
@@ -240,6 +257,7 @@ def share_options(db: Session, context: PermissionContext, report_id: int) -> Sh
         select(Department.id, Department.name)
         .where(
             Department.workspace_id == workspace_id,
+            active_department_condition(workspace_id, Department.id),
         )
         .order_by(Department.name, Department.id)
     )
@@ -257,19 +275,27 @@ def share(
     department_ids: set[int],
     acknowledged: bool,
 ) -> None:
-    verify_scope(db, context)
     report, run = require_report(db, context, report_id, owner=True, lock=True)
     require_snapshot_scope(context, run)
     workspace_id = context.selected_workspace()
     if not (user_ids or department_ids):
         raise HTTPException(422, "请选择分享人员或部门")
+    result = AnalysisResult.model_validate(run.snapshot)
+    docs = [row for row in result.evidence if isinstance(row, DocumentEvidence)]
+    ids = {row.document_id for row in docs}
+    # 等待组织事务时不占用工作空间行，再按资料和用户的固定顺序取锁。
+    lock_organization(db, workspace_id)
+    lock_documents(db, workspace_id, ids)
+    context = verify_scope(db, context, recipient_ids=user_ids)
+    report, run = require_report(db, context, report_id, owner=True)
+    require_snapshot_scope(context, run)
     users = set(
         db.scalars(
             select(User.id).where(
                 User.workspace_id == workspace_id,
                 User.id.in_(user_ids),
                 User.id != actor(context),
-                ~User.must_change_password,
+                report_recipient_condition(workspace_id),
             )
         )
     )
@@ -278,17 +304,13 @@ def share(
             select(Department.id).where(
                 Department.workspace_id == workspace_id,
                 Department.id.in_(department_ids),
+                active_department_condition(workspace_id, Department.id),
             )
         )
     )
     if users != user_ids or departments != department_ids:
         raise HTTPException(422, "部分分享对象不可用，请重新选择")
-    result = AnalysisResult.model_validate(run.snapshot)
-    docs = [row for row in result.evidence if isinstance(row, DocumentEvidence)]
     # 当时的保护标记保留，权限后来收紧仍然重新要求确认。
-    ids = {row.document_id for row in docs}
-    lock_documents(db, workspace_id, ids)
-    lock_readers(db, workspace_id, users)
     restricted = any(row.restricted for row in docs) or share_has_restrictions(
         db,
         context,
@@ -317,4 +339,19 @@ def share(
             )
         )
     if new:
-        audit(db, context.user_id, workspace_id, SHARE_ACTION, report.id)
+        combined = existing | new
+        audit(
+            db,
+            context.user_id,
+            workspace_id,
+            SHARE_ACTION,
+            report.id,
+            before={
+                "user_ids": [key for kind, key in sorted(existing) if kind == "user"],
+                "department_ids": [key for kind, key in sorted(existing) if kind == "department"],
+            },
+            after={
+                "user_ids": [key for kind, key in sorted(combined) if kind == "user"],
+                "department_ids": [key for kind, key in sorted(combined) if kind == "department"],
+            },
+        )

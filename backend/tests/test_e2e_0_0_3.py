@@ -437,6 +437,7 @@ def bypass_loopback_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setenv(name, f"{existing},127.0.0.1" if existing else "127.0.0.1")
 
 
+@pytest.mark.slow
 @pytest.mark.usefixtures("bypass_loopback_proxy")
 def test_ac01_through_ac06_order_to_cash_public_journey(
     open_client: OpenClient, isolated_env: dict[str, str], local_model: list[str]
@@ -444,6 +445,7 @@ def test_ac01_through_ac06_order_to_cash_public_journey(
     order_to_cash_public_journey(open_client, isolated_env, local_model)
 
 
+@pytest.mark.slow
 @pytest.mark.skipif("MAKB_E2E_MODE" not in os.environ, reason="普通模式未启用正式 Chrome 验收")
 @pytest.mark.usefixtures("bypass_loopback_proxy")
 def test_ac07_chrome_order_to_cash_public_journey(

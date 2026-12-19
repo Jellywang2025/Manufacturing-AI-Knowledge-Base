@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,7 +16,6 @@ import anyio
 import httpx
 import pytest
 from anyio.streams.memory import MemoryObjectSendStream
-from duckdb import ConnectionException, DuckDBPyConnection
 from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx_sse import aconnect_sse
@@ -28,6 +27,7 @@ from mcp.shared.message import SessionMessage
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app.modules.analytics import playbook_service
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.mcp_server.transport import (
     EnterpriseRequest,
@@ -39,6 +39,7 @@ from app.modules.mcp_server.transport import (
 )
 from app.modules.system.models import AuditLog
 from tests import test_mcp_enterprise_contract as contract
+from tests.raw_warehouse_support import raw_at
 from tests.test_mcp_enterprise_contract import (
     ORDERS,
     PUBLICATION,
@@ -62,58 +63,48 @@ case = contract.case
 local_model = contract.local_model
 
 
+@pytest.mark.case_account_logins("ALL")
 def test_batch_releases_warehouse_before_publication_can_see_completion(
-    case: Case, monkeypatch: pytest.MonkeyPatch
+    case: Case, isolated_env: dict[str, str],
 ) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))
     old_revision = contract.warning_revision(readiness(case))
     applied = contract.publication_audit_ids(case)
     app = case.client.app
-    manager = app.state.duckdb_manager
     factory = app.state.session_factory
-    open_connection = manager.connect
-    writers: list[DuckDBPyConnection] = []
     release_observations: list[bool] = []
-
-    def observe_open(workspace: int | str, *, read_only: bool = False) -> DuckDBPyConnection:
-        connection = open_connection(workspace, read_only=read_only)
-        if workspace == case.workspace and not read_only:
-            writers.append(connection)
-        return connection
+    marker = "AC05-发布前刚落仓的出库单"
 
     def observe_completed_batch(db: Session) -> None:
-        if not any(
-            isinstance(batch, IngestionBatch)
-            and batch.workspace_id == case.workspace
-            and batch.target_table == "raw_mcp_shipments"
-            and batch.status == "completed"
-            for batch in db.identity_map.values()
-        ):
+        batch = next((
+            row for row in db.identity_map.values()
+            if isinstance(row, IngestionBatch)
+            and row.workspace_id == case.workspace
+            and row.target_table == "raw_mcp_shipments"
+            and row.status == "completed"
+        ), None)
+        if batch is None:
             return
-        try:
-            writers[-1].execute("SELECT 1")
-        except ConnectionException:
-            release_observations.append(True)
-        else:
-            release_observations.append(False)
-
-    marker = "AC05-发布前刚落仓的出库单"
-    with monkeypatch.context() as patch:
-        patch.setattr(manager, "connect", observe_open)
-        event.listen(factory, "after_commit", observe_completed_batch)
-        try:
-            batch_id = land_sheet(
-                case.client,
-                case.admin,
-                "mcp_shipments",
-                [
-                    "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
-                    "customer_signed_at", "signed_quantity",
-                ],
-                [(marker, f"{contract.ORD}1", 3, case.day(-2), None, None)],
+        # 独立连接仅在元数据提交后才能共同见到原始数据和回执。
+        with raw_at(isolated_env, case.workspace) as raw:
+            release_observations.append(
+                list(raw.rows(batch.target_table, ("raw_doc_no",), (batch.id,))) == [(marker,)]
             )
-        finally:
-            event.remove(factory, "after_commit", observe_completed_batch)
+
+    event.listen(factory, "after_commit", observe_completed_batch)
+    try:
+        batch_id = land_sheet(
+            case.client,
+            case.admin,
+            "mcp_shipments",
+            [
+                "shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+                "customer_signed_at", "signed_quantity",
+            ],
+            [(marker, f"{contract.ORD}1", 3, case.day(-2), None, None)],
+        )
+    finally:
+        event.remove(factory, "after_commit", observe_completed_batch)
 
     refused = case.client.put(PUBLICATION, headers=case.admin, json={
         "published": True, "confirm_warnings": True, "warning_revision": old_revision,
@@ -133,7 +124,7 @@ def test_batch_releases_warehouse_before_publication_can_see_completion(
         if row["action"] == "ingestion.batch.completed" and row["resource_id"] == batch_id
     ]
     assert len(completion) == 1
-    assert release_observations == [True], "批次提交释放空间锁时，DuckDB 写连接仍打开"
+    assert release_observations == [True], "正式批次与原始行未能同时可见"
 
 
 def test_protocol_closes_transport_writer_after_input_eof() -> None:
@@ -149,6 +140,8 @@ def test_protocol_closes_transport_writer_after_input_eof() -> None:
     asyncio.run(close_session())
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_input_eof_drains_the_last_accepted_business_response(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -210,6 +203,8 @@ def test_input_eof_drains_the_last_accepted_business_response(
 
 
 @pytest.mark.parametrize("change", ["revoke", "unpublish"])
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_queued_business_response_rechecks_authority_at_handoff(
     case: Case, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -293,6 +288,8 @@ def test_queued_business_response_rechecks_authority_at_handoff(
     assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_failed_delivery_audit_withholds_response_and_records_denial(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -333,26 +330,46 @@ def test_failed_delivery_audit_withholds_response_and_records_denial(
 
 
 @pytest.fixture
-def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Event, Event, Event]]:
+def received_model_headers() -> Event:
+    return Event()
+
+
+@pytest.fixture
+def waiting_model(
+    case: Case, monkeypatch: pytest.MonkeyPatch, received_model_headers: Event,
+) -> Iterator[tuple[Event, Event, Event]]:
     received, respond, unavailable = Event(), Event(), Event()
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            received_model_headers.set()
+            return True
+
         def do_POST(self) -> None:
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            length = int(self.headers["Content-Length"])
+            payload = self.rfile.read(length)
+            if len(payload) != length:
+                return
+            request = json.loads(payload)
             received.set()
             respond.wait(12)
             if unavailable.is_set():
                 self.send_error(503)
                 return
-            answer = {
-                "data": [
-                    {"index": index, "embedding": [1.0, 0.0]}
-                    for index, _ in enumerate(request["input"])
-                ]
-            }
+            if "messages" in request:
+                answer = {"choices": [{"message": {"content": "已核对"}}]}
+            else:
+                answer = {
+                    "data": [
+                        {"index": index, "embedding": [1.0, 0.0]}
+                        for index, _ in enumerate(request["input"])
+                    ]
+                }
             body = json.dumps(answer).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -374,7 +391,114 @@ def waiting_model(case: Case, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple
             thread.join()
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
+def test_ac01_unpublished_enterprise_analysis_never_sends_model_headers(
+    case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+    stream = httpx.Client.stream
+    unpublished = Event()
+
+    @contextmanager
+    def intercept(transport, method, url, **kwargs):
+        if str(url).endswith("/chat/completions"):
+            extensions = kwargs["extensions"]
+            check = extensions["trace"]
+
+            def trace(event, info):
+                if event == "connection.connect_tcp.complete" and not unpublished.is_set():
+                    assert_status(case.client.put(
+                        PUBLICATION, headers=case.admin, json={"published": False},
+                    ), 204)
+                    unpublished.set()
+                check(event, info)
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+        with stream(transport, method, url, **kwargs) as response:
+            yield response
+
+    monkeypatch.setattr(httpx.Client, "stream", intercept)
+
+    async def verify(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            await assert_tool_denied(session, contract.ANALYZE, {
+                "scene": "receivables", "business_date": case.day(0),
+            })
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    assert unpublished.is_set()
+    assert not received_model_headers.is_set() and not waiting_model[0].is_set()
+
+
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
+def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
+    case: Case, waiting_model: tuple[Event, Event, Event], received_model_headers: Event,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract.ready_green(case)
+    _, token = issue(case, "ALL")
+    got_body, respond, _ = waiting_model
+    respond.set()
+    stream = httpx.Client.stream
+    lock_mapping = playbook_service.lock_mapping
+    inside_wire_guard, split_guard = Event(), Event()
+
+    def observe_mapping_lock(db: Session, workspace: int, *, write: bool = False) -> None:
+        if inside_wire_guard.is_set():
+            # 旧独立配置事务开始前提交取消发布，检验已释放的首个事务是否留空窗。
+            assert_status(case.client.put(
+                PUBLICATION, headers=case.admin, json={"published": False},
+            ), 204)
+            split_guard.set()
+        lock_mapping(db, workspace, write=write)
+
+    @contextmanager
+    def intercept(transport, method, url, **kwargs):
+        if str(url).endswith("/chat/completions"):
+            extensions = kwargs["extensions"]
+            check = extensions["trace"]
+
+            def trace(event, info):
+                if event == "http11.send_request_headers.started":
+                    inside_wire_guard.set()
+                try:
+                    check(event, info)
+                finally:
+                    inside_wire_guard.clear()
+
+            kwargs["extensions"] = {**extensions, "trace": trace}
+        with stream(transport, method, url, **kwargs) as response:
+            yield response
+
+    monkeypatch.setattr(playbook_service, "lock_mapping", observe_mapping_lock)
+    monkeypatch.setattr(httpx.Client, "stream", intercept)
+
+    async def verify(origin: str) -> None:
+        async with mcp_session("http-sse", origin, token) as session:
+            result = await session.call_tool(contract.ANALYZE, {
+                "scene": "receivables", "business_date": case.day(0),
+            })
+            assert not split_guard.is_set()
+            assert not result.isError
+
+    with serve_http() as origin:
+        asyncio.run(verify(origin))
+    assert received_model_headers.is_set() and got_body.is_set()
+
+
+@pytest.mark.parametrize(
+    "transport",
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL", "SELF_ONLY")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
+)
+@pytest.mark.mcp_warehouse
 def test_sdk_cancelled_tool_has_one_terminal_audit(
     case: Case, waiting_model: tuple[Event, Event, Event], transport: str
 ) -> None:
@@ -448,6 +572,8 @@ def test_sdk_cancelled_tool_has_one_terminal_audit(
     assert all(marker not in response for marker in (private_input, private_reason, token))
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -504,6 +630,8 @@ def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(
     assert delivered["id"] != after["id"] and delivered["action"] == "mcp.call.query_orders.allowed"
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_closed_connection_marks_undelivered_call_aborted(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -546,6 +674,8 @@ def test_closed_connection_marks_undelivered_call_aborted(
     assert all(row["user_id"] == case.users["ALL"].id and row["resource_id"] is None for row in calls)
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
 def test_model_exception_keeps_one_denied_tool_audit(
     case: Case, waiting_model: tuple[Event, Event, Event]
 ) -> None:
@@ -574,6 +704,8 @@ def test_model_exception_keeps_one_denied_tool_audit(
     assert calls == ["mcp.call.search_documents.denied"]
 
 
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissions(
     case: Case,
 ) -> None:
@@ -606,7 +738,13 @@ def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissi
     assert_status(case.client.get(calls_path, headers=case.users["ALL"].auth), 403)
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
+)
 def test_open_session_revalidates_publication_and_token(case: Case, transport: str) -> None:
     landed = land_warehouse(case)
     confirm_ruling(case, landed)
@@ -720,7 +858,14 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
     assert not readiness(case)["enabled"]
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    [
+        pytest.param("http-sse", marks=pytest.mark.case_account_logins("ALL")),
+        pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
+    ],
+)
+@pytest.mark.mcp_warehouse
 def test_expired_credential_is_rejected_by_existing_sdk_session(
     case: Case, tmp_path: Path, transport: str
 ) -> None:
@@ -769,6 +914,8 @@ def test_expired_credential_is_rejected_by_existing_sdk_session(
     "routing",
     ["standard", "invalid-workspace", "oversized-body", "revoke-during-body", "reopen-sse"],
 )
+@pytest.mark.mcp_warehouse
+@pytest.mark.case_account_logins("ALL")
 def test_revoked_sse_request_returns_401_and_ends_bound_stream(case: Case, routing: str) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")

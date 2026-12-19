@@ -2,16 +2,18 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  backend:
+  backend-prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      plan: ${{ steps.fast_plan.outputs.plan }}
     defaults:
       run:
         working-directory: backend
@@ -29,7 +31,66 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
           PYTHONPATH="$PWD" uv run python -B ../deploy/tests/check_pdf_cjk.py
-      - run: uv run pytest
+      - name: Verify and plan the fast shards
+        id: fast_plan
+        run: |
+          uv run python -B -m unittest discover -s ../.github/scripts -p test_fast_ci.py
+          python -B ../.github/scripts/fast_ci.py plan
+  backend-fast:
+    name: backend-fast (${{ matrix.shard }})
+    needs: backend-prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    outputs:
+      shard_0: ${{ steps.fast.outputs.shard_0 }}
+      shard_1: ${{ steps.fast.outputs.shard_1 }}
+      shard_2: ${{ steps.fast.outputs.shard_2 }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.10'
+          python-version: '3.12'
+      - run: uv sync --locked
+      - name: Prepare Chinese PDF font support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+          PYTHONPATH="$PWD" uv run python -B ../deploy/tests/check_pdf_cjk.py
+      - name: Run the fast shard within 180 seconds
+        id: fast
+        env:
+          FAST_PLAN: ${{ needs.backend-prepare.outputs.plan }}
+          FAST_SHARD: ${{ matrix.shard }}
+        run: python -B ../.github/scripts/fast_ci.py run "$FAST_SHARD"
+  backend:
+    needs: [backend-prepare, backend-fast]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify coverage and the combined fast wall-clock limit
+        env:
+          FAST_PLAN: ${{ needs.backend-prepare.outputs.plan }}
+          FAST_OUTPUTS: ${{ toJSON(needs.backend-fast.outputs) }}
+          PREPARE_RESULT: ${{ needs.backend-prepare.result }}
+          FAST_RESULT: ${{ needs.backend-fast.result }}
+        run: python -B ../.github/scripts/fast_ci.py verify
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.10'
+          python-version: '3.12'
       - name: Check backup and restore script syntax
         working-directory: .
         run: |
@@ -37,7 +98,85 @@ jobs:
           bash -n deploy/scripts/restore.sh
       - name: Validate Compose configuration
         working-directory: .
-        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example config -q
+        run: |
+          docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example config -q
+          PYTHONPATH=backend uv run --project backend python -B deploy/tests/test_compose_embedding.py
+  backend-slow:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.10'
+          python-version: '3.12'
+      - run: uv sync --locked
+      - name: Prepare PDF font and isolated PostgreSQL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+          export POSTGRES_USER=makb_ci
+          export POSTGRES_DB=makb_ci
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_PASSWORD
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          docker run --rm --detach --name makb-ci-postgres --publish 127.0.0.1::5432 \
+            -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD pgvector/pgvector:pg16
+          port="$(docker port makb-ci-postgres 5432/tcp)"
+          postgres_url="postgresql+psycopg://makb_ci:$POSTGRES_PASSWORD@$port/makb_ci"
+          for fixture in RAW QA ACL RULING S2 SYSTEM; do
+            echo "MAKB_${fixture}_TEST_POSTGRES_URL=$postgres_url" >> "$GITHUB_ENV"
+          done
+          docker pull python:3.12-slim-bookworm
+          echo "MAKB_TEST_COMPOSE_PYTHON_IMAGE=python:3.12-slim-bookworm" >> "$GITHUB_ENV"
+          echo "MAKB_TEST_COMPOSE_POSTGRES_IMAGE=pgvector/pgvector:pg16" >> "$GITHUB_ENV"
+          for attempt in {1..30}; do
+            if docker exec makb-ci-postgres pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Slow suite with isolated PostgreSQL fixtures
+        run: uv run pytest -m "slow and not system_postgres and not sqlite_slow" -rs
+      - name: SQLite PDF, OCR and protocol journeys
+        run: |
+          unset MAKB_RAW_TEST_POSTGRES_URL MAKB_QA_TEST_POSTGRES_URL MAKB_ACL_TEST_POSTGRES_URL \
+            MAKB_RULING_TEST_POSTGRES_URL MAKB_S2_TEST_POSTGRES_URL MAKB_SYSTEM_TEST_POSTGRES_URL
+          uv run pytest -m "slow and sqlite_slow" -rs
+      - name: PostgreSQL system concurrency and frozen authorization contract
+        run: |
+          uv run python -m pytest -p tests.test_system_04a_postgres -m "slow and system_postgres" -rs
+          uv run python -m pytest -p tests.test_system_04a_postgres tests/test_system_04a_security_contract.py -rs
+      - name: Start four containers and rehearse online backup and restore
+        working-directory: .
+        run: |
+          export MINIO_IMAGE=makb-ci-minio:release-2025-09-07
+          python deploy/scripts/build_minio_image.py "$MINIO_IMAGE"
+          export COMPOSE_PROJECT_NAME=makb-ci-stack
+          export APP_PORT=127.0.0.1:0
+          export WORKER_BACKUP_INTERVAL_SECONDS=0
+          export POSTGRES_USER=makb_ci
+          export POSTGRES_DB=makb_ci
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export DATABASE_URL="postgresql+psycopg://$POSTGRES_USER:$POSTGRES_PASSWORD@postgres/$POSTGRES_DB"
+          export APP_SECRET_ENCRYPTION_KEY="$(uv run --project backend python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          export BOOTSTRAP_FDE_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          export MINIO_ACCESS_KEY=makb_ci_root
+          export MINIO_SECRET_KEY="$(openssl rand -hex 24)"
+          export BACKUP_ENV_FILE="$PWD/deploy/.env.example"
+          export BACKUP_PYTHON="$PWD/backend/.venv/bin/python"
+          trap 'docker compose -f deploy/docker-compose.yml --env-file "$BACKUP_ENV_FILE" stop' EXIT
+          docker compose -f deploy/docker-compose.yml --env-file "$BACKUP_ENV_FILE" up --build -d --wait --wait-timeout 120
+          archive="$(bash deploy/scripts/backup.sh "$RUNNER_TEMP/stack-backup")"
+          bash deploy/scripts/restore.sh "$archive"
+      - name: Stop isolated PostgreSQL
+        if: always()
+        run: docker stop makb-ci-postgres
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -18,6 +18,7 @@ from test_analytics_playbook_contract import playbook_case as playbook_case  # n
 from tests.test_system_contract import EMPLOYEE_PASSWORD
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("MAKB_S2_UI_CONTRACT"),
     reason="按独立前端任务运行时未启用 S2 临时 HTTP 联测",

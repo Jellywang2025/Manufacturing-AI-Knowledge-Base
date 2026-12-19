@@ -1,4 +1,4 @@
-"""验证两套 Compose 都从部署环境传递独立向量模型配置。"""
+"""验证 Compose 的四容器、资源设置和独立向量模型配置。"""
 
 import json
 import os
@@ -25,7 +25,7 @@ class ComposeEmbeddingTest(unittest.TestCase):
         env.update(
             {"DEFAULT_LLM_MODEL": "fixture-chat", "OCR_APP_IMAGE": "fixture-offline"}
         )
-        for overlay in (False, True):
+        for overlay in (None, "ocr", "light"):
             command = [
                 "docker",
                 "compose",
@@ -37,9 +37,9 @@ class ComposeEmbeddingTest(unittest.TestCase):
                 str(DEPLOY / "docker-compose.yml"),
             ]
             if overlay:
-                command += ["-f", str(DEPLOY / "docker-compose.ocr.yml")]
+                command += ["-f", str(DEPLOY / f"docker-compose.{overlay}.yml")]
             for embedding in ("fixture-embed", ""):
-                with self.subTest(offline=overlay, embedding=embedding):
+                with self.subTest(overlay=overlay, embedding=embedding):
                     result = subprocess.run(
                         [*command, "config", "--format", "json"],
                         env=env | {"DEFAULT_EMBEDDING_MODEL": embedding},
@@ -52,10 +52,19 @@ class ComposeEmbeddingTest(unittest.TestCase):
                     # 配置输出可能包含敏感字段，只在内存中提取必要的模型名。
                     self.assertEqual(result.returncode, 0)
                     services = json.loads(result.stdout)["services"]
-                    self.assertEqual(set(services), {"app", "postgres", "minio"})
-                    app_env = services["app"]["environment"]
-                    self.assertEqual(app_env.get("DEFAULT_LLM_MODEL"), "fixture-chat")
-                    self.assertEqual(app_env.get("DEFAULT_EMBEDDING_MODEL"), embedding)
+                    self.assertEqual(set(services), {"app", "worker", "postgres", "minio"})
+                    for service in services.values():
+                        self.assertTrue(service["healthcheck"])
+                        self.assertGreater(float(service["cpus"]), 0)
+                        self.assertGreater(int(service["mem_limit"]), 0)
+                    for name in ("app", "worker"):
+                        service_env = services[name]["environment"]
+                        self.assertEqual(service_env.get("DEFAULT_LLM_MODEL"), "fixture-chat")
+                        self.assertEqual(service_env.get("DEFAULT_EMBEDDING_MODEL"), embedding)
+                        self.assertEqual(service_env.get("WORKER_OFFLINE_OCR"), str(overlay == "ocr").lower())
+                    if overlay == "ocr":
+                        self.assertEqual(services["worker"]["image"], "fixture-offline")
+                        self.assertNotEqual(services["app"]["image"], "fixture-offline")
         self.assertEqual(template.get("DEFAULT_EMBEDDING_MODEL"), "")
 
 

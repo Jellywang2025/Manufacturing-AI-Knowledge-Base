@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -1282,8 +1282,11 @@ def apply_decisions(
     decisions: list[ReviewDecision],
     *,
     checked_pages: Mapping[int, RecognitionPage] | None = None,
+    require_current: Callable[[], None] | None = None,
 ) -> None:
     document = writable_document(db, context, document_id)
+    if require_current is not None:
+        require_current()
     rows = {row.field: row for row in db.scalars(facts_query(document.id).where(ReviewFact.active))}
     by_id = {row.id: row for row in rows.values()}
     operation = str(uuid4())
@@ -1446,6 +1449,8 @@ def apply_decisions(
     db.flush()
     recompute(db, rows, changed, operation, log=True, reviewed=set(updates))
     writable_document(db, context, document_id)
+    if require_current is not None:
+        require_current()
     db.commit()
 
 

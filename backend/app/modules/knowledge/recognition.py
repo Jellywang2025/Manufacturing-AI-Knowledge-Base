@@ -1,13 +1,16 @@
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Sequence
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from io import BytesIO
 from itertools import pairwise
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic
 from typing import Any, Protocol
 
 import pypdfium2 as pdfium
@@ -38,6 +41,63 @@ TABLE_HEAD = re.compile(
 
 class RecognitionError(Exception):
     pass
+
+
+class OcrChildError(RecognitionError):
+    def __init__(self, diagnostic: str) -> None:
+        super().__init__("离线识别引擎运行失败，请检查模型安装与内存")
+        self.diagnostic = diagnostic
+
+
+def run_ocr_child(
+    argv: list[str], environment: Mapping[str, str], work: Path, page_count: int,
+) -> int:
+    tail = bytearray()
+    stderr_size = 0
+    with subprocess.Popen(
+        argv, env=environment, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    ) as child:
+        stderr = child.stderr
+        assert stderr is not None
+
+        def drain() -> None:
+            nonlocal stderr_size
+            while block := stderr.read(4096):
+                stderr_size += len(block)
+                tail.extend(block)
+                del tail[:-4096]
+
+        reader = Thread(target=drain, daemon=True)
+        reader.start()
+        deadline, completed = monotonic() + 240, 0
+        stalled = False
+        try:
+            while child.poll() is None:
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                progress = len(list(work.glob("*.json")))
+                if progress > completed:
+                    deadline, completed = monotonic() + 90, progress
+                if child.poll() is None and monotonic() >= deadline:
+                    stalled = True
+                    break
+        finally:
+            if child.poll() is None:
+                child.kill()
+            code = child.wait()
+            reader.join(timeout=2)
+        if stalled or code not in {0, 3, 4, 5}:
+            # 仅保留已知异常类型，stderr 中的原件文字、路径与凭据不进入任务记录。
+            markers = ("MemoryError", "RuntimeError", "ImportError", "ModuleNotFoundError",
+                       "Segmentation fault", "Killed", "OutOfMemory")
+            safe = ",".join(item for item in markers if item.encode() in tail) or "内容已脱敏"
+            reason = "处理无进度" if stalled else f"exit={code}"
+            raise OcrChildError(
+                f"{reason}，已完成 {completed}/{page_count} 页，stderr({stderr_size} 字节): {safe}"
+            )
+        return code
 
 
 class OcrProvider(Protocol):
@@ -443,13 +503,18 @@ class OfflineOcr:
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
             native = self.python.absolute().parent.parent / "native"
-            if native.is_dir():
+            if sys.platform.startswith("linux") and native.is_dir():
+                roots = [native / "usr/lib", native / "lib"]
+                library_dirs = [
+                    path
+                    for root in roots if root.is_dir()
+                    for path in (root, *sorted(root.glob("*-linux-gnu*"))) if path.is_dir()
+                ]
+                inherited = environment.get("LD_LIBRARY_PATH")
                 environment["LD_LIBRARY_PATH"] = os.pathsep.join(
-                    str(native / subdir)
-                    for subdir in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu")
+                    [str(path) for path in library_dirs] + ([inherited] if inherited else [])
                 )
-            try:
-                result = subprocess.run(
+            code = run_ocr_child(
                     [
                         str(self.python.absolute()),
                         str(Path(__file__).with_name("ocr_process.py")),
@@ -457,20 +522,13 @@ class OfflineOcr:
                         str(work),
                         *(str(number) for number in numbers),
                     ],
-                    env=environment,
-                    cwd=work,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=240 + 90 * len(numbers),
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise RecognitionError("离线识别超时，可重新识别") from None
-            if result.returncode != 0:
+                    environment, work, len(numbers),
+            )
+            if code != 0:
                 error = {
                     3: "离线识别版本与冻结组件不符",
                     4: "离线识别模型或字典缺失",
-                }.get(result.returncode, "离线识别引擎运行失败，请检查模型安装与内存")
+                }.get(code, "离线识别引擎运行失败，请检查模型安装与内存")
                 raise RecognitionError(error)
             pages = []
             for page_no in numbers:

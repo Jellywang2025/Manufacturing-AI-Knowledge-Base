@@ -1,4 +1,5 @@
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from secrets import token_urlsafe
@@ -8,15 +9,17 @@ from typing import cast
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import Select
 from sqlalchemy.orm import Session
 from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_analytics_reports_contract import save_run
 
-from app.modules.analytics import playbook_access
+from app.modules.analytics import playbook_access, report_service
+from app.modules.system import service as system_service
 from app.modules.system.models import User, utc_now
+from tests.raw_warehouse_support import backend_pid, isolated_raw_database
 from tests.test_analytics_overview_contract import checked, read
 from tests.test_system_contract import API, EMPLOYEE_PASSWORD, MCP_TOKENS, headers, login
 
@@ -37,6 +40,7 @@ def change_password(
     )
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_sqlite_old_web_session_stays_revoked_after_password_change(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -89,14 +93,17 @@ def test_sqlite_old_web_session_stays_revoked_after_password_change(
 def postgres_session_environment(
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> Iterator[None]:
     url = os.environ.get("MAKB_S2_TEST_POSTGRES_URL")
     if not url:
         pytest.skip("未配置工单 #21 独立 PostgreSQL 测试数据库")
-    monkeypatch.setenv("DATABASE_URL", url)
+    with isolated_raw_database(url) as database_url:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        yield
 
 
 @pytest.mark.usefixtures("postgres_session_environment")
+@pytest.mark.slow
 def test_postgres_password_change_between_web_auth_and_locked_business_recheck(
     monkeypatch: pytest.MonkeyPatch,
     playbook_case: PlaybookCase,
@@ -105,7 +112,10 @@ def test_postgres_password_change_between_web_auth_and_locked_business_recheck(
     client = case.client
     path, _ = save_run(case)
     factory = cast(FastAPI, client.app).state.session_factory
-    original_lock = playbook_access.lock_readers
+    lock_readers = playbook_access.lock_readers
+    lock_organization = report_service.lock_organization
+    lock_session_owner = system_service.lock_session_owner
+    share_route = f"{path}/share"
     context = case.chair.auth
     password = EMPLOYEE_PASSWORD
     calls = [
@@ -113,42 +123,59 @@ def test_postgres_password_change_between_web_auth_and_locked_business_recheck(
         ("GET", path + "/export", None, 200),
         (
             "POST",
-            path + "/share",
+            share_route,
             {"user_ids": [case.employee.id], "acknowledge_restricted": True},
             204,
         ),
     ]
     for method, route, payload, accepted in calls:
         entered, release = Event(), Event()
-        read_pids: list[int] = []
+        request_pids: list[int] = []
+        password_pids: list[int] = []
         prompted = len(case.traffic.prompts)
 
         def pause_before_lock(
             db: Session,
-            workspace: int,
-            actors: set[int],
             entered: Event = entered,
             release: Event = release,
-            read_pids: list[int] = read_pids,
+            request_pids: list[int] = request_pids,
         ) -> None:
-            backend_pid = db.scalar(text("SELECT pg_backend_pid()"))
-            assert isinstance(backend_pid, int)
-            read_pids.append(backend_pid)
+            request_pids.append(backend_pid(db))
             entered.set()
             assert release.wait(15), "改密事务未按时提交"
-            original_lock(db, workspace, actors)
+
+        def pause_readers(db: Session, workspace: int, actors: set[int] | Select[tuple[int]]) -> None:
+            pause_before_lock(db)
+            lock_readers(db, workspace, actors)
+
+        def pause_organization(db: Session, workspace: int | None) -> None:
+            # 分享和改密争用同一组织锁，在取得它之前让改密先提交。
+            pause_before_lock(db)
+            lock_organization(db, workspace)
+
+        def capture_password_session(
+            db: Session, user: User, password_pids: list[int] = password_pids,
+        ) -> User:
+            password_pids.append(backend_pid(db))
+            return lock_session_owner(db, user)
 
         with monkeypatch.context() as seam, ThreadPoolExecutor(max_workers=1) as workers:
-            seam.setattr(playbook_access, "lock_readers", pause_before_lock)
+            if route == share_route:
+                seam.setattr(report_service, "lock_organization", pause_organization)
+            else:
+                seam.setattr(playbook_access, "lock_readers", pause_readers)
+            seam.setattr(system_service, "lock_session_owner", capture_password_session)
             pending = workers.submit(client.request, method, route, headers=context, json=payload)
             try:
                 assert entered.wait(12), "业务请求未经过身份认证进入加锁窗口"
                 with factory() as observer:
                     assert observer.get_bind().dialect.name == "postgresql"
-                    assert observer.scalar(text("SELECT pg_backend_pid()")) != read_pids[0]
+                    assert backend_pid(observer) != request_pids[0]
                     old_version = observer.get_one(User, case.chair.id).auth_version
                 replacement = token_urlsafe(27)
                 change_password(client, context, password, replacement)
+                (password_pid,) = password_pids
+                assert password_pid != request_pids[0]
                 with factory() as observer:
                     assert observer.get_one(User, case.chair.id).auth_version == old_version + 1
             finally:
@@ -157,8 +184,12 @@ def test_postgres_password_change_between_web_auth_and_locked_business_recheck(
             checked(denied, 401)
             assert denied.headers.get("www-authenticate") == "Bearer"
         assert len(case.traffic.prompts) == prompted
+        if route == share_route:
+            checked(client.get(path, headers=case.employee.auth), 404)
         password = replacement
         context = headers(
             login(client, case.chair.username, password)["access_token"], case.chair.workspace
         )
         checked(client.request(method, route, headers=context, json=payload), accepted)
+        if route == share_route:
+            checked(client.get(path, headers=case.employee.auth), 200)

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from tests.test_analytics_overview_contract import (
     LETTER,
     OVERVIEW,
@@ -94,12 +96,14 @@ def publish_detail(
     activate(client, admin, draft)
 
 
+@pytest.mark.case_account_logins("reader")
 def test_future_dispatch_is_not_a_shipment_fact_or_missing_receipt(case: Case) -> None:  # noqa: F811
     publish_shipment_rows(case, [("SCHEDULED", "ORD-15", 8, case.day(4), None, None)])
     item = orders(read(case.client, case.reader.auth, OVERVIEW))["ORD-15"]
     assert (item["labels"], item["unshipped_quantity"], item["shipments"]) == ([], "10", [])
 
 
+@pytest.mark.case_account_logins("reader")
 def test_future_signing_is_missing_evidence_but_today_and_history_still_count(case: Case) -> None:  # noqa: F811
     publish_shipment_rows(
         case,
@@ -210,6 +214,7 @@ def test_ambiguous_order_remains_actionable_and_exposes_only_scoped_source_rows(
     assert not resolved.get("review_sources")
 
 
+@pytest.mark.case_account_logins("reader")
 def test_offset_timestamps_follow_the_same_business_day_as_the_overview(case: Case) -> None:  # noqa: F811
     day = case.day(0)
     local_tomorrow = f"{day}T16:30:00Z"
@@ -229,6 +234,7 @@ def test_offset_timestamps_follow_the_same_business_day_as_the_overview(case: Ca
     assert result["ORD-16"]["shipments"][0]["signed_date"] == day
 
 
+@pytest.mark.case_account_logins("reader")
 def test_unambiguous_receipt_detail_is_used_and_duplicate_main_receipts_are_not(case: Case) -> None:  # noqa: F811
     publish_shipment_rows(
         case,
@@ -310,6 +316,7 @@ def test_ambiguous_shipment_keeps_a_review_link_without_publishing_conflicting_a
     assert not result["ORD-31"]["review_shipment_nos"]
 
 
+@pytest.mark.case_account_logins("reader")
 def test_future_same_number_does_not_detach_an_already_linked_receipt(case: Case) -> None:  # noqa: F811
     publish_shipment_rows(case, [("SIGNED-DETAIL", "ORD-15", 8, case.day(-2), None, None)])
     publish_detail(
@@ -486,6 +493,7 @@ def test_receivable_totals_require_coverage_of_independently_owned_payments(case
     assert all(item["attachments"] == [] for item in versions)
 
 
+@pytest.mark.case_account_logins("reader")
 def test_future_payments_do_not_conflict_and_unknown_dates_wait(case: Case) -> None:  # noqa: F811
     table = "overview_payments"
     draft = active_draft(case)

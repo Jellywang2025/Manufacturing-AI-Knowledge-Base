@@ -60,6 +60,7 @@ def publish_mapping_and_ruling(
     )
 
 
+@pytest.mark.case_account_logins("chair")
 def test_fulfillment_snapshot_carries_receipt_and_allocation_sources(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -150,6 +151,7 @@ def test_fulfillment_snapshot_carries_receipt_and_allocation_sources(
     }
 
 
+@pytest.mark.case_account_logins("employee")
 def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -159,6 +161,7 @@ def test_unknown_receivable_balance_is_not_a_successful_reconciliation(
 
 
 @pytest.mark.parametrize("invalid_quantity", [False, True])
+@pytest.mark.case_account_logins("chair")
 def test_order_quantity_detail_export_keeps_lines_from_the_same_original(
     playbook_case: PlaybookCase,
     invalid_quantity: bool,
@@ -208,6 +211,7 @@ def test_order_quantity_detail_export_keeps_lines_from_the_same_original(
         assert next(row for row in originals if row["observed_quantity"] is None)["review_reason"]
 
 
+@pytest.mark.case_account_logins("chair")
 def test_order_quantity_conflicts_keep_each_authorized_original_in_the_export(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -252,6 +256,7 @@ def test_order_quantity_conflicts_keep_each_authorized_original_in_the_export(
     assert batch in snapshot["batch_ids"]
 
 
+@pytest.mark.case_account_logins("chair", "dept_reader")
 def test_partial_order_quantity_keeps_readable_lines_without_a_partial_total(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -292,6 +297,7 @@ def test_partial_order_quantity_keeps_readable_lines_without_a_partial_total(
     assert "LINE-OTHER-DEPARTMENT" not in str(snapshot)
 
 
+@pytest.mark.case_account_logins("chair")
 def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effectivity(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -345,6 +351,7 @@ def test_historical_receivable_excludes_later_contracts_and_flags_unknown_effect
     assert all(item.get("batch_id") != future_batch for item in rerun["evidence"])
 
 
+@pytest.mark.case_account_logins("chair")
 def test_payment_sources_follow_the_contract_and_keep_unparseable_ledger_originals(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -411,6 +418,7 @@ def test_payment_sources_follow_the_contract_and_keep_unparseable_ledger_origina
     assert bad["label"] == "回款待核原单" and bad["observed_amount"] is None
 
 
+@pytest.mark.case_account_logins("chair")
 def test_dispatch_conflict_retains_each_permitted_original_and_batch(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -462,6 +470,7 @@ def test_dispatch_conflict_retains_each_permitted_original_and_batch(
 
 
 @pytest.mark.parametrize("embedded_receipt", [False, True])
+@pytest.mark.case_account_logins("chair")
 def test_conflicting_receipt_originals_are_retained_in_the_export(
     playbook_case: PlaybookCase,
     embedded_receipt: bool,
@@ -514,6 +523,7 @@ def test_conflicting_receipt_originals_are_retained_in_the_export(
     assert {row["batch_id"] for row in sources} == batches <= set(snapshot["batch_ids"])
 
 
+@pytest.mark.case_account_logins("chair")
 def test_unparseable_receipt_details_are_retained_without_claiming_signed_quantity(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -570,6 +580,7 @@ def test_unparseable_receipt_details_are_retained_without_claiming_signed_quanti
     assert "RECEIPT-LATER" not in str(snapshot)
 
 
+@pytest.mark.case_account_logins("chair", "dept_reader", "manager")
 def test_receipt_originals_are_retained_when_the_dispatch_date_cannot_be_verified(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -712,6 +723,7 @@ def test_attribution_does_not_offer_an_unrelated_contract_with_the_same_number()
     assert [item.model_dump()["fact_row_index"] for item in result.evidence] == [0, 1]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_many_payment_originals_leave_room_for_the_authorized_contract_anchor(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -761,6 +773,7 @@ def test_many_payment_originals_leave_room_for_the_authorized_contract_anchor(
     assert snapshot["attribution"]["evidence_indices"] == [raw, authorized]
 
 
+@pytest.mark.case_account_logins("chair")
 def test_stale_manual_contract_link_follows_standard_reviewability(
     playbook_case: PlaybookCase,
 ) -> None:
@@ -812,6 +825,7 @@ def test_stale_manual_contract_link_follows_standard_reviewability(
     assert all(row.get("document_id") != original.id for row in run["evidence"])
 
 
+@pytest.mark.case_account_logins("chair", "employee")
 def test_blank_customer_blocks_automatic_link_and_unknown_fulfillment_is_not_zero(
     playbook_case: PlaybookCase,
 ) -> None:

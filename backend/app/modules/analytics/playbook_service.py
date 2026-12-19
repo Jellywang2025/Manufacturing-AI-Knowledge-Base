@@ -1,20 +1,21 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, localcontext
+from functools import partial
 from json import dumps
 from typing import Literal
 
-from duckdb import Error as DuckDBError
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext
-from app.infra.duckdb_manager import DuckDBManager
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
@@ -32,6 +33,7 @@ from app.modules.analytics.overview_service import (
     work_order_views,
 )
 from app.modules.analytics.playbook_access import verify_scope
+from app.modules.analytics.playbook_evidence import DocumentEvidence, Scene
 from app.modules.analytics.playbook_framework import FrameworkExecution, framework_execution
 from app.modules.analytics.playbook_traces import (
     FulfillmentWarehouse,
@@ -41,16 +43,14 @@ from app.modules.analytics.playbook_traces import (
 from app.modules.analytics.schemas import Receivable
 from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_router import lock_mapping
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.knowledge.review_types import SourceAnchor
 from app.modules.ontology.mapping_allocations import quantity
 from app.modules.ontology.mapping_sources import open_warehouse
 from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
 from app.modules.system.service import effective_model
 
-type Scene = Literal["fulfillment", "receivables"]
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLES_DOMAIN = "analytics:metric:receivables"
 RESTRICTED_NOTICE = "另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款"
@@ -88,18 +88,6 @@ MISSING = {
     "receivable_amount": "缺明确应收金额",
     "payment_amount": "到账流水待核",
 }
-
-
-class DocumentEvidence(SourceAnchor):
-    kind: Literal["document"] = "document"
-    document_id: int
-    evidence_id: int
-    filename: str
-    document_version: str
-    contract_no: str
-    contract_record_id: str | None = Field(default=None, exclude=True)
-    label: str
-    restricted: bool
 
 
 class Check(BaseModel):
@@ -158,6 +146,8 @@ class GuidanceChoice(BaseModel):
 
 
 class AnalysisResult(BaseModel):
+    _guidance_config: ModelConfig | None = PrivateAttr(default=None)
+
     scene: Scene
     business_date: date
     generated_at: datetime
@@ -182,6 +172,10 @@ class AnalysisResult(BaseModel):
     evidence: list[RawEvidence | DocumentEvidence | SettlementEvidence] = Field(
         default_factory=list
     )
+
+    @property
+    def guidance_config(self) -> ModelConfig | None:
+        return self._guidance_config
 
 
 type AuthorizeOtcModelBody = Callable[
@@ -230,18 +224,56 @@ def _model_header_guard(
     cipher: CredentialCipher,
     gateway: ModelGateway,
     expected: ModelConfig,
+    *,
+    verify: Callable[[], None] | None = None,
 ) -> AuthorizeBody:
     @contextmanager
     def guard() -> Iterator[None]:
         try:
             lock_mapping(db, workspace)
-            if effective_model(db, workspace, cipher, gateway)[0] != expected:
-                raise HTTPException(409, "模型配置已变化，请重新运行分析")
-            yield
+            require_guidance_config(db, workspace, cipher, gateway, expected)
+            if verify is not None:
+                verify()
         finally:
             db.rollback()
+        yield
 
     return guard
+
+
+def require_guidance_config(
+    db: Session, workspace: int, cipher: CredentialCipher, gateway: ModelGateway,
+    expected: ModelConfig,
+) -> None:
+    if effective_model(db, workspace, cipher, gateway)[0] != expected:
+        raise HTTPException(409, "模型配置已变化，请重新运行分析")
+
+
+def verify_web_result(
+    db: Session, context: PermissionContext, result: AnalysisResult,
+    storage: StorageProvider,
+) -> None:
+    workspace = context.selected_workspace()
+    lock_mapping(db, workspace)
+    documents = [item for item in result.evidence if isinstance(item, DocumentEvidence)]
+    playbook_evidence.lock_documents(db, workspace, {item.document_id for item in documents})
+    current = verify_scope(db, context)
+    require_analysis(db, current, result.scene)
+    mapping = active_mapping(db, workspace)
+    if mapping is None or mapping.id != result.mapping_version_id:
+        raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
+    ruling = effective_ruling(db, workspace, mapping.id, result.business_date)
+    if ruling is None or ruling.id != result.ruling_version_id:
+        raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
+    if documents:
+        try:
+            with open_warehouse(db, storage, workspace) as raw:
+                facts = AnalyticsWarehouse(raw, context, mapping)
+                playbook_evidence.require_current_contract_evidence(
+                    db, facts, result.business_date, result.scene, documents,
+                )
+        except (SQLAlchemyError, OSError, ValueError):
+            raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
 
 
 def require_analysis(db: Session, context: PermissionContext, scene: Scene) -> None:
@@ -832,70 +864,104 @@ def attribution_options(
     return options
 
 
-def apply_guidance(
+@dataclass(frozen=True)
+class GuidanceRequest:
+    config: ModelConfig
+    basis: tuple[playbook_evidence.ModelContractBasis, ...]
+    options: dict[int, Attribution]
+    payload: str
+
+
+def guidance_documents(result: AnalysisResult) -> dict[int, DocumentEvidence]:
+    return {
+        index: item for index, item in enumerate(result.evidence)
+        if isinstance(item, DocumentEvidence)
+    }
+
+
+def prepare_guidance(
     result: AnalysisResult,
     db: Session,
     context: PermissionContext,
     gateway: ModelGateway,
     cipher: CredentialCipher,
-    authorize_model_body: AuthorizeOtcModelBody | None,
-) -> None:
-    config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
+) -> GuidanceRequest | None:
     if not result.rows:
-        return
-    if gateway.available(config):
-        payload = result.model_dump(
-            mode="json",
-            include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
+        return None
+    config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
+    if not gateway.available(config):
+        return None
+    payload = result.model_dump(
+        mode="json",
+        include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
+    )
+    # 正式核准值用于归因，原文框文字在依据区供授权人核对。
+    basis = playbook_evidence.guidance_material(db, context, guidance_documents(result))
+    payload["合同依据"] = [item.model_fields() for item in basis]
+    options = attribution_options(
+        result, sent_document_indices={item.evidence_index for item in basis}
+    )
+    rows = payload["rows"]
+    payload["rows"] = (
+        [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
+    )
+    payload["归因候选"] = [option.model_dump() for option in options.values()]
+    relevant = {index for option in options.values() for index in option.evidence_indices}
+    payload["单据依据"] = [
+        {
+            "依据序号": index,
+            "依据类别": item.label if isinstance(item, RawEvidence) else "核准结算补录",
+        }
+        for index in sorted(relevant)
+        if not isinstance((item := result.evidence[index]), DocumentEvidence)
+    ]
+    payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
+    return GuidanceRequest(config, basis, options, dumps(payload, ensure_ascii=False))
+
+
+def require_guidance_basis(
+    db: Session, context: PermissionContext, result: AnalysisResult, guidance: GuidanceRequest,
+) -> None:
+    if playbook_evidence.guidance_material(db, context, guidance_documents(result)) != guidance.basis:
+        raise HTTPException(409, "归因依据已变化，请重新分析")
+
+
+def request_model_advice(
+    scene: Scene,
+    guidance: GuidanceRequest,
+    gateway: ModelGateway,
+    authorize_headers: AuthorizeBody,
+    authorize_body: AuthorizeBody,
+) -> str:
+    try:
+        return gateway.answer(
+            guidance.config,
+            GUIDES[scene]
+            + " 从归因候选中选出最值得跟进的一项，依据序号限选该候选列出的依据，最多三个。"
+            + ' 只返回 JSON {"row_index": 行序号, "evidence_indices": [依据序号],'
+            + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
+            + " 没有归因候选时，从跟进动作中原样返回一句。",
+            guidance.payload,
+            authorize=authorize_headers,
+            authorize_body=authorize_body,
         )
-        # 正式核准值用于归因，原文框文字在依据区供授权人核对。
-        basis = playbook_evidence.guidance_material(
-            db,
-            context,
-            {i: item for i, item in enumerate(result.evidence) if isinstance(item, DocumentEvidence)},
-        )
-        payload["合同依据"] = [item.model_fields() for item in basis]
-        options = attribution_options(
-            result, sent_document_indices={item.evidence_index for item in basis}
-        )
-        rows = payload["rows"]
-        payload["rows"] = (
-            [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
-        )
-        payload["归因候选"] = [option.model_dump() for option in options.values()]
-        relevant = {index for option in options.values() for index in option.evidence_indices}
-        payload["单据依据"] = [
-            {
-                "依据序号": index,
-                "依据类别": item.label if isinstance(item, RawEvidence) else "核准结算补录",
-            }
-            for index in sorted(relevant)
-            if not isinstance((item := result.evidence[index]), DocumentEvidence)
-        ]
-        payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
-        header_guard = body_guard = None
-        if authorize_model_body is not None:
-            header_guard = _model_header_guard(db, context.selected_workspace(), cipher, gateway, config)
-            body_guard = _model_body_guard(authorize_model_body, result, basis, config)
-            # 受控调用的计算事务为只读。交还连接和事务锁后，授权方才能用独立事务核验。
-            db.rollback()
+    except _ModelBodyRejected as rejected:
+        raise rejected.error from None
+    except ModelUnavailable:
+        return ""
+
+
+def apply_model_advice(
+    result: AnalysisResult, guidance: GuidanceRequest | None, advice: str,
+) -> None:
+    if guidance is not None:
+        result._guidance_config = guidance.config
         try:
-            advice = gateway.answer(
-                config,
-                GUIDES[result.scene]
-                + " 从归因候选中选出最值得跟进的一项，依据序号限选该候选列出的依据，最多三个。"
-                + ' 只返回 JSON {"row_index": 行序号, "evidence_indices": [依据序号],'
-                + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
-                + " 没有归因候选时，从跟进动作中原样返回一句。",
-                dumps(payload, ensure_ascii=False),
-                authorize=header_guard,
-                authorize_body=body_guard,
-            )
             if advice in RECOMMENDATIONS[result.scene]:
                 result.narrative = advice
                 return
             choice = GuidanceChoice.model_validate_json(advice)
-            option = options.get(choice.row_index)
+            option = guidance.options.get(choice.row_index)
             if (
                 option is not None
                 and set(choice.evidence_indices) <= set(option.evidence_indices)
@@ -905,11 +971,58 @@ def apply_guidance(
                 result.attribution = option.model_copy(update={"evidence_indices": selected})
                 result.narrative = RECOMMENDATIONS[result.scene][choice.action_index]
                 return
-        except _ModelBodyRejected as rejected:
-            raise rejected.error from None
-        except (ModelUnavailable, ValidationError):
+        except ValidationError:
             pass
-    result.limitations.append("本次采用场景指导书的标准跟进动作。")
+    if result.rows:
+        result.limitations.append("本次采用场景指导书的标准跟进动作。")
+
+
+def apply_guidance(
+    result: AnalysisResult,
+    db: Session,
+    context: PermissionContext,
+    gateway: ModelGateway,
+    cipher: CredentialCipher,
+    authorize_model_body: AuthorizeOtcModelBody | None,
+    authorize_model_headers: Callable[[ModelConfig], AbstractContextManager[None]] | None,
+    verify_result: Callable[[], None],
+) -> None:
+    guidance = prepare_guidance(result, db, context, gateway, cipher)
+    advice = ""
+    if guidance is not None:
+        workspace = context.selected_workspace()
+        config = guidance.config
+
+        def verify_web_payload() -> None:
+            verify_result()
+            require_guidance_basis(db, context, result, guidance)
+
+        header_guard = (
+            partial(authorize_model_headers, config)
+            if authorize_model_headers is not None
+            else _model_header_guard(
+                db, workspace, cipher, gateway, config,
+                verify=(lambda: require_analysis(db, verify_scope(db, context), result.scene))
+                if authorize_model_body is None else None,
+            )
+        )
+        body_guard = (
+            _model_header_guard(db, workspace, cipher, gateway, config, verify=verify_web_payload)
+            if authorize_model_body is None
+            else _model_body_guard(authorize_model_body, result, guidance.basis, config)
+        )
+        # 计算是只读的。无论入口如何，都在连接模型前结束计算事务。
+        db.rollback()
+        advice = request_model_advice(result.scene, guidance, gateway, header_guard, body_guard)
+        if authorize_model_body is None:
+            # 短事务的行锁保留到本地保存和提交，模型请求已经结束。
+            verify_web_payload()
+            require_guidance_config(db, workspace, cipher, gateway, config)
+        else:
+            lock_mapping(db, workspace)
+            require_guidance_config(db, workspace, cipher, gateway, config)
+            db.rollback()
+    apply_model_advice(result, guidance, advice)
 
 
 def calculate_otc_facts(
@@ -918,7 +1031,6 @@ def calculate_otc_facts(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
 ) -> AnalysisResult:
     """计算已裁剪的事实、口径和证据，可直接用于企业只读查数。"""
@@ -927,7 +1039,7 @@ def calculate_otc_facts(
     if business_date > utc_now().astimezone(BUSINESS_TZ).date():
         raise HTTPException(422, "业务日期不能晚于今天")
     lock_mapping(db, workspace_id)
-    current = verify_scope(db, context)
+    current = verify_scope(db, context, lock=False)
     require_analysis(db, current, scene)
     mapping = active_mapping(db, workspace_id)
     if mapping is None:
@@ -936,7 +1048,7 @@ def calculate_otc_facts(
     if ruling is None:
         raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
     try:
-        with open_warehouse(db, manager, storage, workspace_id) as raw, localcontext(prec=90):
+        with open_warehouse(db, storage, workspace_id) as raw, localcontext(prec=90):
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":
@@ -975,7 +1087,7 @@ def calculate_otc_facts(
             result.data_updated_at = max(
                 (as_utc(batch.created_at) for batch in batches), default=None
             )
-    except (DuckDBError, OSError, ValueError):
+    except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
     result.mapping_version_id = mapping.id
     result.ruling_version_id = ruling.id
@@ -987,7 +1099,7 @@ def calculate_otc_facts(
     result.evidence_notice = RESTRICTED_NOTICE if withheld else None
     if not result.rows:
         result.limitations.append("当前可查范围内没有符合场景的经营记录。")
-    require_analysis(db, current, scene)
+    require_analysis(db, verify_scope(db, context), scene)
     return result
 
 
@@ -997,22 +1109,30 @@ def analyze_otc(
     business_date: date,
     *,
     db: Session,
-    manager: DuckDBManager,
     storage: StorageProvider,
     gateway: ModelGateway,
     cipher: CredentialCipher,
     authorize_model_body: AuthorizeOtcModelBody | None = None,
+    authorize_model_headers: Callable[[ModelConfig], AbstractContextManager[None]] | None = None,
 ) -> AnalysisResult:
     """Web 或服务端受控归因。
 
-    传入正文授权回调时，db 仅用于读取。释放计算事务后由回调独立复核。
+    计算事务只读。Web 写入前由本方法复核，受控调用可提供独立的正文授权回调。
     """
-    if authorize_model_body is not None and (db.new or db.dirty or db.deleted):
-        raise ValueError("受控分析需要独立的只读会话")
+    if db.new or db.dirty or db.deleted:
+        raise ValueError("场景分析需要独立的只读会话")
     result = calculate_otc_facts(
-        context, scene, business_date, db=db, manager=manager, storage=storage
+        context, scene, business_date, db=db, storage=storage
     )
-    apply_guidance(result, db, context, gateway, cipher, authorize_model_body)
-    current = verify_scope(db, context) if authorize_model_body is not None else context
-    require_analysis(db, current, scene)
+    def verify_result() -> None:
+        verify_web_result(db, context, result, storage)
+
+    apply_guidance(
+        result, db, context, gateway, cipher, authorize_model_body, authorize_model_headers, verify_result,
+    )
+    if authorize_model_body is not None:
+        require_analysis(db, verify_scope(db, context), scene)
+    elif result.guidance_config is None:
+        db.rollback()
+        verify_result()
     return result
