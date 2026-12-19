@@ -1,0 +1,18 @@
+services:
+  app:
+    environment:
+      WORKER_EMBEDDING_URL: http://worker:8001/internal/embed
+      WORKER_EMBEDDING_TOKEN: ${WORKER_EMBEDDING_TOKEN:?请配置内网向量服务密钥}
+  worker:
+    environment:
+      WORKER_EMBEDDING_ENABLED: "true"
+      WORKER_EMBEDDING_URL: http://worker:8001/internal/embed
+      WORKER_EMBEDDING_TOKEN: ${WORKER_EMBEDDING_TOKEN:?请配置内网向量服务密钥}
+      WORKER_EMBEDDING_MODEL_DIR: /opt/embedding/model
+    volumes:
+      - type: bind
+        source: ${EMBEDDING_MODEL_HOST_DIR:?请指定校验后的离线向量模型目录}
+        target: /opt/embedding/model
+        read_only: true
+        bind:
+          create_host_path: false

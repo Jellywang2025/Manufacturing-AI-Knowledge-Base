@@ -1,0 +1,356 @@
+"""正式上传、识别、索引、问答及历史的 60 题回放。"""
+
+import json
+import re
+import unicodedata
+from collections import Counter
+from pathlib import Path
+from time import perf_counter
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from knowledge_qa_support import qa_database, recognized, upload_original
+from sqlalchemy import event, text
+from test_04b_qa_security_contract import assert_status, stream_answer
+from test_contract_link_transfer_contract import contract_pdf
+from test_knowledge_library_contract import create_space, library_users, user_access
+from test_system_contract import OpenClient, admin_token, create_workspace
+
+from app.infra.model_gateway import ModelInvocation
+from evals.rag.replay import VERSION, replay_model
+from tests.test_mcp_enterprise_contract import serve_http
+
+ROOT = Path(__file__).resolve().parents[1] / "evals" / "rag"
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_model_sdk_falls_back_and_records_real_provider_usage(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with replay_model() as upstream:
+        upstream.rejected_formats.add("json_schema")
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-sdk-usage", "模型观测回归")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent"}))
+            doc = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2603.pdf",
+                contract_pdf("CF-2603", "支架退库编号 CF-2603"),
+                scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, doc)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            response = client.post(
+                endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
+            )
+            assert_status(response, 201)
+            assert response.json()["citations"][0]["document_id"] == doc
+            assert upstream.formats == ["json_schema", "json_object"]
+            app = client.app
+            assert isinstance(app, FastAPI)
+            with app.state.session_factory() as db:
+                row = db.query(ModelInvocation).filter_by(kind="chat").one()
+                assert row.prompt_version == "knowledge-grounded-v2"
+                assert row.model_name == "default-fixture-model"
+                assert row.latency_ms >= 0 and row.error_code is None
+                assert row.usage == {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 4,
+                    "total_tokens": 16,
+                }
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_stream_delivers_first_model_chunk_before_completion(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with replay_model() as upstream:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-sse-wire", "真实流式回放")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent"}))
+            doc = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2601.pdf",
+                contract_pdf("CF-2601", "精密铸件批号 CF-2601"),
+                scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, doc)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            question = {"question": "CF-2601 的精密铸件信息是什么？"}
+            warm = client.post(endpoint, headers=users.parent.auth, json=question)
+            assert_status(warm, 201)
+            assert warm.json()["citations"]
+            upstream.pause_stream = True
+            with (
+                serve_http() as origin,
+                httpx.Client(base_url=origin, trust_env=False, timeout=6) as wire,
+            ):
+                with wire.stream(
+                    "POST", endpoint + "/stream", headers=users.parent.auth, json=question
+                ) as response:
+                    assert_status(response, 200)
+                    lines = response.iter_lines()
+                    try:
+                        assert next(lines) == "event: delta"
+                        first = json.loads(next(lines).removeprefix("data: "))["text"]
+                        assert first and upstream.first_stream_frame.wait(1)
+                        assert not upstream.resume_stream.is_set()
+                    finally:
+                        upstream.resume_stream.set()
+                    tail = list(lines)
+                index = tail.index("event: done")
+                result = json.loads(tail[index + 1].removeprefix("data: "))
+                assert result["answer"].startswith(first)
+                assert result["citations"][0]["document_id"] == doc
+                saved = wire.get(f"{endpoint}/{result['id']}", headers=users.parent.auth)
+                assert_status(saved, 200)
+                assert saved.json() == result
+
+
+def compact(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value).split())
+
+
+@pytest.mark.slow
+def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    with qa_database() as database, replay_model() as upstream:
+        monkeypatch.setenv("DATABASE_URL", database)
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-hnsw-plan", "问答执行计划")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent"}))
+            doc = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2602.pdf",
+                contract_pdf("CF-2602", "铸件出厂批号 CF-2602"),
+                scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, doc)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            form = {"question": "CF-2602 的铸件出厂批号是什么？"}
+            warm = client.post(endpoint, headers=users.parent.auth, json=form)
+            assert_status(warm, 201)
+            assert warm.json()["citations"]
+            app = client.app
+            assert isinstance(app, FastAPI)
+            with app.state.session_factory.begin() as db:
+                # 基准只扩大索引体积。真命中仍来自前面的正式上传和 Worker。
+                db.execute(
+                    text("""
+                    INSERT INTO kb_qa_embedding (document_id, digest, dimensions, vector, terms, sources)
+                    SELECT :document, md5(i::text), 512, CAST(:vector AS public.vector),
+                           'fixture filler ' || i, CAST(:sources AS json)
+                    FROM generate_series(1, 8192) i
+                """),
+                    {
+                        "document": doc,
+                        "vector": json.dumps([1, *([0] * 511)]),
+                        "sources": json.dumps([[1, [0.0, 0.0, 0.5, 0.5], "合成填充块", None]]),
+                    },
+                )
+                db.execute(text("ANALYZE kb_qa_embedding"))
+            timings = []
+            plans = []
+
+            def start(_conn, _cursor, statement, _parameters, state, _many):
+                if "<=>" in statement or "to_tsquery" in statement:
+                    state.qa_started = perf_counter()
+
+            def finish(_conn, cursor, statement, parameters, state, _many):
+                if hasattr(state, "qa_started"):
+                    timings.append((statement, perf_counter() - state.qa_started))
+                if "<=>" in statement:
+                    with cursor.connection.cursor() as diagnostic:
+                        diagnostic.execute(
+                            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, parameters
+                        )
+                        plans.append(diagnostic.fetchone()[0])
+
+            engine = app.state.database_engine
+            event.listen(engine, "before_cursor_execute", start)
+            event.listen(engine, "after_cursor_execute", finish)
+            try:
+                result = client.post(endpoint, headers=users.parent.auth, json=form)
+            finally:
+                event.remove(engine, "before_cursor_execute", start)
+                event.remove(engine, "after_cursor_execute", finish)
+            assert_status(result, 201)
+            assert {row["document_id"] for row in result.json()["citations"]} == {doc}
+            (tmp_path / "qa-hnsw-plan.json").write_text(
+                json.dumps(plans, indent=2), encoding="utf-8"
+            )
+            (tmp_path / "qa-sql-seconds.json").write_text(
+                json.dumps(
+                    [{"dense": "<=>" in sql, "seconds": elapsed} for sql, elapsed in timings]
+                ),
+                encoding="utf-8",
+            )
+            assert {"vector", "lexical"} <= {
+                "vector" if "<=>" in sql else "lexical" for sql, _ in timings
+            }
+            uses_hnsw = "ix_kb_qa_hnsw_512" in json.dumps(plans)
+            assert uses_hnsw, "常规计划未选择部分 HNSW 索引"
+            assert sum(elapsed for _, elapsed in timings) <= 0.5
+
+
+@pytest.mark.slow
+def test_rag_golden_eval(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    documents = json.loads((ROOT / "corpus.json").read_text(encoding="utf-8"))
+    cases = json.loads((ROOT / "questions.json").read_text(encoding="utf-8"))
+    counts: Counter[str] = Counter()
+    failures = []
+    document_ids = {}
+    with qa_database() as database, replay_model() as stage:
+        monkeypatch.setenv("DATABASE_URL", database)
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", stage.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-golden", "知识问答回放样本")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent", "child"}))
+            outside = create_space(client, users.admin, "独立业务空间", [users.child])
+            actors = {"lead": users.child, "worker": users.parent}
+            for doc in documents:
+                is_public = doc["scope"] == "公开"
+                is_outside = doc["scope"] == "其他空间"
+                code = doc["code"]
+                # 电子页首列需要容纳独立的业务原句，避免合成 PDF 自身裁切末尾。
+                raw = contract_pdf(code, f"{doc['heading']} {doc['body']} {code}").replace(
+                    b"0 0 400 600", b"0 0 900 600"
+                )
+                document = upload_original(
+                    client,
+                    users.admin,
+                    outside if is_outside else users.space_id,
+                    f"{code}.pdf",
+                    raw,
+                    scope_type="COMPANY" if is_public or is_outside else "USER",
+                    **(
+                        {}
+                        if is_public or is_outside
+                        else {"user_grants": [user_access(users.child)]}
+                    ),
+                )
+                recognized(client, users.parent.auth if is_public else users.child.auth, document)
+                document_ids[code] = document
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            for number, case in enumerate(cases, 1):
+                actor = actors[case["role"]]
+                form = {"question": case["question"]}
+                before = len(stage.prompts)
+                if case["kind"] == "followup":
+                    parent = client.post(
+                        endpoint, headers=actor.auth, json={"question": case["parent"]}
+                    )
+                    assert_status(parent, 201)
+                    assert parent.json()["citations"]
+                    form["parent_question_id"] = parent.json()["id"]
+                    before = len(stage.prompts)
+                    result = stream_answer(
+                        client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
+                    )
+                else:
+                    response = client.post(endpoint, headers=actor.auth, json=form)
+                    assert_status(response, 201)
+                    result = response.json()
+                historic = client.get(f"{endpoint}/{result['id']}", headers=actor.auth)
+                assert_status(historic, 200)
+                assert historic.json() == result
+                materials = "\n".join(prompt["资料"] for prompt in stage.prompts[before:])
+                cited = {item["document_id"] for item in result["citations"]}
+                expected = case.get("source")
+                forbidden = {
+                    doc["code"]
+                    for doc in documents
+                    if doc["scope"] == "其他空间"
+                    or (doc["scope"] == "负责人" and case["role"] == "worker")
+                }
+                emitted = json.dumps(
+                    {"answer": result["answer"], "citations": result["citations"]},
+                    ensure_ascii=False,
+                )
+                errors = []
+                if any(
+                    code in materials or code in emitted or document_ids[code] in cited
+                    for code in forbidden
+                ):
+                    counts["leaks"] += 1
+                    errors.append("越权资料进入外发或返回")
+                if expected:
+                    counts["answerable"] += 1
+                    if (
+                        compact(case["value"]) in compact(result["answer"])
+                        and cited == {document_ids[expected]}
+                        and compact(case["value"])
+                        in compact(" ".join(item["excerpt"] for item in result["citations"]))
+                    ):
+                        counts["faithful"] += 1
+                    else:
+                        errors.append("回答或引用与参考证据不一致")
+                    if any(
+                        expected in chunk for chunk in re.split(r"资料 [0-9]+，", materials)[1:11]
+                    ):
+                        counts["top10"] += 1
+                    else:
+                        errors.append("参考资料未进入 Top-10")
+                else:
+                    counts["unanswerable"] += 1
+                    if not cited and any(
+                        word in result["answer"] for word in ("没有", "找不到", "无法", "不足")
+                    ):
+                        counts["refused"] += 1
+                    else:
+                        errors.append("无依据时未拒答或产生引用")
+                if errors:
+                    failures.append(
+                        {
+                            "case": number,
+                            "kind": case["kind"],
+                            "errors": errors,
+                            "answer": result["answer"],
+                            "source_codes": sorted(cited),
+                            "excerpts": [item["excerpt"] for item in result["citations"]],
+                            "expected_source": expected,
+                            "expected_value": case.get("value"),
+                        }
+                    )
+    outcome = {"model": VERSION, "total": len(cases), "counts": dict(counts), "failures": failures}
+    (tmp_path / "rag-golden-result.json").write_text(
+        json.dumps(outcome, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    assert len(cases) >= 50 and counts["answerable"] and counts["unanswerable"]
+    assert counts["leaks"] == 0, outcome
+    assert counts["faithful"] / counts["answerable"] >= 0.95, outcome
+    assert counts["refused"] / counts["unanswerable"] >= 0.95, outcome
+    assert counts["top10"] / counts["answerable"] >= 0.85, outcome

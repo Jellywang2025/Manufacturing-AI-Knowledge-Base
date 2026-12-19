@@ -8,8 +8,10 @@ from datetime import UTC, datetime
 from ipaddress import ip_address
 from secrets import token_urlsafe
 from time import monotonic, sleep
+from typing import cast
 
 import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from starlette.types import Receive, Scope, Send
@@ -28,7 +30,6 @@ from tests.test_system_contract import (
     JsonObject,
     admin_token,
     assert_no_plaintext,
-    assert_status,
     create_department,
     create_role,
     create_workspace,
@@ -42,6 +43,15 @@ case = enterprise.case
 local_model = enterprise.local_model
 
 LOGIN = f"{API}/auth/login"
+from test_system_contract import assert_status as assert_httpx_status
+
+type PublicResponse = httpx.Response | httpx2.Response
+
+
+def assert_status(response: PublicResponse, *expected: int) -> None:
+    assert_httpx_status(cast(httpx.Response, response), *expected)
+
+
 LOGOUT = f"{API}/auth/logout"
 ME = f"{API}/auth/me"
 # 拟定 POST /users/{id}/disable、/enable、/reset-password；沿用系统令牌撤销的动作路由风格。
@@ -54,7 +64,7 @@ ALLOWED_ORIGIN = "https://workbench.example.invalid"
 ABSENT_ORIGIN = "https://other.example.invalid"
 
 
-def sign_in(client: TestClient, username: str, password: str, peer: str = PEER_A) -> httpx.Response:
+def sign_in(client: TestClient, username: str, password: str, peer: str = PEER_A) -> PublicResponse:
     return client.post(
         LOGIN, json={"username": username, "password": password}, headers={"X-Test-Peer": peer}
     )
@@ -96,18 +106,20 @@ def after_revocation(
     workspace: int,
     *,
     accepted: bool,
+    revoked: set[str] | None = None,
 ) -> tuple[dict[str, int], float]:
     started = monotonic()
     while True:
         outcomes = access(client, protocol, web, mcp, workspace)
         elapsed = monotonic() - started
-        if set(outcomes.values()) <= DENIED or elapsed >= 1 or not accepted:
+        targeted = (outcomes[key] for key in (revoked or set(outcomes)))
+        if set(targeted) <= DENIED or elapsed >= 1 or not accepted:
             return outcomes, elapsed
         sleep(0.025)
 
 
 @pytest.mark.parametrize("action", ["disable", "logout"])
-def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
+def test_ac01_web_logout_and_account_disable_revoke_the_expected_credentials(
     case: enterprise.Case, action: str
 ) -> None:
     enterprise.ready_green(case)
@@ -147,7 +159,8 @@ def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
         else:
             changed = client.post(LOGOUT, headers=second_session)
         old_access, elapsed = after_revocation(
-            client, protocol, web, mcp, case.workspace, accepted=changed.status_code in SUCCESS
+            client, protocol, web, mcp, case.workspace, accepted=changed.status_code in SUCCESS,
+            revoked={"web-2"} if action == "logout" else None,
         )
         assert_status(client.get(ME, headers=colleague.auth), 200)
         assert mcp_status(protocol, colleague_token, case.workspace) == 200
@@ -177,14 +190,16 @@ def test_ac01_revokes_all_employee_web_and_enterprise_credentials(
             }
         )
         expected = {"mutation": SUCCESS, "fresh-login": {200}, "fresh-web": {200}}
-        expected.update({name: DENIED for name in old_access})
-        expected.update({f"still-revoked:{name}": DENIED for name in old_access})
+        for name in old_access:
+            status = DENIED if action == "disable" or name == "web-2" else {200}
+            expected[name] = status
+            expected[f"still-revoked:{name}"] = status
         if action == "disable":
             expected.update({"disabled-login": DENIED, "enable": SUCCESS})
 
         failures = {key: status for key, status in observed.items() if status not in expected[key]}
         assert not failures, f"{action} 的状态与权限契约不符（HTTP 状态）{failures}"
-        assert elapsed <= 1, f"{action} 完成后 {elapsed:.3f} 秒才确认全部旧凭据已拒绝"
+        assert elapsed <= 1, f"{action} 完成后 {elapsed:.3f} 秒才确认目标凭据已拒绝"
 
 
 @pytest.fixture
@@ -311,7 +326,7 @@ def test_ac01_admin_reset_invalidates_previous_password_and_session(
     assert_status(new_login, 200)
 
 
-def expect_security_headers(response: httpx.Response) -> None:
+def expect_security_headers(response: PublicResponse) -> None:
     problems = []
     if not response.headers.get("content-security-policy", "").strip():
         problems.append("Content-Security-Policy")
@@ -376,7 +391,7 @@ def wait_for_lockout(
     wrong_password: str,
     *,
     peer_range: int = 0,
-) -> httpx.Response:
+) -> PublicResponse:
     # 合成错误输入的有界验收预算。以首次出现 429 为信号，不固定命中次数。
     for index in range(32):
         username = f"red27_unknown_{index}" if dimension == "ip" else account_name

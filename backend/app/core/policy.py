@@ -8,7 +8,7 @@ from sqlalchemy import Select, String, and_, cast, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
-from app.core.security import TOKEN_PREFIX, SessionTokens, hash_mcp_token
+from app.core.security import TOKEN_PREFIX, SessionTokens, WebSession, hash_mcp_token
 from app.infra.db import Database
 from app.modules.system.models import (
     AuditLog,
@@ -20,6 +20,7 @@ from app.modules.system.models import (
     RolePermission,
     User,
     UserRole,
+    WebSessionRevocation,
     Workspace,
     as_utc,
     utc_now,
@@ -43,6 +44,7 @@ class PermissionContext:
     credential_type: Literal["web", "mcp", "fde_mcp"]
     role_names: tuple[str, ...] = ()
     web_auth_version: int | None = field(default=None, repr=False, compare=False)
+    web_session_id: str | None = field(default=None, repr=False, compare=False)
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions
@@ -163,16 +165,19 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
 
 
-def _web_user(db: Session, request: Request, token: str) -> tuple[User, int]:
+def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSession]:
     session_tokens: SessionTokens = request.app.state.session_tokens
     try:
-        user_id, version = session_tokens.verify(token)
+        session = session_tokens.session(token)
     except ValueError:
         raise _unauthorized() from None
-    user = db.get(User, user_id, populate_existing=True)
-    if user is None or user.auth_version != version or not active_user(db, user):
+    user = db.get(User, session.user_id, populate_existing=True)
+    if (
+        user is None or user.auth_version != session.version or not active_user(db, user)
+        or db.get(WebSessionRevocation, session.identifier) is not None
+    ):
         raise _unauthorized()
-    return user, version
+    return user, session
 
 
 def get_web_user(
@@ -192,6 +197,7 @@ def _build_context(
     token: McpToken | None,
     *,
     web_auth_version: int | None = None,
+    web_session_id: str | None = None,
 ) -> PermissionContext:
     admin = bool(user and user.is_fde_admin and token is None)
     user_id = user.id if user else None
@@ -275,6 +281,7 @@ def _build_context(
         "mcp" if token else "web",
         role_names=tuple(role.name for role in roles),
         web_auth_version=web_auth_version,
+        web_session_id=web_session_id,
     )
 
 
@@ -322,16 +329,21 @@ def get_permission_context(
         db.commit()
         return context
 
-    user, version = _web_user(db, request, credential)
+    user, session = _web_user(db, request, credential)
     if user.must_change_password:
         raise HTTPException(403, "请先修改初始密码")
     if user.is_fde_admin:
         if target is not None and db.get(Workspace, target) is None:
             raise HTTPException(404, "工作空间不存在")
-        return _build_context(db, target, user, None, web_auth_version=version)
+        return _build_context(
+            db, target, user, None, web_auth_version=session.version, web_session_id=session.identifier
+        )
     if user.workspace_id is None or (target is not None and target != user.workspace_id):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(db, user.workspace_id, user, None, web_auth_version=version)
+    return _build_context(
+        db, user.workspace_id, user, None,
+        web_auth_version=session.version, web_session_id=session.identifier,
+    )
 
 
 def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
@@ -367,6 +379,10 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
         or user.auth_version != context.web_auth_version
     ):
         raise _unauthorized()
+    if context.credential_type == "web" and user is not None and context.web_session_id is not None:
+        db = Session.object_session(user)
+        if db is not None and db.get(WebSessionRevocation, context.web_session_id) is not None:
+            raise _unauthorized()
 
 
 def require_fresh_web_authority(

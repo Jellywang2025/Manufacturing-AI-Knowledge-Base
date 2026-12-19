@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from threading import Event
 from time import monotonic
 from uuid import uuid4
@@ -19,7 +20,9 @@ from app.infra.db import migrate
 from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, ticks
 from app.main import create_app
 from app.modules.ingestion import schedule
-from app.modules.knowledge import recognition_dates, recognition_queue
+from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
+from app.modules.system.models import Workspace
+from app.modules.system.service import effective_model
 
 logger = logging.getLogger("makb.worker")
 LIMITS = {
@@ -151,6 +154,7 @@ def run(app: FastAPI, queue: Queue) -> None:
             schedule.queue_due(queue)
             queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
             recognition_dates.reap_expired(queue)
+            queue_qa_backfill(app, queue)
             last_maintenance = monotonic()
 
     try:
@@ -170,6 +174,27 @@ def run(app: FastAPI, queue: Queue) -> None:
             db.execute(delete(Presence).where(Presence.id == identifier))
 
 
+def queue_qa_backfill(app: FastAPI, queue: Queue) -> None:
+    gateway = app.state.model_gateway
+    cipher = app.state.credential_cipher
+    with queue.factory() as db:
+        workspaces = db.scalars(select(Workspace.id).order_by(Workspace.id)).all()
+    for workspace in workspaces:
+        with queue.factory.begin() as db:
+            config, _ = effective_model(db, workspace, cipher, gateway)
+            qa_index.expire_ineligible_indexes(db, workspace)
+            if gateway.embedding_available(config) or gateway.mock_mode:
+                qa_index.queue_missing(db, workspace, gateway.embedding_revision(config), limit=4)
+
+
+def embeddings_lifetime(app: FastAPI):
+    if not app.state.settings.worker_embedding_enabled:
+        return nullcontext()
+    from app.infra.embed_service import serve_embeddings
+
+    return serve_embeddings(app.state.settings)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=int)
@@ -180,7 +205,8 @@ def main() -> None:
     queue = Queue(app.state.session_factory)
     try:
         if options.task is None:
-            run(app, queue)
+            with embeddings_lifetime(app):
+                run(app, queue)
         elif options.token:
             run_child(app, queue, options.task, options.token)
         else:

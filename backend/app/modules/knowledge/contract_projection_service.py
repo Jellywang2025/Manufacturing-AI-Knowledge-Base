@@ -350,6 +350,17 @@ def contract_records(
     ]
 
 
+def contract_numbers(warehouse: Warehouse, version: MappingVersion) -> list[str]:
+    draft = Draft.model_validate(version.public_draft)
+    numbers = set()
+    for binding, _ in contract_projections(draft):
+        column = binding.fields["contract_no"]
+        for (value,) in warehouse.rows(binding.source, (column,)):
+            if value is not None and (number := str(value).strip()) and len(number) <= 120:
+                numbers.add(number)
+    return sorted(numbers)
+
+
 def identified_contracts(
     db: Session,
     warehouse: Warehouse,

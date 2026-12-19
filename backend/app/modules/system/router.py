@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AwareDatetime, JsonValue
 from sqlalchemy import Select, select
 
-from app.core.audit_actions import AuditActionRegistry, audit_request
+from app.core.audit_actions import AuditActionRegistry
 from app.core.crypto import CredentialCipher
 from app.core.policy import (
     Context,
@@ -128,9 +128,9 @@ class LoginAttempt:
 
 async def admit_login(form: LoginInput, request: Request) -> AsyncIterator[LoginAttempt]:
     guard: LoginGuard = request.app.state.login_guard
-    trace = audit_request.get()
+    peer = request.client.host if request.client else ""
     keys = (
-        ("ip", trace.ip if trace and trace.ip else "unknown"),
+        ("ip", guard.client_ip(peer, request.headers.getlist("X-Forwarded-For"))),
         ("account", form.username),
     )
     retry = guard.begin(keys)
@@ -184,14 +184,26 @@ def login(
 
 
 @auth.post("/logout", status_code=204)
-def logout(request: Request, db: Database, user: WebUser) -> None:
+def logout(
+    request: Request,
+    db: Database,
+    user: WebUser,
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)],
+) -> None:
     workspace = workspace_target(request)
     if workspace is not None and (
         (not user.is_fde_admin and user.workspace_id != workspace)
         or (user.is_fde_admin and db.get(Workspace, workspace) is None)
     ):
         raise HTTPException(403, "无权访问所选工作空间")
-    service.logout(db, user, workspace)
+    tokens: SessionTokens = request.app.state.session_tokens
+    try:
+        session = tokens.session(credentials.credentials)
+    except ValueError:
+        raise HTTPException(
+            401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"}
+        ) from None
+    service.logout(db, user, workspace, session)
 
 
 @auth.post("/change-password", status_code=204)

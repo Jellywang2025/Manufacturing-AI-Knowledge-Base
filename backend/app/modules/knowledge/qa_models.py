@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -15,6 +15,18 @@ class Embedding(Base):
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
     dimensions: Mapped[int]
     vector: Mapped[str] = mapped_column(Vector().with_variant(Text(), "sqlite"))
+    terms: Mapped[str | None] = mapped_column(Text)
+    sources: Mapped[list[list] | None] = mapped_column(JSON)
+
+
+class IndexedDocument(Base):
+    __tablename__ = "kb_qa_indexed_document"
+
+    document_id: Mapped[int] = mapped_column(ForeignKey("kb_document.id"), primary_key=True)
+    recognition_id: Mapped[int]
+    document_version: Mapped[str] = mapped_column(String(120))
+    fact_revision: Mapped[int] = mapped_column(BigInteger)
+    model_revision: Mapped[str] = mapped_column(String(64))
 
 
 class Question(Base):
@@ -26,6 +38,9 @@ class Question(Base):
     asked_by: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     question: Mapped[str] = mapped_column(Text)
     answer: Mapped[str] = mapped_column(Text)
+    parent_question_id: Mapped[int | None] = mapped_column(
+        ForeignKey("kb_qa_question.id", name="fk_kb_qa_question_parent")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -40,6 +55,16 @@ class Citation(Base):
     page_no: Mapped[int]
     bbox: Mapped[list[float]] = mapped_column(JSON)
     excerpt: Mapped[str] = mapped_column(Text)
+
+
+class QuestionBasis(Base):
+    __tablename__ = "kb_qa_question_basis"
+
+    question_id: Mapped[int] = mapped_column(ForeignKey("kb_qa_question.id"), primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("kb_document.id"), primary_key=True)
+    recognition_id: Mapped[int]
+    document_version: Mapped[str] = mapped_column(String(120))
+    fact_revision: Mapped[int] = mapped_column(BigInteger)
 
 
 class ContractLink(Base):

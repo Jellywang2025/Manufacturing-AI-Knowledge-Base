@@ -61,7 +61,7 @@ class SecureApplication(FastAPI):
             allow_origins=settings.cors_allowed_origins,
             allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "X-Workspace-Id"],
-            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
+            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition", "X-Total-Count"],
         )
         return SecurityHeaders(cors, settings)
 
@@ -76,10 +76,10 @@ def create_app(
     settings = settings or Settings()  # pyright: ignore[reportCallIssue]
     cipher = CredentialCipher(settings.app_secret_encryption_key.get_secret_value())
     tokens = SessionTokens(settings)
-    gateway = ModelGateway(settings)
     storage = create_storage_provider(settings)
     engine = make_engine(settings)
     factory = make_session_factory(engine)
+    gateway = ModelGateway(settings, factory)
     permission_catalog = (
         dict(module_permissions or {})
         | INGESTION_PERMISSIONS

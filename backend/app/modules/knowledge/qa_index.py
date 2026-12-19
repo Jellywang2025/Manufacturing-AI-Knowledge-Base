@@ -1,0 +1,404 @@
+"""问答索引的新鲜度、异步补索引与授权混合查询。"""
+
+import re
+import unicodedata
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from json import dumps, loads
+from math import fsum
+from typing import NamedTuple
+
+from sqlalchemy import (
+    ARRAY,
+    Integer,
+    Select,
+    any_,
+    cast,
+    delete,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    tuple_,
+)
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext
+from app.infra.embed_client import EMBEDDING_DIMENSIONS
+from app.infra.pgvector import Vector, extension_schema, quoted_schema, vector_schema
+from app.infra.worker_queue import Task, enqueue, ticks, utc_now
+from app.modules.knowledge.models import Document, Space
+from app.modules.knowledge.permissions import formal_document_condition
+from app.modules.knowledge.qa_material import (
+    Material,
+    Source,
+    eligible_documents,
+    index_has_readers,
+    store_vectors,
+)
+from app.modules.knowledge.qa_models import Embedding, IndexedDocument
+from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
+
+MIN_SIMILARITY = 0.55
+RESULT_LIMIT = 10
+POOL_LIMIT = 32
+WORD = re.compile(r"[a-z0-9]+(?:[-./][a-z0-9]+)*|[\u3400-\u9fff]+")
+CHINESE = re.compile(r"[\u3400-\u9fff]")
+GENERAL_TERMS = frozenset(
+    [
+        "请问",
+        "请按",
+        "请核",
+        "请确",
+        "请查",
+        "说明",
+        "一下",
+        "多少",
+        "是什",
+        "什么",
+        "何处",
+        "如何",
+        "哪些",
+        "这个",
+        "这份",
+        "这些",
+        "相关",
+        "信息",
+        "可以",
+        "能否",
+        "告诉",
+        "刚才",
+        "提到",
+        "再次",
+        "确认",
+        "复核",
+    ]
+)
+
+
+class Stamp(NamedTuple):
+    recognition_id: int
+    document_version: str
+    fact_revision: int
+
+
+@dataclass(frozen=True)
+class Match:
+    item: Material
+    stamp: Stamp
+
+
+def search_terms(value: str) -> set[str]:
+    terms: set[str] = set()
+    for word in WORD.findall(unicodedata.normalize("NFKC", value).casefold()):
+        if CHINESE.match(word):
+            terms.update(word[index : index + 2] for index in range(len(word) - 1))
+        else:
+            clean = re.sub(r"[^a-z0-9]", "", word)
+            if len(clean) > 1:
+                terms.add(clean[:120])
+    return terms - GENERAL_TERMS
+
+
+def current_sources(workspace_id: int) -> Select:
+    # 识别代次覆盖重扫。任一复核事实修订都会递增 revision，包含撤回和更正。
+    revision = (
+        select(func.coalesce(func.sum(ReviewFact.revision), 0))
+        .where(ReviewFact.document_id == Document.id)
+        .correlate(Document)
+        .scalar_subquery()
+    )
+    return (
+        select(
+            Document.id.label("document_id"),
+            func.coalesce(RecognitionJob.worker_task_id, 0).label("recognition_id"),
+            Document.version.label("document_version"),
+            revision.label("fact_revision"),
+        )
+        .join(RecognitionJob, RecognitionJob.document_id == Document.id)
+        .join(Space, Space.id == Document.space_id)
+        .where(
+            Space.workspace_id == workspace_id,
+            RecognitionJob.status == "READY",
+            formal_document_condition(),
+        )
+    )
+
+
+def source_stamps(
+    db: Session,
+    workspace: int,
+    documents: set[int],
+    context: PermissionContext | None = None,
+    space: int | None = None,
+) -> dict[int, Stamp]:
+    if not documents:
+        return {}
+    query = current_sources(workspace).where(Document.id.in_(documents))
+    if context is not None:
+        assert space is not None
+        query = query.where(Document.id.in_(eligible_documents(context, space)))
+    return {
+        doc: Stamp(recognition_id, version, revision)
+        for doc, recognition_id, version, revision in db.execute(query)
+    }
+
+
+def queued_or_current(sources, model_revision: str):
+    return (
+        (IndexedDocument.document_id == sources.c.document_id)
+        & (IndexedDocument.recognition_id == sources.c.recognition_id)
+        & (IndexedDocument.document_version == sources.c.document_version)
+        & (IndexedDocument.fact_revision == sources.c.fact_revision)
+        & (IndexedDocument.model_revision == model_revision)
+    )
+
+
+def queue_missing(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    *,
+    allowed: Select | None = None,
+    limit: int = 12,
+) -> bool:
+    current = current_sources(workspace)
+    if allowed is not None:
+        current = current.where(Document.id.in_(allowed))
+    else:
+        current = current.where(index_has_readers())
+    source = current.subquery()
+    # 重试耗尽后给维护人员保留诊断窗口。新的识别代次可立即入队。
+    pending = (
+        select(Task.id)
+        .where(
+            Task.workspace_id == workspace,
+            Task.kind == "index_recognition",
+            Task.payload["document_id"].as_integer() == source.c.document_id,
+            func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
+            == source.c.recognition_id,
+            or_(
+                Task.state.in_(("QUEUED", "RUNNING")),
+                (
+                    Task.state.in_(("FAILED", "DEAD_LETTER"))
+                    & (Task.available_at > ticks(utc_now()) - 300_000)
+                ),
+            ),
+        )
+        .exists()
+    )
+    missing = (
+        select(source.c.document_id, source.c.recognition_id, pending.label("pending"))
+        .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
+        .where(IndexedDocument.document_id.is_(None))
+        .order_by(pending, source.c.document_id)
+        .limit(limit)
+    )
+    candidates = db.execute(missing).all()
+    for document_id, recognition_id, exists in candidates:
+        if exists:
+            continue
+        # 锁文档只覆盖去重和入队。另一个请求或识别任务可能刚发过同一工作。
+        lock = select(Document.id).where(Document.id == document_id)
+        if db.scalar(lock.with_for_update(skip_locked=True)) is None:
+            continue
+        if not db.scalar(
+            select(pending).select_from(source).where(source.c.document_id == document_id)
+        ):
+            enqueue(
+                db,
+                workspace,
+                "index_recognition",
+                {
+                    "document_id": document_id,
+                    "recognition_id": recognition_id,
+                },
+            )
+    return bool(candidates)
+
+
+def expire_ineligible_indexes(db: Session, workspace: int) -> None:
+    obsolete = (
+        select(Document.id)
+        .join(Space, Space.id == Document.space_id)
+        .join(IndexedDocument, IndexedDocument.document_id == Document.id)
+        .where(Space.workspace_id == workspace, ~formal_document_condition())
+        .order_by(Document.id)
+        .limit(24)
+        .with_for_update(of=Document, skip_locked=True)
+    )
+    keys = db.scalars(obsolete).all()
+    if keys:
+        db.execute(delete(Embedding).where(Embedding.document_id.in_(keys)))
+        db.execute(delete(IndexedDocument).where(IndexedDocument.document_id.in_(keys)))
+
+
+def replace_index(
+    db: Session,
+    document_id: int,
+    stamp: Stamp,
+    model_revision: str,
+    entries: Iterable[tuple[Material, list[float]]],
+) -> None:
+    db.execute(delete(Embedding).where(Embedding.document_id == document_id))
+    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
+    store_vectors(
+        db,
+        ((key, item, vector) for key, (item, vector) in items.items()),
+        index_terms=lambda item: " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
+    )
+    db.merge(
+        IndexedDocument(
+            document_id=document_id,
+            recognition_id=stamp.recognition_id,
+            document_version=stamp.document_version,
+            fact_revision=stamp.fact_revision,
+            model_revision=model_revision,
+        )
+    )
+
+
+def permitted_sources(context: PermissionContext, space: int, model_revision: str) -> Select:
+    source = (
+        current_sources(context.selected_workspace())
+        .where(Document.id.in_(eligible_documents(context, space)))
+        .subquery()
+    )
+    return select(source).join(IndexedDocument, queued_or_current(source, model_revision))
+
+
+def postgres_candidates(
+    db: Session,
+    base: Select,
+    allowed_ids,
+    terms: set[str],
+    query: Sequence[float] | None,
+) -> dict[tuple[int, str], float]:
+    scores: dict[tuple[int, str], float] = {}
+    columns = (Embedding.document_id, Embedding.digest)
+    if query is not None:
+        connection = db.connection()
+        schema = vector_schema(connection)
+        expression = Embedding.vector
+        dim = len(query)
+        # 授权及新鲜度在同一语句内先解析为 ID。向量表保持为直接排序输入，
+        # 让 PostgreSQL 可以在部分 HNSW 扫描内按 ID 硬过滤后才计入 LIMIT。
+        eligible = select(*columns).where(
+            Embedding.document_id == any_(cast(allowed_ids, ARRAY(Integer))),
+            Embedding.terms.is_not(None),
+        )
+        if dim == EMBEDDING_DIMENSIONS:
+            expression = cast(expression, Vector(schema, EMBEDDING_DIMENSIONS))
+            base_dense = eligible.where(Embedding.dimensions == literal_column("512"))
+            connection.exec_driver_sql("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+        else:
+            base_dense = base.where(Embedding.dimensions == dim)
+        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(schema))
+        distance = expression.op(f"OPERATOR({quoted_schema(schema)}.<=>)", return_type=None)(vector)
+        nearest = (
+            base_dense.with_only_columns(*columns, distance).order_by(distance).limit(POOL_LIMIT)
+        )
+        for document, key, value in db.execute(nearest):
+            similarity = 1 - float(value)
+            if similarity >= MIN_SIMILARITY:
+                scores[document, key] = similarity
+
+    if terms:
+        namespace = extension_schema(db.connection(), "pg_trgm")
+        schema = quoted_schema(namespace)
+        lexemes = func.to_tsvector(literal_column("'simple'"), Embedding.terms)
+        expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
+        phrase = " ".join(sorted(terms))
+        similarity = getattr(func, namespace).similarity(Embedding.terms, phrase)
+        lexical = (
+            base.with_only_columns(*columns, Embedding.terms, similarity)
+            .where(
+                or_(
+                    lexemes.bool_op("@@")(expression),
+                    Embedding.terms.bool_op(f"OPERATOR({schema}.%)")(phrase),
+                )
+            )
+            .order_by(
+                func.ts_rank_cd(lexemes, expression).desc(),
+                similarity.desc(),
+                Embedding.document_id,
+                Embedding.digest,
+            )
+            .limit(POOL_LIMIT)
+        )
+        for doc, key, doc_terms, fuzzy in db.execute(lexical):
+            weight = max(lexical_weight(terms, doc_terms), fuzzy if fuzzy >= 0.4 else 0.0)
+            if weight:
+                scores[doc, key] = scores.get((doc, key), 0.0) + weight
+    return scores
+
+
+def lexical_weight(query: set[str], lexemes: str) -> float:
+    common = query.intersection(lexemes.split())
+    numbers = {term for term in common if any(char.isdigit() for char in term)}
+    if numbers:
+        return 1.2
+    if len(common) >= min(2, len(query)) and common:
+        return 0.5 + len(common) / len(query)
+    return 0.0
+
+
+def rank(
+    db: Session,
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    question: str,
+    query: Sequence[float] | None,
+) -> list[Match]:
+    source = permitted_sources(context, space, model_revision).subquery()
+    base = (
+        select(
+            Embedding,
+            Document.filename,
+            source.c.recognition_id,
+            source.c.document_version,
+            source.c.fact_revision,
+        )
+        .select_from(Embedding)
+        .join(source, source.c.document_id == Embedding.document_id)
+        .join(Document, Document.id == Embedding.document_id)
+        .where(Embedding.terms.is_not(None))
+    )
+    terms = search_terms(question)
+    if db.get_bind().dialect.name == "postgresql":
+        allowed_ids = select(func.array_agg(source.c.document_id)).scalar_subquery()
+        scores = postgres_candidates(db, base, allowed_ids, terms, query)
+        if not scores:
+            return []
+        rows = db.execute(base.where(tuple_(Embedding.document_id, Embedding.digest).in_(scores)))
+    else:
+        sqlite_rows = db.execute(base).all()
+        scores = {}
+        for row, *_ in sqlite_rows:
+            score = lexical_weight(terms, row.terms)
+            if query is not None and row.dimensions == len(query):
+                similarity = fsum(
+                    left * right for left, right in zip(query, loads(row.vector), strict=True)
+                )
+                if similarity >= MIN_SIMILARITY:
+                    score += similarity
+            if score:
+                scores[row.document_id, row.digest] = score
+        rows = sqlite_rows
+    matches = []
+    for row, filename, recognition_id, document_version, fact_revision in rows:
+        key = row.document_id, row.digest
+        if key in scores:
+            sources = tuple(
+                Source(page, tuple(box), text, evidence)
+                for page, box, text, evidence in row.sources
+            )
+            match = Match(
+                Material(row.document_id, filename, sources),
+                Stamp(recognition_id, document_version, fact_revision),
+            )
+            matches.append((scores[key], key, match))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    return [match for _, _, match in matches[:RESULT_LIMIT]]

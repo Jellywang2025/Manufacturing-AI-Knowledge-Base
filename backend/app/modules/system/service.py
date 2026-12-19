@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher, mask_secret
 from app.core.policy import active_department, active_user, descendants
-from app.core.security import hash_password, issue_mcp_token, verify_password
+from app.core.security import WebSession, hash_password, issue_mcp_token, verify_password
 from app.infra.model_gateway import (
     ModelConfig,
     ModelGateway,
@@ -30,6 +30,7 @@ from app.modules.system.models import (
     SystemConfig,
     User,
     UserRole,
+    WebSessionRevocation,
     Workspace,
     as_utc,
     utc_now,
@@ -166,17 +167,18 @@ def lock_session_owner(db: Session, user: User) -> User:
     return current
 
 
-def logout(db: Session, user: User, workspace_id: int | None) -> None:
-    current = lock_session_owner(db, user)
-    current.auth_version += 1
-    audit(
-        db,
-        current.id,
-        workspace_id if current.is_fde_admin else current.workspace_id,
-        "auth.logout",
-        before={"auth_version": current.auth_version - 1},
-        after={"auth_version": current.auth_version},
-    )
+def logout(db: Session, user: User, workspace_id: int | None, session: WebSession) -> None:
+    lock_organization(db, user.workspace_id)
+    current = db.get(User, user.id, with_for_update=True, populate_existing=True)
+    if current is None or current.auth_version != session.version or not active_user(db, current):
+        raise HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
+    db.execute(delete(WebSessionRevocation).where(WebSessionRevocation.expires_at <= utc_now()))
+    if db.get(WebSessionRevocation, session.identifier) is None:
+        db.add(WebSessionRevocation(identifier=session.identifier, expires_at=session.expires_at))
+        audit(
+            db, current.id, workspace_id if current.is_fde_admin else current.workspace_id,
+            "auth.logout",
+        )
     db.commit()
 
 

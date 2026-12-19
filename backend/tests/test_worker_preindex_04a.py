@@ -1,36 +1,30 @@
 """使用本机向量响应验证 Worker 任务的三段现势授权。"""
 
 import os
-from contextlib import contextmanager
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
-import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select, text
+from test_04b_qa_security_contract import assert_status
 
-from app.infra.model_gateway import ModelGateway
 from app.infra.worker_queue import Queue, enqueue
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 from app.worker import execute
+from evals.rag.replay import replay_model
 from tests.test_knowledge_library_contract import Member, create_space
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
-from tests.test_system_04a_model_settings import (
-    account,
-    loopback_headers,  # noqa: F401
-    loopback_model,  # noqa: F401
-)
+from tests.test_system_04a_model_settings import account
 from tests.test_system_contract import (
     API,
     MODEL_SETTINGS,
     USERS,
     OpenClient,
     admin_token,
-    assert_status,
     create_department,
     create_role,
     create_workspace,
@@ -41,24 +35,20 @@ from tests.test_system_contract import (
 pytestmark = [pytest.mark.slow, pytest.mark.usefixtures("warehouse_database")]
 
 
-@pytest.mark.parametrize("revocation", ["none", "headers", "response"])
-def test_index_task_keeps_each_wire_check_outside_database_transaction(
+@pytest.mark.parametrize("revocation", ["none", "before-claim", "response"])
+def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
     open_client: OpenClient,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
-    loopback_model: tuple[str, list[tuple[str, str, str]]],  # noqa: F811
-    loopback_headers: tuple[Event, list[str]],  # noqa: F811
     revocation: str,
 ) -> None:
     if not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"):
         pytest.skip("需要独占 PostgreSQL 检验真实事务和行锁")
-    base, requests = loopback_model
-    arrived, _ = loopback_headers
     monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     monkeypatch.setenv("DEFAULT_LLM_BASE_URL", "")
     monkeypatch.setenv("DEFAULT_EMBEDDING_MODEL", "deployment-vector")
-    with open_client() as client:
+    with replay_model() as upstream, open_client() as client:
         app = client.app
         assert isinstance(app, FastAPI)
         factory = app.state.session_factory
@@ -70,7 +60,7 @@ def test_index_task_keeps_each_wire_check_outside_database_transaction(
         reader = account(client, auth, "current_reader", department, [role])
         space = create_space(client, auth, "资料", [Member(reader.id, reader.username, reader.auth)])
         assert_status(client.put(MODEL_SETTINGS, headers=auth, params={"kind": "embedding"}, json={
-            "base_url": f"{base}/worker-index/v1", "model_name": "workspace-vector",
+            "base_url": upstream.origin, "model_name": "workspace-vector",
         }), 200, 204)
         creator = client.get(f"{API}/auth/me", headers=auth).json()["user_id"]
         page = RecognitionPage(page_no=1, source="ELECTRONIC", lines=[
@@ -92,24 +82,16 @@ def test_index_task_keeps_each_wire_check_outside_database_transaction(
             ))
             enqueue(db, workspace, "index_recognition", {"document_id": doc_id, "recognition_id": -1})
 
-        calls = []
-        original_embeddings = ModelGateway.embeddings
-        stream = httpx.Client.stream
-        revoked = False
-
-        def revoke() -> None:
-            nonlocal revoked
-            assert arrived.wait(4)
+        if revocation == "before-claim":
             assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
-            revoked = True
-
-        def embeddings(gateway, config, texts, *, authorize=None, authorize_body=None):
-            assert authorize is not None and authorize_body is None
-
-            @contextmanager
-            def guard():
-                calls.append("check")
-                with authorize():
+        claim = queue.claim()
+        assert claim is not None and claim.kind == "index_recognition"
+        if revocation == "response":
+            upstream.pause_embedding = True
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(execute, app, queue, claim)
+                try:
+                    assert upstream.embedding_received.wait(5)
                     with factory() as observer:
                         assert not observer.scalar(text("""
                             SELECT EXISTS (
@@ -118,36 +100,15 @@ def test_index_task_keeps_each_wire_check_outside_database_transaction(
                                   AND backend_type = 'client backend' AND xact_start IS NOT NULL
                             )
                         """))
-                    yield
-
-            return original_embeddings(gateway, config, texts, authorize=guard)
-
-        @contextmanager
-        def intercept(transport, method, url, **kwargs):
-            original_trace = kwargs["extensions"]["trace"]
-
-            def trace(event, details):
-                original_trace(event, details)
-                if revocation == "headers" and event == "http11.send_request_headers.complete":
-                    revoke()
-
-            kwargs["extensions"] = {**kwargs["extensions"], "trace": trace}
-            with stream(transport, method, url, **kwargs) as response:
-                if revocation == "response":
-                    revoke()
-                yield response
-
-        monkeypatch.setattr(ModelGateway, "embeddings", embeddings)
-        monkeypatch.setattr(httpx.Client, "stream", intercept)
-        claim = queue.claim()
-        assert claim is not None and claim.kind == "index_recognition"
-        execute(app, queue, claim)
-        assert calls == ["check"] * 3
-        assert revoked == (revocation != "none")
-        assert len(requests) == int(revocation != "headers")
-        if requests:
-            assert requests[0][0].endswith("/worker-index/v1/embeddings")
-            assert requests[0][1] == "workspace-vector"
+                    assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
+                finally:
+                    upstream.resume_embedding.set()
+                pending.result(timeout=6)
+        else:
+            execute(app, queue, claim)
+        assert len(upstream.embeddings) == int(revocation != "before-claim")
+        if upstream.embeddings:
+            assert upstream.embeddings[0] == ("workspace-vector", ["合成资料内容"])
         with factory() as db:
             assert db.scalar(select(func.count(Embedding.digest)).where(
                 Embedding.document_id == doc_id,

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from knowledge_qa_support import (
     ModelTraffic,
     ask,
+    assert_status,
     recognized,
     upload_original,
 )
@@ -42,7 +43,6 @@ from test_system_contract import (
     API,
     JsonObject,
     ObjectId,
-    assert_status,
     create_department,
     create_role,
     create_workspace,
@@ -239,6 +239,18 @@ def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_han
     candidates = contract_records(client, clerk.auth, "HT-77")
     assert len({item["id"] for item in candidates}) == 2
     assert {item["source_batch_id"] for item in candidates} == {duplicate_batch}
+    page = client.get(CONTRACTS, headers=clerk.auth, params={
+        "customer_name": CUSTOMER, "source_batch_id": duplicate_batch, "limit": 1, "offset": 1,
+    })
+    assert_status(page, 200)
+    assert page.headers["X-Total-Count"] == "2"
+    assert [row["id"] for row in page.json()] == [candidates[1]["id"]]
+    signed = client.get(CONTRACTS, headers=clerk.auth, params={
+        "signed_from": "2026-05-03", "signed_to": "2026-05-03", "contract_no": "HT-77",
+    })
+    assert_status(signed, 200)
+    assert signed.headers["X-Total-Count"] == "1"
+    assert signed.json()[0]["signed_date"] == "2026-05-03"
 
     pending = docs["号码模糊"]
     path = contract_link_path(pending)
