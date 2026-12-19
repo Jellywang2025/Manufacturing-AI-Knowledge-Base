@@ -3,7 +3,21 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
+      - 'spec/**'
+      - '**/*.md'
+      - '.agents/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
   push:
+    paths-ignore:
+      - 'docs/**'
+      - 'spec/**'
+      - '**/*.md'
+      - '.agents/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
 
 permissions:
   contents: read

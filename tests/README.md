@@ -8,11 +8,12 @@ Spec 写定验收条件和关键用例。Antigravity 父会话通过 [Orca 编�
 - **诚实回执与四分类**：所有子会话汇报必须如实区分 `pass` / `fail` / `skip` / `not-run`，失败按 [Orca 编排规范](../docs/agents/orchestration.md) 归类为本次改动引起、基础设施临时抖动、仓库既有问题或外部阻塞。
 - CI 对待合入的 PR 提交先跑静态检查，再跑全量测试。首片确定技术栈后接入实际命令，Python 项目采用 `pyright` → `pytest` 的顺序。具体门禁和复验规则见[协作约定](../spec/governance/working-agreement.md)。
 
-## 后端 CI 分层
+## 后端 CI 分层与零妥协提速规则
 
-- 每次 push 和 PR 都运行快检。CI 先按 `not slow` 收集完整节点，按模块分给三个并行运行器。每片从启动 `uv run pytest -m "not slow" -n auto` 起执行 180 秒硬停。原 `backend` 检查汇总三个分片，核对各片实际完成的节点与计划一致，并用最早启动到最后正常退出的跨度检查整体不超过 180 秒，计入分片错峰。收集阶段有跳过即停止分片，任一分片缺报、跳过、失败或超时也会使汇总失败。
-- 提交就绪的 PR 还运行慢检，覆盖真实 PostgreSQL、隔离 SQLite 的 PDF/OCR 与协议旅程及系统并发场景。Spec-04a 归档时快检为 726 项，三组慢检分别为 272、47、16 项，冻结的授权契约另在 PostgreSQL 上复验。
-- 本机从 `backend` 运行原快检命令 `uv run pytest -m "not slow" -n auto`，由一个 pytest 控制进程收集完整快检。
+- **安全与质量零妥协**：测试严禁弱化生产级 Argon2 密码参数或跳过安全断言；新增重型 Golden Eval、10 万行压测、WeasyPrint PDF、四容器联调与端到端沙箱旅程统一标注 `@pytest.mark.slow`，保持快检纯粹。
+- **180 秒快检红线锚定线上分片 CI**：每次代码 push 和 PR 运行快检。CI 按 `not slow` 收集完整节点并分片并行执行（当前 3 分片，可随测试增长平滑扩至 4 分片）；每片从启动 `uv run pytest -m "not slow" -n auto` 起执行 180 秒硬停，`backend` 汇总检查核对节点齐备且整体跨度不超过 180 秒。
+- **纯文档/治理 PR 快过**：仅修改 `docs/**`、`spec/**`、`**/*.md` 等文档与编排说明的提交/PR 跳过重型 `CI` 流水线，仅运行必需的 `governance` 门禁检查。
+- **本机开发与慢检分工**：本机开发期从 `backend` 优先跑受影响模块切片（10–30 秒级快反馈），不强求 Windows 单进程把全量快检硬压 180 秒；提交就绪的非草稿 PR 与版本级唯一 `ultra` 终审跑通完整慢检（真实 PostgreSQL、隔离 SQLite 的 PDF/OCR 与协议旅程、系统并发、四容器热备与 Golden Eval）。Spec-04a 归档时快检为 726 项，三组慢检分别为 272、47、16 项，冻结的授权契约另在 PostgreSQL 上复验。
 
 ## 临时产物与复现
 
