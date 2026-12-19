@@ -323,6 +323,9 @@ def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
     latest = case.client.get(document.url, headers=case.chair.auth)
     assert_status(latest, 200)
     assert latest.json() == original.json()
+    changed_link = case.client.get(link, headers=case.chair.auth)
+    assert_status(changed_link, 200)
+    assert changed_link.json()["record_id"] == other["id"]
     with state.session_factory() as db:
         assert db.scalar(select(func.count(AnalysisRun.id))) == 0
 

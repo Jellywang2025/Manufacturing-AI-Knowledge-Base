@@ -1,6 +1,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 from functools import partial
@@ -863,6 +864,119 @@ def attribution_options(
     return options
 
 
+@dataclass(frozen=True)
+class GuidanceRequest:
+    config: ModelConfig
+    basis: tuple[playbook_evidence.ModelContractBasis, ...]
+    options: dict[int, Attribution]
+    payload: str
+
+
+def guidance_documents(result: AnalysisResult) -> dict[int, DocumentEvidence]:
+    return {
+        index: item for index, item in enumerate(result.evidence)
+        if isinstance(item, DocumentEvidence)
+    }
+
+
+def prepare_guidance(
+    result: AnalysisResult,
+    db: Session,
+    context: PermissionContext,
+    gateway: ModelGateway,
+    cipher: CredentialCipher,
+) -> GuidanceRequest | None:
+    if not result.rows:
+        return None
+    config = effective_model(db, context.selected_workspace(), cipher, gateway)[0]
+    if not gateway.available(config):
+        return None
+    payload = result.model_dump(
+        mode="json",
+        include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
+    )
+    # 正式核准值用于归因，原文框文字在依据区供授权人核对。
+    basis = playbook_evidence.guidance_material(db, context, guidance_documents(result))
+    payload["合同依据"] = [item.model_fields() for item in basis]
+    options = attribution_options(
+        result, sent_document_indices={item.evidence_index for item in basis}
+    )
+    rows = payload["rows"]
+    payload["rows"] = (
+        [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
+    )
+    payload["归因候选"] = [option.model_dump() for option in options.values()]
+    relevant = {index for option in options.values() for index in option.evidence_indices}
+    payload["单据依据"] = [
+        {
+            "依据序号": index,
+            "依据类别": item.label if isinstance(item, RawEvidence) else "核准结算补录",
+        }
+        for index in sorted(relevant)
+        if not isinstance((item := result.evidence[index]), DocumentEvidence)
+    ]
+    payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
+    return GuidanceRequest(config, basis, options, dumps(payload, ensure_ascii=False))
+
+
+def require_guidance_basis(
+    db: Session, context: PermissionContext, result: AnalysisResult, guidance: GuidanceRequest,
+) -> None:
+    if playbook_evidence.guidance_material(db, context, guidance_documents(result)) != guidance.basis:
+        raise HTTPException(409, "归因依据已变化，请重新分析")
+
+
+def request_model_advice(
+    scene: Scene,
+    guidance: GuidanceRequest,
+    gateway: ModelGateway,
+    authorize_headers: AuthorizeBody,
+    authorize_body: AuthorizeBody,
+) -> str:
+    try:
+        return gateway.answer(
+            guidance.config,
+            GUIDES[scene]
+            + " 从归因候选中选出最值得跟进的一项，依据序号限选该候选列出的依据，最多三个。"
+            + ' 只返回 JSON {"row_index": 行序号, "evidence_indices": [依据序号],'
+            + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
+            + " 没有归因候选时，从跟进动作中原样返回一句。",
+            guidance.payload,
+            authorize=authorize_headers,
+            authorize_body=authorize_body,
+        )
+    except _ModelBodyRejected as rejected:
+        raise rejected.error from None
+    except ModelUnavailable:
+        return ""
+
+
+def apply_model_advice(
+    result: AnalysisResult, guidance: GuidanceRequest | None, advice: str,
+) -> None:
+    if guidance is not None:
+        result._guidance_config = guidance.config
+        try:
+            if advice in RECOMMENDATIONS[result.scene]:
+                result.narrative = advice
+                return
+            choice = GuidanceChoice.model_validate_json(advice)
+            option = guidance.options.get(choice.row_index)
+            if (
+                option is not None
+                and set(choice.evidence_indices) <= set(option.evidence_indices)
+                and 0 <= choice.action_index < len(RECOMMENDATIONS[result.scene])
+            ):
+                selected = list(dict.fromkeys(choice.evidence_indices)) or option.evidence_indices[:3]
+                result.attribution = option.model_copy(update={"evidence_indices": selected})
+                result.narrative = RECOMMENDATIONS[result.scene][choice.action_index]
+                return
+        except ValidationError:
+            pass
+    if result.rows:
+        result.limitations.append("本次采用场景指导书的标准跟进动作。")
+
+
 def apply_guidance(
     result: AnalysisResult,
     db: Session,
@@ -873,44 +987,15 @@ def apply_guidance(
     authorize_model_headers: Callable[[ModelConfig], AbstractContextManager[None]] | None,
     verify_result: Callable[[], None],
 ) -> None:
-    if not result.rows:
-        return
-    workspace = context.selected_workspace()
-    config = effective_model(db, workspace, cipher, gateway)[0]
-    if gateway.available(config):
-        payload = result.model_dump(
-            mode="json",
-            include={"metrics", "rows", "checks", "warnings", "limitations", "evidence_notice"},
-        )
-        # 正式核准值用于归因，原文框文字在依据区供授权人核对。
-        documents = {
-            i: item for i, item in enumerate(result.evidence) if isinstance(item, DocumentEvidence)
-        }
-        basis = playbook_evidence.guidance_material(db, context, documents)
-        payload["合同依据"] = [item.model_fields() for item in basis]
-        options = attribution_options(
-            result, sent_document_indices={item.evidence_index for item in basis}
-        )
-        rows = payload["rows"]
-        payload["rows"] = (
-            [{"row_index": index, **rows[index]} for index in options] if options else rows[:80]
-        )
-        payload["归因候选"] = [option.model_dump() for option in options.values()]
-        relevant = {index for option in options.values() for index in option.evidence_indices}
-        payload["单据依据"] = [
-            {
-                "依据序号": index,
-                "依据类别": item.label if isinstance(item, RawEvidence) else "核准结算补录",
-            }
-            for index in sorted(relevant)
-            if not isinstance((item := result.evidence[index]), DocumentEvidence)
-        ]
-        payload["跟进动作"] = list(RECOMMENDATIONS[result.scene])
+    guidance = prepare_guidance(result, db, context, gateway, cipher)
+    advice = ""
+    if guidance is not None:
+        workspace = context.selected_workspace()
+        config = guidance.config
 
         def verify_web_payload() -> None:
             verify_result()
-            if playbook_evidence.guidance_material(db, context, documents) != basis:
-                raise HTTPException(409, "归因依据已变化，请重新分析")
+            require_guidance_basis(db, context, result, guidance)
 
         header_guard = (
             partial(authorize_model_headers, config)
@@ -924,26 +1009,11 @@ def apply_guidance(
         body_guard = (
             _model_header_guard(db, workspace, cipher, gateway, config, verify=verify_web_payload)
             if authorize_model_body is None
-            else _model_body_guard(authorize_model_body, result, basis, config)
+            else _model_body_guard(authorize_model_body, result, guidance.basis, config)
         )
         # 计算是只读的。无论入口如何，都在连接模型前结束计算事务。
         db.rollback()
-        try:
-            advice = gateway.answer(
-                config,
-                GUIDES[result.scene]
-                + " 从归因候选中选出最值得跟进的一项，依据序号限选该候选列出的依据，最多三个。"
-                + ' 只返回 JSON {"row_index": 行序号, "evidence_indices": [依据序号],'
-                + ' "action_index": 跟进动作从零开始的序号}。无需计算或改写事实。'
-                + " 没有归因候选时，从跟进动作中原样返回一句。",
-                dumps(payload, ensure_ascii=False),
-                authorize=header_guard,
-                authorize_body=body_guard,
-            )
-        except _ModelBodyRejected as rejected:
-            raise rejected.error from None
-        except ModelUnavailable:
-            advice = ""
+        advice = request_model_advice(result.scene, guidance, gateway, header_guard, body_guard)
         if authorize_model_body is None:
             # 短事务的行锁保留到本地保存和提交，模型请求已经结束。
             verify_web_payload()
@@ -952,25 +1022,7 @@ def apply_guidance(
             lock_mapping(db, workspace)
             require_guidance_config(db, workspace, cipher, gateway, config)
             db.rollback()
-        result._guidance_config = config
-        try:
-            if advice in RECOMMENDATIONS[result.scene]:
-                result.narrative = advice
-                return
-            choice = GuidanceChoice.model_validate_json(advice)
-            option = options.get(choice.row_index)
-            if (
-                option is not None
-                and set(choice.evidence_indices) <= set(option.evidence_indices)
-                and 0 <= choice.action_index < len(RECOMMENDATIONS[result.scene])
-            ):
-                selected = list(dict.fromkeys(choice.evidence_indices)) or option.evidence_indices[:3]
-                result.attribution = option.model_copy(update={"evidence_indices": selected})
-                result.narrative = RECOMMENDATIONS[result.scene][choice.action_index]
-                return
-        except ValidationError:
-            pass
-    result.limitations.append("本次采用场景指导书的标准跟进动作。")
+    apply_model_advice(result, guidance, advice)
 
 
 def calculate_otc_facts(
