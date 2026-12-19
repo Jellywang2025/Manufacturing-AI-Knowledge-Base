@@ -18,6 +18,8 @@ from threading import Event
 from time import monotonic, perf_counter
 from typing import Any
 from urllib.parse import urlsplit
+from zlib import MAX_WBITS, decompressobj
+from zlib import error as CompressionError
 
 import anyio
 import httpx
@@ -158,14 +160,18 @@ class BoundedAsyncModelStream(httpx.AsyncByteStream):
         stream: httpx.AsyncByteStream,
         limit: int,
         network_time: Callable[[float], None] | None = None,
+        encoding: str = "identity",
     ):
         self.stream = stream
         self.limit = limit
         self.network_time = network_time
+        self.encoding = encoding
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        total = 0
+        raw_total = decoded_total = 0
         iterator = aiter(self.stream)
+        decoder = decompressobj(MAX_WBITS + 16) if self.encoding == "gzip" else None
+        header = b""
         while True:
             started = perf_counter()
             try:
@@ -175,10 +181,31 @@ class BoundedAsyncModelStream(httpx.AsyncByteStream):
             finally:
                 if self.network_time is not None:
                     self.network_time(perf_counter() - started)
-            total += len(chunk)
-            if total > self.limit:
+            raw_total += len(chunk)
+            if raw_total > self.limit:
                 raise ModelResponseLimit
-            yield chunk
+            if self.encoding == "deflate" and decoder is None:
+                header += chunk
+                if len(header) < 2:
+                    continue
+                # 同时支持标准 zlib 封装，以及部分兼容端点返回的原始 DEFLATE。
+                wrapped = header[0] & 15 == 8 and (header[0] * 256 + header[1]) % 31 == 0
+                decoder = decompressobj(MAX_WBITS if wrapped else -MAX_WBITS)
+                chunk = header
+            if decoder is not None:
+                try:
+                    chunk = decoder.decompress(chunk, self.limit - decoded_total + 1)
+                except CompressionError:
+                    raise ModelResponseLimit from None
+                if decoder.unconsumed_tail or decoder.unused_data:
+                    raise ModelResponseLimit
+            decoded_total += len(chunk)
+            if decoded_total > self.limit:
+                raise ModelResponseLimit
+            if chunk:
+                yield chunk
+        if self.encoding in {"gzip", "deflate"} and (decoder is None or not decoder.eof):
+            raise ModelResponseLimit
 
     async def aclose(self) -> None:
         await self.stream.aclose()
@@ -253,10 +280,9 @@ class StreamingModelRequestClient(httpx.AsyncClient):
 
 
 def declared_body_exceeds(response: httpx.Response, limit: int) -> bool:
-    encoding = response.headers.get("content-encoding", "identity").strip().lower()
     length = response.headers.get("content-length")
-    return encoding not in {"", "identity"} or (
-        length is not None and (not length.isdecimal() or len(length) > 12 or int(length) > limit)
+    return length is not None and (
+        not length.isdecimal() or len(length) > 12 or int(length) > limit
     )
 
 
@@ -484,12 +510,20 @@ class ModelGateway:
                 request.stream = body
 
         async def bound(response: httpx.Response) -> None:
-            if declared_body_exceeds(response, response_limit) or not isinstance(
-                response.stream, httpx.AsyncByteStream
+            encoding = response.headers.get("content-encoding", "identity").strip().lower()
+            if (
+                declared_body_exceeds(response, response_limit)
+                or encoding not in {"", "identity", "gzip", "deflate"}
+                or not isinstance(response.stream, httpx.AsyncByteStream)
             ):
                 await response.aclose()
                 raise ModelResponseLimit
-            response.stream = BoundedAsyncModelStream(response.stream, response_limit, network_time)
+            response.stream = BoundedAsyncModelStream(
+                response.stream, response_limit, network_time, encoding
+            )
+            if encoding in {"gzip", "deflate"}:
+                response.headers.pop("Content-Encoding", None)
+                response.headers.pop("Content-Length", None)
 
         try:
             with bodies:
@@ -510,7 +544,7 @@ class ModelGateway:
                         else None,
                         follow_redirects=False,
                         trust_env=False,
-                        headers={"Accept-Encoding": "identity"},
+                        headers={"Accept-Encoding": "gzip, deflate"},
                         event_hooks={"request": [check], "response": [bound]},
                     ),
                 ) as client:
@@ -521,6 +555,29 @@ class ModelGateway:
             if isinstance(error.__cause__, ModelResponseLimit):
                 raise error.__cause__ from None
             raise
+
+    async def _record_failed_attempt(
+        self,
+        kind: str,
+        prompt_version: str,
+        config: ModelConfig,
+        error: APIStatusError | APIConnectionError,
+        started: float,
+    ) -> None:
+        secret = config.api_key.get_secret_value()
+        row = ModelInvocation(
+            kind=f"{kind}_attempt",
+            prompt_version=prompt_version,
+            model_name="" if contains_model_key(config.model_name, secret) else config.model_name,
+            latency_ms=round((monotonic() - started) * 1000),
+            usage=None,
+            error_code=(
+                f"MODEL_HTTP_{error.status_code}"
+                if isinstance(error, APIStatusError)
+                else "MODEL_CONNECTION"
+            ),
+        )
+        await anyio.to_thread.run_sync(self._record_invocation, row, abandon_on_cancel=True)
 
     @staticmethod
     def _async_retry() -> AsyncRetrying:
@@ -541,6 +598,7 @@ class ModelGateway:
         timeout: float,
         authorize_body: AuthorizeBody | None = None,
         network_time: Callable[[float], None] | None = None,
+        prompt_version: str = "embedding-v1",
     ) -> Any:
         # 一个取消域覆盖连接、响应体、结构化回退和重试。
         with anyio.fail_after(timeout):
@@ -554,7 +612,14 @@ class ModelGateway:
                 )
 
                 async def send(payload: dict[str, Any]) -> Any:
-                    return await create(**payload)
+                    started = monotonic()
+                    try:
+                        return await create(**payload)
+                    except (APIStatusError, APIConnectionError) as error:
+                        await self._record_failed_attempt(
+                            operation, prompt_version, config, error, started
+                        )
+                        raise
 
                 for index, payload in enumerate(payloads):
                     try:
@@ -708,6 +773,8 @@ class ModelGateway:
                     100_000,
                     20,
                     authorize_body,
+                    None,
+                    prompt_version,
                 )
             )
             self._record_usage(usage, response)
@@ -740,11 +807,18 @@ class ModelGateway:
             async with self._async_client(config, authorize, 100_000) as client:
 
                 async def start(*, include_usage: bool) -> AsyncStream[ChatCompletionChunk]:
-                    if include_usage:
-                        return await client.chat.completions.create(
-                            **payload, stream=True, stream_options={"include_usage": True}
+                    started = monotonic()
+                    try:
+                        if include_usage:
+                            return await client.chat.completions.create(
+                                **payload, stream=True, stream_options={"include_usage": True}
+                            )
+                        return await client.chat.completions.create(**payload, stream=True)
+                    except (APIStatusError, APIConnectionError) as error:
+                        await self._record_failed_attempt(
+                            "chat_stream", QA_PROMPT_VERSION, config, error, started
                         )
-                    return await client.chat.completions.create(**payload, stream=True)
+                        raise
 
                 with anyio.fail_after(max(0, deadline - monotonic())):
                     try:

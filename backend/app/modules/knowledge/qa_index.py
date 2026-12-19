@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 from sqlalchemy import (
     ARRAY,
+    Float,
     Integer,
     Select,
     any_,
@@ -22,12 +23,13 @@ from sqlalchemy import (
     or_,
     select,
     tuple_,
+    union_all,
 )
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.infra.embed_client import EMBEDDING_DIMENSIONS
-from app.infra.pgvector import Vector, extension_schema, quoted_schema, vector_schema
+from app.infra.pgvector import Vector, quoted_schema, search_schemas
 from app.infra.worker_queue import Task, enqueue, ticks, utc_now
 from app.modules.knowledge.models import Document, Space
 from app.modules.knowledge.permissions import formal_document_condition
@@ -327,14 +329,21 @@ class RetrievalTimeout(Exception):
     pass
 
 
-def cap_statement(db: Session, deadline: float | None) -> None:
-    if deadline is None:
+def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) -> None:
+    if deadline is None and not hnsw:
         return
-    budget = int((deadline - perf_counter()) * 1000)
-    if budget <= 0:
-        raise RetrievalTimeout
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(select(func.set_config("statement_timeout", str(budget), True)))
+    postgres = db.get_bind().dialect.name == "postgresql"
+    connection = db.connection() if postgres else None
+    settings = []
+    if deadline is not None:
+        budget = int((deadline - perf_counter()) * 1000)
+        if budget <= 0:
+            raise RetrievalTimeout
+        settings.append(func.set_config("statement_timeout", str(budget), True))
+    if hnsw:
+        settings.append(func.set_config("hnsw.iterative_scan", "strict_order", True))
+    if connection is not None:
+        connection.execute(select(*settings))
 
 
 def postgres_candidates(
@@ -345,49 +354,50 @@ def postgres_candidates(
     query: Sequence[float] | None,
     deadline: float | None,
 ) -> dict[tuple[int, str], float]:
-    scores: dict[tuple[int, str], float] = {}
+    if query is None and not terms:
+        return {}
+    vector_namespace, trgm_namespace = search_schemas(db.connection())
     columns = (Embedding.document_id, Embedding.digest)
+    branches: list[Select] = []
+    use_hnsw = query is not None and len(query) == EMBEDDING_DIMENSIONS
     if query is not None:
-        connection = db.connection()
-        schema = vector_schema(connection)
-        expression = Embedding.vector
         dim = len(query)
-        # 授权及新鲜度在同一语句内先解析为 ID。向量表保持为直接排序输入，
-        # 让 PostgreSQL 可以在部分 HNSW 扫描内按 ID 硬过滤后才计入 LIMIT。
-        eligible = select(*columns).where(
-            Embedding.document_id == any_(cast(allowed_ids, ARRAY(Integer))),
-            Embedding.terms.is_not(None),
-        )
-        if dim == EMBEDDING_DIMENSIONS:
-            expression = cast(expression, Vector(schema, EMBEDDING_DIMENSIONS))
-            base_dense = eligible.where(Embedding.dimensions == literal_column("512"))
-            connection.exec_driver_sql("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+        if use_hnsw:
+            expression = cast(Embedding.vector, Vector(vector_namespace, EMBEDDING_DIMENSIONS))
+            # HNSW 排序直接读取部分表达式索引，按授权和代次先过滤，再计入 LIMIT。
+            dense = select(*columns).where(
+                Embedding.document_id == any_(cast(allowed_ids, ARRAY(Integer))),
+                Embedding.terms.is_not(None),
+                Embedding.dimensions == literal_column("512"),
+            )
         else:
-            base_dense = base.where(Embedding.dimensions == dim)
-        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(schema))
-        distance = expression.op(f"OPERATOR({quoted_schema(schema)}.<=>)", return_type=None)(vector)
-        nearest = (
-            base_dense.with_only_columns(*columns, distance).order_by(distance).limit(POOL_LIMIT)
+            expression = Embedding.vector
+            dense = base.where(Embedding.dimensions == dim)
+        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(vector_namespace))
+        distance = expression.op(
+            f"OPERATOR({quoted_schema(vector_namespace)}.<=>)", return_type=None
+        )(vector)
+        branches.append(
+            dense.with_only_columns(
+                *columns, literal(True), distance, literal(None, type_=Embedding.terms.type)
+            )
+            .order_by(distance)
+            .limit(POOL_LIMIT)
         )
-        cap_statement(db, deadline)
-        for document, key, value in db.execute(nearest):
-            similarity = 1 - float(value)
-            if similarity >= MIN_SIMILARITY:
-                scores[document, key] = similarity
 
     if terms:
-        namespace = extension_schema(db.connection(), "pg_trgm")
-        schema = quoted_schema(namespace)
         lexemes = func.to_tsvector(literal_column("'simple'"), Embedding.terms)
         expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
         phrase = " ".join(sorted(terms))
-        similarity = getattr(func, namespace).similarity(Embedding.terms, phrase)
-        lexical = (
-            base.with_only_columns(*columns, Embedding.terms, similarity)
+        similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
+        branches.append(
+            base.with_only_columns(
+                *columns, literal(False), cast(similarity, Float), Embedding.terms
+            )
             .where(
                 or_(
                     lexemes.bool_op("@@")(expression),
-                    Embedding.terms.bool_op(f"OPERATOR({schema}.%)")(phrase),
+                    Embedding.terms.bool_op(f"OPERATOR({quoted_schema(trgm_namespace)}.%)")(phrase),
                 )
             )
             .order_by(
@@ -398,11 +408,19 @@ def postgres_candidates(
             )
             .limit(POOL_LIMIT)
         )
-        cap_statement(db, deadline)
-        for doc, key, doc_terms, fuzzy in db.execute(lexical):
-            weight = max(lexical_weight(terms, doc_terms), fuzzy if fuzzy >= 0.4 else 0.0)
-            if weight:
-                scores[doc, key] = scores.get((doc, key), 0.0) + weight
+
+    statement = union_all(*branches) if len(branches) > 1 else branches[0]
+    cap_statement(db, deadline, hnsw=use_hnsw)
+    scores: dict[tuple[int, str], float] = {}
+    for document, key, dense, metric, doc_terms in db.execute(statement):
+        if dense:
+            weight = 1 - float(metric)
+            if weight < MIN_SIMILARITY:
+                continue
+        else:
+            weight = max(lexical_weight(terms, doc_terms), metric if metric >= 0.4 else 0.0)
+        if weight:
+            scores[document, key] = scores.get((document, key), 0.0) + weight
     return scores
 
 
@@ -427,8 +445,12 @@ def rank(
     documents: set[int] | None = None,
     deadline: float | None = None,
 ) -> list[Match]:
-    cap_statement(db, deadline)
-    source = permitted_sources(context, space, model_revision, documents).subquery()
+    source_query = permitted_sources(context, space, model_revision, documents)
+    source = (
+        source_query.cte("qa_current_sources")
+        if db.get_bind().dialect.name == "postgresql"
+        else source_query.subquery()
+    )
     base = (
         select(
             Embedding,

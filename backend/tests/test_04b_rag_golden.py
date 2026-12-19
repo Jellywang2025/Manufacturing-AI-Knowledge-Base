@@ -127,6 +127,7 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
 ) -> None:
     with replay_model() as upstream:
         upstream.rejected_formats.add("json_schema")
+        upstream.gzip_chat = True
         monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
         monkeypatch.setenv("LLM_MOCK_MODE", "false")
         with open_client() as client:
@@ -161,6 +162,9 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
                     "completion_tokens": 4,
                     "total_tokens": 16,
                 }
+                rejected = db.query(ModelInvocation).filter_by(kind="chat_attempt").one()
+                assert rejected.error_code == "MODEL_HTTP_400"
+                assert rejected.prompt_version == row.prompt_version
             upstream.oversized_chat = True
             response = client.post(
                 endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}

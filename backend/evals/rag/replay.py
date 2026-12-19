@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from gzip import compress
 from hashlib import blake2s
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
@@ -41,6 +42,7 @@ class Replay:
     formats: list[str] = field(default_factory=list)
     rejected_formats: set[str] = field(default_factory=set)
     oversized_chat: bool = False
+    gzip_chat: bool = False
     drip_chat: bool = False
     drip_stream: bool = False
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
@@ -62,15 +64,21 @@ def replay_model() -> Iterator[Replay]:
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-        def reply(self, payload: bytes, media: str) -> None:
+        def reply(self, payload: bytes, media: str, *, zipped: bool = False) -> None:
+            if zipped:
+                payload = compress(payload)
             self.send_response(200)
             self.send_header("Content-Type", media)
+            if zipped:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
-        def json_reply(self, value: dict) -> None:
-            self.reply(json.dumps(value, ensure_ascii=False).encode(), "application/json")
+        def json_reply(self, value: dict, *, zipped: bool = False) -> None:
+            self.reply(
+                json.dumps(value, ensure_ascii=False).encode(), "application/json", zipped=zipped
+            )
 
         def do_POST(self) -> None:
             form = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -108,7 +116,7 @@ def replay_model() -> Iterator[Replay]:
             )
             replay.prompts.append(prompt)
             if replay.oversized_chat:
-                self.reply(b" " * 110_000, "application/json")
+                self.reply(b" " * 110_000, "application/json", zipped=replay.gzip_chat)
                 return
             if replay.drip_chat:
                 self.send_response(200)
@@ -193,7 +201,8 @@ def replay_model() -> Iterator[Replay]:
                             "finish_reason": "stop",
                         }
                     ],
-                }
+                },
+                zipped=replay.gzip_chat,
             )
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:

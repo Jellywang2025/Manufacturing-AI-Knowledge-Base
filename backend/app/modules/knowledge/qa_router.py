@@ -469,8 +469,17 @@ class AskRequest:
             raise changed()
         return context
 
-    def await_indexes(self, revision: str, batch: qa_index.IndexBatch, deadline: float) -> None:
-        started = perf_counter()
+    def await_indexes(
+        self,
+        pending: Prepared,
+        revision: str,
+        batch: qa_index.IndexBatch,
+        expected: dict[int, qa_index.Stamp],
+        deadline: float,
+    ) -> None:
+        attempted_sleep = 0.0
+        probes = 0.0
+        poll_interval = 0.075
         outcome = "timeout"
         logger.info("qa_index_wait_started existing=%d enqueued=%d", batch.existing, batch.enqueued)
         try:
@@ -478,41 +487,54 @@ class AskRequest:
             if notify_inline is not None:
                 notify_inline()
             while perf_counter() < deadline:
-                with self.factory() as db:
-                    qa_index.cap_statement(db, deadline)
-                    missing = qa_index.missing_indexes(db, revision, batch.sources)
-                    if not missing:
-                        outcome = "ready"
-                        return
-                    active = {batch.tasks[doc] for doc in missing if doc in batch.tasks}
-                    if (
-                        active
-                        and db.scalar(
-                            select(Task.id)
-                            .where(Task.id.in_(active), Task.state.in_(("DEAD_LETTER", "FAILED")))
-                            .limit(1)
-                        )
-                        is not None
-                    ):
-                        outcome = "failed"
-                        break
-                # 轮询只看本批代次的索引元数据，无事务跨等待、向量调用或生成。
-                sleep(max(0, min(0.075, deadline - perf_counter())))
+                iteration_started = perf_counter()
+                try:
+                    with self.factory() as db:
+                        qa_index.cap_statement(db, min(deadline, self.local_deadline()))
+                        missing = qa_index.missing_indexes(db, revision, batch.sources)
+                        if not missing:
+                            outcome = "ready"
+                            return
+                        active = {batch.tasks[doc] for doc in missing if doc in batch.tasks}
+                        if (
+                            active
+                            and db.scalar(
+                                select(Task.id)
+                                .where(
+                                    Task.id.in_(active), Task.state.in_(("DEAD_LETTER", "FAILED"))
+                                )
+                                .limit(1)
+                            )
+                            is not None
+                        ):
+                            outcome = "failed"
+                            break
+                finally:
+                    probes += perf_counter() - iteration_started
+                # 仅从本地预算扣除无事务的建库休眠。探测 SQL 单列且仍计入本地预算。
+                sleep_started = perf_counter()
+                sleep(max(0, min(poll_interval, deadline - sleep_started)))
+                elapsed_sleep = perf_counter() - sleep_started
+                self.index_wait += elapsed_sleep
+                attempted_sleep += elapsed_sleep
+                poll_interval = min(0.35, poll_interval * 1.5)
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
         except qa_index.RetrievalTimeout:
             pass
         finally:
-            elapsed = perf_counter() - started
-            self.index_wait += elapsed
             logger.info(
-                "qa_index_wait elapsed_ms=%.3f existing=%d enqueued=%d status=%s",
-                elapsed * 1000,
+                "qa_index_wait elapsed_ms=%.3f probe_ms=%.3f existing=%d enqueued=%d status=%s",
+                attempted_sleep * 1000,
+                probes * 1000,
                 batch.existing,
                 batch.enqueued,
                 outcome,
             )
+        with self.factory() as db:
+            self.verify_snapshot(db, pending, expected)
+        self.check_local_budget()
         raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE)
 
     def retrieve(self, question: str, parent_id: int | None) -> Prepared:
@@ -552,12 +574,7 @@ class AskRequest:
         while batch.sources:
             self.check_local_budget()
             waited_sources.update(batch.sources)
-            try:
-                self.await_indexes(revision, batch, wait_deadline)
-            except HTTPException:
-                with self.factory() as db:
-                    self.verify_snapshot(db, pending, waited_sources)
-                raise
+            self.await_indexes(pending, revision, batch, waited_sources, wait_deadline)
             if not batch.more:
                 break
             with self.factory.begin() as db:
@@ -572,6 +589,7 @@ class AskRequest:
 
         query = None
         self.phase = "query_vector"
+        vector_authority_budget = self.local_deadline() - perf_counter()
 
         @contextmanager
         def authorize_vector() -> Iterator[None]:
@@ -579,7 +597,7 @@ class AskRequest:
                 deadline = (
                     self.local_deadline()
                     if self.gateway.uses_local_embeddings
-                    else perf_counter() + LOCAL_RETRIEVAL_SECONDS
+                    else perf_counter() + vector_authority_budget
                 )
                 qa_index.cap_statement(db, deadline)
                 self.verify_snapshot(db, pending, waited_sources)
@@ -631,7 +649,7 @@ class AskRequest:
                     break
             self.check_local_budget()
             waited_sources.update(batch.sources)
-            self.await_indexes(revision, batch, wait_deadline)
+            self.await_indexes(pending, revision, batch, waited_sources, wait_deadline)
         if topic is not None:
             matches = [match for match in matches if supports_followup(question, match)]
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}
