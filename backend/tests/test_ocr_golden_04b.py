@@ -102,7 +102,15 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     }
 
 
-@pytest.mark.parametrize("fee", ["人民币18000元支付运输保费", "运输保费为人民币18000元"])
+@pytest.mark.parametrize("fee", [
+    "人民币18000元支付运输保费",
+    "运输保费为人民币18000元",
+    "另付运输保费人民币18000元",
+    "运输保费三百元",
+    "履约保证金为人民币18000元",
+    "门禁卡押金为人民币18000元",
+    "另一份设备采购合同总金额为人民币780000元",
+])
 def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
@@ -113,7 +121,9 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
     assert evaluate(pages)["pass"]
 
 
-@pytest.mark.parametrize("label_only", ["合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD"])
+@pytest.mark.parametrize(
+    "label_only", ["合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD", "合同编号：N-A"],
+)
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
@@ -126,8 +136,22 @@ def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     assert not number_without_value["pass"]
 
 
+def test_ac02_golden_counts_a_located_letters_only_code() -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    matching = next(item for item in pages[0].lines if "HX-A407" in item.text)
+    matching.text = "合同编号：ABC"
+    result = evaluate(pages)
+    assert result["critical_denominator"] == result["critical_located_candidates"] == 6
+    assert result["pass"]
+
+
 @pytest.mark.parametrize("critical", [
     "合同价税总计人民币780000元（含运费）",
+    "合同价款为三百美元",
+    "应付伍佰英镑",
+    "合同签订于二〇二七年元月十八日",
+    "本批货物应于二〇二七年一月底交付",
     "运输保费三百元于二千零二十七年一月十八日交货时结算",
     "前一份合同运费为500元并于二〇三一年七月二日完成本批交货",
 ])
@@ -145,13 +169,17 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     assert page.lines[0].text == original
 
 
+@pytest.mark.parametrize("unexpected", [
+    "上一份合同总金额780000元而新合同为820000元",
+    "合同价款为三百美元",
+    "应付伍佰英镑",
+])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, unexpected: str,
 ) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
     # 仅向评分入口注入一条误取材，验证原冻结分母之外的漏项会报错。
-    unexpected = "上一份合同总金额780000元而新合同为820000元"
     monkeypatch.setattr(
         "evals.ocr.replay.recognized_material",
         lambda *_args: [SimpleNamespace(text=unexpected)],

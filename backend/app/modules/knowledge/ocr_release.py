@@ -20,25 +20,35 @@ DESCRIPTION_LABELS = {
     "质量要求": "quality_requirements",
 }
 DESCRIPTION_FIELDS = frozenset(DESCRIPTION_LABELS.values())
-CONTRACT_NUMBER = re.compile(r"(?:本)?合同\s*(?:编号|号码|号)\s*[:：]?")
-CALENDAR_NUMBER = r"[〇○零一二三四五六七八九两十百千廿卅壹贰叁肆伍陆柒捌玖拾佰仟\d]"
+CONTRACT_NUMBER = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号码|号|代号)\s*[:：]?")
+CHINESE_NUMBER = r"[〇○零一二三四五六七八九两十百千万亿廿卅壹贰叁肆伍陆柒捌玖拾佰仟]"
+MONTH = rf"(?:{CHINESE_NUMBER}{{1,3}}|元|正)\s*月"
+MONEY_LABEL = (
+    r"(?:合同|合约|协议)\s*(?:的\s*)?(?:总?价(?:款|格)?|款项|汇总|(?:不)?含税价)|"
+    r"(?:金|数)额|总额|总价|含税价|单价|价税(?:总|合)计|共计|合计|小计|"
+    r"预付(?:款|比例)?|首付(?:款|占比)?|应付(?:款|额)?"
+)
 CRITICAL_TEXT = re.compile(
-    r"[\d￥¥%]|合同\s*(?:编号|号码|号)|(?:金|数)额|总价|总额|单价|价税(?:总|合)计|共计|小计|预付款|人民币|"
+    rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|人民币|"
     r"(?:签订|签署|付款|验收|交付|交货|供货)(?:日期|时间|期限)|"
-    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+\s*[元圆角分]|"
-    r"[一二三四五六七八九十百千万两]+\s*[元圆]|"
-    rf"{CALENDAR_NUMBER}+\s*月\s*{CALENDAR_NUMBER}+\s*[日号]"
+    rf"{CHINESE_NUMBER}{{1,40}}\s*(?:[元圆]|美元|美金|欧元|英镑|港币|日圆|法郎)|"
+    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]{1,40}\s*[角分]|"
+    rf"{CHINESE_NUMBER}{{1,12}}\s*年\s*{MONTH}|"
+    rf"{MONTH}\s*(?:{CHINESE_NUMBER}{{1,4}}\s*[日号]|底|末|初|旬)"
 )
 STANDALONE_CODE = re.compile(r"[^\W_][\w./\-]{0,119}")
 CODE_WITH_SEPARATOR = re.compile(r"[A-Za-z]{1,16}(?:[./-][A-Za-z0-9]+)+")
 CLAUSE_SEPARATOR = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
-AMOUNT = r"(?:人民币\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)"
+AMOUNT = (
+    r"(?:人民币\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)|"
+    rf"{CHINESE_NUMBER}{{1,40}}\s*[元圆](?:整|正)?)"
+)
 FEE_LABEL = (
     r"(?:(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金|"
     r"(?:运输|物流)?(?:保险费|保费)|运输费|运费|装卸费|手续费|仓储费)"
 )
 INDEPENDENT_FEE = re.compile(
-    rf"(?:{FEE_LABEL}\s*(?:金额)?\s*(?:为|另付|支付|计|:|=)\s*{AMOUNT}|"
+    rf"(?:(?:另付|支付|缴纳)?\s*{FEE_LABEL}\s*(?:金额)?\s*(?:为|另付|支付|计|:|=)?\s*{AMOUNT}|"
     rf"{AMOUNT}\s*(?:另?支付|用于|缴纳)\s*{FEE_LABEL})"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(

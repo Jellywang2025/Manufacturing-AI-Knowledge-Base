@@ -21,14 +21,30 @@ from app.modules.knowledge.review_types import RecognitionPage
 HERE = Path(__file__).resolve().parent
 CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
-ORACLE_VALUE = re.compile(r"\d|[壹贰叁肆伍陆柒捌玖拾佰仟万〇零一二三四五六七八九十百千]+[年月日元]")
-ORACLE_CODE = re.compile(r"(?=[A-Za-z0-9./-]*[0-9-])[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
+ORACLE_NUMERAL = r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿〇零一二三四五六七八九两十百千廿卅]"
+ORACLE_VALUE = re.compile(
+    rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日元圆]|美元|美金|欧元|英镑|港币|日圆|法郎)|"
+    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)"
+)
+ORACLE_CODE = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
+ORACLE_CODE_PLACEHOLDERS = {"NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE"}
 ORACLE_CLAUSES = re.compile(r"[\n；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
-ORACLE_AMOUNT = r"(?:人民币\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)"
-ORACLE_FEE_YUAN = r"(?:运输|物流)?(?:保费|保险费)|运费|运输费|装卸费|手续费|仓储费"
-ORACLE_INDEPENDENT_FEE = re.compile(
-    rf"(?:{ORACLE_AMOUNT}\s*(?:另?支付|用于|缴纳)\s*(?:{ORACLE_FEE_YUAN})|"
-    rf"(?:{ORACLE_FEE_YUAN})\s*(?:金额)?\s*(?:为|另付|支付|计|:|=)\s*{ORACLE_AMOUNT})"
+ORACLE_YUAN = re.compile(
+    r"(?:人民币\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)|"
+    rf"{ORACLE_NUMERAL}{{1,40}}\s*[元圆](?:整|正)?)"
+)
+ORACLE_FEE = (
+    r"(?:(?:运输|物流)?(?:保费|保险费)|运费|运输费|装卸费|手续费|仓储费|"
+    r"(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金)"
+)
+ORACLE_FEE_BEFORE_AMOUNT = re.compile(
+    rf"(?:另付|支付|缴纳)?\s*{ORACLE_FEE}\s*(?:金额)?\s*[:=为计]?\s*(?:另付|支付)?"
+)
+ORACLE_FEE_AFTER_AMOUNT = re.compile(rf"(?:另?支付|用于|缴纳)\s*{ORACLE_FEE}")
+ORACLE_PRIOR_AMOUNT = re.compile(
+    r"(?:已结清的)?(?:\d{4}年)?(?:上一|另一|前一|历史|既往|旧)"
+    r"(?:份|笔|宗|个)?(?:设备|物料|货物)?(?:采购|供货|购销)?合同"
+    r"\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?"
 )
 ORACLE_LOCATED = {
     "contract_number": ORACLE_CODE,
@@ -86,7 +102,25 @@ def has_located_value(row: Row, line_text: str) -> bool:
     original = normalize("NFKC", line_text).strip()
     _, label, value = original.partition(row.label)
     text = value.lstrip(": ").strip() if label else original
-    return ORACLE_LOCATED[row.field].fullmatch(text) is not None
+    return (
+        ORACLE_LOCATED[row.field].fullmatch(text) is not None
+        and re.sub(r"[^A-Z0-9]", "", text.upper()) not in ORACLE_CODE_PLACEHOLDERS
+    )
+
+
+def explicitly_separate_amount(clause: str) -> bool:
+    # 独立核对金额和归属的相对位置，不调用生产放行规则。
+    tokens = list(ORACLE_YUAN.finditer(clause))
+    if len(tokens) != 1:
+        return False
+    amount = tokens[0]
+    before, after = clause[:amount.start()].strip(), clause[amount.end():].strip()
+    if not before:
+        return ORACLE_FEE_AFTER_AMOUNT.fullmatch(after) is not None
+    return not after and (
+        ORACLE_FEE_BEFORE_AMOUNT.fullmatch(before) is not None
+        or ORACLE_PRIOR_AMOUNT.fullmatch(before) is not None
+    )
 
 
 def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
@@ -95,9 +129,8 @@ def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
     leaked = []
     for part in ORACLE_CLAUSES.split(normalize("NFKC", material)):
         clause = part.strip()
-        if not ORACLE_INDEPENDENT_FEE.fullmatch(clause) and (
-            ORACLE_VALUE.search(clause) or ORACLE_CODE.fullmatch(clause)
-        ):
+        code = any(separator in clause for separator in "./-") and ORACLE_CODE.fullmatch(clause)
+        if (ORACLE_VALUE.search(clause) or code) and not explicitly_separate_amount(clause):
             leaked.append(clause)
     return leaked
 
