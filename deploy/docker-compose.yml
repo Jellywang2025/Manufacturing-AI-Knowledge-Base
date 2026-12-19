@@ -88,7 +88,7 @@ services:
     restart: unless-stopped
 
   minio:
-    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2025-09-07T16-13-09Z}
     mem_limit: ${MINIO_MEM_LIMIT:-512m}
     cpus: ${MINIO_CPUS:-0.75}
     command: [server, /data]

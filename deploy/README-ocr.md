@@ -19,6 +19,13 @@ docker image save -o makb-offline.tar makb-app:release makb-app:release-offline 
 
 封装脚本校验冻结总清单与 126 项 CPU 组件的长度及 SHA-256。离线安装使用已验证的 wheel 和 Debian 共享库，应用的锁文件独立生效。安装完成后可用 `docker image load` 导入目标主机。模型与依赖无需从目标主机下载。建议在应用能同时承载数据库和对象存储的机器上进行合成件冷启动测量。识别默认单文档、每识别进程三个计算线程。
 
+默认使用已导入的 MinIO 镜像。需要重建同版本镜像时，在联网封装机运行以下命令，并在封装清单与部署环境中使用同一个 `MINIO_IMAGE` 标签。构建针对 `linux/amd64` 和 `linux/arm64` 分别校验发行物的 SHA-256，镜像内保留两份许可。 [MinIO 发行物与源码](https://github.com/minio/minio/releases/tag/RELEASE.2025-09-07T16-13-09Z) · [mc 发行物与源码](https://github.com/minio/mc/releases/tag/RELEASE.2025-08-13T08-35-41Z)
+
+```sh
+export MINIO_IMAGE=makb-minio:release-2025-09-07
+python deploy/scripts/build_minio_image.py "$MINIO_IMAGE"
+```
+
 基础应用镜像在构建时从 Debian Bookworm 安装文泉驿微米黑（`fonts-wqy-microhei`），为未嵌入中文字形的电子 PDF 提供本地预览和坐标回退。字体随基础镜像进入离线镜像，目标主机可断网运行。两份 Dockerfile 都以应用账号断网执行合成页字形与原框检查。离线镜像应从同一版本重新构建的基础镜像封装。Debian 的版权及许可证说明保留在镜像的 `/usr/share/doc/fonts-wqy-microhei/copyright`。 [许可原件](https://metadata.ftp-master.debian.org/changelogs/main/f/fonts-wqy-microhei/fonts-wqy-microhei_0.2.0-beta-3.1_copyright)
 
 ```sh

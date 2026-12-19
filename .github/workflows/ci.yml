@@ -155,6 +155,8 @@ jobs:
       - name: Start four containers and rehearse online backup and restore
         working-directory: .
         run: |
+          export MINIO_IMAGE=makb-ci-minio:release-2025-09-07
+          python deploy/scripts/build_minio_image.py "$MINIO_IMAGE"
           export COMPOSE_PROJECT_NAME=makb-ci-stack
           export APP_PORT=127.0.0.1:0
           export WORKER_BACKUP_INTERVAL_SECONDS=0
