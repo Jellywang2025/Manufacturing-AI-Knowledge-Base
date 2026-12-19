@@ -53,13 +53,14 @@ ISO_CURRENCY_PATTERN = "|".join(ISO_CURRENCY_CODES)
 CURRENCY_MARKER = rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])(?i:{ISO_CURRENCY_PATTERN}|RMB)(?![A-Za-z]))"
 APPROXIMATION_WORD = r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])"
 APPROXIMATE = rf"(?:{APPROXIMATION_WORD}\s*)?"
-NUMERIC_INTERVAL = rf"{CHINESE_NUMBER}+\s*[到至~－—-]\s*{CHINESE_NUMBER}+"
-BOUNDED_NUMBER = rf"{CHINESE_NUMBER}+\s*(?:左右|上下|正|整|起|(?:以|之)[上下前後后内內外])"
-SPOKEN_DECIMAL = rf"{CHINESE_NUMBER}+\s*[点點]\s*[{CHINESE_DIGITS}]+"
+SPOKEN_NUMBER = rf"{CHINESE_NUMBER}{{1,40}}"
+NUMERIC_INTERVAL = rf"{SPOKEN_NUMBER}\s*[到至~－—-]\s*{SPOKEN_NUMBER}"
+SPOKEN_DECIMAL = rf"{SPOKEN_NUMBER}\s*[点點]\s*[{CHINESE_DIGITS}]{{1,40}}"
+NUMERIC_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)[上下前後后内內外])"
+MONEY_QUANTITY = rf"{APPROXIMATE}(?:{NUMERIC_INTERVAL}|{SPOKEN_DECIMAL}|{SPOKEN_NUMBER})\s*{NUMERIC_BOUND}?"
 APPROXIMATE_VALUE = (
-    rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{CHINESE_NUMBER}+)\s*"
-    rf"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)?[上下前後后内內外])?|"
-    rf"{NUMERIC_INTERVAL}|{BOUNDED_NUMBER}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
+    rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{SPOKEN_NUMBER})\s*(?:{NUMERIC_BOUND}|[内內外])?|"
+    rf"{NUMERIC_INTERVAL}|{SPOKEN_NUMBER}\s*{NUMERIC_BOUND}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
 )
 PER_UNIT = (
     r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|"
@@ -74,23 +75,25 @@ CALENDAR_BOUNDARY = (
     r"(?:今|明|昨|次|翌|[后後])(?:早|晨|午|晚|夜)|"
     r"(?:上|中|下|正)午|午夜|凌晨|黎明|傍晚|"
     r"(?:元旦|除夕|春[节節]|元宵|清明|端午|中秋|[国國][庆慶]|"
-    r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假?日|假日|假期)(?:假期)?"
+    r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假?日|假日|假期)(?:假期)?|"
+    r"[节節](?=[前后後]|期[间間]|当[天日])"
 )
 TIMED_ACTION = (
     r"(?:[交供到发發提取收][货貨]|交付|[送抵到][达達]|[送运運][抵到至]|到[仓倉]|"
     r"交接|移交|完工|[签簽][订訂署约約]|付款|[验驗]收)"
 )
-CUTOFF = r"(?:截止|到期|[届屆][满滿])"
-TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早]|截至|截止(?:到|[于於])?)"
+CUTOFF = r"(?:截止|到期|[届屆][满滿]|[为為]止)"
+TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早]|截至|截止(?:到|[于於])?|[延推改][至到])"
 TIME_EXPRESSION = rf"(?:{DURATION}|{CALENDAR_BOUNDARY})"
+CLAUSE_BREAK = r"[()（）,，;；。!！?？、\n]"
 RELATIVE_TIMING = (
     rf"{DURATION}\s*(?:之)?[前后後内內起]|"
     rf"{TIME_EXPRESSION}[^。；;!?！？,，\n]{{0,16}}(?:{TIMED_ACTION}|{CUTOFF})|"
     rf"{TIME_ORDER}\s*{TIME_EXPRESSION}|"
-    rf"(?:^|[(,，])\s*(?:{CALENDAR_BOUNDARY})(?:\s*(?:之)?[前后後内內])?\s*(?=$|[),，])"
+    rf"(?:^|{CLAUSE_BREAK})\s*(?:{CALENDAR_BOUNDARY})(?:\s*(?:之)?[前后後内內])?\s*(?=$|{CLAUSE_BREAK})"
 )
 TIMING_CONSTRAINT = (
-    rf"(?:[交到供]期|{TIMED_ACTION}(?:日期|[时時][限间間]|期限|[周週]期))"
+    rf"(?:[交到供]期|{CUTOFF}|{TIMED_ACTION}(?:日期|[时時][限长長间間]|期限|[周週]期|[用耗需][时時]))"
     rf"[^。；;!?！？,，\n]{{0,12}}{TIME_EXPRESSION}"
 )
 CRITICAL_TEXT = re.compile(
@@ -99,8 +102,8 @@ CRITICAL_TEXT = re.compile(
     rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
     rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
     r"(?:[签簽][订訂署]|付款|[验驗]收|交付|[交供到][货貨])(?:日期|[时時][间間]|期限)|"
-    rf"{CHINESE_NUMBER}{{1,40}}\s*(?:[元圆圓]|{CURRENCY_MARKER})|"
-    rf"{CURRENCY_MARKER}\s*{APPROXIMATE}{CHINESE_NUMBER}|"
+    rf"{MONEY_QUANTITY}\s*(?:[元圆圓]|{CURRENCY_MARKER})|"
+    rf"{CURRENCY_MARKER}\s*{MONEY_QUANTITY}|"
     rf"(?<![单單])[元圆圓币幣]\s*{APPROXIMATE}{CHINESE_NUMBER}{{2,40}}|"
     rf"{RELATIVE_TIMING}|{TIMING_CONSTRAINT}|"
     r"[零壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億]{1,40}\s*[角分]|"
@@ -149,7 +152,8 @@ AMBIGUOUS_TITLE = re.compile(
     rf"{SCOPE_JOIN}\s*[\u3400-\u9fff]{{0,12}}"
     r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
     # 最后的合同字样不在标题组中，因此显式判断紧挨它的指示词。
-    rf"(?:{PREVIOUS_REFERENCE}|{SCOPE_JOIN}|[采採][购購]|供[货貨]|服[务務])\s*{CURRENT_REFERENCE}$"
+    rf"(?:{PREVIOUS_REFERENCE}|{SCOPE_JOIN}|[至入作做为為到抵回给給]|[采採][购購]|供[货貨]|服[务務])"
+    rf"\s*{CURRENT_REFERENCE}$"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(
     r"(?:已[结結]清的)?(?:\d{4}年)?"
