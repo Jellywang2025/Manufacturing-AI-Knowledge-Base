@@ -476,7 +476,8 @@ class AskRequest:
     ) -> PermissionContext:
         qa_index.cap_statement(db, deadline)
         context = self.access(db)
-        qa_index.cap_statement(db, deadline)
+        if perf_counter() >= deadline:
+            raise qa_index.RetrievalTimeout
         if self.config(db, context) != pending.config:
             raise changed()
         if pending.parent_id is not None:
@@ -544,7 +545,7 @@ class AskRequest:
                 elapsed_sleep = perf_counter() - sleep_started
                 self.index_wait += elapsed_sleep
                 attempted_sleep += elapsed_sleep
-                poll_interval = min(0.60, poll_interval * 1.5)
+                poll_interval = min(1.75, poll_interval * 1.8)
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
@@ -568,7 +569,7 @@ class AskRequest:
         with self.factory.begin() as db:
             qa_index.cap_statement(db, self.local_deadline())
             context = self.access(db)
-            qa_index.cap_statement(db, self.local_deadline())
+            self.check_local_budget()
             parent, parent_basis = self.parent(db, context, parent_id)
             config = self.config(db, context)
             topic = (
@@ -687,7 +688,6 @@ class AskRequest:
                 deadline = self.local_deadline()
                 context = self.verify_snapshot(db, pending, waited_sources, deadline)
                 # 起始阶段已经补齐可用索引，排序只读取同一快照仍有效的授权片段。
-                qa_index.cap_statement(db, deadline)
                 matches = qa_index.rank(
                     db,
                     context,
