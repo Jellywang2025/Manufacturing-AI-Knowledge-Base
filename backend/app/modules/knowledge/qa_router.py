@@ -1,5 +1,5 @@
 import re
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -413,6 +413,7 @@ class AskRequest:
         self.vector_elapsed = 0.0
         self.vector_authorize_elapsed = 0.0
         self.ranking_elapsed = 0.0
+        self.deferred_observations: list[Callable[[], None]] = []
         outcome = "failed"
         try:
             prepared = self.retrieve(question, parent_id)
@@ -451,6 +452,9 @@ class AskRequest:
                 self.vector_authorize_elapsed * 1000,
                 self.ranking_elapsed * 1000,
             )
+            # 写入观测与检索使用同一池。召回及其事务退出后再提交观测，避免争用。
+            for submit in self.deferred_observations:
+                submit()
 
     def local_deadline(self) -> float:
         return (
@@ -652,6 +656,7 @@ class AskRequest:
                     local_timeout=min(0.3, self.local_deadline() - perf_counter()),
                     network_time=self.measure_external,
                     transport_preflight=transport_preflight,
+                    deferred_observations=self.deferred_observations,
                 )
             except ModelUnavailable:
                 # 向量失败已在网关落盘，仍可在同一授权范围执行词法检索。

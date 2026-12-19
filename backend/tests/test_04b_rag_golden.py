@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from logging import Handler, LogRecord, getLogger
 from pathlib import Path
 from threading import Event, Lock
-from time import perf_counter
+from time import perf_counter, sleep
 
 import anyio
 import httpx
@@ -214,9 +214,40 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
             upstream.rejected_formats.clear()
             upstream.rate_limited_chats = 1
             attempts_before = len(upstream.formats)
-            retry = client.post(
-                endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
-            )
+            retrieved, audit_started = Event(), Event()
+            audit_order: list[bool] = []
+            engine = app.state.database_engine
+            logger = getLogger("uvicorn.error.app.modules.knowledge.qa_router")
+
+            class RetrievalComplete(Handler):
+                def emit(self, record: LogRecord) -> None:
+                    message = record.getMessage()
+                    if message.startswith("qa_retrieval ") and "status=complete" in message:
+                        retrieved.set()
+
+            def delay_query_audit(_conn, _cursor, statement, _parameters, state, _many) -> None:
+                if (
+                    statement.startswith(f"INSERT INTO {ModelInvocation.__tablename__}")
+                    and state.compiled_parameters[0].get("kind") == "embedding"
+                ):
+                    audit_order.append(retrieved.is_set())
+                    audit_started.set()
+                    sleep(0.25)
+
+            listener = RetrievalComplete()
+            previous_level = logger.level
+            logger.setLevel("INFO")
+            logger.addHandler(listener)
+            event.listen(engine, "before_cursor_execute", delay_query_audit)
+            try:
+                retry = client.post(
+                    endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
+                )
+                assert audit_started.wait(4) and audit_order == [True]
+            finally:
+                event.remove(engine, "before_cursor_execute", delay_query_audit)
+                logger.removeHandler(listener)
+                logger.setLevel(previous_level)
             assert_status(retry, 201)
             assert retry.json()["citations"][0]["document_id"] == doc
             assert upstream.formats[attempts_before:] == ["json_schema", "json_schema"]

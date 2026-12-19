@@ -467,27 +467,43 @@ class ModelGateway:
             return None
         return result
 
+    def _write_sync_observations(
+        self, kind: str, observations: list[ModelInvocation], *, wait_for_write: bool = True
+    ) -> None:
+        factory = self._factory
+        if factory is None or not observations:
+            return
+        deadline = monotonic() + OBSERVATION_WAIT_SECONDS
+        if not self._observation_slots.acquire(timeout=OBSERVATION_WAIT_SECONDS):
+            logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(observations))
+            return
+        pending = self._submit_observations(factory, observations)
+        if pending is not None and wait_for_write:
+            try:
+                pending.result(timeout=max(0, deadline - monotonic()))
+            except TimeoutError:
+                logger.error("模型调用观测等待超时 kind=%s", kind)
+
     @contextmanager
     def _observe_sync(
-        self, kind: str, prompt_version: str, model_name: str, secret: str
+        self,
+        kind: str,
+        prompt_version: str,
+        model_name: str,
+        secret: str,
+        deferred_observations: list[Callable[[], None]] | None = None,
     ) -> Iterator[tuple[dict[str, int], list[ModelInvocation]]]:
         observations: list[ModelInvocation] = []
         try:
             with self._observe(kind, prompt_version, model_name, secret, observations) as usage:
                 yield usage, observations
         finally:
-            factory = self._factory
-            if factory is not None and observations:
-                deadline = monotonic() + OBSERVATION_WAIT_SECONDS
-                if self._observation_slots.acquire(timeout=OBSERVATION_WAIT_SECONDS):
-                    pending = self._submit_observations(factory, observations)
-                    if pending is not None:
-                        try:
-                            pending.result(timeout=max(0, deadline - monotonic()))
-                        except TimeoutError:
-                            logger.error("模型调用观测等待超时 kind=%s", kind)
-                else:
-                    logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(observations))
+            if deferred_observations is None:
+                self._write_sync_observations(kind, observations)
+            else:
+                deferred_observations.append(
+                    partial(self._write_sync_observations, kind, observations, wait_for_write=False)
+                )
 
     @asynccontextmanager
     async def _observe_stream(
@@ -737,11 +753,14 @@ class ModelGateway:
         remote_timeout: float = MODEL_REQUEST_SECONDS,
         network_time: Callable[[float], None] | None = None,
         transport_preflight: Callable[[], None] | None = None,
+        deferred_observations: list[Callable[[], None]] | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
         secret = self._local.token if self._local else endpoint.api_key.get_secret_value()
-        with self._observe_sync("embedding", "embedding-v1", model, secret) as (usage, observations):
+        with self._observe_sync(
+            "embedding", "embedding-v1", model, secret, deferred_observations
+        ) as (usage, observations):
             if self._local is not None:
                 guard = authorize_body or authorize
 
