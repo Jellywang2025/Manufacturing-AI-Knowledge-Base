@@ -26,7 +26,6 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
-    true,
     tuple_,
     union_all,
 )
@@ -222,12 +221,20 @@ def schedule_missing(
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
-    source = current.cte("qa_eligible_sources").prefix_with("NOT MATERIALIZED", dialect="postgresql")
+    source = current.subquery()
     unindexed = (
         select(source)
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
     )
+    # 同一语句确定有没有可用资料及是否要补索引。已齐备时跳过任务查询。
+    has_eligible, has_missing = db.execute(
+        select(select(source.c.document_id).exists(), unindexed.exists())
+    ).one()
+    if not has_missing:
+        return IndexBatch(
+            sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
+        )
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
     # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
@@ -275,20 +282,11 @@ def schedule_missing(
         unindexed.add_columns(task.label("task"))
         .order_by(source.c.document_id)
         .limit(limit + 1)
-        .subquery()
     )
-    # 一次读取当前可用范围与补索引任务。即使没有缺索引，仍返回权限检查结果。
-    eligible = select(select(source.c.document_id).exists().label("has_eligible")).subquery()
-    rows = db.execute(
-        select(eligible.c.has_eligible, missing)
-        .select_from(eligible.outerjoin(missing, true()))
-        .order_by(missing.c.document_id)
-    ).all()
-    has_eligible = bool(rows[0].has_eligible)
-    candidates = [row for row in rows if row.document_id is not None]
+    candidates = db.execute(missing).all()
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for _, document_id, recognition_id, version, facts, active in candidates[:limit]:
+    for document_id, recognition_id, version, facts, active in candidates[:limit]:
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
@@ -316,7 +314,7 @@ def schedule_missing(
                 continue
         existing += 1
         tasks[document_id] = active
-    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, has_eligible)
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, bool(has_eligible))
 
 
 def index_batch_status(

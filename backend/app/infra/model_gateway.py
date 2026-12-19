@@ -44,7 +44,9 @@ from app.infra.embed_client import (
     EMBEDDING_MODEL,
     EMBEDDING_MODEL_REVISION,
     EmbedClient,
+    EmbeddingCancelled,
     EmbeddingUnavailable,
+    embedding_request,
     model_tls,
     normalize_vectors,
 )
@@ -419,6 +421,9 @@ class ModelGateway:
                 else "MODEL_STREAM_INTERRUPTED"
             )
             raise ModelUnavailable from None
+        except EmbeddingCancelled:
+            error_code = "MODEL_CANCELLED"
+            raise ModelUnavailable from None
         except EmbeddingUnavailable:
             error_code = "EMBEDDING_UNAVAILABLE"
             raise ModelUnavailable from None
@@ -785,6 +790,7 @@ class ModelGateway:
         transport_preflight: Callable[[], None] | None = None,
         authorize_budget: AuthorizeBody | None = None,
         deferred_observations: list[Callable[[], None]] | None = None,
+        shutdown: Event | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
@@ -804,25 +810,24 @@ class ModelGateway:
                     raise EmbeddingUnavailable
                 return self._local.embed(
                     texts, timeout=local_timeout, authorize=authorize_local_body if guard else None,
-                    authorize_budget=authorize_budget,
+                    authorize_budget=authorize_budget, shutdown=shutdown,
                 )
             endpoint = endpoint.model_copy(update={"model_name": model})
             payload = {"model": model, "input": texts, "encoding_format": "float"}
-            response = run(
-                self._json_requests(
-                    endpoint,
-                    authorize,
-                    "embedding",
-                    [payload],
-                    16_000_000,
-                    remote_timeout,
-                    observations,
-                    authorize_body,
-                    network_time,
-                    transport_preflight=transport_preflight,
-                    authorize_budget=authorize_budget,
-                )
+            request = self._json_requests(
+                endpoint,
+                authorize,
+                "embedding",
+                [payload],
+                16_000_000,
+                remote_timeout,
+                observations,
+                authorize_body,
+                network_time,
+                transport_preflight=transport_preflight,
+                authorize_budget=authorize_budget,
             )
+            response = run(embedding_request(request, shutdown))
             entries = sorted(response.data, key=lambda entry: entry.index)
             if [entry.index for entry in entries] != list(range(len(texts))):
                 raise ValueError

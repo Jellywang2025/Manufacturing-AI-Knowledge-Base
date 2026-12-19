@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
@@ -37,14 +37,14 @@ LIMITS = {
 INDEX_SHUTDOWN_DRAIN_SECONDS = 6
 
 
-def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
+def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None = None) -> None:
     try:
         match claim.kind:
             case "recognize":
                 recognition_queue.execute_recognition(app, queue, claim)
                 recognition_queue.schedule_recognized_index(app, queue, claim)
             case "index_recognition":
-                recognition_queue.execute_index(app, queue, claim)
+                recognition_queue.execute_index(app, queue, claim, shutdown=shutdown)
             case "date_pages":
                 recognition_dates.execute(app, queue, claim)
             case "datasource_sync":
@@ -62,7 +62,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         queue.fail(claim, f"任务执行失败 {type(error).__name__}", retryable=True)
 
 
-def run_child(app: FastAPI, queue: Queue, task_id: int, token: str) -> None:
+def run_child(app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None) -> None:
     with queue.factory() as db:
         task = db.scalar(
             select(Task).where(
@@ -77,7 +77,14 @@ def run_child(app: FastAPI, queue: Queue, task_id: int, token: str) -> None:
         claim = Claim(
             task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline
         )
-    execute(app, queue, claim)
+    execute(app, queue, claim, shutdown=shutdown)
+
+
+def receive_shutdown(shutdown: Event) -> None:
+    # 直接读文件描述符，避免后台线程在解释器关闭前持有 stdin 缓冲锁。
+    with suppress(OSError):
+        if os.read(sys.stdin.fileno(), 1) == b"1":
+            shutdown.set()
 
 
 def stop_child(child: subprocess.Popen) -> None:
@@ -113,8 +120,13 @@ def stop_child(child: subprocess.Popen) -> None:
 def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable[[], None]) -> None:
     deadline = monotonic() + LIMITS.get(claim.kind, 30)
     lease_deadline = monotonic() + queue.lease_ms / 1000
+    command = [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token]
+    controls_index = claim.kind == "index_recognition"
+    if controls_index:
+        command.append("--shutdown-stdin")
     child = subprocess.Popen(
-        [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token],
+        command,
+        stdin=subprocess.PIPE if controls_index else None,
         start_new_session=os.name == "posix",
     )
     timed_out = False
@@ -130,15 +142,21 @@ def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable
                 lease_deadline = monotonic() + queue.lease_ms / 1000
             maintenance()
             worker_health.pulse()
-        if shutdown.is_set() and not timed_out and claim.kind == "index_recognition":
-            # 仅正常停机时给任务子进程清退已接纳的观测。仍遵守已有任务截止和租约。
+        if shutdown.is_set() and not timed_out and child.stdin is not None:
+            # 仅正常停机时协作取消模型请求并排空观测，仍遵守任务截止和租约。
             remaining = min(deadline, lease_deadline) - monotonic()
             if remaining > 0 and child.poll() is None:
+                with suppress(OSError):
+                    child.stdin.write(b"1")
+                    child.stdin.flush()
                 try:
                     child.wait(timeout=min(remaining, INDEX_SHUTDOWN_DRAIN_SECONDS))
                 except subprocess.TimeoutExpired:
                     logger.warning("问答索引停机等待超时 id=%d", claim.id)
     finally:
+        if child.stdin is not None:
+            with suppress(OSError):
+                child.stdin.close()
         stop_child(child)
         if shutdown.is_set():
             queue.fail(claim, "Worker 结束，执行进程已中断", retryable=True)
@@ -247,6 +265,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=int)
     parser.add_argument("--token")
+    parser.add_argument("--shutdown-stdin", action="store_true")
     options = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     app = create_app()
@@ -256,7 +275,10 @@ def main() -> None:
             with embeddings_lifetime(app):
                 run(app, queue)
         elif options.token:
-            run_child(app, queue, options.task, options.token)
+            shutdown = Event() if options.shutdown_stdin else None
+            if shutdown is not None:
+                Thread(target=receive_shutdown, args=(shutdown,), name="worker-shutdown", daemon=True).start()
+            run_child(app, queue, options.task, options.token, shutdown=shutdown)
         else:
             parser.error("任务需要相应的租约")
     finally:

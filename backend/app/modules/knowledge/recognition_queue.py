@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from functools import partial
 from itertools import batched
 from logging import getLogger
+from threading import Event
 from time import perf_counter
 from typing import cast
 
@@ -11,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.infra.embed_client import EmbeddingCancelled
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.infra.worker_queue import Claim, Queue, Task, finish, limit_lock_wait
@@ -75,11 +77,16 @@ def index_recognized_pages(
     *,
     queue: Queue | None = None,
     claim: Claim | None = None,
+    shutdown: Event | None = None,
 ) -> None:
     gateway: ModelGateway = app.state.model_gateway
     cipher = app.state.credential_cipher
     published = [page.model_dump(mode="json") for page in pages] if pages is not None else None
     document_id, space_id = document.id, document.space_id
+
+    def check_shutdown() -> None:
+        if shutdown is not None and shutdown.is_set():
+            raise EmbeddingCancelled
 
     def snapshot(db: Session, config: ModelConfig) -> qa_index.Stamp | None:
         stamp = qa_index.source_stamps(db, workspace_id, {document_id}).get(document_id)
@@ -111,6 +118,7 @@ def index_recognized_pages(
 
     @contextmanager
     def outbound(config: ModelConfig, expected: qa_index.Stamp) -> Iterator[None]:
+        check_shutdown()
         try:
             with factory() as db:
                 limit_lock_wait(db)
@@ -122,8 +130,10 @@ def index_recognized_pages(
             if getattr(error.orig, "sqlstate", None) in {"55P03", "57014"}:
                 raise ModelUnavailable from None
             raise
+        check_shutdown()
         yield
 
+    check_shutdown()
     with factory() as db:
         config, _ = effective_model(db, workspace_id, cipher, gateway)
         if (stamp := snapshot(db, config)) is None:
@@ -140,10 +150,12 @@ def index_recognized_pages(
     entries = []
     try:
         for window in batched(chunks, MODEL_BATCH):
+            check_shutdown()
             vectors = (
                 gateway.embeddings(
                     config, [item.text for item in window],
                     authorize=partial(outbound, config, stamp),
+                    shutdown=shutdown,
                 )
                 if use_vectors else [[1.0] for _ in window]
             )
@@ -152,10 +164,12 @@ def index_recognized_pages(
             raise ModelUnavailable()
         revision = gateway.embedding_revision(config)
         rows = qa_index.index_rows(entries, revision)
+        check_shutdown()
         with factory.begin() as db:
             lock_current(db)
             if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db, config) != stamp:
                 return
+            check_shutdown()
             qa_index.replace_index(db, document_id, stamp, revision, rows)
     except IndexChanged:
         return
@@ -244,7 +258,7 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
         finish(task, "SUCCEEDED")
 
 
-def execute_index(app: FastAPI, queue: Queue, claim: Claim) -> None:
+def execute_index(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None = None) -> None:
     with queue.factory() as db:
         document_id = int(claim.payload["document_id"])
         document = db.scalar(
@@ -262,7 +276,11 @@ def execute_index(app: FastAPI, queue: Queue, claim: Claim) -> None:
         try:
             index_recognized_pages(
                 app, queue.factory, document, claim.workspace_id, queue=queue, claim=claim,
+                shutdown=shutdown,
             )
+        except EmbeddingCancelled:
+            queue.fail(claim, "Worker 结束，索引任务已取消", retryable=True)
+            return
         except ModelUnavailable:
             queue.fail(claim, "问答向量服务暂不可用", retryable=True)
             return

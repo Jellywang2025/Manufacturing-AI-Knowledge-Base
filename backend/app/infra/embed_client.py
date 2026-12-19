@@ -1,12 +1,14 @@
 """应用和任务子进程共用的内网向量客户端。"""
 
-from asyncio import run
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractContextManager, nullcontext
+from asyncio import CancelledError, create_task, run, wait
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext, suppress
 from functools import lru_cache
 from json import dumps
 from math import hypot, isfinite
 from ssl import SSLContext
+from threading import Event
+from typing import Any
 
 import anyio
 import httpx
@@ -27,6 +29,30 @@ def model_tls() -> SSLContext:
 
 class EmbeddingUnavailable(Exception):
     pass
+
+
+class EmbeddingCancelled(Exception):
+    pass
+
+
+async def embedding_request[T](request: Coroutine[Any, Any, T], shutdown: Event | None) -> T:
+    if shutdown is None:
+        return await request
+    if shutdown.is_set():
+        request.close()
+        raise EmbeddingCancelled
+    pending = create_task(request)
+    try:
+        while not pending.done():
+            if shutdown.is_set():
+                raise EmbeddingCancelled
+            await wait((pending,), timeout=0.025)
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
+            with suppress(CancelledError):
+                await pending
 
 
 class EmbeddingResponse(BaseModel):
@@ -63,11 +89,13 @@ class EmbedClient:
         timeout: float = 5.0,
         authorize: Callable[[], None] | None = None,
         authorize_budget: Callable[[], AbstractContextManager[None]] | None = None,
+        shutdown: Event | None = None,
     ) -> list[list[float]]:
         try:
             if not self.token or not 1 <= len(texts) <= MAX_BATCH:
                 raise ValueError
-            payload = run(self._request(texts, timeout, authorize, authorize_budget))
+            request = self._request(texts, timeout, authorize, authorize_budget)
+            payload = run(embedding_request(request, shutdown))
             result = EmbeddingResponse.model_validate_json(payload)
             if (
                 result.model != EMBEDDING_MODEL

@@ -49,6 +49,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.usefixtures("warehouse_database")]
     "none", "legacy-page", "before-claim", "headers", "response",
     pytest.param("shutdown", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
     pytest.param("shutdown-model-failure", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
+    "shutdown-in-flight",
 ])
 def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
     open_client: OpenClient,
@@ -174,6 +175,27 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                     resume_body.set()
                     upstream.resume_embedding.set()
                 pending.result(timeout=6)
+        elif revocation == "shutdown-in-flight":
+            upstream.pause_embedding = True
+            upstream.embedding_wait_seconds = 18
+            shutdown = Event()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(supervise, queue, claim, shutdown, lambda: None)
+                try:
+                    assert upstream.embedding_received.wait(12)
+                    shutdown.set()
+                    pending.result(timeout=12)
+                    assert not upstream.resume_embedding.is_set()
+                finally:
+                    shutdown.set()
+                    upstream.resume_embedding.set()
+            with factory() as db:
+                invocation = db.scalars(select(ModelInvocation).where(ModelInvocation.kind == "embedding")).one()
+                assert invocation.error_code == "MODEL_CANCELLED"
+                assert invocation.usage is None
+                assert db.scalar(select(func.count(Embedding.digest)).where(Embedding.document_id == doc_id)) == 0
+            assert len(upstream.embeddings) == 1
+            return
         elif revocation.startswith("shutdown"):
             failed_model = revocation == "shutdown-model-failure"
             if failed_model:
