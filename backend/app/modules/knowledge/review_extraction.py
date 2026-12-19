@@ -394,14 +394,18 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
 
 
 CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
-UNSPECIFIED_NUMBER = {"无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳", "见附件", "見附件"}
+UNSPECIFIED_NUMBER = {
+    "无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳",
+    "见附件", "見附件", "不适用", "不適用", "免填",
+}
 UNSPECIFIED_CODE = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
 }
 UNRESOLVED_NUMBER = re.compile(
-    r"(?:待|尚待|有待|等待|需|尚未|[暂暫]未|[还還]未|未)"
-    r"[填补補定确確核审審查登签簽提录錄编編生设設分完处處校验驗][\u3400-\u9fff]{0,8}"
+    r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
+    r"[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領][\u3400-\u9fff]{0,8}|"
+    r"(?:[编編][号號]|[审審]核|核[对對]|[确確][认認]|[录錄]入|分配)中|不[适適]用[于於][\u3400-\u9fff]{1,8}"
 )
 
 
