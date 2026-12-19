@@ -227,10 +227,6 @@ def scan_material_text(text: str) -> str:
     return "".join(retained).strip()
 
 
-def line_text(line: SourceLine) -> str:
-    return normalize("NFKC", line.text).strip()
-
-
 def ends_with_contract_number_label(text: str) -> bool:
     text = number_anchor_text(text)
     tag = CONTRACT_NUMBER.search(text)
@@ -239,10 +235,15 @@ def ends_with_contract_number_label(text: str) -> bool:
 
 def number_anchor_text(text: str) -> str:
     # 只规范用于判断的文本，原文和原框仍完整保留。
-    return normalize("NFKC", text).strip().rstrip("。,.，;；!！?？").rstrip()
+    return canonical_scan_text(text).rstrip("。,.，;；!！?？").rstrip()
 
 
-def adjoining_number_values(label: SourceLine, lines: list[SourceLine]) -> list[SourceLine]:
+def explicit_field_label(line: SourceLine) -> str:
+    name, colon, _ = canonical_scan_text(line.text).partition(":")
+    return name.strip() if colon else ""
+
+
+def adjoining_field_boxes(label: SourceLine, lines: list[SourceLine]) -> list[SourceLine]:
     x1, y1, x2, y2 = label.bbox
     height = y2 - y1
     on_right = []
@@ -260,14 +261,36 @@ def adjoining_number_values(label: SourceLine, lines: list[SourceLine]) -> list[
         ):
             below.append(line)
 
-    # 允许跨过表格留白。每个方向只检查第一个框，避免跨过另一个字段。
+    # 允许跨过表格留白。右侧有其他字段时，下一行的候选须留在本字段列内。
+    column_end = min((line.bbox[0] for line in on_right if explicit_field_label(line)), default=1.0)
+    below = [line for line in below if line.bbox[0] < column_end]
     for axis, candidates in enumerate((on_right, below)):
         if candidates:
             nearest = min(line.bbox[axis] for line in candidates)
             leading = [line for line in candidates if line.bbox[axis] - nearest <= 0.01]
-            if all(STANDALONE_CODE.fullmatch(number_anchor_text(line.text)) for line in leading):
+            if not any(explicit_field_label(line) for line in leading):
                 return leading
     return []
+
+
+def adjoining_number_values(label: SourceLine, lines: list[SourceLine]) -> list[SourceLine]:
+    candidates = adjoining_field_boxes(label, lines)
+    for line in candidates:
+        value = number_anchor_text(line.text)
+        if not STANDALONE_CODE.fullmatch(value) or INDEPENDENT_FEE.fullmatch(value):
+            return []
+    return candidates
+
+
+def other_labeled_field_lines(lines: list[SourceLine]) -> list[SourceLine]:
+    result = []
+    for line in lines:
+        name = explicit_field_label(line)
+        if name and not ends_with_contract_number_label(name):
+            result.append(line)
+            if canonical_scan_text(line.text).endswith(":"):
+                result.extend(adjoining_field_boxes(line, lines))
+    return result
 
 
 def mark_scan_review(lines: list[SourceLine]) -> None:
@@ -276,6 +299,6 @@ def mark_scan_review(lines: list[SourceLine]) -> None:
         line.from_scan = True
         line.scan_whole_line = line.scan_whole_line or not scan_material_text(line.text)
     for label in lines:
-        if ends_with_contract_number_label(line_text(label)):
+        if ends_with_contract_number_label(label.text):
             for candidate in adjoining_number_values(label, lines):
                 candidate.scan_whole_line = True

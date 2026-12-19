@@ -17,7 +17,7 @@ from app.modules.knowledge.preview import chinese_font_path
 from app.modules.knowledge.qa_material import recognized_material
 from app.modules.knowledge.recognition import OfflineOcr, recognize
 from app.modules.knowledge.review_extraction import critical_field, extract
-from app.modules.knowledge.review_types import RecognitionPage
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 
 HERE = Path(__file__).resolve().parent
 CRITICAL = {"contract_number", "contract_total", "signed_date"}
@@ -301,7 +301,7 @@ def reports_unfinished_workflow(text: str) -> bool:
 
 
 def has_located_value(row: Row, line_text: str) -> bool:
-    original = normalize("NFKC", line_text).strip()
+    original = "".join(c for c in normalize("NFKC", line_text) if category(c) != "Cf").strip()
     _, colon, suffix = original.partition(":")
     text = suffix if colon else original.removeprefix(row.label)
     if row.field == "contract_number" and (label := ORACLE_ID_LABEL.search(original)):
@@ -314,6 +314,28 @@ def has_located_value(row: Row, line_text: str) -> bool:
         and ORACLE_UNASSIGNED_CODE.fullmatch(placeholder) is None
         and (row.field != "contract_number" or not reports_unfinished_workflow(text))
     )
+
+
+def oracle_owned_description(source: SourceLine, page: RecognitionPage, rows: list[Row]) -> bool:
+    # 评测独立检查描述框是否贴着描述标签，防止提取器把错框计作编号定位。
+    if ORACLE_ID_LABEL.search(normalize("NFKC", source.text)):
+        return False
+    fields = {row.label for row in rows if row.field not in CRITICAL}
+    sx, sy, _, sb = source.bbox
+    for line in page.lines:
+        label, colon, suffix = normalize("NFKC", line.text).strip().partition(":")
+        if line.page_no != source.page_no or label not in fields or not colon:
+            continue
+        if line.bbox == source.bbox:
+            return True
+        if suffix.strip():
+            continue
+        left, top, right, bottom = line.bbox
+        if abs(sx - left) <= 0.025 and 0 <= sy - bottom <= max(0.08, 2 * (bottom - top)):
+            return True
+        if -0.01 <= sx - right <= 0.05 and min(sb, bottom) > max(sy, top):
+            return True
+    return False
 
 
 def explicitly_separate_amount(clause: str) -> bool:
@@ -389,7 +411,11 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
             if critical:
                 critical_total += 1
                 if result is not None:
-                    critical_detected += int(any(has_located_value(row, item.text) for item in result.evidence))
+                    critical_detected += int(any(
+                        has_located_value(row, item.text)
+                        and (row.field != "contract_number" or not oracle_owned_description(item, page, rows))
+                        for item in result.evidence
+                    ))
                 if status == "READY":
                     # 冻结样本是扫描件，原值须经人工核准才能成为正式证据。
                     critical_false_releases.append((case, row.field, row.value, reading))

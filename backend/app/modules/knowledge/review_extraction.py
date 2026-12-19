@@ -262,9 +262,9 @@ def page_lines(page: RecognitionPage) -> list[CandidateLine]:
         if page.source == "LOCAL_CPU" and ends_with_contract_number_label(text):
             neighbors = adjoining_number_values(line, lines)
             sources.extend(neighbors)
-            text = text.rstrip(":") + ":"
+            text = number_anchor_text(text).rstrip(":") + ":"
             if len(neighbors) == 1:
-                text += normalized(neighbors[0].text)
+                text += number_anchor_text(neighbors[0].text)
         elif text.endswith(":"):
             x1, y1, x2, y2 = line.bbox
             neighbor = min(

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
+from app.modules.knowledge.ocr_release import other_labeled_field_lines
 from app.modules.knowledge.permissions import (
     MANAGE,
     current_operation_condition,
@@ -1287,6 +1288,18 @@ def review_wrapped_deadline(
     return updated.model_copy(update={"evidence": evidence, "context": context})
 
 
+def selection_crosses_other_scan_field(selection: SourceAnchor, page: RecognitionPage) -> bool:
+    x1, y1, x2, y2 = selection.bbox
+    for line in other_labeled_field_lines(page.lines):
+        left, top, right, bottom = line.bbox
+        if (
+            2 * (min(x2, right) - max(x1, left)) > min(x2 - x1, right - left)
+            and 2 * (min(y2, bottom) - max(y1, top)) > min(y2 - y1, bottom - top)
+        ):
+            return True
+    return False
+
+
 def apply_decisions(
     db: Session,
     context: PermissionContext,
@@ -1321,6 +1334,11 @@ def apply_decisions(
             if decision.source is not None and decision.source.page_no not in pages:
                 raise ValueError("所选原文页不存在")
             updated = decision_value(current, decision)
+            if current.field == "contract_number" and decision.action == "CORRECT" and decision.source is not None:
+                selection = decision.source
+                page = RecognitionPage.model_validate(pages[selection.page_no])
+                if page.source == "LOCAL_CPU" and selection_crosses_other_scan_field(selection, page):
+                    raise ValueError("请选择合同编号所在原框")
             machine_lines = []
             if (
                 updated.value is not None

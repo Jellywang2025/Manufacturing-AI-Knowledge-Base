@@ -127,9 +127,63 @@ def test_ac02_different_field_in_the_same_row_interrupts_number_lookup() -> None
     ]
     page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=lines)
     mark_scan_review(page.lines)
-    result = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
-    assert "工业泵" in result
+    material_text = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
+    assert "工业泵" in material_text
     number = next(item for item in extract([page]) if item.field == "contract_number")
+    assert [source.text for source in number.evidence] == ["合同号码："]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize(("label", "value"), [("合\u200b同号码：", "ABC。"), ("合同号码：", "A\u200bBC。")])
+def test_ac02_split_scanned_number_ignores_formatting_without_rewriting_original(
+    stored: bool, label: str, value: str,
+) -> None:
+    box = (0.40, 0.10, 0.55, 0.15)
+    page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[
+        SourceLine(page_no=1, bbox=(0.10, 0.10, 0.28, 0.15), text=label, confidence=0.999),
+        SourceLine(page_no=1, bbox=box, text=value, confidence=0.999),
+    ])
+    if stored:
+        page = RecognitionPage.model_validate_json(page.model_dump_json())
+    else:
+        mark_scan_review(page.lines)
+    assert not list(recognized_material(1, "合成合同", [page]))
+    [number] = extract([page])
+    assert number.field == "contract_number" and number.status == "PENDING"
+    assert [(line.text, line.bbox) for line in number.evidence][-1] == (value, box)
+
+
+def test_ac02_number_lookup_does_not_take_a_neighboring_columns_value() -> None:
+    label = SourceLine(page_no=1, bbox=(0.10, 0.10, 0.28, 0.15), text="合同号码：", confidence=0.999)
+    other_label = SourceLine(page_no=1, bbox=(0.27, 0.10, 0.44, 0.15), text="产品描述：", confidence=0.999)
+    value = SourceLine(page_no=1, bbox=(0.27, 0.21, 0.45, 0.25), text="工业泵", confidence=0.999)
+    page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[label, other_label, value])
+    mark_scan_review(page.lines)
+    material_text = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
+    assert "工业泵" in material_text
+    number = next(item for item in extract([page]) if item.field == "contract_number")
+    assert [source.text for source in number.evidence] == ["合同号码："]
+
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    existing = next(line for line in pages[0].lines if "HX-A407" in line.text)
+    pages[0].lines.remove(existing)
+    pages[0].lines.extend([label, other_label, value])
+    result = evaluate(pages)
+    assert result["critical_located_candidates"] == 5
+    assert not result["pass"]
+
+
+def test_ac02_unlabeled_independent_fee_is_not_a_number_cell() -> None:
+    label = SourceLine(page_no=1, bbox=(0.10, 0.10, 0.28, 0.15), text="合同号码：", confidence=0.999)
+    fee = SourceLine(page_no=1, bbox=(0.40, 0.10, 0.60, 0.15), text="运输保费300元", confidence=0.999)
+    page = RecognitionPage.model_validate_json(
+        RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[label, fee]).model_dump_json()
+    )
+    [material] = recognized_material(1, "合成合同", [page])
+    assert material.text == fee.text
+    assert material.sources[0].bbox == fee.bbox
+    [number] = extract([page])
     assert [source.text for source in number.evidence] == ["合同号码："]
 
 

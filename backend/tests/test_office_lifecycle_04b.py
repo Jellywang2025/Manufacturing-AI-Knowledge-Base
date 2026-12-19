@@ -280,6 +280,69 @@ def test_ac02_legacy_scan_correction_enqueues_document_index(
 
 
 @pytest.mark.case_account_logins("parent")
+def test_ac02_review_number_cannot_borrow_a_descriptive_source_box(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code_box = [0.10, 0.18, 0.26, 0.22]
+    description_box = [0.52, 0.1, 0.75, 0.15]
+
+    class Scan:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str) -> list[dict[str, Any]]:
+            assert original and page_no == 1 and engine == "LOCAL_CPU"
+            return [
+                {"text": text, "confidence": 0.999, "bbox": box}
+                for text, box in (
+                    ("合同号码：", [0.10, 0.1, 0.28, 0.15]),
+                    ("产品描述：", [0.33, 0.1, 0.50, 0.15]),
+                    ("工业泵", description_box),
+                    ("ABC", code_box),
+                )
+            ]
+
+    app = cast(FastAPI, users.client.app)
+    monkeypatch.setattr(app.state, "ocr_provider", Scan())
+    original = BytesIO()
+    Image.new("RGB", (500, 600), "white").save(original, "PNG")
+    uploaded = users.client.post(
+        f"{SPACES}/{users.space_id}/documents", headers=users.admin,
+        files={"file": ("字段归属.png", original.getvalue())},
+        data={"metadata": json.dumps({
+            "scope_type": "COMPANY", "version": "1", "status": "ACTIVE",
+            "user_grants": [{"user_id": users.admin_id, "access": "READ"}],
+        })},
+    )
+    assert_status(uploaded, 201)
+    document_id = uploaded.json()["id"]
+    wait_for_ready(users, document_id)
+    listing = users.client.get(f"{SPACES}/{users.space_id}/review-items", headers=users.admin)
+    assert_status(listing, 200)
+    [number] = [row for row in listing.json() if row["field"] == "contract_number"]
+
+    def correct(text: str, box: list[float], status: int) -> None:
+        response = users.client.post(
+            document_url(document_id, "review-decisions"), headers=users.admin,
+            json={"items": [{
+                "item_id": number["id"], "action": "CORRECT", "value": text,
+                "source": {"page_no": 1, "bbox": box, "text": text},
+            }]},
+        )
+        assert_status(response, status)
+
+    correct("工业泵", description_box, 422)
+    correct("工业泵", [0.53, 0.116, 0.59, 0.13], 422)
+    formal_url = document_url(document_id, "formal-evidence")
+    evidence = users.client.get(formal_url, headers=users.admin)
+    assert_status(evidence, 200)
+    assert {row["field"]: row["value"] for row in evidence.json()} == {"product_description": "工业泵"}
+
+    correct("ABC", code_box, 204)
+    evidence = users.client.get(formal_url, headers=users.admin)
+    assert_status(evidence, 200)
+    [confirmed] = [row for row in evidence.json() if row["field"] == "contract_number"]
+    assert confirmed["value"] == "ABC" and confirmed["evidence"][0]["bbox"] == code_box
+
+
+@pytest.mark.case_account_logins("parent")
 def test_ac02_history_and_original_follow_current_acl_after_replacement(users: LibraryUsers) -> None:
     uploaded = users.client.post(
         f"{SPACES}/{users.space_id}/documents", headers=users.admin,
