@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import Select, String, and_, cast, false, literal, or_, select, true
+from sqlalchemy import Select, String, and_, bindparam, cast, false, literal, or_, select, true
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
@@ -177,15 +177,57 @@ def _ancestor_ids(path: str) -> set[int]:
     return {int(item) for item in path.split(",") if item != "0"}
 
 
-def _active_ancestors(db: Session, workspace_id: int, ids: set[int]) -> set[int]:
+# 预先组装查询结构。本次会话、租户和角色参数仍在每次鉴权时绑定并现查。
+_WEB_DEPARTMENT = aliased(Department, name="web_credential_department")
+_WEB_SESSION_REVOKED = select(WebSessionRevocation.identifier).where(
+    WebSessionRevocation.identifier == bindparam("web_identifier")
+).exists()
+_WEB_USER_QUERY = (
+    select(User, _WEB_DEPARTMENT.ancestors)
+    .outerjoin(_WEB_DEPARTMENT, and_(
+        _WEB_DEPARTMENT.id == User.dept_id,
+        _WEB_DEPARTMENT.workspace_id == User.workspace_id,
+        _WEB_DEPARTMENT.is_active,
+        _WEB_DEPARTMENT.deleted_at.is_(None),
+    ))
+    .where(
+        User.id == bindparam("web_user_id"),
+        User.auth_version == bindparam("web_auth_version"),
+        User.is_active,
+        User.deleted_at.is_(None),
+        or_(User.dept_id.is_(None), _WEB_DEPARTMENT.id.is_not(None)),
+        ~_WEB_SESSION_REVOKED,
+    )
+    .execution_options(populate_existing=True)
+)
+_ACTIVE_ANCESTORS = select(Department.id).where(
+    Department.workspace_id == bindparam("department_workspace"),
+    Department.id.in_(bindparam("ancestor_ids", expanding=True)),
+    Department.is_active,
+    Department.deleted_at.is_(None),
+)
+_WEB_ACTIVE_ANCESTORS = _ACTIVE_ANCESTORS.where(~_WEB_SESSION_REVOKED)
+_ACTIVE_ROLE_PERMISSIONS = (
+    select(Role.id, Role.name, Role.data_scope, RolePermission.permission_code)
+    .outerjoin(RolePermission, RolePermission.role_id == Role.id)
+    .where(Role.workspace_id == bindparam("role_workspace"), Role.is_active, Role.deleted_at.is_(None))
+    .order_by(Role.id)
+)
+_BOUND_ROLE_PERMISSIONS = _ACTIVE_ROLE_PERMISSIONS.where(Role.id == bindparam("bound_role"))
+_MEMBER_ROLE_PERMISSIONS = _ACTIVE_ROLE_PERMISSIONS.join(UserRole, UserRole.role_id == Role.id).where(
+    UserRole.user_id == bindparam("role_user")
+)
+
+
+def _active_ancestors(
+    db: Session, workspace_id: int, ids: set[int], *, web_identifier: str | None = None,
+) -> set[int]:
     if not ids:
         return set()
-    return set(db.scalars(select(Department.id).where(
-        Department.workspace_id == workspace_id,
-        Department.id.in_(ids),
-        Department.is_active,
-        Department.deleted_at.is_(None),
-    )))
+    params = {"department_workspace": workspace_id, "ancestor_ids": tuple(ids)}
+    if web_identifier is not None:
+        return set(db.scalars(_WEB_ACTIVE_ANCESTORS, {**params, "web_identifier": web_identifier}))
+    return set(db.scalars(_ACTIVE_ANCESTORS, params))
 
 
 def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSession]:
@@ -194,34 +236,19 @@ def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSessi
         session = session_tokens.session(token)
     except ValueError:
         raise _unauthorized() from None
-    department = aliased(Department)
-    revoked = select(WebSessionRevocation.identifier).where(
-        WebSessionRevocation.identifier == session.identifier
-    ).exists()
-    row = db.execute(
-        select(User, department.ancestors)
-        .outerjoin(department, and_(
-            department.id == User.dept_id,
-            department.workspace_id == User.workspace_id,
-            department.is_active,
-            department.deleted_at.is_(None),
-        ))
-        .where(
-            User.id == session.user_id,
-            User.auth_version == session.version,
-            User.is_active,
-            User.deleted_at.is_(None),
-            or_(User.dept_id.is_(None), department.id.is_not(None)),
-            ~revoked,
-        )
-        .execution_options(populate_existing=True)
-    ).one_or_none()
+    row = db.execute(_WEB_USER_QUERY, {
+        "web_user_id": session.user_id,
+        "web_auth_version": session.version,
+        "web_identifier": session.identifier,
+    }).one_or_none()
     if row is None:
         raise _unauthorized()
     user, path = row
     if path is not None:
         ancestors = _ancestor_ids(path)
-        if user.workspace_id is None or _active_ancestors(db, user.workspace_id, ancestors) != ancestors:
+        if user.workspace_id is None or _active_ancestors(
+            db, user.workspace_id, ancestors, web_identifier=session.identifier,
+        ) != ancestors:
             raise _unauthorized()
     return user, session
 
@@ -294,19 +321,11 @@ def _build_context(
     permissions: set[str] = set()
     bound_role = token.bound_role_id if token else None
     if not admin and (bound_role is not None or user_id is not None):
-        query = (
-            select(Role.id, Role.name, Role.data_scope, RolePermission.permission_code)
-            .outerjoin(RolePermission, RolePermission.role_id == Role.id)
-            .where(Role.workspace_id == workspace_id, Role.is_active, Role.deleted_at.is_(None))
-            .order_by(Role.id)
-        )
         if bound_role is not None:
-            query = query.where(Role.id == bound_role)
+            rows = db.execute(_BOUND_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "bound_role": bound_role})
         else:
-            query = (
-                query.join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user_id)
-            )
-        for id_, name, scope, permission in db.execute(query):
+            rows = db.execute(_MEMBER_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "role_user": user_id})
+        for id_, name, scope, permission in rows:
             roles[id_] = name, DataScope(scope)
             if permission is not None:
                 permissions.add(permission)
