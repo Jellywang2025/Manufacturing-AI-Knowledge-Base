@@ -415,6 +415,7 @@ NUMBER_IN_PROGRESS = (
     r"[\u3400-\u9fff]{0,6}(?:中|[阶階]段)"
 )
 UNRESOLVED_NUMBER = re.compile(
+    rf"{NUMBER_IN_PROGRESS}|"
     r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
     r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"
     r"[\u3400-\u9fff]{0,8}|"

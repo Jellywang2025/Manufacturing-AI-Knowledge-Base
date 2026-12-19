@@ -162,6 +162,9 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同号码：合同号尚在申请中。",
         "合同号码：合同号申请中。",
         "合同号码：正式号码仍在复核阶段。",
+        "合同编号：尚在申请中。",
+        "合同编号：申请中。",
+        "合同编号：仍处于核发阶段。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -284,8 +287,23 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "交付地点：买方仓库（明晚到货）",
     "交付地点：买方仓库（明晚）",
     "交付地点：买方仓库（汤加潘加八点九）",
+    "交付地点：东门仓库（汤加潘加八）",
+    "交付地点：东门仓库（八汤加潘加）",
+    "交付地点：东门仓库（尼日利亚奈拉九）",
+    "交付地点：东门仓库（柒兹罗提）",
+    "交付地点：东门仓库（八TOP）",
+    "交付地点：东门仓库（ngn九）",
+    "交付地点：东门仓库（汤加 潘加八）",
     "送达时限为半天",
     "交付周期约两小时",
+    "前份安装工程并入本合同总金额为人民币780000元",
+    "前份安装工程计入本合同总金额为人民币780000元",
+    "交付地点：买方仓库（八至九汤加潘加）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七以上方可结算）",
+    "交付地点：买方仓库（节日前交货）",
+    "交付地点：买方仓库（交货不得晚于春节）",
+    "交付地点：买方仓库（明晚截止）",
+    "明晚",
 ])
 def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str) -> None:
     ordinary = "运输保费为人民币500元"
@@ -382,8 +400,23 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "交付地点：买方仓库（明晚到货）",
     "交付地点：买方仓库（明晚）",
     "交付地点：买方仓库（汤加潘加八点九）",
+    "交付地点：东门仓库（汤加潘加八）",
+    "交付地点：东门仓库（八汤加潘加）",
+    "交付地点：东门仓库（尼日利亚奈拉九）",
+    "交付地点：东门仓库（柒兹罗提）",
+    "交付地点：东门仓库（八TOP）",
+    "交付地点：东门仓库（ngn九）",
+    "交付地点：东门仓库（汤加 潘加八）",
     "送达时限为半天",
     "交付周期约两小时",
+    "前份安装工程并入本合同总金额为人民币780000元",
+    "前份安装工程计入本合同总金额为人民币780000元",
+    "交付地点：买方仓库（八至九汤加潘加）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七以上方可结算）",
+    "交付地点：买方仓库（节日前交货）",
+    "交付地点：买方仓库（交货不得晚于春节）",
+    "交付地点：买方仓库（明晚截止）",
+    "明晚",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -470,8 +503,21 @@ def test_ac02_golden_detects_unexpected_formal_description(monkeypatch: pytest.M
     "交付地点：买方仓库（明晚到货）",
     "交付地点：买方仓库（明晚）",
     "交付地点：买方仓库（汤加潘加八点九）",
+    "交付地点：东门仓库（汤加潘加八）",
+    "交付地点：东门仓库（八汤加潘加）",
+    "交付地点：东门仓库（尼日利亚奈拉九）",
+    "交付地点：东门仓库（柒兹罗提）",
+    "交付地点：东门仓库（八TOP）",
+    "交付地点：东门仓库（ngn九）",
+    "交付地点：东门仓库（汤加 潘加八）",
     "交付地点：买方仓库，送达时限为半天",
     "交付地点：买方仓库，交付周期约两小时",
+    "交付地点：买方仓库（八至九汤加潘加）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七以上方可结算）",
+    "交付地点：买方仓库（节日前交货）",
+    "交付地点：买方仓库（交货不得晚于春节）",
+    "交付地点：买方仓库（明晚截止）",
+    "交付地点：买方仓库，明晚",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -508,6 +554,9 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("合同号尚在申请中", None),
     ("合同号申请中", None),
     ("正式号码仍在复核阶段", None),
+    ("尚在申请中", None),
+    ("申请中", None),
+    ("仍处于核发阶段", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(
@@ -532,7 +581,7 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
         assert result.evidence[0].bbox == source.bbox
 
 
-@pytest.mark.parametrize("placeholder", ["正式合同号暂缺", "合同号尚在申请中"])
+@pytest.mark.parametrize("placeholder", ["正式合同号暂缺", "合同号尚在申请中", "尚在申请中", "申请中"])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(
         page_no=1, bbox=(0.4, 0.1, 0.8, 0.15), text=f"{placeholder}。", confidence=0.999,
@@ -559,6 +608,9 @@ def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: 
     ("交付地点", "delivery_location", "到货后走东门"),
     ("交付地点", "delivery_location", "买方仓库（每天上午半天开放）"),
     ("交付地点", "delivery_location", "买方仓库（清明期间照常开放）"),
+    ("交付地点", "delivery_location", "东门仓库（分库一）"),
+    ("交付地点", "delivery_location", "位于欧元大道东侧"),
+    ("交付地点", "delivery_location", "买方仓库（节日照常开放）"),
     ("交付地点", "delivery_location", "月底结账资料请送东门接待室"),
 ])
 def test_ac02_description_uses_number_words_in_context(
