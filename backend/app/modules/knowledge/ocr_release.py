@@ -51,12 +51,15 @@ SPOKEN_QUANTITY = (
 )
 ISO_CURRENCY_PATTERN = "|".join(ISO_CURRENCY_CODES)
 CURRENCY_MARKER = rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])(?i:{ISO_CURRENCY_PATTERN}|RMB)(?![A-Za-z]))"
-APPROXIMATION_WORD = r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接近|超[过過]|逾|至少|不到|不足|近|[≈~])"
+APPROXIMATION_WORD = (
+    r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接近|超[过過]|逾|至少|至多|不到|不足|近|[≈~]|"
+    r"(?:不(?:得|能|可)?)?[低高大小多少][于於]|[达達]到?|[<>≤≥]=?)"
+)
 APPROXIMATE = rf"(?:{APPROXIMATION_WORD}\s*)?"
 SPOKEN_NUMBER = rf"{CHINESE_NUMBER}{{1,40}}"
 NUMERIC_INTERVAL = rf"{SPOKEN_NUMBER}\s*[到至~－—-]\s*{SPOKEN_NUMBER}"
 SPOKEN_DECIMAL = rf"{SPOKEN_NUMBER}\s*[点點]\s*[{CHINESE_DIGITS}]{{1,40}}"
-NUMERIC_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)[上下前後后内內外])"
+NUMERIC_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以及|[及或]其?)?(?:以|之)[上下前後后内內外])"
 MONEY_QUANTITY = rf"{APPROXIMATE}(?:{NUMERIC_INTERVAL}|{SPOKEN_DECIMAL}|{SPOKEN_NUMBER})\s*{NUMERIC_BOUND}?"
 APPROXIMATE_VALUE = (
     rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{SPOKEN_NUMBER})\s*(?:{NUMERIC_BOUND}|[内內外])?|"
@@ -83,13 +86,14 @@ TIMED_ACTION = (
     r"交接|移交|完工|[签簽][订訂署约約]|付款|[验驗]收)"
 )
 CUTOFF = r"(?:截止|到期|[届屆][满滿]|[为為]止)"
-TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早]|截至|截止(?:到|[于於])?|[延推改][至到])"
+TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早晚]|截至|截止(?:到|[于於])?|[延推改][至到])"
+SCHEDULE_LINK = r"(?:[定订訂拟擬安排预计預估延改约約][\u3400-\u9fff]{0,3})?(?:在|[于於]|到|至)"
 TIME_EXPRESSION = rf"(?:{DURATION}|{CALENDAR_BOUNDARY})"
 CLAUSE_BREAK = r"[()（）,，;；。!！?？、\n]"
 RELATIVE_TIMING = (
     rf"{DURATION}\s*(?:之)?[前后後内內起]|"
     rf"{TIME_EXPRESSION}[^。；;!?！？,，\n]{{0,16}}(?:{TIMED_ACTION}|{CUTOFF})|"
-    rf"{TIME_ORDER}\s*{TIME_EXPRESSION}|"
+    rf"{TIME_ORDER}\s*{TIME_EXPRESSION}|{TIMED_ACTION}\s*{SCHEDULE_LINK}\s*{TIME_EXPRESSION}|"
     rf"(?:^|{CLAUSE_BREAK})\s*(?:{CALENDAR_BOUNDARY})(?:\s*(?:之)?[前后後内內])?\s*(?=$|{CLAUSE_BREAK})"
 )
 TIMING_CONSTRAINT = (
@@ -153,7 +157,9 @@ AMBIGUOUS_TITLE = re.compile(
     r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
     # 最后的合同字样不在标题组中，因此显式判断紧挨它的指示词。
     rf"(?:{PREVIOUS_REFERENCE}|{SCOPE_JOIN}|[至入作做为為到抵回给給]|[采採][购購]|供[货貨]|服[务務])"
-    rf"\s*{CURRENT_REFERENCE}$"
+    rf"\s*{CURRENT_REFERENCE}$|"
+    # 贴着合同词尾的指示词本身即可改变归属，明确的地名「日本」可作为前合同定语。
+    r"(?:(?<!日)本|[该該]|此|[这這]一?)(?:部|公司|[单單]位|部[门門])?的?$"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(
     r"(?:已[结結]清的)?(?:\d{4}年)?"

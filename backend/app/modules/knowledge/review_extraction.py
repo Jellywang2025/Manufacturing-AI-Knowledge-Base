@@ -413,12 +413,11 @@ NUMBER_WORKFLOW = (
     r"(?:申[请請领領]|受理|[处處]理|[办辦]理|[审審][批核]|[复複覆]核|分配|[编編]制|核[发發]|"
     r"[编編][号號]|核[对對准準]|[确確][认認]|[录錄]入|登[记記]|[备備]案|校[验驗])"
 )
+NUMBER_UNFINISHED = r"(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?|待|等[待候])"
+NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處][于於])|[处處][于於])"
 NUMBER_IN_PROGRESS = (
-    rf"(?:尚|[暂暫]|仍|[还還]|正)?(?:在|[处處][于於])?[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}"
-    r"[\u3400-\u9fff]{0,6}(?:中|[阶階]段)|"
-    rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
-    r"(?:待定|(?:尚|[暂暫]|仍|[还還])?(?:未|[没沒]有?)[\u3400-\u9fff]{0,8}"
-    r"(?:[结結]束|完成|通[过過]|[办辦][结結]|[签簽][发發]|确[认認]|生成))"
+    rf"(?:{NUMBER_UNFINISHED}|{NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
+    rf"{NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}(?:中|[阶階]段|{NUMBER_UNFINISHED}[\u3400-\u9fff]{{0,10}})"
 )
 UNRESOLVED_NUMBER = re.compile(
     rf"{NUMBER_IN_PROGRESS}|"

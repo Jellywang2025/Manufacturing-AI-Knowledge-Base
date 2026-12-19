@@ -129,6 +129,7 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "另一份装配与本地调试合同总金额为人民币780000元",
     "另一份设备采购和现场装配合同总金额为人民币780000元",
     "前份日本合同总金额为人民币780000元",
+    "前份设备更新合同总金额为人民币780000元",
     "运输保费另行结算人民币18000元",
     "运输保费人民币18000元另行结算",
     "運輸保費為人民幣五百元",
@@ -169,6 +170,11 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：受理还未办结。",
         "合同编号：校验还在进行中。",
         "合同编号：处理中。",
+        "合同编号：正在办理。",
+        "合同编号：尚未受理。",
+        "合同编号：申请未获批准。",
+        "合同编号：申请已提出仍未返回核准结果。",
+        "合同编号：待受理。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -316,6 +322,14 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "明晚为止",
     "交付地点：买方仓库（节前交货）",
     "交付地点：买方仓库（交付用时半天）",
+    "前份安装工程抵扣本合同总金额为人民币780000元",
+    "前份合同款迁改到本合同总金额为人民币780000元",
+    "交付地点：买方仓库（七及以上ALL方可结算）",
+    "交付地点：买方仓库（ALL不低于七方可结算）",
+    "交付地点：买方仓库（付款需达到七以上ALL）",
+    "交付地点：买方仓库（交货定在明晚）",
+    "最晚明晚",
+    "交付地点：买方仓库（送达安排在明晚）",
 ])
 def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str) -> None:
     ordinary = "运输保费为人民币500元"
@@ -437,6 +451,14 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "明晚为止",
     "交付地点：买方仓库（节前交货）",
     "交付地点：买方仓库（交付用时半天）",
+    "前份安装工程抵扣本合同总金额为人民币780000元",
+    "前份合同款迁改到本合同总金额为人民币780000元",
+    "交付地点：买方仓库（七及以上ALL方可结算）",
+    "交付地点：买方仓库（ALL不低于七方可结算）",
+    "交付地点：买方仓库（付款需达到七以上ALL）",
+    "交付地点：买方仓库（交货定在明晚）",
+    "最晚明晚",
+    "交付地点：买方仓库（送达安排在明晚）",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -545,6 +567,12 @@ def test_ac02_golden_detects_unexpected_formal_description(monkeypatch: pytest.M
     "交付地点：买方仓库；明晚",
     "交付地点：买方仓库（节前交货）",
     "交付地点：买方仓库（交付用时半天）",
+    "交付地点：买方仓库（七及以上ALL方可结算）",
+    "交付地点：买方仓库（ALL不低于七方可结算）",
+    "交付地点：买方仓库（付款需达到七以上ALL）",
+    "交付地点：买方仓库（交货定在明晚）",
+    "交付地点：买方仓库，最晚明晚",
+    "交付地点：买方仓库（送达安排在明晚）",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -589,6 +617,11 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("受理还未办结", None),
     ("校验还在进行中", None),
     ("处理中", None),
+    ("正在办理", None),
+    ("尚未受理", None),
+    ("申请未获批准", None),
+    ("申请已提出仍未返回核准结果", None),
+    ("待受理", None),
     ("未央甲", "未央甲"),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
@@ -616,6 +649,7 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
 
 @pytest.mark.parametrize("placeholder", [
     "正式合同号暂缺", "合同号尚在申请中", "尚在申请中", "申请中", "申请尚未完成",
+    "正在办理", "尚未受理", "申请未获批准",
 ])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(
