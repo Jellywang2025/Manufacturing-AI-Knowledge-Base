@@ -401,12 +401,15 @@ UNSPECIFIED_NUMBER = {
 UNSPECIFIED_CODE = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
+    "TBA", "TBC", "UNDERREVIEW", "AWAITINGAPPROVAL", "NOTASSIGNED",
 }
 UNRESOLVED_NUMBER = re.compile(
     r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
-    r"[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領][\u3400-\u9fff]{0,8}|"
-    r"(?:[编編][号號]|[审審][核批]|核[对對准準]|[确確][认認]|[录錄]入|分配)(?:(?:[进進]行)?中|待定)|"
-    r"(?:尚|[暂暫]|仍)?[无無](?:合同)?[编編][号號码碼]|不[适適]用[于於][\u3400-\u9fff]{1,8}"
+    r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"
+    r"[\u3400-\u9fff]{0,8}|"
+    r"(?:[编編][号號]|[审審][核批]|核[对對准準]|[确確][认認]|[录錄]入|分配)"
+    r"[\u3400-\u9fff]{0,8}(?:中|待定)|"
+    r"(?:尚|[暂暫]|仍)?[无無][\u3400-\u9fff]{0,8}[编編][号號码碼]|不[适適]用[于於][\u3400-\u9fff]{1,8}"
 )
 
 
