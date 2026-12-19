@@ -41,6 +41,7 @@ MONEY_LABEL = (
     r"[费費]用|[报報]酬|酬金|酬[劳勞]|收[费費]|成本"
 )
 PRICE_MARKER = r"(?<![评評])[价價]"
+SPOKEN_QUANTITY = rf"(?<!第)(?:{CHINESE_NUMBER}|[几幾数數])\s*[十拾百佰千仟万萬亿億]"
 CURRENCY_PREFIX = (
     rf"(?:{NAMED_CURRENCY}|(?<![A-Za-z])"
     r"(?i:CNY|RMB|USD|EUR|GBP|JPY|HKD|AUD|CAD|TWD|NZD|SGD|KRW|MOP|CHF)(?![A-Za-z]))"
@@ -50,12 +51,16 @@ PER_UNIT = (
     r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|"
     r"公斤|千克|[平立]方米|千米|米)"
 )
-RELATIVE_DURATION = (
+DURATION = (
     rf"(?:{CHINESE_NUMBER}{{1,8}}|半)\s*[个個]?\s*半?\s*"
-    r"(?:年|月|[周週天日]|工作日|星期|[礼禮]拜|季度|小[时時])\s*半?\s*(?:之)?[前后後内內起]"
+    r"(?:年|月|[周週天日]|工作日|星期|[礼禮]拜|季度|小[时時])\s*半?"
+)
+RELATIVE_DURATION = (
+    rf"{DURATION}\s*(?:(?:之)?[前后後内內起]|交[货貨]|交付|供[货貨]|[发發][货貨]|"
+    r"[签簽][订訂署]|付款|[验驗]收)"
 )
 CRITICAL_TEXT = re.compile(
-    rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|人民币|"
+    rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|{SPOKEN_QUANTITY}|人民币|"
     rf"{PRICE_MARKER}[^；。;！？!?]{{0,20}}{CHINESE_NUMBER}|"
     rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
     rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
@@ -89,7 +94,11 @@ INDEPENDENT_FEE = re.compile(
 )
 PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
 CURRENT_SCOPE = (
-    r"目前|[现現][在時时行]|"
+    # 现在的结清或归档状态可以描述前合同。并列指向当前或不同范围时，金额继续待核。
+    r"(?:目前|[当當]前|[现現](?:在|[时時]|行|[阶階]段)|正在)"
+    r"(?!\s*(?:已(?:[经經])?|[业業]已|早已|[刚剛][刚剛]?)"
+    r"(?:[结結]清|[归歸][档檔]|[终終]止|完[结結]|履行完[毕畢]))|"
+    r"(?:[、与與和及暨或并並]|[连連]同)\s*(?:其[他它]|另[一外行]|某[项項个個])|"
     r"(?:本|[该該]|此|[当當](?:前)?|[这這]一?)(?:[轮輪次期批届屆季]|年度|回合)|"
     r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)"
     r"(?:部|公司|[单單]位|部[门門])?的?"
