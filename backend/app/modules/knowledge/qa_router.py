@@ -408,10 +408,11 @@ class AskRequest:
         yield
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
-        self.preflight_started = perf_counter()
+        self.preflight_started = self.started
         self.eligibility_elapsed = 0.0
         self.vector_elapsed = 0.0
         self.vector_authorize_elapsed = 0.0
+        self.ranking_elapsed = 0.0
         outcome = "failed"
         try:
             prepared = self.retrieve(question, parent_id)
@@ -438,7 +439,7 @@ class AskRequest:
             logger.info(
                 "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
                 "total_preflight_ms=%.3f status=%s phase=%s "
-                "eligibility_ms=%.3f vector_local_ms=%.3f vector_auth_ms=%.3f",
+                "eligibility_ms=%.3f vector_local_ms=%.3f vector_auth_ms=%.3f ranking_ms=%.3f",
                 (elapsed - self.index_wait - max(0, self.external_vector)) * 1000,
                 self.index_wait * 1000,
                 max(0, self.external_vector) * 1000,
@@ -448,6 +449,7 @@ class AskRequest:
                 (elapsed if self.phase == "eligibility" else self.eligibility_elapsed) * 1000,
                 self.vector_elapsed * 1000,
                 self.vector_authorize_elapsed * 1000,
+                self.ranking_elapsed * 1000,
             )
 
     def local_deadline(self) -> float:
@@ -658,35 +660,28 @@ class AskRequest:
                 self.vector_elapsed = perf_counter() - vector_started - max(0, self.external_vector)
 
         self.phase = "ranking"
-        while True:
-            self.check_local_budget()
-            with self.factory.begin() as db:
+        self.check_local_budget()
+        ranking_started = perf_counter()
+        try:
+            with self.factory() as db:
                 if db.get_bind().dialect.name == "postgresql":
                     db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
                 deadline = self.local_deadline()
                 context = self.verify_snapshot(db, pending, waited_sources, deadline)
+                # 起始阶段已经补齐可用索引，排序只读取同一快照仍有效的授权片段。
                 qa_index.cap_statement(db, deadline)
-                allowed = material.eligible_documents(context, self.space_id)
-                if parent_documents is not None:
-                    allowed = allowed.where(Document.id.in_(parent_documents))
-                batch = qa_index.schedule_missing(
-                    db, context.selected_workspace(), revision, allowed=allowed
+                matches = qa_index.rank(
+                    db,
+                    context,
+                    self.space_id,
+                    revision,
+                    question,
+                    query,
+                    documents=parent_documents,
+                    deadline=deadline,
                 )
-                if not batch.sources:
-                    matches = qa_index.rank(
-                        db,
-                        context,
-                        self.space_id,
-                        revision,
-                        question,
-                        query,
-                        documents=parent_documents,
-                        deadline=deadline,
-                    )
-                    break
-            self.check_local_budget()
-            waited_sources.update(batch.sources)
-            self.await_indexes(pending, revision, batch, waited_sources, wait_deadline)
+        finally:
+            self.ranking_elapsed = perf_counter() - ranking_started
         if topic is not None:
             matches = [match for match in matches if supports_followup(question, match)]
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}
