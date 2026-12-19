@@ -262,10 +262,12 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     scan_page = next(page for page in recognized["pages"] if page["page_no"] == 2)
     source = next(item for item in scan_page["lines"] if delivery in item["text"])
     assert other in source["text"] and len(source["bbox"]) == 4
-    assert_status(case.client.get(case.url("preview?page=2"), headers=case.reader.auth), 200)
-    evidence = formal(case)
-    assert all(item["value"] not in unverified_values for item in evidence.values())
-    approved = evidence["delivery_date"]
+    preview = case.client.get(case.url("preview?page=2"), headers=case.reader.auth)
+    assert preview.status_code == 200
+    evidence = case.get("formal-evidence", case.reader)
+    assert isinstance(evidence, list)
+    assert all(item["value"] not in unverified_values for item in evidence)
+    approved = next(item for item in evidence if item["field"] == "delivery_date")
     assert approved["value"] in model_traffic.prompts[-1]
     assert any(citation["evidence_id"] == approved["id"] for citation in answer["citations"])
 
