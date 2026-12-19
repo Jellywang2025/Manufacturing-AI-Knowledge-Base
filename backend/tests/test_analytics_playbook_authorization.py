@@ -20,6 +20,7 @@ from test_analytics_playbook_contract import model_traffic as model_traffic  # n
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_contract_link_transfer_contract import contract_records
 from test_knowledge_library_contract import document_url
+from test_knowledge_upload_atomicity import short_upload_session
 
 from app.core.config import Settings
 from app.core.policy import get_permission_context
@@ -35,7 +36,7 @@ from app.modules.analytics.playbook_service import (
 from app.modules.analytics.report_models import AnalysisRun
 from app.modules.knowledge.models import Document
 from app.modules.system.models import User, Workspace
-from tests.test_system_contract import API, MODEL_SETTINGS, assert_status
+from tests.test_system_contract import API, MODEL_SETTINGS, OpenClient, assert_status
 
 
 def test_gateway_holds_the_guard_only_across_the_real_http_body(
@@ -288,6 +289,42 @@ def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks
 
 
 @pytest.mark.parametrize("stage", ["body", "response"])
+def test_web_otc_rejects_a_session_that_expires_during_inference(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    case = playbook_case
+    app = cast(FastAPI, case.client.app)
+    auth, expire = short_upload_session(app, case.chair.auth, monkeypatch)
+    sent_body = False
+
+    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        nonlocal sent_body
+        assert str(request.url) == f"{app.state.model_gateway.default.base_url}/chat/completions"
+        if stage == "body":
+            expire()
+        sent_body = bool(request.read())
+        if stage == "response":
+            expire()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    response = case.client.post(RUNS, headers=auth, json={
+        "scene": COLLECTION, "business_date": case.today.isoformat(),
+    })
+    expired = case.client.get(f"{API}/auth/me", headers=auth)
+    assert expired.status_code == 401
+    assert (response.status_code, sent_body) == (401, stage == "response")
+    with app.state.session_factory() as db:
+        assert db.scalar(select(func.count(AnalysisRun.id))) == 0
+
+
+def test_web_otc_authenticates_before_validating_the_form(open_client: OpenClient) -> None:
+    with open_client() as client:
+        response = client.post(RUNS, json={"scene": "invalid", "business_date": "invalid"})
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("stage", ["body", "response"])
 def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, stage: str,
 ) -> None:
@@ -323,6 +360,9 @@ def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
     latest = case.client.get(document.url, headers=case.chair.auth)
     assert_status(latest, 200)
     assert latest.json() == original.json()
+    changed_link = case.client.get(link, headers=case.chair.auth)
+    assert_status(changed_link, 200)
+    assert changed_link.json()["record_id"] == other["id"]
     with state.session_factory() as db:
         assert db.scalar(select(func.count(AnalysisRun.id))) == 0
 
