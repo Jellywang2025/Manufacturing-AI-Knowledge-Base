@@ -7,7 +7,8 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
-FROM pgvector/pgvector:pg16 AS pg-client
+# PostgreSQL 客户端与 Python 运行镜像统一使用 Debian Bookworm。
+FROM postgres:16-bookworm AS pg-client
 RUN set -eu; \
     mkdir -p /pg-client/bin /pg-client/lib; \
     cp /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pg-client/bin/; \
