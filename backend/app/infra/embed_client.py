@@ -80,11 +80,11 @@ class EmbedClient:
     async def _request(
         self, texts: list[str], timeout: float, authorize: Callable[[], None] | None
     ) -> bytearray:
-        payload = dumps({"texts": texts}, ensure_ascii=False).encode()
+        request_bytes = dumps({"texts": texts}, ensure_ascii=False).encode()
         headers = {
             "X-Internal-Token": self.token,
             "Content-Type": "application/json",
-            "Content-Length": str(len(payload)),
+            "Content-Length": str(len(request_bytes)),
         }
 
         async def body() -> AsyncIterator[bytes]:
@@ -92,7 +92,7 @@ class EmbedClient:
                 await anyio.to_thread.run_sync(authorize, abandon_on_cancel=True)
             if anyio.current_time() >= anyio.current_effective_deadline():
                 raise TimeoutError
-            yield payload
+            yield request_bytes
 
         with anyio.fail_after(timeout):
             async with (
