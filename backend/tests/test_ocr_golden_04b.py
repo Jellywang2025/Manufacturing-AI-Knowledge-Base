@@ -97,6 +97,7 @@ def test_ac02_scanned_labeled_value_survives_overlap_detection(
 @pytest.mark.parametrize("value_box", [
     (0.34, 0.10, 0.55, 0.15), (0.4, 0.10, 0.55, 0.15),
     (0.40, 0.11, 0.55, 0.13), (0.20, 0.21, 0.38, 0.25),
+    (0.075, 0.144, 0.099, 0.153),
 ])
 @pytest.mark.parametrize("stored", [True, False])
 def test_ac02_associates_the_first_value_in_a_widely_spaced_scan_row(

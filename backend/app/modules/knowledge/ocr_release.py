@@ -254,11 +254,11 @@ def adjoining_field_boxes(label: SourceLine, lines: list[SourceLine]) -> list[So
             continue
         left, top, _, bottom = line.bbox
         overlap = min(y2, bottom) - max(y1, top)
-        if overlap >= min(height, bottom - top) * 0.55:
-            if left != x1 and explicit_field_label(line):
-                peer_columns.append(left)
-            if left > x1 and left >= x2 - 0.02:
-                on_right.append(line)
+        same_row = overlap >= min(height, bottom - top) * 0.55
+        if same_row and left != x1 and explicit_field_label(line):
+            peer_columns.append(left)
+        if same_row and left > x1 and left >= x2 - 0.02:
+            on_right.append(line)
         elif (
             top > y1 and -0.01 <= top - y2 <= max(0.05, 2 * height)
             and x1 - 0.05 <= left <= max(x2, x1 + 0.05)
