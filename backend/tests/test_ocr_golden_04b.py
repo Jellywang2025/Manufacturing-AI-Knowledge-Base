@@ -14,6 +14,7 @@ from app.modules.knowledge.review_extraction import Fact, extract
 from app.modules.knowledge.review_models import FormalEvidence
 from app.modules.knowledge.review_service import decision_value
 from app.modules.knowledge.review_types import RecognitionPage, ReviewDecision, SourceLine
+from evals.ocr import replay
 from evals.ocr.replay import HERE, evaluate, render_corpus
 from tests.test_knowledge_library_contract import (
     SPACES,
@@ -93,7 +94,10 @@ def test_ac02_scanned_labeled_value_survives_overlap_detection(
     assert fact.evidence[-1].bbox == value_box
 
 
-@pytest.mark.parametrize("value_box", [(0.34, 0.10, 0.55, 0.15), (0.4, 0.10, 0.55, 0.15), (0.20, 0.21, 0.38, 0.25)])
+@pytest.mark.parametrize("value_box", [
+    (0.34, 0.10, 0.55, 0.15), (0.4, 0.10, 0.55, 0.15),
+    (0.40, 0.11, 0.55, 0.13), (0.20, 0.21, 0.38, 0.25),
+])
 @pytest.mark.parametrize("stored", [True, False])
 def test_ac02_associates_the_first_value_in_a_widely_spaced_scan_row(
     stored: bool, value_box: tuple[float, float, float, float],
@@ -153,10 +157,13 @@ def test_ac02_split_scanned_number_ignores_formatting_without_rewriting_original
     assert [(line.text, line.bbox) for line in number.evidence][-1] == (value, box)
 
 
-def test_ac02_number_lookup_does_not_take_a_neighboring_columns_value() -> None:
+@pytest.mark.parametrize("left", [0.24, 0.27, 0.285])
+def test_ac02_number_lookup_does_not_take_a_neighboring_columns_value(
+    left: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     label = SourceLine(page_no=1, bbox=(0.10, 0.10, 0.28, 0.15), text="合同号码：", confidence=0.999)
     other_label = SourceLine(page_no=1, bbox=(0.27, 0.10, 0.44, 0.15), text="产品描述：", confidence=0.999)
-    value = SourceLine(page_no=1, bbox=(0.27, 0.21, 0.45, 0.25), text="工业泵", confidence=0.999)
+    value = SourceLine(page_no=1, bbox=(left, 0.21, 0.45, 0.25), text="工业泵", confidence=0.999)
     page = RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[label, other_label, value])
     mark_scan_review(page.lines)
     material_text = " ".join(item.text for item in recognized_material(1, "合成合同", [page]))
@@ -172,6 +179,19 @@ def test_ac02_number_lookup_does_not_take_a_neighboring_columns_value() -> None:
     result = evaluate(pages)
     assert result["critical_located_candidates"] == 5
     assert not result["pass"]
+
+    def extraction_with_wrong_box(input_pages: list[RecognitionPage]) -> list[Fact]:
+        return [
+            fact.model_copy(update={"evidence": [label, value]})
+            if fact.field == "contract_number" and input_pages[0] is pages[0] else fact
+            for fact in extract(input_pages)
+        ]
+
+    # 注入一条故意错框的提取结果，只验证评分独立识别错框。
+    monkeypatch.setattr(replay, "extract", extraction_with_wrong_box)
+    wrong = evaluate(pages)
+    assert wrong["critical_located_candidates"] == 5
+    assert not wrong["pass"]
 
 
 def test_ac02_unlabeled_independent_fee_is_not_a_number_cell() -> None:

@@ -248,22 +248,27 @@ def adjoining_field_boxes(label: SourceLine, lines: list[SourceLine]) -> list[So
     height = y2 - y1
     on_right = []
     below = []
+    peer_columns = []
     for line in lines:
         if label is line or label.page_no != line.page_no:
             continue
         left, top, _, bottom = line.bbox
         overlap = min(y2, bottom) - max(y1, top)
-        if left > x1 and left >= x2 - 0.02 and overlap >= height * 0.55:
-            on_right.append(line)
+        if overlap >= min(height, bottom - top) * 0.55:
+            if left != x1 and explicit_field_label(line):
+                peer_columns.append(left)
+            if left > x1 and left >= x2 - 0.02:
+                on_right.append(line)
         elif (
             top > y1 and -0.01 <= top - y2 <= max(0.05, 2 * height)
             and x1 - 0.05 <= left <= max(x2, x1 + 0.05)
         ):
             below.append(line)
 
-    # 允许跨过表格留白。右侧有其他字段时，下一行的候选须留在本字段列内。
-    column_end = min((line.bbox[0] for line in on_right if explicit_field_label(line)), default=1.0)
-    below = [line for line in below if line.bbox[0] < column_end]
+    # 框界可能轻微伸入相邻列。以值框中心判断归属，空白仍采用同排标签划列。
+    column_start = x1 if any(left < x1 for left in peer_columns) else 0.0
+    column_end = min((left for left in peer_columns if left > x1), default=1.0)
+    below = [line for line in below if column_start <= (line.bbox[0] + line.bbox[2]) / 2 < column_end]
     for axis, candidates in enumerate((on_right, below)):
         if candidates:
             nearest = min(line.bbox[axis] for line in candidates)

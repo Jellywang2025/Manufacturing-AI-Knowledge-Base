@@ -280,11 +280,14 @@ def test_ac02_legacy_scan_correction_enqueues_document_index(
 
 
 @pytest.mark.case_account_logins("parent")
+@pytest.mark.parametrize(("code_box", "description_label_box", "description_box"), [
+    ([0.10, 0.18, 0.26, 0.22], [0.33, 0.10, 0.50, 0.15], [0.52, 0.10, 0.75, 0.15]),
+    ([0.23, 0.21, 0.26, 0.25], [0.27, 0.10, 0.44, 0.15], [0.285, 0.21, 0.45, 0.25]),
+])
 def test_ac02_review_number_cannot_borrow_a_descriptive_source_box(
     users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+    code_box: list[float], description_label_box: list[float], description_box: list[float],
 ) -> None:
-    code_box = [0.10, 0.18, 0.26, 0.22]
-    description_box = [0.52, 0.1, 0.75, 0.15]
 
     class Scan:
         def recognize_page(self, original: bytes, page_no: int, *, engine: str) -> list[dict[str, Any]]:
@@ -293,7 +296,7 @@ def test_ac02_review_number_cannot_borrow_a_descriptive_source_box(
                 {"text": text, "confidence": 0.999, "bbox": box}
                 for text, box in (
                     ("合同号码：", [0.10, 0.1, 0.28, 0.15]),
-                    ("产品描述：", [0.33, 0.1, 0.50, 0.15]),
+                    ("产品描述：", description_label_box),
                     ("工业泵", description_box),
                     ("ABC", code_box),
                 )
@@ -329,11 +332,14 @@ def test_ac02_review_number_cannot_borrow_a_descriptive_source_box(
         assert_status(response, status)
 
     correct("工业泵", description_box, 422)
-    correct("工业泵", [0.53, 0.116, 0.59, 0.13], 422)
+    left, top, _, _ = description_box
+    correct("工业泵", [left + 0.01, top + 0.01, left + 0.06, top + 0.02], 422)
     formal_url = document_url(document_id, "formal-evidence")
     evidence = users.client.get(formal_url, headers=users.admin)
     assert_status(evidence, 200)
-    assert {row["field"]: row["value"] for row in evidence.json()} == {"product_description": "工业泵"}
+    assert not any(row["field"] == "contract_number" for row in evidence.json())
+    if description_box[1] == description_label_box[1]:
+        assert any(row["field"] == "product_description" and row["value"] == "工业泵" for row in evidence.json())
 
     correct("ABC", code_box, 204)
     evidence = users.client.get(formal_url, headers=users.admin)

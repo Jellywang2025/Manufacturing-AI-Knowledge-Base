@@ -321,7 +321,8 @@ def oracle_owned_description(source: SourceLine, page: RecognitionPage, rows: li
     if ORACLE_ID_LABEL.search(normalize("NFKC", source.text)):
         return False
     fields = {row.label for row in rows if row.field not in CRITICAL}
-    sx, sy, _, sb = source.bbox
+    sx, sy, sr, sb = source.bbox
+    center = (sx + sr) / 2
     for line in page.lines:
         label, colon, suffix = normalize("NFKC", line.text).strip().partition(":")
         if line.page_no != source.page_no or label not in fields or not colon:
@@ -331,7 +332,7 @@ def oracle_owned_description(source: SourceLine, page: RecognitionPage, rows: li
         if suffix.strip():
             continue
         left, top, right, bottom = line.bbox
-        if abs(sx - left) <= 0.025 and 0 <= sy - bottom <= max(0.08, 2 * (bottom - top)):
+        if left <= center and sx < right and 0 <= sy - bottom <= max(0.08, 2 * (bottom - top)):
             return True
         if -0.01 <= sx - right <= 0.05 and min(sb, bottom) > max(sy, top):
             return True
