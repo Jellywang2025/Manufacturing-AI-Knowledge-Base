@@ -27,6 +27,7 @@ class QualityRun(Base):
     alignment_rate: Mapped[float]
     dimensions: Mapped[list[dict[str, str | int | float]]] = mapped_column(JSON)
     raw_batches: Mapped[dict[str, list[int]] | None] = mapped_column(JSON)
+    allocation_batches: Mapped[dict[str, list[int]] | None] = mapped_column(JSON)
     gap_snapshot: Mapped[list[dict[str, JsonValue]] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

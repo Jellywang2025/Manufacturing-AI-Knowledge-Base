@@ -1,4 +1,5 @@
 from collections import defaultdict
+from dataclasses import dataclass
 from functools import partial
 from typing import Annotated
 
@@ -29,6 +30,7 @@ from app.modules.ingestion.quality_results import get_run, quality_view
 from app.modules.ingestion.quality_schemas import (
     Confirmation,
     FileFormat,
+    GapAtCheck,
     GapInput,
     GapPatch,
     GapView,
@@ -110,11 +112,18 @@ def _raw_batches(
     return raw_batches
 
 
+@dataclass(frozen=True)
+class CheckEvidence:
+    raw_batches: dict[str, list[int]]
+    allocation_batches: dict[str, list[int]]
+    gap_snapshot: list[GapAtCheck]
+
+
 def _record_check(
     db: Session,
     context: PermissionContext,
     findings: engine.Findings,
-    raw_batches: dict[str, list[int]],
+    evidence: CheckEvidence,
 ) -> tuple[QualityRun, list[QualityIssue]]:
     workspace_id = context.selected_workspace()
     dimensions = findings.dimensions()
@@ -128,8 +137,9 @@ def _record_check(
         overall_score=round(sum(rates) / len(rates), 2) if rates else 0,
         alignment_rate=next(entry.pass_rate for entry in dimensions if entry.code == "alignment"),
         dimensions=[entry.model_dump() for entry in dimensions],
-        raw_batches=raw_batches,
-        gap_snapshot=[gap.model_dump() for gap in gaps.remediation_gaps(db, workspace_id)],
+        raw_batches=evidence.raw_batches,
+        allocation_batches=evidence.allocation_batches,
+        gap_snapshot=[gap.model_dump() for gap in evidence.gap_snapshot],
     )
     db.add(run)
     db.flush()
@@ -149,14 +159,20 @@ def _record_check(
 
 def _evaluate(
     db: Session, raw: RawWorkspace, workspace_id: int,
-) -> tuple[engine.Findings, dict[str, list[int]]]:
+) -> tuple[engine.Findings, CheckEvidence]:
+    gap_snapshot = gaps.remediation_gaps(db, workspace_id)
     custom = gaps.custom_targets(db, workspace_id)
     batches = _raw_batches(db, workspace_id, custom)
     targets = gaps.supplement_targets(db, workspace_id)
+    allocation_batches: dict[str, list[int]] = defaultdict(list)
+    for batch_id, (kind, table) in targets.items():
+        if kind == gaps.ALLOCATION:
+            allocation_batches[table].append(batch_id)
+    evidence = CheckEvidence(batches, dict(allocation_batches), gap_snapshot)
     if raw.postgres:
-        return quality_pg.assess(raw, batches, targets, custom), batches
+        return quality_pg.assess(raw, batches, targets, custom), evidence
     tables, supplements = engine.read_evidence(raw, batches, targets, custom)
-    return engine.assess(tables, supplements, custom), batches
+    return engine.assess(tables, supplements, custom), evidence
 
 
 @router.post("/quality/checks", status_code=201)
@@ -171,8 +187,8 @@ def run_check(
         # 串行发布体检与补录复检，同工作空间的查询不受这把锁影响。
         raw.lock_writes(gaps.QUALITY_WRITE_KEY)
         authorize(lock_actor=False)
-        findings, batches = _evaluate(db, raw, workspace_id)
-        run, issues = _record_check(db, authorize(), findings, batches)
+        findings, evidence = _evaluate(db, raw, workspace_id)
+        run, issues = _record_check(db, authorize(), findings, evidence)
         db.commit()
     except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取当前工作空间的落仓数据，请稍后重试") from None
@@ -328,9 +344,9 @@ def upload_supplements(
         )
 
     def refresh_quality(raw: RawWorkspace) -> None:
-        findings, raw_batches = _evaluate(db, raw, workspace_id)
-        if raw_batches or get_run(db, workspace_id) is not None:
-            _record_check(db, context, findings, raw_batches)
+        findings, evidence = _evaluate(db, raw, workspace_id)
+        if evidence.raw_batches or get_run(db, workspace_id) is not None:
+            _record_check(db, context, findings, evidence)
 
     return gaps.upload_supplements(
         db,

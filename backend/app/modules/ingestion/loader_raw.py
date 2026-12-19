@@ -397,7 +397,10 @@ def land_scheduled_batch(
     workspace = context.selected_workspace()
     if batch.workspace_id != workspace:
         raise HTTPException(403, "批次不属于当前工作空间")
-    columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    try:
+        columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     db.add(batch)
     db.flush()
     raw = RawWorkspace(db.connection(), workspace)

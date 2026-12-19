@@ -83,6 +83,7 @@ def _records(
     cursor: Cursor,
     *,
     probe: bool = False,
+    through: Cursor | None = None,
 ):
     app_id, base, table = connection_ids(uri)
     headers = _auth(client, app_id, secret)
@@ -91,17 +92,25 @@ def _records(
         "automatic_fields": True,
         "sort": [{"field_name": options.modified_field, "desc": False}],
     }
+    conditions = []
     if cursor.timestamp:
-        body["filter"] = {
-            "conjunction": "and",
-            "conditions": [
-                {
-                    "field_name": options.modified_field,
-                    "operator": "isGreater",
-                    "value": ["ExactDate", str(cursor.timestamp - 1)],
-                }
-            ],
-        }
+        conditions.append(
+            {
+                "field_name": options.modified_field,
+                "operator": "isGreater",
+                "value": ["ExactDate", str(cursor.timestamp - 1)],
+            }
+        )
+    if through is not None:
+        conditions.append(
+            {
+                "field_name": options.modified_field,
+                "operator": "isLess",
+                "value": ["ExactDate", str(through.timestamp + 1)],
+            }
+        )
+    if conditions:
+        body["filter"] = {"conjunction": "and", "conditions": conditions}
     tokens = set()
     page: dict[str, str | int] = {"page_size": 1 if probe else 500}
     scanned = 0
@@ -119,7 +128,12 @@ def _records(
         if probe or result.get("has_more") is False:
             return
         following = result.get("page_token")
-        if not isinstance(following, str) or not following or following in tokens:
+        if (
+            not isinstance(following, str)
+            or not following
+            or following in tokens
+            or len(tokens) >= 1000
+        ):
             raise SourceInputError("飞书分页返回异常，已取消本次同步")
         tokens.add(following)
         page["page_token"] = following
@@ -144,8 +158,11 @@ def _cell(value: object) -> object:
 
 def _column_name(original: str) -> str:
     if (
-        original.isidentifier() and len(original) <= 128 and original == original.casefold()
-        and original not in _RESERVED and not original.startswith("feishu_col_")
+        original.isidentifier()
+        and len(original) <= 128
+        and original == original.casefold()
+        and original not in _RESERVED
+        and not original.startswith("feishu_col_")
     ):
         return original
     readable = re.sub(r"\W+", "_", original).strip("_").casefold()
@@ -158,11 +175,17 @@ def fetch_rows(
     secret: str,
     options: BitableOptions,
     cursor: Cursor,
+    *,
+    through: Cursor | None = None,
+    empty: bool = False,
 ) -> tuple[RawGrid, Cursor]:
+    if empty:
+        return ([_ID, _MODIFIED], []), cursor
     records: dict[str, tuple[int, dict]] = {}
     held_ids = set(cursor.ids)
+    end_ids = set(through.ids) if through is not None else set()
     with _client() as client:
-        for item in _records(client, uri, secret, options, cursor):
+        for item in _records(client, uri, secret, options, cursor, through=through):
             record_id, stamp, fields = (
                 item.get("record_id"),
                 item.get("last_modified_time"),
@@ -177,6 +200,11 @@ def fetch_rows(
             ):
                 raise SourceInputError(_FEISHU_ERROR)
             if stamp < cursor.timestamp or (stamp == cursor.timestamp and record_id in held_ids):
+                continue
+            if through and (
+                stamp > through.timestamp
+                or (stamp == through.timestamp and record_id not in end_ids)
+            ):
                 continue
             prior = records.get(record_id)
             if prior is None or stamp >= prior[0]:

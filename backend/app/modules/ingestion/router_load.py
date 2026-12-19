@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Upl
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
@@ -335,6 +336,9 @@ def _sync_source(
     settings: Settings = request.app.state.settings
     source = sources.snapshot(sources.source_for(db, workspace, datasource_id), cipher)
     previous_id = previous.id if previous else None
+    through = None
+    empty = False
+    publish_cursor = previous is None
     if previous is not None:
         if previous.sync_encrypted is None:
             raise HTTPException(409, "该批次未保存可重跑的同步配置")
@@ -344,7 +348,9 @@ def _sync_source(
         if instructions.version != source.version:
             raise HTTPException(409, "数据源配置已更新，请从当前配置发起同步")
         payload = instructions.sync
-        start = instructions.start(source)
+        start, through = instructions.start, instructions.end
+        empty = previous.status == "completed" and previous.row_count == 0
+        publish_cursor = previous.status == "failed" and start == sources.cursor_for(source, payload)
     else:
         assert payload is not None
         start = sources.cursor_for(source, payload)
@@ -353,30 +359,67 @@ def _sync_source(
     try:
         grid, advance = sources.read_source(
             settings, source, payload, start, local_fixture=context.is_fde_admin,
+            end=through, empty=empty,
         )
-        batch = sources.make_batch(source, payload, start, cipher, retry_of=previous_id)
-
-        def authorize_write() -> None:
-            current = require_web_permission("ingestion:datasource:sync")(
-                get_permission_context(request, db, credentials),
-            )
-            lock_organization(db, workspace)
-            require_fresh_web_authority(db, current, "ingestion:datasource:sync")
-            if current.selected_workspace() != workspace:
-                raise HTTPException(403, "批次不属于当前工作空间")
-            sources.check_source_write(
-                db, source, payload, start, advance if previous_id is None else None,
-            )
-
-        land_scheduled_batch(
-            db, context, batch, grid, payload.doc_no_column or (
-                "feishu_record_id" if source.options else None
-            ), authorize_write, writer=bitable.land if source.options else None,
-        )
-        db.commit()
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+    target_cursor = advance if publish_cursor else None
+
+    def authorize_write(*, publish: bool = False) -> None:
+        lock_organization(db, workspace)
+        current = require_web_permission("ingestion:datasource:sync")(
+            get_permission_context(request, db, credentials),
+        )
+        require_fresh_web_authority(db, current, "ingestion:datasource:sync")
+        if current.selected_workspace() != workspace:
+            raise HTTPException(403, "批次不属于当前工作空间")
+        sources.check_source_write(db, source, payload, start, target_cursor, publish=publish)
+
+    authorize_write()
+    batch = sources.make_batch(source, payload, start, cipher, retry_of=previous_id, end=advance)
+    db.add(batch)
+    db.flush()
+    batch_id = batch.id
+    db.commit()
+    try:
+        authorize_write()
+        land_scheduled_batch(
+            db, context, batch, grid, (payload.doc_no_column if grid[1] or not source.options else None) or (
+                "feishu_record_id" if source.options else None
+            ), lambda: authorize_write(publish=True), writer=bitable.land if source.options else None,
+        )
+        db.commit()
+    except (ValueError, SQLAlchemyError, OSError, HTTPException) as error:
+        db.rollback()
+        revoked = isinstance(error, HTTPException) and error.status_code in (401, 403, 404)
+        if _record_sync_failure(db, context, batch_id, revoked=revoked):
+            return BatchView.model_validate(batch)
+        if isinstance(error, HTTPException):
+            raise
+        raise HTTPException(503, "落仓未完成，请查看批次台账后重试") from None
     return BatchView.model_validate(batch)
+
+
+def _record_sync_failure(
+    db: Database, context: PermissionContext, batch_id: int, *, revoked: bool,
+) -> bool:
+    workspace = context.selected_workspace()
+    try:
+        batch = db.scalar(select(IngestionBatch).where(
+            IngestionBatch.id == batch_id, IngestionBatch.workspace_id == workspace,
+        ).with_for_update().execution_options(populate_existing=True))
+        if batch is None or batch.status != "processing":
+            return batch is not None and batch.status == "completed"
+        if revoked:
+            db.delete(batch)
+        else:
+            batch.status = "failed"
+            audit(db, context.user_id, workspace, "ingestion.batch.failed", batch_id,
+                  before={"status": "processing"}, after={"status": "failed", "batch_id": batch_id})
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+    return False
 
 
 @router.post("/datasources/{datasource_id}/sync", status_code=201)

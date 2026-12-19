@@ -198,6 +198,18 @@ def _key_pair(row: Row) -> tuple[str, str]:
     return text_value(row.get("work_order_no")), text_value(row.get("sales_order_no"))
 
 
+def valid_allocation(
+    work: Row | None, sales: Row | None, value: object,
+) -> Decimal | None:
+    quantity = decimal_value(value)
+    if (
+        work is None or sales is None or quantity is None or quantity <= 0
+        or text_value(work.get("product_code")) != text_value(sales.get("product_code"))
+    ):
+        return None
+    return quantity
+
+
 def _allocation_totals(
     tables: Tables, supplements: Tables, index: dict[str, dict[str, Row]]
 ) -> dict[str, Decimal]:
@@ -206,18 +218,10 @@ def _allocation_totals(
 
     def valid_quantity(row: Row, quantity_field: str) -> Decimal | None:
         work_no, sales_no = _key_pair(row)
-        work = index["raw_work_orders"].get(work_no)
-        sales = index["raw_sales_orders"].get(sales_no)
-        qty = decimal_value(row.get(quantity_field))
-        if (
-            work is None
-            or sales is None
-            or qty is None
-            or qty <= 0
-            or text_value(work.get("product_code")) != text_value(sales.get("product_code"))
-        ):
-            return None
-        return qty
+        return valid_allocation(
+            index["raw_work_orders"].get(work_no), index["raw_sales_orders"].get(sales_no),
+            row.get(quantity_field),
+        )
 
     source = {
         text_value(row.get("allocation_no")): row

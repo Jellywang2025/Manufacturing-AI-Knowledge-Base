@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import cast
 
 from fastapi import HTTPException
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,7 +17,8 @@ from app.modules.ingestion.loader_raw import RawGrid, target_table
 from app.modules.ingestion.models import Datasource, IngestionBatch
 from app.modules.ingestion.schemas import BitableOptions, DatasourceInput, DbType, SyncInput
 
-type Position = bitable.Cursor | int | None
+type Position = bitable.Cursor | relational.IntegerCursor | None
+_POSITION = TypeAdapter(Position)
 
 
 @dataclass(frozen=True)
@@ -36,14 +37,8 @@ class Source:
 class SyncInstructions(BaseModel):
     sync: SyncInput
     version: int
-    start_time: int = 0
-    start_ids: tuple[str, ...] = ()
-    start_watermark: int | None = None
-
-    def start(self, source: Source) -> Position:
-        if source.options is not None:
-            return bitable.Cursor(self.start_time, self.start_ids)
-        return self.start_watermark
+    start: Position = None
+    end: Position = None
 
 
 def source_for(
@@ -62,7 +57,7 @@ def source_for(
         )
         .execution_options(populate_existing=True)
     )
-    datasource = db.scalar(query.with_for_update() if lock else query)
+    datasource = db.scalar(query.with_for_update(key_share=True) if lock else query)
     if datasource is None:
         raise HTTPException(404, "只读数据源不存在")
     return datasource
@@ -174,18 +169,10 @@ def _cursor_key(config: SyncInput) -> str:
 
 
 def cursor_for(source: Source, config: SyncInput) -> Position:
-    entry = source.cursors.get(_cursor_key(config))
+    position = _POSITION.validate_python(source.cursors.get(_cursor_key(config)))
     if source.options is None:
-        return entry if isinstance(entry, int) and not isinstance(entry, bool) else None
-    if isinstance(entry, dict):
-        stamp, ids = entry.get("timestamp"), entry.get("ids")
-        if (
-            type(stamp) is int
-            and isinstance(ids, list)
-            and all(isinstance(item, str) for item in ids)
-        ):
-            return bitable.Cursor(stamp, tuple(cast(list[str], ids)))
-    return bitable.Cursor()
+        return position if isinstance(position, relational.IntegerCursor) else None
+    return position if isinstance(position, bitable.Cursor) else bitable.Cursor()
 
 
 def read_source(
@@ -195,13 +182,26 @@ def read_source(
     start: Position,
     *,
     local_fixture: bool,
+    end: Position = None,
+    empty: bool = False,
 ) -> tuple[RawGrid, Position]:
     validate_sync(source, config)
     if source.options is not None:
         assert isinstance(start, bitable.Cursor)
-        return bitable.fetch_rows(source.connection, source.password, source.options, start)
+        assert end is None or isinstance(end, bitable.Cursor)
+        return bitable.fetch_rows(
+            source.connection,
+            source.password,
+            source.options,
+            start,
+            through=end,
+            empty=empty,
+        )
     if config.incremental_column is not None:
-        assert config.query is not None and (start is None or isinstance(start, int))
+        assert config.query is not None and (
+            start is None or isinstance(start, relational.IntegerCursor)
+        )
+        assert end is None or isinstance(end, relational.IntegerCursor)
         return relational.fetch_increment(
             settings,
             source.workspace_id,
@@ -212,6 +212,8 @@ def read_source(
             config.incremental_column,
             start,
             allow_local_fixture=local_fixture,
+            through=end,
+            empty=empty,
         )
     return relational.fetch_rows(
         settings,
@@ -230,6 +232,8 @@ def check_source_write(
     config: SyncInput,
     start: Position,
     advance: Position,
+    *,
+    publish: bool = True,
 ) -> None:
     current = source_for(db, source.workspace_id, source.id, lock=True)
     if current.version != source.version:
@@ -242,12 +246,9 @@ def check_source_write(
         original = source.cursors.get(key)
         if entry != original or cursor_for(source, config) != start:
             raise HTTPException(409, "同步游标已更新，请重新同步")
-        value = (
-            {"timestamp": advance.timestamp, "ids": list(advance.ids)}
-            if isinstance(advance, bitable.Cursor)
-            else advance
-        )
-        current.sync_cursor = {**state, key: value}
+        if publish:
+            value = _POSITION.dump_python(advance, mode="json")
+            current.sync_cursor = {**state, key: value}
 
 
 def make_batch(
@@ -257,13 +258,13 @@ def make_batch(
     cipher: CredentialCipher,
     *,
     retry_of: int | None = None,
+    end: Position = None,
 ) -> IngestionBatch:
     instructions = SyncInstructions(
         sync=config,
         version=source.version,
-        start_time=start.timestamp if isinstance(start, bitable.Cursor) else 0,
-        start_ids=start.ids if isinstance(start, bitable.Cursor) else (),
-        start_watermark=start if isinstance(start, int) else None,
+        start=start,
+        end=end,
     )
     return IngestionBatch(
         workspace_id=source.workspace_id,

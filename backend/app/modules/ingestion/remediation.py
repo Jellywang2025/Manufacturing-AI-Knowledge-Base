@@ -11,12 +11,18 @@ from sqlalchemy.orm import Session
 
 from app.infra.raw_warehouse import RawFilter, RawWorkspace
 from app.modules.ingestion.data_gap_service import ALLOCATION, RECEIPT
-from app.modules.ingestion.quality_engine import PRIMARY_KEYS
+from app.modules.ingestion.quality_engine import PRIMARY_KEYS, valid_allocation
 from app.modules.ingestion.quality_models import QualityIssue
 from app.modules.ingestion.quality_results import get_run
 from app.modules.ingestion.quality_schemas import GapAtCheck
 from app.modules.ingestion.quality_values import decimal_value, text_value
 from app.modules.system.models import Department, User
+
+
+class RemediationSource(BaseModel):
+    sales_order_no: str
+    table_name: str
+    batch_id: int
 
 
 class RemediationBasis(BaseModel):
@@ -26,6 +32,7 @@ class RemediationBasis(BaseModel):
     field_name: str
     sales_order_nos: list[str]
     batch_ids: list[int]
+    related_sources: list[RemediationSource]
 
 
 class RemediationItem(BaseModel):
@@ -62,10 +69,12 @@ class Evidence:
         self,
         raw: RawWorkspace,
         batches: dict[str, list[int]],
+        allocation_batches: dict[str, list[int]],
         issues: Sequence[QualityIssue],
     ):
         self.raw = raw
         self.batches = batches
+        self.allocation_batches = allocation_batches
         targets: dict[str, set[str]] = defaultdict(set)
         for issue in issues:
             targets[issue.table_name].add(issue.raw_doc_no)
@@ -100,7 +109,7 @@ class Evidence:
         records = self.rows(
             table,
             {key: identifiers, "raw_doc_no": identifiers},
-            ("raw_doc_no", key, "sales_order_no", "ingest_batch_id"),
+            ("raw_doc_no", key, "sales_order_no", "ingest_batch_id", "invoice_no"),
         )
         found: dict[str, list[EvidenceRow]] = defaultdict(list)
         for record in records:
@@ -109,39 +118,155 @@ class Evidence:
                 found[number].append(record)
         return found
 
+    def _order_index(self, order_nos: set[str]) -> dict[str, tuple[object, object]]:
+        return {
+            text_value(number): (product, batch_id)
+            for number, product, batch_id in self.rows(
+                "raw_sales_orders",
+                {"sales_order_no": order_nos},
+                ("sales_order_no", "product_code", "ingest_batch_id"),
+            )
+        }
+
+    def _allocations(self, work_nos: set[str]) -> dict[str, set[tuple[str, str, int]]]:
+        work = {
+            text_value(key): (product, completed)
+            for key, product, completed in self.rows(
+                "raw_work_orders",
+                {"work_order_no": work_nos},
+                ("work_order_no", "product_code", "completed_quantity"),
+            )
+        }
+        raw_table = "raw_production_allocations"
+        original_keys = self.rows(raw_table, {"work_order_no": work_nos}, ("allocation_no",))
+        original = {
+            text_value(entry[0]): entry[1:]
+            for entry in self.rows(
+                raw_table,
+                {"allocation_no": {text_value(key[0]) for key in original_keys} - {""}},
+                (
+                    "allocation_no",
+                    "work_order_no",
+                    "sales_order_no",
+                    "allocated_quantity",
+                    "ingest_batch_id",
+                ),
+            )
+        }
+        supplements = {}
+        for table, ids in self.allocation_batches.items():
+            for work_no, order, qty, batch_id in self.raw.rows(
+                table,
+                ("work_order_no", "sales_order_no", "allocated_qty", "ingest_batch_id"),
+                ids,
+                relation=RawFilter("work_order_no", work_nos),
+            ):
+                pair = text_value(work_no), text_value(order)
+                earlier = supplements.get(pair)
+                if isinstance(batch_id, int) and (earlier is None or batch_id > earlier[2]):
+                    supplements[pair] = qty, table, batch_id
+        orders = self._order_index(
+            {text_value(entry[1]) for entry in original.values()} | {key[1] for key in supplements}
+        )
+
+        def valid(work_no: str, order_no: str, qty: object) -> Decimal | None:
+            left, right = work.get(work_no), orders.get(order_no)
+            return valid_allocation(
+                {"product_code": left[0]} if left is not None else None,
+                {"product_code": right[0]} if right is not None else None,
+                qty,
+            )
+
+        totals: dict[str, Decimal] = defaultdict(Decimal)
+        original_links: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
+        with localcontext() as ctx:
+            ctx.prec = 80
+            for work_value, order_value, quantity, batch_id in original.values():
+                work_no, order_no = text_value(work_value), text_value(order_value)
+                qty = valid(work_no, order_no, quantity)
+                if qty is not None and isinstance(batch_id, int):
+                    totals[work_no] += qty
+                    original_links[work_no, order_no].add((raw_table, batch_id))
+
+        for (work_no, order_no), (quantity, table, batch_id) in supplements.items():
+            qty = valid(work_no, order_no, quantity)
+            if qty is not None and decimal_value(work[work_no][1]) != totals.get(
+                work_no, Decimal(0)
+            ):
+                original_links[work_no, order_no] = {(table, batch_id)}
+
+        links: dict[str, set[tuple[str, str, int]]] = defaultdict(set)
+        for (work_no, order_no), entries in original_links.items():
+            links[work_no].update((order_no, table, batch_id) for table, batch_id in entries)
+        return links
+
+    def _referenced_orders(
+        self,
+        target: str,
+        field: str,
+    ) -> dict[str, set[tuple[str, str, int]]]:
+        identifiers = {
+            text_value(row[1]) for rows in self.records.get(target, {}).values() for row in rows
+        } - {""}
+        table = "raw_sales_orders"
+        matched = self.rows(table, {field: identifiers}, ("sales_order_no",))
+        orders = {text_value(number) for (number,) in matched} - {""}
+        latest = {
+            text_value(number): (text_value(reference), batch)
+            for number, reference, batch in self.rows(
+                table, {"sales_order_no": orders}, ("sales_order_no", field, "ingest_batch_id")
+            )
+        }
+        result: dict[str, set[tuple[str, str, int]]] = defaultdict(set)
+        for number, (reference, batch) in latest.items():
+            if reference in identifiers and isinstance(batch, int):
+                result[reference].add((number, table, batch))
+        return result
+
     def order_links(self, issues: Sequence[QualityIssue]) -> list[RemediationBasis]:
         work_nos = {
-            text_value(entry[1])
-            for issue in issues
-            if issue.table_name == "raw_work_orders"
-            for entry in self.records[issue.table_name].get(issue.raw_doc_no, [])
-            if text_value(entry[1])
+            text_value(row[1])
+            for rows in self.records.get("raw_work_orders", {}).values()
+            for row in rows
+        } - {""}
+        links = {
+            table: self._referenced_orders(table, field)
+            for table, field in (
+                ("raw_contracts", "contract_no"),
+                ("raw_customers", "customer_no"),
+                ("raw_opportunities", "opportunity_no"),
+            )
+            if table in self.records
         }
-        allocations: dict[str, set[tuple[str, int]]] = defaultdict(set)
-        for work, order, quantity, batch_id in self.rows(
-            "raw_production_allocations",
-            {"work_order_no": work_nos},
-            ("work_order_no", "sales_order_no", "allocated_quantity", "ingest_batch_id"),
-        ):
-            amount = decimal_value(quantity)
-            if (
-                text_value(order)
-                and amount is not None
-                and amount > 0
-                and isinstance(batch_id, int)
-            ):
-                allocations[text_value(work)].add((text_value(order), batch_id))
+        if work_nos:
+            links["raw_work_orders"] = self._allocations(work_nos)
+        invoices = {
+            text_value(row[4])
+            for rows in self.records.get("raw_payments", {}).values()
+            for row in rows
+        } - {""}
+        payments = {
+            text_value(invoice): (text_value(order), batch)
+            for invoice, order, batch in self.rows(
+                "raw_invoices",
+                {"invoice_no": invoices},
+                ("invoice_no", "sales_order_no", "ingest_batch_id"),
+            )
+        }
 
         result = []
         for issue in issues:
             entries = self.records[issue.table_name].get(issue.raw_doc_no, [])
             found = {text_value(entry[2]) for entry in entries} - {""}
             batches = {entry[3] for entry in entries if isinstance(entry[3], int)}
-            if issue.table_name == "raw_work_orders":
-                for entry in entries:
-                    for order, batch in allocations.get(text_value(entry[1]), set()):
-                        found.add(order)
-                        batches.add(batch)
+            related = set()
+            for entry in entries:
+                related.update(links.get(issue.table_name, {}).get(text_value(entry[1]), ()))
+                if issue.table_name == "raw_payments":
+                    order, batch = payments.get(text_value(entry[4]), ("", None))
+                    if order and isinstance(batch, int):
+                        related.add((order, "raw_invoices", batch))
+            found.update(order for order, _, _ in related)
             result.append(
                 RemediationBasis(
                     issue_id=issue.id,
@@ -150,6 +275,10 @@ class Evidence:
                     field_name=issue.field_name,
                     sales_order_nos=sorted(found),
                     batch_ids=sorted(batches),
+                    related_sources=[
+                        RemediationSource(sales_order_no=order, table_name=table, batch_id=batch)
+                        for order, table, batch in sorted(related)
+                    ],
                 )
             )
         return result
@@ -248,6 +377,7 @@ def build_remediation_order_payload(
     evidence = Evidence(
         RawWorkspace(db.connection(), workspace_id),
         batches,
+        run.allocation_batches or {},
         [issue for issue in issues if issue.id in matched_ids],
     )
     mapped = {

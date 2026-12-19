@@ -165,7 +165,9 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         queue.fail(claim, "只读源查询失败，请检查数据源和查询配置", retryable=True)
         return
     with queue.factory.begin() as db:
-        batch = sources.make_batch(source, config, start, cipher)
+        current(db, lock=True)
+        sources.check_source_write(db, source, config, start, advance, publish=False)
+        batch = sources.make_batch(source, config, start, cipher, end=advance)
 
         def authorize_write() -> None:
             current(db, lock=True)

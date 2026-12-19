@@ -3,6 +3,7 @@
 from collections import defaultdict
 from decimal import Decimal
 from typing import Any, cast
+from unicodedata import decimal
 
 import sqlalchemy as sa
 from sqlalchemy.sql.elements import ColumnElement
@@ -40,6 +41,13 @@ _STRIP = "".join(
         12288,
     )
 )
+# Decimal 接受 Unicode 十进制数字；先转为 PostgreSQL numeric 可识别的字符。
+_NON_ASCII_DIGITS = "".join(
+    char for code in range(128, 0x110000) if (char := chr(code)).isdecimal()
+)
+_ASCII_DIGITS = "".join(str(decimal(char)) for char in _NON_ASCII_DIGITS)
+_CLOCK = r"(?:[01][0-9]|2[0-3])(?:[0-5][0-9](?:[0-5][0-9])?|:[0-5][0-9](?::[0-5][0-9])?)?"
+_ISO_TIME = rf"^{_CLOCK}(?:[.,][0-9]+)?(?:Z|[+-]{_CLOCK}(?:[.,][0-9]+)?)?$"
 
 
 def _value(field: Expr) -> Expr:
@@ -47,19 +55,27 @@ def _value(field: Expr) -> Expr:
 
 
 def _number(field: Expr) -> Expr:
+    number = sa.func.translate(field, _NON_ASCII_DIGITS + "_", _ASCII_DIGITS)
+    parts = sa.func.lower(number)
+    exponent_text = sa.func.split_part(parts, "e", 2)
+    exponent = sa.case(
+        (sa.func.pg_input_is_valid(exponent_text, "integer"), sa.cast(exponent_text, sa.Integer)),
+        else_=0,
+    )
+    decimals = sa.func.length(sa.func.split_part(sa.func.split_part(parts, "e", 1), ".", 2))
     numeric = sa.case(
         (
             sa.and_(
-                field.op("~")(r"^[+-]?(\d+(\.\d*)?|\.\d+)([Ee][+-]?\d+)?$"),
-                sa.func.pg_input_is_valid(field, "numeric"),
+                number.op("~")(r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([Ee][+-]?[0-9]+)?$"),
+                sa.func.pg_input_is_valid(number, "numeric"),
             ),
-            sa.cast(field, sa.Numeric()),
+            sa.cast(number, sa.Numeric()),
         ),
     )
     return sa.case(
         (
             sa.or_(
-                numeric == 0,
+                sa.and_(numeric == 0, (sa.cast(exponent, sa.BigInteger) - decimals).between(-28, 28)),
                 sa.and_(
                     sa.func.abs(numeric) >= Decimal("1e-28"), sa.func.abs(numeric) < Decimal("1e29")
                 ),
@@ -70,20 +86,31 @@ def _number(field: Expr) -> Expr:
 
 
 def _date(field: Expr) -> Expr:
-    day = sa.case(
-        (field.op("~")(r"^\d{8}($|[Tt ])"), sa.func.substr(field, 1, 8)),
-        (field.op("~")(r"^\d{4}-\d{2}-\d{2}($|[Tt ])"), sa.func.substr(field, 1, 10)),
+    week = sa.func.regexp_substr(
+        field,
+        r"^(?:[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])(-[1-7])?"
+        r"|[0-9]{4}W(0[1-9]|[1-4][0-9]|5[0-3])[1-7]?)",
     )
-    # 仅接受明确的 ISO 日期或日期时间，避免 PostgreSQL 的会话日期格式和模糊值。
-    return sa.case(
+    week_parts = sa.func.regexp_replace(week, r"^([0-9]{4})-?W([0-9]{2})-?([1-7]?)$", r"\1-\2-\3")
+    iso_week = sa.case((sa.func.length(week_parts) == 8, week_parts.concat("1")), else_=week_parts)
+    week_format = "IYYY-IW-ID"
+    week_date = sa.case(
         (
-            sa.and_(
-                sa.func.pg_input_is_valid(day, "date"),
-                sa.or_(field == day, sa.func.pg_input_is_valid(field, "timestamp")),
-            ),
-            sa.cast(day, sa.Date()),
+            sa.and_(iso_week.is_not(None), ~iso_week.startswith("0000")),
+            sa.func.to_date(iso_week, week_format),
         ),
     )
+    # 用回读剔除没有第 53 周的年份，并保留普通 ISO 与 ISO 周日期的旧口径。
+    prefix = sa.func.coalesce(
+        week,
+        sa.func.regexp_substr(field, r"^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})"),
+    )
+    day = sa.case(
+        (sa.func.to_char(week_date, week_format) == iso_week, week_date),
+        (sa.func.pg_input_is_valid(prefix, "date") & week.is_(None), sa.cast(prefix, sa.Date())),
+    )
+    suffix = sa.func.substr(field, sa.func.length(prefix) + 2)
+    return sa.case((sa.or_(field == prefix, suffix.op("~")(_ISO_TIME)), day))
 
 
 def _latest(rows: CTE, *keys: str) -> CTE:
@@ -101,7 +128,11 @@ def _latest(rows: CTE, *keys: str) -> CTE:
         .where(*(col.is_not(None) for col in columns))
         .cte()
     )
-    return sa.select(*(ranked.c[col.key] for col in rows.c)).where(ranked.c.__raw_latest_rank == 1).cte()
+    return (
+        sa.select(*(ranked.c[col.key] for col in rows.c))
+        .where(ranked.c.__raw_latest_rank == 1)
+        .cte()
+    )
 
 
 def _supplied(raw: RawWorkspace, batches: dict[str, list[int]], fields: tuple[str, ...]) -> CTE:

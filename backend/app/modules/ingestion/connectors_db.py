@@ -4,6 +4,7 @@ import socket
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
@@ -216,7 +217,8 @@ def sqlite_source_path(
     assert url.database is not None
     try:
         path = Path(url.database).resolve(strict=True)
-        source_root = settings.ingestion_source_dir.resolve() / str(workspace_id)
+        source_dir = settings.ingestion_source_dir or settings.storage_local_root.parent / "sources"
+        source_root = source_dir.resolve() / str(workspace_id)
         metadata = make_url(settings.database_url.get_secret_value())
         if metadata.get_backend_name() == "sqlite" and metadata.database not in {
             None,
@@ -359,11 +361,20 @@ def fetch_rows(
     )
 
 
+@dataclass(frozen=True)
+class IntegerCursor:
+    column: str
+    watermark: int
+
+
 def incremental_query(
     value: str,
     db_type: DbType,
     field: str,
-    after: int | None,
+    after: IntegerCursor | None,
+    through: IntegerCursor | None = None,
+    *,
+    empty: bool = False,
 ) -> str:
     query = readonly_query(value, db_type)
     dialect = _DIALECTS[db_type]
@@ -390,9 +401,26 @@ def incremental_query(
     if after is not None:
         wrapper = wrapper.where(
             exp.GT(
-                this=exp.column(field, table="source_rows"),
-                expression=exp.Literal.number(after),
+                this=exp.Column(
+                    this=exp.to_identifier(after.column, quoted=True),
+                    table=exp.to_identifier("source_rows"),
+                ),
+                expression=exp.Literal.number(after.watermark),
             )
+        )
+    if through is not None:
+        wrapper = wrapper.where(
+            exp.LTE(
+                this=exp.Column(
+                    this=exp.to_identifier(through.column, quoted=True),
+                    table=exp.to_identifier("source_rows"),
+                ),
+                expression=exp.Literal.number(through.watermark),
+            )
+        )
+    if empty:
+        wrapper = wrapper.where(
+            exp.EQ(this=exp.Literal.number(1), expression=exp.Literal.number(0))
         )
     return wrapper.sql(dialect=dialect, unsupported_level=ErrorLevel.RAISE)
 
@@ -405,17 +433,19 @@ def fetch_increment(
     password: str,
     query: str,
     field: str,
-    after: int | None,
+    after: IntegerCursor | None,
     *,
     allow_local_fixture: bool,
-) -> tuple[tuple[list[str], list[tuple[object, ...]]], int | None]:
+    through: IntegerCursor | None = None,
+    empty: bool = False,
+) -> tuple[tuple[list[str], list[tuple[object, ...]]], IntegerCursor | None]:
     grid = _fetch(
         settings,
         workspace,
         db_type,
         uri,
         password,
-        incremental_query(query, db_type, field, after),
+        incremental_query(query, db_type, field, after, through, empty=empty),
         allow_local_fixture=allow_local_fixture,
     )
     columns, rows = grid
@@ -429,11 +459,12 @@ def fetch_increment(
             type(key) is not int
             or not -(2**63) <= key < 2**63
             or key in seen
-            or (after is not None and key <= after)
+            or (after is not None and key <= after.watermark)
+            or (through is not None and key > through.watermark)
         ):
             raise SourceInputError("关系库增量列须为唯一且递增的整数")
         seen.add(key)
-    return grid, max(seen) if seen else after
+    return grid, IntegerCursor(columns[slots[0]], max(seen)) if seen else after
 
 
 def test_connection(

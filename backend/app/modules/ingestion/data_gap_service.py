@@ -168,11 +168,14 @@ def update_gap(
             db, workspace_id, gap.gap_type, changes.get("target_table", gap.target_table),
             changes.get("target_field", gap.target_field),
         )
-        if (table, field) != (gap.target_table, gap.target_field) and db.scalar(
-            select(DataGapSupplement.id).where(
+        bound = gap.target_table is not None and gap.target_field is not None
+        if (
+            bound and (table, field) != (gap.target_table, gap.target_field)
+            and db.scalar(select(DataGapSupplement.id).where(
                 DataGapSupplement.workspace_id == workspace_id, DataGapSupplement.gap_id == gap.id,
-            ).limit(1)
-        ) is not None:
+                DataGapSupplement.status.in_(("processing", "completed")),
+            ).limit(1)) is not None
+        ):
             raise HTTPException(409, "已登记补录的缺口不能更换目标字段")
         changes.update(target_table=table, target_field=field)
     before = {"status": gap.status, "gap_type": gap.gap_type}
