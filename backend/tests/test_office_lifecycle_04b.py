@@ -13,6 +13,7 @@ from openpyxl import Workbook
 from PIL import Image, ImageFont
 from pptx import Presentation
 from pptx.util import Inches
+from sqlalchemy import select
 
 from app.core.policy import PermissionContext
 from app.infra.worker_queue import Task, ticks
@@ -194,6 +195,23 @@ def test_ac02_queued_recognition_reports_each_completed_page_and_retries(
     assert (final.json()["current_page"], final.json()["total_pages"]) == (3, 3)
     assert [page["page_no"] for page in final.json()["pages"]] == [1, 2, 3]
     assert calls == [1, 2, 1, 2, 3]
+
+
+@pytest.mark.case_account_logins("parent")
+def test_ac02_old_ready_job_with_no_worker_id_notifies_the_index_consumer(users: LibraryUsers) -> None:
+    original = upload(users, "COMPANY")
+    wait_for_ready(users, int(original))
+    app = cast(FastAPI, users.client.app)
+    with app.state.session_factory.begin() as db:
+        job = db.get_one(RecognitionJob, original)
+        job.worker_task_id = None
+    deleted = users.client.delete(document_url(original), headers=users.admin)
+    assert_status(deleted, 204)
+    with app.state.session_factory() as db:
+        tasks = db.scalars(select(Task).where(
+            Task.workspace_id == users.workspace_id, Task.kind == "index_recognition",
+        ))
+        assert {"document_id": original, "recognition_id": None} in [task.payload for task in tasks]
 
 
 @pytest.mark.case_account_logins("parent")

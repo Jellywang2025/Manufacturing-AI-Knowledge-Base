@@ -11,10 +11,11 @@ from unicodedata import normalize
 from pydantic import BaseModel, Field
 
 from app.modules.knowledge.ocr_release import (
-    CONTRACT_NUMBER,
     CRITICAL_TEXT,
     DESCRIPTION_CONFIDENCE,
     DESCRIPTION_LABELS,
+    adjoining_code,
+    ends_with_contract_number_label,
 )
 from app.modules.knowledge.review_types import (
     PARAMETER,
@@ -256,7 +257,13 @@ def page_lines(page: RecognitionPage) -> list[CandidateLine]:
     for line in lines:
         text = normalized(line.text)
         sources = [line]
-        if text.endswith(":"):
+        if page.source == "LOCAL_CPU" and ends_with_contract_number_label(text):
+            neighbors = [other for other in lines if adjoining_code(line, other)]
+            sources.extend(neighbors)
+            text = text.rstrip(":") + ":"
+            if len(neighbors) == 1:
+                text += normalized(neighbors[0].text)
+        elif text.endswith(":"):
             x1, y1, x2, y2 = line.bbox
             neighbor = min(
                 (
@@ -389,18 +396,23 @@ CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
 UNSPECIFIED_NUMBER = {"无", "空", "未知", "待定", "待核", "暂无", "同上", "不明", "未填"}
 
 
-def scan_text_fact(line: CandidateLine) -> Fact | None:
+def scan_text_fact(line: CandidateLine, *, hold_critical: bool = False) -> Fact | None:
     label, separator, value = line.text.partition(":")
     if not separator:
         return None
     label, value = label.strip(), value.strip().rstrip("。")
-    contract_label = CONTRACT_NUMBER.search(label)
-    if contract_label is not None and contract_label.end() == len(label):
+    reason = None
+    if hold_critical:
+        reason = quality_issue(line.sources) or "扫描件关键值须对照原件核准"
+    if ends_with_contract_number_label(label):
         valid = CONTRACT_ID_VALUE.fullmatch(value) and value not in UNSPECIFIED_NUMBER
-        return fact("contract_number", "合同编号", value if valid else None, line.sources)
+        return fact("contract_number", "合同编号", value if valid else None, line.sources, reason=reason)
     if label in {"签订日期", "签署日期", "签订时间"}:
         token = DATE.fullmatch(value)
-        return fact("signed_date", "签订日期", calendar_value(token) if token else None, line.sources)
+        return fact(
+            "signed_date", "签订日期", calendar_value(token) if token else None,
+            line.sources, reason=reason,
+        )
     if field := DESCRIPTION_LABELS.get(label):
         valid = 1 <= len(value) <= 160 and not CRITICAL_TEXT.search(value)
         return fact(
@@ -1004,7 +1016,7 @@ def extract(pages: list[RecognitionPage]) -> list[Fact]:
             if delivery_title:
                 title = line.sources[0]
                 continue
-            result = scan_text_fact(line) if page.source == "LOCAL_CPU" else None
+            result = scan_text_fact(line, hold_critical=True) if page.source == "LOCAL_CPU" else None
             if result is None:
                 result = commercial_fact(line)
             if result is None:

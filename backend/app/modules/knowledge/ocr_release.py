@@ -32,20 +32,24 @@ CRITICAL_TEXT = re.compile(
 STANDALONE_CODE = re.compile(r"[^\W_][\w./\-]{0,119}")
 CLAUSE_SEPARATOR = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
 AMOUNT_LABEL = re.compile(
-    r"合同\s*(?:的\s*)?(?:总?价款|总?金额|总价|总额|汇总)|"
-    r"总价款|总金额|总价|总额|价税合计|预付(?:款|金额|比例)|首付(?:款|金额|比例|占比)|单价|小计"
+    r"(?:合同|协议)\s*(?:的\s*)?(?:总?价款|款项|总?金额|总价|总额|汇总|(?:不)?含税价(?:格)?)|"
+    r"总价款|总金额|总价|总额|含税价|价税合计|共计|合计|预付(?:款|金额|比例)|"
+    r"首付(?:款|金额|比例|占比)|单价|小计"
 )
 DATE_LABEL = re.compile(r"(?:签订|签署|付款|验收|交付|交货|供货)(?:日期|时间|期限)")
 OTHER_AGREEMENT = re.compile(
     r"(?:上一|另一|前一)(?:份|笔|宗|个)?[^:，,。；;]{0,12}?合同|(?:历史|既往|旧)合同"
 )
-CURRENT_AGREEMENT = re.compile(r"本合同|当前合同")
+CURRENT_AGREEMENT = re.compile(r"(?:本|当前|该|新)(?:合同|协议)")
 INCIDENTAL_CHARGE = re.compile(r"押金|保证金|保险费|保费|运输费|运费|装卸费|手续费|仓储费")
 AMOUNT_TOKEN = re.compile(
     r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|"
     r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+\s*[元圆角分]"
 )
-CALENDAR_TOKEN = re.compile(r"\d{4}\s*年.{1,15}[月日号]|\d{4}[-/]\d{1,2}[-/]\d{1,2}")
+CALENDAR_TOKEN = re.compile(
+    r"(?:\d{4}|[〇○零一二三四五六七八九两壹贰叁肆伍陆柒捌玖]{4})\s*年.{1,15}[月日号]|"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+)
 
 
 def is_critical_clause(text: str) -> bool:
@@ -56,9 +60,13 @@ def is_critical_clause(text: str) -> bool:
         other = OTHER_AGREEMENT.search(text)
         return not (
             len(amounts) == 1 and other is not None and other.start() <= amounts[0].start()
+            and len(AMOUNT_TOKEN.findall(text[amounts[0].end():])) == 1
             and not CURRENT_AGREEMENT.search(text)
         )
-    if INCIDENTAL_CHARGE.search(text) and not CALENDAR_TOKEN.search(text):
+    if (
+        INCIDENTAL_CHARGE.search(text) and not CALENDAR_TOKEN.search(text)
+        and not CURRENT_AGREEMENT.search(text)
+    ):
         # 一个金额与独立费用可对应。金额并列或夹带日期时保留复核。
         return len(AMOUNT_TOKEN.findall(text)) > 1
     return CRITICAL_TEXT.search(text) is not None
@@ -77,6 +85,11 @@ def scan_material_text(text: str) -> str:
 
 def line_text(line: SourceLine) -> str:
     return normalize("NFKC", line.text).strip()
+
+
+def ends_with_contract_number_label(text: str) -> bool:
+    tag = CONTRACT_NUMBER.search(text)
+    return tag is not None and tag.end() == len(text)
 
 
 def adjoining_code(label: SourceLine, line: SourceLine) -> bool:
@@ -98,9 +111,7 @@ def mark_scan_review(lines: list[SourceLine]) -> None:
         line.from_scan = True
         line.scan_whole_line = line.scan_whole_line or not scan_material_text(line.text)
     for label in lines:
-        text = line_text(label)
-        tag = CONTRACT_NUMBER.search(text)
-        if tag is not None and tag.end() == len(text):
+        if ends_with_contract_number_label(line_text(label)):
             for candidate in lines:
                 if adjoining_code(label, candidate):
                     candidate.scan_whole_line = True

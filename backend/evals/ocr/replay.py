@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
@@ -20,6 +21,13 @@ from app.modules.knowledge.review_types import RecognitionPage
 HERE = Path(__file__).resolve().parent
 CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
+ORACLE_VALUE = re.compile(r"\d|[壹贰叁肆伍陆柒捌玖拾佰仟万元〇零一二三四五六七八九十]+[年月日元]")
+ORACLE_CODE = re.compile(r"[A-Z]{1,8}[-/][A-Z./-]{1,40}")
+ORACLE_CLAUSES = re.compile(r"[\n；。;！？!]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
+ORACLE_INDEPENDENT_FEE = re.compile(
+    r"(?:人民币)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?元"
+    r"(?:另?支付|用于|缴纳)(?:运输|物流|装卸|包装)?(?:保费|运费|费用)"
+)
 
 
 class Row(NamedTuple):
@@ -66,6 +74,26 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
     return recognize(render_corpus(), True, provider)
 
 
+def located_value(row: Row, line_text: str) -> str:
+    text = normalize("NFKC", line_text).strip()
+    if ":" in text:
+        return text.partition(":")[2].strip()
+    return text.removeprefix(row.label).strip()
+
+
+def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
+    # 冻结合成版式中的关键值都需人工核准。独立费用须作为明确的完整条款出现。
+    material = "\n".join(item.text for item in recognized_material(1, case, [page]))
+    leaked = []
+    for part in ORACLE_CLAUSES.split(normalize("NFKC", material)):
+        clause = part.strip()
+        if not ORACLE_INDEPENDENT_FEE.fullmatch(clause) and (
+            ORACLE_VALUE.search(clause) or ORACLE_CODE.fullmatch(clause)
+        ):
+            leaked.append(clause)
+    return leaked
+
+
 def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
     critical_total = noncritical_total = critical_detected = noncritical_released = 0
     critical_false_releases = []
@@ -79,8 +107,8 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
         # 回放只复用引擎输出及原图检查，放行规则每轮使用当前生产代码。
         mark_scan_review(page.lines)
         facts = {fact.field: fact for fact in extract([page])}
-        raw_material = normalize(
-            "NFKC", "\n".join(item.text for item in recognized_material(1, case, [page])),
+        raw_critical_leaks.extend(
+            (case, page.page_no, clause) for clause in unexpected_raw_values(page, case)
         )
         expected = {row.field for row in rows}
         critical_false_releases.extend(
@@ -95,15 +123,11 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
             critical = row.field in CRITICAL
             if critical:
                 critical_total += 1
-                critical_detected += int(result is not None and bool(result.evidence))
+                if result is not None:
+                    critical_detected += int(any(located_value(row, item.text) for item in result.evidence))
                 if status == "READY":
                     # 冻结样本是扫描件，原值须经人工核准才能成为正式证据。
                     critical_false_releases.append((case, row.field, row.value, reading))
-                for line in result.evidence if result else ():
-                    recognized = normalize("NFKC", line.text)
-                    value = recognized.partition(":")[2].strip() or recognized
-                    if value in raw_material:
-                        raw_critical_leaks.append((case, row.field, value))
             else:
                 noncritical_total += 1
                 if status == "READY":

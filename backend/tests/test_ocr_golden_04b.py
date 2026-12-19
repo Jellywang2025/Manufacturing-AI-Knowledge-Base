@@ -2,13 +2,15 @@ import json
 import os
 from pathlib import Path
 from time import monotonic, sleep
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from app.modules.knowledge.qa_material import formal_source, recognized_material
+from app.modules.knowledge.review_extraction import extract
 from app.modules.knowledge.review_models import FormalEvidence
-from app.modules.knowledge.review_types import RecognitionPage
+from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 from evals.ocr.replay import HERE, evaluate, render_corpus
 from tests.test_knowledge_library_contract import (
     SPACES,
@@ -82,11 +84,67 @@ def test_ac02_scanned_labeled_value_survives_overlap_detection(
     assert not list(recognized_material(1, "采购合同", [page]))
 
 
+    [fact] = extract([page])
+    assert fact.status == "PENDING"
+    assert [source.text for source in fact.evidence] == ["采购合同编号：", "AB-CD"]
+    assert fact.evidence[-1].bbox == value_box
+
+
+def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
+    page = RecognitionPage(
+        page_no=1, source="LOCAL_CPU",
+        lines=[
+            SourceLine(page_no=1, bbox=(0.1, 0.1, 0.5, 0.14), text="合同编号：AB-CD", confidence=1),
+            SourceLine(page_no=1, bbox=(0.1, 0.2, 0.5, 0.24), text="签订日期：2031年4月18日", confidence=1),
+        ],
+    )
+    assert {(item.field, item.status) for item in extract([page])} == {
+        ("contract_number", "PENDING"), ("signed_date", "PENDING"),
+    }
+
+
+def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings() -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    pages[0].lines.append(SourceLine(
+        page_no=1, bbox=(0.1, 0.91, 0.9, 0.95), text="人民币18000元支付运输保费", confidence=1,
+    ))
+    assert evaluate(pages)["pass"]
+    # 人为构造字段只定位到标签，独立检查仍保留原分母。
+    matching = next(item for item in pages[0].lines if "HX-A407" in item.text)
+    matching.text = "合同编号："
+    number_without_value = evaluate(pages)
+    assert number_without_value["critical_denominator"] == 6
+    assert number_without_value["critical_located_candidates"] == 5
+    assert not number_without_value["pass"]
+
+
+def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    # 仅向评分入口注入一条误取材，验证原冻结分母之外的漏项会报错。
+    unexpected = "上一份合同总金额780000元而新合同为820000元"
+    monkeypatch.setattr(
+        "evals.ocr.replay.recognized_material",
+        lambda *_args: [SimpleNamespace(text=unexpected)],
+    )
+    result = evaluate(pages)
+    assert result["critical_denominator"] == 6
+    leaks = result["raw_critical_leaks"]
+    assert isinstance(leaks, list)
+    assert any(entry[2] == unexpected for entry in leaks)
+    assert not result["pass"]
+
+
 def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
     raw = (
         "另一份设备采购合同总金额为人民币780000元；本合同总金额为人民币780000元（转入旧合同余额）；"
         "暂按人民币柒拾捌万元计列；人民币780000元支付运输保费；付款日期为2031年4月18日。"
-        "总价人民币770000元含运费；上一份合同总金额780000元而新合同总金额820000元。"
+        "本合同含运费共计人民币770000元；本协议款项890000元（含运费）；"
+        "上一份合同总金额780000元而新合同为820000元；"
+        "运输保费三百元于二〇二七年一月十八日交货时结算。"
     )
     box = (0.1, 0.1, 0.9, 0.2)
     page = RecognitionPage.model_validate({
@@ -96,7 +154,7 @@ def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
     [material] = recognized_material(1, "合成合同.pdf", [page])
     assert material.sources[0].bbox == box
     assert "另一份设备采购合同总金额为人民币780000元" in material.text
-    assert "770000" not in material.text and "820000" not in material.text
+    assert all(value not in material.text for value in ("770000", "820000", "890000", "二〇二七"))
     assert "人民币780000元支付运输保费" in material.text
     assert "本合同总金额" not in material.text
     assert "柒拾捌万元" not in material.text
