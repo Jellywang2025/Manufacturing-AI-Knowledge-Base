@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from json import loads
 
 import knowledge_qa_support as external_model
 import pytest
@@ -176,41 +177,52 @@ def active_version(client: TestClient, auth: Auth, card: str, method: str, day: 
 
 
 @dataclass(frozen=True)
-class PlaybookWarehouseRefs:
-    sales: ObjectId
-    mapping: ObjectId
-    shipment_batch: ObjectId
-    ruling: ObjectId
-    card: str
-
-
-@dataclass(frozen=True)
-class PlaybookWarehouse:
-    client: TestClient
-    admin: Auth
-    actors: tuple[Account, ...]
-    refs: PlaybookWarehouseRefs
-
-
-@dataclass(frozen=True)
 class PlaybookSeed:
     workspace: ObjectId
     identities: tuple[AccountIdentity, ...]
-    refs: PlaybookWarehouseRefs
+    sales: ObjectId
+    today: date
+    mapping: ObjectId
+    shipment_batch: ObjectId
+    ruling: ObjectId
+    ruling_card: str
+    contract_record: str
+    documents: tuple[tuple[str, ObjectId, str, str], ...]
 
     @classmethod
-    def capture(cls, warehouse: PlaybookWarehouse) -> "PlaybookSeed":
+    def capture(cls, prepared: PlaybookCase) -> "PlaybookSeed":
+        actors = (
+            prepared.chair, prepared.manager, prepared.employee, prepared.dept_reader,
+            prepared.custom_reader, prepared.union_reader, prepared.domain_denied,
+            prepared.outsider,
+        )
         return cls(
-            int(warehouse.admin["X-Workspace-Id"]),
-            tuple(actor.identity for actor in warehouse.actors),
-            warehouse.refs,
+            int(prepared.admin["X-Workspace-Id"]), tuple(actor.identity for actor in actors),
+            prepared.sales, prepared.today, prepared.mapping, prepared.shipment_batch,
+            prepared.ruling, prepared.ruling_card, prepared.contract_record,
+            tuple(
+                (name, evidence.id, serialized(evidence.source), evidence.url)
+                for name, evidence in prepared.documents.items()
+            ),
         )
 
-    def open(self, client: TestClient, environment: dict[str, str]) -> PlaybookWarehouse:
+    def open(
+        self, client: TestClient, environment: dict[str, str], traffic: ModelTraffic,
+    ) -> PlaybookCase:
         token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
-        return PlaybookWarehouse(
+        chair, manager, employee, dept, custom, union, denied, outsider = (
+            actor.enter(client) for actor in self.identities
+        )
+        return PlaybookCase(
             client, headers(token["access_token"], self.workspace),
-            tuple(actor.enter(client) for actor in self.identities), self.refs,
+            chair, manager, employee, dept, custom, union, denied, outsider,
+            self.sales, self.today, self.mapping, self.shipment_batch,
+            self.ruling, self.ruling_card, self.contract_record,
+            {
+                name: DocumentEvidence(doc, loads(evidence), url)
+                for name, doc, evidence, url in self.documents
+            },
+            traffic,
         )
 
 
@@ -229,7 +241,7 @@ def playbook_case(
     model_traffic.answer = MODEL_ADVICE
     today = datetime.now(BUSINESS_TZ).date()
 
-    def provision(client: TestClient) -> PlaybookWarehouse:
+    def provision(client: TestClient) -> PlaybookCase:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "playbook-case", "合成经营案例工厂")["id"]
         other = create_workspace(client, token, "playbook-peer", "其他经营案例工厂")["id"]
@@ -339,17 +351,6 @@ def playbook_case(
         checked(confirmed, 200, 201)
         assert (confirmed.json()["version_id"], Decimal(confirmed.json()["value"])) == (ruling, 130)
 
-        return PlaybookWarehouse(
-            client, admin, (chair, manager, employee, dept, custom, union, denied, outsider),
-            PlaybookWarehouseRefs(sales, mapping["id"], shipment_batch, ruling, card),
-        )
-
-    with prepared_sqlite_case(
-        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
-        provision, PlaybookSeed.capture, lambda client, seed: seed.open(client, isolated_env),
-    ) as warehouse:
-        client, admin = warehouse.client, warehouse.admin
-        chair, manager, employee, dept, custom, union, denied, outsider = warehouse.actors
         chairman, staff, lead = [
             Member(user.id, user.username, user.auth)
             for user in (
@@ -415,7 +416,7 @@ def playbook_case(
             422,
         )
 
-        yield PlaybookCase(
+        return PlaybookCase(
             client,
             admin,
             chair,
@@ -426,16 +427,24 @@ def playbook_case(
             union,
             denied,
             outsider,
-            warehouse.refs.sales,
+            sales,
             today,
-            warehouse.refs.mapping,
-            warehouse.refs.shipment_batch,
-            warehouse.refs.ruling,
-            warehouse.refs.card,
+            mapping["id"],
+            shipment_batch,
+            ruling,
+            card,
             contract["id"],
             documents,
             model_traffic,
         )
+
+    # 快检套用已完成的资料输入。全链路慢检仍现场上传、识别、挂接及校验原文。
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, today,
+        provision, PlaybookSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env, model_traffic),
+    ) as prepared:
+        yield prepared
 
 
 def run_analysis(case: PlaybookCase, actor: Account, scene: str) -> JsonObject:
@@ -466,6 +475,8 @@ def formal_anchor(result: JsonObject, source: DocumentEvidence) -> JsonObject:
     return anchor
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_existing_public_data_scope_and_document_anchors_are_available(
     playbook_case: PlaybookCase,
 ) -> None:

@@ -360,6 +360,8 @@ def test_ac05_existing_upload_and_current_acl_expose_complete_mixed_pages(
     assert_status(case.client.get(case.url("preview?page=3"), headers=case.outsider.auth), 403, 404)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_mixed_pdf_uses_independent_facts_and_forced_ocr_reads_every_page(
     review_case: ReviewCase,
 ) -> None:
@@ -491,6 +493,8 @@ def test_ac07_pending_and_typical_sample_support_confirmation_and_partial_review
     assert "parameter_continuation" not in formal(case)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac08_batch_correction_rebuilds_formal_evidence_and_preserves_old_reference(
     review_case: ReviewCase,
 ) -> None:

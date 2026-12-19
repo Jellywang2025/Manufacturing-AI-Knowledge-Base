@@ -360,7 +360,10 @@ def test_ac06_fde_token_expires_and_never_accepts_year_long_access(case: Case) -
         asyncio.run(verify(origin))
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 def test_ac06_governance_protocol_reads_its_space_without_publication(
     case: Case, transport: str
 ) -> None:

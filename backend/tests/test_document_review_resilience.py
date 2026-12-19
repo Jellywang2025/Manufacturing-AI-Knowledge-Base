@@ -30,6 +30,8 @@ from app.modules.knowledge.review_types import RecognitionPage, SourceLine
 from app.modules.knowledge.table_review import document_tables
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_retry_preserves_manual_value_and_evidence_history(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -512,6 +514,8 @@ def test_headerless_electronic_continuation_preserves_cells_and_applies_reviewed
 
 
 @pytest.mark.parametrize(("header_lines", "pieces"), [(1, 1), (10, 1), (10, 4)])
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_electronic_header_above_smaller_scan_still_runs_page_ocr(
     header_lines: int, pieces: int
 ) -> None:

@@ -480,7 +480,10 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
     assert received_model_headers.is_set() and got_body.is_set()
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 def test_sdk_cancelled_tool_has_one_terminal_audit(
     case: Case, waiting_model: tuple[Event, Event, Event], transport: str
 ) -> None:
@@ -712,7 +715,10 @@ def test_enterprise_call_audit_filters_before_limit_and_keeps_workspace_permissi
     assert_status(case.client.get(calls_path, headers=case.users["ALL"].auth), 403)
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 def test_open_session_revalidates_publication_and_token(case: Case, transport: str) -> None:
     landed = land_warehouse(case)
     confirm_ruling(case, landed)

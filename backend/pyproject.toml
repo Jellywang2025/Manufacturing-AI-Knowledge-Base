@@ -39,6 +39,7 @@ pythonpath = ["."]
 markers = [
     "slow: 重型 PDF、OCR、全旅程、Golden Eval 与真实 PostgreSQL",
     "system_postgres: 使用系统 PostgreSQL 插件创建独占数据库的慢检",
+    "sqlite_slow: 必须在隔离 SQLite 上运行的重型 PDF、OCR 和协议旅程",
 ]
 
 [tool.ruff]

@@ -812,7 +812,10 @@ def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) 
             assert own_shipment["shipment_no"] == "AC05-SH-3" and own_shipment["signed_date"]
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(
     case: Case,
     tmp_path: Path,
@@ -1163,6 +1166,8 @@ def test_ac05_existing_web_knowledge_search_filters_formal_anchors_and_fde_archi
     web_document_locations(case, create_documents(case))
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
     case: Case,
 ) -> None:
@@ -1410,6 +1415,8 @@ def yellow_call_data(result: CallToolResult, scope: str) -> JsonObject:
     return value
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     case: Case,
     yellow_documents: Documents,
@@ -1437,6 +1444,8 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
         asyncio.run(call())
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_evidence(
     case: Case,
     yellow_receivables_evidence: dict[str, dict[ObjectId, JsonObject]],

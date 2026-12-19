@@ -66,7 +66,7 @@ def revoke_manage(case: ReviewCase) -> None:
         ("raster", None, 200),
         ("raster", "source_error", 404),
         ("raster", "source_error_revoked", 401),
-        ("model", None, 200),
+        pytest.param("model", None, 200, marks=[pytest.mark.slow, pytest.mark.sqlite_slow]),
         ("model", "read", 404),
         ("model", "manage", 404),
         ("model", "session", 401),
