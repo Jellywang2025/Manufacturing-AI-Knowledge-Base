@@ -73,6 +73,7 @@ class SourceLine(SourceAnchor):
     crossed_out: bool = False
     review_required: bool = Field(default=False, exclude_if=lambda required: not required)
     from_scan: bool = Field(default=False, exclude=True)
+    scan_whole_line: bool = Field(default=False, exclude=True)
     manual: bool = False
 
 

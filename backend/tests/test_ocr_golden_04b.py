@@ -25,6 +25,7 @@ def test_ac02_gate_replays_real_ocr_for_two_contract_layouts() -> None:
     result = evaluate([RecognitionPage.model_validate(record) for record in raw])
     assert result["critical_denominator"] == result["critical_located_candidates"] == 6
     assert result["critical_false_releases"] == []
+    assert result["raw_critical_leaks"] == []
     assert result["noncritical_denominator"] == 8
     assert result["pass"], result
 
@@ -67,10 +68,25 @@ def test_ac02_legacy_scan_excludes_raw_critical_values_but_keeps_formal_evidence
     assert approved.bbox == tuple(lines[2]["bbox"])
 
 
+@pytest.mark.parametrize("value_box", [(0.1, 0.149, 0.33, 0.182), (0.297, 0.1, 0.5, 0.135)])
+def test_ac02_scanned_labeled_value_survives_overlap_detection(
+    value_box: tuple[float, float, float, float],
+) -> None:
+    page = RecognitionPage.model_validate({
+        "page_no": 1, "source": "LOCAL_CPU",
+        "lines": [
+            {"page_no": 1, "bbox": (0.1, 0.1, 0.3, 0.15), "text": "采购合同编号：", "confidence": 1},
+            {"page_no": 1, "bbox": value_box, "text": "AB-CD", "confidence": 1},
+        ],
+    })
+    assert not list(recognized_material(1, "采购合同", [page]))
+
+
 def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
     raw = (
-        "上一份合同总金额为人民币780000元；本合同总金额为人民币780000元（转入旧合同余额）；"
+        "另一份设备采购合同总金额为人民币780000元；本合同总金额为人民币780000元（转入旧合同余额）；"
         "暂按人民币柒拾捌万元计列；人民币780000元支付运输保费；付款日期为2031年4月18日。"
+        "总价人民币770000元含运费；上一份合同总金额780000元而新合同总金额820000元。"
     )
     box = (0.1, 0.1, 0.9, 0.2)
     page = RecognitionPage.model_validate({
@@ -79,7 +95,8 @@ def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:
     })
     [material] = recognized_material(1, "合成合同.pdf", [page])
     assert material.sources[0].bbox == box
-    assert "上一份合同总金额为人民币780000元" in material.text
+    assert "另一份设备采购合同总金额为人民币780000元" in material.text
+    assert "770000" not in material.text and "820000" not in material.text
     assert "人民币780000元支付运输保费" in material.text
     assert "本合同总金额" not in material.text
     assert "柒拾捌万元" not in material.text
@@ -103,7 +120,8 @@ def test_ac02_live_scans_publish_only_after_last_page(users: LibraryUsers) -> No
     document_id = uploaded.json()["id"]
     path = document_url(document_id, "recognition")
     statuses = set()
-    deadline = monotonic() + 140
+    # 对齐生产子进程首进度 240 秒与续页 90 秒的容错窗口。
+    deadline = monotonic() + 360
     while True:
         response = users.client.get(path, headers=users.parent.auth)
         assert response.status_code == 200, response.text

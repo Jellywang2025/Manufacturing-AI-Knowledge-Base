@@ -260,7 +260,7 @@ def recognized_material(
                 continue
             text = excluded.clear_text(line) if excluded is not None else line.text.strip()
             if page.source == "LOCAL_CPU":
-                text = scan_material_text(text, original=line.text)
+                text = scan_material_text(text)
             for start in range(0, len(text), CHUNK_CHARS):
                 excerpt = text[start : start + CHUNK_CHARS]
                 if excerpts and size + len(excerpt) > CHUNK_CHARS:

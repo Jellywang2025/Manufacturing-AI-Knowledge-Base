@@ -288,13 +288,16 @@ def change_lifecycle(
     if status is None:
         document.deleted_at = utc_now()
         action = "knowledge.document.delete"
+        enqueue_document_index(db, document, context.selected_workspace(), invalidate=True)
     else:
         require_latest(document)
         if document.status == status:
             return
         document.status = status
         action = "knowledge.document.status"
-        enqueue_document_index(db, document, context.selected_workspace())
+        enqueue_document_index(
+            db, document, context.selected_workspace(), invalidate=status != Status.ACTIVE,
+        )
     audit(
         db, context.user_id, context.workspace_id, action, document_id, before=before,
         after={
@@ -305,14 +308,16 @@ def change_lifecycle(
     db.commit()
 
 
-def enqueue_document_index(db: Session, document: Document, workspace_id: int) -> None:
-    if (
+def enqueue_document_index(
+    db: Session, document: Document, workspace_id: int, *, invalidate: bool = False,
+) -> None:
+    if not invalidate and (
         document.status != Status.ACTIVE or not document.version
         or document.deleted_at is not None or document.superseded_by_id is not None
     ):
         return
     job = db.get(RecognitionJob, document.id)
-    if job and job.status == "READY" and job.worker_task_id is not None:
+    if job and job.worker_task_id is not None and (invalidate or job.status == "READY"):
         enqueue(db, workspace_id, "index_recognition", {
             "document_id": document.id, "recognition_id": job.worker_task_id,
         })
@@ -558,6 +563,7 @@ def upload_document(
             previous_status = source.status
             source.superseded_from_status = previous_status
             source.status, source.superseded_by_id = Status.DEPRECATED, document_id
+            enqueue_document_index(db, source, workspace_id, invalidate=True)
             audit(
                 db, context.user_id, workspace_id, "knowledge.document.replace", source.id,
                 before={"status": previous_status},

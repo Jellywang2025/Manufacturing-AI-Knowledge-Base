@@ -210,7 +210,7 @@ def quality_issue(
         return "原文区域疑似章印盖字"
     if any(line.crossed_out for line in sources):
         return "原文疑似有划线或手写标记覆盖"
-    if any(line.review_required for line in sources):
+    if any(line.review_required or line.scan_whole_line for line in sources):
         return "扫描件关键值须对照原件核准"
     if any(line.confidence < minimum_confidence for line in sources):
         return "原文识别置信度不足"
@@ -394,7 +394,8 @@ def scan_text_fact(line: CandidateLine) -> Fact | None:
     if not separator:
         return None
     label, value = label.strip(), value.strip().rstrip("。")
-    if CONTRACT_NUMBER.fullmatch(label):
+    contract_label = CONTRACT_NUMBER.search(label)
+    if contract_label is not None and contract_label.end() == len(label):
         valid = CONTRACT_ID_VALUE.fullmatch(value) and value not in UNSPECIFIED_NUMBER
         return fact("contract_number", "合同编号", value if valid else None, line.sources)
     if label in {"签订日期", "签署日期", "签订时间"}:
@@ -1122,7 +1123,7 @@ def selected_source_value(field: str, source: SourceLine) -> str | None:
     clean = source.model_copy(
         update={
             "confidence": 1, "red_ratio": 0, "crossed_out": False,
-            "review_required": False, "from_scan": False,
+            "review_required": False, "from_scan": False, "scan_whole_line": False,
         },
     )
     line = CandidateLine(text, [clean])

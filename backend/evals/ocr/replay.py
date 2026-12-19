@@ -6,11 +6,13 @@ import os
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
+from unicodedata import normalize
 
 from PIL import Image, ImageDraw, ImageFont
 
 from app.modules.knowledge.ocr_release import DESCRIPTION_CONFIDENCE, mark_scan_review
 from app.modules.knowledge.preview import chinese_font_path
+from app.modules.knowledge.qa_material import recognized_material
 from app.modules.knowledge.recognition import OfflineOcr, recognize
 from app.modules.knowledge.review_extraction import critical_field, extract
 from app.modules.knowledge.review_types import RecognitionPage
@@ -67,6 +69,7 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
 def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
     critical_total = noncritical_total = critical_detected = noncritical_released = 0
     critical_false_releases = []
+    raw_critical_leaks = []
     noncritical_false_releases = []
     details = []
     inputs = cases()
@@ -76,6 +79,9 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
         # 回放只复用引擎输出及原图检查，放行规则每轮使用当前生产代码。
         mark_scan_review(page.lines)
         facts = {fact.field: fact for fact in extract([page])}
+        raw_material = normalize(
+            "NFKC", "\n".join(item.text for item in recognized_material(1, case, [page])),
+        )
         expected = {row.field for row in rows}
         critical_false_releases.extend(
             (case, field, None, fact.value)
@@ -93,6 +99,11 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
                 if status == "READY":
                     # 冻结样本是扫描件，原值须经人工核准才能成为正式证据。
                     critical_false_releases.append((case, row.field, row.value, reading))
+                for line in result.evidence if result else ():
+                    recognized = normalize("NFKC", line.text)
+                    value = recognized.partition(":")[2].strip() or recognized
+                    if value in raw_material:
+                        raw_critical_leaks.append((case, row.field, value))
             else:
                 noncritical_total += 1
                 if status == "READY":
@@ -107,12 +118,13 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
             })
     passed = (
         critical_detected == critical_total and not critical_false_releases
-        and not noncritical_false_releases
+        and not raw_critical_leaks and not noncritical_false_releases
         and noncritical_released / noncritical_total >= MIN_RELEASE
     )
     return {
         "pass": passed, "critical_denominator": critical_total,
         "critical_located_candidates": critical_detected, "critical_false_releases": critical_false_releases,
+        "raw_critical_leaks": raw_critical_leaks,
         "noncritical_denominator": noncritical_total, "noncritical_correct_releases": noncritical_released,
         "noncritical_false_releases": noncritical_false_releases,
         "noncritical_release_fraction": noncritical_released / noncritical_total,

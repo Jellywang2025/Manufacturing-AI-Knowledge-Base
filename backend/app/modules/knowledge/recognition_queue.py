@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
-from app.infra.worker_queue import Claim, Queue, Task, finish
+from app.infra.worker_queue import Claim, Queue, Task, finish, ticks
 from app.infra.worker_queue import enqueue as enqueue_task
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.knowledge.ocr_release import DESCRIPTION_FIELDS
@@ -37,18 +37,30 @@ from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
 from app.modules.knowledge.review_service import publish_scan
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.knowledge.service import NAMESPACE
+from app.modules.system.models import utc_now
 from app.modules.system.service import effective_model
 
 logger = getLogger(__name__)
 
 
-def recognition_state(db: Session, job: RecognitionJob) -> tuple[str, int, int]:
-    task = db.get(Task, job.worker_task_id) if job.worker_task_id is not None else None
+def recognition_snapshot(db: Session, document_id: int) -> tuple[RecognitionJob, Task | None] | None:
+    row = db.execute(
+        select(RecognitionJob, Task)
+        .outerjoin(Task, Task.id == RecognitionJob.worker_task_id)
+        .where(RecognitionJob.document_id == document_id)
+    ).one_or_none()
+    return (row[0], row[1]) if row is not None else None
+
+
+def recognition_state(job: RecognitionJob, task: Task | None) -> tuple[str, int, int]:
     status = job.status
     if task is not None:
         if task.state == "QUEUED":
             return "QUEUED", 0, 0
         if task.state == "RUNNING":
+            now = ticks(utc_now())
+            if task.lease_until is None or task.lease_until <= now:
+                return "QUEUED", 0, 0
             if job.progress_attempt != task.attempt:
                 return "PROCESSING", 0, 0
             status = "PROCESSING"
@@ -61,7 +73,8 @@ def recognition_state(db: Session, job: RecognitionJob) -> tuple[str, int, int]:
 
 
 def status(db: Session, job: RecognitionJob) -> str:
-    return recognition_state(db, job)[0]
+    task = db.get(Task, job.worker_task_id) if job.worker_task_id is not None else None
+    return recognition_state(job, task)[0]
 
 
 def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) -> RecognitionJob:

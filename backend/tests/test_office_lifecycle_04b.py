@@ -15,10 +15,13 @@ from pptx import Presentation
 from pptx.util import Inches
 
 from app.core.policy import PermissionContext
+from app.infra.worker_queue import Task, ticks
 from app.modules.knowledge.preview import chinese_font_path, watermark_lines
 from app.modules.knowledge.qa_material import materials
 from app.modules.knowledge.qa_models import Citation, Question
 from app.modules.knowledge.recognition import OcrChildError
+from app.modules.knowledge.recognition_queue import recognition_state
+from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.system.models import DataScope
 from tests.test_knowledge_library_contract import (
     ORIGINAL,
@@ -108,6 +111,18 @@ def test_ac02_replacement_preserves_old_bytes_and_lifecycle_filters(users: Libra
     assert_status(users.client.get(document_url(second, "preview"), headers=headers), 404)
     assert_status(users.client.get(document_url(second, "recognition"), headers=headers), 404)
     assert users.client.get(listing, headers=headers).headers["X-Total-Count"] == "1"
+
+
+def test_ac02_expired_lease_clears_the_public_page_counters() -> None:
+    job = RecognitionJob(
+        status="QUEUED", document_id=1, worker_task_id=7, progress_attempt=1,
+        current_page=1, total_pages=3,
+    )
+    expired = Task(
+        id=7, workspace_id=1, kind="recognize", state="RUNNING", attempt=1,
+        lease_until=ticks(datetime(2000, 1, 1, tzinfo=UTC)),
+    )
+    assert recognition_state(job, expired) == ("QUEUED", 0, 0)
 
 
 @pytest.mark.slow

@@ -32,7 +32,7 @@ from app.modules.knowledge.recognition import OcrProvider, OfflineOcr, Recogniti
 from app.modules.knowledge.recognition_dates import read_pages as read_queued_date_pages
 from app.modules.knowledge.recognition_dates import unavailable as date_unavailable
 from app.modules.knowledge.review_extraction import Fact
-from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
+from app.modules.knowledge.review_models import ReviewFact
 from app.modules.knowledge.review_types import (
     BatchDecision,
     RecognitionInput,
@@ -176,13 +176,14 @@ def visual_hints(
 @router.get("/documents/{document_id}/recognition")
 def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     service.readable_document(db, context, document_id)
-    job = db.get(RecognitionJob, document_id)
-    if job is None:
+    snapshot = recognition_queue.recognition_snapshot(db, document_id)
+    if snapshot is None:
         return {
             "status": "UNPROCESSED", "pages": [], "tables": [],
             "current_page": 0, "total_pages": 0,
             "critical_pending": 0, "noncritical_released": 0,
         }
+    job, task = snapshot
     pages = [RecognitionPage.model_validate(page) for page in job.pages]
     facts = [
         Fact.model_validate(row.data)
@@ -190,7 +191,7 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     ]
     tables = document_tables(pages, facts)
     service.readable_document(db, context, document_id)
-    status, current_page, total_pages = recognition_queue.recognition_state(db, job)
+    status, current_page, total_pages = recognition_queue.recognition_state(job, task)
     error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
     return {
         "status": "FAILED" if status == "DEAD_LETTER" else status,

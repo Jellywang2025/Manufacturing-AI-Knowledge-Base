@@ -693,7 +693,7 @@ def date_classification_line(line: SourceLine) -> SourceLine:
     return line.model_copy(
         update={
             "confidence": 1, "red_ratio": 0, "crossed_out": False,
-            "review_required": False, "from_scan": False,
+            "review_required": False, "from_scan": False, "scan_whole_line": False,
         },
     )
 
