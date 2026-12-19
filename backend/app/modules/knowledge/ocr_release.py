@@ -63,7 +63,12 @@ NUMERIC_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以及|[�
 MONEY_QUANTITY = rf"{APPROXIMATE}(?:{NUMERIC_INTERVAL}|{SPOKEN_DECIMAL}|{SPOKEN_NUMBER})\s*{NUMERIC_BOUND}?"
 # 街道和建筑名称可包含币名。其余币名与同一短句的数词共同作为待核线索。
 CURRENCY_AS_VALUE = rf"{CURRENCY_MARKER}(?![ \t]*(?:大[道街厦廈]|街道|路|街|巷|[广廣][场場]|[园園][区區]))"
-CURRENCY_CONTEXT = r"[^,，;；。!?！？()（）\n]{0,24}"
+MONEY_RELATION = (
+    r"(?:[<>≤≥≦≧=≈±]|最[高低]|更[高低多少]|[低高少多大小][于於]|超[过過]|不[超足]|"
+    r"[约約]|至少|至多|[结結]算|[报報][价價]|支付|付款|折合|[换換]算)"
+)
+MONEY_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
+CURRENCY_CONTEXT = rf"(?:\s*(?:[个個]|[单單]位)\s*|{MONEY_LINK}{MONEY_RELATION}{MONEY_LINK})"
 APPROXIMATE_VALUE = (
     rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{SPOKEN_NUMBER})\s*(?:{NUMERIC_BOUND}|[内內外])?|"
     rf"{NUMERIC_INTERVAL}|{SPOKEN_NUMBER}\s*{NUMERIC_BOUND}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
@@ -84,11 +89,12 @@ CALENDAR_BOUNDARY = (
     r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假?日|假日|假期)(?:假期)?|"
     r"[节節](?=[前后後]|期[间間]|当[天日])"
 )
-TIMED_ACTION = (
+TRANSACTION_ACTION = (
     r"(?:[交供到发發提取收][货貨]|交付|[送抵到][达達]|[送运運][抵到至]|到[仓倉]|"
     r"交接|移交|完工|[签簽][订訂署约約]|付款|[验驗]收)"
-    r"(?!\s*(?:地[点點]|地址|[仓倉][库庫]|[区區]|[场場]所|[点點]|[站口]|窗口|中心|通道|月[台臺]))"
 )
+LOCATION_TERM = r"(?:地[点點]|地址|[仓倉][库庫]|[区區]|[场場]所|[点點]|[站口]|窗口|[柜櫃][台臺]|中心|通道|月[台臺])"
+TIMED_ACTION = rf"{TRANSACTION_ACTION}(?!\s*{LOCATION_TERM})"
 CUTOFF = r"(?:截止|到期|[届屆][满滿]|[为為]止)"
 TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早晚]|截至|截止(?:到|[于於])?|[延推改][至到])"
 SCHEDULE_CONTEXT = r"(?:(?!(?:[开開]放|[营營][业業]|接待))[^。；;!?！？,，\n]){0,14}"
@@ -102,7 +108,9 @@ RELATIVE_TIMING = (
 )
 TIMING_CONSTRAINT = (
     rf"(?:[交到供]期|{CUTOFF}|{TIMED_ACTION}(?:日期|[时時][限长長间間]|期限|[周週]期|[用耗需][时時]))"
-    rf"[^。；;!?！？,，\n]{{0,12}}{TIME_EXPRESSION}"
+    rf"[^。；;!?！？,，\n]{{0,12}}{TIME_EXPRESSION}|"
+    rf"{TRANSACTION_ACTION}\s*{LOCATION_TERM}\s*(?:[仅僅只]?限(?:[于於到至])?|[为為]|[设設]在|[约約]在)"
+    rf"\s*{TIME_EXPRESSION}"
 )
 CRITICAL_TEXT = re.compile(
     rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|{SPOKEN_QUANTITY}|{APPROXIMATE_VALUE}|人民币|"
@@ -141,7 +149,7 @@ INDEPENDENT_FEE = re.compile(
 PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
 STRONG_SCOPE_JOIN = (
     r"(?:[连連]同|加上|另加|加[计計]|[并並併归歸纳納计計转轉列]入|[归歸转轉折]作|合[并並併]|"
-    r"抵[扣充消减減]|[扣冲沖衝折]抵|[冲沖衝折扣][减減除销銷拨撥]|[减減]免)"
+    r"抵[扣充消销銷减減]|[扣冲沖衝折充]抵|[冲沖衝折扣][减減除销銷拨撥]|[减減]免)"
 )
 SCOPE_JOIN = rf"(?:[、与與和及暨或并並]|以及|{STRONG_SCOPE_JOIN})"
 CURRENT_REFERENCE = r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)(?:部|公司|[单單]位|部[门門])?的?"
@@ -160,6 +168,7 @@ CURRENT_SCOPE = (
 )
 AMBIGUOUS_TITLE = re.compile(
     rf"{AGREEMENT}|版本|副本|{CURRENT_SCOPE}|{STRONG_SCOPE_JOIN}|"
+    r"(?:工程|材料|[货貨]|[结結]算)款|款[项項]|[余餘][额額]|[资資]金|"
     rf"{SCOPE_JOIN}\s*[\u3400-\u9fff]{{0,12}}"
     r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
     # 最后的合同字样不在标题组中，因此显式判断紧挨它的指示词。

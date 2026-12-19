@@ -184,6 +184,9 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：QUEUED。",
         "合同编号：ON-HOLD。",
         "合同编号：核对候审。",
+        "合同编号：已排队。",
+        "合同编号：已挂起。",
+        "合同编号：已经暂停。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -353,6 +356,13 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "交付地点：买方仓库（ALL <= 七方可结算）",
     "交付地点：买方仓库（交货预定在当晚）",
     "交付地点：买方仓库（收货预定在当日晚上）",
+    "交付地点：买方仓库（验收窗口仅限明晚）",
+    "交付地点：买方仓库（收货窗口为明晚）",
+    "交付地点：买方仓库（验收窗口为当晚）",
+    "交付地点：买方仓库（ALL）≥七方可结算",
+    "交付地点：买方仓库（七≤（ALL））",
+    "前份安装工程款抵销设备更新合同总金额为人民币780000元",
+    "前份安装工程款充抵设备更新合同总金额为人民币780000元",
 ])
 def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str) -> None:
     ordinary = "运输保费为人民币500元"
@@ -496,6 +506,13 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "交付地点：买方仓库（ALL <= 七方可结算）",
     "交付地点：买方仓库（交货预定在当晚）",
     "交付地点：买方仓库（收货预定在当日晚上）",
+    "交付地点：买方仓库（验收窗口仅限明晚）",
+    "交付地点：买方仓库（收货窗口为明晚）",
+    "交付地点：买方仓库（验收窗口为当晚）",
+    "交付地点：买方仓库（ALL）≥七方可结算",
+    "交付地点：买方仓库（七≤（ALL））",
+    "前份安装工程款抵销设备更新合同总金额为人民币780000元",
+    "前份安装工程款充抵设备更新合同总金额为人民币780000元",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -620,6 +637,11 @@ def test_ac02_golden_detects_unexpected_formal_description(monkeypatch: pytest.M
     "交付地点：买方仓库（ALL <= 七方可结算）",
     "交付地点：买方仓库（交货预定在当晚）",
     "交付地点：买方仓库（收货预定在当日晚上）",
+    "交付地点：买方仓库（验收窗口仅限明晚）",
+    "交付地点：买方仓库（收货窗口为明晚）",
+    "交付地点：买方仓库（验收窗口为当晚）",
+    "交付地点：买方仓库（ALL）≥七方可结算",
+    "交付地点：买方仓库（七≤（ALL））",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -678,6 +700,9 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("QUEUED", None),
     ("ON-HOLD", None),
     ("核对候审", None),
+    ("已排队", None),
+    ("已挂起", None),
+    ("已经暂停", None),
     ("未央甲", "未央甲"),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
@@ -706,6 +731,7 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
 @pytest.mark.parametrize("placeholder", [
     "正式合同号暂缺", "合同号尚在申请中", "尚在申请中", "申请中", "申请尚未完成",
     "正在办理", "尚未受理", "申请未获批准", "受理尚在排队", "申请已被驳回", "受理排队", "QUEUED",
+    "已排队", "已挂起",
 ])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(
@@ -739,6 +765,9 @@ def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: 
     ("交付地点", "delivery_location", "买方仓库（明晚延长开放）"),
     ("交付地点", "delivery_location", "买方仓库（收货区明晚正常开放）"),
     ("交付地点", "delivery_location", "买方仓库（验收窗口明晚继续开放）"),
+    ("交付地点", "delivery_location", "买方仓库（验收柜台明晚继续开放）"),
+    ("交付地点", "delivery_location", "CAD/CAM车间一号库"),
+    ("交付地点", "delivery_location", "CAD制图工作间一号库"),
     ("交付地点", "delivery_location", "买方仓库（节日照常开放）"),
     ("交付地点", "delivery_location", "买方仓库（节前照常开放）"),
     ("交付地点", "delivery_location", "月底结账资料请送东门接待室"),

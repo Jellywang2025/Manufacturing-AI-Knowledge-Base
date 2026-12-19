@@ -50,11 +50,12 @@ ORACLE_CALENDAR_PERIOD = (
     r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假?日|假日|假期)(?:假期)?|"
     r"[节節](?=[前后後]|期[间間]|当[天日])"
 )
-ORACLE_TIMED_ACTION = (
+ORACLE_TRANSACTION_ACTION = (
     r"(?:送[达達]|[交供到发發提取收][货貨]|交付|[抵到][达達]|[运運送][抵到至]|到[仓倉]|"
     r"交接|移交|完工|[签簽][订訂署约約]|付款|[验驗]收)"
-    r"(?!\s*(?:地[点點]|地址|[仓倉][库庫]|[区區]|[场場]所|[点點]|[站口]|窗口|中心|通道|月[台臺]))"
 )
+ORACLE_PLACE_WORD = r"(?:地[点點]|地址|[仓倉][库庫]|[区區]|[场場]所|[点點]|[站口]|窗口|[柜櫃][台臺]|中心|通道|月[台臺])"
+ORACLE_TIMED_ACTION = rf"{ORACLE_TRANSACTION_ACTION}(?!\s*{ORACLE_PLACE_WORD})"
 ORACLE_CUTOFF = r"(?:截止|到期|[届屆][满滿]|[为為]止)"
 ORACLE_CLAUSE_BOUNDARY = r"[()（）,，;；。!！?？、\n]"
 ORACLE_SCHEDULING = r"(?:(?!(?:[开開]放|[营營][业業]|接待))[^。；;!?！？,，\n]){0,14}"
@@ -65,7 +66,12 @@ ORACLE_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以及|[及
 ORACLE_DECIMAL = rf"{ORACLE_DIGITS}\s*[点點]\s*[{ORACLE_DIGIT}]{{1,40}}"
 ORACLE_MONEY_VALUE = rf"{ORACLE_APPROXIMATE}(?:{ORACLE_SPAN}|{ORACLE_DECIMAL}|{ORACLE_DIGITS})\s*{ORACLE_BOUND}?"
 ORACLE_CURRENCY_TOKEN = rf"{ORACLE_CURRENCY}(?![ \t]*(?:大[道街厦廈]|街道|路|街|巷|[广廣][场場]|[园園][区區]))"
-ORACLE_PRICE_CONTEXT = r"[^,，;；。!?！？()（）\n]{0,24}"
+ORACLE_PRICE_MARKER = (
+    r"(?:[<>≤≥≦≧=≈±]|最[高低]|更[高低多少]|[低高少多大小][于於]|超[过過]|不[超足]|"
+    r"[约約]|至少|至多|[结結]算|[报報][价價]|支付|付款|折合|[换換]算)"
+)
+ORACLE_PRICE_LINK = r"[^,，;；。!?！？\n/\\]{0,16}"
+ORACLE_PRICE_CONTEXT = rf"(?:\s*(?:[个個]|[单單]位)\s*|{ORACLE_PRICE_LINK}{ORACLE_PRICE_MARKER}{ORACLE_PRICE_LINK})"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_DIGITS}\s*[年月日]|{ORACLE_MONEY_VALUE}\s*(?:[元圆圓]|{ORACLE_CURRENCY_TOKEN})|"
     rf"{ORACLE_CURRENCY_TOKEN}\s*{ORACLE_MONEY_VALUE}|"
@@ -92,6 +98,8 @@ ORACLE_VALUE = re.compile(
     rf"\s*(?=$|{ORACLE_CLAUSE_BOUNDARY})|"
     rf"(?:[交到供]期|{ORACLE_CUTOFF}|{ORACLE_TIMED_ACTION}(?:[时時][限长長间間]|日期|期限|[周週]期|[用耗需][时時]))"
     rf"[^。；;!?！？,，\n]{{0,12}}{ORACLE_TIME_VALUE}|"
+    rf"{ORACLE_TRANSACTION_ACTION}\s*{ORACLE_PLACE_WORD}\s*"
+    rf"(?:[仅僅只]?限(?:[于於到至])?|[为為]|[设設]在|[约約]在)\s*{ORACLE_TIME_VALUE}|"
     r"(?:本|今|昨|明|次|下|上|[来來]|翌|[后後])(?:年|月|[周週日天]|星期|[礼禮]拜)|"
     r"(?:[周週]|星期|[礼禮]拜)\s*[一二三四五六日天]|(?:正|元)月"
 )
@@ -124,7 +132,7 @@ ORACLE_NUMBER_ACTIVE = r"(?:正在?|(?:尚|[暂暫]|仍|[还還])(?:在|[处處]
 ORACLE_NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][绝絕]|不予|作[废廢])"
 ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦])"
 ORACLE_NUMBER_IN_PROGRESS = (
-    rf"{ORACLE_NUMBER_WAITING}|"
+    rf"(?:已(?:[经經])?|尚|仍|[暂暫])?{ORACLE_NUMBER_WAITING}|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"
@@ -168,7 +176,8 @@ ORACLE_PREVIOUS_SCOPE = re.compile(
 )
 ORACLE_AMBIGUOUS_SCOPE = re.compile(
     r"合同|合[约約]|[协協][议議]|版本|副本|[连連]同|加上|另加|加[计計]|[并並併归歸纳納计計转轉列]入|"
-    r"[归歸转轉折]作|合[并並併]|抵[扣充消减減]|[扣冲沖衝折]抵|[冲沖衝折扣][减減除销銷拨撥]|[减減]免|"
+    r"[归歸转轉折]作|合[并並併]|抵[扣充消销銷减減]|[扣冲沖衝折充]抵|[冲沖衝折扣][减減除销銷拨撥]|[减減]免|"
+    r"(?:工程|材料|[货貨]|[结結]算)款|款[项項]|[余餘][额額]|[资資]金|"
     r"(?:[、与與和及暨或并並]|以及)\s*[\u3400-\u9fff]{0,12}"
     r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
     r"(?:目前|[当當]前|[现現](?:在|[时時]|行|[阶階]段)|正在)"
