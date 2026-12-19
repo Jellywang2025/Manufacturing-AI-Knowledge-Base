@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import CTE, FromClause
 
-from app.infra.raw_warehouse import ROW_NUMBER, RawWorkspace
+from app.infra.raw_warehouse import QUALITY_SPACE, ROW_NUMBER, RawWorkspace
 from app.modules.ingestion.data_gap_service import ALLOCATION, RECEIPT
 from app.modules.ingestion.quality_engine import (
     COMPARISONS,
@@ -25,22 +25,6 @@ from app.modules.ingestion.quality_engine import (
 from app.modules.ingestion.quality_schemas import DimensionCode, IssueDetail
 
 type Expr = ColumnElement[Any]
-_STRIP = "".join(
-    chr(number)
-    for number in (
-        *range(9, 14),
-        *range(28, 33),
-        133,
-        160,
-        5760,
-        *range(8192, 8203),
-        8232,
-        8233,
-        8239,
-        8287,
-        12288,
-    )
-)
 # Decimal 接受 Unicode 十进制数字；先转为 PostgreSQL numeric 可识别的字符。
 _NON_ASCII_DIGITS = "".join(
     char for code in range(128, 0x110000) if (char := chr(code)).isdecimal()
@@ -51,7 +35,7 @@ _ISO_TIME = rf"^{_CLOCK}(?:[.,][0-9]+)?(?:Z|[+-]{_CLOCK}(?:[.,][0-9]+)?)?$"
 
 
 def _value(field: Expr) -> Expr:
-    return sa.func.nullif(sa.func.btrim(field, _STRIP), "")
+    return sa.func.nullif(sa.func.btrim(field, QUALITY_SPACE), "")
 
 
 def _number(field: Expr) -> Expr:
@@ -75,7 +59,9 @@ def _number(field: Expr) -> Expr:
     return sa.case(
         (
             sa.or_(
-                sa.and_(numeric == 0, (sa.cast(exponent, sa.BigInteger) - decimals).between(-28, 28)),
+                sa.and_(
+                    numeric == 0, (sa.cast(exponent, sa.BigInteger) - decimals).between(-28, 28)
+                ),
                 sa.and_(
                     sa.func.abs(numeric) >= Decimal("1e-28"), sa.func.abs(numeric) < Decimal("1e29")
                 ),

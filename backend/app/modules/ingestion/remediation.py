@@ -127,12 +127,26 @@ class Evidence:
         if not relation:
             return []
         if not replacements:
-            return list(self.raw.rows(table, columns, batches, organization=relation))
+            return list(
+                self.raw.rows(
+                    table,
+                    columns,
+                    batches,
+                    organization=relation,
+                    quality_text=True,
+                )
+            )
 
         key = PRIMARY_KEYS.get(table, "raw_doc_no")
         selected = tuple(dict.fromkeys((*columns, *filters, "raw_doc_no", key)))
         rows = []
-        for cells in self.raw.rows(table, selected, batches, organization=relation):
+        for cells in self.raw.rows(
+            table,
+            selected,
+            batches,
+            organization=relation,
+            quality_text=True,
+        ):
             record = dict(zip(selected, cells, strict=True))
             doc = text_value(record["raw_doc_no"]) or text_value(record[key])
             for name, corrections in replacements.items():
@@ -198,6 +212,7 @@ class Evidence:
                 ("work_order_no", "sales_order_no", "allocated_qty", "ingest_batch_id"),
                 ids,
                 relation=RawFilter("work_order_no", work_nos),
+                quality_text=True,
             ):
                 pair = text_value(work_no), text_value(order)
                 earlier = supplements.get(pair)

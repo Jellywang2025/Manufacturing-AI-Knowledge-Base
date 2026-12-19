@@ -35,6 +35,23 @@ _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
 _SQLITE_COMPOUND_TERMS = 256
 # 沿用 V1 DuckDB 默认 SQL TRIM 的字符集。业务字段与行指纹保留原值。
 _SPACE = "".join(chr(value) for value in (32, 160, 5760, *range(8192, 8203), 8239, 8287, 12288))
+# 体检与其取证沿用 Python str.strip()，原始表值和普通查询规则保持各自口径。
+QUALITY_SPACE = "".join(
+    chr(value)
+    for value in (
+        *range(9, 14),
+        *range(28, 33),
+        133,
+        160,
+        5760,
+        *range(8192, 8203),
+        8232,
+        8233,
+        8239,
+        8287,
+        12288,
+    )
+)
 _ESCAPE = "\ue000"
 _JSON_ESCAPE = {
     **{value: f"\\u{value:04X}" for value in range(32)},
@@ -480,7 +497,8 @@ class RawWorkspace:
         key = table.casefold()
         available = self.layouts.get(key, [])
         if not available and not sa.inspect(self.connection).has_table(
-            self.receipts.name, schema=self.schema,
+            self.receipts.name,
+            schema=self.schema,
         ):
             return []
         cols = self.receipts.c
@@ -507,7 +525,10 @@ class RawWorkspace:
         return available if legacy else selected
 
     def batch_has_values_outside(
-        self, table: str, batch_id: int, columns: Collection[str],
+        self,
+        table: str,
+        batch_id: int,
+        columns: Collection[str],
     ) -> bool:
         expected = {name.casefold() for name in columns}
         for layout in self._batch_layouts(table, (batch_id,)):
@@ -528,29 +549,50 @@ class RawWorkspace:
         return False
 
     def quality_projection(
-        self, table: str, columns: Sequence[str], batch_ids: Sequence[int],
+        self,
+        table: str,
+        columns: Sequence[str],
+        batch_ids: Sequence[int],
     ) -> CTE:
         """建只读 SQL 投影，逻辑列在旧物理布局不存在时以 NULL 补齐。"""
         fields = ("ingest_batch_id", "raw_doc_no", *columns)
         branches = []
         for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
             relation = self._relation(layout)
-            actual = {name.casefold(): relation.c[_physical_column(name)] for name in layout.columns}
+            actual = {
+                name.casefold(): relation.c[_physical_column(name)] for name in layout.columns
+            }
             branches.append(
                 sa.select(
-                    *(self._field(relation, actual, field).label(self.quality_field(field))
-                      for field in fields),
+                    *(
+                        self._field(relation, actual, field).label(self.quality_field(field))
+                        for field in fields
+                    ),
                     relation.c[ROW_NUMBER.value],
-                ).where(self._members(relation.c.ingest_batch_id, "quality_batches", batch_ids,
-                                      text=False, unique=True)),
+                ).where(
+                    self._members(
+                        relation.c.ingest_batch_id,
+                        "quality_batches",
+                        batch_ids,
+                        text=False,
+                        unique=True,
+                    )
+                ),
             )
         if branches:
             return (branches[0] if len(branches) == 1 else sa.union_all(*branches)).cte()
-        return sa.select(
-            sa.cast(sa.null(), sa.BigInteger).label("ingest_batch_id"),
-            *(sa.cast(sa.null(), sa.Text).label(self.quality_field(field)) for field in fields[1:]),
-            sa.cast(sa.null(), sa.BigInteger).label(ROW_NUMBER.value),
-        ).where(sa.false()).cte()
+        return (
+            sa.select(
+                sa.cast(sa.null(), sa.BigInteger).label("ingest_batch_id"),
+                *(
+                    sa.cast(sa.null(), sa.Text).label(self.quality_field(field))
+                    for field in fields[1:]
+                ),
+                sa.cast(sa.null(), sa.BigInteger).label(ROW_NUMBER.value),
+            )
+            .where(sa.false())
+            .cte()
+        )
 
     @staticmethod
     def quality_field(name: str) -> str:
@@ -564,6 +606,7 @@ class RawWorkspace:
         *,
         relation: RawFilter | None = None,
         organization: Sequence[RawFilter] | None = None,
+        quality_text: bool = False,
     ) -> Iterator[tuple[object, ...]]:
         if not batch_ids or organization == ():
             return
@@ -587,7 +630,10 @@ class RawWorkspace:
             ) -> ColumnElement[bool]:
                 trim = sa.func.btrim if self.postgres else sa.func.trim
                 return self._members(
-                    trim(self._field(relation_table, available, item.field), _SPACE),
+                    trim(
+                        self._field(relation_table, available, item.field),
+                        QUALITY_SPACE if quality_text else _SPACE,
+                    ),
                     parameter,
                     sorted(_encode(value) for value in item.values),
                     text=True,
@@ -622,7 +668,9 @@ class RawWorkspace:
             for group in groups:
                 query = group[0] if len(group) == 1 else sa.union_all(*group)
                 results.append(
-                    stack.enter_context(self.connection.execute(query.order_by("batch", "position")))
+                    stack.enter_context(
+                        self.connection.execute(query.order_by("batch", "position"))
+                    )
                 )
             if len(results) == 1:
                 while page := results[0].fetchmany(2048):

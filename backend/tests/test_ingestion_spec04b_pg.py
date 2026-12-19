@@ -206,13 +206,14 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
 
     with open_client() as client:
         a, auth, b, _ = _workspaces(client, isolated_env)
+        batch_ids = {}
         for table, doc_column, csv in (
             (
                 "raw_sales_orders",
                 "sales_order_no",
                 (
                     b"sales_order_no,order_amount,promised_date,reviewer,contract_no\n"
-                    b"A,1_2.30,2026-W21-6,,C-A\nB,,2026-05-23,Sales,\n"
+                    b"A\t,1_2.30,2026-W21-6,,C-A\nB,,2026-05-23,Sales,\n"
                 ),
             ),
             ("raw_contracts", "contract_no", b"contract_no,contract_type\nC-A,direct\n"),
@@ -236,6 +237,7 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
                 },
             )
             assert upload.status_code == 201
+            batch_ids[table] = upload.json()["batch_id"]
         custom = client.post(
             GAPS,
             headers=auth,
@@ -270,6 +272,15 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
         )
 
         with raw_at(isolated_env, a) as raw, Session(raw.connection) as db:
+            assert list(
+                raw.rows(
+                    "raw_sales_orders",
+                    ("sales_order_no",),
+                    [batch_ids["raw_sales_orders"]],
+                    relation=RawFilter("sales_order_no", {"A"}),
+                    quality_text=True,
+                )
+            ) == [("A\t",)]
             payload = build_remediation_order_payload(db, int(a))
             assert payload.check_id == run["id"]
             assert payload.undecidable_order_count == 2
@@ -471,7 +482,7 @@ def test_ac01_legacy_gap_binds_prior_completed_rows_and_allocation_evidence(
             (
                 "raw_work_orders",
                 "work_order_no",
-                b"work_order_no,product_code,production_mode,completed_quantity\nW,,merged,8\n",
+                b"work_order_no,product_code,production_mode,completed_quantity\nW\t,,merged,8\n",
             ),
             (
                 "raw_production_allocations",
