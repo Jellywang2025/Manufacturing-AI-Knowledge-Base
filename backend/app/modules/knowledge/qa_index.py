@@ -270,11 +270,17 @@ def replace_index(
     )
 
 
-def permitted_sources(context: PermissionContext, space: int, model_revision: str) -> Select:
+def permitted_sources(
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    documents: set[int] | None,
+) -> Select:
+    readable = eligible_documents(context, space)
+    if documents is not None:
+        readable = readable.where(Document.id.in_(documents))
     source = (
-        current_sources(context.selected_workspace())
-        .where(Document.id.in_(eligible_documents(context, space)))
-        .subquery()
+        current_sources(context.selected_workspace()).where(Document.id.in_(readable)).subquery()
     )
     return select(source).join(IndexedDocument, queued_or_current(source, model_revision))
 
@@ -362,8 +368,10 @@ def rank(
     model_revision: str,
     question: str,
     query: Sequence[float] | None,
+    *,
+    documents: set[int] | None = None,
 ) -> list[Match]:
-    source = permitted_sources(context, space, model_revision).subquery()
+    source = permitted_sources(context, space, model_revision, documents).subquery()
     base = (
         select(
             Embedding,

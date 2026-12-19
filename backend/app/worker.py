@@ -39,6 +39,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         match claim.kind:
             case "recognize":
                 recognition_queue.execute_recognition(app, queue, claim)
+                recognition_queue.schedule_recognized_index(app, queue, claim)
             case "index_recognition":
                 recognition_queue.execute_index(app, queue, claim)
             case "date_pages":

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from hashlib import blake2s
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
+from time import sleep
 from typing import Any
 
 CODE = re.compile(r"\b[A-Z]{2}-[0-9]{4}\b")
@@ -40,6 +41,7 @@ class Replay:
     formats: list[str] = field(default_factory=list)
     rejected_formats: set[str] = field(default_factory=set)
     oversized_chat: bool = False
+    drip_chat: bool = False
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
     pause_embedding: bool = False
     embedding_received: Event = field(default_factory=Event)
@@ -105,6 +107,18 @@ def replay_model() -> Iterator[Replay]:
             replay.prompts.append(prompt)
             if replay.oversized_chat:
                 self.reply(b" " * 110_000, "application/json")
+                return
+            if replay.drip_chat:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                try:
+                    for _ in range(120):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        sleep(0.25)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             requested = set(CODE.findall(prompt["问题"] + " " + prompt.get("上轮问题", "")))
             answer = REFUSAL

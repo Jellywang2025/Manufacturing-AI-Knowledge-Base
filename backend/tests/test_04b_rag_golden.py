@@ -80,6 +80,20 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
                     .one()
                 )
                 assert failure.usage is None
+            upstream.oversized_chat = False
+            upstream.drip_chat = True
+            started = perf_counter()
+            response = client.post(
+                endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
+            )
+            elapsed = perf_counter() - started
+            assert_status(response, 503)
+            assert 18 <= elapsed < 25
+            assert len(client.get(endpoint, headers=users.parent.auth).json()) == 1
+            with app.state.session_factory() as db:
+                db.query(ModelInvocation).filter_by(
+                    kind="chat", error_code="MODEL_REQUEST_TIMEOUT"
+                ).one()
 
 
 @pytest.mark.slow
@@ -107,6 +121,15 @@ def test_stream_delivers_first_model_chunk_before_completion(
             recognized(client, users.parent.auth, doc)
             endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
             question = {"question": "CF-2601 的精密铸件信息是什么？"}
+            other = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2699.pdf",
+                contract_pdf("CF-2699", "对照铸件批号 CF-2699"),
+                scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, other)
             warm = client.post(endpoint, headers=users.parent.auth, json=question)
             assert_status(warm, 201)
             assert warm.json()["citations"]
@@ -144,6 +167,7 @@ def test_stream_delivers_first_model_chunk_before_completion(
                     wire.post(endpoint + "/stream", headers=users.parent.auth, json=follow)
                 )
                 assert follow_result["citations"][0]["document_id"] == doc
+                assert "CF-2699" not in upstream.prompts[-1]["资料"]
                 again = stream_answer(
                     wire.post(
                         endpoint + "/stream",
@@ -155,6 +179,7 @@ def test_stream_delivers_first_model_chunk_before_completion(
                     )
                 )
                 assert again["citations"][0]["document_id"] == doc
+                assert "CF-2699" not in upstream.prompts[-1]["资料"]
                 unrelated = stream_answer(
                     wire.post(
                         endpoint + "/stream",
@@ -340,6 +365,12 @@ def test_rag_golden_eval(
                     transmitted = "".join(
                         data["text"] for name, data in stream_events(response) if name == "delta"
                     )
+                elif case["kind"] == "denied":
+                    response = client.post(f"{endpoint}/stream", headers=actor.auth, json=form)
+                    result = stream_answer(response, require_delta=False)
+                    transmitted = "".join(
+                        data["text"] for name, data in stream_events(response) if name == "delta"
+                    )
                 else:
                     response = client.post(endpoint, headers=actor.auth, json=form)
                     assert_status(response, 201)
@@ -362,9 +393,14 @@ def test_rag_golden_eval(
                 )
                 emitted += transmitted
                 errors = []
-                if any(
-                    code in materials or code in emitted or document_ids[code] in cited
-                    for code in forbidden
+                forbidden_values = {
+                    compact(doc["body"].split(maxsplit=1)[-1])
+                    for doc in documents
+                    if doc["code"] in forbidden
+                }
+                exposed = compact(f"{materials}\n{emitted}")
+                if any(code in exposed or document_ids[code] in cited for code in forbidden) or any(
+                    value in exposed for value in forbidden_values
                 ):
                     counts["leaks"] += 1
                     errors.append("越权资料进入外发或返回")

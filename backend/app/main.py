@@ -34,7 +34,11 @@ from app.modules.knowledge.contract_router import router as contract_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
 from app.modules.knowledge.qa_router import router as knowledge_qa_router
 from app.modules.knowledge.recognition import OfflineOcr
-from app.modules.knowledge.recognition_queue import execute_index, execute_recognition
+from app.modules.knowledge.recognition_queue import (
+    execute_index,
+    execute_recognition,
+    schedule_recognized_index,
+)
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.mcp_server.fde_tools import CATALOG as GOVERNANCE_MCP_TOOLS
@@ -110,6 +114,8 @@ def create_app(
                 return False
             if claim.kind == "recognize":
                 execute_recognition(_application, queue, claim)
+                if schedule_recognized_index(_application, queue, claim):
+                    _application.state.notify_inline_index()
             else:
                 execute_index(_application, queue, claim)
             return True

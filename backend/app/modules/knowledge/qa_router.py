@@ -392,6 +392,16 @@ class AskRequest:
             )
             pending = Prepared(config, question, parent_id, parent, basis=parent_basis, topic=topic)
             allowed = material.eligible_documents(context, self.space_id)
+            parent_documents = None
+            if topic is not None:
+                parent_documents = set(
+                    db.scalars(
+                        select(Citation.document_id).where(Citation.question_id == parent_id)
+                    )
+                )
+                if not parent_documents:
+                    return pending
+                allowed = allowed.where(Document.id.in_(parent_documents))
             if db.scalar(allowed.limit(1)) is None:
                 return pending
             revision = self.gateway.embedding_revision(config)
@@ -418,7 +428,15 @@ class AskRequest:
                 context = self.access(db)
                 if self.config(db, context) != config:
                     raise changed()
-                matches = qa_index.rank(db, context, self.space_id, revision, question, query)
+                matches = qa_index.rank(
+                    db,
+                    context,
+                    self.space_id,
+                    revision,
+                    question,
+                    query,
+                    documents=parent_documents,
+                )
                 if topic is not None:
                     matches = [match for match in matches if supports_followup(question, match)]
                 waiting = (
@@ -428,7 +446,7 @@ class AskRequest:
                         db,
                         context.selected_workspace(),
                         revision,
-                        material.eligible_documents(context, self.space_id),
+                        allowed,
                     )
                 )
             if not waiting:

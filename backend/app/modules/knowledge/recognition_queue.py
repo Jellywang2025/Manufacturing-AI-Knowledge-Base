@@ -18,6 +18,7 @@ from app.modules.knowledge.models import Document, Space, SpaceMember, UserGrant
 from app.modules.knowledge.qa_material import (
     MODEL_BATCH,
     eligible_for_index,
+    index_has_readers,
     lock_material,
     lock_readers,
     worker_materials,
@@ -141,6 +142,20 @@ def index_recognized_pages(
 
 class IndexChanged(Exception):
     """工作期间文档、权限或模型切换，由当前代次的任务重新处理。"""
+
+
+def schedule_recognized_index(app: FastAPI, queue: Queue, claim: Claim) -> bool:
+    gateway: ModelGateway = app.state.model_gateway
+    with queue.factory.begin() as db:
+        config, _ = effective_model(db, claim.workspace_id, app.state.credential_cipher, gateway)
+        if not (gateway.embedding_available(config) or gateway.mock_mode):
+            return False
+        allowed = select(Document.id).join(Space, Space.id == Document.space_id).where(
+            Document.id == int(claim.payload["document_id"]), index_has_readers(),
+        )
+        return qa_index.queue_missing(
+            db, claim.workspace_id, gateway.embedding_revision(config), allowed=allowed, limit=1,
+        )
 
 
 def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
