@@ -252,9 +252,22 @@ def test_pending_clause_does_not_hide_independent_text_in_same_original_box(
     assert payable not in model_traffic.prompts[-1]
     assert other in model_traffic.prompts[-1]
     # 同框运输保费是独立条款。扫描交货日期仍需核准才能进入取材。
-    for unverified in (delivery, "2027-01-18"):
+    unverified_values = (delivery.removesuffix("交货"), "2027-01-18")
+    for unverified in unverified_values:
         assert unverified not in model_traffic.prompts[-1]
         assert unverified not in serialized(answer)
+
+    recognized = case.get("recognition", case.reader)
+    assert isinstance(recognized, dict)
+    scan_page = next(page for page in recognized["pages"] if page["page_no"] == 2)
+    source = next(item for item in scan_page["lines"] if delivery in item["text"])
+    assert other in source["text"] and len(source["bbox"]) == 4
+    assert_status(case.client.get(case.url("preview?page=2"), headers=case.reader.auth), 200)
+    evidence = formal(case)
+    assert all(item["value"] not in unverified_values for item in evidence.values())
+    approved = evidence["delivery_date"]
+    assert approved["value"] in model_traffic.prompts[-1]
+    assert any(citation["evidence_id"] == approved["id"] for citation in answer["citations"])
 
 
 def test_contract_record_outside_enabled_mapping_path_is_unavailable(
