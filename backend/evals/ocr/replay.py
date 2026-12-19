@@ -142,10 +142,7 @@ ORACLE_NUMBER_DECLINED = r"(?:[驳駁]回|退回|撤回|撤[销銷]|[拒谢謝][
 ORACLE_NUMBER_WAITING = r"(?:排[队隊]|候[审審核批]|[暂暫]停|[挂掛]起|[搁擱]置|延期|[缓緩][办辦]|等[待候]|稍候)"
 ORACLE_NUMBER_IN_PROGRESS = (
     r"(?:目前|已(?:[经經])?|尚|仍|[暂暫]){0,2}"
-    rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}"
-    rf"(?:[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WAITING})?"
-    rf"(?:[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW})?"
-    r"(?:[\u3400-\u9fff]{0,8}(?:中|[阶階]段|[状狀][态態](?:中)?|流程(?:中)?))?|"
+    rf"(?:在|[处處][于於]|[进進]入|[转轉][入为為])?{ORACLE_NUMBER_WAITING}\w*|"
     r"(?:正在|(?:尚|[暂暫]|仍|[还還])(?:在|未|[没沒]有?))[\u3400-\u9fff]{1,20}|"
     rf"(?:{ORACLE_NUMBER_UNFINISHED}|{ORACLE_NUMBER_ACTIVE})[\u3400-\u9fff]{{0,8}}{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}|"
     rf"{ORACLE_NUMBER_WORKFLOW}[\u3400-\u9fff]{{0,8}}"

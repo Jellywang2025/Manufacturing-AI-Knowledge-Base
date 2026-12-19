@@ -204,6 +204,11 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同编号：已挂起等待审批。",
         "合同编号：排队等待上级批准。",
         "合同编号：暂停等候材料审核。",
+        "合同编号：已挂起等待审批结果。",
+        "合同编号：挂起等待领导批示。",
+        "合同编号：排队等候另行通知。",
+        "合同编号：挂起等待ERP反馈。",
+        "合同编号：已处于排队等待3日再分配。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -806,6 +811,12 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("已挂起等待审批", None),
     ("排队等待上级批准", None),
     ("暂停等候材料审核", None),
+    ("已挂起等待审批结果", None),
+    ("挂起等待领导批示", None),
+    ("排队等候另行通知", None),
+    ("挂起等待ERP反馈", None),
+    ("已处于排队等待3日再分配", None),
+    ("华兴排队甲", "华兴排队甲"),
     ("未央甲", "未央甲"),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
@@ -836,7 +847,7 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
     "正在办理", "尚未受理", "申请未获批准", "受理尚在排队", "申请已被驳回", "受理排队", "QUEUED",
     "已排队", "已挂起", "已排队中", "已挂起状态", "已在排队中", "已处于挂起状态",
     "已处于排队等待中", "已经进入挂起等待状态", "挂起等待", "已处于排队等待",
-    "挂起等待批复", "已挂起等待审批",
+    "挂起等待批复", "已挂起等待审批", "已挂起等待审批结果", "挂起等待领导批示",
 ])
 def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box(placeholder: str) -> None:
     value = SourceLine(
