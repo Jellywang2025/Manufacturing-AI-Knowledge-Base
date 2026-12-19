@@ -4,7 +4,7 @@ import base64
 import json
 import os
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
@@ -78,20 +78,30 @@ class Member:
     auth: dict[str, str]
 
 
-@pytest.fixture
-def library(
-    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[TestClient, str, ObjectId]]:
+@contextmanager
+def library_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # 可用独占的临时 PostgreSQL 测试库复跑，连接串由运行环境注入。
     postgres_url = os.environ.get("MAKB_ACL_TEST_POSTGRES_URL")
     database = isolated_raw_database(postgres_url) if postgres_url else nullcontext()
     with database as database_url:
         if database_url is not None:
             monkeypatch.setenv("DATABASE_URL", database_url)
-        with open_client() as client:
-            token = admin_token(client, isolated_env)
-            workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
-            yield client, token, workspace["id"]
+        yield
+
+
+def provision_library(client: TestClient, isolated_env: dict[str, str]) -> tuple[str, ObjectId]:
+    token = admin_token(client, isolated_env)
+    workspace = create_workspace(client, token, "acl-factory", "资料权限验收厂")
+    return token, workspace["id"]
+
+
+@pytest.fixture
+def library(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, str, ObjectId]]:
+    with library_database(monkeypatch), open_client() as client:
+        token, workspace = provision_library(client, isolated_env)
+        yield client, token, workspace
 
 
 def member(

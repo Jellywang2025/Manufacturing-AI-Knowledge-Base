@@ -82,7 +82,12 @@ jobs:
           done
           exit 1
       - name: Slow suite with isolated PostgreSQL fixtures
-        run: uv run pytest -m "slow and not system_postgres" -rs
+        run: uv run pytest -m "slow and not system_postgres and not sqlite_slow" -rs
+      - name: SQLite PDF, OCR and protocol journeys
+        run: |
+          unset MAKB_RAW_TEST_POSTGRES_URL MAKB_QA_TEST_POSTGRES_URL MAKB_ACL_TEST_POSTGRES_URL \
+            MAKB_RULING_TEST_POSTGRES_URL MAKB_S2_TEST_POSTGRES_URL MAKB_SYSTEM_TEST_POSTGRES_URL
+          uv run pytest -m "slow and sqlite_slow" -rs
       - name: PostgreSQL system concurrency and frozen authorization contract
         run: |
           uv run python -m pytest -p tests.test_system_04a_postgres -m "slow and system_postgres" -rs

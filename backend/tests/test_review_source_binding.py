@@ -308,6 +308,8 @@ def test_amount_alias_without_a_value_box_stays_pending(review_case: ReviewCase)
     assert "contract_total" not in formal(case)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_calibrated_amount_can_be_reconfirmed_if_rescan_misses_it(review_case: ReviewCase) -> None:
     case = review_case
     recognize(case)

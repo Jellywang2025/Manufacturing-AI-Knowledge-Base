@@ -40,11 +40,13 @@ from test_fde_checklist_contract import (
 from test_knowledge_library_contract import Member, create_space, document_url
 from test_knowledge_qa_contract import handover_pdf
 
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     OVERVIEW,
     VIEW,
     Account,
+    AccountIdentity,
     account,
     orders,
     read,
@@ -57,6 +59,7 @@ from tests.test_ontology_mapping_contract import Rows, activate, land_sheet, val
 from tests.test_system_contract import (
     API,
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     MCP_TOKENS,
     JsonObject,
     ObjectId,
@@ -68,6 +71,7 @@ from tests.test_system_contract import (
     create_role,
     create_workspace,
     headers,
+    login,
     mcp_token_payload,
     persisted_rows,
     role_payload,
@@ -140,13 +144,42 @@ class Case:
         return (datetime.now(BUSINESS_TZ).date() + timedelta(days=offset)).isoformat()
 
 
+@dataclass(frozen=True)
+class EnterpriseSeed:
+    workspace: ObjectId
+    other_workspace: ObjectId
+    sales: ObjectId
+    users: tuple[tuple[str, AccountIdentity], ...]
+    owners: tuple[tuple[ObjectId, ObjectId], ...]
+
+    @classmethod
+    def capture(cls, fixture: Case) -> "EnterpriseSeed":
+        return cls(
+            fixture.workspace, fixture.other_workspace, fixture.sales,
+            tuple((scope, actor.identity) for scope, actor in fixture.users.items()),
+            tuple(fixture.owners),
+        )
+
+    def open(self, client: TestClient, environment: dict[str, str]) -> Case:
+        token = login(client, environment["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return Case(
+            client, headers(token["access_token"], self.workspace),
+            headers(token["access_token"], self.other_workspace),
+            {scope: actor.enter(client) for scope, actor in self.users},
+            list(self.owners), self.sales, self.other_workspace,
+        )
+
+
 @pytest.fixture
 def case(
+    request: pytest.FixtureRequest,
     open_client: OpenClient,
     isolated_env: dict[str, str],
     local_model: list[str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[Case]:
-    with open_client() as client:
+    def provision(client: TestClient) -> Case:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "mcp-ac05-a", "脱敏泵厂甲")["id"]
         other = create_workspace(client, token, "mcp-ac05-b", "脱敏泵厂乙")["id"]
@@ -199,7 +232,15 @@ def case(
             (users["SELF_ONLY"].id, finance),
             (users["UNION"].id, planning),
         ]
-        yield Case(client, admin, other_admin, users, owners, sales, other)
+        return Case(client, admin, other_admin, users, owners, sales, other)
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "enterprise",
+        provision,
+        EnterpriseSeed.capture,
+        lambda client, seed: seed.open(client, isolated_env),
+    ) as prepared:
+        yield prepared
 
 
 @dataclass(frozen=True)
@@ -771,7 +812,10 @@ def test_ac05_existing_web_projects_all_five_scopes_plus_role_union(case: Case) 
             assert own_shipment["shipment_no"] == "AC05-SH-3" and own_shipment["signed_date"]
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revocation(
     case: Case,
     tmp_path: Path,
@@ -1122,6 +1166,8 @@ def test_ac05_existing_web_knowledge_search_filters_formal_anchors_and_fde_archi
     web_document_locations(case, create_documents(case))
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
     case: Case,
 ) -> None:
@@ -1369,6 +1415,8 @@ def yellow_call_data(result: CallToolResult, scope: str) -> JsonObject:
     return value
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     case: Case,
     yellow_documents: Documents,
@@ -1396,6 +1444,8 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
         asyncio.run(call())
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_evidence(
     case: Case,
     yellow_receivables_evidence: dict[str, dict[ObjectId, JsonObject]],

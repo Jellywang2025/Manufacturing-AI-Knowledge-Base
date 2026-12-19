@@ -21,8 +21,10 @@ from httpx import Response
 
 from app.infra.minio_client import LocalFsStorageProvider
 from tests.raw_warehouse_support import raw_at, rows_at
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_system_contract import (
     AUDIT_LOGS,
+    CHANGED_PASSWORD,
     EMPLOYEE_PASSWORD,
     JsonObject,
     ObjectId,
@@ -405,14 +407,32 @@ def test_ac05_builtin_workbook_and_readonly_source_cover_otc_and_known_gaps() ->
     assert_otc_anomalies_and_no_credentials(tables)
 
 
+def workspace_id(fixture: tuple[TestClient, ObjectId, Auth]) -> ObjectId:
+    return fixture[1]
+
+
 @pytest.fixture
 def workspace_client(
-    open_client: OpenClient, isolated_env: dict[str, str]
+    request: pytest.FixtureRequest,
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[tuple[TestClient, ObjectId, Auth]]:
-    with open_client() as client:
+    def provision(client: TestClient) -> tuple[TestClient, ObjectId, Auth]:
         token = admin_token(client, isolated_env)
         workspace = create_workspace(client, token, "factory-a", "工厂 A")["id"]
-        yield client, workspace, headers(token, workspace)
+        return client, workspace, headers(token, workspace)
+
+    def bind(client: TestClient, workspace: ObjectId) -> tuple[TestClient, ObjectId, Auth]:
+        token = login(client, isolated_env["BOOTSTRAP_FDE_ADMIN_USERNAME"], CHANGED_PASSWORD)
+        return client, workspace, headers(token["access_token"], workspace)
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates, "ingestion",
+        provision, workspace_id, bind,
+    ) as prepared:
+        yield prepared
 
 
 def records_from(body: Any) -> list[JsonObject]:

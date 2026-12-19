@@ -49,6 +49,8 @@ class WrappedDeliveryRecognition(PageRecognition):
         return [line.model_dump(mode="json") for line in self.lines if line.page_no == page_no]
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_wrapped_delivery_publishes_only_the_scoped_obligation(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -138,6 +140,8 @@ def test_ac07_confirming_the_wrapped_deadline_keeps_all_original_boxes(
 
 
 @pytest.mark.parametrize("split_date", [False, True], ids=["four-boxes", "date-on-two-lines"])
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac07_correcting_the_wrapped_deadline_keeps_the_full_obligation_and_old_reference(
     request: pytest.FixtureRequest, split_date: bool
 ) -> None:
