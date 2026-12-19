@@ -26,6 +26,7 @@ from app.infra.db import Database
 from app.main import create_app
 from app.modules.knowledge import preview
 from app.modules.knowledge.recognition import OfflineOcr
+from tests.sqlite_case_template import SQLITE_MEMORY_URL, SqliteCaseRestore
 
 RULINGS = "/api/v1/ontology/rulings"
 SYSTEM = "/api/v1/system"
@@ -37,9 +38,13 @@ def sqlite_mode(
     request: pytest.FixtureRequest,
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    sqlite_case_restore: SqliteCaseRestore,
 ) -> str:
     if request.param == "memory":
-        monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+        monkeypatch.setenv("DATABASE_URL", SQLITE_MEMORY_URL)
+        sqlite_case_restore.use_memory_seed = (
+            request.node.get_closest_marker("recognized_review_input") is not None
+        )
     return request.param
 
 
