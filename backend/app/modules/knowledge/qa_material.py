@@ -481,34 +481,21 @@ def cached_digests(db: Session, items: dict[str, Material], dimensions: int) -> 
     )
 
 
-def store_vectors(
-    db: Session, items: Iterable[tuple[str, Material, list[float]]],
-    *, index_terms: Callable[[Material], str] | None = None,
-) -> None:
+def store_vectors(db: Session, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
     postgres = db.get_bind().dialect.name == "postgresql"
-    vector_type = Vector(vector_schema(db.connection())) if postgres else None
     insert = pg_insert(Embedding) if postgres else sqlite_insert(Embedding)
-    rows = []
-    for digest, item, vector in items:
-        serialized = dumps(vector, separators=(",", ":"))
-        row: dict[str, Any] = {
-            "document_id": item.document_id,
-            "digest": digest,
-            "dimensions": len(vector),
-            "vector": cast(literal(serialized), vector_type) if vector_type else serialized,
-        }
-        if index_terms is not None:
-            row["terms"] = index_terms(item)
-            row["sources"] = [list(source) for source in item.sources]
-        rows.append(row)
-    if rows:
-        db.execute(
-            insert.values(rows).on_conflict_do_update(
-                index_elements=[Embedding.document_id, Embedding.digest],
-                set_={"dimensions": insert.excluded.dimensions, "vector": insert.excluded.vector},
-                where=Embedding.dimensions != insert.excluded.dimensions,
-            )
+    if postgres:
+        vector_type = Vector(vector_schema(db.connection()))
+        rows = [{**row, "vector": cast(literal(row["vector"]), vector_type)} for row in rows]
+    db.execute(
+        insert.values(rows).on_conflict_do_update(
+            index_elements=[Embedding.document_id, Embedding.digest],
+            set_={"dimensions": insert.excluded.dimensions, "vector": insert.excluded.vector},
+            where=Embedding.dimensions != insert.excluded.dimensions,
         )
+    )
 
 
 def rank(

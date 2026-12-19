@@ -8,7 +8,7 @@ from json import dumps, loads
 from math import fsum
 from threading import Condition
 from time import perf_counter
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from sqlalchemy import (
     ARRAY,
@@ -26,6 +26,7 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    true,
     tuple_,
     union_all,
 )
@@ -221,20 +222,12 @@ def schedule_missing(
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
-    source = current.subquery()
+    source = current.cte("qa_eligible_sources").prefix_with("NOT MATERIALIZED", dialect="postgresql")
     unindexed = (
         select(source)
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
     )
-    # 同一语句确定有没有可用资料及是否要补索引。已齐备时跳过任务查询。
-    has_eligible, has_missing = db.execute(
-        select(select(source.c.document_id).exists(), unindexed.exists())
-    ).one()
-    if not has_missing:
-        return IndexBatch(
-            sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
-        )
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
     # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
@@ -282,11 +275,20 @@ def schedule_missing(
         unindexed.add_columns(task.label("task"))
         .order_by(source.c.document_id)
         .limit(limit + 1)
+        .subquery()
     )
-    candidates = db.execute(missing).all()
+    # 一次读取当前可用范围与补索引任务。即使没有缺索引，仍返回权限检查结果。
+    eligible = select(select(source.c.document_id).exists().label("has_eligible")).subquery()
+    rows = db.execute(
+        select(eligible.c.has_eligible, missing)
+        .select_from(eligible.outerjoin(missing, true()))
+        .order_by(missing.c.document_id)
+    ).all()
+    has_eligible = bool(rows[0].has_eligible)
+    candidates = [row for row in rows if row.document_id is not None]
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for document_id, recognition_id, version, facts, active in candidates[:limit]:
+    for _, document_id, recognition_id, version, facts, active in candidates[:limit]:
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
@@ -314,7 +316,7 @@ def schedule_missing(
                 continue
         existing += 1
         tasks[document_id] = active
-    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, bool(has_eligible))
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, has_eligible)
 
 
 def index_batch_status(
@@ -363,20 +365,34 @@ def expire_ineligible_indexes(db: Session, workspace: int) -> None:
         db.execute(delete(IndexedDocument).where(IndexedDocument.document_id.in_(keys)))
 
 
+def index_rows(
+    entries: Iterable[tuple[Material, list[float]]],
+    model_revision: str,
+) -> list[dict[str, Any]]:
+    # 分词、摘要及向量序列化无需持有数据库连接。
+    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
+    return [
+        {
+            "document_id": item.document_id,
+            "digest": key,
+            "dimensions": len(vector),
+            "vector": dumps(vector, separators=(",", ":")),
+            "terms": " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
+            "sources": [list(source) for source in item.sources],
+        }
+        for key, (item, vector) in items.items()
+    ]
+
+
 def replace_index(
     db: Session,
     document_id: int,
     stamp: Stamp,
     model_revision: str,
-    entries: Iterable[tuple[Material, list[float]]],
+    rows: list[dict[str, Any]],
 ) -> None:
     db.execute(delete(Embedding).where(Embedding.document_id == document_id))
-    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
-    store_vectors(
-        db,
-        ((key, item, vector) for key, (item, vector) in items.items()),
-        index_terms=lambda item: " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
-    )
+    store_vectors(db, rows)
     db.merge(
         IndexedDocument(
             document_id=document_id,

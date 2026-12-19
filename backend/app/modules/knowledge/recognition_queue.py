@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import cast
 
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -71,14 +71,14 @@ def index_recognized_pages(
     factory: sessionmaker[Session],
     document: Document,
     workspace_id: int,
-    pages: list[RecognitionPage],
+    pages: list[RecognitionPage] | None = None,
     *,
     queue: Queue | None = None,
     claim: Claim | None = None,
 ) -> None:
     gateway: ModelGateway = app.state.model_gateway
     cipher = app.state.credential_cipher
-    published = [page.model_dump(mode="json") for page in pages]
+    published = [page.model_dump(mode="json") for page in pages] if pages is not None else None
     document_id, space_id = document.id, document.space_id
 
     def snapshot(db: Session, config: ModelConfig) -> qa_index.Stamp | None:
@@ -128,9 +128,10 @@ def index_recognized_pages(
         config, _ = effective_model(db, workspace_id, cipher, gateway)
         if (stamp := snapshot(db, config)) is None:
             return
-        job = db.get(RecognitionJob, document_id, populate_existing=True)
-        if job is None or job.pages != published:
-            return
+        if published is not None:
+            job = db.get(RecognitionJob, document_id, populate_existing=True)
+            if job is None or job.pages != published:
+                return
         assemble = load_worker_materials(db, document_id)
     chunks = assemble()
     use_vectors = gateway.embedding_available(config)
@@ -149,11 +150,13 @@ def index_recognized_pages(
             entries.extend(zip(window, vectors, strict=True))
         if len({len(vector) for _, vector in entries}) > 1:
             raise ModelUnavailable()
+        revision = gateway.embedding_revision(config)
+        rows = qa_index.index_rows(entries, revision)
         with factory.begin() as db:
             lock_current(db)
             if effective_model(db, workspace_id, cipher, gateway)[0] != config or snapshot(db, config) != stamp:
                 return
-            qa_index.replace_index(db, document_id, stamp, gateway.embedding_revision(config), entries)
+            qa_index.replace_index(db, document_id, stamp, revision, rows)
     except IndexChanged:
         return
 
@@ -244,19 +247,21 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
 def execute_index(app: FastAPI, queue: Queue, claim: Claim) -> None:
     with queue.factory() as db:
         document_id = int(claim.payload["document_id"])
-        document = db.scalar(select(Document).join(Space).where(
-            Document.id == document_id, Space.workspace_id == claim.workspace_id,
-        ))
-        job = db.get(RecognitionJob, document_id)
-        current = (
-            document is not None and job is not None and job.status == "READY"
-            and (job.worker_task_id or 0) == (claim.payload.get("recognition_id") or 0)
+        document = db.scalar(
+            select(Document)
+            .join(Space)
+            .join(RecognitionJob, RecognitionJob.document_id == Document.id)
+            .where(
+                Document.id == document_id,
+                Space.workspace_id == claim.workspace_id,
+                RecognitionJob.status == "READY",
+                func.coalesce(RecognitionJob.worker_task_id, 0) == (claim.payload.get("recognition_id") or 0),
+            )
         )
-        pages = [RecognitionPage.model_validate(page) for page in job.pages] if current and job else []
-    if document is not None and current:
+    if document is not None:
         try:
             index_recognized_pages(
-                app, queue.factory, document, claim.workspace_id, pages, queue=queue, claim=claim,
+                app, queue.factory, document, claim.workspace_id, queue=queue, claim=claim,
             )
         except ModelUnavailable:
             queue.fail(claim, "问答向量服务暂不可用", retryable=True)

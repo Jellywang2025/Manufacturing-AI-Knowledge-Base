@@ -46,7 +46,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.usefixtures("warehouse_database")]
 
 
 @pytest.mark.parametrize("revocation", [
-    "none", "before-claim", "headers", "response",
+    "none", "legacy-page", "before-claim", "headers", "response",
     pytest.param("shutdown", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
     pytest.param("shutdown-model-failure", marks=pytest.mark.skipif(os.name != "posix", reason="真实容器子进程停机时序")),
 ])
@@ -119,7 +119,7 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                     document_id=doc_id,
                     status="READY",
                     worker_task_id=-1,
-                    pages=[page.model_dump(mode="json")],
+                    pages=[page.model_dump(mode="json", exclude_defaults=revocation == "legacy-page")],
                 )
             )
             enqueue(
@@ -215,7 +215,7 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
             return
         else:
             execute(app, queue, claim)
-        assert len(upstream.embeddings) == int(revocation in {"none", "response"})
+        assert len(upstream.embeddings) == int(revocation in {"none", "legacy-page", "response"})
         if upstream.embeddings:
             assert upstream.embeddings[0] == ("workspace-vector", ["合成资料内容"])
         with factory() as db:
@@ -223,7 +223,7 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                 select(func.count(Embedding.digest)).where(
                     Embedding.document_id == doc_id,
                 )
-            ) == int(revocation == "none")
+            ) == int(revocation in {"none", "legacy-page"})
 
 
 def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_config(
