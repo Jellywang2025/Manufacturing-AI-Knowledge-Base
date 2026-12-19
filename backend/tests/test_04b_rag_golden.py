@@ -414,13 +414,15 @@ def test_postgres_uses_partial_hnsw_with_authorized_hybrid_query(
             )
             (tmp_path / "qa-sql-seconds.json").write_text(
                 json.dumps(
-                    [{"dense": "<=>" in sql, "seconds": elapsed} for sql, elapsed in timings]
+                    [
+                        {"dense": "<=>" in sql, "lexical": "to_tsquery" in sql, "seconds": elapsed}
+                        for sql, elapsed in timings
+                    ]
                 ),
                 encoding="utf-8",
             )
-            assert {"vector", "lexical"} <= {
-                "vector" if "<=>" in sql else "lexical" for sql, _ in timings
-            }
+            assert any("<=>" in sql for sql, _ in timings)
+            assert any("to_tsquery" in sql for sql, _ in timings)
             uses_hnsw = "ix_kb_qa_hnsw_512" in json.dumps(plans)
             assert uses_hnsw, "常规计划未选择部分 HNSW 索引"
             assert sum(elapsed for _, elapsed in timings) <= 0.5
