@@ -355,7 +355,8 @@ async def decisions(
         async with db_session(request) as db:
             await run_in_threadpool(finalize, db)
     except OperationalError as error:
-        if deadline is not None and (lock_timed_out(error) or isinstance(error.orig, QueryCanceled)):
+        statement_timed_out = failure is None and isinstance(error.orig, QueryCanceled)
+        if deadline is not None and (lock_timed_out(error) or statement_timed_out):
             raise date_unavailable() from None
         raise
     finally:
