@@ -63,7 +63,7 @@ NUMERIC_BOUND = r"(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以及|[�
 MONEY_QUANTITY = rf"{APPROXIMATE}(?:{NUMERIC_INTERVAL}|{SPOKEN_DECIMAL}|{SPOKEN_NUMBER})\s*{NUMERIC_BOUND}?"
 # 街道和建筑名称可包含币名。其余币名与同一短句的数词共同作为待核线索。
 CURRENCY_AS_VALUE = rf"{CURRENCY_MARKER}(?![ \t]*(?:大[道街厦廈]|街道|路|街|巷|[广廣][场場]|[园園][区區]))"
-CURRENCY_CONTEXT = r"[ \t\u3400-\u9fff]{0,12}"
+CURRENCY_CONTEXT = r"[^,，;；。!?！？()（）\n]{0,24}"
 APPROXIMATE_VALUE = (
     rf"(?:{APPROXIMATION_WORD}\s*(?:{NUMERIC_INTERVAL}|{SPOKEN_NUMBER})\s*(?:{NUMERIC_BOUND}|[内內外])?|"
     rf"{NUMERIC_INTERVAL}|{SPOKEN_NUMBER}\s*{NUMERIC_BOUND}|{SPOKEN_DECIMAL})(?=\s*(?:$|[)）。，,；;!！？?]))"
@@ -78,7 +78,7 @@ DURATION = (
 )
 CALENDAR_BOUNDARY = (
     r"(?:[年月季]|[周週])(?:[底初末]|中旬)|"
-    r"(?:今|明|昨|次|翌|[后後])(?:早|晨|午|晚|夜)|"
+    r"(?:今|明|昨|次|翌|[后後当當]|同|隔)(?:[日天]?(?:早|晨|午|晚|夜)|[日天])|"
     r"(?:上|中|下|正)午|午夜|凌晨|黎明|傍晚|"
     r"(?:元旦|除夕|春[节節]|元宵|清明|端午|中秋|[国國][庆慶]|"
     r"[劳勞][动動][节節]|[圣聖][诞誕]|[节節]假?日|假日|假期)(?:假期)?|"
@@ -87,7 +87,7 @@ CALENDAR_BOUNDARY = (
 TIMED_ACTION = (
     r"(?:[交供到发發提取收][货貨]|交付|[送抵到][达達]|[送运運][抵到至]|到[仓倉]|"
     r"交接|移交|完工|[签簽][订訂署约約]|付款|[验驗]收)"
-    r"(?!\s*(?:地[点點]|地址|[仓倉][库庫]))"
+    r"(?!\s*(?:地[点點]|地址|[仓倉][库庫]|[区區]|[场場]所|[点點]|[站口]|窗口|中心|通道|月[台臺]))"
 )
 CUTOFF = r"(?:截止|到期|[届屆][满滿]|[为為]止)"
 TIME_ORDER = r"(?:[早晚][于於]|最[迟遲早晚]|截至|截止(?:到|[于於])?|[延推改][至到])"
@@ -110,7 +110,7 @@ CRITICAL_TEXT = re.compile(
     rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
     rf"{PER_UNIT}\s*(?:[为為]\s*)?{APPROXIMATE}{CHINESE_NUMBER}|"
     r"(?:[签簽][订訂署]|付款|[验驗]收|交付|[交供到][货貨])(?:日期|[时時][间間]|期限)|"
-    rf"{MONEY_QUANTITY}\s*[元圆圓]|"
+    rf"{MONEY_QUANTITY}\s*(?:[元圆圓]|{CURRENCY_AS_VALUE})|{CURRENCY_AS_VALUE}\s*{MONEY_QUANTITY}|"
     rf"{SPOKEN_NUMBER}{CURRENCY_CONTEXT}{CURRENCY_AS_VALUE}|{CURRENCY_AS_VALUE}{CURRENCY_CONTEXT}{SPOKEN_NUMBER}|"
     rf"(?<![单單])[元圆圓币幣]\s*{APPROXIMATE}{CHINESE_NUMBER}{{2,40}}|"
     rf"{RELATIVE_TIMING}|{TIMING_CONSTRAINT}|"
@@ -141,7 +141,7 @@ INDEPENDENT_FEE = re.compile(
 PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
 STRONG_SCOPE_JOIN = (
     r"(?:[连連]同|加上|另加|加[计計]|[并並併归歸纳納计計转轉列]入|[归歸转轉折]作|合[并並併]|"
-    r"抵[扣充]|[扣冲沖衝折]抵)"
+    r"抵[扣充消减減]|[扣冲沖衝折]抵|[冲沖衝折扣][减減除销銷拨撥]|[减減]免)"
 )
 SCOPE_JOIN = rf"(?:[、与與和及暨或并並]|以及|{STRONG_SCOPE_JOIN})"
 CURRENT_REFERENCE = r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)(?:部|公司|[单單]位|部[门門])?的?"
