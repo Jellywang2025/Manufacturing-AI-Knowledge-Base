@@ -4,11 +4,12 @@ from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any
+from unicodedata import normalize
 
 import pytest
 
 from app.modules.knowledge.qa_material import formal_source, recognized_material
-from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.review_extraction import Fact, extract
 from app.modules.knowledge.review_models import FormalEvidence
 from app.modules.knowledge.review_service import decision_value
 from app.modules.knowledge.review_types import RecognitionPage, ReviewDecision, SourceLine
@@ -126,6 +127,7 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "另一份现在已归档的设备采购合同总金额为人民币780000元",
     "另一份切割及本色阳极氧化合同总金额为人民币780000元",
     "另一份装配与本地调试合同总金额为人民币780000元",
+    "另一份设备采购和现场装配合同总金额为人民币780000元",
     "运输保费另行结算人民币18000元",
     "运输保费人民币18000元另行结算",
     "運輸保費為人民幣五百元",
@@ -151,6 +153,11 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
         "合同号码：尚无正式号码。", "合同号码：审批流程尚未结束。",
         "合同号码：暂缺正式号码。", "合同号码：审批流程还没结束。",
         "合同号码：正式号码暂缺。", "合同号码：审批流程还没全部完成。",
+        "合同号码：号码尚未分配。",
+        "合同号码：合同号暂未下发。",
+        "合同号码：合同編碼仍待核發。",
+        "合同号码：合约号码还没有分配。",
+        "合同号码：正式合同号暂缺。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -249,6 +256,17 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "本批货物应于二〇二七年一月底交付",
     "运输保费三百元于二千零二十七年一月十八日交货时结算",
     "前一份合同运费为500元并于二〇三一年七月二日完成本批交货",
+    "交付地点：本地仓库（月底前交货）",
+    "交付地点：本地仓库（半夜前抵达）",
+    "交付地点：本地仓库（汤加潘加约九以内）",
+    "交付地点：本地仓库（巴拿马巴波亚约三到五）",
+    "前份采购连同剩余标段合同总金额为人民币780000元",
+    "前份采购连同未说明范围的项目合同总金额为人民币780000元",
+    "前份采购以及并入工程二次采购项目合同总金额为人民币780000元",
+    "前份采购加上独立标段加上不同区域工程合同总金额为人民币780000元",
+    "交付地点：买方仓库（汤加潘加八左右）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七整）",
+    "承诺交期为半天",
 ])
 def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str) -> None:
     ordinary = "运输保费为人民币500元"
@@ -321,6 +339,17 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "下週五交貨",
     "另一笔采购与本项目合同总金额为人民币780000元",
     "ABC",
+    "交付地点：本地仓库（月底前交货）",
+    "交付地点：本地仓库（半夜前抵达）",
+    "交付地点：本地仓库（汤加潘加约九以内）",
+    "交付地点：本地仓库（巴拿马巴波亚约三到五）",
+    "前份采购连同剩余标段合同总金额为人民币780000元",
+    "前份采购连同未说明范围的项目合同总金额为人民币780000元",
+    "前份采购以及并入工程二次采购项目合同总金额为人民币780000元",
+    "前份采购加上独立标段加上不同区域工程合同总金额为人民币780000元",
+    "交付地点：买方仓库（汤加潘加八左右）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七整）",
+    "承诺交期为半天",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -336,7 +365,30 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     assert result["critical_denominator"] == 6
     leaks = result["raw_critical_leaks"]
     assert isinstance(leaks, list)
-    assert any(entry[2] == unexpected for entry in leaks)
+    assert any(entry[2] == normalize("NFKC", unexpected) for entry in leaks)
+    assert not result["pass"]
+
+
+def test_ac02_golden_detects_unexpected_formal_description(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
+    pages = [RecognitionPage.model_validate(item) for item in raw]
+    leaked_value = "买方仓库（汤加潘加八左右）"
+
+    def leaking_extract(scans: list[RecognitionPage]) -> list[Fact]:
+        facts = extract(scans)
+        if scans[0].page_no == pages[0].page_no:
+            facts.append(Fact(
+                field="inspection_notes", label="验收说明", status="READY",
+                reason="模拟未经过描述校验的正式出口", value=leaked_value,
+            ))
+        return facts
+
+    # 仅向评分器的正式结果入口注入漏项；原生识别页及通用取材保持原样。
+    monkeypatch.setattr("evals.ocr.replay.extract", leaking_extract)
+    result = evaluate(pages)
+    assert result["critical_denominator"] == 6 and result["noncritical_denominator"] == 8
+    assert result["raw_critical_leaks"] == []
+    assert result["noncritical_false_releases"] == [("采购合同-单栏", "inspection_notes", None, leaked_value)]
     assert not result["pass"]
 
 
@@ -370,6 +422,13 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     "交付地点：买方仓库（設備總金額為兩萬）",
     "交付地点：买方仓库（設備每臺應付三百亞美尼亞德拉姆）",
     "交付地点：买方仓库（下週五交貨）",
+    "交付地点：本地仓库（月底前交货）",
+    "交付地点：本地仓库（半夜前抵达）",
+    "交付地点：本地仓库（汤加潘加约九以内）",
+    "交付地点：本地仓库（巴拿马巴波亚约三到五）",
+    "交付地点：买方仓库（汤加潘加八左右）",
+    "交付地点：买方仓库（阿尔巴尼亚列克七整）",
+    "交付地点：买方仓库，承诺交期为半天",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -381,7 +440,11 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     assert fact.field == "delivery_location"
     assert fact.status == "PENDING" and fact.value is None
     assert fact.evidence[0].text == text and fact.evidence[0].bbox == box
-    assert not list(recognized_material(1, "合成合同", [page]))
+    if "，" in text:
+        [material] = recognized_material(1, "合成合同", [page])
+        assert material.text.rstrip("，") == text.partition("，")[0]
+    else:
+        assert not list(recognized_material(1, "合成合同", [page]))
 
 
 @pytest.mark.parametrize(("number", "approved"), [
@@ -394,6 +457,11 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
     ("尚无正式号码", None), ("审批流程尚未结束", None),
     ("暂缺正式号码", None), ("审批流程还没结束", None),
     ("正式号码暂缺", None), ("审批流程还没全部完成", None),
+    ("号码尚未分配", None),
+    ("合同号暂未下发", None),
+    ("合同編碼仍待核發", None),
+    ("合约号码还没有分配", None),
+    ("正式合同号暂缺", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(
@@ -418,6 +486,23 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
         assert result.evidence[0].bbox == source.bbox
 
 
+def test_ac02_review_rejects_unassigned_number_in_an_adjoining_box() -> None:
+    value = SourceLine(
+        page_no=1, bbox=(0.4, 0.1, 0.8, 0.15), text="正式合同号暂缺。", confidence=0.999,
+    )
+    label = SourceLine(
+        page_no=1, bbox=(0.1, 0.1, 0.4, 0.15), text="合同号码：", confidence=0.999,
+    )
+    [candidate] = extract([RecognitionPage(page_no=1, source="LOCAL_CPU", lines=[label, value])])
+    assert candidate.status == "PENDING" and candidate.evidence == [label, value]
+    correction = ReviewDecision.model_validate({
+        "item_id": 1, "action": "CORRECT", "value": "正式合同号暂缺",
+        "source": {"page_no": 1, "bbox": value.bbox, "text": value.text},
+    })
+    with pytest.raises(ValueError, match="请填写可核对的合同编号"):
+        decision_value(candidate, correction)
+
+
 @pytest.mark.parametrize(("label", "field", "description"), [
     ("产品描述", "product_description", "仓储单元一体化设计"),
     ("产品描述", "product_description", "一體化倉儲單元"),
@@ -425,6 +510,8 @@ def test_ac02_review_rejects_placeholder_contract_numbers(
     ("包装要求", "packaging", "萬萬不可倒置"),
     ("交付地点", "delivery_location", "靠近东门"),
     ("交付地点", "delivery_location", "到货后走东门"),
+    ("交付地点", "delivery_location", "买方仓库（每天上午半天开放）"),
+    ("交付地点", "delivery_location", "月底结账资料请送东门接待室"),
 ])
 def test_ac02_description_uses_number_words_in_context(
     label: str, field: str, description: str,
@@ -437,7 +524,7 @@ def test_ac02_description_uses_number_words_in_context(
     })
     [fact] = extract([page])
     assert fact.field == field
-    assert fact.status == "READY" and fact.value == description
+    assert fact.status == "READY" and fact.value == normalize("NFKC", description)
     [material] = recognized_material(1, "合成合同", [page])
     assert material.text == text
     assert material.sources[0].bbox == box

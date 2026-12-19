@@ -215,6 +215,71 @@ def test_ac02_old_ready_job_with_no_worker_id_notifies_the_index_consumer(users:
 
 
 @pytest.mark.case_account_logins("parent")
+def test_ac02_legacy_scan_correction_enqueues_document_index(
+    users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Scan:
+        def recognize_page(self, original: bytes, page_no: int, *, engine: str) -> list[dict[str, Any]]:
+            assert original and page_no == 1 and engine == "LOCAL_CPU"
+            return [{
+                "text": "合同总金额：人民币780000元", "confidence": 0.999,
+                "bbox": [0.1, 0.1, 0.7, 0.2],
+            }]
+
+    app = cast(FastAPI, users.client.app)
+    monkeypatch.setattr(app.state, "ocr_provider", Scan())
+    original = BytesIO()
+    Image.new("RGB", (500, 600), "white").save(original, "PNG")
+    upload_result = users.client.post(
+        f"{SPACES}/{users.space_id}/documents", headers=users.admin,
+        files={"file": ("旧扫描金额.png", original.getvalue())},
+        data={"metadata": json.dumps({
+            "scope_type": "COMPANY", "version": "1", "status": "ACTIVE",
+            "user_grants": [{"user_id": users.admin_id, "access": "READ"}],
+        })},
+    )
+    assert_status(upload_result, 201)
+    document_id = upload_result.json()["id"]
+    ready = wait_for_ready(users, document_id)
+    assert ready["pages"][0]["lines"][0]["text"] == "合同总金额：人民币780000元", ready["pages"]
+    listing = users.client.get(f"{SPACES}/{users.space_id}/review-items", headers=users.admin)
+    assert_status(listing, 200)
+    items = [row for row in listing.json() if row["field"] == "contract_total"]
+    assert len(items) == 1, listing.json()
+    [item] = items
+    def correct(value: str) -> None:
+        decision = users.client.post(
+            document_url(document_id, "review-decisions"), headers=users.admin,
+            json={"items": [{"item_id": item["id"], "action": "CORRECT", "value": value}]},
+        )
+        assert_status(decision, 204)
+
+    correct("780000")
+    before = users.client.get(document_url(document_id, "formal-evidence"), headers=users.admin)
+    assert_status(before, 200)
+    [previous] = [row for row in before.json() if row["field"] == "contract_total"]
+    assert previous["value"] == "780000"
+    with app.state.session_factory.begin() as db:
+        job = db.get_one(RecognitionJob, document_id)
+        assert job.status == "READY"
+        job.worker_task_id = None
+
+    correct("180000")
+    evidence = users.client.get(document_url(document_id, "formal-evidence"), headers=users.admin)
+    assert_status(evidence, 200)
+    [total] = [row for row in evidence.json() if row["field"] == "contract_total"]
+    assert total["value"] == "180000"
+    assert total["evidence"][0]["bbox"] == [0.1, 0.1, 0.7, 0.2]
+
+    with app.state.session_factory() as db:
+        tasks = db.scalars(select(Task).where(
+            Task.workspace_id == users.workspace_id, Task.kind == "index_recognition",
+        ))
+        fallback = {"document_id": document_id, "recognition_id": None}
+        assert [task.payload for task in tasks].count(fallback) == 1
+
+
+@pytest.mark.case_account_logins("parent")
 def test_ac02_history_and_original_follow_current_acl_after_replacement(users: LibraryUsers) -> None:
     uploaded = users.client.post(
         f"{SPACES}/{users.space_id}/documents", headers=users.admin,

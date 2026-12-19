@@ -317,8 +317,8 @@ def enqueue_document_index(
     ):
         return
     job = db.get(RecognitionJob, document.id)
-    # 旧 READY 记录可能没有识别任务 ID。失效仍按文档投递，供消费者淘汰旧缓存。
-    if job and (invalidate or (job.status == "READY" and job.worker_task_id is not None)):
+    # 旧 READY 记录可能没有识别任务 ID，仍按文档通知消费者刷新对应证据。
+    if job and (invalidate or job.status == "READY"):
         enqueue(db, workspace_id, "index_recognition", {
             "document_id": document.id, "recognition_id": job.worker_task_id,
         })

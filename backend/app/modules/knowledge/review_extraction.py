@@ -403,8 +403,12 @@ UNSPECIFIED_CODE = {
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
     "TBA", "TBC", "UNDERREVIEW", "AWAITINGAPPROVAL", "NOTASSIGNED",
 }
-NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]|代[号號])"
-MISSING_NUMBER = r"(?:尚|[暂暫]|仍)?(?:[无無]|缺少?)"
+NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]?|代[号號])"
+MISSING_NUMBER = (
+    r"(?:尚|[暂暫]|仍|[还還])?(?:[无無]|缺少?|"
+    r"(?:未|[没沒]有?|待)[\u3400-\u9fff]{0,6}"
+    r"(?:分配|下[发發]|核[发發]|[编編]制|填[报報]|[发發]布|[发發]放|[审審]批|[复複覆]核|生成))"
+)
 UNRESOLVED_NUMBER = re.compile(
     r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
     r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"

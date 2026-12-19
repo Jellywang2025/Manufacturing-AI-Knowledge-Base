@@ -33,14 +33,16 @@ ORACLE_APPROXIMATION = r"(?:大?[约約]|大概|差不多|[将將]近|近乎|接
 ORACLE_APPROXIMATE = rf"(?:{ORACLE_APPROXIMATION}\s*)?"
 ORACLE_DURATION = (
     rf"(?:{ORACLE_NUMERAL}{{1,8}}|半)\s*[个個]?\s*半?\s*"
-    r"(?:年|月|[周週天日]|工作日|星期|[礼禮]拜|季度|小[时時]|[昼晝]夜)\s*半?"
+    r"(?:年|月|[周週天日夜]|工作日|星期|[礼禮]拜|季度|小[时時]|[昼晝]夜)\s*半?"
 )
+ORACLE_CALENDAR_PERIOD = r"(?:月|季|年|[周週])(?:底|初|末|中旬)|正午|午夜|黎明"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日元圆圓]|{ORACLE_CURRENCY})|"
     rf"(?<!第)(?:[{ORACLE_DIGIT}几幾数數]\s*[十拾百佰千仟万萬亿億]|"
     rf"[十拾]\s*[{ORACLE_DIGIT}]|[十拾百佰千仟]\s*[万萬亿億]|[万萬]\s*[亿億])|"
-    rf"{ORACLE_APPROXIMATION}\s*{ORACLE_NUMERAL}+\s*(?:左右|上下|正|整|[余餘]|多|不等)?"
-    r"(?=\s*(?:$|[)）。，,；;!！？?]))|"
+    rf"(?:{ORACLE_APPROXIMATION}\s*{ORACLE_NUMERAL}+(?:\s*[-~－到至]\s*{ORACLE_NUMERAL}+)?"
+    rf"\s*(?:左右|上下|正|整|[余餘]|多|不等|起|(?:以|之)?[内內外])?|"
+    rf"{ORACLE_NUMERAL}+\s*(?:左右|上下|正|整|(?:以|之)[内內外]))(?=\s*(?:$|[)）。，,；;!！？?]))|"
     rf"(?:{ORACLE_CURRENCY}|(?i:USD|CNY|RMB|EUR|GBP|JPY|HKD|AUD|CAD|TWD|NZD|SGD|KRW|MOP|CHF))"
     rf"\s*{ORACLE_APPROXIMATE}{ORACLE_NUMERAL}|"
     rf"(?<![单單])[元圆圓币幣]\s*{ORACLE_APPROXIMATE}{ORACLE_NUMERAL}{{2,40}}|"
@@ -51,10 +53,11 @@ ORACLE_VALUE = re.compile(
     rf"{ORACLE_NUMERAL}[^；。;！？!?]{{0,20}}(?<![评評])[价價]|"
     rf"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸支部张張根枚组組]|公斤|千克|[平立]方米|千米|米)"
     rf"\s*(?:[为為]\s*)?{ORACLE_APPROXIMATE}{ORACLE_NUMERAL}|"
-    rf"{ORACLE_DURATION}\s*(?:(?:之)?[前后後内內起]|"
+    rf"(?:{ORACLE_DURATION}|{ORACLE_CALENDAR_PERIOD})\s*(?:(?:之)?[前后後内內起]|"
     r"[^。；;!?！？,，\n]{0,16}(?:[交供到发發][货貨]|交付|[送抵到][达達]|[运運送]抵|"
     r"交接|移交|完工|[签簽][订訂署]|付款|[验驗]收))|"
-    rf"(?:交付|[交到][货貨])地[点點][^。；;!?！？\n]{{0,160}}{ORACLE_DURATION}|"
+    r"(?:[交到供]期|交付期限|[交到供][货貨]期限)[^。；;!?！？,，\n]{0,12}"
+    rf"(?:{ORACLE_DURATION}|{ORACLE_CALENDAR_PERIOD})|"
     r"(?:本|今|昨|明|次|下|上|[来來]|翌|[后後])(?:年|月|[周週日天]|星期|[礼禮]拜)|"
     r"(?:[周週]|星期|[礼禮]拜)\s*[一二三四五六日天]|(?:正|元)月"
 )
@@ -70,8 +73,12 @@ ORACLE_CODE_PLACEHOLDERS = {
     "无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳",
     "见附件", "見附件", "不适用", "不適用", "免填",
 }
-ORACLE_NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]|代[号號])"
-ORACLE_MISSING_NUMBER = r"(?:尚|[暂暫]|仍)?(?:[无無]|缺少?)"
+ORACLE_NUMBER_NAME = r"(?:[编編][号號码碼]|[号號][码碼]?|代[号號])"
+ORACLE_MISSING_NUMBER = (
+    r"(?:尚|[暂暫]|仍|[还還])?(?:[无無]|缺少?|"
+    r"(?:未|[没沒]有?|待)[\u3400-\u9fff]{0,6}"
+    r"(?:分配|下[发發]|核[发發]|[编編]制|填[报報]|[发發]布|[发發]放|[审審]批|[复複覆]核|生成))"
+)
 ORACLE_UNASSIGNED_CODE = re.compile(
     r"(?:待|尚待|有待|等[待候]|[暂暫]待|需|尚未|[暂暫]未|[还還]未|未)"
     r"[\u3400-\u9fff]{0,8}[填补補定确確核覆审審批查登签簽提录錄编編生设設分完处處校验驗申办辦发發领領]"
@@ -111,6 +118,8 @@ ORACLE_PREVIOUS_SCOPE = re.compile(
 )
 ORACLE_AMBIGUOUS_SCOPE = re.compile(
     r"合同|合[约約]|[协協][议議]|版本|副本|"
+    r"(?:[、与與和及暨或并並]|[连連]同|以及|加上)\s*[\u3400-\u9fff]{0,12}"
+    r"(?:[项項]目|[专專]案|[标標]段|范[围圍]|[区區]域|地[区區]|主体|批次)|"
     r"(?:目前|[当當]前|[现現](?:在|[时時]|行|[阶階]段)|正在)"
     r"(?!\s*(?:已(?:[经經])?|[业業]已|早已|[刚剛][刚剛]?)"
     r"(?:全部|均|整[体體]|[办辦][理妥]|正式|完成|[顺順]利|[验驗]收){0,4}"
@@ -242,11 +251,14 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
             (case, page.page_no, clause) for clause in unexpected_raw_values(page, case)
         )
         expected = {row.field for row in rows}
-        critical_false_releases.extend(
-            (case, field, None, fact.value)
-            for field, fact in facts.items()
-            if field not in expected and critical_field(field) and fact.status == "READY"
-        )
+        for field, fact in facts.items():
+            if field in expected or fact.status != "READY":
+                continue
+            release = (case, field, None, fact.value)
+            if critical_field(field):
+                critical_false_releases.append(release)
+            else:
+                noncritical_false_releases.append(release)
         for row in rows:
             result = facts.get(row.field)
             status = result.status if result else "MISSING"
