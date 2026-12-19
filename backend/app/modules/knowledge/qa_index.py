@@ -384,6 +384,8 @@ class RetrievalTimeout(Exception):
 def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) -> None:
     if deadline is None and not hnsw:
         return
+    if deadline is not None and perf_counter() >= deadline:
+        raise RetrievalTimeout
     postgres = db.get_bind().dialect.name == "postgresql"
     connection = db.connection() if postgres else None
     settings = []

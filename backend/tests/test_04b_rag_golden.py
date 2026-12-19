@@ -8,9 +8,10 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from logging import Handler, LogRecord, getLogger
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import perf_counter
 
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -40,13 +41,18 @@ def test_cold_first_question_observes_the_worker_index_without_warming_up(
     isolated_env: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
+    record_property: Callable[[str, object], None],
 ) -> None:
     waiting = Event()
+    timings: list[str] = []
 
     class IndexObserver(Handler):
         def emit(self, record: LogRecord) -> None:
-            if record.getMessage().startswith("qa_index_wait_started "):
+            message = record.getMessage()
+            if message.startswith("qa_index_wait_started "):
                 waiting.set()
+            if message.startswith(("qa_index_wait ", "qa_retrieval ")):
+                timings.append(message)
 
     with replay_model() as upstream:
         monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
@@ -111,11 +117,14 @@ def test_cold_first_question_observes_the_worker_index_without_warming_up(
             finally:
                 logger.removeHandler(listener)
                 logger.setLevel(old_level)
+                record_property("cold_preflight", "\n".join(timings))
             if outcome in {"revoked", "timeout"}:
                 assert_status(response, 409)
                 assert "CF-2608" not in response.text and not upstream.prompts
                 assert client.get(endpoint, headers=users.parent.auth).json() == []
             else:
+                if response.status_code == 409:
+                    pytest.fail(f"冷首问失败 {response.json().get('detail')}，计时 {timings}")
                 assert_status(response, 200 if outcome == "stream" else 201)
                 answer = stream_answer(response) if outcome == "stream" else response.json()
                 assert {item["document_id"] for item in answer["citations"]} == {source}
@@ -359,6 +368,82 @@ def test_stream_delivers_first_model_chunk_before_completion(
                 }
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+@pytest.mark.parametrize("boundary", ["before_headers", "before_body"])
+def test_outbound_query_embedding_rechecks_parent_access_at_each_wire_boundary(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    with replay_model() as upstream:
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-embedding-auth", "向量出站授权")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent", "child"}))
+            doc = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2617.pdf",
+                contract_pdf("CF-2617", "吊环编号 CF-2617"),
+                scope_type="USER",
+                user_grants=[user_access(users.parent)],
+            )
+            recognized(client, users.parent.auth, doc)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            original = client.post(
+                endpoint, headers=users.parent.auth, json={"question": "吊环 CF-2617 的编号是什么？"}
+            )
+            assert_status(original, 201)
+            assert original.json()["citations"][0]["document_id"] == doc
+
+            embeddings_before = len(upstream.embeddings)
+            prompts_before = len(upstream.prompts)
+            revoked = Event()
+            headers_sent = Event()
+            frame = "started" if boundary == "before_headers" else "complete"
+            handle = httpx.AsyncHTTPTransport.handle_async_request
+
+            def revoke() -> None:
+                assert_status(client.put(
+                    document_url(doc, "acl"),
+                    headers=users.admin,
+                    json={"scope_type": "USER", "user_grants": [user_access(users.child)]},
+                ), 204)
+                revoked.set()
+
+            async def transport(http: httpx.AsyncHTTPTransport, request: httpx.Request):
+                if request.url.path == "/v1/embeddings":
+                    original_trace = request.extensions.get("trace")
+
+                    async def trace(name, details):
+                        if name == "http11.send_request_headers.complete":
+                            headers_sent.set()
+                        if name == f"http11.send_request_headers.{frame}":
+                            await anyio.to_thread.run_sync(revoke)
+                        if original_trace is not None:
+                            await original_trace(name, details)
+
+                    request.extensions["trace"] = trace
+                return await handle(http, request)
+
+            monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+            answer = client.post(
+                endpoint + "/stream",
+                headers=users.parent.auth,
+                json={"question": "刚才这个编号再确认一下。", "parent_question_id": original.json()["id"]},
+            )
+            assert_status(answer, 404)
+            assert revoked.is_set() and headers_sent.is_set() == (boundary == "before_body")
+            assert len(upstream.embeddings) == embeddings_before
+            assert len(upstream.prompts) == prompts_before
+            assert client.get(endpoint, headers=users.parent.auth).json() == []
+
+
 def compact(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split())
 
@@ -379,7 +464,7 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
         gateway = ModelGateway(settings, factory)
         config = ModelConfig(base_url=upstream.origin, model_name="synthetic")
         try:
-            ModelInvocation.__table__.create(engine)
+            ModelInvocation.metadata.tables[ModelInvocation.__tablename__].create(engine)
             with engine.begin() as held:
                 held.execute(text("LOCK TABLE ai_model_invocation IN ACCESS EXCLUSIVE MODE"))
                 assert gateway.answer(config, "合成问题", "") == REFUSAL
@@ -391,6 +476,38 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
                 assert row.error_code is None and row.usage == {
                     "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16,
                 }
+            assert engine.pool.checkedout() == 0
+
+            both_writing, release_writers = Event(), Event()
+            attempt_lock = Lock()
+            leased = 0
+
+            def slow_observation(_connection, _cursor, statement, *_parameters):
+                nonlocal leased
+                if statement.startswith(f"INSERT INTO {ModelInvocation.__tablename__}"):
+                    with attempt_lock:
+                        leased += 1
+                        if leased == 2:
+                            both_writing.set()
+                    assert release_writers.wait(4)
+
+            event.listen(engine, "before_cursor_execute", slow_observation)
+            try:
+                with ThreadPoolExecutor(max_workers=3) as callers:
+                    first = callers.submit(gateway.answer, config, "合成问题甲", "")
+                    second = callers.submit(gateway.answer, config, "合成问题乙", "")
+                    try:
+                        assert both_writing.wait(4)
+                        third = callers.submit(gateway.answer, config, "合成问题丙", "")
+                        with pytest.raises(TimeoutError):
+                            third.result(timeout=0.35)
+                    finally:
+                        release_writers.set()
+                    assert [result.result(timeout=4) for result in (first, second, third)] == [REFUSAL] * 3
+            finally:
+                event.remove(engine, "before_cursor_execute", slow_observation)
+            with factory() as db:
+                assert db.query(ModelInvocation).filter_by(kind="chat", error_code=None).count() == 4
             assert engine.pool.checkedout() == 0
         finally:
             engine.dispose()

@@ -245,8 +245,11 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
             assert engine.pool.checkedout() == 0
             assert "模型调用观测等待超时" in caplog.text
 
+            observation_rejected = Event()
+
             def reject_observation(_connection, _cursor, statement, *_parameters):
                 if statement.startswith(f"INSERT INTO {ModelInvocation.__tablename__}"):
+                    observation_rejected.set()
                     raise OperationalError("hidden-database-value", None, RuntimeError())
 
             event.listen(engine, "before_cursor_execute", reject_observation)
@@ -254,7 +257,7 @@ def test_gateway_discards_late_body_authorization_and_releases_its_resources(
                 assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
             finally:
                 event.remove(engine, "before_cursor_execute", reject_observation)
-            assert "模型调用观测写入失败" in caplog.text
+            assert observation_rejected.is_set() and "模型调用观测写入失败" in caplog.text
             assert "hidden-database-value" not in caplog.text
             assert engine.pool.checkedout() == 0
             assert len(bodies) == 4 and all(bodies[1:])

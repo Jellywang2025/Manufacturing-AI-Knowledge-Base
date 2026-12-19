@@ -323,6 +323,7 @@ class ModelGateway:
         )
         self._mock = settings.llm_mock_mode
         self._factory = factory
+        self._authorization_slots = BoundedSemaphore(16)
         self._observation_slots = BoundedSemaphore(2)
         local_url = settings.worker_embedding_url.strip()
         if local_url:
@@ -424,14 +425,10 @@ class ModelGateway:
                 )
             )
 
-    def _submit_observations(self, rows: list[ModelInvocation]) -> Future[None] | None:
-        factory = self._factory
-        if factory is None or not rows:
-            return None
+    def _submit_observations(
+        self, factory: sessionmaker[Session], rows: list[ModelInvocation]
+    ) -> Future[None] | None:
         kind = rows[-1].kind
-        if not self._observation_slots.acquire(blocking=False):
-            logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(rows))
-            return None
         result: Future[None] = Future()
         result.set_running_or_notify_cancel()
 
@@ -468,12 +465,18 @@ class ModelGateway:
             with self._observe(kind, prompt_version, model_name, secret, observations) as usage:
                 yield usage, observations
         finally:
-            pending = self._submit_observations(observations)
-            if pending is not None:
-                try:
-                    pending.result(timeout=OBSERVATION_WAIT_SECONDS)
-                except TimeoutError:
-                    logger.error("模型调用观测等待超时 kind=%s", kind)
+            factory = self._factory
+            if factory is not None and observations:
+                deadline = monotonic() + OBSERVATION_WAIT_SECONDS
+                if self._observation_slots.acquire(timeout=OBSERVATION_WAIT_SECONDS):
+                    pending = self._submit_observations(factory, observations)
+                    if pending is not None:
+                        try:
+                            pending.result(timeout=max(0, deadline - monotonic()))
+                        except TimeoutError:
+                            logger.error("模型调用观测等待超时 kind=%s", kind)
+                else:
+                    logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(observations))
 
     @asynccontextmanager
     async def _observe_stream(
@@ -490,12 +493,21 @@ class ModelGateway:
             ) as usage:
                 yield usage, observations
         finally:
-            pending = self._submit_observations(observations)
-            if pending is not None:
+            factory = self._factory
+            if factory is not None and observations:
+                admitted = False
                 with anyio.move_on_after(OBSERVATION_WAIT_SECONDS, shield=True) as wait:
-                    await wrap_future(pending)
+                    while not self._observation_slots.acquire(blocking=False):
+                        await anyio.sleep(0.02)
+                    admitted = True
+                    pending = self._submit_observations(factory, observations)
+                    if pending is not None:
+                        await wrap_future(pending)
                 if wait.cancelled_caught:
-                    logger.error("模型调用观测等待超时 kind=chat_stream")
+                    if admitted:
+                        logger.error("模型调用观测等待超时 kind=chat_stream")
+                    else:
+                        logger.error("模型调用观测写入繁忙 kind=chat_stream count=%d", len(observations))
 
     @asynccontextmanager
     async def _async_client(
@@ -514,9 +526,20 @@ class ModelGateway:
             raise ModelUnavailable
         denied: Exception | None = None
 
+        @contextmanager
+        def guarded_authority(guard: AuthorizeBody) -> Iterator[None]:
+            # 事务迟到时保留容量，直到实际退出，避免取消后积压取连接的线程。
+            if not self._authorization_slots.acquire(blocking=False):
+                raise ModelUnavailable
+            try:
+                with guard():
+                    yield
+            finally:
+                self._authorization_slots.release()
+
         def authorize_request() -> None:
             if authorize is not None:
-                with authorize():
+                with guarded_authority(authorize):
                     pass
 
         bodies = ExitStack()
@@ -545,7 +568,7 @@ class ModelGateway:
         def hold_body_authority(guard: AuthorizeBody) -> Iterator[None]:
             nonlocal denied
             try:
-                with guard():
+                with guarded_authority(guard):
                     yield
             except Exception as error:
                 denied = error

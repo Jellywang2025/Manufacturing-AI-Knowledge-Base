@@ -84,7 +84,10 @@ def replay_model() -> Iterator[Replay]:
 
         def do_POST(self) -> None:
             started = perf_counter()
-            form = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if not body:
+                return
+            form = json.loads(body)
             if self.path == "/v1/embeddings":
                 replay.embeddings.append((form["model"], form["input"]))
                 if replay.pause_embedding:

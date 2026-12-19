@@ -551,6 +551,7 @@ class AskRequest:
                 outcome,
             )
         with self.factory() as db:
+            qa_index.cap_statement(db, self.local_deadline())
             self.verify_snapshot(db, pending, expected)
         self.check_local_budget()
         raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE)
@@ -611,14 +612,19 @@ class AskRequest:
 
         @contextmanager
         def authorize_vector() -> Iterator[None]:
-            with self.factory() as db:
-                deadline = (
-                    self.local_deadline()
-                    if self.gateway.uses_local_embeddings
-                    else perf_counter() + vector_authority_budget
-                )
-                qa_index.cap_statement(db, deadline)
-                self.verify_snapshot(db, pending, waited_sources)
+            nonlocal vector_authority_budget
+            started = perf_counter()
+            deadline = (
+                self.local_deadline()
+                if self.gateway.uses_local_embeddings
+                else started + vector_authority_budget
+            )
+            try:
+                with self.factory() as db:
+                    qa_index.cap_statement(db, deadline)
+                    self.verify_snapshot(db, pending, waited_sources)
+            finally:
+                vector_authority_budget -= perf_counter() - started
             yield
 
         if self.gateway.embedding_available(config):
@@ -628,10 +634,7 @@ class AskRequest:
                 (query,) = self.gateway.embeddings(
                     config,
                     [query_text],
-                    authorize=authorize_vector if self.gateway.uses_local_embeddings else None,
-                    authorize_body=(
-                        None if self.gateway.uses_local_embeddings else authorize_vector
-                    ),
+                    authorize=authorize_vector,
                     local_timeout=min(0.3, self.local_deadline() - perf_counter()),
                     network_time=self.measure_external,
                 )
