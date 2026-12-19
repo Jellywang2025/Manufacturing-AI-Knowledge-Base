@@ -398,6 +398,8 @@ def test_ac08_local_dump_failure_leaves_no_partial_archive(
     assert metadata.read_bytes() == dump
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac08_restore_cleans_previous_readonly_object(
     isolated_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

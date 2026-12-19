@@ -426,6 +426,8 @@ def test_ac06_cross_surface_call_is_denied_on_live_governance_session(case: Case
     assert any(action.endswith(".denied") for action in attempts)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac06_quality_finds_real_document_and_field_without_new_draft(case: Case) -> None:
     load_otc_workbook(case.client, case.admin)
     quality = run_quality_check(case.client, case.admin)
@@ -526,6 +528,8 @@ def test_ac06_bulk_gap_creates_each_concrete_open_record_only_in_bound_space(cas
     token_audit(case, token, GAP_BATCH)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac06_bulk_raw_load_creates_two_archived_traceable_batches(case: Case) -> None:
     names = ("fde_reconciliation_a", "fde_reconciliation_b")
     request_items = [

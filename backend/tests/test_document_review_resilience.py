@@ -135,6 +135,8 @@ def test_stale_batch_rejects_all_changes_and_keeps_unrelated_revisions(
     assert case.get("calibration-logs") == events
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_title_only_correction_requires_a_separate_source_anchor(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -555,6 +557,8 @@ def test_electronic_header_above_smaller_scan_still_runs_page_ocr(
     assert inspect_pages(bytes(data), force=False) == {1: []}
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_reviewed_subtotal_retains_approval_when_only_an_input_source_changes(
     request: pytest.FixtureRequest,
 ) -> None:

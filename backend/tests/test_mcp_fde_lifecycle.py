@@ -293,6 +293,8 @@ def test_transfer_draft_detects_changes_to_an_existing_document_acl(case: Case) 
     assert contract.read(case.client, case.admin, pending)["status"] == "PENDING"
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_large_http_raw_batch_replay_returns_the_original_receipt(case: Case) -> None:
     csv = (
         "raw_no,note\n" + "".join(f"{index}," + "a" * 43_000 + "\n" for index in range(80))

@@ -79,6 +79,8 @@ def test_ac04_fresh_report_library_has_a_private_list_entry_point(
     assert read_list(case.client, case.employee.auth, REPORTS) == []
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac04_saved_analysis_stays_private_and_the_export_is_an_immutable_snapshot(
     playbook_case: PlaybookCase,
 ) -> None:

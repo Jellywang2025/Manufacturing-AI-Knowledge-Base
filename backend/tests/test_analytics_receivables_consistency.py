@@ -166,6 +166,8 @@ def check_missing_contract_date(rows: list[JsonObject]) -> None:
 
 
 @pytest.mark.usefixtures("bypass_loopback_proxy")
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac02_ac05_same_day_receivables_use_one_effectivity_boundary(
     playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
 ) -> None:

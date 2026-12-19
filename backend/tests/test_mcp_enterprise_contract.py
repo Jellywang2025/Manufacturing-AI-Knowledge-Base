@@ -907,6 +907,8 @@ def test_ac05_real_protocol_lists_business_read_tools_and_applies_current_revoca
 
 
 @pytest.mark.mcp_warehouse
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
     case: Case,
 ) -> None:

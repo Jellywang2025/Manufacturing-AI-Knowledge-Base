@@ -842,7 +842,10 @@ def test_open_session_revalidates_publication_and_token(case: Case, transport: s
     assert not readiness(case)["enabled"]
 
 
-@pytest.mark.parametrize("transport", ["http-sse", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["http-sse", pytest.param("stdio", marks=[pytest.mark.slow, pytest.mark.sqlite_slow])],
+)
 @pytest.mark.mcp_warehouse
 def test_expired_credential_is_rejected_by_existing_sdk_session(
     case: Case, tmp_path: Path, transport: str

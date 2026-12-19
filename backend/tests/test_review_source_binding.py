@@ -137,6 +137,8 @@ def test_amount_accepts_a_value_only_box_despite_old_machine_reading(
         ("备件单价：9万元", 422),
     ],
 )
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_label_and_separate_value_must_belong_to_the_same_field(
     review_case: ReviewCase, neighbor: str, expected: int
 ) -> None:
@@ -186,6 +188,8 @@ def test_label_and_separate_value_must_belong_to_the_same_field(
         ("██万元", 204),
     ],
 )
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_single_scan_line_must_have_a_value_region_for_the_amount(
     review_case: ReviewCase, tail: str, expected: int
 ) -> None:
@@ -229,6 +233,8 @@ def test_single_scan_line_must_have_a_value_region_for_the_amount(
         assert "contract_total" not in formal(case)
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_separated_stamp_damaged_value_can_be_corrected_from_the_original(
     review_case: ReviewCase,
 ) -> None:
@@ -273,6 +279,8 @@ def test_separated_stamp_damaged_value_can_be_corrected_from_the_original(
     assert evidence["spare_subtotal"]["value"] == "120000.00"
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_amount_alias_without_a_value_box_stays_pending(review_case: ReviewCase) -> None:
     case = review_case
     recognize(case)
@@ -349,6 +357,8 @@ def test_calibrated_amount_can_be_reconfirmed_if_rescan_misses_it(review_case: R
     assert formal(case)["contract_total"] == approved
 
 
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
 def test_machine_percentage_outside_approval_range_can_be_human_calibrated(
     review_case: ReviewCase,
 ) -> None:
