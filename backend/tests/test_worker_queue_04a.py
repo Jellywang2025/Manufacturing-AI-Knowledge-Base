@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import create_engine, false, select, update
+from sqlalchemy import create_engine, event, false, select, text, update
 from sqlalchemy.engine import make_url
 
 from app.core.config import DatabaseSettings
@@ -16,7 +16,7 @@ from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.worker_queue import Lane, Queue, Task, enqueue
 from app.modules.knowledge.ocr_process import peak_memory_bytes
 from app.modules.knowledge.recognition import OcrChildError, run_ocr_child
-from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
+from tests.raw_warehouse_support import backend_pid, isolated_raw_database, wait_for_blocked_session
 
 
 def test_worker_claim_prefers_other_workspace_and_fences_expired_attempt(tmp_path: Path) -> None:
@@ -168,3 +168,88 @@ def test_postgres_worker_replicas_each_claim_one_workspace() -> None:
         with control.connect() as connection:
             connection.exec_driver_sql(f"DROP DATABASE {name}")
         control.dispose()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("finished", [False, True], ids=["leased_lane", "empty_lane"])
+def test_postgres_worker_claim_skips_stale_lane(finished: bool) -> None:
+    isolated = os.environ.get("MAKB_RAW_TEST_POSTGRES_URL")
+    if not isolated:
+        pytest.skip("需要独占 PostgreSQL 验收实例")
+    with isolated_raw_database(isolated) as url:
+        settings = DatabaseSettings(database_url=SecretStr(url))
+        engine = make_engine(settings)
+        paused_engine = make_engine(settings)
+        try:
+            migrate(engine)
+            factory = make_session_factory(engine)
+            now = datetime.now(UTC)
+            queue = Queue(factory, clock=lambda: now)
+            with factory.begin() as db:
+                first = enqueue(db, 1, "recognize", {}, now=now)
+                elsewhere = enqueue(db, 2, "datasource_sync", {}, now=now)
+                following = None if finished else enqueue(db, 1, "recognize", {}, now=now)
+
+            gate = 42929  # 用例独占数据库内的同步门闩。
+            gated = False
+
+            @event.listens_for(paused_engine, "before_cursor_execute", retval=True)
+            def pause_first_lane_query(_conn, _cursor, statement, parameters, _context, _many):
+                nonlocal gated
+                if not gated and statement.startswith("SELECT worker_lane."):
+                    query, lock, suffix = statement.partition(" FOR UPDATE")
+                    assert lock and "SKIP LOCKED" in suffix
+                    gated = True
+                    # OFFSET 在 PostgreSQL 已建立语句快照后、锁定行前求值。
+                    statement = f"{query} OFFSET (SELECT 0 FROM pg_advisory_xact_lock({gate})){lock}{suffix}"
+                return statement, parameters
+
+            paused = Queue(make_session_factory(paused_engine), clock=lambda: now)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with factory.begin() as holder:
+                    blocker = backend_pid(holder)
+                    holder.execute(text("SELECT pg_advisory_xact_lock(:gate)"), {"gate": gate})
+                    waiting = pool.submit(paused.claim)
+                    wait_for_blocked_session(factory, blocker)
+                    claimed = queue.claim()
+                    assert claimed is not None and claimed.id == first
+                    if finished:
+                        assert queue.succeed(claimed)
+                    assert not waiting.done()
+                other = waiting.result(timeout=5)
+            assert other is not None and other.id == elsewhere
+            assert queue.claim() is None
+            assert queue.succeed(other)
+            if not finished:
+                assert queue.succeed(claimed)
+                next_claim = queue.claim()
+                assert next_claim is not None and next_claim.id == following
+                assert queue.succeed(next_claim)
+        finally:
+            paused_engine.dispose()
+            engine.dispose()
+
+
+@pytest.mark.slow
+def test_postgres_worker_claim_skips_lane_with_locked_task() -> None:
+    isolated = os.environ.get("MAKB_RAW_TEST_POSTGRES_URL")
+    if not isolated:
+        pytest.skip("需要独占 PostgreSQL 验收实例")
+    with isolated_raw_database(isolated) as url:
+        engine = make_engine(DatabaseSettings(database_url=SecretStr(url)))
+        try:
+            migrate(engine)
+            factory = make_session_factory(engine)
+            queue = Queue(factory)
+            with factory.begin() as db:
+                first = enqueue(db, 1, "recognize", {})
+                elsewhere = enqueue(db, 2, "recognize", {})
+            with ThreadPoolExecutor(max_workers=1) as pool, factory.begin() as holder:
+                holder.scalar(select(Task).where(Task.id == first).with_for_update())
+                other = pool.submit(queue.claim).result(timeout=5)
+                assert other is not None and other.id == elsewhere
+            next_claim = queue.claim()
+            assert next_claim is not None and next_claim.id == first
+            assert queue.succeed(next_claim) and queue.succeed(other)
+        finally:
+            engine.dispose()

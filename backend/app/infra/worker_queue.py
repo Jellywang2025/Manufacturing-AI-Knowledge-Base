@@ -15,6 +15,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from app.infra.db import Base
 
 MAX_ATTEMPTS = 3
+PG_CLAIM_SCANS = 3
 PRESENCE_TTL_MS = 8000
 
 
@@ -133,6 +134,16 @@ class Queue:
         self._sqlite = factory.kw["bind"].dialect.name == "sqlite"
 
     def claim(self, *, kinds: tuple[str, ...] | None = None) -> Claim | None:
+        skipped: list[int] = []
+        for _ in range(1 if self._sqlite else PG_CLAIM_SCANS):
+            result = self._claim_once(kinds, skipped)
+            if not isinstance(result, int):
+                return result
+            skipped.append(result)
+        return None
+
+    def _claim_once(self, kinds: tuple[str, ...] | None, skipped: list[int]) -> Claim | int | None:
+        """在短事务内领取，槽位失效时返回需跳过的工作空间 ID。"""
         now = ticks(self.clock())
         runnable = [
             or_(
@@ -166,18 +177,20 @@ class Queue:
                 )
                 .correlate(Lane)
             )
+            eligible = select(Lane).where(pending.exists(), ~leased.exists())
+            if skipped:
+                eligible = eligible.where(Lane.workspace_id.not_in(skipped))
             lane = db.scalar(
-                select(Lane)
-                .where(pending.exists(), ~leased.exists())
-                .order_by(Lane.last_claim, Lane.workspace_id)
+                eligible.order_by(Lane.last_claim, Lane.workspace_id)
                 .limit(1)
                 .with_for_update(skip_locked=True)
             )
             if lane is None:
                 return None
-            # 取得槽位后用新语句复核快照，防止刚刚释放的槽位已有在跑任务。
-            if db.scalar(leased.where(Lane.workspace_id == lane.workspace_id).limit(1)) is not None:
-                return None
+            # 新语句复核租约。若槽位已失效，结束事务释放行锁再选其他空间。
+            current_lease = db.scalar(leased.where(Lane.workspace_id == lane.workspace_id).limit(1))
+            if current_lease is not None:
+                return lane.workspace_id
             task_id = db.scalar(
                 pending.where(Lane.workspace_id == lane.workspace_id)
                 .order_by(Task.available_at, Task.id)
@@ -185,7 +198,7 @@ class Queue:
                 .with_for_update(of=Task, skip_locked=True)
             )
             if task_id is None:
-                return None
+                return lane.workspace_id
             task = db.get_one(Task, task_id)
             lane.last_claim = now
             if task.attempt >= MAX_ATTEMPTS:
