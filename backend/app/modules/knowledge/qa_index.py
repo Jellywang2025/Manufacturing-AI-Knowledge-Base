@@ -29,6 +29,7 @@ from sqlalchemy import (
     tuple_,
     union_all,
 )
+from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -432,9 +433,9 @@ def postgres_candidates(
     terms: set[str],
     query: Sequence[float] | None,
     deadline: float | None,
-) -> dict[tuple[int, str], float]:
+) -> tuple[dict[tuple[int, str], float], dict[tuple[int, str], Row]]:
     if query is None and not terms:
-        return {}
+        return {}, {}
     vector_namespace, trgm_namespace = search_schemas(db.connection())
     columns = (Embedding.document_id, Embedding.digest)
     branches: list[Select] = []
@@ -458,7 +459,10 @@ def postgres_candidates(
         )(vector)
         branches.append(
             dense.with_only_columns(
-                *columns, literal(True), distance, literal(None, type_=Embedding.terms.type)
+                *columns,
+                literal(True).label("dense"),
+                distance.label("metric"),
+                literal(None, type_=Embedding.terms.type).label("doc_terms"),
             )
             .order_by(distance)
             .limit(POOL_LIMIT)
@@ -471,7 +475,10 @@ def postgres_candidates(
         similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
         branches.append(
             base.with_only_columns(
-                *columns, literal(False), cast(similarity, Float), Embedding.terms
+                *columns,
+                literal(False).label("dense"),
+                cast(similarity, Float).label("metric"),
+                Embedding.terms.label("doc_terms"),
             )
             .where(
                 or_(
@@ -488,19 +495,27 @@ def postgres_candidates(
             .limit(POOL_LIMIT)
         )
 
-    statement = union_all(*branches) if len(branches) > 1 else branches[0]
+    candidates = (union_all(*branches) if len(branches) > 1 else branches[0]).subquery()
+    # 两路各自限制候选数。只在同一条授权查询中读取这些候选的引文数据。
+    statement = base.join(
+        candidates,
+        and_(Embedding.document_id == candidates.c.document_id, Embedding.digest == candidates.c.digest),
+    ).add_columns(candidates.c.dense, candidates.c.metric, candidates.c.doc_terms)
     cap_statement(db, deadline, hnsw=use_hnsw)
     scores: dict[tuple[int, str], float] = {}
-    for document, key, dense, metric, doc_terms in db.execute(statement):
-        if dense:
-            weight = 1 - float(metric)
+    excerpts: dict[tuple[int, str], Row] = {}
+    for row in db.execute(statement):
+        if row.dense:
+            weight = 1 - float(row.metric)
             if weight < MIN_SIMILARITY:
                 continue
         else:
-            weight = max(lexical_weight(terms, doc_terms), metric if metric >= 0.4 else 0.0)
+            weight = max(lexical_weight(terms, row.doc_terms), row.metric if row.metric >= 0.4 else 0.0)
         if weight:
-            scores[document, key] = scores.get((document, key), 0.0) + weight
-    return scores
+            key = row.document_id, row.digest
+            scores[key] = scores.get(key, 0.0) + weight
+            excerpts[key] = row
+    return scores, excerpts
 
 
 def lexical_weight(query: set[str], lexemes: str) -> float:
@@ -532,7 +547,9 @@ def rank(
     )
     base = (
         select(
-            Embedding,
+            Embedding.document_id,
+            Embedding.digest,
+            Embedding.sources,
             Document.filename,
             source.c.recognition_id,
             source.c.document_version,
@@ -546,15 +563,12 @@ def rank(
     terms = search_terms(question)
     if db.get_bind().dialect.name == "postgresql":
         allowed_ids = select(func.array_agg(source.c.document_id)).scalar_subquery()
-        scores = postgres_candidates(db, base, allowed_ids, terms, query, deadline)
-        if not scores:
-            return []
-        cap_statement(db, deadline)
-        rows = db.execute(base.where(tuple_(Embedding.document_id, Embedding.digest).in_(scores)))
+        scores, excerpts = postgres_candidates(db, base, allowed_ids, terms, query, deadline)
     else:
-        sqlite_rows = db.execute(base).all()
+        sqlite_rows = db.execute(base.add_columns(Embedding.terms, Embedding.dimensions, Embedding.vector))
         scores = {}
-        for row, *_ in sqlite_rows:
+        excerpts = {}
+        for row in sqlite_rows:
             if deadline is not None and perf_counter() >= deadline:
                 raise RetrievalTimeout
             score = lexical_weight(terms, row.terms)
@@ -565,20 +579,17 @@ def rank(
                 if similarity >= MIN_SIMILARITY:
                     score += similarity
             if score:
-                scores[row.document_id, row.digest] = score
-        rows = sqlite_rows
+                key = row.document_id, row.digest
+                scores[key] = score
+                excerpts[key] = row
     matches = []
-    for row, filename, recognition_id, document_version, fact_revision in rows:
-        key = row.document_id, row.digest
-        if key in scores:
-            sources = tuple(
-                Source(page, tuple(box), text, evidence)
-                for page, box, text, evidence in row.sources
-            )
-            match = Match(
-                Material(row.document_id, filename, sources),
-                Stamp(recognition_id, document_version, fact_revision),
-            )
-            matches.append((scores[key], key, match))
-    matches.sort(key=lambda item: (-item[0], item[1]))
-    return [match for _, _, match in matches[:RESULT_LIMIT]]
+    for key in sorted(scores, key=lambda item: (-scores[item], item))[:RESULT_LIMIT]:
+        row = excerpts[key]
+        sources = tuple(
+            Source(page, tuple(box), text, evidence) for page, box, text, evidence in row.sources
+        )
+        matches.append(Match(
+            Material(row.document_id, row.filename, sources),
+            Stamp(row.recognition_id, row.document_version, row.fact_revision),
+        ))
+    return matches

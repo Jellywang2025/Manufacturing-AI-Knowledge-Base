@@ -54,7 +54,6 @@ type AuthorizeBody = Callable[[], AbstractContextManager[None]]
 MODEL_REQUEST_SECONDS = 20.0
 OBSERVATION_WAIT_SECONDS = 1.0
 OBSERVATION_CAPACITY = 32
-OBSERVATION_MAX_QUEUE_SECONDS = 20.0
 
 
 def check_model_deadline() -> None:
@@ -462,15 +461,11 @@ class ModelGateway:
             return None
         kind = rows[-1].kind
         result: Future[None] = Future()
-        queued_at = monotonic()
 
         def write() -> None:
             if not result.set_running_or_notify_cancel():
                 return
             try:
-                if monotonic() - queued_at >= OBSERVATION_MAX_QUEUE_SECONDS:
-                    logger.error("模型调用观测排队超时 kind=%s count=%d", kind, len(rows))
-                    return
                 with factory.begin() as db:
                     if db.get_bind().dialect.name == "postgresql":
                         db.execute(select(

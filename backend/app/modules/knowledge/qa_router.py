@@ -544,6 +544,7 @@ class AskRequest:
                     probes += perf_counter() - iteration_started
                 if last_probe:
                     break
+                self.check_local_budget()
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise
