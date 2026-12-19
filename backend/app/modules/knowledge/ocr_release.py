@@ -20,12 +20,13 @@ DESCRIPTION_LABELS = {
     "质量要求": "quality_requirements",
 }
 DESCRIPTION_FIELDS = frozenset(DESCRIPTION_LABELS.values())
-CONTRACT_NUMBER = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号码|号|代号)\s*[:：]?")
-CHINESE_NUMBER = r"[〇○零一二三四五六七八九两十百千万亿廿卅壹贰叁肆伍陆柒捌玖拾佰仟]"
+AGREEMENT = r"(?:合同|合[约約]|[协協][议議])"
+CONTRACT_NUMBER = re.compile(rf"{AGREEMENT}\s*(?:[编編][号號码碼]|[号號][码碼]|[号號]|代[号號])\s*[:：]?")
+CHINESE_NUMBER = r"[〇○零一二三四五六七八九两兩十百千万萬亿億廿卅壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]"
 MONTH = rf"(?:{CHINESE_NUMBER}{{1,3}}|元|正)\s*月"
 CURRENCY_UNIT = (
     r"[\u3400-\u9fff]{0,5}(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|"
-    r"令吉|美金|先令|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆)"
+    r"令吉|美金|先令|[欧歐][罗羅]|普拉|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆)"
 )
 MONEY_LABEL = (
     r"(?:合同|合约|协议)\s*(?:的\s*)?(?:总?价(?:款|格)?|款项|汇总|(?:不)?含税价)|"
@@ -34,10 +35,11 @@ MONEY_LABEL = (
     r"费用|报酬|酬金|酬劳|收费|成本"
 )
 PRICE_MARKER = r"(?<![评評])[价價]"
+PER_UNIT = r"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸]|公斤|千克|米|[组組])"
 CRITICAL_TEXT = re.compile(
     rf"[\d￥¥%€£$]|{CONTRACT_NUMBER.pattern}|{MONEY_LABEL}|人民币|"
     rf"{PRICE_MARKER}[^；。;！？!?]{{0,20}}{CHINESE_NUMBER}|"
-    rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|"
+    rf"{CHINESE_NUMBER}[^；。;！？!?]{{0,20}}{PRICE_MARKER}|{PER_UNIT}\s*{CHINESE_NUMBER}|"
     r"(?:签订|签署|付款|验收|交付|交货|供货)(?:日期|时间|期限)|"
     rf"{CHINESE_NUMBER}{{1,40}}\s*{CURRENCY_UNIT}|"
     r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]{1,40}\s*[角分]|"
@@ -48,29 +50,31 @@ STANDALONE_CODE = re.compile(r"[^\W_][\w./\-]{0,119}")
 CODE_WITH_SEPARATOR = re.compile(r"[A-Za-z]{1,16}(?:[./-][A-Za-z0-9]+)+")
 CLAUSE_SEPARATOR = re.compile(r"([；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d)))")
 AMOUNT = (
-    r"(?:人民币\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)|"
-    rf"{CHINESE_NUMBER}{{1,40}}\s*[元圆](?:整|正)?)"
+    r"(?:人民[币幣]\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:[万萬]?元)|"
+    rf"{CHINESE_NUMBER}{{1,40}}\s*[元圆圓](?:整|正)?)"
 )
 FEE_LABEL = (
-    r"(?:(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金|(?:运输|物流)?(?:保险费|保费)|"
-    r"运输费|物流费|运费|装卸费|包装费|手续费|仓储费)"
+    r"(?:(?:[门門]禁卡)?押金|(?:合同)?(?:履[约約])?保[证證]金|(?:[运運][输輸]|物流)?保(?:[险險])?[费費]|"
+    r"[运運][输輸]?[费費]|物流[费費]|[装裝]卸[费費]|包[装裝][费費]|手[续續][费費]|[仓倉][储儲][费費])"
 )
-FEE_ACTION = r"(?:(?:另(?:行|外)?|单独)?(?:付(?:款)?|支付|缴纳|计(?:列|算)?|结算)|用于)"
+FEE_ACTION = (
+    r"(?:(?:另(?:行|外)?|[单單][独獨])?(?:付款?|支付|[缴繳][纳納]|[计計](?:列|算)?|[结結]算)|用[于於])"
+)
 INDEPENDENT_FEE = re.compile(
-    rf"(?:{FEE_ACTION}?\s*{FEE_LABEL}\s*(?:金额)?\s*(?:为|:|=|{FEE_ACTION})?\s*{AMOUNT}\s*{FEE_ACTION}?|"
+    rf"(?:{FEE_ACTION}?\s*{FEE_LABEL}\s*(?:金[额額])?\s*(?:[为為]|:|=|{FEE_ACTION})?\s*{AMOUNT}\s*{FEE_ACTION}?|"
     rf"{AMOUNT}\s*{FEE_ACTION}\s*{FEE_LABEL})"
 )
-PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔宗个]?|[上另前][份笔宗个])"
+PREVIOUS_REFERENCE = r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])"
 CURRENT_SCOPE = (
-    r"(?:本|新|该|此|当前|这)(?:合同|合约|协议|项目|工程|标段|采购|订单|任务|单|次|期|批|轮)|"
-    r"[、与和及或并]\s*(?:本|该|此|这|当前|当期|现行)"
+    r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)(?:[轮輪次期批届屆][次期]?|年度|回合)?"
+    rf"(?:{AGREEMENT}|[项項]目|工程|[标標]段|[采採][购購]|[订訂][单單]|任[务務]|[单單案])"
 )
 OTHER_AGREEMENT_AMOUNT = re.compile(
-    r"(?:已结清的)?(?:\d{4}年)?"
-    rf"(?:{PREVIOUS_REFERENCE}\s*(?:(?!合同|合约|协议|版本|副本|{CURRENT_SCOPE})"
-    r"[\u3400-\u9fff]){0,16}|历史|既往|旧)"
-    r"(?:合同|合约|协议)\s*(?:的\s*)?(?:总?价款|款项|总?金额|总价|总额)\s*(?:为|:|=)?\s*"
-    rf"{AMOUNT}"
+    r"(?:已[结結]清的)?(?:\d{4}年)?"
+    rf"(?:{PREVIOUS_REFERENCE}\s*(?:(?!{AGREEMENT}|版本|副本|{CURRENT_SCOPE})"
+    r"[\u3400-\u9fff]){0,16}|[历歷]史|既往|[旧舊])"
+    rf"{AGREEMENT}\s*(?:的\s*)?(?:[总總]?[价價]款|款[项項]|[总總]?金[额額]|[总總][价價额額])"
+    rf"\s*(?:[为為]|:|=)?\s*{AMOUNT}"
 )
 
 

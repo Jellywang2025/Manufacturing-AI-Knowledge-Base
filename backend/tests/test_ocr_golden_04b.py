@@ -119,8 +119,11 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "另一采购合同总金额为人民币780000元",
     "前一份设备供应及安装合同总金额为人民币780000元",
     "前份服务采购合同总金额为人民币780000元",
+    "另一份切割及本色阳极氧化合同总金额为人民币780000元",
+    "另一份装配与本地调试合同总金额为人民币780000元",
     "运输保费另行结算人民币18000元",
     "运输保费人民币18000元另行结算",
+    "運輸保費為人民幣五百元",
 ])
 def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
@@ -136,6 +139,7 @@ def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: st
     "label_only", [
         "合同编号：", "采购合同编号", "合同编号：待定", "合同编号：TBD", "合同编号：N-A",
         "合同编号：待填写。", "合同号码：待确认", "合同号码：待补录",
+        "合同号码：待確認。", "合同号码：待補錄。", "合同号码：待确认／。",
     ],
 )
 def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
@@ -184,6 +188,10 @@ def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     "设备作价三百肯尼亚先令",
     "设备作价三百沙特里 亚尔",
     "本合同费用为二百博茨瓦纳普拉",
+    "設備作價兩萬歐羅",
+    "设备每台三百博茨瓦纳普拉",
+    "前份采购连同当轮项目合同总金额为人民币780000元",
+    "前份採購與本輪項目合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
     "另一笔采购与本项目合同总金额为人民币780000元",
     "前一份合同与本采购合同总金额780000元",
@@ -219,6 +227,10 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "设备作价三百肯尼亚先令",
     "设备作价三百沙特里 亚尔",
     "本合同费用为二百博茨瓦纳普拉",
+    "設備作價兩萬歐羅",
+    "设备每台三百博茨瓦纳普拉",
+    "前份采购连同当轮项目合同总金额为人民币780000元",
+    "前份採購與本輪項目合同总金额为人民币780000元",
     "前份采购与本轮项目合同总金额为人民币780000元",
     "另一笔采购与本项目合同总金额为人民币780000元",
     "ABC",
@@ -246,6 +258,8 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     "交付地点：买方仓库（设备售价为三百沙特里亚尔）",
     "交付地点：买方仓库（设备作价三百肯尼亚先令）",
     "交付地点：买方仓库（设备作价三百沙特里 亚尔）",
+    "交付地点：买方仓库（設備作價兩萬歐羅）",
+    "交付地点：买方仓库（设备每台三百博茨瓦纳普拉）",
 ])
 def test_ac02_description_cannot_release_unverified_critical_values(text: str) -> None:
     box = (0.1, 0.1, 0.9, 0.2)
@@ -263,6 +277,7 @@ def test_ac02_description_cannot_release_unverified_critical_values(text: str) -
 @pytest.mark.parametrize(("number", "approved"), [
     ("N-A", None), ("TBD", None), ("待补", None), ("未定", None),
     ("待填写", None), ("待确认", None), ("待补录", None), ("尚未分配", None),
+    ("待確認", None), ("待補錄", None), ("待确认／", None),
     ("ABC", "ABC"), ("华兴甲", "华兴甲"), ("ＡＢＣ_Ｃ", "ABC_C"),
 ])
 def test_ac02_review_rejects_placeholder_contract_numbers(

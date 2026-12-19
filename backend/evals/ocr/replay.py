@@ -21,55 +21,63 @@ from app.modules.knowledge.review_types import RecognitionPage
 HERE = Path(__file__).resolve().parent
 CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
-ORACLE_NUMERAL = r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿〇零一二三四五六七八九两十百千廿卅]"
+ORACLE_NUMERAL = r"[壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億〇零一二三四五六七八九两兩十百千廿卅]"
 ORACLE_VALUE = re.compile(
     rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日]|[\u3400-\u9fff]{{0,5}}"
     r"(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|令吉|美金|"
-    r"先令|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆))|"
+    r"先令|[欧歐][罗羅]|普拉|里\s*[亚亞]\s*[尔爾]|第纳尔|第納爾|迪拉姆))|"
     r"(?:合同|合约|协议)(?:的)?(?:款项|总价|总额)|"
     r"货款|材料款|工程款|价款|价格|报价|价值|价钱|(?:售|成交|结算)[价價]|"
     r"费用|报酬|酬金|酬劳|收费|成本|"
     rf"(?<![评評])[价價][^；。;！？!?]{{0,20}}{ORACLE_NUMERAL}|"
     rf"{ORACLE_NUMERAL}[^；。;！？!?]{{0,20}}(?<![评評])[价價]|"
+    rf"(?:每|按)\s*(?:[一壹]\s*)?(?:[台臺件套只個个箱批吨噸]|公斤|千克|米|[组組])\s*{ORACLE_NUMERAL}|"
     r"(?:本|今|明|次|下|上|来|翌)(?:年|月|周)|(?:正|元)月"
 )
 ORACLE_CODE = re.compile(r"[^\W_][\w./-]{0,119}")
 ORACLE_BARE_CODE = re.compile(r"[a-zA-Z0-9]+(?:[./_-][a-zA-Z0-9]+)*")
-ORACLE_ID_LABEL = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号码|代号|号)\s*:?\s*")
+ORACLE_ID_LABEL = re.compile(
+    r"(?:合同|合[约約]|[协協][议議])\s*(?:[编編][号號码碼]|[号號][码碼]|代[号號]|[号號])\s*:?\s*"
+)
 ORACLE_CODE_PLACEHOLDERS = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
-    "无", "空", "未知", "暂无", "同上", "不明", "不详", "见附件",
+    "无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳", "见附件", "見附件",
 }
 ORACLE_UNASSIGNED_CODE = re.compile(
-    r"(?:待|尚待|有待|等待|需|尚未|暂未|还未|未)[填补定确核审查登签提录编生设分完处校验][\u3400-\u9fff]{0,4}"
+    r"(?:待|尚待|有待|等待|需|尚未|[暂暫]未|[还還]未|未)"
+    r"[填补補定确確核审審查登签簽提录錄编編生设設分完处處校验驗][\u3400-\u9fff]{0,8}"
 )
 ORACLE_CLAUSES = re.compile(r"[\n；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
 ORACLE_YUAN = re.compile(
-    r"(?:人民币\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)|"
-    rf"{ORACLE_NUMERAL}{{1,40}}\s*[元圆](?:整|正)?)"
+    r"(?:人民[币幣]\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*[万萬]?元|"
+    rf"{ORACLE_NUMERAL}{{1,40}}\s*[元圆圓](?:整|正)?)"
 )
 ORACLE_FEE = (
-    r"(?:(?:运输|物流)?(?:保费|保险费)|运费|运输费|物流费|装卸费|包装费|手续费|仓储费|"
-    r"(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金)"
+    r"(?:(?:[运運][输輸]|物流)?保(?:[险險])?[费費]|[运運][输輸]?[费費]|物流[费費]|"
+    r"[装裝]卸[费費]|包[装裝][费費]|手[续續][费費]|[仓倉][储儲][费費]|"
+    r"(?:[门門]禁卡)?押金|(?:合同)?(?:履[约約])?保[证證]金)"
 )
-ORACLE_FEE_MODIFIER = r"(?:另行?|另外|单独)?"
-ORACLE_FEE_PAYMENT = rf"{ORACLE_FEE_MODIFIER}(?:支付|付款?|缴纳|计列?|计算|结算|用于)"
+ORACLE_FEE_MODIFIER = r"(?:另行?|另外|[单單][独獨])?"
+ORACLE_FEE_PAYMENT = (
+    rf"{ORACLE_FEE_MODIFIER}(?:支付|付款?|[缴繳][纳納]|[计計]列?|[计計]算|[结結]算|用[于於])"
+)
 ORACLE_FEE_BEFORE_AMOUNT = re.compile(
-    rf"(?:{ORACLE_FEE_PAYMENT})?\s*{ORACLE_FEE}\s*(?:金额)?\s*(?:[:=为]|{ORACLE_FEE_PAYMENT})?"
+    rf"(?:{ORACLE_FEE_PAYMENT})?\s*{ORACLE_FEE}\s*(?:金[额額])?\s*(?:[:=为為]|{ORACLE_FEE_PAYMENT})?"
 )
 ORACLE_FEE_AFTER_AMOUNT = re.compile(rf"{ORACLE_FEE_PAYMENT}\s*{ORACLE_FEE}")
 ORACLE_AGREEMENT_AMOUNT = re.compile(
-    r"(?:合同|合约|协议)\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?$"
+    r"(?:合同|合[约約]|[协協][议議])\s*的?\s*"
+    r"(?:[总總]?[价價]款|款[项項]|[总總]?金[额額]|[总總][价價额額])\s*[:=为為]?$"
 )
 ORACLE_PREVIOUS_SCOPE = re.compile(
-    r"(?:已结清的)?(?:\d{4}年)?(?:"
-    r"(?:(?:上一|另一|前一)[份笔宗个]?|[上另前][份笔宗个])\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
+    r"(?:已[结結]清的)?(?:\d{4}年)?(?:"
+    r"(?:(?:上一|另一|前一)[份笔筆宗个個]?|[上另前][份笔筆宗个個])\s*[\u3400-\u9fff]{0,16}|[历歷]史|既往|[旧舊])"
 )
 ORACLE_AMBIGUOUS_SCOPE = re.compile(
-    r"合同|合约|协议|版本|副本|"
-    r"(?:本|新|该|此|当前|这)(?:项目|工程|标段|采购|订单|任务|单|次|期|批|轮|$)|"
-    r"[、与和及或并]\s*(?:本|该|此|这|当前|当期|现行)"
+    r"合同|合[约約]|[协協][议議]|版本|副本|"
+    r"(?:本|新|[该該]|此|[当當](?:前)?|[这這](?:一)?)(?:[轮輪次期批届屆][次期]?|年度|回合)?"
+    r"(?:[项項]目|工程|[标標]段|[采採][购購]|[订訂][单單]|任[务務]|[单單案]|$)"
 )
 ORACLE_LOCATED = {
     "contract_number": ORACLE_CODE,
@@ -130,11 +138,11 @@ def has_located_value(row: Row, line_text: str) -> bool:
     if row.field == "contract_number" and (label := ORACLE_ID_LABEL.search(original)):
         text = original[label.end():]
     text = text.strip().rstrip("。.,，;；!?！？").strip()
-    placeholder = re.sub(r"[^A-Z0-9]", "", text.upper())
+    placeholder = re.sub(r"[\W_]+", "", text)
     return (
         ORACLE_LOCATED[row.field].fullmatch(text) is not None
-        and text not in ORACLE_CODE_PLACEHOLDERS and placeholder not in ORACLE_CODE_PLACEHOLDERS
-        and ORACLE_UNASSIGNED_CODE.fullmatch(text) is None
+        and placeholder.upper() not in ORACLE_CODE_PLACEHOLDERS
+        and ORACLE_UNASSIGNED_CODE.fullmatch(placeholder) is None
     )
 
 

@@ -394,22 +394,23 @@ def commercial_fact(line: CandidateLine) -> Fact | None:
 
 
 CONTRACT_ID_VALUE = re.compile(r"[^\W_][\w./\-]{0,119}")
-UNSPECIFIED_NUMBER = {"无", "空", "未知", "暂无", "同上", "不明", "不详", "见附件"}
+UNSPECIFIED_NUMBER = {"无", "無", "空", "未知", "暂无", "暫無", "同上", "不明", "不详", "不詳", "见附件", "見附件"}
 UNSPECIFIED_CODE = {
     "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "NOTAPPLICABLE", "PENDING",
     "UNASSIGNED", "TOBEASSIGNED", "TOBEDETERMINED", "TOBEFILLED", "TOBECONFIRMED",
 }
 UNRESOLVED_NUMBER = re.compile(
-    r"(?:待|尚待|有待|等待|需|尚未|暂未|还未|未)[填补定确核审查登签提录编生设分完处校验][\u3400-\u9fff]{0,4}"
+    r"(?:待|尚待|有待|等待|需|尚未|[暂暫]未|[还還]未|未)"
+    r"[填补補定确確核审審查登签簽提录錄编編生设設分完处處校验驗][\u3400-\u9fff]{0,8}"
 )
 
 
 def valid_contract_number(value: str) -> bool:
-    code = re.sub(r"[^A-Z0-9]", "", value.upper())
+    marker = re.sub(r"[\W_]+", "", value)
     return (
         CONTRACT_ID_VALUE.fullmatch(value) is not None
-        and value not in UNSPECIFIED_NUMBER and code not in UNSPECIFIED_CODE
-        and UNRESOLVED_NUMBER.fullmatch(value) is None
+        and marker not in UNSPECIFIED_NUMBER and marker.upper() not in UNSPECIFIED_CODE
+        and UNRESOLVED_NUMBER.fullmatch(marker) is None
     )
 
 
