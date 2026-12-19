@@ -114,6 +114,9 @@ def test_ac02_typed_scan_number_and_signed_date_require_review() -> None:
     "门禁卡押金为人民币18000元",
     "另一份设备采购合同总金额为人民币780000元",
     "前一份服务采购合同总金额为人民币780000元",
+    "另一采购合同总金额为人民币780000元",
+    "前一份设备供应及安装合同总金额为人民币780000元",
+    "运输保费另行结算人民币18000元",
 ])
 def test_ac02_gold_scoring_uses_clauses_instead_of_same_value_substrings(fee: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
@@ -140,12 +143,21 @@ def test_ac02_golden_requires_a_located_value(label_only: str) -> None:
     assert not number_without_value["pass"]
 
 
-@pytest.mark.parametrize("label", ["合同编号", "合同号码", "合同编码", "合约编号", "采购协议代号"])
-def test_ac02_golden_counts_a_located_letters_only_code(label: str) -> None:
+@pytest.mark.parametrize(("label", "value"), [
+    ("合同编号", "ABC"),
+    ("合同号码", "ABC"),
+    ("合同编码", "ABC"),
+    ("合约编号", "ABC"),
+    ("采购协议代号", "ABC"),
+    ("合同号码", "ABC。"),
+    ("合同号码", "华兴甲"),
+    ("合同号码", "ＡＢＣ_Ｃ"),
+])
+def test_ac02_golden_counts_a_located_code(label: str, value: str) -> None:
     raw = json.loads((HERE / "native-capture.json").read_text(encoding="utf-8"))
     pages = [RecognitionPage.model_validate(item) for item in raw]
     matching = next(item for item in pages[0].lines if "HX-A407" in item.text)
-    matching.text = f"{label}：ABC"
+    matching.text = f"{label}：{value}"
     result = evaluate(pages)
     assert result["critical_denominator"] == result["critical_located_candidates"] == 6
     assert result["pass"]
@@ -158,7 +170,11 @@ def test_ac02_golden_counts_a_located_letters_only_code(label: str) -> None:
     "应付伍佰英镑",
     "本批货物应于二〇二七年底交付",
     "本批货物应于明年初交付",
+    "本批货物应于六月交付",
+    "本合同成交价为三百万越南盾",
+    "设备价款为三百瑞士法郎",
     "前一份合同与本采购合同总金额780000元",
+    "另一份合同的副本按本合同总金额为人民币780000元",
     "合同签订于二〇二七年元月十八日",
     "本批货物应于二〇二七年一月底交付",
     "运输保费三百元于二千零二十七年一月十八日交货时结算",
@@ -184,6 +200,8 @@ def test_ac02_scan_reserves_mixed_fee_and_critical_text_for_review(critical: str
     "货款为三百加元",
     "应付伍佰英镑",
     "本批货物应于明年初交付",
+    "本合同成交价为三百万越南盾",
+    "设备价款为三百瑞士法郎",
 ])
 def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     monkeypatch: pytest.MonkeyPatch, unexpected: str,
@@ -201,6 +219,20 @@ def test_ac02_golden_flags_an_unexpected_raw_amount_in_material(
     assert isinstance(leaks, list)
     assert any(entry[2] == unexpected for entry in leaks)
     assert not result["pass"]
+
+
+def test_ac02_description_cannot_release_an_unverified_delivery_month() -> None:
+    box = (0.1, 0.1, 0.9, 0.2)
+    text = "交付地点：六月交付至客户仓库"
+    page = RecognitionPage.model_validate({
+        "page_no": 1, "source": "LOCAL_CPU",
+        "lines": [{"page_no": 1, "bbox": box, "text": text, "confidence": 0.999}],
+    })
+    [fact] = extract([page])
+    assert fact.field == "delivery_location"
+    assert fact.status == "PENDING" and fact.value is None
+    assert fact.evidence[0].text == text and fact.evidence[0].bbox == box
+    assert not list(recognized_material(1, "合成合同", [page]))
 
 
 def test_ac02_scanned_clauses_use_context_and_keep_the_original_box() -> None:

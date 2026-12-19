@@ -23,13 +23,18 @@ CRITICAL = {"contract_number", "contract_total", "signed_date"}
 MIN_RELEASE = 0.70
 ORACLE_NUMERAL = r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿〇零一二三四五六七八九两十百千廿卅]"
 ORACLE_VALUE = re.compile(
-    rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日元圆圓]|[美加澳新纽紐港欧歐日台臺韩韓][元币圓]|"
-    r"新加坡元|美金|英镑|英鎊|法郎|卢布|泰铢)|"
-    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)|货款|材料款|工程款|"
-    r"(?:本|今|明|次|下)(?:年|月)"
+    rf"\d|[€£$]|{ORACLE_NUMERAL}{{1,40}}\s*(?:[年月日]|[\u3400-\u9fff]{{0,5}}"
+    r"(?:[元圆圓币幣盾镑鎊铢銖]|法郎|卢布|盧布|卢比|盧比|比索|克朗|令吉|美金))|"
+    r"(?:合同|合约|协议)(?:的)?(?:价款|款项|总价|总额)|货款|材料款|工程款|价款|成交价|"
+    r"(?:本|今|明|次|下|上|来|翌)(?:年|月|周)|(?:正|元)月"
 )
-ORACLE_CODE = re.compile(r"[A-Za-z0-9]+(?:[./-][A-Za-z0-9]+)*")
-ORACLE_CODE_PLACEHOLDERS = {"NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE"}
+ORACLE_CODE = re.compile(r"[^\W_][\w./-]{0,119}")
+ORACLE_BARE_CODE = re.compile(r"[a-zA-Z0-9]+(?:[./-][a-zA-Z0-9]+)+")
+ORACLE_ID_LABEL = re.compile(r"(?:合同|合约|协议)\s*(?:编号|编码|号码|代号|号)\s*:?\s*")
+ORACLE_CODE_PLACEHOLDERS = {
+    "NA", "TBD", "NONE", "NULL", "UNKNOWN", "NOTAVAILABLE", "PENDING",
+    "无", "空", "未知", "待定", "待核", "待补", "暂无", "同上", "不明", "未填", "未定",
+}
 ORACLE_CLAUSES = re.compile(r"[\n；。;！!？?]|(?<!\d)[,，]|[,，](?!\d{3}(?!\d))")
 ORACLE_YUAN = re.compile(
     r"(?:人民币\s*)?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:万元|元)|"
@@ -40,7 +45,7 @@ ORACLE_FEE = (
     r"(?:门禁卡)?押金|(?:合同)?(?:履约)?保证金)"
 )
 ORACLE_FEE_MODIFIER = r"(?:另行?|另外|单独)?"
-ORACLE_FEE_PAYMENT = rf"{ORACLE_FEE_MODIFIER}(?:支付|付款?|缴纳|计列?|计算|用于)"
+ORACLE_FEE_PAYMENT = rf"{ORACLE_FEE_MODIFIER}(?:支付|付款?|缴纳|计列?|计算|结算|用于)"
 ORACLE_FEE_BEFORE_AMOUNT = re.compile(
     rf"(?:{ORACLE_FEE_PAYMENT})?\s*{ORACLE_FEE}\s*(?:金额)?\s*(?:[:=为]|{ORACLE_FEE_PAYMENT})?"
 )
@@ -49,9 +54,11 @@ ORACLE_AGREEMENT_AMOUNT = re.compile(
     r"(?:合同|合约|协议)\s*的?\s*(?:总?价款|款项|总?金额|总价|总额)\s*[:=为]?$"
 )
 ORACLE_PREVIOUS_SCOPE = re.compile(
-    r"(?:已结清的)?(?:\d{4}年)?(?:(?:上一|另一|前一)[份笔宗个]\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
+    r"(?:已结清的)?(?:\d{4}年)?(?:(?:上一|另一|前一)[份笔宗个]?\s*[\u3400-\u9fff]{0,16}|历史|既往|旧)"
 )
-ORACLE_AMBIGUOUS_SCOPE = re.compile(r"(?:合同|合约|协议)|[及与或并]|(?:本|该|新|当前)$")
+ORACLE_AMBIGUOUS_SCOPE = re.compile(
+    r"合同|合约|协议|版本|副本|(?:本|新|该|当前)(?:次|期|批|$)"
+)
 ORACLE_LOCATED = {
     "contract_number": ORACLE_CODE,
     # 关键值能定位但读错时仍须停放行，例如原生输出把 3 读成 B。
@@ -107,10 +114,14 @@ def recognize_corpus(provider: OfflineOcr) -> list[RecognitionPage]:
 def has_located_value(row: Row, line_text: str) -> bool:
     original = normalize("NFKC", line_text).strip()
     _, colon, suffix = original.partition(":")
-    text = suffix.strip() if colon else original.removeprefix(row.label).strip()
+    text = suffix if colon else original.removeprefix(row.label)
+    if row.field == "contract_number" and (label := ORACLE_ID_LABEL.search(original)):
+        text = original[label.end():]
+    text = text.strip().rstrip("。.,，;；!?！？").strip()
+    placeholder = re.sub(r"[^A-Z0-9]", "", text.upper())
     return (
         ORACLE_LOCATED[row.field].fullmatch(text) is not None
-        and re.sub(r"[^A-Z0-9]", "", text.upper()) not in ORACLE_CODE_PLACEHOLDERS
+        and text not in ORACLE_CODE_PLACEHOLDERS and placeholder not in ORACLE_CODE_PLACEHOLDERS
     )
 
 
@@ -143,7 +154,7 @@ def unexpected_raw_values(page: RecognitionPage, case: str) -> list[str]:
     leaked = []
     for part in ORACLE_CLAUSES.split(normalize("NFKC", material)):
         clause = part.strip()
-        code = any(separator in clause for separator in "./-") and ORACLE_CODE.fullmatch(clause)
+        code = ORACLE_BARE_CODE.fullmatch(clause)
         if (ORACLE_VALUE.search(clause) or code) and not explicitly_separate_amount(clause):
             leaked.append(clause)
     return leaked
