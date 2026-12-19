@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from app.modules.knowledge.ocr_release import DESCRIPTION_CONFIDENCE, mark_scan_review
 from app.modules.knowledge.preview import chinese_font_path
 from app.modules.knowledge.recognition import OfflineOcr, recognize
-from app.modules.knowledge.review_extraction import extract
+from app.modules.knowledge.review_extraction import critical_field, extract
 from app.modules.knowledge.review_types import RecognitionPage
 
 HERE = Path(__file__).resolve().parent
@@ -76,6 +76,12 @@ def evaluate(pages: list[RecognitionPage]) -> dict[str, object]:
         # 回放只复用引擎输出及原图检查，放行规则每轮使用当前生产代码。
         mark_scan_review(page.lines)
         facts = {fact.field: fact for fact in extract([page])}
+        expected = {row.field for row in rows}
+        critical_false_releases.extend(
+            (case, field, None, fact.value)
+            for field, fact in facts.items()
+            if field not in expected and critical_field(field) and fact.status == "READY"
+        )
         for row in rows:
             result = facts.get(row.field)
             status = result.status if result else "MISSING"

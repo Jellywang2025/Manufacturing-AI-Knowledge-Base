@@ -4,8 +4,16 @@ from math import isfinite
 from typing import Annotated, Literal
 from unicodedata import normalize
 
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 
+from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.system.schemas import Id
 
 PARAMETER = re.compile(r"^\s*(\d{1,3})\s*[.、．)）]\s*(\D.+)")
@@ -64,6 +72,7 @@ class SourceLine(SourceAnchor):
     red_ratio: float = Field(default=0, ge=0, le=1)
     crossed_out: bool = False
     review_required: bool = Field(default=False, exclude_if=lambda required: not required)
+    from_scan: bool = Field(default=False, exclude=True)
     manual: bool = False
 
 
@@ -108,6 +117,20 @@ class RecognitionPage(BaseModel):
     tables: list[TableStructure] = Field(default_factory=list)
     elapsed_seconds: float = 0
     peak_memory_bytes: int | None = None
+
+    @field_validator("lines", mode="wrap")
+    @classmethod
+    def fence_serialized_scan_lines(
+        cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo,
+    ) -> list[SourceLine]:
+        lines: list[SourceLine] = handler(value)
+        # 原生 OCR 输出与历史快照共用 JSON 读入规则。已生成的正式事实另行保存原字段。
+        if (
+            info.data.get("source") == "LOCAL_CPU" and isinstance(value, list)
+            and any(isinstance(line, dict) for line in value)
+        ):
+            mark_scan_review(lines)
+        return lines
 
 
 class RecognitionInput(BaseModel):

@@ -690,7 +690,12 @@ def records_actual_arrival(before: str, after: str) -> bool:
 
 def date_classification_line(line: SourceLine) -> SourceLine:
     # 人工应能核对低置信度原图，此处只使用机读行判断文字和位置是否对应字段。
-    return line.model_copy(update={"confidence": 1, "red_ratio": 0, "crossed_out": False})
+    return line.model_copy(
+        update={
+            "confidence": 1, "red_ratio": 0, "crossed_out": False,
+            "review_required": False, "from_scan": False,
+        },
+    )
 
 
 def is_date_condition(text: str) -> bool:

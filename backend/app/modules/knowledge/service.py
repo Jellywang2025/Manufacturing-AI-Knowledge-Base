@@ -556,6 +556,7 @@ def upload_document(
         document_id = stage_upload(db, context, space, form, object_key, filename, media_type)
         if source is not None:
             previous_status = source.status
+            source.superseded_from_status = previous_status
             source.status, source.superseded_by_id = Status.DEPRECATED, document_id
             audit(
                 db, context.user_id, workspace_id, "knowledge.document.replace", source.id,

@@ -157,6 +157,21 @@ def readable_document_ids(context: PermissionContext, space_id: int) -> Select[t
     return readable_documents(context).with_only_columns(Document.id).where(Space.id == space_id)
 
 
+def readable_history_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
+    """按当前授权回读正式历史，并保留从生效状态换出的旧原件。"""
+    return readable_document_ids(context, space_id).where(
+        Document.version.is_not(None),
+        or_(
+            Document.status == Status.ACTIVE,
+            and_(
+                Document.status == Status.DEPRECATED,
+                Document.superseded_by_id.is_not(None),
+                Document.superseded_from_status == Status.ACTIVE,
+            ),
+        ),
+    )
+
+
 def formal_document_condition() -> ColumnElement[bool]:
     """叠加在可读条件上，索引消费方仍须判断内容是否已处理及适用。"""
     return and_(

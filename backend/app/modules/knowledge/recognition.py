@@ -16,7 +16,6 @@ from typing import Any, Protocol
 import pypdfium2 as pdfium
 from PIL import Image, ImageChops, ImageOps
 
-from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.knowledge.preview import IMAGE_FORMATS, PDF_LOCK
 from app.modules.knowledge.review_types import (
     PARAMETER,
@@ -541,7 +540,6 @@ class OfflineOcr:
                 page = RecognitionPage.model_validate_json(raw)
                 with Image.open(work / f"{page_no}.png") as image:
                     with_stamp_flags(page.lines, image)
-                mark_scan_review(page.lines)
                 pages.append(page)
             return pages
 

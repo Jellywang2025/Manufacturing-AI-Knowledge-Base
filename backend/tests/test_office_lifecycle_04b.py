@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -9,12 +10,14 @@ import pytest
 from docx import Document as WordDocument
 from fastapi import FastAPI
 from openpyxl import Workbook
-from PIL import Image
+from PIL import Image, ImageFont
 from pptx import Presentation
 from pptx.util import Inches
 
 from app.core.policy import PermissionContext
+from app.modules.knowledge.preview import chinese_font_path, watermark_lines
 from app.modules.knowledge.qa_material import materials
+from app.modules.knowledge.qa_models import Citation, Question
 from app.modules.knowledge.recognition import OcrChildError
 from app.modules.system.models import DataScope
 from tests.test_knowledge_library_contract import (
@@ -26,6 +29,7 @@ from tests.test_knowledge_library_contract import (
     document_url,
     library,  # noqa: F401
     library_permission_case,  # noqa: F401
+    member,
     upload,
     user_access,
 )
@@ -110,6 +114,7 @@ def test_ac02_replacement_preserves_old_bytes_and_lifecycle_filters(users: Libra
 def test_ac02_queued_recognition_reports_each_completed_page_and_retries(
     users: LibraryUsers, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    failed_attempt_started, release_failure = Event(), Event()
     started_second, release_second = Event(), Event()
     calls: list[int] = []
 
@@ -119,9 +124,11 @@ def test_ac02_queued_recognition_reports_each_completed_page_and_retries(
         ) -> list[dict[str, Any]]:
             assert engine == "LOCAL_CPU"
             calls.append(page_no)
-            if calls == [1]:
+            if calls == [1, 2]:
+                failed_attempt_started.set()
+                assert release_failure.wait(15)
                 raise OcrChildError("合成的可重试错误")
-            if page_no == 2:
+            if calls == [1, 2, 1, 2]:
                 started_second.set()
                 assert release_second.wait(15)
             return [{
@@ -142,12 +149,24 @@ def test_ac02_queued_recognition_reports_each_completed_page_and_retries(
     assert_status(uploaded, 201)
     status_path = document_url(uploaded.json()["id"], "recognition")
     try:
+        assert failed_attempt_started.wait(15)
+        release_failure.set()
+        deadline = monotonic() + 15
+        while True:
+            retrying = users.client.get(status_path, headers=users.parent.auth)
+            assert_status(retrying, 200)
+            if retrying.json()["status"] == "QUEUED":
+                assert (retrying.json()["current_page"], retrying.json()["total_pages"]) == (0, 0)
+                break
+            assert monotonic() < deadline and not started_second.is_set(), retrying.json()
+            sleep(0.03)
         assert started_second.wait(15)
         running = users.client.get(status_path, headers=users.parent.auth)
         assert_status(running, 200)
         assert running.json()["status"] == "PROCESSING"
         assert (running.json()["current_page"], running.json()["total_pages"]) == (1, 3)
     finally:
+        release_failure.set()
         release_second.set()
     deadline = monotonic() + 15
     while True:
@@ -159,7 +178,81 @@ def test_ac02_queued_recognition_reports_each_completed_page_and_retries(
     assert final.json()["status"] == "READY"
     assert (final.json()["current_page"], final.json()["total_pages"]) == (3, 3)
     assert [page["page_no"] for page in final.json()["pages"]] == [1, 2, 3]
-    assert calls == [1, 1, 2, 3]
+    assert calls == [1, 2, 1, 2, 3]
+
+
+@pytest.mark.case_account_logins("parent")
+def test_ac02_history_and_original_follow_current_acl_after_replacement(users: LibraryUsers) -> None:
+    uploaded = users.client.post(
+        f"{SPACES}/{users.space_id}/documents", headers=users.admin,
+        files={"file": ("泵房检验.docx", office_bytes("docx"))},
+        data={"metadata": json.dumps({"scope_type": "COMPANY", "status": "ACTIVE", "version": "1"})},
+    )
+    assert_status(uploaded, 201)
+    old_id = uploaded.json()["id"]
+    wait_for_ready(users, old_id)
+    assert formal_material(users, old_id)
+    app = cast(FastAPI, users.client.app)
+    with app.state.session_factory.begin() as db:
+        question = Question(
+            space_id=users.space_id, asked_by=users.parent.id,
+            question="泵房检验要求是什么？", answer="先执行密封复检。",
+        )
+        db.add(question)
+        db.flush()
+        citation = Citation(
+            question_id=question.id, document_id=old_id, page_no=1, excerpt="密封复检",
+            bbox=[0.04, 0.05, 0.96, 0.08],
+        )
+        db.add(citation)
+        db.flush()
+        question_id, citation_id = question.id, citation.id
+
+    history_path = f"{SPACES}/{users.space_id}/questions"
+    detail_path = f"{history_path}/{question_id}"
+    citation_path = f"{detail_path}/citations/{citation_id}"
+    preview_path = document_url(old_id, "preview?page=1")
+    headers = users.parent.auth
+
+    def check_history(*, can_read: bool, check_preview: bool = True) -> None:
+        listing = users.client.get(history_path, headers=headers)
+        assert_status(listing, 200)
+        assert [record["id"] for record in listing.json()] == ([question_id] if can_read else [])
+        detail = users.client.get(detail_path, headers=headers)
+        source = users.client.get(citation_path, headers=headers)
+        assert_status(detail, 200 if can_read else 404)
+        assert_status(source, 200 if can_read else 404)
+        if check_preview:
+            assert_status(users.client.get(preview_path, headers=headers), 200 if can_read else 404)
+        if can_read:
+            assert detail.json()["citations"] == [source.json()]
+            assert source.json()["page_no"] == 1 and source.json()["bbox"] == [0.04, 0.05, 0.96, 0.08]
+            assert source.json()["preview_url"] == preview_path
+
+    check_history(can_read=True)
+    # 手工停用或状态未知的历史不能因初次获准而绕开现时状态。
+    for state in ("DEPRECATED", "UNKNOWN", "ACTIVE"):
+        result = users.client.put(
+            document_url(old_id, "status"), headers=users.admin, json={"status": state},
+        )
+        assert_status(result, 204)
+        check_history(can_read=state == "ACTIVE", check_preview=False)
+    result = users.client.post(
+        document_url(old_id, "versions"), headers=users.admin,
+        files={"file": ("泵房检验新版.txt", "使用新版检验流程".encode())},
+        data={"metadata": json.dumps({"status": "ACTIVE", "version": "2"})},
+    )
+    assert_status(result, 201)
+    check_history(can_read=True)
+    assert not formal_material(users, old_id)
+
+    acl_path = document_url(old_id, "acl")
+    assert_status(users.client.put(acl_path, headers=users.admin, json={"scope_type": "UNSET"}), 204)
+    check_history(can_read=False)
+    assert_status(users.client.put(acl_path, headers=users.admin, json={"scope_type": "COMPANY"}), 204)
+    check_history(can_read=True)
+    assert_status(users.client.delete(document_url(old_id), headers=users.admin), 204)
+    check_history(can_read=False)
 
 
 def office_bytes(extension: str) -> bytes:
@@ -311,6 +404,46 @@ def test_ac02_chinese_watermark_is_burned_into_pdf_and_office(
     for kind, data in images.items():
         assert data != other[kind]
         (tmp_path / f"preview-{kind}.png").write_bytes(data)
+
+
+@pytest.mark.slow
+@pytest.mark.case_account_logins("parent")
+def test_ac02_watermark_preserves_long_employee_name_and_account(
+    users: LibraryUsers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.modules.knowledge.preview.utc_now", lambda: datetime(2031, 4, 18, 9, 30, tzinfo=UTC),
+    )
+    profile = users.client.get("/api/v1/auth/me", headers=users.parent.auth)
+    assert_status(profile, 200)
+    username = "quality-account-" + "1234567890" * 6 + "AB12"
+    first_name = "制造质量交付复检" * 13 + "确认人张晓梅"
+    assert len(username) == 80
+    employee = member(
+        users.client, users.workspace_id, users.admin, username,
+        users.department_id, profile.json()["role_ids"][0],
+    )
+    up_dest = f"/api/v1/system/users/{employee.id}"
+    assert_status(users.client.put(up_dest, headers=users.admin, json={"display_name": first_name}), 200)
+    space = create_space(users.client, users.admin, "质量预览专用空间", [employee])
+    document = upload(users, "COMPANY", allow_download=False, space_id=space)
+    route = document_url(document, "preview")
+    first = users.client.get(route, headers=employee.auth)
+    assert_status(first, 200)
+    # 两个姓名仅尾字不同，旧的 24 字截断会产生同样的像素。
+    name_changed = users.client.put(
+        up_dest, headers=users.admin, json={"display_name": first_name[:-1] + "红"},
+    )
+    assert_status(name_changed, 200)
+    second = users.client.get(route, headers=employee.auth)
+    assert_status(second, 200)
+    assert first.content != second.content
+    font = ImageFont.truetype(chinese_font_path(), 16)
+    for label in (first_name, f"账号 {username} · UID {employee.id}"):
+        rows = watermark_lines(label, font, 300)
+        assert len(rows) > 1 and "".join(rows) == label
+        assert all(font.getlength(row) <= 300 for row in rows)
+    (tmp_path / "preview-long-account.png").write_bytes(first.content)
 
 
 @pytest.mark.case_account_logins("parent")

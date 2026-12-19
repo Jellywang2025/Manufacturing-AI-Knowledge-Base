@@ -66,6 +66,7 @@ class Document(Base):
     scope_type: Mapped[str] = mapped_column(String(16))
     allow_download: Mapped[bool]
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    superseded_from_status: Mapped[str | None] = mapped_column(String(16))
     superseded_by_id: Mapped[int | None] = mapped_column(
         ForeignKey("kb_document.id", name="fk_kb_document_superseded_by_id")
     )

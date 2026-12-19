@@ -190,13 +190,12 @@ def recognition(document_id: Id, context: Read, db: Database) -> dict[str, Any]:
     ]
     tables = document_tables(pages, facts)
     service.readable_document(db, context, document_id)
-    status = recognition_queue.status(db, job)
+    status, current_page, total_pages = recognition_queue.recognition_state(db, job)
     error = "识别任务已重试三次，请检查离线识别后重新提交" if status == "DEAD_LETTER" else job.error
     return {
         "status": "FAILED" if status == "DEAD_LETTER" else status,
         "pages": job.pages, "tables": tables, "error": error,
-        "current_page": job.current_page or (len(job.pages) if status == "READY" else 0),
-        "total_pages": job.total_pages or (len(job.pages) if status == "READY" else 0),
+        "current_page": current_page, "total_pages": total_pages,
         "critical_pending": job.critical_pending, "noncritical_released": job.noncritical_released,
     }
 

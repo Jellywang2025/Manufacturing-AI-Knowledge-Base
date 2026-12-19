@@ -42,14 +42,26 @@ from app.modules.system.service import effective_model
 logger = getLogger(__name__)
 
 
-def status(db: Session, job: RecognitionJob) -> str:
+def recognition_state(db: Session, job: RecognitionJob) -> tuple[str, int, int]:
     task = db.get(Task, job.worker_task_id) if job.worker_task_id is not None else None
+    status = job.status
     if task is not None:
-        if task.state in {"DEAD_LETTER", "FAILED", "CANCELLED"}:
-            return task.state
+        if task.state == "QUEUED":
+            return "QUEUED", 0, 0
         if task.state == "RUNNING":
-            return "PROCESSING"
-    return job.status
+            if job.progress_attempt != task.attempt:
+                return "PROCESSING", 0, 0
+            status = "PROCESSING"
+        elif task.state in {"DEAD_LETTER", "FAILED", "CANCELLED"}:
+            status = task.state
+    if status == "READY" and job.total_pages == 0:
+        # 旧记录无进度列，完成页数从保留的页快照读取。
+        return status, len(job.pages), len(job.pages)
+    return status, job.current_page, job.total_pages
+
+
+def status(db: Session, job: RecognitionJob) -> str:
+    return recognition_state(db, job)[0]
 
 
 def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) -> RecognitionJob:
@@ -63,7 +75,7 @@ def enqueue(db: Session, workspace_id: int, document_id: int, *, force: bool) ->
     job.status = "QUEUED"
     job.force_ocr = force
     job.error = None
-    job.current_page = job.total_pages = 0
+    job.current_page = job.total_pages = job.progress_attempt = 0
     return job
 
 
@@ -166,6 +178,7 @@ def recognition_progress(
         job = db.get(RecognitionJob, document_id)
         if document is not None and job is not None and job.worker_task_id == claim.id:
             job.current_page, job.total_pages = completed, total
+            job.progress_attempt = task.attempt
             return
         finish(task, "CANCELLED")
     raise StaleRecognition()

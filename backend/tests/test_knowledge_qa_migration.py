@@ -32,11 +32,12 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
         migrate(db, "head")
         assert_current_head(db)
         assert db.execute(sa.text("SELECT * FROM kb_document")).mappings().all() == [
-            dict(row) | {"deleted_at": None, "superseded_by_id": None} for row in originals
+            dict(row) | {"deleted_at": None, "superseded_by_id": None, "superseded_from_status": None}
+            for row in originals
         ]
         # 已完成的识别属于历史记录，不应在升级时重新入队。
         review[JOB][0].update(
-            worker_task_id=None, current_page=0, total_pages=0,
+            worker_task_id=None, progress_attempt=0, current_page=0, total_pages=0,
             critical_pending=0, noncritical_released=0,
         )
         assert scan_rows(db) == review

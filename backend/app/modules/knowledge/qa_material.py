@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
 from app.modules.knowledge.models import Access, Document, Space, SpaceMember
+from app.modules.knowledge.ocr_release import scan_material_text
 from app.modules.knowledge.permissions import formal_document_condition, readable_document_ids
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_extraction import (
@@ -258,6 +259,8 @@ def recognized_material(
             if quality_issue([line]):
                 continue
             text = excluded.clear_text(line) if excluded is not None else line.text.strip()
+            if page.source == "LOCAL_CPU":
+                text = scan_material_text(text, original=line.text)
             for start in range(0, len(text), CHUNK_CHARS):
                 excerpt = text[start : start + CHUNK_CHARS]
                 if excerpts and size + len(excerpt) > CHUNK_CHARS:

@@ -229,6 +229,8 @@ def fact(
     minimum_confidence: float = CONFIDENCE,
 ) -> Fact:
     problem = reason or quality_issue(sources, minimum_confidence=minimum_confidence)
+    if problem is None and critical_field(field) and any(line.from_scan for line in sources):
+        problem = "扫描件关键值须对照原件核准"
     return Fact(
         field=field,
         label=label,
@@ -1118,7 +1120,10 @@ def correction_value(field: str, value: str) -> str:
 def selected_source_value(field: str, source: SourceLine) -> str | None:
     text = normalized(source.text).rstrip("。,.，;；!！?？").rstrip()
     clean = source.model_copy(
-        update={"confidence": 1, "red_ratio": 0, "crossed_out": False, "review_required": False},
+        update={
+            "confidence": 1, "red_ratio": 0, "crossed_out": False,
+            "review_required": False, "from_scan": False,
+        },
     )
     line = CandidateLine(text, [clean])
     observed = scan_text_fact(line) or commercial_fact(line) or delivery_fact(line, None)

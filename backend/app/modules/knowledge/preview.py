@@ -114,29 +114,43 @@ def office_raster_page(data: bytes, media_type: str, page_no: int) -> tuple[Imag
     return image, len(pages)
 
 
-def stamp(image: Image.Image, user_id: int, username: str, display_name: str | None) -> None:
-    # 现有员工账号标识用作工号，保留内部 UID 供审计追溯。
+def watermark_lines(label: str, font: ImageFont.FreeTypeFont, limit: float) -> list[str]:
+    lines = []
+    start = 0
+    for index, _ in enumerate(label):
+        if index > start and font.getlength(label[start:index + 1]) > limit:
+            lines.append(label[start:index])
+            start = index
+    lines.append(label[start:])
+    return lines
+
+
+def watermark_tile(width: int, user_id: int, username: str, display_name: str | None) -> Image.Image:
+    # 显示现有员工账号与内部 UID，供授权管理员核对审计记录。
+    username = "".join(char for char in username if char.isprintable())
+    name = "".join(char for char in (display_name or "") if char.isprintable()) or username
     labels = (
-        "".join(char for char in (display_name or username) if char.isprintable())[:24],
-        f"工号 {username[:40]} · UID {user_id}",
+        name,
+        f"账号 {username} · UID {user_id}",
         utc_now().strftime("%Y-%m-%d %H:%M UTC"),
     )
-    font_size = max(16, min(36, image.width // 36))
+    font_size = max(16, min(36, width // 36))
     font = ImageFont.truetype(chinese_font_path(), size=font_size)
-    tile_width = max(font.getlength(label) for label in labels)
-    if tile_width > image.width * 0.75:
-        font_size = max(12, int(font_size * image.width * 0.75 / tile_width))
-        font = ImageFont.truetype(chinese_font_path(), size=font_size)
-    width = int(max(font.getlength(label) for label in labels)) + 2 * font_size
-    tile = Image.new("RGBA", (width, 5 * font_size))
+    lines = [line for label in labels for line in watermark_lines(label, font, width * 0.75)]
+    tile_width = int(max(font.getlength(line) for line in lines)) + 2 * font_size
+    row_height = font_size + 5
+    tile = Image.new("RGBA", (tile_width, len(lines) * row_height + 2 * font_size))
     ink = ImageDraw.Draw(tile)
-    for index, label in enumerate(labels, start=1):
+    for index, line in enumerate(lines):
         ink.text(
-            (width // 2, index * font_size + 3 * (index - 1)), label, font=font,
+            (tile_width // 2, font_size + index * row_height), line, font=font,
             anchor="mt", fill=(31, 41, 55, 137),
         )
-    tile = tile.rotate(24, expand=True, resample=Image.Resampling.BICUBIC)
-    step_x, step_y = width, max(4 * font_size, tile.height // 2)
+    return tile.rotate(24, expand=True, resample=Image.Resampling.BICUBIC)
+
+
+def stamp(image: Image.Image, tile: Image.Image) -> None:
+    step_x, step_y = tile.size
     start_x = ((image.width - tile.width) // 2) % step_x - step_x
     start_y = ((image.height - tile.height) // 2) % step_y - step_y
     for y in range(start_y, image.height, step_y):
@@ -159,13 +173,18 @@ def render_page(
     if max_edge is not None:
         raster.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     # 输出新生成的像素，丢弃源文件中的附件、元数据和文档脚本。
-    size = (max(400, raster.width), max(144, raster.height)) if viewer else raster.size
+    size = raster.size
+    tile = None
+    if viewer is not None:
+        width = max(400, raster.width)
+        tile = watermark_tile(width, *viewer)
+        size = max(width, tile.width), max(144, raster.height, tile.height)
     image = Image.new("RGBA", size, "white")
     left = (image.width - raster.width) // 2
     top = (image.height - raster.height) // 2
     image.alpha_composite(raster, (left, top))
-    if viewer:
-        stamp(image, *viewer)
+    if tile is not None:
+        stamp(image, tile)
     rendered = BytesIO()
     image.convert("RGB").save(rendered, format="PNG")
     bounds = (
