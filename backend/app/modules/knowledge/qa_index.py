@@ -111,29 +111,29 @@ def search_terms(value: str) -> set[str]:
     return terms - GENERAL_TERMS
 
 
+# 只复用查询结构，空间和可读资料条件每次现取。
+_CURRENT_FACT_REVISION = (
+    select(func.coalesce(func.sum(ReviewFact.revision), 0))
+    .where(ReviewFact.document_id == Document.id)
+    .correlate(Document)
+    .scalar_subquery()
+)
+_CURRENT_SOURCE_ROWS = (
+    select(
+        Document.id.label("document_id"),
+        func.coalesce(RecognitionJob.worker_task_id, 0).label("recognition_id"),
+        Document.version.label("document_version"),
+        _CURRENT_FACT_REVISION.label("fact_revision"),
+    )
+    .join(RecognitionJob, RecognitionJob.document_id == Document.id)
+    .join(Space, Space.id == Document.space_id)
+    .where(RecognitionJob.status == "READY", formal_document_condition())
+)
+
+
 def current_sources(workspace_id: int) -> Select:
-    # 识别代次覆盖重扫。任一复核事实修订都会递增 revision，包含撤回和更正。
-    revision = (
-        select(func.coalesce(func.sum(ReviewFact.revision), 0))
-        .where(ReviewFact.document_id == Document.id)
-        .correlate(Document)
-        .scalar_subquery()
-    )
-    return (
-        select(
-            Document.id.label("document_id"),
-            func.coalesce(RecognitionJob.worker_task_id, 0).label("recognition_id"),
-            Document.version.label("document_version"),
-            revision.label("fact_revision"),
-        )
-        .join(RecognitionJob, RecognitionJob.document_id == Document.id)
-        .join(Space, Space.id == Document.space_id)
-        .where(
-            Space.workspace_id == workspace_id,
-            RecognitionJob.status == "READY",
-            formal_document_condition(),
-        )
-    )
+    # 识别代次覆盖重扫。复核事实修订覆盖更正与撤回。
+    return _CURRENT_SOURCE_ROWS.where(Space.workspace_id == workspace_id)
 
 
 def source_stamps(
@@ -155,12 +155,12 @@ def source_stamps(
     }
 
 
-def queued_or_current(sources, model_revision: str):
+def matches_index(columns, model_revision: str):
     return (
-        (IndexedDocument.document_id == sources.c.document_id)
-        & (IndexedDocument.recognition_id == sources.c.recognition_id)
-        & (IndexedDocument.document_version == sources.c.document_version)
-        & (IndexedDocument.fact_revision == sources.c.fact_revision)
+        (IndexedDocument.document_id == columns.document_id)
+        & (IndexedDocument.recognition_id == columns.recognition_id)
+        & (IndexedDocument.document_version == columns.document_version)
+        & (IndexedDocument.fact_revision == columns.fact_revision)
         & (IndexedDocument.model_revision == model_revision)
     )
 
@@ -221,20 +221,27 @@ def schedule_missing(
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
-    source = current.subquery()
-    unindexed = (
-        select(source)
-        .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
-        .where(IndexedDocument.document_id.is_(None))
+    # 正常已索引请求直接核验当前资料和索引代次。确需补索引时才构造任务查询的派生表。
+    eligible = current.with_only_columns(Document.id)
+    indexed = (
+        select(IndexedDocument.document_id)
+        .where(matches_index(current.selected_columns, model_revision))
+        .correlate(Document, RecognitionJob)
+        .exists()
     )
-    # 同一语句确定有没有可用资料及是否要补索引。已齐备时跳过任务查询。
     has_eligible, has_missing = db.execute(
-        select(select(source.c.document_id).exists(), unindexed.exists())
+        select(eligible.exists(), eligible.where(~indexed).exists())
     ).one()
     if not has_missing:
         return IndexBatch(
             sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
         )
+    source = current.subquery()
+    unindexed = (
+        select(source)
+        .outerjoin(IndexedDocument, matches_index(source.c, model_revision))
+        .where(IndexedDocument.document_id.is_(None))
+    )
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
     # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
@@ -414,7 +421,7 @@ def permitted_sources(
     source = (
         current_sources(context.selected_workspace()).where(Document.id.in_(readable)).subquery()
     )
-    return select(source).join(IndexedDocument, queued_or_current(source, model_revision))
+    return select(source).join(IndexedDocument, matches_index(source.c, model_revision))
 
 
 class RetrievalTimeout(Exception):
