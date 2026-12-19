@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from json import dumps, loads
 from math import fsum
+from threading import Condition
 from time import perf_counter
 from typing import NamedTuple
 
@@ -43,6 +44,7 @@ from app.modules.knowledge.qa_material import (
 )
 from app.modules.knowledge.qa_models import Embedding, IndexedDocument
 from app.modules.knowledge.review_models import RecognitionJob, ReviewFact
+from app.modules.system.models import AuditLog
 
 MIN_SIMILARITY = 0.55
 RESULT_LIMIT = 10
@@ -159,6 +161,26 @@ def queued_or_current(sources, model_revision: str):
     )
 
 
+class InlineIndexChanges:
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._generation = 0
+
+    def current(self) -> int:
+        with self._condition:
+            return self._generation
+
+    def publish(self) -> None:
+        with self._condition:
+            self._generation += 1
+            self._condition.notify_all()
+
+    def wait(self, previous: int, timeout: float) -> int:
+        with self._condition:
+            self._condition.wait_for(lambda: self._generation != previous, timeout=timeout)
+            return self._generation
+
+
 @dataclass(frozen=True)
 class IndexBatch:
     sources: dict[int, Stamp]
@@ -197,6 +219,19 @@ def schedule_missing(
     source = current.subquery()
     running = Task.state.in_(("QUEUED", "RUNNING"))
     task_revision = Task.payload["model_revision"].as_string()
+    # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
+    credential_revision = (
+        select(func.coalesce(func.max(AuditLog.id), 0))
+        .where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action == "model.update",
+            AuditLog.diff["after"]["kind"].as_string().in_(("embedding", "chat")),
+            AuditLog.diff["after"]["credential_changed"].as_boolean().is_(True),
+        )
+        .scalar_subquery()
+    )
+    task_credential = Task.payload["credential_revision"].as_string()
+    same_credential = task_credential == cast(credential_revision, String)
     same_generation = (
         (Task.payload["document_version"].as_string() == source.c.document_version)
         & (Task.payload["fact_revision"].as_string() == cast(source.c.fact_revision, String))
@@ -215,6 +250,7 @@ def schedule_missing(
                 running & or_(task_revision.is_(None), same_generation),
                 (
                     same_generation
+                    & same_credential
                     & Task.state.in_(("FAILED", "DEAD_LETTER"))
                     & (Task.available_at > ticks(utc_now()) - 300_000)
                 ),
@@ -226,7 +262,7 @@ def schedule_missing(
         .scalar_subquery()
     )
     missing = (
-        select(source, task.label("task"))
+        select(source, task.label("task"), credential_revision.label("credential_revision"))
         .outerjoin(IndexedDocument, queued_or_current(source, model_revision))
         .where(IndexedDocument.document_id.is_(None))
         .order_by(source.c.document_id)
@@ -235,7 +271,7 @@ def schedule_missing(
     candidates = db.execute(missing).all()
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for document_id, recognition_id, version, facts, active in candidates[:limit]:
+    for document_id, recognition_id, version, facts, active, credential in candidates[:limit]:
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
@@ -255,6 +291,7 @@ def schedule_missing(
                         "document_version": version,
                         "fact_revision": str(facts),
                         "model_revision": model_revision,
+                        "credential_revision": str(credential),
                     },
                 )
                 enqueued += 1

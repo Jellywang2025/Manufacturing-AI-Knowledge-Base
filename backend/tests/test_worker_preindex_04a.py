@@ -15,6 +15,7 @@ from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from app.modules.system.audit import audit
 from app.modules.system.models import SystemConfig
 from app.modules.system.service import MODEL_CONFIG_KEYS
 from app.worker import execute, queue_qa_backfill
@@ -61,29 +62,59 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
         department = create_department(client, auth, "采购")["id"]
         role = create_role(client, auth, role_payload("ALL", permissions=["knowledge:read"]))["id"]
         reader = account(client, auth, "current_reader", department, [role])
-        space = create_space(client, auth, "资料", [Member(reader.id, reader.username, reader.auth)])
-        assert_status(client.put(MODEL_SETTINGS, headers=auth, params={"kind": "embedding"}, json={
-            "base_url": upstream.origin, "model_name": "workspace-vector",
-        }), 200, 204)
+        space = create_space(
+            client, auth, "资料", [Member(reader.id, reader.username, reader.auth)]
+        )
+        assert_status(
+            client.put(
+                MODEL_SETTINGS,
+                headers=auth,
+                params={"kind": "embedding"},
+                json={
+                    "base_url": upstream.origin,
+                    "model_name": "workspace-vector",
+                },
+            ),
+            200,
+            204,
+        )
         creator = client.get(f"{API}/auth/me", headers=auth).json()["user_id"]
-        page = RecognitionPage(page_no=1, source="ELECTRONIC", lines=[
-            SourceLine(page_no=1, text="合成资料内容", bbox=(0.1, 0.1, 0.8, 0.2), confidence=1.0),
-        ])
+        page = RecognitionPage(
+            page_no=1,
+            source="ELECTRONIC",
+            lines=[
+                SourceLine(
+                    page_no=1, text="合成资料内容", bbox=(0.1, 0.1, 0.8, 0.2), confidence=1.0
+                ),
+            ],
+        )
         queue = Queue(factory, lease_seconds=30)
         with factory.begin() as db:
             document = Document(
-                space_id=space, filename="source.pdf", object_key=uuid4().hex,
-                media_type="application/pdf", uploaded_by=creator, version="V1",
-                status="ACTIVE", scope_type="COMPANY", allow_download=False,
+                space_id=space,
+                filename="source.pdf",
+                object_key=uuid4().hex,
+                media_type="application/pdf",
+                uploaded_by=creator,
+                version="V1",
+                status="ACTIVE",
+                scope_type="COMPANY",
+                allow_download=False,
             )
             db.add(document)
             db.flush()
             doc_id = document.id
-            db.add(RecognitionJob(
-                document_id=doc_id, status="READY", worker_task_id=-1,
-                pages=[page.model_dump(mode="json")],
-            ))
-            enqueue(db, workspace, "index_recognition", {"document_id": doc_id, "recognition_id": -1})
+            db.add(
+                RecognitionJob(
+                    document_id=doc_id,
+                    status="READY",
+                    worker_task_id=-1,
+                    pages=[page.model_dump(mode="json")],
+                )
+            )
+            enqueue(
+                db, workspace, "index_recognition", {"document_id": doc_id, "recognition_id": -1}
+            )
 
         if revocation == "before-claim":
             assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
@@ -96,13 +127,15 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                 try:
                     assert upstream.embedding_received.wait(5)
                     with factory() as observer:
-                        assert not observer.scalar(text("""
+                        assert not observer.scalar(
+                            text("""
                             SELECT EXISTS (
                                 SELECT 1 FROM pg_stat_activity
                                 WHERE datname = current_database() AND pid <> pg_backend_pid()
                                   AND backend_type = 'client backend' AND xact_start IS NOT NULL
                             )
-                        """))
+                        """)
+                        )
                     assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
                 finally:
                     upstream.resume_embedding.set()
@@ -113,9 +146,11 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
         if upstream.embeddings:
             assert upstream.embeddings[0] == ("workspace-vector", ["合成资料内容"])
         with factory() as db:
-            assert db.scalar(select(func.count(Embedding.digest)).where(
-                Embedding.document_id == doc_id,
-            )) == int(revocation == "none")
+            assert db.scalar(
+                select(func.count(Embedding.digest)).where(
+                    Embedding.document_id == doc_id,
+                )
+            ) == int(revocation == "none")
 
 
 def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_config(
@@ -133,29 +168,55 @@ def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_conf
         department = create_department(client, auth, "综合")["id"]
         role = create_role(client, auth, role_payload("ALL", permissions=["knowledge:read"]))["id"]
         reader = account(client, auth, "backfill_reader", department, [role])
-        space = create_space(client, auth, "待补索引资料", [Member(reader.id, reader.username, reader.auth)])
+        space = create_space(
+            client, auth, "待补索引资料", [Member(reader.id, reader.username, reader.auth)]
+        )
         creator = client.get(f"{API}/auth/me", headers=auth).json()["user_id"]
         with factory.begin() as db:
-            db.add(SystemConfig(
-                workspace_id=broken,
-                key=MODEL_CONFIG_KEYS["chat"],
-                encrypted_value=app.state.credential_cipher.encrypt("invalid synthetic JSON"),
-            ))
+            db.add(
+                SystemConfig(
+                    workspace_id=broken,
+                    key=MODEL_CONFIG_KEYS["chat"],
+                    encrypted_value=app.state.credential_cipher.encrypt("invalid synthetic JSON"),
+                )
+            )
             document = Document(
-                space_id=space, filename="source.pdf", object_key=uuid4().hex,
-                media_type="application/pdf", uploaded_by=creator, version="V1",
-                status="ACTIVE", scope_type="COMPANY", allow_download=False,
+                space_id=space,
+                filename="source.pdf",
+                object_key=uuid4().hex,
+                media_type="application/pdf",
+                uploaded_by=creator,
+                version="V1",
+                status="ACTIVE",
+                scope_type="COMPANY",
+                allow_download=False,
             )
             db.add(document)
             db.flush()
             doc_id = document.id
             db.add(RecognitionJob(document_id=doc_id, status="READY", pages=[]))
+            # 与正常设置入口同样只写不含凭据的审计。旧任务的模型及资料代次完全相同。
+            audit(
+                db,
+                creator,
+                healthy,
+                "model.update",
+                after={"kind": "embedding", "credential_changed": True},
+            )
+            model = app.state.model_gateway
+            revision = model.embedding_revision(model.default)
+
             stale = enqueue(
-                db, healthy, "index_recognition",
+                db,
+                healthy,
+                "index_recognition",
                 {
-                    "document_id": doc_id, "recognition_id": 0,
-                    "document_version": "V1", "fact_revision": "0",
-                    "model_revision": "previous-model",
+                    "document_id": doc_id,
+                    "recognition_id": 0,
+                    "document_version": "V1",
+                    "fact_revision": "0",
+                    "model_revision": revision,
+                    "credential_revision": "0",
                 },
             )
             old_task = db.get(Task, stale)
@@ -166,12 +227,16 @@ def test_backfill_index_continues_to_other_workspaces_with_an_invalid_model_conf
         queue_qa_backfill(app, queue, Event())
         queue_qa_backfill(app, queue, Event())
         with factory() as db:
-            scheduled = db.scalars(select(Task).where(
-                Task.kind == "index_recognition", Task.state == "QUEUED",
-            )).all()
+            scheduled = db.scalars(
+                select(Task).where(
+                    Task.kind == "index_recognition",
+                    Task.state == "QUEUED",
+                )
+            ).all()
             assert [(row.workspace_id, row.payload["document_id"]) for row in scheduled] == [
                 (healthy, doc_id)
             ]
             new_payload = scheduled[0].payload
-            assert new_payload["model_revision"] != "previous-model"
+            assert new_payload["model_revision"] == revision
+            assert int(new_payload["credential_revision"]) > 0
             assert (new_payload["document_version"], new_payload["fact_revision"]) == ("V1", "0")

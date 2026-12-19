@@ -257,6 +257,10 @@ class AskRequest:
         self.request = request
         self.credentials = credentials
         self.space_id = space_id
+        self.inline_changes: qa_index.InlineIndexChanges | None = getattr(
+            request.app.state, "inline_index_changes", None
+        )
+        self.index_generation = self.inline_changes.current() if self.inline_changes else 0
         self.gateway: ModelGateway = request.app.state.model_gateway
         self.factory: sessionmaker[Session] = request.app.state.session_factory
 
@@ -487,6 +491,18 @@ class AskRequest:
             if notify_inline is not None:
                 notify_inline()
             while perf_counter() < deadline:
+                if self.inline_changes is not None:
+                    # SQLite 内联消费提交后唤醒，等待时不争用 Worker 的单连接池。
+                    waiting_started = perf_counter()
+                    generation = self.inline_changes.wait(
+                        self.index_generation, max(0, deadline - waiting_started)
+                    )
+                    waited = perf_counter() - waiting_started
+                    self.index_wait += waited
+                    attempted_sleep += waited
+                    if generation == self.index_generation:
+                        break
+                    self.index_generation = generation
                 iteration_started = perf_counter()
                 try:
                     with self.factory() as db:
@@ -511,6 +527,8 @@ class AskRequest:
                             break
                 finally:
                     probes += perf_counter() - iteration_started
+                if self.inline_changes is not None:
+                    continue
                 # 仅从本地预算扣除无事务的建库休眠。探测 SQL 单列且仍计入本地预算。
                 sleep_started = perf_counter()
                 sleep(max(0, min(poll_interval, deadline - sleep_started)))

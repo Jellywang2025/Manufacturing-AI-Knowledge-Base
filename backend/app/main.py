@@ -32,6 +32,7 @@ from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSI
 from app.modules.ingestion.router_quality import router as quality_router
 from app.modules.knowledge.contract_router import router as contract_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
+from app.modules.knowledge.qa_index import InlineIndexChanges
 from app.modules.knowledge.qa_router import router as knowledge_qa_router
 from app.modules.knowledge.recognition import OfflineOcr
 from app.modules.knowledge.recognition_queue import (
@@ -117,7 +118,10 @@ def create_app(
                 if schedule_recognized_index(_application, queue, claim):
                     _application.state.notify_inline_index()
             else:
-                execute_index(_application, queue, claim)
+                try:
+                    execute_index(_application, queue, claim)
+                finally:
+                    _application.state.inline_index_changes.publish()
             return True
 
         async def process_local_sqlite(kind: str, wake: Event) -> None:
@@ -138,6 +142,7 @@ def create_app(
             workers = ()
             if engine.dialect.name == "sqlite" and settings.sqlite_inline_worker:
                 loop = get_running_loop()
+                _application.state.inline_index_changes = InlineIndexChanges()
                 _application.state.notify_inline_index = lambda: loop.call_soon_threadsafe(
                     index_pending.set
                 )
@@ -163,6 +168,7 @@ def create_app(
     app.state.worker_uses_postgres = engine.dialect.name == "postgresql"
     app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
     app.state.notify_inline_index = None
+    app.state.inline_index_changes = None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
     app.state.login_guard = LoginGuard(settings)
