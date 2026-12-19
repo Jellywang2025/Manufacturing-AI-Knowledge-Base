@@ -1,6 +1,7 @@
-from asyncio import CancelledError, create_task, get_running_loop, run
+from asyncio import CancelledError, create_task, get_running_loop, run, wrap_future
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from concurrent.futures import Future
 from contextlib import (
     AbstractContextManager,
     ExitStack,
@@ -14,7 +15,7 @@ from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
-from threading import Event
+from threading import BoundedSemaphore, Event, Thread
 from time import monotonic, perf_counter
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +28,6 @@ from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, As
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import JSON, DateTime, String
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 from tenacity import (
     AsyncRetrying,
@@ -50,6 +50,13 @@ from app.infra.embed_client import (
 from app.modules.system.models import utc_now
 
 type AuthorizeBody = Callable[[], AbstractContextManager[None]]
+MODEL_REQUEST_SECONDS = 20.0
+OBSERVATION_WAIT_SECONDS = 1.0
+
+
+def check_model_deadline() -> None:
+    if anyio.current_time() >= anyio.current_effective_deadline():
+        raise TimeoutError
 
 
 def authorize_headers(event: str, _details: dict[str, Any], *, check: AuthorizeBody | None) -> None:
@@ -232,9 +239,14 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
                 ready.set_result(error)
 
         def hold() -> Exception | None:
+            if self.finished.is_set():
+                return None
             try:
                 with self.authorize():
-                    loop.call_soon_threadsafe(signal, None)
+                    if self.finished.is_set():
+                        return None
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(signal, None)
                     self.finished.wait()
             except Exception as error:  # noqa: BLE001 - 授权失败须原样交还请求。
                 with suppress(RuntimeError):
@@ -252,8 +264,7 @@ class AuthorizedRequestBody(httpx.AsyncByteStream):
                     self.network_time(started - perf_counter())
             if error is not None:
                 raise error
-            if anyio.current_time() >= anyio.current_effective_deadline():
-                raise TimeoutError
+            check_model_deadline()
             async for block in self.stream:
                 yield block
         finally:
@@ -312,6 +323,7 @@ class ModelGateway:
         )
         self._mock = settings.llm_mock_mode
         self._factory = factory
+        self._observation_slots = BoundedSemaphore(2)
         local_url = settings.worker_embedding_url.strip()
         if local_url:
             validate_model_url(local_url)
@@ -362,8 +374,7 @@ class ModelGateway:
         prompt_version: str,
         model_name: str,
         secret: str,
-        *,
-        defer: list[ModelInvocation] | None = None,
+        observations: list[ModelInvocation],
     ) -> Iterator[dict[str, int]]:
         started = monotonic()
         usage: dict[str, int] = {}
@@ -402,29 +413,67 @@ class ModelGateway:
             error_code = "MODEL_INTERRUPTED"
             raise
         finally:
-            row = ModelInvocation(
-                kind=kind,
-                prompt_version=prompt_version,
-                model_name="" if contains_model_key(model_name, secret) else model_name,
-                latency_ms=round((monotonic() - started) * 1000),
-                usage=usage or None,
-                error_code=error_code,
+            observations.append(
+                ModelInvocation(
+                    kind=kind,
+                    prompt_version=prompt_version,
+                    model_name="" if contains_model_key(model_name, secret) else model_name,
+                    latency_ms=round((monotonic() - started) * 1000),
+                    usage=usage or None,
+                    error_code=error_code,
+                )
             )
-            if defer is None:
-                self._record_invocation(row)
-            else:
-                defer.append(row)
 
-    def _record_invocation(self, row: ModelInvocation) -> None:
-        if self._factory is not None:
+    def _submit_observations(self, rows: list[ModelInvocation]) -> Future[None] | None:
+        factory = self._factory
+        if factory is None or not rows:
+            return None
+        kind = rows[-1].kind
+        if not self._observation_slots.acquire(blocking=False):
+            logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(rows))
+            return None
+        result: Future[None] = Future()
+        result.set_running_or_notify_cancel()
+
+        def write() -> None:
             try:
-                with self._factory.begin() as db:
-                    db.add(row)
-            except SQLAlchemyError:
-                logger.error("模型调用观测写入失败 kind=%s", row.kind)
+                with factory.begin() as db:
+                    db.add_all(rows)
+            except Exception:  # noqa: BLE001 - 观测写入不得回显数据库错误详情。
+                logger.error("模型调用观测写入失败 kind=%s count=%d", kind, len(rows))
+            finally:
+                # 等待方退出后，仍由写入线程在事务实际退出时归还容量。
+                self._observation_slots.release()
+                result.set_result(None)
+
+        try:
+            Thread(target=write, daemon=True, name="model-observation").start()
+        except RuntimeError:
+            self._observation_slots.release()
+            logger.error("模型调用观测写入启动失败 kind=%s count=%d", kind, len(rows))
+            return None
+        return result
+
+    @contextmanager
+    def _observe_sync(
+        self, kind: str, prompt_version: str, model_name: str, secret: str
+    ) -> Iterator[tuple[dict[str, int], list[ModelInvocation]]]:
+        observations: list[ModelInvocation] = []
+        try:
+            with self._observe(kind, prompt_version, model_name, secret, observations) as usage:
+                yield usage, observations
+        finally:
+            pending = self._submit_observations(observations)
+            if pending is not None:
+                try:
+                    pending.result(timeout=OBSERVATION_WAIT_SECONDS)
+                except TimeoutError:
+                    logger.error("模型调用观测等待超时 kind=%s", kind)
 
     @asynccontextmanager
-    async def _observe_stream(self, config: ModelConfig) -> AsyncIterator[dict[str, int]]:
+    async def _observe_stream(
+        self, config: ModelConfig
+    ) -> AsyncIterator[tuple[dict[str, int], list[ModelInvocation]]]:
         observations: list[ModelInvocation] = []
         try:
             with self._observe(
@@ -432,15 +481,16 @@ class ModelGateway:
                 QA_PROMPT_VERSION,
                 config.model_name,
                 config.api_key.get_secret_value(),
-                defer=observations,
+                observations,
             ) as usage:
-                yield usage
+                yield usage, observations
         finally:
-            if observations:
-                with anyio.move_on_after(1, shield=True):
-                    await anyio.to_thread.run_sync(
-                        self._record_invocation, observations[0], abandon_on_cancel=True
-                    )
+            pending = self._submit_observations(observations)
+            if pending is not None:
+                with anyio.move_on_after(OBSERVATION_WAIT_SECONDS, shield=True) as wait:
+                    await wrap_future(pending)
+                if wait.cancelled_caught:
+                    logger.error("模型调用观测等待超时 kind=chat_stream")
 
     @asynccontextmanager
     async def _async_client(
@@ -469,11 +519,13 @@ class ModelGateway:
 
         async def check_authority() -> None:
             nonlocal denied
+            check_model_deadline()
             try:
                 await anyio.to_thread.run_sync(authorize_request, abandon_on_cancel=True)
             except Exception as error:
                 denied = error
                 raise
+            check_model_deadline()
 
         async def check_connected(event: str, _details: dict[str, Any]) -> None:
             if event == "http11.send_request_headers.started":
@@ -525,47 +577,50 @@ class ModelGateway:
                 response.headers.pop("Content-Encoding", None)
                 response.headers.pop("Content-Length", None)
 
+        client = AsyncOpenAI(
+            base_url=config.base_url,
+            api_key=secret or "no-local-credential",
+            admin_api_key="",
+            organization="",
+            project="",
+            max_retries=0,
+            http_client=(
+                StreamingModelRequestClient if body_guard is not None else httpx.AsyncClient
+            )(
+                timeout=httpx.Timeout(12, connect=4, write=4),
+                verify=model_tls(),
+                transport=TimedModelTransport(network_time) if network_time is not None else None,
+                follow_redirects=False,
+                trust_env=False,
+                headers={"Accept-Encoding": "gzip, deflate"},
+                event_hooks={"request": [check], "response": [bound]},
+            ),
+        )
         try:
-            with bodies:
-                async with AsyncOpenAI(
-                    base_url=config.base_url,
-                    api_key=secret or "no-local-credential",
-                    admin_api_key="",
-                    organization="",
-                    project="",
-                    max_retries=0,
-                    http_client=(
-                        StreamingModelRequestClient if body_guard is not None else httpx.AsyncClient
-                    )(
-                        timeout=httpx.Timeout(12, connect=4, write=4),
-                        verify=model_tls(),
-                        transport=TimedModelTransport(network_time)
-                        if network_time is not None
-                        else None,
-                        follow_redirects=False,
-                        trust_env=False,
-                        headers={"Accept-Encoding": "gzip, deflate"},
-                        event_hooks={"request": [check], "response": [bound]},
-                    ),
-                ) as client:
-                    yield client
+            yield client
         except APIConnectionError as error:
             if denied is not None and error.__cause__ is denied:
                 raise denied from None
-            if isinstance(error.__cause__, ModelResponseLimit):
+            if isinstance(error.__cause__, (ModelResponseLimit, TimeoutError)):
                 raise error.__cause__ from None
             raise
+        finally:
+            bodies.close()
+            with anyio.move_on_after(1, shield=True) as cleanup:
+                await client.close()
+            if cleanup.cancelled_caught:
+                logger.error("模型 HTTP 客户端清退超时")
 
-    async def _record_failed_attempt(
-        self,
+    @staticmethod
+    def _failed_attempt(
         kind: str,
         prompt_version: str,
         config: ModelConfig,
         error: APIStatusError | APIConnectionError,
         started: float,
-    ) -> None:
+    ) -> ModelInvocation:
         secret = config.api_key.get_secret_value()
-        row = ModelInvocation(
+        return ModelInvocation(
             kind=f"{kind}_attempt",
             prompt_version=prompt_version,
             model_name="" if contains_model_key(config.model_name, secret) else config.model_name,
@@ -577,7 +632,6 @@ class ModelGateway:
                 else "MODEL_CONNECTION"
             ),
         )
-        await anyio.to_thread.run_sync(self._record_invocation, row, abandon_on_cancel=True)
 
     @staticmethod
     def _async_retry() -> AsyncRetrying:
@@ -596,6 +650,7 @@ class ModelGateway:
         payloads: list[dict[str, Any]],
         response_limit: int,
         timeout: float,
+        observations: list[ModelInvocation],
         authorize_body: AuthorizeBody | None = None,
         network_time: Callable[[float], None] | None = None,
         prompt_version: str = "embedding-v1",
@@ -612,14 +667,17 @@ class ModelGateway:
                 )
 
                 async def send(payload: dict[str, Any]) -> Any:
+                    check_model_deadline()
                     started = monotonic()
                     try:
-                        return await create(**payload)
+                        response = await create(**payload)
                     except (APIStatusError, APIConnectionError) as error:
-                        await self._record_failed_attempt(
-                            operation, prompt_version, config, error, started
+                        observations.append(
+                            self._failed_attempt(operation, prompt_version, config, error, started)
                         )
                         raise
+                    check_model_deadline()
+                    return response
 
                 for index, payload in enumerate(payloads):
                     try:
@@ -637,13 +695,13 @@ class ModelGateway:
         authorize: AuthorizeBody | None = None,
         authorize_body: AuthorizeBody | None = None,
         local_timeout: float = 5.0,
-        remote_timeout: float = 20.0,
+        remote_timeout: float = MODEL_REQUEST_SECONDS,
         network_time: Callable[[float], None] | None = None,
     ) -> list[list[float]]:
         endpoint = config.embedding_override or config
         model = EMBEDDING_MODEL if self._local else self.embedding_model(config)
         secret = self._local.token if self._local else endpoint.api_key.get_secret_value()
-        with self._observe("embedding", "embedding-v1", model, secret) as usage:
+        with self._observe_sync("embedding", "embedding-v1", model, secret) as (usage, observations):
             if self._local is not None:
                 guard = authorize_body or authorize
 
@@ -667,6 +725,7 @@ class ModelGateway:
                     [payload],
                     16_000_000,
                     remote_timeout,
+                    observations,
                     authorize_body,
                     network_time,
                 )
@@ -763,7 +822,9 @@ class ModelGateway:
                 }
                 for schema in formats
             ]
-        with self._observe("chat", prompt_version, config.model_name, secret) as usage:
+        with self._observe_sync("chat", prompt_version, config.model_name, secret) as (
+            usage, observations
+        ):
             response = run(
                 self._json_requests(
                     config,
@@ -771,7 +832,8 @@ class ModelGateway:
                     "chat",
                     payloads,
                     100_000,
-                    20,
+                    MODEL_REQUEST_SECONDS,
+                    observations,
                     authorize_body,
                     None,
                     prompt_version,
@@ -802,23 +864,28 @@ class ModelGateway:
     ) -> AsyncGenerator[str, None]:
         secret = config.api_key.get_secret_value()
         payload = self._payload(config, question, evidence, parent, qa=True)
-        deadline = monotonic() + 20
-        async with self._observe_stream(config) as usage:
+        deadline = monotonic() + MODEL_REQUEST_SECONDS
+        async with self._observe_stream(config) as (usage, observations):
             async with self._async_client(config, authorize, 100_000) as client:
 
                 async def start(*, include_usage: bool) -> AsyncStream[ChatCompletionChunk]:
+                    check_model_deadline()
                     started = monotonic()
                     try:
                         if include_usage:
-                            return await client.chat.completions.create(
+                            stream = await client.chat.completions.create(
                                 **payload, stream=True, stream_options={"include_usage": True}
                             )
-                        return await client.chat.completions.create(**payload, stream=True)
+                        else:
+                            stream = await client.chat.completions.create(**payload, stream=True)
                     except (APIStatusError, APIConnectionError) as error:
-                        await self._record_failed_attempt(
-                            "chat_stream", QA_PROMPT_VERSION, config, error, started
+                        observations.append(
+                            self._failed_attempt(
+                                "chat_stream", QA_PROMPT_VERSION, config, error, started
+                            )
                         )
                         raise
+                    return stream
 
                 with anyio.fail_after(max(0, deadline - monotonic())):
                     try:
@@ -834,11 +901,12 @@ class ModelGateway:
                 try:
                     while True:
                         # 每次读取共用一个绝对截止时间，取消域在向浏览器发送前退出。
-                        try:
-                            with anyio.fail_after(max(0, deadline - monotonic())):
-                                chunk = await anext(chunks)
-                        except StopAsyncIteration:
-                            break
+                        with anyio.fail_after(max(0, deadline - monotonic())):
+                            check_model_deadline()
+                            chunk = await anext(chunks, None)
+                            check_model_deadline()
+                            if chunk is None:
+                                break
                         self._record_usage(usage, chunk)
                         if not chunk.choices:
                             continue
@@ -863,8 +931,10 @@ class ModelGateway:
                             yield complete[delivered:boundary]
                             delivered = boundary
                 finally:
-                    with anyio.move_on_after(max(0, deadline - monotonic()), shield=True):
+                    with anyio.move_on_after(1, shield=True) as cleanup:
                         await stream.close()
+                    if cleanup.cancelled_caught:
+                        logger.error("模型 HTTP 响应流清退超时")
             if not stopped:
                 raise ValueError
             self._answer_text(complete, secret)

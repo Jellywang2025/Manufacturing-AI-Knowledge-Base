@@ -1,9 +1,11 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
 from secrets import token_urlsafe
 from threading import Event, Thread
+from time import perf_counter
 from typing import cast
 
 import httpx
@@ -11,7 +13,9 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import QueuePool
 from starlette.requests import Request
 from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
@@ -22,7 +26,7 @@ from test_knowledge_upload_atomicity import short_upload_session
 
 from app.core.config import Settings
 from app.core.policy import get_permission_context
-from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation, ModelUnavailable
 from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
 from app.modules.analytics.playbook_service import (
@@ -148,6 +152,114 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
                     )
                 assert not headers_written.is_set() and not received.is_set()
         finally:
+            server.shutdown()
+            thread.join(5)
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_gateway_discards_late_body_authorization_and_releases_its_resources(
+    open_client: OpenClient, isolated_env: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    entered = Event()
+    authorized = Event()
+    guard_exited = Event()
+    socket_finished = Event()
+    observations_committed = Event()
+    bodies: list[bytes] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            bodies.append(body)
+            if not body:
+                socket_finished.set()
+                return
+            data = dumps({"choices": [{"message": {"content": "已核对"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with open_client() as client, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        factory = app.state.session_factory
+        engine = factory.kw["bind"]
+        assert isinstance(engine.pool, QueuePool)
+        commits = 0
+
+        @event.listens_for(factory, "after_commit")
+        def record_observation_commit(_session) -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 2:
+                observations_committed.set()
+
+        @contextmanager
+        def authorize_body() -> Iterator[None]:
+            with factory() as db:
+                db.execute(text("SELECT 1"))
+                entered.set()
+                assert authorized.wait(27)
+                yield
+            guard_exited.set()
+
+        gateway = ModelGateway(Settings(
+            database_url=SecretStr(isolated_env["DATABASE_URL"]),
+            app_secret_encryption_key=SecretStr(isolated_env["APP_SECRET_ENCRYPTION_KEY"]),
+            llm_mock_mode=False,
+        ), factory)
+        config = ModelConfig(
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", model_name="synthetic"
+        )
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                started = perf_counter()
+                answer = callers.submit(
+                    gateway.answer, config, "合成问题", "合成正文", authorize_body=authorize_body
+                )
+                try:
+                    assert entered.wait(5) and engine.pool.checkedout() == 1
+                    with pytest.raises(ModelUnavailable):
+                        answer.result(24)
+                    elapsed = perf_counter() - started
+                    assert 19 <= elapsed < 24
+                    assert socket_finished.wait(3) and bodies == [b""]
+                    assert not guard_exited.is_set()
+                    for _ in range(2):
+                        assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
+                    assert not observations_committed.is_set()
+                    assert "模型调用观测写入繁忙" in caplog.text
+                finally:
+                    authorized.set()
+            assert guard_exited.wait(4)
+            assert observations_committed.wait(4)
+            with factory() as db:
+                timeout = db.query(ModelInvocation).filter_by(
+                    kind="chat", error_code="MODEL_REQUEST_TIMEOUT"
+                ).one()
+                assert 19_000 <= timeout.latency_ms < 22_000 and timeout.usage is None
+            assert engine.pool.checkedout() == 0
+            assert "模型调用观测等待超时" in caplog.text
+
+            def reject_observation(_connection, _cursor, statement, *_parameters):
+                if "INSERT INTO model_invocations" in statement:
+                    raise OperationalError("hidden-database-value", None, RuntimeError())
+
+            event.listen(engine, "before_cursor_execute", reject_observation)
+            try:
+                assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
+            finally:
+                event.remove(engine, "before_cursor_execute", reject_observation)
+            assert "模型调用观测写入失败" in caplog.text
+            assert "hidden-database-value" not in caplog.text
+            assert engine.pool.checkedout() == 0
+            assert len(bodies) == 4 and all(bodies[1:])
+        finally:
+            event.remove(factory, "after_commit", record_observation_commit)
             server.shutdown()
             thread.join(5)
 

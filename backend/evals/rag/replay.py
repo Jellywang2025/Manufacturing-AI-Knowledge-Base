@@ -10,7 +10,7 @@ from gzip import compress
 from hashlib import blake2s
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from time import sleep
+from time import perf_counter, sleep
 from typing import Any
 
 CODE = re.compile(r"\b[A-Z]{2}-[0-9]{4}\b")
@@ -41,6 +41,7 @@ class Replay:
     prompts: list[dict[str, str]] = field(default_factory=list)
     formats: list[str] = field(default_factory=list)
     rejected_formats: set[str] = field(default_factory=set)
+    rate_limited_chats: int = 0
     oversized_chat: bool = False
     gzip_chat: bool = False
     drip_chat: bool = False
@@ -53,6 +54,7 @@ class Replay:
     pause_stream: bool = False
     interrupt_stream: bool = False
     first_stream_frame: Event = field(default_factory=Event)
+    provider_first_frame_ms: float | None = None
     resume_stream: Event = field(default_factory=Event)
 
 
@@ -81,6 +83,7 @@ def replay_model() -> Iterator[Replay]:
             )
 
         def do_POST(self) -> None:
+            started = perf_counter()
             form = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/v1/embeddings":
                 replay.embeddings.append((form["model"], form["input"]))
@@ -106,6 +109,10 @@ def replay_model() -> Iterator[Replay]:
                 return
             requested_format = form.get("response_format", {}).get("type", "")
             replay.formats.append(requested_format)
+            if replay.rate_limited_chats:
+                replay.rate_limited_chats -= 1
+                self.send_error(429)
+                return
             if requested_format in replay.rejected_formats:
                 self.send_error(400)
                 return
@@ -181,6 +188,7 @@ def replay_model() -> Iterator[Replay]:
                     self.end_headers()
                     self.wfile.write(wire[0].encode())
                     self.wfile.flush()
+                    replay.provider_first_frame_ms = (perf_counter() - started) * 1000
                     replay.first_stream_frame.set()
                     if replay.resume_stream.wait(10):
                         self.wfile.write("".join(wire[1:]).encode())

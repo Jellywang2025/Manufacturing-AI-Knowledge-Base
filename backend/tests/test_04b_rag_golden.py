@@ -189,9 +189,32 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
             assert 18 <= elapsed < 25
             assert len(client.get(endpoint, headers=users.parent.auth).json()) == 1
             with app.state.session_factory() as db:
-                db.query(ModelInvocation).filter_by(
+                timeout = db.query(ModelInvocation).filter_by(
                     kind="chat", error_code="MODEL_REQUEST_TIMEOUT"
                 ).one()
+                assert timeout.latency_ms >= 19_000
+                assert timeout.usage is None
+
+            upstream.drip_chat = False
+            upstream.rejected_formats.clear()
+            upstream.rate_limited_chats = 1
+            attempts_before = len(upstream.formats)
+            retry = client.post(
+                endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
+            )
+            assert_status(retry, 201)
+            assert retry.json()["citations"][0]["document_id"] == doc
+            assert upstream.formats[attempts_before:] == ["json_schema", "json_schema"]
+            with app.state.session_factory() as db:
+                throttled = db.query(ModelInvocation).filter_by(
+                    kind="chat_attempt", error_code="MODEL_HTTP_429"
+                ).one()
+                assert throttled.usage is None and throttled.latency_ms >= 0
+                success = db.query(ModelInvocation).filter_by(
+                    kind="chat", error_code=None
+                ).order_by(ModelInvocation.id.desc()).first()
+                assert success is not None and success.usage["total_tokens"] == 16
+                assert success.latency_ms >= 150
 
 
 @pytest.mark.slow
@@ -236,6 +259,7 @@ def test_stream_delivers_first_model_chunk_before_completion(
                 serve_http() as origin,
                 httpx.Client(base_url=origin, trust_env=False, timeout=6) as wire,
             ):
+                started = perf_counter()
                 with wire.stream(
                     "POST", endpoint + "/stream", headers=users.parent.auth, json=question
                 ) as response:
@@ -246,6 +270,12 @@ def test_stream_delivers_first_model_chunk_before_completion(
                         first = json.loads(next(lines).removeprefix("data: "))["text"]
                         assert first and upstream.first_stream_frame.wait(1)
                         assert not upstream.resume_stream.is_set()
+                        assert upstream.provider_first_frame_ms is not None
+                        getLogger(__name__).info(
+                            "rag_ready_wire_first_text_ms=%.3f provider_first_frame_ms=%.3f",
+                            (perf_counter() - started) * 1000,
+                            upstream.provider_first_frame_ms,
+                        )
                     finally:
                         upstream.resume_stream.set()
                     tail = list(lines)
