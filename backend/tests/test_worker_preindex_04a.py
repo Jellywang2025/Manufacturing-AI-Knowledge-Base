@@ -1,10 +1,14 @@
 """使用本机向量响应验证 Worker 任务的三段现势授权。"""
 
 import os
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from typing import cast
 from uuid import uuid4
 
+import anyio
+import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import func, select, text
@@ -39,7 +43,7 @@ from tests.test_system_contract import (
 pytestmark = [pytest.mark.slow, pytest.mark.usefixtures("warehouse_database")]
 
 
-@pytest.mark.parametrize("revocation", ["none", "before-claim", "response"])
+@pytest.mark.parametrize("revocation", ["none", "before-claim", "headers", "response"])
 def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
     open_client: OpenClient,
     isolated_env: dict[str, str],
@@ -120,12 +124,35 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
             assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
         claim = queue.claim()
         assert claim is not None and claim.kind == "index_recognition"
-        if revocation == "response":
-            upstream.pause_embedding = True
+        if revocation in {"headers", "response"}:
+            headers_written, resume_body = Event(), Event()
+            if revocation == "headers":
+                handle = httpx.AsyncHTTPTransport.handle_async_request
+
+                async def intercept(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+                    original = cast(Callable[..., Awaitable[None]], request.extensions["trace"])
+
+                    async def trace(name: str, details: dict) -> None:
+                        if name == "http11.send_request_headers.complete":
+                            headers_written.set()
+                            assert await anyio.to_thread.run_sync(resume_body.wait, 6)
+                        await original(name, details)
+
+                    request.extensions["trace"] = trace
+                    return await handle(transport, request)
+
+                monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercept)
+            else:
+                upstream.pause_embedding = True
             with ThreadPoolExecutor(max_workers=1) as worker:
                 pending = worker.submit(execute, app, queue, claim)
                 try:
-                    assert upstream.embedding_received.wait(5)
+                    assert upstream.embedding_header_received.wait(5)
+                    if revocation == "headers":
+                        assert headers_written.wait(5)
+                        assert not upstream.embedding_received.is_set()
+                    else:
+                        assert upstream.embedding_received.wait(5)
                     with factory() as observer:
                         assert not observer.scalar(
                             text("""
@@ -138,11 +165,12 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
                         )
                     assert_status(client.post(f"{USERS}/{reader.id}/disable", headers=auth), 204)
                 finally:
+                    resume_body.set()
                     upstream.resume_embedding.set()
                 pending.result(timeout=6)
         else:
             execute(app, queue, claim)
-        assert len(upstream.embeddings) == int(revocation != "before-claim")
+        assert len(upstream.embeddings) == int(revocation in {"none", "response"})
         if upstream.embeddings:
             assert upstream.embeddings[0] == ("workspace-vector", ["合成资料内容"])
         with factory() as db:

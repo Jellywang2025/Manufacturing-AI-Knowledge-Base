@@ -159,6 +159,7 @@ def create_app(
                     index_pending.set()
                     await gather(*workers)
         finally:
+            await run_in_threadpool(gateway.close_observations)
             await run_in_threadpool(engine.dispose)
 
     app = SecureApplication(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)

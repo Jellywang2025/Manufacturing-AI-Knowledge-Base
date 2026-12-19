@@ -251,6 +251,7 @@ def main() -> None:
         else:
             parser.error("任务需要相应的租约")
     finally:
+        app.state.model_gateway.close_observations()
         app.state.database_engine.dispose()
 
 

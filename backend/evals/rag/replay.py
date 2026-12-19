@@ -50,6 +50,7 @@ class Replay:
     embeddings: list[tuple[str, list[str]]] = field(default_factory=list)
     pause_embedding: bool = False
     embedding_wait_seconds: float = 10.0
+    embedding_header_received: Event = field(default_factory=Event)
     embedding_received: Event = field(default_factory=Event)
     resume_embedding: Event = field(default_factory=Event)
     pause_stream: bool = False
@@ -66,6 +67,13 @@ def replay_model() -> Iterator[Replay]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             pass
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if self.path == "/v1/embeddings":
+                replay.embedding_header_received.set()
+            return True
 
         def reply(self, payload: bytes, media: str, *, zipped: bool = False) -> None:
             if zipped:

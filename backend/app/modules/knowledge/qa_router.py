@@ -511,23 +511,28 @@ class AskRequest:
             notify_inline = getattr(self.request.app.state, "notify_inline_index", None)
             if notify_inline is not None:
                 notify_inline()
-            while perf_counter() < deadline:
-                if self.inline_changes is not None:
+            while True:
+                waiting_started = perf_counter()
+                remaining_wait = deadline - waiting_started
+                if remaining_wait > 0 and self.inline_changes is not None:
                     # SQLite 内联消费提交后唤醒，等待时不争用 Worker 的单连接池。
-                    waiting_started = perf_counter()
-                    generation = self.inline_changes.wait(
-                        self.index_generation, max(0, deadline - waiting_started)
-                    )
+                    self.index_generation = self.inline_changes.wait(self.index_generation, remaining_wait)
                     waited = perf_counter() - waiting_started
                     self.index_wait += waited
                     attempted_sleep += waited
-                    if generation == self.index_generation:
-                        break
-                    self.index_generation = generation
+                elif remaining_wait > 0:
+                    # 调度已确认索引未就绪，首次休眠后才需要重新探测。
+                    sleep(min(poll_interval, remaining_wait))
+                    waited = perf_counter() - waiting_started
+                    self.index_wait += waited
+                    attempted_sleep += waited
+                    poll_interval = min(1.75, poll_interval * 1.8)
                 iteration_started = perf_counter()
+                last_probe = iteration_started >= deadline
                 try:
                     with self.factory() as db:
-                        qa_index.cap_statement(db, min(deadline, self.local_deadline()))
+                        # 异步等待到期只做一次本地限时读，核对最后一次休眠期间的提交。
+                        qa_index.cap_statement(db, self.local_deadline())
                         ready, failed = qa_index.index_batch_status(db, revision, batch)
                         if ready:
                             outcome = "ready"
@@ -537,15 +542,8 @@ class AskRequest:
                             break
                 finally:
                     probes += perf_counter() - iteration_started
-                if self.inline_changes is not None:
-                    continue
-                # 仅从本地预算扣除无事务的建库休眠。探测 SQL 单列且仍计入本地预算。
-                sleep_started = perf_counter()
-                sleep(max(0, min(poll_interval, deadline - sleep_started)))
-                elapsed_sleep = perf_counter() - sleep_started
-                self.index_wait += elapsed_sleep
-                attempted_sleep += elapsed_sleep
-                poll_interval = min(1.75, poll_interval * 1.8)
+                if last_probe:
+                    break
         except DBAPIError as error:
             if getattr(error.orig, "sqlstate", None) != "57014":
                 raise

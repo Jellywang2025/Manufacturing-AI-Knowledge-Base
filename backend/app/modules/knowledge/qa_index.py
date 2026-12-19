@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     and_,
     any_,
+    case,
     cast,
     delete,
     func,
@@ -254,7 +255,14 @@ def schedule_missing(
         & (task_revision == model_revision)
     )
     # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
-    latest_task = (
+    running_task = and_(running, or_(task_revision.is_(None), same_generation))
+    failed_task = and_(
+        same_generation,
+        same_credential,
+        Task.state.in_(("FAILED", "DEAD_LETTER")),
+        Task.available_at > ticks(utc_now()) - 300_000,
+    )
+    task = (
         select(Task.id)
         .where(
             Task.workspace_id == workspace,
@@ -262,19 +270,13 @@ def schedule_missing(
             Task.payload["document_id"].as_integer() == source.c.document_id,
             func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
             == source.c.recognition_id,
+            or_(running_task, failed_task),
         )
         .correlate(source)
-        .order_by(Task.id.desc())
+        .order_by(case((running, 0), else_=1), Task.id.desc())
         .limit(1)
+        .scalar_subquery()
     )
-    running_task = latest_task.where(running, or_(task_revision.is_(None), same_generation))
-    failed_task = latest_task.where(
-        same_generation,
-        same_credential,
-        Task.state.in_(("FAILED", "DEAD_LETTER")),
-        Task.available_at > ticks(utc_now()) - 300_000,
-    )
-    task = func.coalesce(running_task.scalar_subquery(), failed_task.scalar_subquery())
     missing = (
         unindexed.add_columns(task.label("task"))
         .order_by(source.c.document_id)

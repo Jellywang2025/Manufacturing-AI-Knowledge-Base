@@ -1,7 +1,7 @@
-from asyncio import CancelledError, create_task, get_running_loop, run, wrap_future
+from asyncio import CancelledError, create_task, get_running_loop, run, shield, wrap_future
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import (
     AbstractContextManager,
     ExitStack,
@@ -16,7 +16,7 @@ from hashlib import sha256
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event
 from time import monotonic, perf_counter
 from typing import Any
 from urllib.parse import urlsplit
@@ -53,6 +53,8 @@ from app.modules.system.models import utc_now
 type AuthorizeBody = Callable[[], AbstractContextManager[None]]
 MODEL_REQUEST_SECONDS = 20.0
 OBSERVATION_WAIT_SECONDS = 1.0
+OBSERVATION_CAPACITY = 32
+OBSERVATION_MAX_QUEUE_SECONDS = 20.0
 
 
 def check_model_deadline() -> None:
@@ -332,7 +334,8 @@ class ModelGateway:
         self._mock = settings.llm_mock_mode
         self._factory = factory
         self._authorization_slots = BoundedSemaphore(16)
-        self._observation_slots = BoundedSemaphore(2)
+        self._observation_reservations = BoundedSemaphore(OBSERVATION_CAPACITY)
+        self._observation_writers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-observation")
         local_url = settings.worker_embedding_url.strip()
         if local_url:
             validate_model_url(local_url)
@@ -444,15 +447,30 @@ class ModelGateway:
                 )
             )
 
-    def _submit_observations(
-        self, factory: sessionmaker[Session], rows: list[ModelInvocation]
-    ) -> Future[None] | None:
+    def _reserve_observation(self, kind: str) -> None:
+        # 出站前保留容量，覆盖调用、待写批次与物理写入。
+        if self._factory is not None and not self._observation_reservations.acquire(blocking=False):
+            logger.error("模型调用观测容量已满 kind=%s", kind)
+            raise ModelUnavailable
+
+    def close_observations(self) -> None:
+        self._observation_writers.shutdown(wait=True)
+
+    def _submit_observations(self, rows: list[ModelInvocation]) -> Future[None] | None:
+        factory = self._factory
+        if factory is None:
+            return None
         kind = rows[-1].kind
         result: Future[None] = Future()
-        result.set_running_or_notify_cancel()
+        queued_at = monotonic()
 
         def write() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
             try:
+                if monotonic() - queued_at >= OBSERVATION_MAX_QUEUE_SECONDS:
+                    logger.error("模型调用观测排队超时 kind=%s count=%d", kind, len(rows))
+                    return
                 with factory.begin() as db:
                     if db.get_bind().dialect.name == "postgresql":
                         db.execute(select(
@@ -464,13 +482,16 @@ class ModelGateway:
                 logger.error("模型调用观测写入失败 kind=%s count=%d", kind, len(rows))
             finally:
                 # 等待方退出后，仍由写入线程在事务实际退出时归还容量。
-                self._observation_slots.release()
+                self._observation_reservations.release()
                 result.set_result(None)
 
         try:
-            Thread(target=write, daemon=True, name="model-observation").start()
+            self._observation_writers.submit(write)
         except RuntimeError:
-            self._observation_slots.release()
+            # 若执行器启动失败，未领取批次即使已排队也不能再次写入或释放容量。
+            if not result.cancel():
+                return result
+            self._observation_reservations.release()
             logger.error("模型调用观测写入启动失败 kind=%s count=%d", kind, len(rows))
             return None
         return result
@@ -478,17 +499,10 @@ class ModelGateway:
     def _write_sync_observations(
         self, kind: str, observations: list[ModelInvocation], *, wait_for_write: bool = True
     ) -> None:
-        factory = self._factory
-        if factory is None or not observations:
-            return
-        deadline = monotonic() + OBSERVATION_WAIT_SECONDS
-        if not self._observation_slots.acquire(timeout=OBSERVATION_WAIT_SECONDS):
-            logger.error("模型调用观测写入繁忙 kind=%s count=%d", kind, len(observations))
-            return
-        pending = self._submit_observations(factory, observations)
+        pending = self._submit_observations(observations)
         if pending is not None and wait_for_write:
             try:
-                pending.result(timeout=max(0, deadline - monotonic()))
+                pending.result(timeout=OBSERVATION_WAIT_SECONDS)
             except TimeoutError:
                 logger.error("模型调用观测等待超时 kind=%s", kind)
 
@@ -501,6 +515,7 @@ class ModelGateway:
         secret: str,
         deferred_observations: list[Callable[[], None]] | None = None,
     ) -> Iterator[tuple[dict[str, int], list[ModelInvocation]]]:
+        self._reserve_observation(kind)
         observations: list[ModelInvocation] = []
         try:
             with self._observe(kind, prompt_version, model_name, secret, observations) as usage:
@@ -517,6 +532,7 @@ class ModelGateway:
     async def _observe_stream(
         self, config: ModelConfig
     ) -> AsyncIterator[tuple[dict[str, int], list[ModelInvocation]]]:
+        self._reserve_observation("chat_stream")
         observations: list[ModelInvocation] = []
         try:
             with self._observe(
@@ -528,21 +544,13 @@ class ModelGateway:
             ) as usage:
                 yield usage, observations
         finally:
-            factory = self._factory
-            if factory is not None and observations:
-                admitted = False
+            pending = self._submit_observations(observations)
+            if pending is not None:
                 with anyio.move_on_after(OBSERVATION_WAIT_SECONDS, shield=True) as wait:
-                    while not self._observation_slots.acquire(blocking=False):
-                        await anyio.sleep(0.02)
-                    admitted = True
-                    pending = self._submit_observations(factory, observations)
-                    if pending is not None:
-                        await wrap_future(pending)
+                    # 请求的等待超时不撤销已经接纳的写入。
+                    await shield(wrap_future(pending))
                 if wait.cancelled_caught:
-                    if admitted:
-                        logger.error("模型调用观测等待超时 kind=chat_stream")
-                    else:
-                        logger.error("模型调用观测写入繁忙 kind=chat_stream count=%d", len(observations))
+                    logger.error("模型调用观测等待超时 kind=chat_stream")
 
     @asynccontextmanager
     async def _async_client(

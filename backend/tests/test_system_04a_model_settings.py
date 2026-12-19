@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from knowledge_qa_support import ask, assert_status, recognized, upload_original
 from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
+from test_contract_link_transfer_contract import contract_pdf
 from test_knowledge_library_contract import (
     LIBRARY_PERMISSIONS,
     ORIGINAL,
@@ -30,6 +31,7 @@ from app.modules.knowledge.models import Document
 from app.modules.knowledge.qa_models import Embedding
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage, SourceLine
+from evals.rag.replay import EXCERPT
 from tests.test_analytics_overview_contract import account
 from tests.test_system_contract import (
     API,
@@ -100,9 +102,16 @@ def loopback_model(loopback_headers: tuple[Event, list[str]]) -> Iterator[
                     },
                 )
             elif self.path.endswith("/chat/completions"):
-                message = (
-                    "单据识别提示：HN-2407" if "/vision/" in self.path else "交接单编号是 HN-2407。"
-                )
+                if "/vision/" in self.path:
+                    message = "单据识别提示：HN-2407"
+                else:
+                    context = next(item["content"] for item in payload["messages"] if item["role"] == "user")
+                    evidence = json.loads(context)["资料"]
+                    message = "现有资料无依据。"
+                    for index, excerpt in EXCERPT.findall(evidence):
+                        if "HN-2407" in excerpt:
+                            message = f"交接单编号是 HN-2407[{index}]。"
+                            break
                 self.reply(200, {"choices": [{"message": {"content": message}}]})
             else:
                 self.reply(404, {})
@@ -202,7 +211,7 @@ def test_ac01_candidate_test_and_per_workspace_model_consumption(
                 auth,
                 space,
                 "合成交接资料.pdf",
-                ORIGINAL,
+                contract_pdf("HN-2407", "交接单编号 HN-2407"),
                 scope_type="USER",
                 allow_download=True,
                 user_grants=[user_access(viewer), user_access(fde)],

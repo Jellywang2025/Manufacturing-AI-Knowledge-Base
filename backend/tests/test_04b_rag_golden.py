@@ -27,8 +27,10 @@ from test_knowledge_library_contract import create_space, document_url, library_
 from test_system_contract import OpenClient, admin_token, create_workspace
 
 from app.core.config import Settings
+from app.infra import model_gateway
 from app.infra.db import make_engine, make_session_factory
-from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation, ModelUnavailable
+from app.modules.knowledge import qa_router
 from evals.rag.replay import REFUSAL, VERSION, replay_model
 from tests.test_mcp_enterprise_contract import serve_http
 
@@ -628,8 +630,79 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("protocol", ["sync", "stream"])
+def test_postgres_cold_index_commits_during_the_last_wait(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    with qa_database() as database, replay_model() as upstream:
+        monkeypatch.setenv("DATABASE_URL", database)
+        monkeypatch.setenv("DEFAULT_LLM_BASE_URL", upstream.origin)
+        monkeypatch.setenv("LLM_MOCK_MODE", "false")
+        monkeypatch.setattr(qa_router, "INDEX_WAIT_SECONDS", 3.6)
+        upstream.pause_embedding = True
+        polling = []
+
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "rag-last-index", "末段建库验证")["id"]
+            users = library_users((client, token, workspace), frozenset({"parent"}))
+            doc = upload_original(
+                client,
+                users.admin,
+                users.space_id,
+                "CF-2612.pdf",
+                contract_pdf("CF-2612", "联轴器验收编号 CF-2612"),
+                scope_type="COMPANY",
+            )
+            recognized(client, users.parent.auth, doc)
+            assert upstream.embedding_received.wait(5)
+            app = client.app
+            assert isinstance(app, FastAPI)
+            engine = app.state.database_engine
+
+            def wait_between_probes(seconds: float) -> None:
+                polling.append(seconds)
+                if len(polling) == 5:
+                    # 外部向量响应到正式 Worker 事务提交仍走原链路。
+                    started = perf_counter()
+                    upstream.resume_embedding.set()
+                    while perf_counter() - started < seconds - 0.05:
+                        with engine.connect() as connection:
+                            published = connection.execute(text(
+                                "SELECT 1 FROM kb_qa_indexed_document WHERE document_id=:id"
+                            ), {"id": doc}).scalar()
+                        if published:
+                            break
+                        sleep(0.025)
+                    else:
+                        pytest.fail("Worker 未在最后一次休眠截止前正式提交索引")
+                    committed = perf_counter() - started
+                    record_property("last_wait_seconds", seconds)
+                    record_property("commit_after_wait_started_seconds", committed)
+                    sleep(max(0, seconds - committed))
+                else:
+                    sleep(seconds)
+
+            monkeypatch.setattr(qa_router, "sleep", wait_between_probes)
+            endpoint = f"/api/v1/knowledge/spaces/{users.space_id}/questions"
+            route = endpoint + "/stream" if protocol == "stream" else endpoint
+            response = client.post(
+                route, headers=users.parent.auth, json={"question": "CF-2612 是哪个验收编号？"}
+            )
+            assert len(polling) == 5
+            assert_status(response, 200 if protocol == "stream" else 201)
+            answer = stream_answer(response) if protocol == "stream" else response.json()
+            assert len(upstream.prompts) == 1
+            assert {citation["document_id"] for citation in answer["citations"]} == {doc}
+
+
+@pytest.mark.slow
 def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
-    isolated_env: dict[str, str], caplog: pytest.LogCaptureFixture
+    isolated_env: dict[str, str], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with qa_database() as database, replay_model() as upstream:
         settings = Settings(
@@ -640,6 +713,7 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
         engine = make_engine(settings)
         factory = make_session_factory(engine)
         assert isinstance(engine.pool, QueuePool)
+        monkeypatch.setattr(model_gateway, "OBSERVATION_CAPACITY", 5)
         gateway = ModelGateway(settings, factory)
         config = ModelConfig(base_url=upstream.origin, model_name="synthetic")
         try:
@@ -668,11 +742,14 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
                         leased += 1
                         if leased == 2:
                             both_writing.set()
-                    assert release_writers.wait(4)
+                    assert release_writers.wait(8)
+
+            async def stream() -> str:
+                return "".join([piece async for piece in gateway.stream_answer(config, "合成问题丁", "", None)])
 
             event.listen(engine, "before_cursor_execute", slow_observation)
             try:
-                with ThreadPoolExecutor(max_workers=3) as callers:
+                with ThreadPoolExecutor(max_workers=4) as callers:
                     first = callers.submit(gateway.answer, config, "合成问题甲", "")
                     second = callers.submit(gateway.answer, config, "合成问题乙", "")
                     try:
@@ -680,13 +757,42 @@ def test_postgres_model_observation_releases_connection_after_a_lock_timeout(
                         third = callers.submit(gateway.answer, config, "合成问题丙", "")
                         with pytest.raises(TimeoutError):
                             third.result(timeout=0.35)
+                        assert third.result(timeout=3) == REFUSAL
+                        assert not release_writers.is_set()
+                        streamed = callers.submit(anyio.run, stream)
+                        assert streamed.result(timeout=3) == REFUSAL
+                        upstream.oversized_chat = True
+                        failed = callers.submit(gateway.answer, config, "合成问题戊", "")
+                        with pytest.raises(ModelUnavailable):
+                            failed.result(timeout=3)
+                        sent = len(upstream.prompts)
+                        with pytest.raises(ModelUnavailable):
+                            gateway.answer(config, "容量已满的合成问题", "")
+                        assert len(upstream.prompts) == sent
+                        assert "模型调用观测容量已满" in caplog.text
                     finally:
                         release_writers.set()
-                    assert [result.result(timeout=4) for result in (first, second, third)] == [REFUSAL] * 3
+                    assert [result.result(timeout=4) for result in (first, second)] == [REFUSAL] * 2
             finally:
                 event.remove(engine, "before_cursor_execute", slow_observation)
+            wait_until = perf_counter() + 3
+            while True:
+                with factory() as db:
+                    rows = db.query(ModelInvocation).filter_by(kind="chat").all()
+                    stream_rows = db.query(ModelInvocation).filter_by(kind="chat_stream").all()
+                if (len(rows) >= 5 and stream_rows) or perf_counter() >= wait_until:
+                    break
+                sleep(0.02)
+            assert Counter(row.error_code for row in rows) == {None: 4, "MODEL_RESPONSE_LIMIT": 1}
+            assert all(row.usage == {
+                "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16,
+            } for row in rows if row.error_code is None)
+            assert len(stream_rows) == 1
+            assert stream_rows[0].error_code is None
+            upstream.oversized_chat = False
+            assert gateway.answer(config, "合成问题己", "") == REFUSAL
             with factory() as db:
-                assert db.query(ModelInvocation).filter_by(kind="chat", error_code=None).count() == 4
+                assert db.query(ModelInvocation).filter_by(kind="chat", error_code=None).count() == 5
             assert engine.pool.checkedout() == 0
         finally:
             engine.dispose()
