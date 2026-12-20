@@ -419,3 +419,24 @@ def test_demo_does_not_infer_ownership_from_conflicting_roles_and_purpose(offlin
             rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
             assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
             assert rejection["citations"] == []
+
+    subsequent = (
+        (
+            "括注角色相冲突.md", "工单 NC-230。工单 NC-231（包装箱型号（备用）仅用于本工单）已登记。",
+            ("NC-230", "NC-231"),
+        ),
+        (
+            "角色未选定.md", "工单 ND-240。ND-243（工单（待定）或包装箱型号）已登记。",
+            ("ND-240", "ND-243"),
+        ),
+        (
+            "备注含校验记录.md", "工单 NE-250。NE-251 为包装箱型号，仅供校验记录：NE-252 使用，工位：北区。",
+            ("NE-250", "NE-251", "NE-252"),
+        ),
+    )
+    for title, text, codes in subsequent:
+        upload(users, title, f"{text}本工单复检间隔：42 天。")
+        for code in codes:
+            rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+            assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
+            assert rejection["citations"] == []

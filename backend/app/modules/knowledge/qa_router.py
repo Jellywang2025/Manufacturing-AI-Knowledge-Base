@@ -229,7 +229,9 @@ _LOCAL_QUESTION_END = re.compile(
     r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
     r"(?:核对|确认)?(?:是|有)?(?:多少|几)[\u3400-\u9fff]{0,3})$"
 )
-_LOCAL_OBJECT_LABEL = re.compile(r"(?:工单|订单|合同|文档|记录|批次|单据)\s*[:=]?\s*$")
+_LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
+_LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
+_LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
     r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
@@ -399,7 +401,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
             if not re.fullmatch(r"[\u3400-\u9fff\s]+记录\s*[:=]", role_prefix):
                 return None
             field_end = next((index for index, char in enumerate(tail) if char in _LOCAL_CLOSING_BRACKET), len(tail))
-            field_text = tail[:field_end]
+            field_text = _LOCAL_VALUE_PART.split(tail[:field_end], maxsplit=1)[0]
             if not (re.search(r"[:=]", field_text) or any(phrase in _local_compact(field_text) for phrase in phrases)):
                 return None
         if not (lead or _LOCAL_ID_LABEL.search(prefix) or heading):
@@ -411,8 +413,12 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
             return None
         value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
         if value_roles:
-            if _LOCAL_OBJECT_LABEL.search(declared_type):
-                if not exact_heading:
+            if _LOCAL_OBJECT_MENTION.search(declared_type):
+                # 混合角色只有明确标题和直接陈述相互印证时才能建立范围。
+                if not (
+                    exact_heading and _LOCAL_TYPE_DECLARATION.match(tail)
+                    and _LOCAL_OBJECT_LABEL.search(declared_type)
+                ):
                     return None
             elif value_roles[-1].end() == len(declared_type) and not heading:
                 continue
