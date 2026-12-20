@@ -742,15 +742,7 @@ def _local_starts_number_declaration(text: str) -> bool:
     if closing and tail.startswith(closing):
         prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
     if not prefix:
-        if not _LOCAL_TYPE_DECLARATION.match(tail):
-            return False
-        boundary = next(_local_top_level_breaks(tail, _LOCAL_EVIDENCE_CANDIDATE), None)
-        declaration = tail[:boundary.start()] if boundary else tail
-        role, conflict, remainder = _local_declared_type(declaration)
-        return bool(
-            not conflict and not remainder
-            and _LOCAL_OBJECT_LABEL.search(role) and not _LOCAL_NON_IDENTIFIER_LABEL.search(role)
-        )
+        return _LOCAL_TYPE_DECLARATION.match(tail) is not None
     role = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
     return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
 
@@ -766,12 +758,12 @@ def _local_complete_number_declaration(text: str) -> bool:
     return True
 
 
-def _local_evidence_sentences(text: str) -> Iterator[str]:
+def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool]]:
     breaks = []
     left = 0
     for separator in _local_top_level_breaks(text, _LOCAL_EVIDENCE_CANDIDATE):
         if separator[0] == ".":
-            # 仅在同一行的两个明确主体声明之间解释英文句点，保留字段里的缩写和引用。
+            # 同一行的独立声明先结束旧主体，后段归属另行判断。
             right = text[separator.end():].split("\n", 1)[0]
             if (
                 not _local_complete_number_declaration(text[left:separator.start()])
@@ -781,17 +773,19 @@ def _local_evidence_sentences(text: str) -> Iterator[str]:
         breaks.append(separator)
         left = separator.end()
     start = 0
+    independent_declaration = False
     for index, separator in enumerate(breaks):
         end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
         if _local_role_alternative(text[separator.end():end].strip()):
             continue
-        yield text[start:separator.start()]
+        yield text[start:separator.start()], independent_declaration
         start = separator.end()
-    yield text[start:]
+        independent_declaration = separator[0] == "."
+    yield text[start:], independent_declaration
 
 
-def _local_evidence_clauses(text: str) -> Iterator[str]:
-    for fragment in _local_evidence_sentences(text):
+def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool]]:
+    for fragment, independent_declaration in _local_evidence_sentences(text):
         commas = list(_local_top_level_commas(fragment))
         start = 0
         for index, comma in enumerate(commas):
@@ -806,15 +800,16 @@ def _local_evidence_clauses(text: str) -> Iterator[str]:
                 identifier is not None and _LOCAL_REFERENCE_LABEL.search(text[:identifier.start()])
             )
             if subjects is None or subjects or reference:
-                yield fragment[start:comma]
+                yield fragment[start:comma], independent_declaration
                 start = comma + 1
-        yield fragment[start:]
+                independent_declaration = False
+        yield fragment[start:], independent_declaration
 
 
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
-        for fragment in _local_evidence_clauses(source.excerpt):
+        for fragment, independent_declaration in _local_evidence_clauses(source.excerpt):
             clause = fragment.strip()
             if not clause:
                 continue
@@ -834,8 +829,11 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
                 clause = clause[:next(_local_top_level_commas(clause), len(clause))].rstrip()
             elif caption and not subjects and source.evidence_id is None:
                 local_subjects = _local_codes(clause)
-            if detected is None or unbound_reference or local_subjects:
-                # 冲突、无主指代和只能证明本句归属的标题都中断跨句继承。
+            if (
+                detected is None or unbound_reference or local_subjects
+                or (independent_declaration and not subjects)
+            ):
+                # 独立声明先结束旧主体，新的归属仍需正文证明。
                 boundary = set()
             output.append(_LocalPassage(source, clause, subjects, boundary, local_subjects, inline_field, caption))
     return output
@@ -879,10 +877,9 @@ def _local_evidence(
         # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
         # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
         inherited: set[str] | None = set()
-        if formal:
-            title_can_locate = not known and match.item.document_id not in uncertain_documents
-            owner = known if len(known) == 1 else (_local_codes(title) if title_can_locate else set())
-            # 正文身份冲突或相异的行内编号会阻断题名定位。
+        if formal and match.item.document_id not in uncertain_documents:
+            owner = known if len(known) == 1 else (_local_codes(title) if not known else set())
+            # 当前正文身份冲突时，正式证据需要直接的归属证明。
             inherited = owner if local_subjects[match.item.document_id] <= owner else set()
 
         excerpts = []

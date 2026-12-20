@@ -1006,6 +1006,8 @@ def test_demo_keeps_a_complete_type_declaration_before_ascii_sentence_end(
     ("编号：ZA-101 为工单.", "ZA-101"),
     ("编号：ZA-101 为工单（", None),
     ("编号：ZA-101 为工单.\n或型号。", None),
+    ("工单 ZA-101. ZA-102 为工单或型号。", None),
+    ("工单 ZA-101 标准工时：11 小时. ZA-102 为工单或型号。", None),
     ("复核附件。", "ZA-102"),
 ])
 def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, owner: str | None) -> None:
@@ -1132,6 +1134,41 @@ def test_demo_only_splits_on_a_verified_record_type_and_keeps_labeled_codes(
         ), require_delta=expected is not None)
         assert synced["answer"] == streamed["answer"]
         for result in (synced, streamed):
+            if expected is None:
+                assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+                assert result["citations"] == []
+            else:
+                assert expected in result["answer"] and documents(result) == {document}
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize(("evidence", "queries"), [
+    (
+        "工单 QA-101 复检间隔：11 天. QA-102 为工单或型号。复检间隔：12 天。",
+        (("QA-101 的复检间隔是多少？", "11 天"), ("QA-102 的复检间隔是多少？", None)),
+    ),
+    (
+        "工单 QA-101. QA-102 为型号。",
+        (("QA-101", "QA-101"), ("QA-102", None)),
+    ),
+    (
+        "工单 QA-101 归档说明：仅供参考. QA-102 为工单或型号。复检间隔：12 天。",
+        (("QA-101 的归档说明是什么？", "仅供参考"), ("QA-101 的复检间隔是多少？", None)),
+    ),
+])
+def test_demo_retains_verified_facts_before_an_unproven_declaration(
+    offline_library: LibraryUsers, evidence: str, queries: tuple[tuple[str, str | None], ...],
+) -> None:
+    users = offline_library
+    document = upload(users, "明确工单与不明声明.md", evidence)
+    for question, expected in queries:
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=expected is not None)
+        assert synced["answer"] == streamed["answer"]
+        for result in (synced, streamed):
+            assert "12 天" not in result["answer"]
             if expected is None:
                 assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
                 assert result["citations"] == []
