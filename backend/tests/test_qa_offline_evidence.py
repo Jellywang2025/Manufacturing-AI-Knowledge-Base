@@ -312,3 +312,21 @@ def test_demo_distinguishes_labeled_subject_from_reference_and_field_values(offl
         answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
         assert documents(answer) == {direct}
         assert expected in answer["answer"] and other not in answer["answer"]
+
+    new_owner = upload(
+        users, "跨工单复核说明.md",
+        "工单 RP-514。工单 RP-516 为包装箱型号复核工单。本工单复检间隔：13 天。",
+    )
+    bracketed_value = upload(
+        users, "装箱型号说明.md",
+        "工单 ML-791 装箱规格：纸盒，ML-793（包装箱型号）。本工单复检间隔：19 天。",
+    )
+    for no_evidence, verified, record, value in (
+        ("RP-514", "RP-516", new_owner, "13 天"),
+        ("ML-793", "ML-791", bracketed_value, "19 天"),
+    ):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, f"{no_evidence} 的复检间隔是多少？")
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{verified} 的复检间隔是多少？")
+        assert documents(answer) == {record} and value in answer["answer"]

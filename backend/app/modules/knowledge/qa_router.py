@@ -352,6 +352,16 @@ def _local_requested_fields(
     return fields
 
 
+def _local_declared_type(tail: str) -> str:
+    definition = re.match(r"^(?:是|为|作为)\s*", tail)
+    if definition:
+        return tail[definition.end():].strip()
+    closing = _LOCAL_CLOSING_BRACKET.get(tail[:1])
+    if closing and tail.endswith(closing):
+        return tail[1:-1].strip()
+    return ""
+
+
 def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
     text = normalize("NFKC", clause).casefold()
     first = qa_index.WORD.search(text)
@@ -371,9 +381,13 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
                 continue
         if _LOCAL_SCOPE_REFERENCE.match(tail):
             continue
-        definition = re.match(r"^(?:是|为|作为)\s*", tail)
-        if definition and _LOCAL_NON_IDENTIFIER_LABEL.search(tail[definition.end():]):
-            continue
+        declared_type = _local_declared_type(tail)
+        value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
+        if value_roles and not _LOCAL_OBJECT_LABEL.search(declared_type):
+            # 只有直接标注为字段值时才保留前件；含义不明时中断归属。
+            if value_roles[-1].end() == len(declared_type):
+                continue
+            return None
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
         if relation and tail[relation.end():].lstrip().startswith((":", "=")):
             return None
