@@ -321,7 +321,7 @@ def execute_recognition(app: FastAPI, queue: Queue, claim: Claim) -> None:
         )
         enqueue_task(db, workspace, "index_recognition", {
             "document_id": document_id, "recognition_id": claim.id,
-        })
+        }, after=task)
         finish(task, "SUCCEEDED")
 
 

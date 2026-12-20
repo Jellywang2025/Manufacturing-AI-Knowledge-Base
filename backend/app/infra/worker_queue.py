@@ -6,7 +6,21 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, BigInteger, Index, String, delete, false, or_, select, text, update
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Index,
+    String,
+    case,
+    cast,
+    delete,
+    false,
+    func,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
@@ -64,6 +78,19 @@ class Task(Base):
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
+_FOLLOW_UP = "_queue_after"
+_FIRST_CLAIM = (Task.state == "QUEUED") & (Task.attempt == 0)
+_AFTER_PARENT = Task.payload[_FOLLOW_UP]
+_TASK_ORDER = (
+    func.coalesce(
+        case((_FIRST_CLAIM, cast(_AFTER_PARENT["available_at"].as_string(), BigInteger))),
+        Task.available_at,
+    ),
+    func.coalesce(case((_FIRST_CLAIM, _AFTER_PARENT["id"].as_integer())), Task.id),
+    Task.id,
+)
+
+
 class Timer(Base):
     __tablename__ = "worker_timer"
 
@@ -100,7 +127,15 @@ def enqueue(
     *,
     now: datetime | None = None,
     deadline: int | None = None,
+    after: Task | None = None,
 ) -> int:
+    if _FOLLOW_UP in payload:
+        raise ValueError("队列顺位由后继入队参数指定")
+    if after is not None:
+        # 仅供调用方在持有父任务租约时，于成功的同一事务中派生一个后继。
+        if after.workspace_id != workspace_id or after.state != "RUNNING":
+            raise ValueError("后继任务必须和当前运行的父任务在同一工作空间")
+        payload = {**payload, _FOLLOW_UP: {"available_at": after.available_at, "id": after.id}}
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     # 常见路径不更新工作空间槽位，避免业务提交与调度领取争用同一行。
     db.execute(
@@ -193,7 +228,8 @@ class Queue:
                 return lane.workspace_id
             task_id = db.scalar(
                 pending.where(Lane.workspace_id == lane.workspace_id)
-                .order_by(Task.available_at, Task.id)
+                # 首领沿用父任务顺位，原可领取时间、失败退避及工作空间顺序保持独立。
+                .order_by(*_TASK_ORDER)
                 .limit(1)
                 .with_for_update(of=Task, skip_locked=True)
             )
