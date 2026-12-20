@@ -367,6 +367,53 @@ def test_legacy_four_field_sources_have_no_new_inline_evidence(
     assert_history(users, users.space_id, users.parent.auth, original)
 
 
+def test_inline_conflict_remains_visible_at_the_tied_candidate_limit(
+    inline_boundary_library: LibraryUsers,
+) -> None:
+    users = inline_boundary_library
+    # 同一文档的 11 页词法同分，第 7 页的冲突值原本在前十。
+    original = "\f".join(
+        f"Work order AB-506: acceptance stamp CP-{'907' if page == 7 else '906'}."
+        for page in range(1, 12)
+    )
+    document = upload_original(
+        users.client, users.admin, users.space_id, "AB-506-1.md", original.encode(), scope_type="COMPANY",
+    )
+    ready = recognized(users.client, users.parent.auth, document)
+    assert len(ready["pages"]) == 11
+    question = "AB-506 acceptance stamp number?"
+    separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    for result in (separately, streamed):
+        assert result["citations"] == [] and "CP-906" not in result["answer"] and "CP-907" not in result["answer"]
+        assert_history(users, users.space_id, users.parent.auth, result)
+
+
+def test_office_wrapping_does_not_close_an_open_quote_at_a_word_apostrophe(
+    inline_boundary_library: LibraryUsers,
+) -> None:
+    users = inline_boundary_library
+    line = "Review record RA-116: dispatch tag MV-231."
+    document = upload_original(
+        users.client, users.admin, users.space_id, "渲染行引语.md",
+        f"'\n{'x' * 74}a'b\n{line}\n'".encode(), scope_type="COMPANY",
+    )
+    ready = recognized(users.client, users.parent.auth, document)
+    rendered = [row["text"] for row in ready["pages"][0]["lines"]]
+    assert rendered == ["'", "x" * 74 + "a'", "b", line, "'"]
+
+    question = "RA-116 dispatch tag number?"
+    separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    for result in (separately, streamed):
+        assert result["citations"] == [] and "MV-231" not in result["answer"]
+        assert_history(users, users.space_id, users.parent.auth, result)
+
+
 def test_index_preserves_the_difference_between_original_lines_and_cut_text() -> None:
     bbox = (0.1, 0.1, 0.2, 0.2)
     line = "Fixture LR-4802: dispatch tag WM-6224."
