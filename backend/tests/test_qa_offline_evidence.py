@@ -1100,3 +1100,41 @@ def test_demo_keeps_an_abbreviated_reference_inside_its_own_field(offline_librar
             else:
                 assert expected in result["answer"] and documents(result) == {document}
             assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize(("evidence", "queries"), [
+    (
+        "工单 ZB-201. ZB-202 为型号。复检间隔：12 天。",
+        (("ZB-201 的复检间隔是多少？", None), ("ZB-202 的复检间隔是多少？", None)),
+    ),
+    (
+        "工单 ZB-201. 编号：ZB-202 为型号。复检间隔：12 天。",
+        (("ZB-201 的复检间隔是多少？", None), ("ZB-202 的复检间隔是多少？", None)),
+    ),
+    (
+        "工单 ZB-201B. 工单 ZB-202。复检间隔：12 天。",
+        (("ZB-201B", "ZB-201B"), ("ZB-202 的复检间隔是多少？", "12 天")),
+    ),
+    (
+        "工单 ZB-201. ZB-202 为工单。复检间隔：12 天。",
+        (("ZB-201 的复检间隔是多少？", None), ("ZB-202 的复检间隔是多少？", "12 天")),
+    ),
+])
+def test_demo_only_splits_on_a_verified_record_type_and_keeps_labeled_codes(
+    offline_library: LibraryUsers, evidence: str, queries: tuple[tuple[str, str | None], ...],
+) -> None:
+    users = offline_library
+    document = upload(users, "主体边界与值类型.md", evidence)
+    for question, expected in queries:
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=expected is not None)
+        assert synced["answer"] == streamed["answer"]
+        for result in (synced, streamed):
+            if expected is None:
+                assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+                assert result["citations"] == []
+            else:
+                assert expected in result["answer"] and documents(result) == {document}
+            assert_history(users, users.space_id, users.parent.auth, result)

@@ -556,7 +556,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
         if value_roles:
             if (
-                not heading and not _LOCAL_OBJECT_MENTION.search(declared_type)
+                not (heading or labeled) and not _LOCAL_OBJECT_MENTION.search(declared_type)
                 and value_roles[-1].end() == len(declared_type)
             ):
                 continue
@@ -742,17 +742,28 @@ def _local_starts_number_declaration(text: str) -> bool:
     if closing and tail.startswith(closing):
         prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
     if not prefix:
-        return _LOCAL_TYPE_DECLARATION.match(tail) is not None
+        if not _LOCAL_TYPE_DECLARATION.match(tail):
+            return False
+        boundary = next(_local_top_level_breaks(tail, _LOCAL_EVIDENCE_CANDIDATE), None)
+        declaration = tail[:boundary.start()] if boundary else tail
+        role, conflict, remainder = _local_declared_type(declaration)
+        return bool(
+            not conflict and not remainder
+            and _LOCAL_OBJECT_LABEL.search(role) and not _LOCAL_NON_IDENTIFIER_LABEL.search(role)
+        )
     role = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
     return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
 
 
 def _local_complete_number_declaration(text: str) -> bool:
-    body = text.rstrip()
-    if not body or (body[-1].isascii() and body[-1].isalpha()):
-        return False
+    body = normalize("NFKC", text).casefold().rstrip()
     subjects, inline_field = _local_subjects(body, [])
-    return bool(subjects) and inline_field is None
+    if not subjects or inline_field is not None:
+        return False
+    if body[-1].isascii() and body[-1].isalpha():
+        # 含字母的已核实编号可以收尾，字段内普通词或缩写保留原位置。
+        return any(code.end() == len(body) and code[0] in subjects for code in _local_code_tokens(body))
+    return True
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:
