@@ -400,3 +400,22 @@ def test_demo_preserves_only_proven_scope_after_annotations_and_mentions(offline
         rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{value_code} 的复检间隔是多少？")
         assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert rejection["citations"] == []
+
+
+def test_demo_does_not_infer_ownership_from_conflicting_roles_and_purpose(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    examples = (
+        ("外层角色冲突.md", "工单 ME-101。ME-102（包装箱型号（备用）复核工单）已登记。", ("ME-101", "ME-102")),
+        ("内层注记.md", "工单 MF-101。工单 MF-102（包装箱（备用）型号）已登记。", ("MF-101", "MF-102")),
+        ("一段混合用途.md", "工单 MG-101。MG-102（包装箱型号仅用于本工单）已登记。", ("MG-101", "MG-102")),
+        (
+            "提及工单和工位.md", "工单 MH-101。MH-102 为包装箱型号，仅供工单：MH-103 使用（工位：北区）。",
+            ("MH-101", "MH-102", "MH-103"),
+        ),
+    )
+    for title, text, codes in examples:
+        upload(users, title, f"{text}本工单复检间隔：27 天。")
+        for code in codes:
+            rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+            assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
+            assert rejection["citations"] == []

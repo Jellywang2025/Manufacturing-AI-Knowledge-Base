@@ -361,17 +361,18 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
     if not closing:
         return "", False
     endings = [closing]
-    type_end = len(tail)
+    words: list[str] = []
     for index, char in enumerate(tail[1:], 1):
         if char == endings[-1]:
             endings.pop()
             if not endings:
-                text = _LOCAL_VALUE_PART.split(tail[1:min(type_end, index)], maxsplit=1)[0]
+                text = _LOCAL_VALUE_PART.split("".join(words), maxsplit=1)[0]
                 conflicting = _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
                 return text.strip(), conflicting
         elif nested := _LOCAL_CLOSING_BRACKET.get(char):
             endings.append(nested)
-            type_end = min(type_end, index)
+        elif len(endings) == 1:
+            words.append(char)
     return "", True
 
 
@@ -390,11 +391,16 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
         if _LOCAL_SCOPE_REFERENCE.match(tail):
             continue
         lead = first is not None and first.start() == token.start()
-        heading = _LOCAL_OBJECT_LABEL.search(prefix)
-        exact_heading = _LOCAL_OBJECT_LABEL.fullmatch(prefix)
+        role_prefix = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
+        heading = _LOCAL_OBJECT_LABEL.search(role_prefix)
+        exact_heading = _LOCAL_OBJECT_LABEL.fullmatch(role_prefix)
         if heading and not exact_heading:
-            inline_field = re.search(r"[:=]", tail) or any(phrase in _local_compact(tail) for phrase in phrases)
-            if not (prefix.endswith((":", "=")) and inline_field):
+            # 允许带行内事实的记录标题，其他长短语仍可能只是提及对象。
+            if not re.fullmatch(r"[\u3400-\u9fff\s]+记录\s*[:=]", role_prefix):
+                return None
+            field_end = next((index for index, char in enumerate(tail) if char in _LOCAL_CLOSING_BRACKET), len(tail))
+            field_text = tail[:field_end]
+            if not (re.search(r"[:=]", field_text) or any(phrase in _local_compact(field_text) for phrase in phrases)):
                 return None
         if not (lead or _LOCAL_ID_LABEL.search(prefix) or heading):
             before, after = _local_compact(prefix), _local_compact(tail)
@@ -404,11 +410,14 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
         if conflicting:
             return None
         value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
-        if value_roles and not _LOCAL_OBJECT_LABEL.search(declared_type):
-            # 只有无冲突的直接字段值才保留前件，不能拿不明身份承接其他事实。
-            if value_roles[-1].end() == len(declared_type) and not heading:
+        if value_roles:
+            if _LOCAL_OBJECT_LABEL.search(declared_type):
+                if not exact_heading:
+                    return None
+            elif value_roles[-1].end() == len(declared_type) and not heading:
                 continue
-            return None
+            else:
+                return None
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
         if relation and tail[relation.end():].lstrip().startswith((":", "=")):
             return None
