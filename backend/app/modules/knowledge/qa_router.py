@@ -1331,7 +1331,6 @@ class AskRequest:
                 else None
             )
             pending = Prepared(config, question, parent_id, parent, basis=parent_basis, topic=topic)
-            allowed = material.readable_formal_document_ids(context, self.space_id)
             parent_documents = None
             if topic is not None:
                 parent_documents = set(
@@ -1341,14 +1340,11 @@ class AskRequest:
                 )
                 if not parent_documents:
                     return pending
-                allowed = allowed.where(Document.id.in_(parent_documents))
             if not (self.gateway.embedding_available(config) or self.gateway.mock_mode):
                 raise ModelUnavailable
             revision = self.gateway.embedding_revision(config)
             qa_index.cap_statement(db, self.local_deadline())
-            batch = qa_index.schedule_missing(
-                db, context.selected_workspace(), revision, allowed=allowed
-            )
+            batch = qa_index.schedule_readable(db, context, self.space_id, revision, parent_documents)
             if not batch.has_eligible:
                 return pending
         self.eligibility_elapsed = perf_counter() - self.preflight_started
@@ -1364,12 +1360,7 @@ class AskRequest:
             with self.factory.begin() as db:
                 current = self.verify_snapshot(db, pending, waited_sources, self.local_deadline())
                 qa_index.cap_statement(db, self.local_deadline())
-                allowed = material.readable_formal_document_ids(current, self.space_id)
-                if parent_documents is not None:
-                    allowed = allowed.where(Document.id.in_(parent_documents))
-                batch = qa_index.schedule_missing(
-                    db, current.selected_workspace(), revision, allowed=allowed
-                )
+                batch = qa_index.schedule_readable(db, current, self.space_id, revision, parent_documents)
 
         query = None
         self.phase = "query_vector"

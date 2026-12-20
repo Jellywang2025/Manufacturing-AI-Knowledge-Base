@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import SecretStr
-from sqlalchemy import delete, or_, select, text, update
+from sqlalchemy import bindparam, delete, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -56,6 +56,15 @@ MODEL_CONFIG_KEYS: dict[ModelKind, str] = {
     "vision": "llm.vision",
     "embedding": "llm.embedding",
 }
+_WORKSPACE_MODEL_SLOTS = select(SystemConfig.key, SystemConfig.encrypted_value).where(
+    SystemConfig.workspace_id == bindparam("model_workspace"),
+)
+_EFFECTIVE_MODEL_SLOTS = _WORKSPACE_MODEL_SLOTS.where(
+    SystemConfig.key.in_((MODEL_CONFIG_KEYS["chat"], MODEL_CONFIG_KEYS["embedding"])),
+)
+_STORED_MODEL_SLOT = _WORKSPACE_MODEL_SLOTS.with_only_columns(SystemConfig.encrypted_value).where(
+    SystemConfig.key == bindparam("model_slot")
+)
 SYSTEM_PERMISSIONS = {
     "system:dept:read": "查看部门及下级",
     "system:dept:create": "创建部门",
@@ -573,12 +582,7 @@ def effective_model(
     if kind == "chat":
         return stored_model(db, workspace_id, cipher, kind) or (gateway.default, "environment")
     chat_key, embedding_key = MODEL_CONFIG_KEYS["chat"], MODEL_CONFIG_KEYS["embedding"]
-    slots = dict(db.execute(
-        select(SystemConfig.key, SystemConfig.encrypted_value).where(
-            SystemConfig.workspace_id == workspace_id,
-            SystemConfig.key.in_((chat_key, embedding_key)),
-        )
-    ).tuples().all())
+    slots = dict(db.execute(_EFFECTIVE_MODEL_SLOTS, {"model_workspace": workspace_id}).tuples().all())
     chat, chat_source = _decode_model(slots.get(chat_key), cipher) or (
         gateway.default,
         "environment",
@@ -597,10 +601,9 @@ def effective_model(
 def stored_model(
     db: Session, workspace_id: int, cipher: CredentialCipher, kind: ModelKind
 ) -> tuple[ModelConfig, str] | None:
-    encrypted = db.scalar(select(SystemConfig.encrypted_value).where(
-        SystemConfig.workspace_id == workspace_id,
-        SystemConfig.key == MODEL_CONFIG_KEYS[kind],
-    ))
+    encrypted = db.scalar(
+        _STORED_MODEL_SLOT, {"model_workspace": workspace_id, "model_slot": MODEL_CONFIG_KEYS[kind]},
+    )
     return _decode_model(encrypted, cipher)
 
 

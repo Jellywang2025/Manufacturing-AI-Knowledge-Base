@@ -21,6 +21,7 @@ from app.core.policy import (
     current_operation_condition,
     has_operation,
     operation_condition,
+    web_session_not_revoked,
 )
 from app.modules.knowledge.models import (
     Access,
@@ -166,19 +167,31 @@ def document_access(
 
 
 def current_department(context: PermissionContext) -> ColumnElement[int | None]:
+    return _department_for(context.workspace_id, context.user_id)
+
+
+def _department_for(
+    workspace_id: int | None | SQLCoreOperations[int | None],
+    user_id: int | None | SQLCoreOperations[int],
+) -> ColumnElement[int | None]:
     return (
         select(User.dept_id)
-        .where(User.id == context.user_id, User.workspace_id == context.workspace_id)
+        .where(User.id == user_id, User.workspace_id == workspace_id)
         .scalar_subquery()
     )
 
 
-def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
+def _readable_documents(
+    workspace_id: int | SQLCoreOperations[int | None],
+    user_id: int | SQLCoreOperations[int],
+    is_fde_admin: bool,
+    operation: ColumnElement[bool],
+) -> Select[tuple[Document]]:
     company_member = (
         select(User.id)
         .where(
-            User.id == context.user_id,
-            User.workspace_id == context.workspace_id,
+            User.id == user_id,
+            User.workspace_id == workspace_id,
             ~User.must_change_password,
         )
         .exists()
@@ -187,14 +200,23 @@ def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
         select(Document)
         .join(Space, Space.id == Document.space_id)
         .where(
-            space_condition(context),
+            _space_membership_condition(workspace_id, user_id, is_fde_admin),
             Document.deleted_at.is_(None),
-            true() if context.is_fde_admin else company_member,
-            current_operation_condition(context, READ),
+            true() if is_fde_admin else company_member,
+            operation,
             document_access(
-                context.user_id, current_department(context), company_member=not context.is_fde_admin,
+                user_id, _department_for(workspace_id, user_id), company_member=not is_fde_admin,
             ) == Access.READ,
         )
+    )
+
+
+def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
+    if context.workspace_id is None or context.user_id is None:
+        return select(Document).join(Space, Space.id == Document.space_id).where(false())
+    return _readable_documents(
+        context.workspace_id, context.user_id, context.is_fde_admin,
+        current_operation_condition(context, READ),
     )
 
 
@@ -226,3 +248,49 @@ def formal_document_condition() -> ColumnElement[bool]:
         Document.version.is_not(None), Document.status == Status.ACTIVE,
         Document.deleted_at.is_(None), Document.superseded_by_id.is_(None),
     )
+
+
+@cache
+def _formal_reader_query(
+    is_fde_admin: bool, versioned: bool, checks_session: bool,
+) -> Select[tuple[int]]:
+    workspace = bindparam("qa_workspace")
+    user = bindparam("qa_actor")
+    return (
+        _readable_documents(
+            workspace, user, is_fde_admin,
+            operation_condition(
+                workspace, user, is_fde_admin=is_fde_admin,
+                version=bindparam("qa_auth_version") if versioned else None,
+                role_ids=bindparam("qa_roles", expanding=True),
+                permission=READ,
+            ),
+        )
+        .with_only_columns(Document.id)
+        .where(
+            Space.id == bindparam("qa_space"),
+            formal_document_condition(),
+            web_session_not_revoked(bindparam("qa_session")) if checks_session else true(),
+        )
+    )
+
+
+_NO_FORMAL_READERS = select(Document.id).where(false())
+
+
+def formal_reader_query(
+    context: PermissionContext, space_id: int,
+) -> tuple[Select[tuple[int]], dict[str, object]]:
+    """复用授权语句结构。调用方每次绑定当前参数，由数据库实时核验。"""
+    if context.workspace_id is None or context.user_id is None or not has_operation(context, READ):
+        return _NO_FORMAL_READERS, {}
+    versioned = context.credential_type != "mcp" and context.web_auth_version is not None
+    checks_session = context.credential_type == "web" and context.web_session_id is not None
+    return _formal_reader_query(context.is_fde_admin, versioned, checks_session), {
+        "qa_workspace": context.workspace_id,
+        "qa_actor": context.user_id,
+        "qa_space": space_id,
+        "qa_auth_version": context.web_auth_version,
+        "qa_roles": context.role_ids,
+        "qa_session": context.web_session_id,
+    }
