@@ -92,10 +92,8 @@ def counted_page(
     limit: int, offset: int, reuse_rows: bool = True,
 ) -> tuple[list[Mapping[Any, Any]], int]:
     # 总数和页面共用已授权的关系及同一次 SQL 快照，空页也保留总数。
-    rows = select(relation).cte()
-    if not reuse_rows:
-        # PostgreSQL 可分别优化计数及有序取页。
-        rows = rows.prefix_with("NOT MATERIALIZED", dialect="postgresql")
+    # 普通历史直接使用同一个子查询声明，数据库可分别规划计数与有序取页。
+    rows = select(relation).cte() if reuse_rows else relation
     count = select(func.count().label("_page_total")).select_from(rows).cte()
 
     def ordering(source: FromClause):

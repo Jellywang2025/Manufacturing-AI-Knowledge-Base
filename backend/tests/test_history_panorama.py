@@ -328,6 +328,7 @@ def test_large_history_combines_categories_and_preserves_filtered_total(
             for path, category, total in (
                 (history, "quality", count),
                 (history, "batches", count),
+                (history, "mappings", count),
                 (f"{API}/ontology/mappings/versions", None, count),
                 (history, None, 99_999),
             ):
