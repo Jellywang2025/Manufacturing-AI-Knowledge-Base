@@ -376,9 +376,13 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
                 # 补充括注里的“本件”不声明另一对象，其他竞争角色仍须检查。
                 value_role = _LOCAL_NON_IDENTIFIER_LABEL.search(text + "," + detail)
                 object_role = _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NEW_OBJECT_MENTION.search(detail)
-                competing_type = "或" in text or any(note.lstrip().startswith("或") for note in notes)
+                remainder = tail[index + 1:].lstrip(" ,，")
+                competing_type = (
+                    "或" in text or any(note.lstrip().startswith("或") for note in notes)
+                    or remainder.startswith("或")
+                )
                 conflicting = competing_type or bool(notes and value_role and object_role) or (
-                    _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
+                    _LOCAL_TYPE_DECLARATION.match(remainder) is not None
                 )
                 return text.strip(), conflicting
         elif nested := _LOCAL_CLOSING_BRACKET.get(char):
@@ -395,6 +399,10 @@ def _local_first_field(tail: str) -> str:
 
 def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
     text = normalize("NFKC", clause).casefold()
+    if text.startswith("或") and (
+        _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text)
+    ):
+        return None, None
     first = qa_index.WORD.search(text)
     subjects = set()
     inline_field = None
@@ -405,12 +413,15 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         if closing and tail.startswith(closing):
             prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
         if _LOCAL_REFERENCE_LABEL.search(prefix):
-            # 引用关系自身出现字段时，既不当成本件事实，也不沿用旧范围。
-            reference_field = _local_first_field(tail)
-            if _LOCAL_INLINE_FIELD.match(reference_field) or any(
-                _local_compact(reference_field).startswith(phrase) for phrase in phrases
-            ):
-                return None, None
+            # 引用行的字段不能继承主件范围，编号后的逗号也不会结束引用。
+            start = 0
+            for end in (*_local_top_level_commas(tail), len(tail)):
+                reference_field = _local_first_field(tail[start:end].strip())
+                if _LOCAL_INLINE_FIELD.match(reference_field) or any(
+                    _local_compact(reference_field).startswith(phrase) for phrase in phrases
+                ):
+                    return None, None
+                start = end + 1
             continue
         if _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
@@ -564,8 +575,12 @@ def _local_evidence_clauses(text: str) -> Iterator[str]:
         start = 0
         for index, comma in enumerate(commas):
             end = commas[index + 1] if index + 1 < len(commas) else len(fragment)
-            subjects, _ = _local_subjects(fragment[comma + 1:end].strip(), [])
-            if subjects is None or subjects:
+            part = fragment[comma + 1:end].strip()
+            subjects, _ = _local_subjects(part, [])
+            text = normalize("NFKC", part).casefold()
+            identifier = next(_local_code_tokens(text), None)
+            reference = identifier is not None and _LOCAL_REFERENCE_LABEL.search(text[:identifier.start()])
+            if subjects is None or subjects or reference:
                 yield fragment[start:comma]
                 start = comma + 1
         yield fragment[start:]

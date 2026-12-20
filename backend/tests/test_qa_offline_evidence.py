@@ -543,14 +543,31 @@ def test_demo_does_not_assign_alternatives_or_reference_facts_to_another_object(
         ("声明选择之一.md", "工单 TC-101。工单 TC-102 为复核工单，或包装箱型号。本工单复检间隔：27 天。"),
         ("声明倒换顺序.md", "工单 TD-101。工单 TD-102 为包装箱型号，或复核工单。本工单复检间隔：27 天。"),
         ("关联对象另有事实.md", "工单 TE-101。工单 TE-102。关联工单 TE-101 复检间隔：27 天。"),
+        ("括注后备选一种.md", "工单 TG-101。工单 TG-102（复核工单），或包装箱型号。本工单复检间隔：27 天。"),
+        ("括注后直接续备选.md", "工单 TH-101。工单 TH-102（复核工单）或包装箱型号。本工单复检间隔：27 天。"),
+        ("关联编号后另起字段.md", "工单 TI-101。关联工单 TI-102，复检间隔：27 天。"),
+        ("分号后续备选.md", "工单 TK-101。工单 TK-102（复核工单）；或包装箱型号。本工单复检间隔：27 天。"),
     )
-    first_codes = ("TA", "TB", "TC", "TD", "TE")
+    first_codes = ("TA", "TB", "TC", "TD", "TE", "TG", "TH", "TI", "TK")
     for (name, text), code in zip(examples, first_codes, strict=True):
         upload(users, name, text)
         for suffix in ("101", "102"):
             answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code}-{suffix} 的复检间隔是多少？")
             assert answer["citations"] == []
             assert "27" not in answer["answer"]
+
+
+def test_demo_keeps_preceding_fact_before_a_reference_with_its_own_field(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    record = upload(
+        users, "主件与关联件的间隔.md",
+        "工单 TJ-102 复检间隔：12 天，关联工单 TJ-101，复检间隔：27 天。",
+    )
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "TJ-102 的复检间隔是多少？")
+    assert documents(answer) == {record}
+    assert "12 天" in answer["answer"] and "27" not in answer["answer"]
+    related = sync_answer(users.client, users.space_id, users.parent.auth, "TJ-101 的复检间隔是多少？")
+    assert related["citations"] == [] and "27" not in related["answer"]
 
 
 def test_inline_subject_can_disprove_formal_title_fallback() -> None:
