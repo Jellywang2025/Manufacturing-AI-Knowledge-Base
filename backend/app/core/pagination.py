@@ -58,20 +58,19 @@ class Page:
         self, db: Session, statement: Select[Row], response: Response, *order: ColumnElement[Any],
         default_limit: int | None = None,
     ) -> list[Row]:
-        ranked = statement.order_by(None).add_columns(
-            func.row_number().over(order_by=order).label("_history_position"),
-        ).cte()
-        total = select(func.count().label("_history_total")).select_from(ranked).cte()
+        filtered = statement.order_by(None)
+        # 同一 SQL 快照内分别规划计数与有序取页，计数无需排序或物化页面字段。
+        total = select(func.count().label("_history_total")).select_from(filtered.subquery()).cte()
         page = (
-            select(ranked).order_by(ranked.c._history_position)
-            .offset(self.offset).limit(self.limit or default_limit).subquery()
+            filtered.add_columns(func.row_number().over(order_by=order).label("_history_position"))
+            .order_by(*order).offset(self.offset).limit(self.limit or default_limit).subquery()
         )
         query = (
             select(page, total.c._history_total).select_from(total.outerjoin(page, true()))
             .order_by(page.c._history_position)
         )
         result = db.execute(
-            statement.add_columns(ranked.c._history_position, total.c._history_total)
+            statement.add_columns(page.c._history_position, total.c._history_total)
             .from_statement(query),
         ).all()
         response.headers["X-Total-Count"] = str(result[0][-1])
@@ -89,10 +88,13 @@ ListPage = Annotated[Page, Depends(Page)]
 
 def counted_page(
     db: Session, relation: FromClause, order: tuple[tuple[str, bool], ...], *,
-    limit: int, offset: int,
+    limit: int, offset: int, reuse_rows: bool = True,
 ) -> tuple[list[Mapping[Any, Any]], int]:
     # 总数和页面共用已授权的关系及同一次 SQL 快照，空页也保留总数。
     rows = select(relation).cte()
+    if not reuse_rows:
+        # PostgreSQL 可分别优化计数及有序取页。
+        rows = rows.prefix_with("NOT MATERIALIZED", dialect="postgresql")
     count = select(func.count().label("_page_total")).select_from(rows).cte()
 
     def ordering(source: FromClause):

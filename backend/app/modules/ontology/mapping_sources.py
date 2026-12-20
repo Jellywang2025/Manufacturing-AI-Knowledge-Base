@@ -1,10 +1,10 @@
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePath
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session
 
 from app.infra.minio_client import StorageProvider
@@ -127,16 +127,14 @@ class Warehouse:
 @contextmanager
 def open_warehouse(
     db: Session, _storage: StorageProvider, workspace_id: int, *,
-    source_tables: Collection[str] | None = None,
+    source_filter: ColumnElement[bool] | None = None,
 ) -> Iterator[Warehouse]:
     batches: dict[str, dict[int, IngestionBatch]] = defaultdict(dict)
     query = select(IngestionBatch).where(
         IngestionBatch.workspace_id == workspace_id, IngestionBatch.status == "completed",
     )
-    if source_tables is not None:
-        query = query.where(func.lower(IngestionBatch.target_table).in_(
-            sorted({name.casefold() for name in source_tables}),
-        ))
+    if source_filter is not None:
+        query = query.where(source_filter)
     for batch in db.scalars(query.order_by(IngestionBatch.id.desc())):
         batches[batch.target_table][batch.id] = batch
 

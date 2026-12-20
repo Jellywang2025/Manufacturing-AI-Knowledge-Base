@@ -43,6 +43,7 @@ from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Draft
 from app.modules.ontology.mapping_service import READ as MAPPING_READ
+from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.ontology.ruling_service import READ as RULING_READ
 from app.modules.ontology.ruling_service import ruling_history_fields
@@ -233,15 +234,6 @@ def history(
             DataGapSupplement.status, parent=DataGap.id, permission="ingestion:gap:read",
             extra_text=(DataGap.title,),
         )
-    if include("supplements", OVERVIEW_READ) and kind in (None, "settlement_revision"):
-        revisions = visible_settlement_revisions(db, request, context)
-        if revisions is not None:
-            add(
-                "supplements", "settlement_revision", revisions,
-                SettlementRevision.id, SettlementRevision.created_at, literal("结算依据补录"),
-                literal("recorded"), actor=SettlementRevision.user_id, permission=OVERVIEW_READ,
-                extra_text=(SettlementRevision.explanation, SettlementRevision.username),
-            )
     if include("supplements", KNOWLEDGE_READ):
         visible = readable_documents(context).with_only_columns(Document.id)
         add(
@@ -286,24 +278,37 @@ def history(
             extra_text=(AuditLog.actor_name, cast(AuditLog.resource_id, String)),
         )
 
+    contracts_enabled = include("business", MAPPING_READ, all_company=True) and kind in (None, "contract")
+    settlements_enabled = include("supplements", OVERVIEW_READ) and kind in (None, "settlement_revision")
     mapping = None
     draft = None
-    if include("business", MAPPING_READ, all_company=True) and kind in (None, "contract"):
+    if contracts_enabled:
         require_contract_access(db, context)
+    if contracts_enabled or settlements_enabled:
         lock_mapping(db, workspace_id)
         mapping = active_mapping(db, workspace_id)
         if mapping is not None:
             draft = Draft.model_validate(mapping.public_draft)
             with contract_warehouse(request, db, workspace_id, draft) as warehouse:
-                projected = contract_rows(warehouse, draft, number_search=filters.q)
-            if projected is not None:
-                add(
-                    "business", "contract",
-                    select(projected).join(IngestionBatch, IngestionBatch.id == projected.c.batch),
-                    projected.c.position, IngestionBatch.created_at, projected.c.number,
-                    literal("registered"), parent=projected.c.batch, permission=MAPPING_READ,
-                    page_binding=projected.c.binding, search_already_applied=True, all_company=True,
-                )
+                if settlements_enabled:
+                    revisions = settlement_revisions_query(warehouse, draft, context)
+                    if revisions is not None:
+                        add(
+                            "supplements", "settlement_revision", revisions,
+                            SettlementRevision.id, SettlementRevision.created_at, literal("结算依据补录"),
+                            literal("recorded"), actor=SettlementRevision.user_id, permission=OVERVIEW_READ,
+                            extra_text=(SettlementRevision.explanation, SettlementRevision.username),
+                        )
+                if contracts_enabled:
+                    projected = contract_rows(warehouse, draft, number_search=filters.q)
+                    if projected is not None:
+                        add(
+                            "business", "contract",
+                            select(projected).join(IngestionBatch, IngestionBatch.id == projected.c.batch),
+                            projected.c.position, IngestionBatch.created_at, projected.c.number,
+                            literal("registered"), parent=projected.c.batch, permission=MAPPING_READ,
+                            page_binding=projected.c.binding, search_already_applied=True, all_company=True,
+                        )
 
     if not branches:
         return HistoryPage(items=[], total=0, limit=limit, offset=offset)
@@ -313,10 +318,10 @@ def history(
     rows, total = counted_page(
         db, data, (("created_at", True), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset,
+        limit=limit, offset=offset, reuse_rows=kind == "contract",
     )
     records = {}
-    if mapping is not None and draft is not None:
+    if contracts_enabled and mapping is not None and draft is not None:
         numbers = {row["title"] for row in rows if row["kind"] == "contract"}
         if numbers:
             with contract_warehouse(request, db, workspace_id, draft) as warehouse:
@@ -357,11 +362,15 @@ def visible_settlement_revisions(db: Database, request: Request, context: Permis
         return None
     draft = Draft.model_validate(current.public_draft)
     with contract_warehouse(request, db, workspace_id, draft) as warehouse:
-        rows = contract_rows(warehouse, draft, settlement_scope=context, settlement_day=business_date())
+        return settlement_revisions_query(warehouse, draft, context)
+
+
+def settlement_revisions_query(warehouse: Warehouse, draft: Draft, context: PermissionContext):
+    rows = contract_rows(warehouse, draft, settlement_scope=context, settlement_day=business_date())
     if rows is None:
         return None
     return select(SettlementRevision).where(
-        SettlementRevision.workspace_id == workspace_id,
+        SettlementRevision.workspace_id == context.selected_workspace(),
         SettlementRevision.record_key.in_(select(rows.c.settlement_key)),
         current_web_credential_condition(context), current_operation_condition(context, OVERVIEW_READ),
     )

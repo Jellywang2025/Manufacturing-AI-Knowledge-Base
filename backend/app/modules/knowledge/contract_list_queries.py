@@ -29,6 +29,7 @@ from sqlalchemy.sql.selectable import Subquery
 
 from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import business_event_date, date_value
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
@@ -48,8 +49,16 @@ def contract_warehouse(request: Request, db: Session, workspace_id: int, draft: 
     # 历史中的合同与结算只依赖生效映射涵盖的合同表及客户主表。
     bindings = [binding for binding, _ in contract_projections(draft)]
     bindings.extend(main_bindings(draft, "customers", {"customer_no", "customer_name"}))
-    tables = {binding.source.table_name for binding in bindings}
-    return ruling_warehouse(request, db, workspace_id, source_tables=tables)
+    keys = sorted({binding.source.table_name.casefold() for binding in bindings})
+    target = IngestionBatch.target_table
+    if db.get_bind().dialect.name == "postgresql":
+        key = postgres_casefold(target)
+    else:
+        connection = db.connection().connection.driver_connection
+        assert isinstance(connection, Connection)
+        register_casefold(connection)
+        key = func.contract_fold(target)
+    return ruling_warehouse(request, db, workspace_id, source_filter=key.in_(keys))
 
 
 def mapped_source(
@@ -70,6 +79,14 @@ def mapped_source(
         batch_ids = [batch.id]
     return warehouse.raw.quality_projection(
         source.table_name, fields, batch_ids, include_fingerprint=include_fingerprint,
+    )
+
+
+def register_casefold(connection: Connection) -> None:
+    connection.create_function(
+        "contract_fold", 1,
+        lambda value: value.casefold() if value is not None else None,
+        deterministic=True,
     )
 
 
@@ -94,11 +111,7 @@ def prepare_sqlite(raw: RawWorkspace) -> None:
         deterministic=True,
     )
     connection.create_function("contract_settlement_key", 5, settlement_key, deterministic=True)
-    connection.create_function(
-        "contract_fold", 1,
-        lambda value: value.casefold() if value is not None else None,
-        deterministic=True,
-    )
+    register_casefold(connection)
 
 
 def customer_projection(warehouse: Warehouse, draft: Draft, *, postgres: bool):

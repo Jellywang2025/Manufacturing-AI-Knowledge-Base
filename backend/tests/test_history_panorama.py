@@ -10,6 +10,7 @@ from sqlalchemy import delete, event, text, update
 from test_system_contract import (
     API,
     EMPLOYEE_PASSWORD,
+    JsonObject,
     OpenClient,
     admin_token,
     assert_status,
@@ -128,6 +129,8 @@ def test_settlement_history_uses_shanghai_business_day(
     with (qa_database() if postgres else nullcontext()) as url:
         if url:
             monkeypatch.setenv("DATABASE_URL", url)
+            # 这里只验证结算日期和历史读取，不消费沙箱生成的识别队列。
+            monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
         with open_client() as client:
             token = admin_token(client, isolated_env)
             created = client.post(f"{API}/workspaces/sandbox/otc", headers=headers(token), json={"code": "date-boundary"})
@@ -220,14 +223,30 @@ def test_contract_history_detail_identifies_one_row_among_repeated_numbers(
 
 
 
+def use_contract_table(mapping: JsonObject, table: str) -> None:
+    for binding in mapping["bindings"]:
+        if binding["object"] == "contracts":
+            binding["source"]["table_name"] = f"raw_{table}"
+    for join in mapping["joins"]:
+        if join["to_table"] == "raw_contracts":
+            join["to_table"] = f"raw_{table}"
+
+
+@pytest.mark.parametrize("contract_sheet", ["contracts", pytest.param("straße", id="unicode")])
 def test_combined_history_uses_only_mapped_tables_for_contracts(
-    prepared_admin_client: PreparedAdminClient,
+    prepared_admin_client: PreparedAdminClient, contract_sheet: str,
 ) -> None:
     with prepared_admin_client() as (client, token):
         workspace = create_workspace(client, token, "history-mapped-warehouse", "历史映射范围")
         ws = workspace["id"]
         auth = headers(token, ws)
-        activate(client, auth, landed_mapping(client, auth, merged=False))
+        mapping = landed_mapping(client, auth, merged=False)
+        if contract_sheet != "contracts":
+            land_sheet(client, auth, contract_sheet, [
+                "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+            ], [("HT-01", "C-01", "direct", "2026-05-01", 600)])
+            use_contract_table(mapping, contract_sheet)
+        activate(client, auth, mapping)
         app = client.app
         assert isinstance(app, FastAPI)
         with app.state.session_factory() as db:
@@ -250,7 +269,7 @@ def test_combined_history_uses_only_mapped_tables_for_contracts(
 
         with app.state.session_factory() as db:
             db.add(IngestionBatch(
-                workspace_id=ws, source_system="合成旧仓", target_table="raw_contracts",
+                workspace_id=ws, source_system="合成旧仓", target_table=f"raw_{contract_sheet}",
                 row_count=1, status="completed", filename="缺回执合同.xlsx",
             ))
             db.commit()
@@ -464,7 +483,8 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
             land_sheet(client, auth, "customers", ["customer_no", "customer_name"], [
                 ("C-GERMAN", "\u00a0Straße 汉字\u3000"),
             ])
-            land_sheet(client, auth, "contracts", [
+            use_contract_table(mapping, "straße")
+            land_sheet(client, auth, "straße", [
                 "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
             ], [
                 ("ISO-WEEK-TIME", "C-GERMAN", "direct", "2026-W49-12:30", 100),
