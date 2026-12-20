@@ -966,6 +966,8 @@ def test_demo_quotes_an_ordinary_field_that_discusses_a_number(
     "为工单、\n型号。\n复检间隔：12 天。",
     "为工单、\r\n型号。\r\n复检间隔：12 天。",
     "为工单（",
+    "为工单.\n或型号。\n复检间隔：12 天。",
+    "为工单.\r\n或型号。\r\n复检间隔：12 天。",
 ])
 def test_demo_does_not_confirm_an_incomplete_type_declaration(
     offline_library: LibraryUsers, declaration: str,
@@ -1003,6 +1005,7 @@ def test_demo_keeps_a_complete_type_declaration_before_ascii_sentence_end(
 @pytest.mark.parametrize(("caption", "owner"), [
     ("编号：ZA-101 为工单.", "ZA-101"),
     ("编号：ZA-101 为工单（", None),
+    ("编号：ZA-101 为工单.\n或型号。", None),
     ("复核附件。", "ZA-102"),
 ])
 def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, owner: str | None) -> None:
@@ -1024,3 +1027,18 @@ def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, own
             assert "12 天" in facts[0][1]
         else:
             assert facts == []
+
+
+def test_demo_keeps_an_english_abbreviation_in_an_explicit_field(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    document = upload(users, "带缩写的交付地点.md", "工单 ZA-103。交付地点：No. 5 仓库。")
+    question = "ZA-103 的交付地点在哪里？"
+    synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    assert synced["answer"] == streamed["answer"]
+    for result in (synced, streamed):
+        assert "No. 5 仓库" in result["answer"] and documents(result) == {document}
+        assert "No. 5 仓库" in result["citations"][0]["excerpt"]
+        assert_history(users, users.space_id, users.parent.auth, result)

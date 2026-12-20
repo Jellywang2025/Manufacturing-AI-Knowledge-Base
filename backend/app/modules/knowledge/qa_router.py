@@ -218,7 +218,7 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
 
 
 _LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
-_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+|\.(?=\s|$)")
+_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
 _LOCAL_CAPTION_QUALIFIERS = (
     (("进料", "来料", "入库", "入场"), {"incoming", "inbound", "receiving"}),
     (("出货", "出库", "发货", "出场"), {"outgoing", "outbound", "shipping", "shipment"}),
@@ -415,7 +415,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
         parts = _local_field_parts(tail[definition.end():])
-        text = next(parts, "")
+        text = next(parts, "").removesuffix(".").rstrip()
         if "或" in text:
             return text.strip(), True, ""
         for note in parts:
