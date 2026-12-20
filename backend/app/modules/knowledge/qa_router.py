@@ -232,7 +232,7 @@ _LOCAL_QUESTION_END = re.compile(
 _LOCAL_OBJECT_LABEL = re.compile(r"(?:工单|订单|合同|文档|记录|批次|单据)\s*[:=]?\s*$")
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
-    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)$"
+    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)(?=$|[并且])"
 )
 _LOCAL_CAPTION_TYPES = (
     (("交接", "移交"), {"handover", "handoff", "transfer"}),
@@ -252,6 +252,7 @@ _LOCAL_REFERENCE_LABEL = re.compile(
 
 _LOCAL_SCOPE_REFERENCE = re.compile(
     r"^(?:引用|参考|关联|参照|上游|下游|前序|后序|\b(?:reference|related|upstream|downstream|linked)\b)"
+    r"|^(?:标准|规范)(?:为|是|作为).*?(?:依据|参考)"
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
@@ -401,9 +402,14 @@ def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
         if role is None or english.isdisjoint(words):
             continue
         qualifiers = topic.replace(role, "", 1)
-        adjacent = {words[index - 1] for index in range(1, len(words)) if words[index] in english}
+        directions = set().union(*(expected for _, expected in _LOCAL_CAPTION_QUALIFIERS))
+        adjacent = {
+            cue for index, word in enumerate(words) if word in english
+            if (cue := next((item for item in reversed(words[max(0, index - 2):index]) if item in directions), ""))
+        }
+        explicit = any(label in topic for labels, _ in _LOCAL_CAPTION_QUALIFIERS for label in labels)
         for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
-            if any(label in title for label in labels) and not adjacent & expected:
+            if not explicit and any(label in title for label in labels) and not adjacent & expected:
                 break
             for label in labels:
                 if label in qualifiers and adjacent & expected:

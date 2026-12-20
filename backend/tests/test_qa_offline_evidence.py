@@ -191,6 +191,11 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     upload(users, "检验记录.md", "Previous invoice record IN-420.")
     upload(users, "进料检验记录.md", "Outgoing inspection for returned incoming goods XY-601.")
     upload(users, "过程界限.md", "AA-101 校准偏差必须在 9 毫米以内（工艺要求）。")
+    upload(users, "复核界限.md", "AA-101 校准偏差须控制在 9 毫米以内并经复核。")
+    interval = upload(
+        users, "附检验依据.md",
+        "QA-101 工单。\nISO-9001 标准为本工单的检验依据。\n本工单复检间隔：8 天。",
+    )
     upload(
         users, "引用工单.md", "AA-101 装箱规格：木箱。\n"
         "上游工单 AA-102 已完成。\n本工单检修间隔：88 天。",
@@ -198,6 +203,7 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     for question in (
         "AA-101 校准偏差是多少？", "AA-101 的复检间隔是多少？", "检验记录的编号是什么？",
         "进料检验记录的编号是什么？", "AA-102 的检修间隔是多少？",
+        "ISO-9001 的复检间隔是多少？",
     ):
         refusal = sync_answer(users.client, users.space_id, users.parent.auth, question)
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
@@ -215,11 +221,18 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     measured = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101 校准偏差是多少？")
     assert documents(measured) == {deviation} and "3 毫米" in measured["answer"]
 
+    schedule = sync_answer(users.client, users.space_id, users.parent.auth, "QA-101 的复检间隔是多少？")
+    assert documents(schedule) == {interval} and "8 天" in schedule["answer"]
     incoming = upload(users, "进料检验记录原件.md", "Incoming inspection XY-602.")
+    quality = upload(users, "进料检验记录复核件.md", "Incoming quality inspection QA-652.")
+    outgoing = upload(users, "进料区-出货检验记录.md", "Outgoing inspection QA-653.")
+    shipped = sync_answer(users.client, users.space_id, users.parent.auth, "出货检验记录的编号是什么？")
+    assert documents(shipped) == {outgoing} and "QA-653" in shipped["answer"]
     qualified = sync_answer(
         users.client, users.space_id, users.parent.auth, "进料检验记录的编号是什么？",
     )
-    assert documents(qualified) == {incoming} and "XY-602" in qualified["answer"]
+    assert documents(qualified) == {incoming, quality}
+    assert "XY-602" in qualified["answer"] and "QA-652" in qualified["answer"]
 
     lookup = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101")
     assert heading in documents(lookup)
