@@ -41,8 +41,8 @@ from app.modules.analytics.playbook_traces import (
     ReceivablesWarehouse,
 )
 from app.modules.analytics.schemas import Receivable
-from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
-from app.modules.ingestion.quality_values import text_value
+from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
+from app.modules.ingestion.quality_values import BUSINESS_TZ, text_value
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.ontology.mapping_allocations import quantity

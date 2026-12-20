@@ -7,7 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import Filters, ListPage
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    require_web_permission,
+)
 from app.infra.db import Database
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
@@ -94,7 +98,10 @@ def cards(
     workspace_id = context.selected_workspace()
     created_at, status = ruling_history_fields(workspace_id)
     query = filters.apply(
-        select(RulingCard).where(RulingCard.workspace_id == workspace_id),
+        select(RulingCard).where(
+            RulingCard.workspace_id == workspace_id,
+            current_web_operation_condition(context, READ, all_company=True),
+        ),
         at=created_at, status=status, actor=RulingCard.owner_user_id, text=(RulingCard.name,),
     )
     return [card_summary(card) for card in page.scalars(db, query, response, RulingCard.id.desc())]
@@ -154,7 +161,10 @@ def versions(
     version_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
 ) -> list[VersionView]:
     card = _card(db, context, card_id)
-    query = select(RulingVersion).where(RulingVersion.card_id == card.id)
+    query = select(RulingVersion).join(RulingCard).where(
+        RulingVersion.card_id == card.id, RulingCard.workspace_id == context.selected_workspace(),
+        current_web_operation_condition(context, READ, all_company=True),
+    )
     if version_id is not None:
         query = query.where(RulingVersion.id == version_id)
     query = filters.apply(

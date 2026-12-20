@@ -8,7 +8,7 @@ from pydantic import StringConstraints
 from sqlalchemy import select
 
 from app.core.pagination import counted_page
-from app.core.policy import require_current_web_session
+from app.core.policy import current_web_operation_condition, require_current_web_session
 from app.infra.db import Database
 from app.modules.knowledge import service
 from app.modules.knowledge.contract_list_queries import contract_rows
@@ -37,6 +37,7 @@ from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.router import no_store
 from app.modules.ontology.mapping_schemas import Draft
+from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import User
@@ -182,8 +183,11 @@ def list_contracts(
         )
         if projected is None:
             return []
+        visible = select(projected).where(
+            current_web_operation_condition(context, MAPPING_READ, all_company=True),
+        ).subquery()
         page, total = counted_page(
-            db, projected, (("number", False), ("binding", False), ("batch", False), ("position", False)),
+            db, visible, (("number", False), ("binding", False), ("batch", False), ("position", False)),
             limit=limit, offset=offset,
         )
         candidates = contract_page_candidates(

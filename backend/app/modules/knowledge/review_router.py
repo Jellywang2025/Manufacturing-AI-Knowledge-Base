@@ -419,7 +419,7 @@ def logs(
 ) -> list[dict[str, Any]]:
     service.readable_document(db, context, document_id)
     entries = review_service.calibration_logs(
-        db, document_id, filters=filters, page=page, response=response, log_id=log_id,
+        db, context, document_id, filters=filters, page=page, response=response, log_id=log_id,
     )
     service.readable_document(db, context, document_id)
     return entries

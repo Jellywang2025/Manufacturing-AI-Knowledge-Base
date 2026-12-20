@@ -8,7 +8,12 @@ from pydantic import BaseModel, JsonValue
 from sqlalchemy import Integer, String, cast, func, literal, null, select, union_all
 
 from app.core.pagination import Filters, ListPage, counted_page
-from app.core.policy import PermissionContext, WebContext, current_web_credential_condition
+from app.core.policy import (
+    PermissionContext,
+    WebContext,
+    current_web_credential_condition,
+    current_web_operation_condition,
+)
 from app.infra.db import Database
 from app.modules.analytics.models import SettlementRevision
 from app.modules.analytics.overview_service import business_date
@@ -105,7 +110,6 @@ def history(
 ) -> HistoryPage:
     response.headers["Cache-Control"] = "no-store"
     branches = []
-    web_session = current_web_credential_condition(context)
 
     def include(group: Category, permission: str, *, all_company: bool = False) -> bool:
         return (
@@ -129,6 +133,7 @@ def history(
         extra_text: tuple[Any, ...] = (),
         page_binding: Any = None,
         search_already_applied: bool = False,
+        all_company: bool = False,
     ) -> None:
         if kind is not None and kind != row_kind:
             return
@@ -143,7 +148,7 @@ def history(
             (parent if parent is not None else cast(null(), Integer)).label("parent_id"),
             (page_binding if page_binding is not None else cast(null(), Integer)).label("binding"),
             maintain_column_froms=True,
-        ).where(web_session, current_operation_condition(context, permission))
+        ).where(current_web_operation_condition(context, permission, all_company=all_company))
         criterion = replace(filters, q=None) if search_already_applied else filters
         branches.append(
             criterion.apply(row, at=at, status=status, actor=actor, text=(title, *extra_text))
@@ -183,7 +188,7 @@ def history(
             "mappings", "mapping_version",
             select(MappingVersion).where(MappingVersion.workspace_id == workspace_id),
             MappingVersion.id, MappingVersion.created_at, literal("对象映射版本"),
-            literal("published"), actor=MappingVersion.created_by, permission=MAPPING_READ,
+            literal("published"), actor=MappingVersion.created_by, permission=MAPPING_READ, all_company=True,
             extra_text=(MappingVersion.yaml,),
         )
     if include("rulings", RULING_READ, all_company=True):
@@ -193,14 +198,14 @@ def history(
             select(RulingCard).where(RulingCard.workspace_id == workspace_id, issuer_event.is_not(None)),
             RulingCard.id, issuer_event, RulingCard.name,
             card_status,
-            actor=RulingCard.owner_user_id, permission=RULING_READ,
+            actor=RulingCard.owner_user_id, permission=RULING_READ, all_company=True,
         )
         add(
             "rulings", "ruling_version",
             select(RulingVersion).join(RulingCard).where(RulingCard.workspace_id == workspace_id),
             RulingVersion.id, RulingVersion.confirmed_at, RulingCard.name,
             RulingVersion.method, actor=RulingVersion.confirmed_by, parent=RulingCard.id,
-            permission=RULING_READ,
+            permission=RULING_READ, all_company=True,
         )
     if context.is_fde_admin and include("governance_drafts", "fde"):
         add(
@@ -288,7 +293,7 @@ def history(
                     select(projected).join(IngestionBatch, IngestionBatch.id == projected.c.batch),
                     projected.c.position, IngestionBatch.created_at, projected.c.number,
                     literal("registered"), parent=projected.c.batch, permission=MAPPING_READ,
-                    page_binding=projected.c.binding, search_already_applied=True,
+                    page_binding=projected.c.binding, search_already_applied=True, all_company=True,
                 )
 
     if not branches:

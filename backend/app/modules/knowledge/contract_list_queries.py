@@ -7,6 +7,8 @@ from typing import Any
 
 from sqlalchemy import (
     Date,
+    Integer,
+    Numeric,
     Text,
     case,
     cast,
@@ -25,7 +27,7 @@ from sqlalchemy.sql.selectable import Subquery
 
 from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace
-from app.modules.ingestion.quality_values import date_value
+from app.modules.ingestion.quality_values import business_event_date, date_value
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
     main_bindings,
@@ -68,6 +70,11 @@ def prepare_sqlite(raw: RawWorkspace) -> None:
     connection.create_function(
         "contract_iso_day", 1,
         lambda value: day.isoformat() if (day := date_value(value)) else None,
+        deterministic=True,
+    )
+    connection.create_function(
+        "contract_business_day", 1,
+        lambda value: day.isoformat() if (day := business_event_date(value)) else None,
         deterministic=True,
     )
     connection.create_function(
@@ -117,9 +124,21 @@ def trim(expression: Any, postgres: bool, *, matching: bool = False):
     return (func.btrim if postgres else func.trim)(expression, spaces)
 
 
-def signed_day(expression: Any, *, postgres: bool):
+def iso_time_parts(value: Any) -> tuple[Any, Any, Any]:
+    digits = func.rpad(func.replace(value, ":", ""), 6, "0")
+    hour, minute, second = (cast(func.substr(digits, start, 2), Integer) for start in (1, 3, 5))
+    return hour, minute, second
+
+
+def fractional_seconds(value: Any):
+    # Python 保留最多六位小数。
+    return cast(func.concat("0.", func.left(value, 6)), Numeric)
+
+
+def signed_day(expression: Any, *, postgres: bool, business: bool = False):
     if not postgres:
-        return func.contract_iso_day(expression)
+        parser = func.contract_business_day if business else func.contract_iso_day
+        return parser(expression)
 
     value = trim(expression, postgres)
     date_parts = Grouping(cast(func.regexp_match(
@@ -127,29 +146,47 @@ def signed_day(expression: Any, *, postgres: bool):
     ), ARRAY(Text)))
     calendar = func.regexp_replace(date_parts[1], r"^([0-9]{4})([0-9]{2})([0-9]{2})$", r"\1-\2-\3")
     week_parts = Grouping(cast(func.regexp_match(
-        value, r"^([0-9]{4})-?W(0[1-9]|[1-4][0-9]|5[0-3])(?:-?([1-7]))?(.*)$",
+        value, r"^([0-9]{4})(-?)W(0[1-9]|[1-4][0-9]|5[0-3])(?:\2([1-7])(?![0-9]))?(.*)$",
     ), ARRAY(Text)))
-    week_text = func.concat(week_parts[1], "-", week_parts[2], "-", func.coalesce(week_parts[3], "1"))
+    week_text = func.concat(week_parts[1], "-", week_parts[3], "-", func.coalesce(week_parts[4], "1"))
     week_date = case(
         (week_parts[1] != "0000", func.to_date(week_text, "IYYY-IW-ID")),
     )
     day = case(
         (func.pg_input_is_valid(calendar, "date"), cast(calendar, Date)),
-        (func.to_char(week_date, "IYYY-IW-ID") == week_text, week_date),
+        (
+            week_date.between(date.min, date.max) & (func.to_char(week_date, "IYYY-IW-ID") == week_text),
+            week_date,
+        ),
     )
-    tail = func.coalesce(date_parts[2], week_parts[4])
-    # fromisoformat 接受业务日后单字符分隔的 ISO 时刻；验证完整尾部，杜绝无效文本只凭前缀入页。
-    remainder = func.substr(tail, 2)
-    valid_shape = remainder.op("~")(
-        r"^[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?)?$"
+    tail = func.coalesce(date_parts[2], week_parts[5])
+    clock = r"[0-9]{2}(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2}(?:[0-9]{2})?)?"
+    parts = Grouping(cast(func.regexp_match(
+        func.substr(tail, 2),
+        rf"^({clock})(?:[.,]([0-9]+))?(?:Z|([+-])({clock})(?:[.,]([0-9]+))?)?$",
+    ), ARRAY(Text)))
+    hour, minute, second = iso_time_parts(parts[1])
+    zone_hour, zone_minute, zone_second = iso_time_parts(parts[4])
+    zone_whole = zone_hour * 3600 + zone_minute * 60 + zone_second
+    zone_offset = case(
+        (zone_whole > 0, zone_whole + fractional_seconds(parts[5])),
+        else_=0,
     )
-    full_time = func.regexp_replace(remainder, r"^([0-9]{2})(?=Z|[+-]|$)", r"\1:00")
-    return case(
-        (tail == "", day),
-        (valid_shape & func.pg_input_is_valid(
-            func.concat(cast(day, Text), "T", full_time), "timestamp with time zone",
-        ), day),
-    )
+    valid_time = (hour < 24) & (minute < 60) & (second < 60) & (zone_offset < 86_400)
+    if business:
+        time_of_day = hour * 3600 + minute * 60 + second + fractional_seconds(parts[2])
+        utc_time = time_of_day + case((parts[3] == "-", zone_offset), else_=-zone_offset)
+        local_time = utc_time + 8 * 3600
+        utc_day = day + cast(func.floor(utc_time / 86_400), Integer)
+        local_day = day + cast(func.floor(local_time / 86_400), Integer)
+        day_min, day_max = date.min, date.max
+        business_day = case(
+            (parts[3].is_(None) & (func.right(tail, 1) != "Z"), day),
+            (utc_day.between(day_min, day_max) & local_day.between(day_min, day_max), local_day),
+        )
+    else:
+        business_day = day
+    return case((tail == "", day), (valid_time, business_day))
 
 
 @cache
@@ -244,7 +281,7 @@ def contract_rows(
                     )
                 query = query.where(or_(false(), *allowed))
             if settlement_day is not None and "signed_date" in binding.fields:
-                day = signed_day(field("signed_date"), postgres=pg)
+                day = signed_day(field("signed_date"), postgres=pg, business=True)
                 query = query.where(or_(
                     day.is_(None), day <= (settlement_day if pg else settlement_day.isoformat()),
                 ))

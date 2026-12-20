@@ -13,7 +13,7 @@ from sqlalchemy import Select, literal, select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import HistoryFilters, Page
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_credential_condition
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.ocr_release import other_labeled_field_lines
@@ -1550,13 +1550,17 @@ def reference(
 
 
 def calibration_logs(
-    db: Session, document_id: int, *, filters: HistoryFilters | None = None,
+    db: Session, context: PermissionContext, document_id: int, *, filters: HistoryFilters | None = None,
     page: Page | None = None, response: Response | None = None, log_id: int | None = None,
 ) -> list[dict[str, Any]]:
     query = (
         select(CalibrationLog, User.username)
         .outerjoin(User, User.id == CalibrationLog.actor_id)
-        .where(CalibrationLog.document_id == document_id)
+        .where(
+            CalibrationLog.document_id == document_id,
+            CalibrationLog.document_id.in_(readable_documents(context).with_only_columns(Document.id)),
+            current_web_credential_condition(context),
+        )
     )
     if log_id is not None:
         query = query.where(CalibrationLog.id == log_id)

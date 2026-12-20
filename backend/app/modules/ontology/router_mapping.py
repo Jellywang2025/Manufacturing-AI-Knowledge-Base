@@ -16,6 +16,7 @@ from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     bearer,
+    current_web_operation_condition,
     get_permission_context,
     get_web_context,
     require_web_permission,
@@ -176,7 +177,10 @@ def list_versions(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
 ) -> Sequence[MappingVersion]:
     query = filters.apply(
-        select(MappingVersion).where(MappingVersion.workspace_id == context.selected_workspace()),
+        select(MappingVersion).where(
+            MappingVersion.workspace_id == context.selected_workspace(),
+            current_web_operation_condition(context, READ, all_company=True),
+        ),
         at=MappingVersion.created_at, status=literal("published"), actor=MappingVersion.created_by,
         text=(MappingVersion.yaml, cast(MappingVersion.id, String)),
     )

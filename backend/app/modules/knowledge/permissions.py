@@ -14,9 +14,14 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.orm import InstrumentedAttribute
-from sqlalchemy.sql.elements import BindParameter, ColumnElement, SQLCoreOperations
+from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
-from app.core.policy import PermissionContext, active_user_condition
+from app.core.policy import (
+    PermissionContext,
+    current_operation_condition,
+    has_operation,
+    operation_condition,
+)
 from app.modules.knowledge.models import (
     Access,
     DepartmentGrant,
@@ -27,7 +32,7 @@ from app.modules.knowledge.models import (
     Status,
     UserGrant,
 )
-from app.modules.system.models import Department, Role, RolePermission, User, UserRole
+from app.modules.system.models import Department, User
 
 READ = "knowledge:read"
 UPLOAD = "knowledge:upload"
@@ -63,60 +68,6 @@ def space_condition(context: PermissionContext) -> ColumnElement[bool]:
     return _space_membership_condition(context.workspace_id, context.user_id, context.is_fde_admin)
 
 
-_ACTIVE_OPERATION_USER = active_user_condition()
-
-
-def _has_operation(context: PermissionContext, permission: str) -> bool:
-    return context.allows(permission) and (
-        context.credential_type == "mcp" or context.web_auth_version is not None
-    )
-
-
-def _operation_condition(
-    workspace_id: int | SQLCoreOperations[int | None],
-    user_id: int | SQLCoreOperations[int],
-    *,
-    is_fde_admin: bool,
-    version: int | SQLCoreOperations[int] | None,
-    role_ids: tuple[int, ...] | BindParameter[tuple[int, ...]],
-    permission: str | SQLCoreOperations[str],
-) -> ColumnElement[bool]:
-    user = select(User.id).where(User.id == user_id, _ACTIVE_OPERATION_USER)
-    if version is not None:
-        user = user.where(User.auth_version == version)
-    if is_fde_admin:
-        return user.where(User.is_fde_admin).exists()
-    user = user.where(User.workspace_id == workspace_id, ~User.is_fde_admin)
-    granted = (
-        select(RolePermission.role_id)
-        .join(Role, Role.id == RolePermission.role_id)
-        .join(UserRole, UserRole.role_id == Role.id)
-        .where(
-            Role.workspace_id == workspace_id,
-            Role.is_active,
-            Role.deleted_at.is_(None),
-            Role.id.in_(role_ids),
-            RolePermission.permission_code == permission,
-            UserRole.user_id == user_id,
-        )
-    )
-    return and_(user.exists(), granted.exists())
-
-
-def current_operation_condition(context: PermissionContext, permission: str) -> ColumnElement[bool]:
-    """复查当前操作权限。请求建立后提交的岗位降权应在最终数据查询时生效。"""
-    if context.user_id is None or context.workspace_id is None or not _has_operation(context, permission):
-        return false()
-    return _operation_condition(
-        context.workspace_id,
-        context.user_id,
-        is_fde_admin=context.is_fde_admin,
-        version=context.web_auth_version if context.credential_type != "mcp" else None,
-        role_ids=context.role_ids,
-        permission=permission,
-    )
-
-
 @cache
 def _space_statements(
     is_fde_admin: bool, check_operation: bool, versioned: bool,
@@ -130,7 +81,7 @@ def _space_statements(
         .execution_options(populate_existing=True)
     )
     if check_operation:
-        query = query.where(_operation_condition(
+        query = query.where(operation_condition(
             workspace,
             user,
             is_fde_admin=is_fde_admin,
@@ -150,7 +101,7 @@ def _space_lookup(
 ) -> tuple[tuple[Select[tuple[Space]], Select[tuple[Space]]], dict[str, object]]:
     if (
         context.user_id is None or context.workspace_id is None
-        or (operation is not None and not _has_operation(context, operation))
+        or (operation is not None and not has_operation(context, operation))
     ):
         return _UNAVAILABLE_SPACE_STATEMENTS, {}
     params: dict[str, object] = {"space_id": space_id, "space_workspace_id": context.workspace_id}

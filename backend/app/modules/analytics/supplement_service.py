@@ -15,7 +15,12 @@ from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
 from app.core.pagination import HistoryFilters, Page
-from app.core.policy import PermissionContext, get_permission_context, require_current_web_session
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    get_permission_context,
+    require_current_web_session,
+)
 from app.infra.minio_client import StorageProvider
 from app.modules.analytics.models import SettlementAttachment, SettlementRevision
 from app.modules.analytics.overview_service import (
@@ -116,6 +121,7 @@ def history(
     query = select(SettlementRevision).where(
         SettlementRevision.workspace_id == context.selected_workspace(),
         SettlementRevision.record_key == record_key,
+        current_web_operation_condition(context, READ),
     )
     if revision_id is not None:
         query = query.where(SettlementRevision.id == revision_id)

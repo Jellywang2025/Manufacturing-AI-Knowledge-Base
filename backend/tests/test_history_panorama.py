@@ -1,14 +1,18 @@
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import date, timedelta
 from time import perf_counter
 
 import pytest
 from fastapi import FastAPI
 from knowledge_qa_support import qa_database
-from sqlalchemy import event, text
+from sqlalchemy import delete, event, text, update
 from test_system_contract import (
     API,
     EMPLOYEE_PASSWORD,
     OpenClient,
     admin_token,
+    assert_status,
     create_department,
     create_employee,
     create_role,
@@ -19,7 +23,9 @@ from test_system_contract import (
     role_payload,
 )
 
-from app.modules.system.models import AuditLog
+from app.core.pagination import Page
+from app.modules.sandbox import otc
+from app.modules.system.models import AuditLog, DataScope, Role, RolePermission
 from tests.sqlite_case_template import PreparedAdminClient
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
 
@@ -56,6 +62,103 @@ def test_audit_history_has_a_filtered_total_even_on_an_empty_page(
         assert response.status_code == 200
         assert response.json() == []
         assert response.headers["X-Total-Count"] == "2"
+
+
+
+@pytest.mark.parametrize("all_company", [False, True])
+def test_local_history_count_rechecks_permission_at_query_time(
+    prepared_admin_client: PreparedAdminClient, monkeypatch: pytest.MonkeyPatch, all_company: bool,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        workspace = create_workspace(client, token, "history-revocation", "历史撤权验证厂")
+        fde = headers(token, workspace["id"])
+        if all_company:
+            activate(client, fde, landed_mapping(client, fde, merged=False))
+            path = f"{API}/ontology/mappings/versions"
+            permission = "ontology:mapping:read"
+        else:
+            land_sheet(client, fde, "customers", ["customer_no", "customer_name"], [("C-REVOKE", "客户")])
+            path = f"{API}/ingestion/batches"
+            permission = "ingestion:read"
+        department = create_department(client, fde, "仓管")
+        role = create_role(client, fde, role_payload("ALL", permissions=[permission]))
+        create_employee(client, fde, employee_payload("history-reader", department["id"], role["id"]))
+        auth = headers(login(client, "history-reader", EMPLOYEE_PASSWORD)["access_token"], workspace["id"])
+        before = client.get(path, headers=auth, params={"offset": 1})
+        assert_status(before, 200)
+        assert before.json() == [] and before.headers["X-Total-Count"] == "1"
+
+        original = Page.rows
+
+        def revoke_then_page(page, db, *args, **kwargs):
+            if all_company:
+                db.execute(update(Role).where(Role.id == role["id"]).values(data_scope=DataScope.SELF_ONLY))
+            else:
+                db.execute(delete(RolePermission).where(RolePermission.role_id == role["id"]))
+            db.commit()
+            return original(page, db, *args, **kwargs)
+
+        # 入口检查已完成，随后撤权提交，页与总数均不得观察旧授权。
+        monkeypatch.setattr(Page, "rows", revoke_then_page)
+        result = client.get(path, headers=auth, params={"offset": 1})
+        assert_status(result, 200)
+        assert result.json() == [] and result.headers["X-Total-Count"] == "0"
+        assert_status(client.get(path, headers=auth), 403)
+
+
+@pytest.mark.parametrize("postgres", [False, pytest.param(True, marks=pytest.mark.slow)])
+def test_settlement_history_uses_shanghai_business_day(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, postgres: bool,
+) -> None:
+    original = otc.sheets
+
+    def boundary_sheets(today: date, **ownership: int | None) -> tuple[otc.Sheet, ...]:
+        result = []
+        for sheet in original(today, **ownership):
+            if sheet.table == "contracts":
+                first, second = sheet.rows
+                tomorrow = today + timedelta(days=1)
+                amended = first[:3] + (f"{tomorrow}T00:30:00+14:00",) + first[4:]
+                sheet = replace(sheet, rows=(amended, second))
+            result.append(sheet)
+        return tuple(result)
+
+    monkeypatch.setattr(otc, "sheets", boundary_sheets)
+    with (qa_database() if postgres else nullcontext()) as url:
+        if url:
+            monkeypatch.setenv("DATABASE_URL", url)
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            created = client.post(f"{API}/workspaces/sandbox/otc", headers=headers(token), json={"code": "date-boundary"})
+            assert_status(created, 201)
+            case = created.json()
+            workspace = case["workspace"]["id"]
+            auth = headers(token, workspace)
+            today = date.fromisoformat(case["business_date"])
+            overview = client.get(f"{API}/analysis/overview", headers=auth)
+            assert_status(overview, 200)
+            receivable = next(row for row in overview.json()["receivables"] if row["contract_no"] == "HX-HT001")
+            endpoint = f"{API}/analysis/overview/receivables/{receivable['id']}/supplement"
+            saved = client.put(endpoint, headers=auth, json={
+                "due_date": today.isoformat(), "explanation": "确认业务日内合同的结算依据。",
+            })
+            assert_status(saved, 204)
+            local = client.get(f"{endpoint}/history", headers=auth)
+            assert_status(local, 200)
+            assert len(local.json()) == 1
+            history = client.get(f"{API}/workspaces/{workspace}/history", headers=auth, params={
+                "category": "supplements", "kind": "settlement_revision",
+            })
+            assert_status(history, 200)
+            assert history.json()["total"] == 1
+            detail = client.get(history.json()["items"][0]["detail_url"], headers=auth)
+            assert_status(detail, 200)
+            assert detail.json() == local.json()[0]
+            ledger = client.get(f"{API}/knowledge/contracts", headers=auth, params={
+                "contract_no": "HX-HT001", "signed_from": today.isoformat(), "signed_to": today.isoformat(),
+            })
+            assert_status(ledger, 200)
+            assert ledger.headers["X-Total-Count"] == "0"
 
 
 @pytest.mark.slow
@@ -185,9 +288,14 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
             land_sheet(client, auth, "contracts", [
                 "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
             ], [
+                ("ISO-WEEK-TIME", "C-GERMAN", "direct", "2026-W49-12:30", 100),
                 ("ISO-WEEK", "C-GERMAN", "direct", "2026-W49-1", 100),
                 ("ISO-COMPACT", "C-GERMAN", "direct", "20261130", 100),
                 ("ISO-STAMP", "C-GERMAN", "direct", "2026-11-30T12:30:00+08:00", 100),
+                ("ISO-OFFSET-FRACTION", "C-GERMAN", "direct", "2026-11-30T12:30:00+08:00:00.5", 100),
+                ("ISO-FRACTION", "C-GERMAN", "direct", "20261130T12,5", 100),
+                ("INVALID-24-HOUR", "C-GERMAN", "direct", "2026-11-30T24:00", 100),
+                ("INVALID-MIXED-TIME", "C-GERMAN", "direct", "2026-11-30T12:3004", 100),
                 ("INVALID-TAIL", "C-GERMAN", "direct", "2026-11-30无效尾缀", 100),
                 ("INVALID-DAY", "C-GERMAN", "direct", "2026-11-31", 100),
             ])
@@ -196,5 +304,7 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
                 "customer_name": "STRASSE", "signed_from": "2026-11-30", "signed_to": "2026-11-30",
             })
             assert page.status_code == 200
-            assert page.headers["X-Total-Count"] == "3"
-            assert [row["contract_no"] for row in page.json()] == ["ISO-COMPACT", "ISO-STAMP", "ISO-WEEK"]
+            assert page.headers["X-Total-Count"] == "6"
+            assert [row["contract_no"] for row in page.json()] == [
+                "ISO-COMPACT", "ISO-FRACTION", "ISO-OFFSET-FRACTION", "ISO-STAMP", "ISO-WEEK", "ISO-WEEK-TIME",
+            ]

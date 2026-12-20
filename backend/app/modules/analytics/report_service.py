@@ -6,7 +6,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import HistoryFilters, Page
-from app.core.policy import PermissionContext, active_department_condition, active_user_condition
+from app.core.policy import (
+    PermissionContext,
+    active_department_condition,
+    active_user_condition,
+    current_web_credential_condition,
+)
 from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
 from app.modules.analytics.playbook_evidence import (
     DocumentEvidence,
@@ -116,6 +121,7 @@ def visible_reports(context: PermissionContext):
             AnalysisReport.workspace_id == workspace_id,
             or_(AnalysisReport.user_id == user_id, shared),
             current_operation_condition(context, REPORT_READ),
+            current_web_credential_condition(context),
             eligible_scene(context),
         )
     )

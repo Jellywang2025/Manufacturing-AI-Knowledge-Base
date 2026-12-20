@@ -14,6 +14,7 @@ from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     bearer,
+    current_web_operation_condition,
     get_permission_context,
     require_current_web_session,
     require_web_permission,
@@ -131,7 +132,10 @@ def list_checks(
     db: Database, context: QualityRead, response: Response, filters: Filters, page: ListPage,
 ) -> list[QualitySummary]:
     query = filters.apply(
-        select(QualityRun).where(QualityRun.workspace_id == context.selected_workspace()),
+        select(QualityRun).where(
+            QualityRun.workspace_id == context.selected_workspace(),
+            current_web_operation_condition(context, "ingestion:quality:read"),
+        ),
         at=QualityRun.created_at, status=literal("completed"),
         text=(literal("数据质量体检"), cast(QualityRun.id, String)),
     )
@@ -220,7 +224,10 @@ def list_gaps(
 ) -> list[GapView]:
     workspace_id = context.selected_workspace()
     query = filters.apply(
-        select(DataGap).where(DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None)),
+        select(DataGap).where(
+            DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None),
+            current_web_operation_condition(context, "ingestion:gap:read"),
+        ),
         at=DataGap.created_at, status=DataGap.status, text=(DataGap.title, DataGap.owner_name),
     )
     rows = page.scalars(db, query, response, DataGap.id.desc())
@@ -251,7 +258,9 @@ def list_gap_supplements(
     filters: Filters, page: ListPage, supplement_id: RunFilter = None,
 ) -> list[GapSupplementSummary]:
     gap = _gap(db, context, gap_id)
-    query = select(DataGapSupplement).where(
+    query = select(DataGapSupplement).join(DataGap).where(
+        DataGap.deleted_at.is_(None),
+        current_web_operation_condition(context, "ingestion:gap:read"),
         DataGapSupplement.workspace_id == gap.workspace_id, DataGapSupplement.gap_id == gap.id,
     )
     if supplement_id is not None:

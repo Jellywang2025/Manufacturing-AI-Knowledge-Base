@@ -13,6 +13,7 @@ from app.core.policy import (
     PermissionContext,
     WebContext,
     bearer,
+    current_web_operation_condition,
     get_permission_context,
     require_fresh_web_authority,
     require_web_permission,
@@ -182,7 +183,10 @@ def list_batches(
     target_table: Annotated[str | None, Query(max_length=128)] = None,
     datasource_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
 ) -> list[BatchView]:
-    query = select(IngestionBatch).where(IngestionBatch.workspace_id == context.selected_workspace())
+    query = select(IngestionBatch).where(
+        IngestionBatch.workspace_id == context.selected_workspace(),
+        current_web_operation_condition(context, "ingestion:read"),
+    )
     if target_table is not None:
         query = query.where(IngestionBatch.target_table == target_table)
     if datasource_id is not None:

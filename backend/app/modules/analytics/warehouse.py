@@ -1,7 +1,7 @@
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 
 from sqlalchemy.orm import Session
 from sqlglot import exp
@@ -9,7 +9,7 @@ from sqlglot import exp
 from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import workspace_namespace
 from app.modules.analytics.sql_guard import QueryAccess, checked_select, column
-from app.modules.ingestion.quality_values import text_value
+from app.modules.ingestion.quality_values import business_event_date, text_value
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
     identified_contracts,
@@ -26,21 +26,6 @@ from app.modules.system.models import DataScope
 TRACE = ("ingest_batch_id", "raw_doc_no")
 OWNERSHIP = {"department_id", "owner_user_id"}
 type ActivityWindow = tuple[str, Callable[[str, object], bool]]
-BUSINESS_TZ = timezone(timedelta(hours=8))
-
-
-def business_event_date(value: object) -> date | None:
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    try:
-        timestamp = (
-            value if isinstance(value, datetime) else datetime.fromisoformat(text_value(value))
-        )
-        if timestamp.utcoffset() is not None:
-            timestamp = timestamp.astimezone(BUSINESS_TZ)
-        return timestamp.date()
-    except (ValueError, OverflowError):
-        return None
 
 
 @dataclass(frozen=True)
