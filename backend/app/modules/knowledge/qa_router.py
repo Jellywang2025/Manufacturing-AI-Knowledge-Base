@@ -232,6 +232,8 @@ _LOCAL_QUESTION_END = re.compile(
 _LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
 _LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
 _LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
+_LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
+_LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
     r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
@@ -368,8 +370,14 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
         if char == endings[-1]:
             endings.pop()
             if not endings:
-                text = _LOCAL_VALUE_PART.split("".join(words), maxsplit=1)[0]
-                conflicting = _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
+                text, *notes = _LOCAL_VALUE_PART.split("".join(words))
+                detail = ",".join(notes)
+                # 补充括注里的“本件”不声明另一对象，其他竞争角色仍须检查。
+                value_role = _LOCAL_NON_IDENTIFIER_LABEL.search(text + "," + detail)
+                object_role = _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NEW_OBJECT_MENTION.search(detail)
+                conflicting = bool(notes and value_role and object_role) or (
+                    _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
+                )
                 return text.strip(), conflicting
         elif nested := _LOCAL_CLOSING_BRACKET.get(char):
             endings.append(nested)
@@ -378,10 +386,16 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
     return "", True
 
 
-def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
+def _local_first_field(tail: str) -> str:
+    end = next((index for index, char in enumerate(tail) if char in _LOCAL_CLOSING_BRACKET), len(tail))
+    return _LOCAL_VALUE_PART.split(tail[:end], maxsplit=1)[0]
+
+
+def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
     text = normalize("NFKC", clause).casefold()
     first = qa_index.WORD.search(text)
     subjects = set()
+    inline_field = None
     for token in _local_code_tokens(text):
         prefix = text[:token.start()].rstrip()
         tail = text[token.end():].lstrip()
@@ -396,39 +410,55 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
         role_prefix = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
         heading = _LOCAL_OBJECT_LABEL.search(role_prefix)
         exact_heading = _LOCAL_OBJECT_LABEL.fullmatch(role_prefix)
-        if heading and not exact_heading:
-            # 允许带行内事实的记录标题，其他长短语仍可能只是提及对象。
-            if not re.fullmatch(r"[\u3400-\u9fff\s]+记录\s*[:=]", role_prefix):
-                return None
-            field_end = next((index for index, char in enumerate(tail) if char in _LOCAL_CLOSING_BRACKET), len(tail))
-            field_text = _LOCAL_VALUE_PART.split(tail[:field_end], maxsplit=1)[0]
-            if not (re.search(r"[:=]", field_text) or any(phrase in _local_compact(field_text) for phrase in phrases)):
-                return None
-        if not (lead or _LOCAL_ID_LABEL.search(prefix) or heading):
-            before, after = _local_compact(prefix), _local_compact(tail)
-            if not any(phrase in after and phrase not in before for phrase in phrases):
+        explicit = lead or _LOCAL_ID_LABEL.fullmatch(prefix) or exact_heading
+        if not explicit:
+            if prefix.endswith((":", "=")):
+                if _local_compact(prefix.rstrip(" :=")) in phrases:
+                    continue
+                # 复合标题只能与紧接编号的行内字段相互证明。
+                field = _local_first_field(tail)
+                compact_field = _local_compact(field)
+                if not (_LOCAL_INLINE_FIELD.match(field) or any(compact_field.startswith(p) for p in phrases)):
+                    return None, None
+                inline_field = compact_field
+            else:
+                before, after = _local_compact(prefix), _local_compact(tail)
+                if heading or any(phrase in after and phrase not in before for phrase in phrases):
+                    return None, None
                 continue
         declared_type, conflicting = _local_declared_type(tail)
         if conflicting:
-            return None
+            return None, None
         value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
         if value_roles:
-            if _LOCAL_OBJECT_MENTION.search(declared_type):
-                # 混合角色只有明确标题和直接陈述相互印证时才能建立范围。
-                if not (
-                    exact_heading and _LOCAL_TYPE_DECLARATION.match(tail)
-                    and _LOCAL_OBJECT_LABEL.search(declared_type)
-                ):
-                    return None
-            elif value_roles[-1].end() == len(declared_type) and not heading:
+            if (
+                not heading and not _LOCAL_OBJECT_MENTION.search(declared_type)
+                and value_roles[-1].end() == len(declared_type)
+            ):
                 continue
-            else:
-                return None
+            return None, None
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
         if relation and tail[relation.end():].lstrip().startswith((":", "=")):
-            return None
+            return None, None
+        if lead and tail.strip(" .") and not (
+            _LOCAL_OBJECT_LABEL.fullmatch(tail.rstrip(".").rstrip())
+            or _LOCAL_OBJECT_LABEL.fullmatch(declared_type)
+        ):
+            field = _local_first_field(tail)
+            if not _LOCAL_INLINE_FIELD.match(field):
+                compact_field = _local_compact(field)
+                if phrases:
+                    if not any(compact_field.startswith(p) for p in phrases):
+                        return None, None
+                elif declared_type:
+                    return None, None
+                # 单独查号可用本句中直述的编号，正文仍不能承接到下一句。
+                inline_field = compact_field
         subjects.add(token[0])
-    return subjects
+    if len(subjects) > 1:
+        return None, None
+    return subjects, inline_field
+
 
 
 def _local_identifier_caption(clause: str) -> bool:
@@ -501,19 +531,33 @@ class _LocalPassage:
     clause: str
     subjects: set[str]
     boundary: set[str] | None
+    local_subjects: set[str]
+    inline_field: str | None
     caption: bool
+
+
+def _local_top_level_commas(text: str) -> Iterator[int]:
+    commas = {comma.start() for comma in _LOCAL_VALUE_PART.finditer(text)}
+    endings: list[str] = []
+    for index, char in enumerate(normalize("NFKC", char) for char in text):
+        if endings and char == endings[-1]:
+            endings.pop()
+        elif closing := _LOCAL_CLOSING_BRACKET.get(char):
+            endings.append(closing)
+        elif not endings and index in commas:
+            yield index
 
 
 def _local_evidence_clauses(text: str) -> Iterator[str]:
     for fragment in _LOCAL_EVIDENCE_BREAK.split(text):
-        commas = list(_LOCAL_VALUE_PART.finditer(fragment))
+        commas = list(_local_top_level_commas(fragment))
         start = 0
         for index, comma in enumerate(commas):
-            end = commas[index + 1].start() if index + 1 < len(commas) else len(fragment)
-            subjects = _local_subjects(fragment[comma.end():end].strip(), [])
+            end = commas[index + 1] if index + 1 < len(commas) else len(fragment)
+            subjects, _ = _local_subjects(fragment[comma + 1:end].strip(), [])
             if subjects is None or subjects:
-                yield fragment[start:comma.start()]
-                start = comma.end()
+                yield fragment[start:comma]
+                start = comma + 1
         yield fragment[start:]
 
 
@@ -524,16 +568,20 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
             clause = fragment.strip()
             if not clause:
                 continue
-            detected = _local_subjects(clause, phrases)
+            detected, inline_field = _local_subjects(clause, phrases)
             subjects = detected or set()
-            caption = _local_identifier_caption(clause)
-            boundary = subjects or (
-                _local_codes(clause) if caption and source.evidence_id is None else None
-            )
-            if detected is None:
-                # 标记不明的关系行中断继承，既不沿用前件也不把关系编号当作主件。
+            caption = detected is not None and _local_identifier_caption(clause)
+            local_subjects = set()
+            boundary = subjects or None
+            if inline_field is not None:
+                local_subjects = subjects
+                clause = clause[:next(_local_top_level_commas(clause), len(clause))].rstrip()
+            elif caption and not subjects and source.evidence_id is None:
+                local_subjects = _local_codes(clause)
+            if detected is None or local_subjects:
+                # 冲突处以及仅能证明本句归属的标题都中断跨句继承。
                 boundary = set()
-            output.append(_LocalPassage(source, clause, subjects, boundary, caption))
+            output.append(_LocalPassage(source, clause, subjects, boundary, local_subjects, inline_field, caption))
     return output
 
 
@@ -564,23 +612,25 @@ def _local_evidence(
         known = document_subjects[match.item.document_id]
         # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
         # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
-        scope: set[str] | None = set()
+        inherited: set[str] | None = set()
         if formal:
-            scope = known if len(known) == 1 else (_local_codes(title) if not known else set())
+            inherited = known if len(known) == 1 else (_local_codes(title) if not known else set())
 
         excerpts = []
         sources: dict[material.Source, None] = {}
         answered: set[int | str] = set()
         for passage in passages:
             if passage.boundary is not None:
-                scope = passage.boundary or None
+                inherited = passage.boundary or None
+            scope = passage.local_subjects or inherited
             if scope is None or (requested and not (requested & scope)):
                 continue
             clause = passage.clause
-            if lookup and passage.boundary and requested & passage.boundary:
+            declared = passage.local_subjects or passage.boundary
+            if lookup and declared and requested & declared:
                 excerpts.append(clause)
                 sources[passage.source] = None
-                answered.update(requested & passage.boundary)
+                answered.update(requested & declared)
                 continue
             if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
@@ -588,6 +638,9 @@ def _local_evidence(
             covered = set()
             for number, intent in enumerate(fields):
                 if intent.subjects and (not scope or not scope <= intent.subjects):
+                    continue
+                inline_field = passage.inline_field
+                if inline_field is not None and not inline_field.startswith(intent.phrase):
                     continue
                 title_match = intent.title_topic is not None and (
                     (intent.title_topic and intent.title_topic in title_terms)

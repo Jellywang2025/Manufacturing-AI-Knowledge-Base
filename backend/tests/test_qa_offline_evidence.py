@@ -121,7 +121,7 @@ def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
     doc = upload(
         users, "分批校准.md",
         "工单 KT-4208 调试周期：18 天。调试周期须经班组批准。负载：300 千克。\n"
-        "巡回记录：KT-4209 调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
+        "工单 KT-4209 调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
     )
     parent = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 调试周期是多少？")
     followup = stream_answer(users.client.post(
@@ -315,7 +315,7 @@ def test_demo_distinguishes_labeled_subject_from_reference_and_field_values(offl
 
     new_owner = upload(
         users, "跨工单复核说明.md",
-        "工单 RP-514。工单 RP-516 为包装箱型号复核工单。本工单复检间隔：13 天。",
+        "工单 RP-514。工单 RP-516。包装箱型号复核。本工单复检间隔：13 天。",
     )
     bracketed_value = upload(
         users, "装箱型号说明.md",
@@ -440,3 +440,84 @@ def test_demo_does_not_infer_ownership_from_conflicting_roles_and_purpose(offlin
             rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
             assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
             assert rejection["citations"] == []
+
+
+def test_demo_separates_inline_record_facts_from_unproven_inheritance(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    rounds = upload(
+        users, "归属未明确的分批校准.md",
+        "工单 KT-4208 调试周期：18 天。调试周期须经班组批准。负载：300 千克。\n"
+        "巡回记录：KT-4209 调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
+    )
+    upload(
+        users, "归属未明确的跨工单复核.md",
+        "工单 RP-514。工单 RP-516 为包装箱型号复核工单。本工单复检间隔：13 天。",
+    )
+    for question, unavailable in (
+        ("KT-4209 的负载是多少？", "1,250"),
+        ("RP-514 的复检间隔是多少？", "13"),
+        ("RP-516 的复检间隔是多少？", "13"),
+    ):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert answer["citations"] == []
+        assert unavailable not in answer["answer"]
+
+    first_load = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 的负载是多少？")
+    assert documents(first_load) == {rounds}
+    assert "300 千克" in first_load["answer"] and "1,250" not in first_load["answer"]
+    inline = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4209 的调试周期是多少？")
+    assert documents(inline) == {rounds}
+    assert "71 天" in inline["answer"] and "18 天" not in inline["answer"]
+
+
+def test_demo_requires_unambiguous_ownership_for_later_sentences(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    controls = (
+        ("明确复核工单.md", "工单 XA-520。工单 XA-522。包装箱型号复核。本工单复检间隔：13 天。", "XA-522"),
+        ("校验记录事实.md", "工单 XC-540。校验记录：XC-542 复检间隔：13 天。", "XC-542"),
+    )
+    for name, text, code in controls:
+        record = upload(users, name, text)
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert documents(result) == {record} and "13 天" in result["answer"]
+
+    location = upload(users, "库位明确.md", "工单 XE-590。保管地点：B2 恒温柜。")
+    stored = sync_answer(users.client, users.space_id, users.parent.auth, "XE-590 的保管地点在哪里？")
+    assert documents(stored) == {location} and "B2 恒温柜" in stored["answer"]
+
+    examples = (
+        (
+            "工单与型号声明冲突.md", "工单 XB-530。工单 XB-532 为包装箱型号仅用于本工单。",
+            ("XB-530", "XB-532"),
+        ),
+        (
+            "仅供校验记录.md", "工单 XD-550。仅供校验记录：XD-552 使用工位：北区。",
+            ("XD-550", "XD-552"),
+        ),
+        (
+            "括注列举两种角色.md", "工单 UA-610。UA-612（包装箱型号，或复核工单）已登记。",
+            ("UA-610", "UA-612"),
+        ),
+        (
+            "括注反向列举两种角色.md", "工单 UB-620。UB-622（复核工单，或包装箱型号）已登记。",
+            ("UB-620", "UB-622"),
+        ),
+        (
+            "直接声明角色未选定.md", "工单 UC-630。工单 UC-632 为包装箱型号或复核工单。",
+            ("UC-630", "UC-632"),
+        ),
+        (
+            "用途中同行字段.md", "工单 UD-640。仅供校验记录：UD-642 使用　工位：北区。",
+            ("UD-640", "UD-642"),
+        ),
+        (
+            "裸编号类型不明确.md", "工单 UE-650。UE-652 为备用包装箱。",
+            ("UE-650", "UE-652"),
+        ),
+    )
+    for name, text, codes in examples:
+        upload(users, name, f"{text}本工单复检间隔：13 天。")
+        for code in codes:
+            result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+            assert result["citations"] == []
+            assert "13" not in result["answer"]
