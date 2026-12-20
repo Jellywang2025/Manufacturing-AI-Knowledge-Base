@@ -123,8 +123,9 @@ def history(
         query, at=SettlementRevision.created_at, status=literal("recorded"),
         actor=SettlementRevision.user_id,
         text=(SettlementRevision.explanation, SettlementRevision.username),
-    ).order_by(SettlementRevision.version.desc())
-    return history_views(db, context, db.scalars(page.apply(db, query, response)).all())
+    )
+    rows = page.scalars(db, query, response, SettlementRevision.version.desc())
+    return history_views(db, context, rows)
 
 
 def history_views(

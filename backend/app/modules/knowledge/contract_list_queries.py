@@ -1,6 +1,7 @@
 """合同台账列表的数据库投影。身份仍由原投影与冲突消解逻辑判定。"""
 
 from datetime import date
+from functools import cache
 from sqlite3 import Connection
 from typing import Any
 
@@ -18,6 +19,7 @@ from sqlalchemy import (
     select,
     union_all,
 )
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 from sqlalchemy.sql.selectable import Subquery
 
 from app.core.policy import PermissionContext
@@ -117,13 +119,62 @@ def trim(expression: Any, postgres: bool, *, matching: bool = False):
 def signed_day(expression: Any, *, postgres: bool):
     if not postgres:
         return func.contract_iso_day(expression)
+
     value = trim(expression, postgres)
-    # 日期和完整时间戳均保留原文中的签约日期，不按 UTC 折算。
-    day = case(
-        (value.op("~")(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}($|[^0-9].+$)"), func.left(value, 10)),
-        (value.op("~")(r"^[0-9]{8}($|[^0-9].+$)"), func.left(value, 8)),
+    date_parts = cast(func.regexp_match(
+        value, r"^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})(.*)$",
+    ), ARRAY(Text))
+    calendar = func.regexp_replace(date_parts[1], r"^([0-9]{4})([0-9]{2})([0-9]{2})$", r"\1-\2-\3")
+    week_parts = cast(func.regexp_match(
+        value, r"^([0-9]{4})-?W(0[1-9]|[1-4][0-9]|5[0-3])(?:-?([1-7]))?(.*)$",
+    ), ARRAY(Text))
+    week_text = func.concat(week_parts[1], "-", week_parts[2], "-", func.coalesce(week_parts[3], "1"))
+    week_date = case(
+        (week_parts[1] != "0000", func.to_date(week_text, "IYYY-IW-ID")),
     )
-    return case((func.pg_input_is_valid(day, "date"), cast(day, Date)))
+    day = case(
+        (func.pg_input_is_valid(calendar, "date"), cast(calendar, Date)),
+        (func.to_char(week_date, "IYYY-IW-ID") == week_text, week_date),
+    )
+    tail = func.coalesce(date_parts[2], week_parts[4])
+    # fromisoformat 接受业务日后单字符分隔的 ISO 时刻；验证完整尾部，杜绝无效文本只凭前缀入页。
+    remainder = func.substr(tail, 2)
+    valid_shape = remainder.op("~")(
+        r"^[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?)?$"
+    )
+    full_time = func.regexp_replace(remainder, r"^([0-9]{2})(?=Z|[+-]|$)", r"\1:00")
+    return case(
+        (tail == "", day),
+        (valid_shape & func.pg_input_is_valid(
+            func.concat(cast(day, Text), "T", full_time), "timestamp with time zone",
+        ), day),
+    )
+
+
+@cache
+def unicode_casefold() -> dict[str, str]:
+    return {
+        character: folded
+        for code in range(128, 0x110000)
+        if (character := chr(code)) != (folded := character.casefold())
+    }
+
+
+def postgres_casefold(expression: Any):
+    # PostgreSQL lower() 不支持多码位折叠。对非 ASCII 字符应用同一 Python Unicode 字表。
+    capital = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    ascii_folded = func.translate(expression, capital, capital.lower())
+    chars = func.unnest(func.string_to_array(ascii_folded, None)).table_valued(
+        "character", with_ordinality="position",
+    ).render_derived()
+    mapped = literal(unicode_casefold(), type_=JSONB).op("->>")(chars.c.character)
+    unicode_folded = select(func.string_agg(
+        func.coalesce(mapped, chars.c.character), aggregate_order_by(literal(""), chars.c.position),
+    )).scalar_subquery()
+    return case(
+        (func.octet_length(expression) == func.length(expression), ascii_folded),
+        else_=unicode_folded,
+    )
 
 
 def contract_rows(
@@ -250,7 +301,7 @@ def contract_rows(
         if customers is None:
             return None
         name = customers.c.name
-        name = func.lower(name) if pg else func.contract_fold(name)
+        name = postgres_casefold(name) if pg else func.contract_fold(name)
         query = query.join(customers, customers.c.code == rows.c.customer_code).where(
             name.contains(customer_name, autoescape=True),
         )
@@ -275,8 +326,6 @@ def sql_settlement_key(table: str, batch: Any, source_no: Any, witness: Any, num
             else_=escaped + func.to_hex(55296 + wide.op(">>")(10))
             + escaped + func.to_hex(56320 + wide.op("&")(1023)),
         )
-        from sqlalchemy.dialects.postgresql import aggregate_order_by
-
         unicode_json = select(func.string_agg(
             character, aggregate_order_by(literal(""), chars.c.position),
         )).scalar_subquery()

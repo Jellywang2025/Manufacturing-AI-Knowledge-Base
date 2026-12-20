@@ -191,7 +191,7 @@ def list_batches(
         query, at=IngestionBatch.created_at, status=IngestionBatch.status,
         text=(IngestionBatch.filename, IngestionBatch.target_table, IngestionBatch.source_system),
     )
-    rows = db.scalars(page.apply(db, query.order_by(IngestionBatch.id.desc()), response))
+    rows = page.scalars(db, query, response, IngestionBatch.id.desc())
     return [BatchView.model_validate(row) for row in rows]
 
 

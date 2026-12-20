@@ -1,11 +1,15 @@
 from datetime import date, timedelta
 from decimal import Decimal
+from io import BytesIO
+from os import environ
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from knowledge_qa_support import ask, recognized, upload_original
+from knowledge_qa_support import recognized, upload_original
+from openpyxl import Workbook
 from test_system_contract import (
     API,
     assert_status,
@@ -78,10 +82,10 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
         assert_status(client.get(f"{private}/preview", headers=commerce), 403, 404)
         assert_status(client.get(f"{private}/preview", headers=sales), 403, 404)
         recognized(client, chair, case["document_ids"]["terms"])
-        question = ask(client, chair, case["knowledge_space_id"], "HX-HT001 客户签收对账核对多少件？")
+        question = observe_answer(client, chair, case["knowledge_space_id"], "HX-HT001 客户签收对账核对多少件？")
         assert question["citations"]
         assert all(row["document_id"] == case["document_ids"]["terms"] for row in question["citations"])
-        refusal = ask(client, sales, case["knowledge_space_id"], "HX-HT002 保密结算底价是多少？")
+        refusal = observe_answer(client, sales, case["knowledge_space_id"], "HX-HT002 保密结算底价是多少？")
         assert refusal["citations"] == []
 
         contract = next(row for row in details["receivables"] if row["contract_no"] == "HX-HT001")
@@ -124,7 +128,21 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
 
         repair_signoff(client, sales, fde, day)
         activate_ruling(client, chair, case["ruling_card_id"], day)
-        assert_case_export(client, chair, day)
+        report = assert_case_export(client, chair, day)
+        shared_with = sign_in("销售总监")
+        share = client.post(f"{report}/share", headers=chair, json={
+            "user_ids": [accounts["销售总监"]["user_id"]], "department_ids": [],
+            "acknowledge_restricted": True,
+        })
+        assert_status(share, 204)
+        share_events = client.get(f"{report}/share-history", headers=chair, params={"limit": 1})
+        assert_status(share_events, 200)
+        assert share_events.headers["X-Total-Count"] == "1"
+        assert share_events.json()[0]["diff"]["after"]["user_ids"] == [accounts["销售总监"]["user_id"]]
+        assert_status(client.get(f"{report}/share-history", headers=shared_with), 404)
+        owner_audit = client.get(panorama, headers=chair, params={"category": "business", "kind": "report_share"})
+        assert_status(owner_audit, 200)
+        assert owner_audit.json()["total"] == 1
 
 
 def repair_signoff(
@@ -138,12 +156,28 @@ def repair_signoff(
         "degradation_strategy": "凭据不足暂不确认延期",
     })
     assert_status(gap, 201)
-    data = f"shipment_no,signed_date\nHX-SH002,{(day - timedelta(days=11)).isoformat()}\n"
-    uploaded = client.post(
-        f"{gaps}/{gap.json()['id']}/supplements", headers=sales,
-        files={"file": ("签收补录.csv", data.encode(), "text/csv")},
-    )
-    assert_status(uploaded, 201)
+    def upload_date(signed_on: date) -> None:
+        book = Workbook()
+        sheet = book.active
+        assert sheet is not None
+        sheet.append(["shipment_no", "signed_date"])
+        sheet.append(["HX-SH002", signed_on.isoformat()])
+        with BytesIO() as content:
+            book.save(content)
+            uploaded = client.post(
+                f"{gaps}/{gap.json()['id']}/supplements", headers=sales,
+                files={"file": ("签收补录.xlsx", content.getvalue(), XLSX_MIME)},
+            )
+        assert_status(uploaded, 201)
+
+    for offset in (11, 10):
+        signed_on = day - timedelta(days=offset)
+        upload_date(signed_on)
+        latest = client.get(f"{API}/analysis/overview", headers=fde).json()
+        second = next(order for order in latest["orders"] if order["sales_order_no"] == "SO-002")
+        assert second["labels"] == []
+        assert second["shipments"][0]["signed_date"] == signed_on.isoformat()
+        assert Decimal(second["shipments"][0]["signed_quantity"]) == 90
     after = client.get(f"{API}/ingestion/quality/checks/latest", headers=fde)
     assert_status(before, 200)
     assert_status(after, 200)
@@ -152,9 +186,6 @@ def repair_signoff(
     assert any(row["issue_type"] == "missing_receipt_date" for row in before.json()["issues"])
     assert not any(row["issue_type"] == "missing_receipt_date" for row in after_check["issues"])
     assert after_check["alignment_rate"] >= before.json()["alignment_rate"]
-    latest = client.get(f"{API}/analysis/overview", headers=fde).json()
-    second = next(order for order in latest["orders"] if order["sales_order_no"] == "SO-002")
-    assert second["labels"] == []
 
 
 def activate_ruling(client: TestClient, auth: dict[str, str], card: int, day: date) -> None:
@@ -171,7 +202,7 @@ def activate_ruling(client: TestClient, auth: dict[str, str], card: int, day: da
     assert_status(confirmed, 201)
 
 
-def assert_case_export(client: TestClient, auth: dict[str, str], day: date) -> None:
+def assert_case_export(client: TestClient, auth: dict[str, str], day: date) -> str:
     run = client.post(
         f"{API}/analysis/otc/runs", headers=auth,
         json={"scene": "fulfillment", "business_date": day.isoformat()},
@@ -189,6 +220,7 @@ def assert_case_export(client: TestClient, auth: dict[str, str], day: date) -> N
     assert_status(exported, 200)
     assert exported.json()["snapshot"] == current.json()["snapshot"]
     assert exported.json()["snapshot"]["ruling_version_id"] is not None
+    return report
 
 
 @pytest.mark.slow
@@ -241,6 +273,12 @@ def test_otc_workbook_manual_upload_through_report(
             ],
         })
         assert_status(ruling, 201)
+        pending = client.get(f"{API}/ontology/rulings", headers=chair, params={
+            "status": "pending", "from": f"{day.isoformat()}T00:00:00+08:00", "limit": 1,
+        })
+        assert_status(pending, 200)
+        assert pending.headers["X-Total-Count"] == "1"
+        assert pending.json()[0]["id"] == ruling.json()["id"]
         activate_ruling(client, chair, ruling.json()["id"], day)
         space = client.post(
             f"{API}/knowledge/spaces", headers=auth,
@@ -253,7 +291,7 @@ def test_otc_workbook_manual_upload_through_report(
             scope_type="COMPANY",
         )
         recognized(client, chair, doc)
-        answer = ask(client, chair, space.json()["id"], "HX-HT001 客户签收数量是多少件？")
+        answer = observe_answer(client, chair, space.json()["id"], "HX-HT001 客户签收数量是多少件？")
         assert answer["citations"][0]["document_id"] == doc
         assert_case_export(client, chair, day)
 
@@ -294,3 +332,88 @@ def test_otc_storage_failure_rolls_back_and_can_be_retried_on_another_business_d
         })
         assert_status(ledger, 200)
         assert ledger.json()[0]["signed_date"] == (january - timedelta(days=62)).isoformat()
+
+
+def observe_answer(client: TestClient, auth: dict[str, str], space_id: int, question: str):
+    path = f"{API}/knowledge/spaces/{space_id}/questions"
+    answer = client.post(path, headers=auth, json={"question": question})
+    for attempt in range(2):
+        if answer.status_code != 409 or answer.json().get("detail") not in (
+            "问答检索暂忙，请稍后重试", "问答索引暂未就绪，请稍后重试",
+        ):
+            break
+        print(f"华兴问答第 {attempt + 1} 次返回 409：{answer.json()['detail']}")
+        sleep(0.5)
+        answer = client.post(path, headers=auth, json={"question": question})
+    assert_status(answer, 201)
+    return answer.json()
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not (environ.get("OCR_PYTHON") and environ.get("OCR_MODELS_DIR")),
+                    reason="需配置项目冻结的离线 OCR 运行时和权重")
+def test_otc_red_seal_requires_manual_value_and_preserves_corrected_citation(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        response = client.post(f"{API}/workspaces/sandbox/otc", headers=headers(token),
+                               json={"code": "huaxing-ocr"})
+        assert_status(response, 201)
+        case = response.json()
+        workspace = case["workspace"]["id"]
+        accounts = {account["role"]: account for account in case["accounts"]}
+
+        def auth(role: str) -> dict[str, str]:
+            account = accounts[role]
+            session = login(client, account["username"], account["initial_password"])
+            return headers(session["access_token"], workspace)
+
+        finance, chair = auth("财务专员"), auth("老板")
+        document_id = case["document_ids"]["red_seal"]
+        document = f"{API}/knowledge/documents/{document_id}"
+        space_id = case["knowledge_space_id"]
+        deadline = monotonic() + 150
+        state = "QUEUED"
+        while monotonic() < deadline:
+            progress = client.get(f"{document}/recognition", headers=finance)
+            assert_status(progress, 200)
+            state = progress.json()["status"]
+            if state in ("READY", "FAILED"):
+                break
+            sleep(0.5)
+        assert state == "READY"
+        assert not has_formal_amount(client, finance, document, "780000")
+        correct_scan_amount(client, finance, space_id, document_id, "780000")
+        old = observe_answer(client, chair, space_id, "HX-HT001 合同总金额是多少？")
+        sources = [row for row in old["citations"] if row["document_id"] == document_id]
+        assert any(row["evidence_id"] and row["page_no"] == 1 and row["bbox"] for row in sources)
+        correct_scan_amount(client, finance, space_id, document_id, "180000")
+        reloaded = client.get(f"{API}/knowledge/spaces/{space_id}/questions/{old['id']}", headers=chair)
+        assert_status(reloaded, 200)
+        assert reloaded.json()["answer"] == old["answer"]
+        revised = [row for row in reloaded.json()["citations"]
+                   if row.get("corrected") and row["document_id"] == document_id]
+        assert any(str(row["replacement"]["value"]) == "180000" and row["bbox"] for row in revised)
+
+
+def has_formal_amount(client: TestClient, auth: dict[str, str], document: str, amount: str) -> bool:
+    response = client.get(f"{document}/formal-evidence", headers=auth)
+    assert_status(response, 200)
+    return any(row["field"] == "contract_total" and str(row["value"]) == amount for row in response.json())
+
+
+def correct_scan_amount(
+    client: TestClient, auth: dict[str, str], space_id: int, document_id: int, value: str,
+) -> None:
+    queue = client.get(f"{API}/knowledge/spaces/{space_id}/review-items", headers=auth)
+    assert_status(queue, 200)
+    item = next(row for row in queue.json()
+                if row["document_id"] == document_id and row["field"] == "contract_total")
+    anchor = next(row for row in item["evidence"] or item["context"] if "合同总金额" in row["text"])
+    document = f"{API}/knowledge/documents/{document_id}"
+    confirmed = client.post(f"{document}/review-decisions", headers=auth, json={"items": [
+        {"item_id": item["id"], "action": "CORRECT", "value": value, "revision": item["revision"],
+         "source": {"page_no": anchor["page_no"], "bbox": anchor["bbox"], "text": f"合同总金额：{value}元"}},
+    ]})
+    assert_status(confirmed, 204)
+    assert has_formal_amount(client, auth, document, value)

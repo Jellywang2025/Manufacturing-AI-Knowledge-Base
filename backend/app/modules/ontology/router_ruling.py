@@ -3,7 +3,7 @@ from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
-from sqlalchemy import func, literal, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import Filters, ListPage
@@ -35,6 +35,7 @@ from app.modules.ontology.ruling_service import (
     eligible_owners,
     ensure_current_access,
     lock_sqlite,
+    ruling_history_fields,
     stage_card,
 )
 from app.modules.ontology.ruling_sources import (
@@ -90,18 +91,13 @@ def _card(db: Session, context: Read, card_id: int, *, write: bool = False) -> R
 def cards(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
 ) -> list[CardSummary]:
-    latest_confirmation = (
-        select(func.max(RulingVersion.confirmed_at))
-        .where(RulingVersion.card_id == RulingCard.id).scalar_subquery()
-    )
+    workspace_id = context.selected_workspace()
+    created_at, status = ruling_history_fields(workspace_id)
     query = filters.apply(
-        select(RulingCard).where(RulingCard.workspace_id == context.selected_workspace()),
-        at=latest_confirmation, status=literal("registered"),
-        actor=RulingCard.owner_user_id, text=(RulingCard.name,),
+        select(RulingCard).where(RulingCard.workspace_id == workspace_id),
+        at=created_at, status=status, actor=RulingCard.owner_user_id, text=(RulingCard.name,),
     )
-    return [card_summary(card) for card in db.scalars(
-        page.apply(db, query.order_by(RulingCard.id.desc()), response)
-    )]
+    return [card_summary(card) for card in page.scalars(db, query, response, RulingCard.id.desc())]
 
 
 @router.get("/creation-options")
@@ -165,7 +161,7 @@ def versions(
         query, at=RulingVersion.confirmed_at, status=RulingVersion.method,
         actor=RulingVersion.confirmed_by, text=(RulingVersion.definition, RulingVersion.confirmed_by_name),
     )
-    rows = db.scalars(page.apply(db, query.order_by(RulingVersion.effective_on.desc()), response))
+    rows = page.scalars(db, query, response, RulingVersion.effective_on.desc())
     return [VersionView.model_validate(row) for row in rows]
 
 

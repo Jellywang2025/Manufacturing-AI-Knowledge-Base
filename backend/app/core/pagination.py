@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime
@@ -54,18 +54,37 @@ class Page:
     limit: Annotated[int | None, Query(ge=1, le=200)] = None
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0
 
-    def apply[Row: tuple[Any, ...]](
-        self, db: Session, statement: Select[Row], response: Response, *, default_limit: int | None = None
-    ) -> Select[Row]:
-        response.headers["X-Total-Count"] = str(count_rows(db, statement))
-        return statement.offset(self.offset).limit(self.limit or default_limit)
+    def rows[Row: tuple[Any, ...]](
+        self, db: Session, statement: Select[Row], response: Response, *order: ColumnElement[Any],
+        default_limit: int | None = None,
+    ) -> list[Row]:
+        ranked = statement.order_by(None).add_columns(
+            func.row_number().over(order_by=order).label("_history_position"),
+        ).cte()
+        total = select(func.count().label("_history_total")).select_from(ranked).cte()
+        page = (
+            select(ranked).order_by(ranked.c._history_position)
+            .offset(self.offset).limit(self.limit or default_limit).subquery()
+        )
+        query = (
+            select(page, total.c._history_total).select_from(total.outerjoin(page, true()))
+            .order_by(page.c._history_position)
+        )
+        result = db.execute(
+            statement.add_columns(ranked.c._history_position, total.c._history_total)
+            .from_statement(query),
+        ).all()
+        response.headers["X-Total-Count"] = str(result[0][-1])
+        return [cast(Row, tuple(row[:-2])) for row in result if row[-2] is not None]
+
+    def scalars[Value](
+        self, db: Session, statement: Select[tuple[Value]], response: Response,
+        *order: ColumnElement[Any], default_limit: int | None = None,
+    ) -> list[Value]:
+        return [row[0] for row in self.rows(db, statement, response, *order, default_limit=default_limit)]
 
 
 ListPage = Annotated[Page, Depends(Page)]
-
-
-def count_rows(db: Session, statement: Select[Any]) -> int:
-    return db.scalar(select(func.count()).select_from(statement.order_by(None).subquery())) or 0
 
 
 def counted_page(

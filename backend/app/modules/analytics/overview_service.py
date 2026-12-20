@@ -203,6 +203,7 @@ def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter
 def supplemental_receipt_dates(
     db: Session, warehouse: AnalyticsWarehouse, shipment_numbers: set[str],
 ) -> dict[str, date]:
+    """按已授权且唯一关联的发货单读取各自最近一次成功补录。"""
     raw = warehouse.warehouse.raw
     if raw is None or not shipment_numbers:
         return {}
@@ -210,15 +211,19 @@ def supplemental_receipt_dates(
     for batch, (kind, table) in supplement_targets(db, warehouse.context.selected_workspace()).items():
         if kind == RECEIPT:
             sources[table].append(batch)
-    choices: dict[str, set[date]] = defaultdict(set)
+    latest: dict[str, tuple[int, date]] = {}
     for table, batches in sources.items():
-        for number, value in raw.rows(
-            table, ("shipment_no", "signed_date"), batches,
+        for batch, number, value in raw.rows(
+            table, ("ingest_batch_id", "shipment_no", "signed_date"), batches,
             relation=RawFilter("shipment_no", shipment_numbers),
         ):
-            if (day := date_value(value)) is not None:
-                choices[text_value(number)].add(day)
-    return {number: next(iter(dates)) for number, dates in choices.items() if len(dates) == 1}
+            assert isinstance(batch, int)
+            number = text_value(number)
+            day = date_value(value)
+            if day is not None and (number not in latest or batch >= latest[number][0]):
+                latest[number] = batch, day
+    return {number: day for number, (_, day) in latest.items()}
+
 
 
 def order_views(
@@ -277,14 +282,27 @@ def order_views(
         receipt_fields,
         activity=("customer_signed_at", current_receipt),
     )
+    receipt_details = group_by(receipts, "shipment_no")
     corrections = supplemental_receipt_dates(db, warehouse, set(unique_dates)) if db else {}
     for shipment in shipment_rows:
         number = text_value(shipment["shipment_no"])
-        if not text_value(shipment["customer_signed_at"]) and (
-            signed_on := corrections.get(number)
-        ) is not None and signed_on <= today:
-            shipment["customer_signed_at"] = signed_on
-    receipt_details = group_by(receipts, "shipment_no")
+        shipped_on = unique_dates.get(number)
+        signed_on = corrections.get(number)
+        if (
+            shipped_on is None or signed_on is None or not shipped_on <= signed_on <= today
+            or number in incomplete_receipts or text_value(shipment["customer_signed_at"])
+            or quantity(shipment["signed_quantity"]) is None
+        ):
+            continue
+        # 已存在的有效原始签收或明细优先，原始日期间的冲突交给原有核验逻辑。
+        if any(
+            (original_day := business_event_date(detail["customer_signed_at"])) is not None
+            and shipped_on <= original_day <= today
+            and quantity(detail["signed_quantity"]) is not None
+            for detail in receipt_details.get(number, ())
+        ):
+            continue
+        shipment["customer_signed_at"] = signed_on
     related = group_by(shipment_rows, "sales_order_no")
     orders = []
     for number, rows in sorted(source.items()):

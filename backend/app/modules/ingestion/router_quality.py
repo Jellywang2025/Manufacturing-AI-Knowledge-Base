@@ -135,7 +135,7 @@ def list_checks(
         at=QualityRun.created_at, status=literal("completed"),
         text=(literal("数据质量体检"), cast(QualityRun.id, String)),
     )
-    runs = db.scalars(page.apply(db, query.order_by(QualityRun.id.desc()), response))
+    runs = page.scalars(db, query, response, QualityRun.id.desc())
     return [QualitySummary.model_validate(run) for run in runs]
 
 
@@ -223,7 +223,7 @@ def list_gaps(
         select(DataGap).where(DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None)),
         at=DataGap.created_at, status=DataGap.status, text=(DataGap.title, DataGap.owner_name),
     )
-    rows = db.scalars(page.apply(db, query.order_by(DataGap.id.desc()), response)).all()
+    rows = page.scalars(db, query, response, DataGap.id.desc())
     return gaps.gap_views(db, workspace_id, rows)
 
 
@@ -265,7 +265,7 @@ def list_gap_supplements(
             id=row.id, filename=row.filename, status=row.status,
             row_count=row.row_count, created_at=as_utc(row.created_at),
         )
-        for row in db.scalars(page.apply(db, query.order_by(DataGapSupplement.id.desc()), response))
+        for row in page.scalars(db, query, response, DataGapSupplement.id.desc())
     ]
 
 

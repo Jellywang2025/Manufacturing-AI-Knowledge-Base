@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, JsonValue
-from sqlalchemy import Integer, String, case, cast, func, literal, null, select, union_all
+from sqlalchemy import Integer, String, cast, func, literal, null, select, union_all
 
 from app.core.pagination import Filters, ListPage, counted_page
 from app.core.policy import PermissionContext, WebContext, current_web_credential_condition
@@ -39,6 +39,7 @@ from app.modules.ontology.mapping_schemas import Draft
 from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.ontology.ruling_service import READ as RULING_READ
+from app.modules.ontology.ruling_service import ruling_history_fields
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.audit_history import visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
@@ -186,24 +187,12 @@ def history(
             extra_text=(MappingVersion.yaml,),
         )
     if include("rulings", RULING_READ, all_company=True):
-        issuer_event = (
-            select(AuditLog.created_at)
-            .where(
-                AuditLog.workspace_id == workspace_id, AuditLog.action == "ontology.ruling.create",
-                AuditLog.resource_id == RulingCard.id,
-            )
-            .order_by(AuditLog.id)
-            .limit(1)
-            .scalar_subquery()
-        )
-        confirmed = select(RulingVersion.id).where(
-            RulingVersion.card_id == RulingCard.id,
-        ).exists()
+        issuer_event, card_status = ruling_history_fields(workspace_id)
         add(
             "rulings", "ruling_card",
             select(RulingCard).where(RulingCard.workspace_id == workspace_id, issuer_event.is_not(None)),
             RulingCard.id, issuer_event, RulingCard.name,
-            case((confirmed, "confirmed"), else_="pending"),
+            card_status,
             actor=RulingCard.owner_user_id, permission=RULING_READ,
         )
         add(
@@ -413,11 +402,11 @@ def report_share_history(
     query = filters.apply(
         query, at=AuditLog.created_at, status=AuditLog.action, actor=AuditLog.user_id,
         text=(AuditLog.actor_name, AuditLog.action),
-    ).order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+    )
     return [
         ShareEvent(
             id=row.id, action=row.action, actor_id=row.user_id,
             created_at=as_utc(row.created_at), diff=row.diff,
         )
-        for row in db.scalars(page.apply(db, query, response))
+        for row in page.scalars(db, query, response, AuditLog.created_at.desc(), AuditLog.id.desc())
     ]

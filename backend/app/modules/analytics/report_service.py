@@ -142,10 +142,10 @@ def list_reports(
         visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at),
         at=AnalysisReport.saved_at, status=AnalysisRun.scene, actor=AnalysisReport.user_id,
         text=(AnalysisReport.title,),
-    ).order_by(AnalysisReport.id.desc())
+    )
     return [
         summary(report, scene, generated_at, context)
-        for report, scene, generated_at in db.execute(page.apply(db, query, response))
+        for report, scene, generated_at in page.rows(db, query, response, AnalysisReport.id.desc())
     ]
 
 

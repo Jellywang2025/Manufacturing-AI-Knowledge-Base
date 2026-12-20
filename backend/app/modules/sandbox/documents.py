@@ -36,7 +36,8 @@ def scan_pdf(lines: tuple[str, ...], *, sealed: bool = False) -> bytes:
         for index, line in enumerate(lines):
             draw.text((135, 170 + index * 160), line, fill="#171818", font=font)
         if sealed:
-            draw.ellipse((635, 610, 815, 788), outline="#ba2832", width=11)
+            draw = ImageDraw.Draw(page, "RGBA")
+            draw.ellipse((635, 610, 815, 788), outline=(194, 32, 40, 75), width=11)
             stamp_font = ImageFont.truetype(chinese_font_path(), size=28)
             draw.text((671, 733), "合同专用章", fill="#ba2832", font=stamp_font)
         with BytesIO() as stream:

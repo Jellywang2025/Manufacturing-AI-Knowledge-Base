@@ -122,8 +122,8 @@ def history(
         visible, at=Question.created_at, status=literal("answered"), actor=Question.asked_by,
         text=(Question.question,),
     )
-    selected = page.apply(db, visible.order_by(Question.id.desc()), response, default_limit=50)
-    result = [question_view(db, context, question) for question in db.scalars(selected)]
+    selected = page.scalars(db, visible, response, Question.id.desc(), default_limit=50)
+    result = [question_view(db, context, question) for question in selected]
     service.space_for(db, context, space_id, operation=READ)
     final = visible_questions(context, space_id).with_only_columns(Question.id)
     readable = set(db.scalars(final.where(Question.id.in_([item["id"] for item in result]))))

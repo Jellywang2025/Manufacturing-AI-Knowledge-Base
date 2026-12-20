@@ -166,3 +166,35 @@ def test_contract_and_history_paginate_100k_postgres(
                     assert total == 90000
                     assert len(items) == (0 if offset == 90000 else 20)
                     assert elapsed <= 1.0
+
+
+@pytest.mark.slow
+def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with qa_database() as url:
+        monkeypatch.setenv("DATABASE_URL", url)
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "history-filter", "合同字段口径验证厂")
+            auth = headers(token, workspace["id"])
+            mapping = landed_mapping(client, auth, merged=False)
+            land_sheet(client, auth, "customers", ["customer_no", "customer_name"], [
+                ("C-GERMAN", "Straße 汉字"),
+            ])
+            land_sheet(client, auth, "contracts", [
+                "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+            ], [
+                ("ISO-WEEK", "C-GERMAN", "direct", "2026-W49-1", 100),
+                ("ISO-COMPACT", "C-GERMAN", "direct", "20261130", 100),
+                ("ISO-STAMP", "C-GERMAN", "direct", "2026-11-30T12:30:00+08:00", 100),
+                ("INVALID-TAIL", "C-GERMAN", "direct", "2026-11-30无效尾缀", 100),
+                ("INVALID-DAY", "C-GERMAN", "direct", "2026-11-31", 100),
+            ])
+            activate(client, auth, mapping)
+            page = client.get(f"{API}/knowledge/contracts", headers=auth, params={
+                "customer_name": "STRASSE", "signed_from": "2026-11-30", "signed_to": "2026-11-30",
+            })
+            assert page.status_code == 200
+            assert page.headers["X-Total-Count"] == "3"
+            assert [row["contract_no"] for row in page.json()] == ["ISO-COMPACT", "ISO-STAMP", "ISO-WEEK"]

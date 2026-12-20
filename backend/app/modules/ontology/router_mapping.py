@@ -180,7 +180,7 @@ def list_versions(
         at=MappingVersion.created_at, status=literal("published"), actor=MappingVersion.created_by,
         text=(MappingVersion.yaml, cast(MappingVersion.id, String)),
     )
-    return db.scalars(page.apply(db, query.order_by(MappingVersion.id.desc()), response)).all()
+    return page.scalars(db, query, response, MappingVersion.id.desc())
 
 
 @router.get("/versions/{version_id}", response_model=VersionView)

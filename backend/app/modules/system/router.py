@@ -14,7 +14,7 @@ from sqlalchemy import Select, or_, select
 
 from app.core.audit_actions import AuditActionRegistry
 from app.core.crypto import CredentialCipher
-from app.core.pagination import count_rows
+from app.core.pagination import Page
 from app.core.policy import (
     Context,
     PermissionContext,
@@ -768,11 +768,8 @@ def list_audit_logs(
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: PageOffset = 0,
 ) -> list[AuditView]:
-    response.headers["X-Total-Count"] = str(count_rows(db, query))
-    return [
-        audit_view(request, row)
-        for row in db.scalars(query.order_by(*AUDIT_ORDER).offset(offset).limit(limit))
-    ]
+    page = Page(limit=limit, offset=offset)
+    return [audit_view(request, row) for row in page.scalars(db, query, response, *AUDIT_ORDER)]
 
 
 def csv_cell(value: object) -> object:

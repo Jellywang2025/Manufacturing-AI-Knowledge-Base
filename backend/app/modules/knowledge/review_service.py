@@ -1557,7 +1557,6 @@ def calibration_logs(
         select(CalibrationLog, User.username)
         .outerjoin(User, User.id == CalibrationLog.actor_id)
         .where(CalibrationLog.document_id == document_id)
-        .order_by(CalibrationLog.id)
     )
     if log_id is not None:
         query = query.where(CalibrationLog.id == log_id)
@@ -1566,8 +1565,11 @@ def calibration_logs(
             query, at=CalibrationLog.created_at, status=literal("recorded"),
             actor=CalibrationLog.actor_id, text=(CalibrationLog.field, User.username),
         )
-    if page is not None and response is not None:
-        query = page.apply(db, query, response)
+    result = (
+        page.rows(db, query, response, CalibrationLog.id.asc())
+        if page is not None and response is not None
+        else db.execute(query.order_by(CalibrationLog.id)).tuples().all()
+    )
     return [
         {
             **event.data,
@@ -1579,5 +1581,5 @@ def calibration_logs(
             "actor_name": username,
             "created_at": as_utc(event.created_at),
         }
-        for event, username in db.execute(query)
+        for event, username in result
     ]
