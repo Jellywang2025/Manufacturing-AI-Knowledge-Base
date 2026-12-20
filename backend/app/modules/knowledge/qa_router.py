@@ -293,6 +293,10 @@ _LOCAL_PROCESS = re.compile(
     r"^(?:的)?(?:(?:核对|核验|审核|检查|登记|记录|确认|计算|校验))?(?:流程|方法|要求|步骤|规则|标准|说明)"
 )
 _LOCAL_GENERIC_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号", "id", "code"})
+_LOCAL_ASCII_LABEL = re.compile(r"[a-z]+(?:\s+[a-z]+)*")
+_LOCAL_ASCII_QUALIFIER = re.compile(
+    r"\b(?:not|no|or|nor|either|neither|without|pending|unknown|unconfirmed|unverified)\b"
+)
 
 
 def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
@@ -307,6 +311,54 @@ def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
 
 def _local_codes(text: str) -> set[str]:
     return {token[0] for token in _local_code_tokens(normalize("NFKC", text).casefold())}
+
+
+@dataclass(frozen=True)
+class _LocalInlineIdentifier:
+    subject: str
+    field: str
+    value: str
+
+    def answers(self, question: tuple[str, str] | None) -> bool:
+        return question is not None and question[0] == self.subject and question[1] in (
+            self.field, f"{self.field} number",
+        )
+
+
+def _local_inline_identifier(line: str) -> _LocalInlineIdentifier | None:
+    text = normalize("NFKC", line).casefold()
+    header, separator, _ = text.partition(":")
+    if not separator or not header.isascii():
+        return None
+    codes = list(_local_code_tokens(text))
+    if len(codes) != 2:
+        return None
+    subject, value = codes
+    heading = text[:subject.start()].rstrip()
+    after_subject = text[subject.end():value.start()].lstrip()
+    field = after_subject.removeprefix(":").strip()
+    if (
+        not heading or not text[subject.start() - 1].isspace()
+        or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
+        or text[value.end():].strip() not in {"", "."}
+        or not _LOCAL_ASCII_LABEL.fullmatch(heading) or not _LOCAL_ASCII_LABEL.fullmatch(field)
+        or _LOCAL_ASCII_QUALIFIER.search(text) or _LOCAL_REFERENCE_LABEL.search(heading)
+        or _LOCAL_NON_IDENTIFIER_LABEL.search(heading) or _LOCAL_ID_LABEL.fullmatch(heading)
+    ):
+        return None
+    return _LocalInlineIdentifier(subject[0], " ".join(field.split()), value[0])
+
+
+def _local_inline_identifier_question(question: str) -> tuple[str, str] | None:
+    text = normalize("NFKC", question).casefold()
+    subject = next(_local_code_tokens(text), None)
+    if subject is None or subject.start() or not text.endswith("?"):
+        return None
+    suffix = text[subject.end():-1]
+    field = suffix.strip()
+    if not suffix[:1].isspace() or not _LOCAL_ASCII_LABEL.fullmatch(field):
+        return None
+    return subject[0], " ".join(field.split())
 
 
 def _local_compact(text: str) -> str:
@@ -672,6 +724,7 @@ class _LocalPassage:
     local_subjects: set[str]
     inline_field: str | None
     caption: bool
+    inline_identifier: _LocalInlineIdentifier | None = None
 
 
 def _local_outer_positions(text: str) -> Iterator[int]:
@@ -840,9 +893,19 @@ def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool]]:
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
+        # 只核对完整原文行，逗号、分号或括注内的限定不能被拆掉后变成确定事实。
+        inline_identifiers = {
+            line: identifier for raw in source.excerpt.splitlines() if (line := raw.strip())
+            and (identifier := _local_inline_identifier(line)) is not None
+        } if source.evidence_id is None else {}
         for fragment, independent_declaration in _local_evidence_clauses(source.excerpt):
             clause = fragment.strip()
             if not clause:
+                continue
+            if identifier := inline_identifiers.get(clause):
+                output.append(_LocalPassage(
+                    source, clause, set(), set(), {identifier.subject}, None, False, identifier,
+                ))
                 continue
             if any(
                 separator[0] == "."
@@ -893,6 +956,11 @@ def _local_evidence(
     lookup = bool(requested) and not questions
 
     candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
+    inline_question = _local_inline_identifier_question(question)
+    inline_values = {
+        identifier.value for _, passages in candidates for passage in passages
+        if (identifier := passage.inline_identifier) and identifier.answers(inline_question)
+    }
     document_subjects: dict[int, set[str]] = {}
     local_subjects: dict[int, set[str]] = {}
     uncertain_documents: set[int] = set()
@@ -932,6 +1000,12 @@ def _local_evidence(
             if scope is None or (requested and not (requested & scope)):
                 continue
             clause = passage.clause
+            if identifier := passage.inline_identifier:
+                if len(inline_values) == 1 and identifier.answers(inline_question):
+                    excerpts.append(clause)
+                    sources[passage.source] = None
+                    answered.add(0)
+                continue
             declared = passage.local_subjects or passage.boundary
             if lookup and declared and requested & declared:
                 excerpts.append(clause)
