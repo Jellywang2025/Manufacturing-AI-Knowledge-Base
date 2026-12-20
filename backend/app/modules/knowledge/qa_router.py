@@ -360,7 +360,8 @@ def _local_requested_fields(
 def _local_declared_type(tail: str) -> tuple[str, bool]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
-        return _LOCAL_VALUE_PART.split(tail[definition.end():], maxsplit=1)[0].strip(), False
+        text, *notes = _LOCAL_VALUE_PART.split(tail[definition.end():])
+        return text.strip(), "或" in text or any(note.lstrip().startswith("或") for note in notes)
     closing = _LOCAL_CLOSING_BRACKET.get(tail[:1])
     if not closing:
         return "", False
@@ -375,7 +376,8 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
                 # 补充括注里的“本件”不声明另一对象，其他竞争角色仍须检查。
                 value_role = _LOCAL_NON_IDENTIFIER_LABEL.search(text + "," + detail)
                 object_role = _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NEW_OBJECT_MENTION.search(detail)
-                conflicting = bool(notes and value_role and object_role) or (
+                competing_type = "或" in text or any(note.lstrip().startswith("或") for note in notes)
+                conflicting = competing_type or bool(notes and value_role and object_role) or (
                     _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
                 )
                 return text.strip(), conflicting
@@ -402,7 +404,15 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
         if closing and tail.startswith(closing):
             prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
-        if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
+        if _LOCAL_REFERENCE_LABEL.search(prefix):
+            # 引用关系自身出现字段时，既不当成本件事实，也不沿用旧范围。
+            reference_field = _local_first_field(tail)
+            if _LOCAL_INLINE_FIELD.match(reference_field) or any(
+                _local_compact(reference_field).startswith(phrase) for phrase in phrases
+            ):
+                return None, None
+            continue
+        if _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
         if _LOCAL_SCOPE_REFERENCE.match(tail):
             continue
@@ -413,7 +423,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         explicit = lead or _LOCAL_ID_LABEL.fullmatch(prefix) or exact_heading
         if not explicit:
             if prefix.endswith((":", "=")):
-                if _local_compact(prefix.rstrip(" :=")) in phrases:
+                if (subjects and not heading) or _local_compact(prefix.rstrip(" :=")) in phrases:
                     continue
                 # 复合标题只能与紧接编号的行内字段相互证明。
                 field = _local_first_field(tail)
@@ -600,10 +610,13 @@ def _local_evidence(
 
     candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
     document_subjects: dict[int, set[str]] = {}
+    local_subjects: dict[int, set[str]] = {}
     for match, passages in candidates:
         known = document_subjects.setdefault(match.item.document_id, set())
+        inline = local_subjects.setdefault(match.item.document_id, set())
         for passage in passages:
             known.update(passage.boundary or ())
+            inline.update(passage.local_subjects)
 
     for index, (match, passages) in enumerate(candidates, 1):
         title = match.item.filename.rsplit(".", 1)[0]
@@ -614,7 +627,9 @@ def _local_evidence(
         # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
         inherited: set[str] | None = set()
         if formal:
-            inherited = known if len(known) == 1 else (_local_codes(title) if not known else set())
+            owner = known if len(known) == 1 else (_local_codes(title) if not known else set())
+            # 行内编号不能归属其他证据，但能反驳同件题名推断。
+            inherited = owner if local_subjects[match.item.document_id] <= owner else set()
 
         excerpts = []
         sources: dict[material.Source, None] = {}

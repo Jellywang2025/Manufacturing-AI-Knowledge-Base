@@ -4,6 +4,8 @@ from collections.abc import Iterator
 
 import pytest
 
+from app.infra.model_gateway import ModelConfig
+from app.modules.knowledge import qa_index, qa_material, qa_router
 from tests.knowledge_qa_support import recognized, upload_original
 from tests.test_04b_qa_security_contract import questions, stream_answer, sync_answer
 from tests.test_knowledge_library_contract import (
@@ -521,3 +523,51 @@ def test_demo_requires_unambiguous_ownership_for_later_sentences(offline_library
             result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
             assert result["citations"] == []
             assert "13" not in result["answer"]
+
+
+def test_demo_does_not_assign_alternatives_or_reference_facts_to_another_object(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    certain = upload(
+        users, "工单内的库位.md",
+        "工单 TF-102 保管地点：B2 恒温柜。本工单复检间隔：31 天。",
+    )
+    for question, value in (
+        ("TF-102 的保管地点在哪里？", "B2 恒温柜"), ("TF-102 的复检间隔是多少？", "31 天"),
+    ):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert documents(answer) == {certain} and value in answer["answer"]
+
+    examples = (
+        ("括注选择之一.md", "工单 TA-101。TA-102（包装箱型号，或本工单）已登记。本工单复检间隔：27 天。"),
+        ("括注倒换顺序.md", "工单 TB-101。TB-102（本工单，或包装箱型号）已登记。本工单复检间隔：27 天。"),
+        ("声明选择之一.md", "工单 TC-101。工单 TC-102 为复核工单，或包装箱型号。本工单复检间隔：27 天。"),
+        ("声明倒换顺序.md", "工单 TD-101。工单 TD-102 为包装箱型号，或复核工单。本工单复检间隔：27 天。"),
+        ("关联对象另有事实.md", "工单 TE-101。工单 TE-102。关联工单 TE-101 复检间隔：27 天。"),
+    )
+    first_codes = ("TA", "TB", "TC", "TD", "TE")
+    for (name, text), code in zip(examples, first_codes, strict=True):
+        upload(users, name, text)
+        for suffix in ("101", "102"):
+            answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code}-{suffix} 的复检间隔是多少？")
+            assert answer["citations"] == []
+            assert "27" not in answer["answer"]
+
+
+def test_inline_subject_can_disprove_formal_title_fallback() -> None:
+    config = ModelConfig(base_url="http://127.0.0.1", model_name="synthetic")
+    stamp = qa_index.Stamp(1, "v1", 1)
+    title = "AA-101 核准件.pdf"
+    bbox = (0.0, 0.0, 1.0, 1.0)
+    approved = qa_material.Source(1, bbox, "合同总价 1200 元", evidence_id=17)
+    formal = qa_index.Match(qa_material.Material(1, title, (approved,)), stamp)
+    for body_code in ("AA-102", "AA-101"):
+        line = qa_material.Source(2, bbox, f"合同校验记录：{body_code} 工位：北区。")
+        recognized_source = qa_index.Match(qa_material.Material(1, title, (line,)), stamp)
+        request = qa_router.Prepared(
+            config, "AA-101 的合同总价是多少？", None, None, matches=[formal, recognized_source],
+        )
+        facts = list(qa_router._local_evidence(request))
+        if body_code == "AA-102":
+            assert facts == []
+        else:
+            assert [(number, sources) for number, _, _, sources in facts] == [(1, (approved,))]
