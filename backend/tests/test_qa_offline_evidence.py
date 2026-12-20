@@ -7,7 +7,12 @@ import pytest
 from app.infra.model_gateway import ModelConfig
 from app.modules.knowledge import qa_index, qa_material, qa_router
 from tests.knowledge_qa_support import recognized, upload_original
-from tests.test_04b_qa_security_contract import assert_history, questions, stream_answer, sync_answer
+from tests.test_04b_qa_security_contract import (
+    assert_history,
+    questions,
+    stream_answer,
+    sync_answer,
+)
 from tests.test_knowledge_library_contract import (
     LibraryUsers,
     library_users,
@@ -905,6 +910,7 @@ def test_demo_keeps_a_reference_in_the_body_of_an_explicit_field(offline_library
 @pytest.mark.parametrize("state", [
     "“并非本件” 保管地点：恒温柜",
     "“并非本件”，保管地点：恒温柜",
+    "“并非本件”、保管地点：恒温柜",
     "并非本件的工单编号",
     "（并非本件的工单编号） 保管地点：恒温柜",
 ])

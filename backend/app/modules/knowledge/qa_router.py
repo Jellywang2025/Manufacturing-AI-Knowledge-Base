@@ -237,7 +237,7 @@ _LOCAL_IDENTITY_REFERENCE = re.compile(r"(?:本|此|该)(?:" + _LOCAL_OBJECT_ROL
 _LOCAL_UNBOUND_REFERENCE = re.compile(r"^(?:其|该(?:" + _LOCAL_OBJECT_ROLES + r"|件))")
 _LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
 _LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
-_LOCAL_ADJACENT_FIELD = re.compile(r"(?:^|(?<=[\s,，、]))[^\W\d]\w*\s*[:=]")
+_LOCAL_ADJACENT_FIELD = re.compile(r"[^\W\d]\w*\s*[:=]")
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
     r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
@@ -698,7 +698,15 @@ def _local_top_level_commas(text: str) -> Iterator[int]:
 def _local_field_parts(text: str) -> Iterator[str]:
     # 只在成对标记外拆分。字段头保留在片段中，数字的千分位不视为分隔符。
     boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
-    boundaries.update((field.start(), field.start()) for field in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD))
+    closing = _LOCAL_PAIRED_MARKS.values()
+    for field in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD):
+        index = field.start()
+        if index:
+            preceding = text[index - 1]
+            if preceding.isspace() or preceding in closing:
+                boundaries[index] = index
+            elif category(preceding).startswith("P"):
+                boundaries[index - 1] = index
     start = 0
     for end, next_start in sorted(boundaries.items()):
         if part := text[start:end].strip():
