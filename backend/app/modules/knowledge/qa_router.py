@@ -256,6 +256,7 @@ _LOCAL_SCOPE_REFERENCE = re.compile(
     r"|\s*[:=]\s*[^的以为:=]+的[^以为:=]*(?:依据|参考)$)"
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
+_LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
     r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
@@ -356,23 +357,27 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
     first = qa_index.WORD.search(text)
     subjects = set()
     for token in _local_code_tokens(text):
-        if first is not None and first.start() == token.start():
-            tail = text[token.end():].lstrip()
-            if _LOCAL_SCOPE_REFERENCE.match(tail):
-                continue
-            relation = _LOCAL_REFERENCE_LABEL.match(tail)
-            if relation and tail[relation.end():].lstrip().startswith((":", "=")):
-                return None
-            subjects.add(token[0])
-            continue
-        prefix = text[:token.start()]
+        prefix = text[:token.start()].rstrip()
+        tail = text[token.end():].lstrip()
+        closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
+        if closing and tail.startswith(closing):
+            prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
         if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
-        before, after = _local_compact(prefix), _local_compact(text[token.end():])
-        if _LOCAL_ID_LABEL.search(prefix) or _LOCAL_OBJECT_LABEL.search(prefix) or any(
-            phrase in after and phrase not in before for phrase in phrases
-        ):
-            subjects.add(token[0])
+        lead = first is not None and first.start() == token.start()
+        if not (lead or _LOCAL_ID_LABEL.search(prefix) or _LOCAL_OBJECT_LABEL.search(prefix)):
+            before, after = _local_compact(prefix), _local_compact(tail)
+            if not any(phrase in after and phrase not in before for phrase in phrases):
+                continue
+        if _LOCAL_SCOPE_REFERENCE.match(tail):
+            continue
+        definition = re.match(r"^(?:是|为|作为)\s*", tail)
+        if definition and _LOCAL_NON_IDENTIFIER_LABEL.search(tail[definition.end():]):
+            continue
+        relation = _LOCAL_REFERENCE_LABEL.match(tail)
+        if relation and tail[relation.end():].lstrip().startswith((":", "=")):
+            return None
+        subjects.add(token[0])
     return subjects
 
 
@@ -509,7 +514,7 @@ def _local_evidence(
         known = document_subjects[match.item.document_id]
         # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
         # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
-        scope = set()
+        scope: set[str] | None = set()
         if formal:
             scope = known if len(known) == 1 else (_local_codes(title) if not known else set())
 
@@ -518,8 +523,8 @@ def _local_evidence(
         answered: set[int | str] = set()
         for passage in passages:
             if passage.boundary is not None:
-                scope = passage.boundary
-            if requested and not (requested & scope):
+                scope = passage.boundary or None
+            if scope is None or (requested and not (requested & scope)):
                 continue
             clause = passage.clause
             if lookup and passage.boundary and requested & passage.boundary:

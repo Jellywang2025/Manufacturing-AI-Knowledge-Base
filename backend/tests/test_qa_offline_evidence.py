@@ -283,3 +283,32 @@ def test_demo_keeps_adjacent_objects_and_fields_separate(offline_library: Librar
         refusal = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert refusal["citations"] == []
+
+def test_demo_distinguishes_labeled_subject_from_reference_and_field_values(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(
+        users, "关系不明的工单.md",
+        "WF-710 工单。工单 WF-711 标准：本工单以目视检查为检验依据。本工单复检间隔：8 天。",
+    )
+    for question in ("WF-710 的复检间隔是多少？", "WF-711 的复检间隔是多少？", "复检间隔是多少？"):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []
+
+    original = upload(
+        users, "装箱说明.md",
+        "工单 FU-357 装箱规格：木盒，FU-359 是包装箱型号。本工单复检间隔：11 天。",
+    )
+    refusal = sync_answer(users.client, users.space_id, users.parent.auth, "FU-359 的复检间隔是多少？")
+    assert refusal["citations"] == []
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "FU-357 的复检间隔是多少？")
+    assert documents(answer) == {original} and "11 天" in answer["answer"]
+
+    direct = upload(
+        users, "各自复检间隔.md",
+        "RA-561 复检间隔：5 天，工单（RA-562）复检间隔：9 天。",
+    )
+    for code, expected, other in (("RA-561", "5 天", "9 天"), ("RA-562", "9 天", "5 天")):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert documents(answer) == {direct}
+        assert expected in answer["answer"] and other not in answer["answer"]
