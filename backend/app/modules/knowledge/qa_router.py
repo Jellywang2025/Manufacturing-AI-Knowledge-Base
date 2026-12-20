@@ -753,8 +753,8 @@ def _local_has_complete_subject(text: str) -> bool:
     if not subjects or inline_field is not None:
         return False
     if body[-1].isascii() and body[-1].isalpha():
-        # 含字母的已核实编号可以收尾，字段内普通词或缩写保留原位置。
-        return any(code.end() == len(body) and code[0] in subjects for code in _local_code_tokens(body))
+        # 末尾编号属于词法边界，普通字段引用的编号不会改变已核实主体。
+        return any(code.end() == len(body) for code in _local_code_tokens(body))
     return True
 
 

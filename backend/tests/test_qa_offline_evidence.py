@@ -1264,16 +1264,19 @@ def test_demo_preserves_a_dotted_number_when_its_declaration_is_clear(
         assert_history(users, users.space_id, users.parent.auth, result)
 
 
-def test_demo_keeps_the_boundary_after_a_comma_separated_reference(offline_library: LibraryUsers) -> None:
+@pytest.mark.parametrize("reference", ["BB-202", "BB-202A"])
+def test_demo_keeps_the_boundary_after_a_comma_separated_reference(
+    offline_library: LibraryUsers, reference: str,
+) -> None:
     users = offline_library
     document = upload(
         users, "参考编号后的明确工单.md",
-        "工单 AA-101 为工单，参考 BB-202. 工单 CC-303。复检间隔：15 天。",
+        f"工单 AA-101 为工单，参考 {reference}. 工单 CC-303。复检间隔：15 天。",
     )
     for question, expected in (
         ("AA-101", "AA-101"),
         ("AA-101 的复检间隔是多少？", None),
-        ("BB-202", None),
+        (reference, None),
         ("CC-303 的复检间隔是多少？", "15 天"),
     ):
         synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
