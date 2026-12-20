@@ -1,13 +1,17 @@
 """PostgreSQL 词法索引的发布基线往返和授权问答回归。"""
 
 import json
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from pydantic import SecretStr
+from fastapi import FastAPI
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
+from app.modules.knowledge import qa_index
+from app.modules.knowledge.qa_models import Embedding
 from tests.knowledge_qa_support import qa_database, recognized, upload_original
 from tests.test_04b_qa_security_contract import sync_answer
 from tests.test_knowledge_audit_migration import (
@@ -109,3 +113,63 @@ def test_postgres_lexical_answer_excludes_replaced_and_denied_sources(
             assert "0.77" not in result["answer"] and "9.99" not in result["answer"]
             unrelated = sync_answer(client, users.space_id, users.parent.auth, "海上卫星频谱是多少赫兹？")
             assert unrelated["citations"] == []
+
+
+@pytest.mark.slow
+def test_postgres_lexical_ties_keep_distinct_authorized_evidence(
+    open_client: OpenClient,
+    isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with qa_database() as database:
+        monkeypatch.setenv("DATABASE_URL", database)
+        monkeypatch.setenv("LLM_MOCK_MODE", "true")
+        with open_client() as client:
+            token, workspace = provision_library(client, isolated_env)
+            users = library_users((client, token, workspace), frozenset({"parent", "child"}))
+            first = "ZX-5162 校准偏差为 0.25 毫米。校验完成。"
+            second = "校验完成！ZX-5162 校准偏差为 0.25 毫米。"
+            hidden = upload_original(
+                client, users.admin, users.space_id, "ZX-5162 校准偏差.md",
+                "ZX-5162 校准偏差是多少？ZX-5162 校准偏差为 1.77 毫米。".encode(),
+                scope_type="USER", user_grants=[user_access(users.child)],
+            )
+            recognized(client, users.child.auth, hidden)
+            documents = []
+            for excerpt in (first, second, first):
+                document = upload_original(
+                    client, users.admin, users.space_id, "校准记录.md",
+                    "\f".join([excerpt] * 12).encode(), scope_type="COMPANY",
+                )
+                recognized(client, users.parent.auth, document)
+                documents.append(document)
+
+            observed = {}
+            retrieve = qa_index.postgres_candidates
+
+            def record(*args: Any, **kwargs: Any):
+                scores, excerpts = retrieve(*args, **kwargs)
+                assert args[4] is None
+                observed.update({key: (score, excerpts[key].sources) for key, score in scores.items()})
+                return scores, excerpts
+
+            monkeypatch.setattr(qa_index, "postgres_candidates", record)
+            result = sync_answer(client, users.space_id, users.parent.auth, "ZX-5162 的校准偏差是多少？")
+            assert "0.25" in result["answer"] and "1.77" not in result["answer"]
+            assert result["citations"] and {
+                item["document_id"] for item in result["citations"]
+            } <= set(documents)
+
+            assert isinstance(client.app, FastAPI)
+            with client.app.state.session_factory() as db:
+                eligible = db.execute(
+                    sa.select(Embedding.document_id, Embedding.digest, Embedding.terms, Embedding.sources)
+                    .where(Embedding.document_id.in_(documents))
+                    .order_by(Embedding.document_id, Embedding.digest)
+                ).all()
+            assert len(eligible) == 36 and len({row.terms for row in eligible}) == 1
+            expected = {
+                (row.document_id, row.digest): (1.2, row.sources) for row in eligible[:32]
+            }
+            assert observed == expected
+            assert {key[0] for key in observed} == set(documents)

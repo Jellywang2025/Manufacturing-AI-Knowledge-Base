@@ -21,6 +21,7 @@ from sqlalchemy import (
     case,
     cast,
     delete,
+    desc,
     func,
     literal,
     literal_column,
@@ -496,11 +497,12 @@ def postgres_candidates(
         expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
         phrase = " ".join(sorted(terms))
         similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
+        metric = cast(similarity, Float).label("metric")
         branches.append(
             base.with_only_columns(
                 *columns,
                 literal(False).label("dense"),
-                cast(similarity, Float).label("metric"),
+                metric,
                 Embedding.terms.label("doc_terms"),
             )
             .where(
@@ -511,7 +513,7 @@ def postgres_candidates(
             )
             .order_by(
                 func.ts_rank_cd(lexemes, expression).desc(),
-                similarity.desc(),
+                desc("metric"),
                 Embedding.document_id,
                 Embedding.digest,
             )
