@@ -218,7 +218,7 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
 
 
 _LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
-_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
+_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+|\.(?=\s|$)")
 _LOCAL_CAPTION_QUALIFIERS = (
     (("进料", "来料", "入库", "入场"), {"incoming", "inbound", "receiving"}),
     (("出货", "出库", "发货", "出场"), {"outgoing", "outbound", "shipping", "shipment"}),
@@ -809,12 +809,19 @@ def _local_evidence(
     candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
     document_subjects: dict[int, set[str]] = {}
     local_subjects: dict[int, set[str]] = {}
+    uncertain_documents: set[int] = set()
     for match, passages in candidates:
-        known = document_subjects.setdefault(match.item.document_id, set())
-        inline = local_subjects.setdefault(match.item.document_id, set())
+        document_id = match.item.document_id
+        known = document_subjects.setdefault(document_id, set())
+        inline = local_subjects.setdefault(document_id, set())
         for passage in passages:
             known.update(passage.boundary or ())
             inline.update(passage.local_subjects)
+            if (
+                passage.boundary is not None and not (passage.boundary or passage.local_subjects)
+                and _local_codes(passage.clause)
+            ):
+                uncertain_documents.add(document_id)
 
     for index, (match, passages) in enumerate(candidates, 1):
         title = match.item.filename.rsplit(".", 1)[0]
@@ -825,8 +832,9 @@ def _local_evidence(
         # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
         inherited: set[str] | None = set()
         if formal:
-            owner = known if len(known) == 1 else (_local_codes(title) if not known else set())
-            # 行内编号不能归属其他证据，但能反驳同件题名推断。
+            title_can_locate = not known and match.item.document_id not in uncertain_documents
+            owner = known if len(known) == 1 else (_local_codes(title) if title_can_locate else set())
+            # 正文身份冲突或相异的行内编号会阻断题名定位。
             inherited = owner if local_subjects[match.item.document_id] <= owner else set()
 
         excerpts = []

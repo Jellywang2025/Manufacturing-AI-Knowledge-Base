@@ -981,3 +981,46 @@ def test_demo_does_not_confirm_an_incomplete_type_declaration(
             assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
             assert result["citations"] == []
             assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize("end", [".\n", ".\r\n"])
+def test_demo_keeps_a_complete_type_declaration_before_ascii_sentence_end(
+    offline_library: LibraryUsers, end: str,
+) -> None:
+    users = offline_library
+    document = upload(users, "主体声明和独立字段.md", f"编号：ZA-101 为工单{end}复检间隔：12 天。")
+    for question, value in (("ZA-101", "ZA-101"), ("ZA-101 的复检间隔是多少？", "12 天")):
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ))
+        assert synced["answer"] == streamed["answer"]
+        for result in (synced, streamed):
+            assert documents(result) == {document} and value in result["answer"]
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize(("caption", "owner"), [
+    ("编号：ZA-101 为工单.", "ZA-101"),
+    ("编号：ZA-101 为工单（", None),
+    ("复核附件。", "ZA-102"),
+])
+def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, owner: str | None) -> None:
+    config = ModelConfig(base_url="http://127.0.0.1", model_name="synthetic")
+    stamp = qa_index.Stamp(1, "v1", 1)
+    title = "ZA-102 复检记录.pdf"
+    bbox = (0.0, 0.0, 1.0, 1.0)
+    subject = qa_material.Source(1, bbox, caption)
+    approved = qa_material.Source(2, bbox, "复检间隔：12 天。", evidence_id=36)
+    matches = [
+        qa_index.Match(qa_material.Material(1, title, (subject,)), stamp),
+        qa_index.Match(qa_material.Material(1, title, (approved,)), stamp),
+    ]
+    for code in ("ZA-101", "ZA-102"):
+        prepared = qa_router.Prepared(config, f"{code} 的复检间隔是多少？", None, None, matches=matches)
+        facts = list(qa_router._local_evidence(prepared))
+        if code == owner:
+            assert [(number, sources) for number, _, _, sources in facts] == [(2, (approved,))]
+            assert "12 天" in facts[0][1]
+        else:
+            assert facts == []
