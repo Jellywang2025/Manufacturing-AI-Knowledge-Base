@@ -325,7 +325,7 @@ def history(
             binding, columns = projections[row["binding"]]
             record = records[(row["title"], binding.source.table_name, columns, row["parent_id"], row["id"])]
             identifier = record.id
-            detail = "/knowledge/contracts?" + urlencode({"contract_no": row["title"]})
+            detail = "/knowledge/contracts?" + urlencode({"record_id": identifier})
         else:
             identifier = row["id"]
             detail = DETAILS[row["kind"]].format(

@@ -161,6 +161,63 @@ def test_settlement_history_uses_shanghai_business_day(
             assert ledger.headers["X-Total-Count"] == "0"
 
 
+
+def test_blank_customer_filter_keeps_unmatched_contracts(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        workspace = create_workspace(client, token, "history-blank-customer", "历史客户筛选验证")
+        auth = headers(token, workspace["id"])
+        mapping = landed_mapping(client, auth, merged=False)
+        land_sheet(client, auth, "contracts", [
+            "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+        ], [("UNMATCHED", "UNKNOWN-CUSTOMER", "direct", "2026-11-30", 100)])
+        activate(client, auth, mapping)
+        result = client.get(f"{API}/knowledge/contracts", headers=auth, params={
+            "contract_no": "UNMATCHED", "customer_name": " ",
+        })
+        assert_status(result, 200)
+        assert result.headers["X-Total-Count"] == "1"
+        assert result.json()[0]["customer_name"] is None
+
+
+def test_contract_history_detail_identifies_one_row_among_repeated_numbers(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        workspace = create_workspace(client, token, "history-contract-detail", "同号合同历史详情")
+        auth = headers(token, workspace["id"])
+        mapping = landed_mapping(client, auth, merged=False)
+        land_sheet(client, auth, "contracts", [
+            "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+        ], [("HISTORY-DUPLICATE", "C-01", "direct", "2026-11-30", i) for i in range(22)])
+        activate(client, auth, mapping)
+        history = client.get(f"{API}/workspaces/{workspace['id']}/history", headers=auth, params={
+            "category": "business", "kind": "contract", "q": "HISTORY-DUPLICATE", "limit": 1,
+        })
+        assert_status(history, 200)
+        assert history.json()["total"] == 22
+        chosen = history.json()["items"][0]
+        result = client.get(chosen["detail_url"], headers=auth)
+        assert_status(result, 200)
+        assert result.headers["X-Total-Count"] == "1"
+        assert [row["id"] for row in result.json()] == [chosen["id"]]
+        assert result.json()[0]["contract_amount"] == "21"
+        empty = client.get(chosen["detail_url"] + "&offset=1", headers=auth)
+        assert_status(empty, 200)
+        assert empty.json() == [] and empty.headers["X-Total-Count"] == "1"
+        other = create_workspace(client, token, "history-contract-other", "同号其他空间")
+        other_auth = headers(token, other["id"])
+        other_mapping = landed_mapping(client, other_auth, merged=False)
+        land_sheet(client, other_auth, "contracts", [
+            "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+        ], [("HISTORY-DUPLICATE", "C-01", "direct", "2026-11-30", 21)])
+        activate(client, other_auth, other_mapping)
+        hidden = client.get(chosen["detail_url"], headers=other_auth)
+        assert_status(hidden, 200)
+        assert hidden.json() == [] and hidden.headers["X-Total-Count"] == "0"
+
+
 @pytest.mark.slow
 def test_contract_and_history_paginate_100k_postgres(
     open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
@@ -216,6 +273,14 @@ def test_contract_and_history_paginate_100k_postgres(
                     assert total == 100_000
                     assert len(items) == (0 if offset == 100_000 else 20)
             assert max(elapsed_by_page) <= 1.0
+
+            selected = client.get(history_url, headers=auth, params={
+                "category": "business", "kind": "contract", "q": "PG-099999", "limit": 1,
+            }).json()["items"][0]
+            detail = client.get(selected["detail_url"], headers=auth)
+            assert_status(detail, 200)
+            assert detail.headers["X-Total-Count"] == "1"
+            assert detail.json()[0]["id"] == selected["id"]
 
             other = create_workspace(client, token, "history-perf-other", "历史性能隔离厂")
             denied_headers = headers(token, other["id"])

@@ -160,6 +160,7 @@ def list_contracts(
     signed_from: date | None = None,
     signed_to: date | None = None,
     q: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+    record_id: Annotated[str | None, Query(min_length=1, max_length=705)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
 ) -> list[dict[str, object]]:
@@ -170,34 +171,53 @@ def list_contracts(
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
     version = active_mapping(db, workspace)
-    if version is None or (contract_no is not None and not contract_no.strip()):
+    number = contract_no.strip() if contract_no is not None else None
+    detail_number = link_number(record_id) if record_id is not None else None
+    if version is None or number == "" or (
+        record_id is not None and (detail_number is None or number not in (None, detail_number))
+    ):
         return []
     with ruling_warehouse(request, db, workspace) as warehouse:
         draft = Draft.model_validate(version.public_draft)
         projected = contract_rows(
             warehouse, draft,
-            exact=contract_no.strip() if contract_no is not None else None,
-            number_search=q, batch_id=source_batch_id,
-            customer_name=customer_name.strip().casefold() if customer_name is not None else None,
+            exact=detail_number or number, number_search=q, batch_id=source_batch_id,
+            customer_name=(customer_name or "").strip().casefold() or None,
             signed_from=signed_from, signed_to=signed_to,
         )
         if projected is None:
             return []
         visible = select(projected).where(
             current_web_operation_condition(context, MAPPING_READ, all_company=True),
-        ).subquery()
+        )
+        projections = contract_projections(draft)
+        candidates = None
+        if detail_number is not None:
+            # 复用合同号内原有的版本消歧，精确到原始行后才做 SQL 计数与分页。
+            candidates = contract_page_candidates(db, warehouse, version, draft, {detail_number})
+            target = next((raw for raw, entry in candidates[detail_number] if entry.id == record_id), None)
+            if target is None:
+                return []
+            bindings = [
+                index for index, (binding, fields) in enumerate(projections)
+                if (binding.source.table_name, fields) == (target.table, target.columns)
+            ]
+            visible = visible.where(
+                projected.c.batch == target.batch, projected.c.position == target.row_witness,
+                projected.c.binding.in_(bindings),
+            )
         page, total = counted_page(
-            db, visible, (("number", False), ("binding", False), ("batch", False), ("position", False)),
+            db, visible.subquery(), (("number", False), ("binding", False), ("batch", False), ("position", False)),
             limit=limit, offset=offset,
         )
-        candidates = contract_page_candidates(
-            db, warehouse, version, draft, {row["number"] for row in page},
-        )
+        if candidates is None:
+            candidates = contract_page_candidates(
+                db, warehouse, version, draft, {row["number"] for row in page},
+            )
         indexed = {
             (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
             for number, entries in candidates.items() for raw, record in entries
         }
-        projections = contract_projections(draft)
         records = [
             indexed[(row["number"], row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
             for row in page
