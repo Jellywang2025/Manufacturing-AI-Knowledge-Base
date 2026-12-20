@@ -189,12 +189,25 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
         "工单 AA-102 装箱规格：防潮袋。\n复检间隔：99 天。",
     )
     upload(users, "检验记录.md", "Previous invoice record IN-420.")
+    upload(users, "进料检验记录.md", "Outgoing inspection XY-601. Archived at the workstation.")
+    upload(users, "过程界限.md", "AA-101 校准偏差不大于 9 毫米。")
+    upload(
+        users, "引用工单.md", "AA-101 装箱规格：木箱。\n"
+        "上游工单 AA-102 已完成。\n本工单检修间隔：88 天。",
+    )
     for question in (
         "AA-101 校准偏差是多少？", "AA-101 的复检间隔是多少？", "检验记录的编号是什么？",
+        "进料检验记录的编号是什么？", "AA-102 的检修间隔是多少？",
     ):
         refusal = sync_answer(users.client, users.space_id, users.parent.auth, question)
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert refusal["citations"] == []
+
+    incoming = upload(users, "进料检验记录原件.md", "Incoming inspection XY-602.")
+    qualified = sync_answer(
+        users.client, users.space_id, users.parent.auth, "进料检验记录的编号是什么？",
+    )
+    assert documents(qualified) == {incoming} and "XY-602" in qualified["answer"]
 
     lookup = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101")
     assert heading in documents(lookup)

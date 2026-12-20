@@ -219,13 +219,21 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
 
 _LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
 _LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
+_LOCAL_CAPTION_QUALIFIERS = (
+    (("进料", "来料", "入库", "入场"), {"incoming", "inbound", "receiving"}),
+    (("出货", "出库", "发货", "出场"), {"outgoing", "outbound", "shipping", "shipment"}),
+)
+_LOCAL_CAPTION_GENERIC = re.compile(r"^(?:设备|资料|文件|文档|记录|登记|清单|表|单)*$")
 _LOCAL_QUESTION_PREFIX = re.compile(r"^(?:请(?:问|核对|查找|查询|查看|确认|说明|列出)|请|想知道)\s*")
 _LOCAL_QUESTION_END = re.compile(
     r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
     r"(?:核对|确认)?(?:是|有)?(?:多少|几)[\u3400-\u9fff]{0,3})$"
 )
 _LOCAL_OBJECT_LABEL = re.compile(r"(?:工单|订单|合同|文档|记录|批次|单据)\s*[:=]?\s*$")
-_LOCAL_LIMIT_LABEL = re.compile(r"^(?:上限|下限|阈值|限值|限额|最多|至少|不超过|不得超过|不低于|[≤≥<>])")
+_LOCAL_LIMIT_LABEL = re.compile(
+    r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
+    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)$"
+)
 _LOCAL_CAPTION_TYPES = (
     (("交接", "移交"), {"handover", "handoff", "transfer"}),
     (("检验", "验收", "检测"), {"inspection", "acceptance"}),
@@ -237,7 +245,8 @@ _LOCAL_CAPTION_TYPES = (
 )
 _LOCAL_ID_LABEL = re.compile(r"(?:编号|单号|号码|代号|\b(?:id|code)\b)\s*[:=]?\s*$")
 _LOCAL_REFERENCE_LABEL = re.compile(
-    r"适用|标准|规范|依据|引用|参考|关联|参照|\b(?:applicable|standard|reference|related)\b"
+    r"适用|标准|规范|依据|引用|参考|关联|参照|上游|下游|前序|后序|"
+    r"\b(?:applicable|standard|reference|related|upstream|downstream|linked)\b"
 )
 
 
@@ -341,7 +350,8 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
     subjects = set()
     for token in _local_code_tokens(text):
         if first is not None and first.start() == token.start():
-            subjects.add(token[0])
+            if not _LOCAL_REFERENCE_LABEL.match(text[token.end():].lstrip()):
+                subjects.add(token[0])
             continue
         prefix = text[:token.start()]
         if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
@@ -372,18 +382,26 @@ def _local_value(intent: _LocalField, compact: str) -> bool:
         return False
     if not intent.quantity:
         return True
-    return not _LOCAL_LIMIT_LABEL.match(suffix) and bool(_LOCAL_NUMBER_VALUE.search(suffix))
+    return not _LOCAL_LIMIT_LABEL.search(suffix) and bool(_LOCAL_NUMBER_VALUE.search(suffix))
 
 
 def _local_caption_supports(topic: str, clause: str) -> bool:
     if topic in _local_compact(clause):
         return True
-    # 允许题名与原文语言不同，但要求两边标明一致的原件类别。
+    # 跨语言定位须保留正文类别及限定语，不能用题名补写正文没有的方向。
     words = set(qa_index.WORD.findall(clause.casefold()))
-    return any(
-        words & english and any(label in topic for label in chinese)
-        for chinese, english in _LOCAL_CAPTION_TYPES
-    )
+    for chinese, english in _LOCAL_CAPTION_TYPES:
+        role = next((label for label in chinese if label in topic), None)
+        if role is None or not words & english:
+            continue
+        qualifiers = topic.replace(role, "", 1)
+        for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
+            for label in labels:
+                if label in qualifiers and words & expected:
+                    qualifiers = qualifiers.replace(label, "")
+        if _LOCAL_CAPTION_GENERIC.fullmatch(qualifiers):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
