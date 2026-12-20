@@ -283,7 +283,7 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
             auth = headers(token, workspace["id"])
             mapping = landed_mapping(client, auth, merged=False)
             land_sheet(client, auth, "customers", ["customer_no", "customer_name"], [
-                ("C-GERMAN", "Straße 汉字"),
+                ("C-GERMAN", "\u00a0Straße 汉字\u3000"),
             ])
             land_sheet(client, auth, "contracts", [
                 "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
@@ -294,6 +294,7 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
                 ("ISO-STAMP", "C-GERMAN", "direct", "2026-11-30T12:30:00+08:00", 100),
                 ("ISO-OFFSET-FRACTION", "C-GERMAN", "direct", "2026-11-30T12:30:00+08:00:00.5", 100),
                 ("ISO-FRACTION", "C-GERMAN", "direct", "20261130T12,5", 100),
+                (" \u3000ISO-WIDE\u3000 ", "C-GERMAN", "direct", "\u00a02026-11-30\u3000", 100),
                 ("INVALID-24-HOUR", "C-GERMAN", "direct", "2026-11-30T24:00", 100),
                 ("INVALID-MIXED-TIME", "C-GERMAN", "direct", "2026-11-30T12:3004", 100),
                 ("INVALID-TAIL", "C-GERMAN", "direct", "2026-11-30无效尾缀", 100),
@@ -304,7 +305,8 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
                 "customer_name": "STRASSE", "signed_from": "2026-11-30", "signed_to": "2026-11-30",
             })
             assert page.status_code == 200
-            assert page.headers["X-Total-Count"] == "6"
+            assert page.headers["X-Total-Count"] == "7"
             assert [row["contract_no"] for row in page.json()] == [
-                "ISO-COMPACT", "ISO-FRACTION", "ISO-OFFSET-FRACTION", "ISO-STAMP", "ISO-WEEK", "ISO-WEEK-TIME",
+                "ISO-COMPACT", "ISO-FRACTION", "ISO-OFFSET-FRACTION", "ISO-STAMP",
+                "ISO-WEEK", "ISO-WEEK-TIME", "ISO-WIDE",
             ]

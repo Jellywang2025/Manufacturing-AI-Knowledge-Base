@@ -121,7 +121,14 @@ def trim(expression: Any, postgres: bool, *, matching: bool = False):
     if not matching:
         codepoints += (*range(9, 14), *range(28, 32), 133, 8232, 8233)
     spaces = "".join(map(chr, codepoints))
-    return (func.btrim if postgres else func.trim)(expression, spaces)
+    if not postgres:
+        return func.trim(expression, spaces)
+    # PostgreSQL 使用 UTF-8。常见的 ASCII 单号和分类只需要检查 ASCII 空白。
+    ascii_spaces = "".join(space for space in spaces if space.isascii())
+    return case(
+        (func.octet_length(expression) == func.length(expression), func.btrim(expression, ascii_spaces)),
+        else_=func.btrim(expression, spaces),
+    )
 
 
 def iso_time_parts(value: Any) -> tuple[Any, Any, Any]:

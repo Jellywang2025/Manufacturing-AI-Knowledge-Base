@@ -299,8 +299,10 @@ def history(
     if not branches:
         return HistoryPage(items=[], total=0, limit=limit, offset=offset)
     data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
+    # 一个分支的 kind 为常量，跳过它可缩短深页排序键。
+    kind_order = (("kind", False),) if len(branches) > 1 else ()
     rows, total = counted_page(
-        db, data, (("created_at", True), ("kind", False), ("id", True),
+        db, data, (("created_at", True), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
         limit=limit, offset=offset,
     )
