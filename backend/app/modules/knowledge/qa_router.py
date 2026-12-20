@@ -371,30 +371,40 @@ def _local_word_apostrophe(text: str, index: int) -> bool:
     return neighbors.isascii() and neighbors.isalnum()
 
 
-def _local_disputes_identity(value: str) -> bool:
+def _local_identity_value_conflicts(value: str) -> bool:
     body = "".join(value[index] for index in _local_outer_positions(value)).strip()
     if not body:
         # 独立包住的是字段值本身。已有正文时，尾随括注仍只说明该值。
         edges = "".join((*_LOCAL_PAIRED_MARKS, *_LOCAL_PAIRED_MARKS.values()))
         body = value.strip().strip(edges).strip()
-    if any(reference.end() == len(body) for reference in _LOCAL_IDENTITY_REFERENCE.finditer(body)):
-        return True
+    for reference in _LOCAL_IDENTITY_REFERENCE.finditer(body):
+        suffix = body[reference.end():].strip(" .的")
+        if suffix and not _LOCAL_ID_LABEL.fullmatch(suffix):
+            continue
+        prefix = body[:reference.start()].rstrip()
+        # 字段中明确写出的引用关系不构成编号声明。
+        if not any(link.end() == len(prefix) for link in _LOCAL_REFERENCE_LABEL.finditer(prefix)):
+            return True
     declaration = _LOCAL_TYPE_DECLARATION.match(body)
     return declaration is not None and any(
         label.end() == len(body) for label in _LOCAL_NON_IDENTIFIER_LABEL.finditer(body, declaration.end())
     )
 
 
+def _local_disputes_identity(value: str) -> bool:
+    # 只在同层切开后续字段，分别判定当前字段的完整值。
+    for part in _local_comma_parts(value):
+        part = part.lstrip()
+        label = _LOCAL_INLINE_FIELD.match(part)
+        if _local_identity_value_conflicts(part[label.end():] if label else part):
+            return True
+    return False
+
+
 def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
-        words = tail[definition.end():]
-        parts = []
-        start = 0
-        for end in (*_local_top_level_commas(words), len(words)):
-            parts.append(words[start:end])
-            start = end + 1
-        text, *notes = parts
+        text, *notes = _local_comma_parts(tail[definition.end():])
         declares_object = _LOCAL_OBJECT_MENTION.search(text) is not None
         if "或" in text:
             return text.strip(), True, ""
@@ -683,6 +693,13 @@ def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[
 def _local_top_level_commas(text: str) -> Iterator[int]:
     for separator in _local_top_level_breaks(text, _LOCAL_VALUE_PART):
         yield separator.start()
+
+
+def _local_comma_parts(text: str) -> Iterator[str]:
+    start = 0
+    for end in (*_local_top_level_commas(text), len(text)):
+        yield text[start:end]
+        start = end + 1
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:

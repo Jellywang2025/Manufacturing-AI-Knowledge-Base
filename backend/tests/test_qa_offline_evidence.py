@@ -882,3 +882,21 @@ def test_demo_does_not_treat_an_ordinary_field_as_an_identity_disclaimer(
     record = upload(users, "已明示归属的普通字段.md", text)
     result = sync_answer(users.client, users.space_id, users.parent.auth, f"XP-806 的{field}？")
     assert documents(result) == {record} and value in result["answer"]
+
+
+@pytest.mark.parametrize("status", ["并非本件编号", "“并非本件”，保管地点：恒温柜"])
+def test_demo_reads_the_first_identity_value_before_following_fields(
+    offline_library: LibraryUsers, status: str,
+) -> None:
+    users = offline_library
+    upload(users, "身份状态后还有普通字段.md", f"编号：XQ-809 状态：{status}。复检间隔：12 天。")
+    for question in ("XQ-809", "XQ-809 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "12 天" not in result["answer"] and "XQ-809" not in result["answer"]
+
+
+def test_demo_keeps_a_reference_in_the_body_of_an_explicit_field(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    record = upload(users, "直接归档说明.md", "复查事项：XR-810 归档说明：柜内目录参照此工单。")
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "XR-810 的归档说明是什么？")
+    assert documents(result) == {record} and "柜内目录参照此工单" in result["answer"]
