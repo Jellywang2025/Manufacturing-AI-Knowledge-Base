@@ -217,75 +217,118 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
     return bool(qa_index.lexical_weight(terms, " ".join(qa_index.search_terms(text))))
 
 
-_LOCAL_CLAUSE_BREAK = re.compile(r"[。；;！？!?，,、\n]+")
-_LOCAL_QUESTION_END = re.compile(r"(?:在哪里|在哪儿|在哪|多少)$")
-_LOCAL_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号"})
+_LOCAL_CLAUSE_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
+_LOCAL_QUESTION_PREFIX = re.compile(r"^(?:请(?:问|核对|查找|查询|查看|确认|说明|列出)|请|想知道)\s*")
+_LOCAL_QUESTION_END = re.compile(
+    r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
+    r"(?:核对|确认)?(?:是|有)?(?:多少|几)[\u3400-\u9fff]{0,3})$"
+)
+_LOCAL_ID_LABEL = re.compile(r"(?:编号|单号|号码|代号|\b(?:id|code)\b)\s*[:=]?\s*$")
+_LOCAL_REFERENCE_LABEL = re.compile(
+    r"适用|标准|规范|依据|引用|参考|关联|参照|\b(?:applicable|standard|reference|related)\b"
+)
+
+
+def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
+    for token in qa_index.WORD.finditer(text):
+        word = token[0]
+        if (
+            word.isascii() and any(char.isalpha() for char in word)
+            and any(char.isdigit() for char in word)
+        ):
+            yield token
 
 
 def _local_codes(text: str) -> set[str]:
+    return {token[0] for token in _local_code_tokens(normalize("NFKC", text).casefold())}
+
+
+def _local_compact(text: str) -> str:
+    return "".join(normalize("NFKC", text).casefold().split()).replace("的", "")
+
+
+def _local_fields(question: str) -> list[str]:
+    fields = []
+    for clause in _LOCAL_CLAUSE_BREAK.split(question):
+        normalized = normalize("NFKC", clause).casefold()
+        for code in reversed(list(_local_code_tokens(normalized))):
+            normalized = normalized[:code.start()] + " " + normalized[code.end():]
+        text = _LOCAL_QUESTION_PREFIX.sub("", normalized.strip()).removesuffix("吗")
+        field = _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", text)).strip(" ：:的")
+        if field.endswith("分别"):
+            fields.extend(part for part in re.split(r"[和与]", field.removesuffix("分别")) if part)
+        elif field:
+            fields.append(field)
+    return fields
+
+
+def _local_subjects(clause: str) -> set[str]:
+    text = normalize("NFKC", clause).casefold()
+    first = qa_index.WORD.search(text)
     return {
-        word for word in qa_index.WORD.findall(normalize("NFKC", text).casefold())
-        if word.isascii() and any(char.isalpha() for char in word) and any(char.isdigit() for char in word)
+        token[0] for token in _local_code_tokens(text)
+        if (first is not None and first.start() == token.start()) or (
+            _LOCAL_ID_LABEL.search(text[:token.start()])
+            and not _LOCAL_REFERENCE_LABEL.search(text[:token.start()])
+        )
     }
 
 
-def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, qa_index.Match]]:
+def _local_identifier_caption(clause: str) -> bool:
+    # 无显式编号标签的短标题可提供正文编号，但关系、规范和字段值不充当本件编号。
+    text = normalize("NFKC", clause).casefold()
+    words = qa_index.WORD.findall(text)
+    codes = _local_codes(text)
+    return (
+        len(words) >= 2 and len(codes) == 1 and words[-1] in codes
+        and not re.search(r"[:=]", text) and not _LOCAL_REFERENCE_LABEL.search(text)
+    )
+
+
+def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str]]:
     question = REFERENCE.sub("", prepared.question, count=1).strip()
-    if prepared.topic is not None and RESTATEMENT.fullmatch(question):
-        yield from enumerate(prepared.matches, 1)
-        return
-
-    requested = _local_codes(question)
-    fields = [
-        {
-            term for term in qa_index.search_terms(
-                _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", clause.strip()))
-            )
-            if not any(char.isdigit() for char in term)
-            and not (term.startswith("的") or term.endswith("的"))
-        }
-        for clause in _LOCAL_CLAUSE_BREAK.split(question)
+    requested = _local_codes(question) or _local_codes(prepared.topic or "")
+    field_question = (
+        prepared.topic if prepared.topic and RESTATEMENT.fullmatch(question) else question
+    )
+    fields = _local_fields(field_question)
+    topics = [
+        _local_compact(field[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
+        for field in fields if (label := _LOCAL_ID_LABEL.search(field))
     ]
-    fields = [field for field in fields if field]
-    matches = [
-        (index, match, _local_codes(match.item.text))
-        for index, match in enumerate(prepared.matches, 1)
-    ]
-    addressed_documents = {
-        match.item.document_id for _, match, codes in matches if codes & requested
-    }
-    for index, match, codes in matches:
-        if not fields:
-            if requested & codes:
-                yield index, match
-            continue
+    phrases = [_local_compact(field) for field in fields]
 
-        text_terms = " ".join(qa_index.search_terms(match.item.text))
-        responsive = any(qa_index.lexical_weight(field, text_terms) for field in fields)
+    for index, match in enumerate(prepared.matches, 1):
         title = match.item.filename.rsplit(".", 1)[0]
-        if requested and not (requested & codes):
-            if codes:
+        formal = bool(requested & _local_codes(title)) and any(
+            source.evidence_id is not None for source in match.item.sources
+        )
+        title_supports_identifier = any(
+            (topic and topic in _local_compact(title))
+            or (not topic and (requested or prepared.topic is not None))
+            for topic in topics
+        )
+        scope: set[str] = set()
+        excerpts = []
+        for fragment in _LOCAL_CLAUSE_BREAK.split(match.item.text):
+            clause = fragment.strip()
+            if not clause:
                 continue
-            # 已核准的独立事实片段可能不重复资料编号。原件题名只定位归属，不能提供字段值。
-            addressed_formal = (
-                responsive and bool(requested & _local_codes(title))
-                and any(source.evidence_id is not None for source in match.item.sources)
-            )
-            if match.item.document_id not in addressed_documents and not addressed_formal:
+            subjects = _local_subjects(clause)
+            if subjects:
+                scope = subjects
+            if requested and not (requested & scope) and (scope or not formal):
                 continue
-
-        if not responsive and codes:
-            # 编号类问句可以按题名定位资料，但答复的编号须在当前证据正文中。
-            title_terms = " ".join(qa_index.search_terms(title))
-            responsive = any(
-                field & _LOCAL_ID_FIELDS and (
-                    (field <= _LOCAL_ID_FIELDS and (requested or prepared.topic is not None))
-                    or qa_index.lexical_weight(field - _LOCAL_ID_FIELDS, title_terms)
-                )
-                for field in fields
+            compact = _local_compact(clause)
+            responsive = bool(requested & subjects) if not fields else any(
+                phrase in compact for phrase in phrases
             )
-        if responsive:
-            yield index, match
+            if not responsive and title_supports_identifier:
+                responsive = bool(subjects) or _local_identifier_caption(clause)
+            if responsive:
+                excerpts.append(clause)
+        if excerpts:
+            yield index, "\n".join(excerpts)
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -812,8 +855,8 @@ class AskRequest:
         selected = list(_local_evidence(prepared))[:3]
         # 原文中看似引文的标号只能作为原文展示，不能引用其他检索片段。
         return "\n".join(
-            f"{MARKER.sub(lambda marker: f'［{marker[1]}］', match.item.text)}[{index}]"
-            for index, match in selected
+            f"{MARKER.sub(lambda marker: f'［{marker[1]}］', excerpt)}[{index}]"
+            for index, excerpt in selected
         ) or NO_EVIDENCE
 
     def record_first(self, protocol: str) -> None:

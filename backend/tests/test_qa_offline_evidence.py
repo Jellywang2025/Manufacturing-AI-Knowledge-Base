@@ -6,7 +6,12 @@ import pytest
 
 from tests.knowledge_qa_support import recognized, upload_original
 from tests.test_04b_qa_security_contract import questions, stream_answer, sync_answer
-from tests.test_knowledge_library_contract import LibraryUsers, library_users, provision_library, user_access
+from tests.test_knowledge_library_contract import (
+    LibraryUsers,
+    library_users,
+    provision_library,
+    user_access,
+)
 from tests.test_system_contract import JsonObject, ObjectId, OpenClient
 
 
@@ -40,10 +45,11 @@ def test_demo_chooses_two_responsive_facts_over_the_same_code(offline_library: L
     users = offline_library
     upload(users, "装箱.md", "MT-7184 设备装箱规格：双层木箱。")
     deviation = upload(users, "校准.md", "MT-7184 校准偏差：0.25 毫米。")
-    interval = upload(users, "巡检.md", "MT-7184 复检间隔：每隔 46 天。[1]")
+    interval = upload(users, "巡检.md", "MT-7184 复检间隔：每隔 46 天[1]。")
     upload(users, "邻号巡检.md", "MT-7185 校准偏差：9.99 毫米。复检间隔：每隔 99 天。")
     query = "MT-7184 的校准偏差是多少？复检间隔多少天？"
 
+    comparable: tuple[object, object] | None = None
     for streaming in (False, True):
         if streaming:
             result = stream_answer(users.client.post(
@@ -51,6 +57,16 @@ def test_demo_chooses_two_responsive_facts_over_the_same_code(offline_library: L
             ))
         else:
             result = sync_answer(users.client, users.space_id, users.parent.auth, query)
+        sources = [
+            {key: value for key, value in citation.items() if key != "id"}
+            for citation in result["citations"]
+        ]
+        payload = (result["answer"], sources)
+        if comparable is None:
+            comparable = payload
+        else:
+            assert payload == comparable
+        assert "［1］" in result["answer"] and "[1]" not in result["answer"]
         assert documents(result) == {deviation, interval}
         assert "MT-7184" in result["answer"] and "0.25" in result["answer"] and "46" in result["answer"]
         assert all(value not in result["answer"] for value in ("双层木箱", "MT-7185", "9.99"))
@@ -65,11 +81,18 @@ def test_demo_chooses_two_responsive_facts_over_the_same_code(offline_library: L
         assert "46" in followup["answer"] and "0.25" not in followup["answer"]
 
 
+    listed = sync_answer(
+        users.client, users.space_id, users.parent.auth, "MT-7184 的校准偏差和复检间隔分别是多少？",
+    )
+    assert documents(listed) == {deviation, interval}
+
+
 def test_demo_refuses_an_inaccessible_fact_despite_a_shared_code(offline_library: LibraryUsers) -> None:
     users = offline_library
     visible = upload(users, "装卸.md", "SD-3852 卸车月台：北区七号。")
     hidden = upload(users, "保管.md", "SD-3852 样本保管地点：独立恒温柜。", restricted=True)
-    upload(users, "另一批记录.md", "SD-3853 样本保管地点：中心档案室。")
+    process = upload(users, "流程.md", "SD-3852 样本保管流程：每周巡查。")
+    upload(users, "另一批记录.md", "SD-3853 样本保管地点：中心档案室，关联工单 SD-3852。")
 
     query = "SD-3852 样本保管地点在哪里？"
     denied = sync_answer(users.client, users.space_id, users.parent.auth, query)
@@ -85,5 +108,34 @@ def test_demo_refuses_an_inaccessible_fact_despite_a_shared_code(offline_library
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert refusal["citations"] == []
     assert documents(allowed) == {hidden} and "独立恒温柜" in allowed["answer"]
-    assert documents(lookup) == {visible} and "SD-3852" in lookup["answer"]
+    assert documents(lookup) == {visible, process} and "SD-3852" in lookup["answer"]
+    assert "SD-3853" not in lookup["answer"]
     assert documents(short) == {visible} and "北区七号" in short["answer"]
+
+
+def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    doc = upload(
+        users, "分批校准.md",
+        "KT-4208 调试周期：18 天。\nKT-4209 调试周期：71 天，关联工单 KT-4208。",
+    )
+    parent = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 调试周期是多少？")
+    followup = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth,
+        json={"question": "刚才提到的调试周期再确认一下。", "parent_question_id": parent["id"]},
+    ))
+    for answer in (parent, followup):
+        assert documents(answer) == {doc}
+        assert "18 天" in answer["answer"] and "71 天" not in answer["answer"]
+
+
+def test_demo_does_not_treat_a_referenced_standard_as_the_record_identifier(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    upload(users, "样本保管记录.md", "适用标准 ISO9001。")
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "样本保管记录的编号是什么？")
+    assert answer["answer"] == "当前空间没有可用于回答这个问题的资料。"
+    assert answer["citations"] == []
