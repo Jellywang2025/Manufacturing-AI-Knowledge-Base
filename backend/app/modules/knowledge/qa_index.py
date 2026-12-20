@@ -21,6 +21,7 @@ from sqlalchemy import (
     case,
     cast,
     delete,
+    desc,
     func,
     literal,
     literal_column,
@@ -29,6 +30,7 @@ from sqlalchemy import (
     tuple_,
     union_all,
 )
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -490,15 +492,17 @@ def postgres_candidates(
         )
 
     if terms:
-        lexemes = func.to_tsvector(literal_column("'simple'"), Embedding.terms)
+        # PG 生成列在索引写入时分词，匹配和排名共用原位置与词元。
+        lexemes = literal_column("kb_qa_embedding.terms_fts", TSVECTOR())
         expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
         phrase = " ".join(sorted(terms))
         similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
+        metric = cast(similarity, Float).label("metric")
         branches.append(
             base.with_only_columns(
                 *columns,
                 literal(False).label("dense"),
-                cast(similarity, Float).label("metric"),
+                metric,
                 Embedding.terms.label("doc_terms"),
             )
             .where(
@@ -509,7 +513,7 @@ def postgres_candidates(
             )
             .order_by(
                 func.ts_rank_cd(lexemes, expression).desc(),
-                similarity.desc(),
+                desc("metric"),
                 Embedding.document_id,
                 Embedding.digest,
             )
