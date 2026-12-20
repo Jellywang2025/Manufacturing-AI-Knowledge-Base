@@ -286,7 +286,15 @@ def history(
         require_contract_access(db, context)
     if contracts_enabled or settlements_enabled:
         lock_mapping(db, workspace_id)
-        mapping = active_mapping(db, workspace_id)
+        if settlements_enabled and context.data_scope == DataScope.ALL:
+            # 补录写入也持有映射锁。整个空间尚无版本时无需构建结算投影。
+            settlements_enabled = db.scalar(
+                select(SettlementRevision.id).where(
+                    SettlementRevision.workspace_id == workspace_id,
+                    current_web_operation_condition(context, OVERVIEW_READ),
+                ).limit(1)
+            ) is not None
+        mapping = active_mapping(db, workspace_id) if contracts_enabled or settlements_enabled else None
         if mapping is not None:
             draft = Draft.model_validate(mapping.public_draft)
             with contract_warehouse(request, db, workspace_id, draft) as warehouse:

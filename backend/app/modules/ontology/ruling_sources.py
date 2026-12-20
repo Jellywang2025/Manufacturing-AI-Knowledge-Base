@@ -1,11 +1,11 @@
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import PurePath
 
 from fastapi import HTTPException, Request
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -59,11 +59,11 @@ def active_mapping(db: Session, workspace_id: int) -> MappingVersion | None:
 
 @contextmanager
 def ruling_warehouse(
-    request: Request, db: Session, workspace_id: int, *, source_filter: ColumnElement[bool] | None = None,
+    request: Request, db: Session, workspace_id: int, *, source_tables: Collection[str] | None = None,
 ) -> Iterator[Warehouse]:
     try:
         with open_warehouse(
-            db, request.app.state.storage_provider, workspace_id, source_filter=source_filter,
+            db, request.app.state.storage_provider, workspace_id, source_tables=source_tables,
         ) as warehouse:
             yield warehouse
     except (SQLAlchemyError, OSError, ValueError):

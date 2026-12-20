@@ -1,10 +1,10 @@
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePath
 
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.infra.minio_client import StorageProvider
@@ -127,14 +127,24 @@ class Warehouse:
 @contextmanager
 def open_warehouse(
     db: Session, _storage: StorageProvider, workspace_id: int, *,
-    source_filter: ColumnElement[bool] | None = None,
+    source_tables: Collection[str] | None = None,
 ) -> Iterator[Warehouse]:
     batches: dict[str, dict[int, IngestionBatch]] = defaultdict(dict)
     query = select(IngestionBatch).where(
         IngestionBatch.workspace_id == workspace_id, IngestionBatch.status == "completed",
     )
-    if source_filter is not None:
-        query = query.where(source_filter)
+    if source_tables is not None:
+        keys = {table.casefold() for table in source_tables}
+        if not keys:
+            yield Warehouse(workspace_id, None, {})
+            return
+        # 只读取表名目录并沿用原始仓的 Unicode casefold 口径，避免逐批次折叠。
+        targets = query.with_only_columns(IngestionBatch.target_table).distinct()
+        matching = sorted(name for name in db.scalars(targets) if name.casefold() in keys)
+        if not matching:
+            yield Warehouse(workspace_id, None, {})
+            return
+        query = query.where(IngestionBatch.target_table.in_(matching))
     for batch in db.scalars(query.order_by(IngestionBatch.id.desc())):
         batches[batch.target_table][batch.id] = batch
 
