@@ -905,13 +905,15 @@ def order_to_cash_public_journey(
         question = f"核对海川合同总金额及 {INTERNAL_MARKER}"
 
         def ask_with_materials(actor: Account) -> tuple[JsonObject, str]:
-            offset = len(local_model)
+            offset = len(local_model.wire_requests)
             result = ask(client, actor.auth, documents, question)
             materials = []
             safe_question = question.replace(INTERNAL_MARKER, "", 1)
-            for payload in local_model[offset:]:
+            for endpoint, payload in local_model.wire_requests[offset:]:
                 request = json.loads(payload)
-                numbered = numbered_qa_materials(request)
+                numbered = (
+                    numbered_qa_materials(request) if endpoint == "/v1/chat/completions" else None
+                )
                 if numbered is not None:
                     materials.extend(numbered.values())
                     user_message = request["messages"][1]
@@ -919,9 +921,9 @@ def order_to_cash_public_journey(
                     if user_input.get("问题") == question:
                         user_input["问题"] = safe_question
                         user_message["content"] = serialized(user_input)
-                elif "messages" not in request and request.get("input") == [question]:
+                elif endpoint == "/v1/embeddings" and request.get("input") == [question]:
                     request["input"] = [safe_question]
-                sent = serialized(request)
+                sent = serialized([endpoint, request])
                 no_material(sent, archive_name, INTERNAL_MARKER)
                 if actor == employee:
                     no_material(sent, PRIVATE_FILE, PRIVATE_AMOUNT, PRIVATE_TEXT)

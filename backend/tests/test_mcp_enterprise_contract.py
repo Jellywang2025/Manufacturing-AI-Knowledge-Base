@@ -1088,6 +1088,10 @@ def numbered_qa_materials(request: JsonObject) -> dict[int, str] | None:
 class LocalModelTraffic(list[str]):
     cite_qa_materials = True
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.wire_requests: list[tuple[str, str]] = []
+
 
 @pytest.fixture
 def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalModelTraffic]:
@@ -1100,7 +1104,9 @@ def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalModelTraffic]:
 
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            submitted.append(serialized(request))
+            payload = serialized(request)
+            submitted.append(payload)
+            submitted.wire_requests.append((self.path, payload))
             if self.path == "/v1/embeddings":
                 texts = request["input"]
                 reply = {
