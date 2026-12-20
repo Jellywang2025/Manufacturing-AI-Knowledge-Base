@@ -259,8 +259,9 @@ def cases() -> list[tuple[str, list[Row]]]:
 def render_case(case_no: int, rows: list[Row]) -> Image.Image:
     image = Image.new("RGB", (1720, 1950), "white")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.truetype(chinese_font_path(), 42)
-    heading = ImageFont.truetype(chinese_font_path(), 58)
+    font_path = chinese_font_path()
+    font = ImageFont.truetype(font_path, 42, layout_engine=ImageFont.Layout.BASIC)
+    heading = ImageFont.truetype(font_path, 58, layout_engine=ImageFont.Layout.BASIC)
     draw.text((530, 100), "设备购销合同", font=heading, fill="black")
     for index, row in enumerate(rows):
         x, y = (120, 300 + 180 * index) if case_no == 0 else (

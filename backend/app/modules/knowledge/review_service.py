@@ -1198,7 +1198,18 @@ def wrapped_deadline_origin(fact: Fact) -> WrappedDeadlineOrigin | None:
 def wrapped_deadline_fact(
     original: WrappedDeadlineOrigin, pages: Mapping[int, RecognitionPage]
 ) -> tuple[Fact, WrappedDeadlineOrigin]:
-    for fact in extract([pages[number] for number in sorted(pages)]):
+    originals = []
+    for _, page in sorted(pages.items()):
+        if page.source == "LOCAL_CPU":
+            # 人工复核在副本中重建交付义务。保留原框及质量标记，原页的放行门禁继续生效。
+            lines = [
+                line.model_copy(update={"from_scan": False, "scan_whole_line": False})
+                if line.from_scan or line.scan_whole_line else line
+                for line in page.lines
+            ]
+            page = page.model_copy(update={"lines": lines})
+        originals.append(page)
+    for fact in extract(originals):
         if fact.status != "READY" or not (origin := wrapped_deadline_origin(fact)):
             continue
         if (origin.page_no, origin.scope, origin.goods) != (
