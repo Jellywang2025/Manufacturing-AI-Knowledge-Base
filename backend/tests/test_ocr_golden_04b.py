@@ -16,7 +16,11 @@ from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.knowledge.qa_material import formal_source, recognized_material
 from app.modules.knowledge.review_extraction import Fact, extract
 from app.modules.knowledge.review_models import FormalEvidence
-from app.modules.knowledge.review_service import decision_value
+from app.modules.knowledge.review_service import (
+    decision_value,
+    wrapped_deadline_fact,
+    wrapped_deadline_origin,
+)
 from app.modules.knowledge.review_types import RecognitionPage, ReviewDecision, SourceLine
 from evals.ocr import replay
 from evals.ocr.replay import HERE, evaluate, render_corpus
@@ -61,6 +65,59 @@ def test_ac02_golden_renders_with_the_frozen_font_layout() -> None:
             "8e65f721960d44c2c3ec8aea4f5cece1896c04f95a06a05cd00eff4cf1f22c6e",
             "60d22792924b0c65e8b18d77d5eb80528b7d67cb954db77b6eba7c0fc045e55c",
         ]
+
+
+@pytest.mark.parametrize(
+    "quality",
+    [
+        pytest.param({}, id="scan-release-only"),
+        pytest.param({"review_required": True}, id="explicit-review"),
+        pytest.param({"crossed_out": True}, id="crossed-out"),
+        pytest.param({"red_ratio": 0.2}, id="seal"),
+        pytest.param({"confidence": 0.6}, id="low-confidence"),
+    ],
+)
+def test_ac02_wrapped_delivery_verification_preserves_scan_release_and_quality_gates(
+    quality: dict[str, bool | float],
+) -> None:
+    texts = [
+        "卖方应于2046年8月14日前完成价值27万元循环水泵的全部供货，",
+        "并保证买方指定清单循环水泵到货率≥97%。",
+        "将上述货物在收货方指定卸货月台清点完毕之后交付，",
+        "符合现场使用要求，并具备使用条件。",
+    ]
+    page = RecognitionPage.model_validate({
+        "page_no": 2, "source": "LOCAL_CPU",
+        "lines": [
+            {
+                "page_no": 2,
+                "text": text,
+                "bbox": (0.16 if index == 0 else 0.10, 0.12 + index * 0.028, 0.83, 0.138 + index * 0.028),
+                "confidence": 0.999,
+            } | (quality if index == 0 else {})
+            for index, text in enumerate(texts)
+        ],
+    })
+
+    [pending] = extract([page])
+    assert (pending.field, pending.status, pending.value) == ("completion_deadline", "PENDING", None)
+    origin = wrapped_deadline_origin(pending)
+    assert origin is not None
+
+    if quality:
+        with pytest.raises(ValueError, match="无法核验交付义务与原日期框"):
+            wrapped_deadline_fact(origin, {2: page})
+    else:
+        verified, matched = wrapped_deadline_fact(origin, {2: page})
+        assert verified.value == "2046-08-14"
+        assert [(line.text, line.bbox) for line in verified.evidence] == [
+            (line.text, line.bbox) for line in page.lines
+        ]
+        assert matched.goods == origin.goods
+
+    assert page.lines[0].from_scan and page.lines[0].scan_whole_line
+    assert extract([page])[0].status == "PENDING"
+    assert all("2046年8月14日" not in item.text for item in recognized_material(1, "合成合同", [page]))
 
 
 def test_ac02_legacy_scan_excludes_raw_critical_values_but_keeps_formal_evidence() -> None:
