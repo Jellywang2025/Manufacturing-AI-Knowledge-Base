@@ -1,12 +1,16 @@
 import json
 import os
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any
 from unicodedata import normalize
+from unittest.mock import patch
 
 import pytest
+from PIL import Image, ImageFont, ImageSequence, features
 
 from app.modules.knowledge.ocr_release import mark_scan_review
 from app.modules.knowledge.qa_material import formal_source, recognized_material
@@ -34,6 +38,29 @@ def test_ac02_gate_replays_real_ocr_for_two_contract_layouts() -> None:
     assert result["raw_critical_leaks"] == []
     assert result["noncritical_denominator"] == 8
     assert result["pass"], result
+
+
+@pytest.mark.slow
+def test_ac02_golden_renders_with_the_frozen_font_layout() -> None:
+    font = replay.chinese_font_path()
+    with patch.object(ImageFont, "truetype", wraps=ImageFont.truetype) as load_font:
+        raw = render_corpus()
+
+    # 本机排版默认值会随系统库变化。标题和正文必须始终显式使用同一排版引擎。
+    assert [call.kwargs.get("layout_engine") for call in load_font.call_args_list] == [
+        ImageFont.Layout.BASIC,
+    ] * 4
+    if (
+        sha256(font.read_bytes()).hexdigest() == "2420e8078af796b19a3f6ef13de527a1a91c1e7171eea115926c614ced1009b3"
+        and features.version("pil") == "12.3.0"
+        and features.version("freetype2") == "2.14.3"
+    ):
+        with Image.open(BytesIO(raw)) as image:
+            hashes = [sha256(frame.tobytes()).hexdigest() for frame in ImageSequence.Iterator(image)]
+        assert hashes == [
+            "8e65f721960d44c2c3ec8aea4f5cece1896c04f95a06a05cd00eff4cf1f22c6e",
+            "60d22792924b0c65e8b18d77d5eb80528b7d67cb954db77b6eba7c0fc045e55c",
+        ]
 
 
 def test_ac02_legacy_scan_excludes_raw_critical_values_but_keeps_formal_evidence() -> None:
