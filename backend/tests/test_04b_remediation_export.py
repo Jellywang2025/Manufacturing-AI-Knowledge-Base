@@ -10,7 +10,13 @@ from tests.test_data_gap_contract import GAPS, gap_payload
 from tests.test_ingestion_quality_contract import run_quality_check
 from tests.test_ingestion_raw_contract import INGESTION, UPLOADS
 from tests.test_raw_warehouse_contract import warehouse_database  # noqa: F401
-from tests.test_system_contract import AUDIT_LOGS, OpenClient, admin_token, create_workspace, headers
+from tests.test_system_contract import (
+    AUDIT_LOGS,
+    OpenClient,
+    admin_token,
+    create_workspace,
+    headers,
+)
 
 pytestmark = [
     pytest.mark.slow,
