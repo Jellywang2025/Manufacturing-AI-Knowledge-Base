@@ -24,6 +24,7 @@ from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 from sqlalchemy import event, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.infra.worker_queue import Task
@@ -690,6 +691,59 @@ def test_cancellation_received_during_denial_audit_keeps_only_cancelled_terminal
     finally:
         event.remove(Session, "before_flush", wait_at_commit)
     assert audit_started.is_set()
+    rows = read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+    assert [row["action"] for row in rows if row["mcp_token_id"] == token_id] == [
+        "mcp.call.query_orders.cancelled"
+    ]
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+@pytest.mark.parametrize("committed", [True, False])
+def test_cancellation_recovers_terminal_audit_after_commit_reply_is_lost(
+    case: Case, committed: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    ready, release = Event(), Event()
+    commit = Session.commit
+
+    def lose_reply(db: Session) -> None:
+        if any(
+            isinstance(row, AuditLog)
+            and row.mcp_token_id == token_id
+            and row.action == "mcp.call.query_orders.allowed"
+            for row in db.new
+        ):
+            ready.set()
+            assert release.wait(7), "等待取消通知时审计提交超时"
+            if committed:
+                commit(db)
+            else:
+                db.rollback()
+            raise DBAPIError(None, None, RuntimeError("合成提交回执丢失"), connection_invalidated=True)
+        commit(db)
+
+    async def probe() -> None:
+        async with protocol_stream(token) as (send, receive, _, _):
+            await query_orders(send, 1)
+            try:
+                assert await asyncio.to_thread(ready.wait, 7), "工具未到达成功审计提交点"
+                await protocol_send(send, {
+                    "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1},
+                })
+                await protocol_send(send, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            finally:
+                release.set()
+            cancelled = (await receive.receive()).message.root
+            ping = (await receive.receive()).message.root
+            assert isinstance(cancelled, types.JSONRPCError) and cancelled.id == 1
+            assert cancelled.error.message == "Request cancelled"
+            assert isinstance(ping, types.JSONRPCResponse) and ping.id == 2
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Session, "commit", lose_reply)
+        asyncio.run(probe())
     rows = read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
     assert [row["action"] for row in rows if row["mcp_token_id"] == token_id] == [
         "mcp.call.query_orders.cancelled"

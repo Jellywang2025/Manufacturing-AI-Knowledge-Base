@@ -1,4 +1,4 @@
-"""保留分析报告删除与授权撤回状态。"""
+"""保留报告撤回状态和企业 MCP 调用审计回执。"""
 
 import sqlalchemy as sa
 
@@ -18,9 +18,18 @@ def upgrade() -> None:
         sa.Column("report_id", sa.Integer(), sa.ForeignKey("analytics_report.id"), primary_key=True),
         sa.Column("user_id", sa.Integer(), sa.ForeignKey("sys_user.id"), primary_key=True),
     )
+    op.create_table(
+        "mcp_enterprise_call_receipt",
+        sa.Column("call_id", sa.String(32), primary_key=True),
+        sa.Column(
+            "audit_id", sa.Integer(), sa.ForeignKey("sys_audit_log.id", ondelete="CASCADE"),
+            nullable=False, unique=True,
+        ),
+    )
 
 
 def downgrade() -> None:
+    op.drop_table("mcp_enterprise_call_receipt")
     # 降级不能重新公开已撤回、删除的报告和授权。
     report = sa.table("analytics_report", sa.column("id"), sa.column("deleted_at"))
     grant = sa.table("analytics_report_grant", sa.column("report_id"), sa.column("revoked_at"))

@@ -2,10 +2,10 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.infra.db import Base
-from app.modules.system.models import utc_now
+from app.modules.system.models import AuditLog, utc_now
 
 
 class Publication(Base):
@@ -14,6 +14,16 @@ class Publication(Base):
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
     enabled: Mapped[bool]
     confirmed_warnings: Mapped[str | None] = mapped_column(String(64))
+
+
+class EnterpriseCallReceipt(Base):
+    __tablename__ = "mcp_enterprise_call_receipt"
+
+    call_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    audit_id: Mapped[int] = mapped_column(
+        ForeignKey("sys_audit_log.id", ondelete="CASCADE"), unique=True
+    )
+    audit: Mapped[AuditLog] = relationship()
 
 
 class FdeToken(Base):

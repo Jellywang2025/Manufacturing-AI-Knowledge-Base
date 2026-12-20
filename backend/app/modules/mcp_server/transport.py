@@ -12,7 +12,7 @@ from importlib import import_module
 from json import dumps
 from threading import Event
 from typing import Any, Literal, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -30,7 +30,7 @@ from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -44,6 +44,7 @@ from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
+from app.modules.mcp_server.models import EnterpriseCallReceipt
 from app.modules.mcp_server.readiness_service import (
     UNPUBLISHED,
     Gate,
@@ -139,6 +140,7 @@ class ApprovedScope:
 @dataclass
 class ToolCallAudit:
     operation: str
+    call_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
     entry_id: int | None = None
     denied: bool = False
     cancelled: Event = field(default_factory=Event)
@@ -210,7 +212,10 @@ class EnterpriseRequest:
         )
         name = operation.operation if isinstance(operation, ToolCallAudit) else operation
         entry = self.audit_entry(token, name, "allowed" if allowed else "denied")
-        db.add(entry)
+        if isinstance(operation, ToolCallAudit):
+            db.add(EnterpriseCallReceipt(call_id=operation.call_id, audit=entry))
+        else:
+            db.add(entry)
         db.commit()
         if isinstance(operation, ToolCallAudit):
             operation.entry_id = entry.id
@@ -224,12 +229,27 @@ class EnterpriseRequest:
     def update_tool_audit(
         self, db: Session, call: ToolCallAudit, outcome: ToolInterruption
     ) -> None:
-        entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
+        # 审计与唯一回执同事务提交。即使提交结果未知，也能核对原调用而不猜测自增编号。
+        lookup = (
+            select(AuditLog)
+            .join(EnterpriseCallReceipt)
+            .where(EnterpriseCallReceipt.call_id == call.call_id)
+            .with_for_update(of=AuditLog)
+        )
+        entry = db.scalar(lookup)
         if entry is None:
-            db.add(self.audit_entry(self.token(db), call.operation, outcome))
-        else:
-            # 在线程提交结果期间到达的中断沿用原调用的审计行和身份。
-            entry.action = f"mcp.{call.operation}.{outcome}"
+            entry = self.audit_entry(self.token(db), call.operation, outcome)
+            db.add(EnterpriseCallReceipt(call_id=call.call_id, audit=entry))
+            try:
+                db.commit()
+                return
+            except IntegrityError:
+                # 原事务可能刚提交。补写因唯一回执回滚后，改写原行。
+                db.rollback()
+                entry = db.scalar(lookup)
+                if entry is None:
+                    raise
+        entry.action = f"mcp.{call.operation}.{outcome}"
         db.commit()
 
     async def record_interruption(self, call: ToolCallAudit, outcome: ToolInterruption) -> None:
@@ -249,7 +269,7 @@ class EnterpriseRequest:
         payload = call.prepare_result(db)
         token = self.require_active_token(db)
         entry = self.audit_entry(token, call.operation, "allowed")
-        db.add(entry)
+        db.add(EnterpriseCallReceipt(call_id=call.call_id, audit=entry))
         return payload, as_utc(token.expires_at), entry
 
     def authorize_protocol(
@@ -610,6 +630,7 @@ async def finish_tool(
     message: types.JSONRPCResponse | types.JSONRPCError,
 ) -> SessionMessage:
     action, call = pending.action, pending.call
+    commit_unknown = False
     if (
         isinstance(message, types.JSONRPCResponse)
         and call.prepare_result is not None
@@ -633,13 +654,12 @@ async def finish_tool(
                 except Exception as error:  # noqa: BLE001 - 审计提交未确认，不放行业务结果。
                     logger.warning("企业 MCP 出口复核失败 kind=%s", type(error).__name__)
                     await run_in_threadpool(db.rollback)
-                    if isinstance(error, DBAPIError) and error.connection_invalidated:
-                        # 提交结果未知。保留尝试前的安全响应，避免写入重复的终态审计。
-                        call.denied = True
+                    # 提交结果未知时不再尝试写拒绝行。若随后需要记取消，使用回执查明结果。
+                    commit_unknown = isinstance(error, DBAPIError) and error.connection_invalidated
                 else:
                     envelope = outbound
 
-    if not call.cancelled.is_set() and call.entry_id is None and not call.denied:
+    if not (call.cancelled.is_set() or call.entry_id is not None or call.denied or commit_unknown):
         try:
             await action.record(call, False)
         except Exception as error:  # noqa: BLE001 - 审计故障不影响错误响应的脱敏。
