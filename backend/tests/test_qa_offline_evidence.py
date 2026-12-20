@@ -226,7 +226,7 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     assert documents(schedule) == {interval} and "8 天" in schedule["answer"]
     incoming = upload(users, "进料检验记录原件.md", "Incoming inspection XY-602.")
     quality = upload(users, "进料检验记录复核件.md", "Incoming quality inspection QA-652.")
-    outgoing = upload(users, "进料区-出货检验记录.md", "Outgoing inspection QA-653.")
+    outgoing = upload(users, "进料检验区-出货检验记录.md", "Outgoing inspection QA-653.")
     shipped = sync_answer(users.client, users.space_id, users.parent.auth, "出货检验记录的编号是什么？")
     assert documents(shipped) == {outgoing} and "QA-653" in shipped["answer"]
     qualified = sync_answer(
@@ -243,3 +243,22 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     limit_answer = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101 的校准偏差上限是多少？")
     assert documents(limit_answer) == {limits}
     assert "8 毫米" in limit_answer["answer"]
+
+def test_demo_keeps_adjacent_objects_and_fields_separate(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    adjacent = upload(
+        users, "并列工单.md",
+        "OD-207 复检间隔：5 天，OD-208 复检间隔：9 天。",
+    )
+    for code, expected, other in (("OD-207", "5 天", "9 天"), ("OD-208", "9 天", "5 天")):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert documents(answer) == {adjacent}
+        assert expected in answer["answer"] and other not in answer["answer"]
+
+    upload(
+        users, "工单检验要求.md",
+        "VX-349 工单。\nVX-350 标准：本工单以目视检查为检验依据。\n本工单复检间隔：8 天。",
+    )
+    refusal = sync_answer(users.client, users.space_id, users.parent.auth, "VX-349 的复检间隔是多少？")
+    assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+    assert refusal["citations"] == []

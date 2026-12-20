@@ -252,7 +252,8 @@ _LOCAL_REFERENCE_LABEL = re.compile(
 
 _LOCAL_SCOPE_REFERENCE = re.compile(
     r"^(?:引用|参考|关联|参照|上游|下游|前序|后序|\b(?:reference|related|upstream|downstream|linked)\b)"
-    r"|^(?:标准|规范)(?:(?:为|是|作为)|(?=\W|$)).*?(?:依据|参考)"
+    r"|^(?:标准|规范)(?:(?:为|是|作为).*?(?:依据|参考)"
+    r"|\s*[:=]\s*[^的以为:=]+的[^以为:=]*(?:依据|参考)$)"
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
@@ -411,8 +412,9 @@ def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
             if (cue := next((item for item in reversed(words[max(0, index - 2):index]) if item in directions), ""))
         }
         explicit = any(label in topic for labels, _ in _LOCAL_CAPTION_QUALIFIERS for label in labels)
+        title_heading = next((part for part in reversed(re.split(r"[-–—|:]", title)) if role in part), title)
         for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
-            if not explicit and any(f"{label}{role}" in title for label in labels) and not adjacent & expected:
+            if not explicit and any(f"{label}{role}" in title_heading for label in labels) and not adjacent & expected:
                 break
             for label in labels:
                 if label in qualifiers and adjacent & expected:
@@ -432,10 +434,26 @@ class _LocalPassage:
     caption: bool
 
 
+def _local_evidence_clauses(text: str, phrases: list[str]) -> Iterator[str]:
+    for fragment in _LOCAL_EVIDENCE_BREAK.split(text):
+        commas = list(_LOCAL_VALUE_PART.finditer(fragment))
+        start = 0
+        for index, comma in enumerate(commas):
+            end = commas[index + 1].start() if index + 1 < len(commas) else len(fragment)
+            segment = normalize("NFKC", fragment[comma.end():end]).casefold().lstrip()
+            subject = next(_local_code_tokens(segment), None)
+            if subject is not None and subject.start() == 0 and any(
+                phrase in _local_compact(segment[subject.end():]) for phrase in phrases
+            ):
+                yield fragment[start:comma.start()]
+                start = comma.end()
+        yield fragment[start:]
+
+
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
-        for fragment in _LOCAL_EVIDENCE_BREAK.split(source.excerpt):
+        for fragment in _local_evidence_clauses(source.excerpt, phrases):
             clause = fragment.strip()
             if not clause:
                 continue
