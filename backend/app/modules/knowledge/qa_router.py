@@ -731,35 +731,28 @@ def _local_field_parts(text: str) -> Iterator[str]:
         yield part
 
 
-def _local_number_declaration_tail(text: str) -> str | None:
+def _local_starts_number_declaration(text: str) -> bool:
     text = normalize("NFKC", text).casefold().lstrip()
     identifier = next(_local_code_tokens(text), None)
     if identifier is None:
-        return None
+        return False
     prefix = text[:identifier.start()].rstrip()
     tail = text[identifier.end():].lstrip()
     closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
     if closing and tail.startswith(closing):
         prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
+    if not prefix:
+        return _LOCAL_TYPE_DECLARATION.match(tail) is not None
     role = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
-    if _LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role):
-        return tail
-    return None
+    return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
 
 
 def _local_complete_number_declaration(text: str) -> bool:
-    tail = _local_number_declaration_tail(text)
-    if tail is None:
+    body = text.rstrip()
+    if not body or (body[-1].isascii() and body[-1].isalpha()):
         return False
-    if not tail:
-        return True
-    if len(tuple(_local_field_parts(tail))) != 1:
-        return False
-    role, conflict, remainder = _local_declared_type(tail)
-    return bool(
-        not conflict and not remainder
-        and _LOCAL_OBJECT_LABEL.search(role) and not _LOCAL_NON_IDENTIFIER_LABEL.search(role)
-    )
+    subjects, inline_field = _local_subjects(body, [])
+    return bool(subjects) and inline_field is None
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:
@@ -771,7 +764,7 @@ def _local_evidence_sentences(text: str) -> Iterator[str]:
             right = text[separator.end():].split("\n", 1)[0]
             if (
                 not _local_complete_number_declaration(text[left:separator.start()])
-                or _local_number_declaration_tail(right) is None
+                or not _local_starts_number_declaration(right)
             ):
                 continue
         breaks.append(separator)

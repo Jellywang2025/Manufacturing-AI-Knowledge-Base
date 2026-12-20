@@ -1044,13 +1044,19 @@ def test_demo_keeps_an_english_abbreviation_in_an_explicit_field(offline_library
         assert_history(users, users.space_id, users.parent.auth, result)
 
 
-@pytest.mark.parametrize("gap", ["", " "])
-@pytest.mark.parametrize("second", ["编号：ZA-102 为工单", "工单 ZA-102"])
+@pytest.mark.parametrize(("first", "gap", "second"), [
+    ("编号：ZA-101 为工单", "", "编号：ZA-102 为工单"),
+    ("编号：ZA-101 为工单", " ", "编号：ZA-102 为工单"),
+    ("编号：ZA-101 为工单", "", "工单 ZA-102"),
+    ("编号：ZA-101 为工单", " ", "工单 ZA-102"),
+    ("编号：ZA-101 为工单，核对说明：仅供参考", " ", "工单 ZA-102"),
+    ("ZA-101 为工单", " ", "工单 ZA-102"),
+])
 def test_demo_separates_explicit_number_declarations_across_an_inline_period(
-    offline_library: LibraryUsers, second: str, gap: str,
+    offline_library: LibraryUsers, first: str, gap: str, second: str,
 ) -> None:
     users = offline_library
-    document = upload(users, "相邻的两个主体声明.md", f"编号：ZA-101 为工单.{gap}{second}。复检间隔：12 天。")
+    document = upload(users, "相邻的两个主体声明.md", f"{first}.{gap}{second}。复检间隔：12 天。")
     for question, expected in (
         ("ZA-101", "ZA-101"),
         ("ZA-102", "ZA-102"),
