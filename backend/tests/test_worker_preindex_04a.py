@@ -3,6 +3,7 @@
 import os
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from time import perf_counter, sleep
 from typing import cast
@@ -59,6 +60,9 @@ def test_index_task_rechecks_reader_and_releases_transaction_during_model_wait(
 ) -> None:
     if not os.environ.get("MAKB_RAW_TEST_POSTGRES_URL"):
         pytest.skip("需要独占 PostgreSQL 检验真实事务和行锁")
+    if revocation.startswith("shutdown"):
+        # 真实子进程从临时目录启动，需要显式找到本次检出的 app.worker。
+        monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
     monkeypatch.setenv("LLM_MOCK_MODE", "false")
     monkeypatch.setenv("DEFAULT_LLM_BASE_URL", "")

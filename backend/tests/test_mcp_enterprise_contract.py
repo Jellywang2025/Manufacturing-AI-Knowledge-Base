@@ -1059,17 +1059,53 @@ def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
         asyncio.run(compare())
 
 
+def numbered_qa_materials(request: JsonObject) -> dict[int, str] | None:
+    messages = request.get("messages", [])
+    if (
+        len(messages) < 2
+        or messages[0]["role"] != "system"
+        or "仅用本轮资料编号标注实际引用" not in messages[0]["content"]
+        or messages[1]["role"] != "user"
+    ):
+        return None
+
+    evidence = json.loads(messages[1]["content"]).get("资料")
+    if not isinstance(evidence, str) or not evidence.strip():
+        return {}
+    materials: dict[int, str] = {}
+    for block in re.split(r"\n\n(?=资料 [1-9][0-9]*，)", evidence):
+        header, _, excerpt = block.partition("\n")
+        marker = re.fullmatch(r"资料 ([1-9][0-9]?)，(.+)", header)
+        if marker is None or not marker[2].strip() or not excerpt.strip():
+            return {}
+        index = int(marker[1])
+        if index != len(materials) + 1:
+            return {}
+        materials[index] = block
+    return materials
+
+
+class LocalModelTraffic(list[str]):
+    cite_qa_materials = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wire_requests: list[tuple[str, bytes]] = []
+
+
 @pytest.fixture
-def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalModelTraffic]:
     """仅替换外部模型 HTTP 响应。识别、索引、排序、权限与引用保留实际应用逻辑。"""
-    submitted: list[str] = []
+    submitted = LocalModelTraffic()
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_POST(self) -> None:
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            submitted.wire_requests.append((self.path, payload))
+            request = json.loads(payload)
             submitted.append(serialized(request))
             if self.path == "/v1/embeddings":
                 texts = request["input"]
@@ -1079,7 +1115,14 @@ def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                     ]
                 }
             elif self.path == "/v1/chat/completions":
-                reply = {"choices": [{"message": {"content": "请按本次可查依据核对业务。"}}]}
+                content = "请按本次可查依据核对业务。"
+                materials = numbered_qa_materials(request)
+                if materials is not None:
+                    if submitted.cite_qa_materials:
+                        content += "".join(f"[{index}]" for index in materials)
+                    if request.get("response_format", {}).get("type") in {"json_schema", "json_object"}:
+                        content = serialized({"answer": content})
+                reply = {"choices": [{"message": {"content": content}}]}
             else:
                 self.send_error(404)
                 return
