@@ -19,7 +19,7 @@ LIMIT_NS = LIMIT_SECONDS * 10**9
 # 真实 CI 时间戳为 Unix 纳秒，拒绝把 Unix 秒或毫秒当纳秒的回执。
 MIN_UNIX_NS = 10**18
 
-# 以 6ecb1d2 的完整诊断进程 CPU 秒估算已有模块的开销，新增模块按用例数分配。
+# 以 6ecb1d2 的完整诊断进程 CPU 秒估算已有模块的开销，未标定模块按用例数分配。
 MODULE_COST = {
     "test_mcp_enterprise_lifecycle.py": 135,
     "test_scan_review_lifecycle.py": 126,
@@ -52,6 +52,8 @@ MODULE_COST = {
     "test_knowledge_department_audit.py": 24,
     "test_system_04a_lifecycle.py": 24,
     "test_document_review_resilience.py": 17,
+    # 523 条快检断言的 JUnit 耗时合计 0.873 秒，实际 OCR 和 Golden 回放属于慢检。
+    "test_ocr_golden_04b.py": 1,
 }
 
 
