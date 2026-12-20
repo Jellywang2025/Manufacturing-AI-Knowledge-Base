@@ -747,9 +747,8 @@ def _local_starts_number_declaration(text: str, *, require_label: bool = False) 
     return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
 
 
-def _local_complete_number_declaration(text: str) -> bool:
-    start = max(_local_clause_breaks(text), default=-1) + 1
-    body = normalize("NFKC", text[start:]).casefold().rstrip()
+def _local_has_complete_subject(text: str) -> bool:
+    body = normalize("NFKC", text).casefold().rstrip()
     subjects, inline_field = _local_subjects(body, [])
     if not subjects or inline_field is not None:
         return False
@@ -757,6 +756,13 @@ def _local_complete_number_declaration(text: str) -> bool:
         # 含字母的已核实编号可以收尾，字段内普通词或缩写保留原位置。
         return any(code.end() == len(body) and code[0] in subjects for code in _local_code_tokens(body))
     return True
+
+
+def _local_complete_number_declaration(text: str) -> bool:
+    if _local_has_complete_subject(text):
+        return True
+    boundary = max(_local_clause_breaks(text), default=-1)
+    return boundary >= 0 and _local_has_complete_subject(text[boundary + 1:])
 
 
 def _local_ambiguous_dotted_declaration(text: str, period: int) -> bool:
