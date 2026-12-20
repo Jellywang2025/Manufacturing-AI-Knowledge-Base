@@ -177,16 +177,39 @@ def test_inline_identifier_reconciles_both_supported_subject_labels(offline_libr
         )
         recognized(users.client, users.parent.auth, doc)
 
-    agreed = sync_answer(users.client, users.space_id, users.parent.auth, "AB-508 acceptance stamp?")
-    assert "CP-908" in agreed["answer"]
-    assert {source["document_id"] for source in agreed["citations"]} == {doc}
+    for suffix in ("", " number"):
+        agreed = sync_answer(
+            users.client, users.space_id, users.parent.auth, f"AB-508 acceptance stamp{suffix}?",
+        )
+        assert "CP-908" in agreed["answer"]
+        assert {source["document_id"] for source in agreed["citations"]} == {doc}
 
-    question = "AB-506 acceptance stamp?"
-    separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
-    streamed = stream_answer(users.client.post(
-        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
-    ))
-    for result in (separately, streamed):
-        assert result["citations"] == []
-        assert "CP-906" not in result["answer"] and "CP-907" not in result["answer"]
-        assert_history(users, users.space_id, users.parent.auth, result)
+        question = f"AB-506 acceptance stamp{suffix}?"
+        separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ))
+        for result in (separately, streamed):
+            assert result["citations"] == []
+            assert "CP-906" not in result["answer"] and "CP-907" not in result["answer"]
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+def test_inline_identifier_ignores_another_field_with_the_same_prefix(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    for subject, nearby_value in (("AB-509", "CP-910"), ("AB-510", "CP-909")):
+        line = f"Work order {subject}: acceptance stamp CP-909."
+        nearby = f"工单 {subject}: acceptance stamp status {nearby_value}."
+        document = upload_original(
+            users.client, users.admin, users.space_id, f"{subject}.md",
+            f"{line}\n{nearby}".encode(), scope_type="COMPANY",
+        )
+        ready = recognized(users.client, users.parent.auth, document)
+        boxes = [source["bbox"] for source in ready["pages"][0]["lines"]]
+        original_box = [min(box[0] for box in boxes), min(box[1] for box in boxes),
+                        max(box[2] for box in boxes), max(box[3] for box in boxes)]
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{subject} acceptance stamp?")
+        assert_original(users, result, document, line, "CP-909", original_box)
+        assert nearby not in result["answer"]

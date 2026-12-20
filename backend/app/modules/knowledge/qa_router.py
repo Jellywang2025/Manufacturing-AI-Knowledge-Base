@@ -325,10 +325,10 @@ class _LocalInlineIdentifier:
         )
 
 
-def _local_inline_identifier(line: str) -> _LocalInlineIdentifier | None:
+def _local_inline_identifier(line: str, *, legacy: bool = False) -> _LocalInlineIdentifier | None:
     text = normalize("NFKC", line).casefold()
     header, separator, _ = text.partition(":")
-    if not separator or not header.isascii():
+    if not separator or (not legacy and not header.isascii()):
         return None
     codes = list(_local_code_tokens(text))
     if len(codes) != 2:
@@ -337,13 +337,17 @@ def _local_inline_identifier(line: str) -> _LocalInlineIdentifier | None:
     heading = text[:subject.start()].rstrip()
     after_subject = text[subject.end():value.start()].lstrip()
     field = after_subject.removeprefix(":").strip()
+    labeled = (
+        not heading or _LOCAL_OBJECT_LABEL.fullmatch(heading) or _LOCAL_ID_LABEL.fullmatch(heading)
+        if legacy else _LOCAL_ASCII_LABEL.fullmatch(heading) and not _LOCAL_ID_LABEL.fullmatch(heading)
+    )
     if (
-        not heading or not text[subject.start() - 1].isspace()
+        not labeled or (heading and not text[subject.start() - 1].isspace())
         or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
         or text[value.end():].strip() not in {"", "."}
-        or not _LOCAL_ASCII_LABEL.fullmatch(heading) or not _LOCAL_ASCII_LABEL.fullmatch(field)
+        or not _LOCAL_ASCII_LABEL.fullmatch(field)
         or _LOCAL_ASCII_QUALIFIER.search(f"{heading} {field}") or _LOCAL_REFERENCE_LABEL.search(heading)
-        or _LOCAL_NON_IDENTIFIER_LABEL.search(heading) or _LOCAL_ID_LABEL.fullmatch(heading)
+        or _LOCAL_NON_IDENTIFIER_LABEL.search(heading)
     ):
         return None
     return _LocalInlineIdentifier(subject[0], " ".join(field.split()), value[0])
@@ -942,6 +946,35 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
     return output
 
 
+def _local_inline_evidence(
+    candidates: list[tuple[qa_index.Match, list[_LocalPassage]]], question: tuple[str, str],
+) -> list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] | None:
+    if not any(
+        identifier.answers(question) for _, passages in candidates for passage in passages
+        if (identifier := passage.inline_identifier) is not None
+    ):
+        return None
+    # 同一题按已确认的完整字段比较新旧主体标签，禁用普通摘录的前缀匹配。
+    values: set[str] = set()
+    evidence: list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] = []
+    for index, (_, passages) in enumerate(candidates, 1):
+        sources: dict[material.Source, None] = {}
+        for passage in passages:
+            identifier = passage.inline_identifier
+            source = passage.source
+            if identifier is None and passage.clause in map(str.strip, source.excerpt.splitlines()):
+                identifier = _local_inline_identifier(passage.clause, legacy=True)
+            if identifier is None or not identifier.answers(question):
+                continue
+            values.add(identifier.value)
+            if passage.inline_identifier is not None:
+                # 保留原页与原框，引文只采用已确认归属的英文原文行。
+                sources[source._replace(excerpt=passage.clause)] = None
+        if sources:
+            evidence.append((index, "\n".join(source.excerpt for source in sources), {0}, tuple(sources)))
+    return evidence if len(values) == 1 else []
+
+
 def _local_evidence(
     prepared: Prepared,
 ) -> Iterator[tuple[int, str, set[int | str], tuple[material.Source, ...]]]:
@@ -956,14 +989,11 @@ def _local_evidence(
     lookup = bool(requested) and not questions
 
     candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
-    inline_question = _local_inline_identifier_question(question)
-    inline_values = {
-        identifier.value for _, passages in candidates for passage in passages
-        if (identifier := passage.inline_identifier) and identifier.answers(inline_question)
-    }
-    if len(inline_values) > 1:
-        return
-    pending = []
+    if inline_question := _local_inline_identifier_question(question):
+        evidence = _local_inline_evidence(candidates, inline_question)
+        if evidence is not None:
+            yield from evidence
+            return
     document_subjects: dict[int, set[str]] = {}
     local_subjects: dict[int, set[str]] = {}
     uncertain_documents: set[int] = set()
@@ -1003,11 +1033,7 @@ def _local_evidence(
             if scope is None or (requested and not (requested & scope)):
                 continue
             clause = passage.clause
-            if identifier := passage.inline_identifier:
-                if identifier.answers(inline_question):
-                    excerpts.append(clause)
-                    sources[passage.source] = None
-                    answered.add(0)
+            if passage.inline_identifier is not None:
                 continue
             declared = passage.local_subjects or passage.boundary
             if lookup and declared and requested & declared:
@@ -1054,21 +1080,11 @@ def _local_evidence(
                     covered.add(number)
                     uses_identity = uses_identity or bool(identifier)
             if covered:
-                excerpt = clause if uses_identity else fact_clause
-                if inline_values and inline_question is not None:
-                    # 同字段的旧路径也要提供相同的完整值，才能一起引用。
-                    if _local_codes(excerpt) - {inline_question[0]} != inline_values:
-                        return
-                excerpts.append(excerpt)
+                excerpts.append(clause if uses_identity else fact_clause)
                 sources[passage.source] = None
                 answered.update(covered)
         if excerpts:
-            evidence = index, "\n".join(excerpts), answered, tuple(sources)
-            if inline_values:
-                pending.append(evidence)
-            else:
-                yield evidence
-    yield from pending
+            yield index, "\n".join(excerpts), answered, tuple(sources)
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
