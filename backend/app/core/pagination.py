@@ -61,10 +61,11 @@ class Page:
         filtered = statement.order_by(None)
         # 同一 SQL 快照内分别规划计数与有序取页，计数无需排序或物化页面字段。
         total = select(func.count().label("_history_total")).select_from(filtered.subquery()).cte()
-        page = (
-            filtered.add_columns(func.row_number().over(order_by=order).label("_history_position"))
-            .order_by(*order).offset(self.offset).limit(self.limit or default_limit).subquery()
-        )
+        page_rows = filtered.add_columns(func.row_number().over(order_by=order).label("_history_position"))
+        if self.offset:
+            # 同一条语句已取精确总数，越界页无需再次排序或扫描。
+            page_rows = page_rows.where(select(total.c._history_total).scalar_subquery() > self.offset)
+        page = page_rows.order_by(*order).offset(self.offset).limit(self.limit or default_limit).subquery()
         query = (
             select(page, total.c._history_total).select_from(total.outerjoin(page, true()))
             .order_by(page.c._history_position)
@@ -100,10 +101,10 @@ def counted_page(
     def ordering(source: FromClause):
         return [source.c[name].desc() if descending else source.c[name] for name, descending in order]
 
-    page = (
-        select(rows, literal(True).label("_page_has_item"))
-        .order_by(*ordering(rows)).limit(limit).offset(offset).subquery()
-    )
+    page_rows = select(rows, literal(True).label("_page_has_item"))
+    if offset:
+        page_rows = page_rows.where(select(count.c._page_total).scalar_subquery() > offset)
+    page = page_rows.order_by(*ordering(rows)).limit(limit).offset(offset).subquery()
     result = db.execute(
         select(page, count.c._page_total).select_from(count.outerjoin(page, true()))
         .order_by(*ordering(page))

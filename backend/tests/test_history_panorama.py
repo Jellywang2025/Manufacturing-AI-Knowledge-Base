@@ -487,6 +487,7 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
             land_sheet(client, auth, "straße", [
                 "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
             ], [
+                ("HT-01", "C-01", "direct", "2026-05-01", 600),
                 ("ISO-WEEK-TIME", "C-GERMAN", "direct", "2026-W49-12:30", 100),
                 ("ISO-WEEK", "C-GERMAN", "direct", "2026-W49-1", 100),
                 ("ISO-COMPACT", "C-GERMAN", "direct", "20261130", 100),
