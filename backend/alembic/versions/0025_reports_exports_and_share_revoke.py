@@ -13,6 +13,11 @@ depends_on = None
 def upgrade() -> None:
     op.add_column("analytics_report", sa.Column("deleted_at", sa.DateTime(timezone=True)))
     op.add_column("analytics_report_grant", sa.Column("revoked_at", sa.DateTime(timezone=True)))
+    op.create_table(
+        "analytics_report_revoked_recipient",
+        sa.Column("report_id", sa.Integer(), sa.ForeignKey("analytics_report.id"), primary_key=True),
+        sa.Column("user_id", sa.Integer(), sa.ForeignKey("sys_user.id"), primary_key=True),
+    )
 
 
 def downgrade() -> None:
@@ -25,6 +30,7 @@ def downgrade() -> None:
             sa.or_(grant.c.revoked_at.is_not(None), grant.c.report_id.in_(deleted))
         )
     )
+    op.drop_table("analytics_report_revoked_recipient")
     op.execute(report.delete().where(report.c.deleted_at.is_not(None)))
     op.drop_column("analytics_report_grant", "revoked_at")
     op.drop_column("analytics_report", "deleted_at")

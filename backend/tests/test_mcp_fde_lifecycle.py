@@ -19,6 +19,7 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 from test_mcp_enterprise_contract import Case, serve_http
 
+from app.core.policy import PermissionContext, WebContext, require_fde_admin
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.fde_checklist.service import ARCHIVE_NAMESPACE
 from app.modules.ingestion.models import IngestionBatch
@@ -84,6 +85,46 @@ def test_fde_draft_history_filters_before_count_and_page(case: Case) -> None:
     assert_status(
         case.client.get(path, headers=case.users["ALL"].auth, params={"status": "all"}), 403
     )
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_draft_read_and_idempotent_decision_recheck_revoked_web_session(
+    case: Case, method: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scenario = contract.mapping_draft(case)
+    draft = submit_proposal(case, "mapping", scenario.arguments)
+    path = f"{contract.DRAFTS}/{draft['id']}"
+    assert_status(case.client.post(f"{path}/reject", headers=case.admin), 200)
+    assert contract.read(case.client, case.admin, path)["status"] == "REJECTED"
+    if method == "POST":
+        path += "/reject"
+        assert_status(case.client.post(path, headers=case.admin), 200)
+
+    entered, release = Event(), Event()
+
+    def pause_after_auth(context: WebContext) -> PermissionContext:
+        authorized = require_fde_admin(context)
+        entered.set()
+        assert release.wait(7), "应用未收到测试会话注销完成的信号"
+        return authorized
+
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    monkeypatch.setitem(app.dependency_overrides, require_fde_admin, pause_after_auth)
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        pending = threads.submit(case.client.request, method, path, headers=case.admin)
+        try:
+            assert entered.wait(7), "草案入口未完成首次授权"
+            logout = case.client.post(f"{contract.API}/auth/logout", headers=case.admin)
+            assert_status(logout, 204)
+        finally:
+            release.set()
+        response = pending.result(timeout=7)
+    assert_status(response, 401)
+    assert response.headers.get("WWW-Authenticate") == "Bearer"
+    assert "arguments" not in response.json()
 
 
 @pytest.mark.case_account_logins("ALL")

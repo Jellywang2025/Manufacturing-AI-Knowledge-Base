@@ -42,3 +42,10 @@ class ReportGrant(Base):
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     acknowledged: Mapped[bool]
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RevokedReportRecipient(Base):
+    __tablename__ = "analytics_report_revoked_recipient"
+
+    report_id: Mapped[int] = mapped_column(ForeignKey("analytics_report.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"), primary_key=True)

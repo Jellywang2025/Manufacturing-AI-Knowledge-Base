@@ -639,6 +639,12 @@ async def finish_tool(
                 else:
                     envelope = outbound
 
+    if not call.cancelled.is_set() and call.entry_id is None and not call.denied:
+        try:
+            await action.record(call, False)
+        except Exception as error:  # noqa: BLE001 - 审计故障不影响错误响应的脱敏。
+            logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(error).__name__)
+    # 拒绝审计提交期间也可能收到取消。已有审计行时原地更新为唯一终态。
     if call.cancelled.is_set():
         await action.record_interruption(call, "cancelled")
         return SessionMessage(
@@ -650,11 +656,6 @@ async def finish_tool(
                 )
             )
         )
-    if call.entry_id is None and not call.denied:
-        try:
-            await action.record(call, False)
-        except Exception as error:  # noqa: BLE001 - 审计故障不影响错误响应的脱敏。
-            logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(error).__name__)
     return envelope
 
 

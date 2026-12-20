@@ -26,14 +26,14 @@ from tests.test_system_contract import API, AUDIT_LOGS
 
 @pytest.mark.slow
 @pytest.mark.sqlite_slow
-@pytest.mark.case_account_logins("chair", "employee", "manager", "outsider")
+@pytest.mark.case_account_logins("chair", "employee", "manager", "outsider", "domain_denied")
 def test_report_owner_can_inspect_revoke_and_delete_shares(playbook_case: PlaybookCase) -> None:
     case = playbook_case
     path, _ = save_run(case)
     client = case.client
     owner, employee = case.chair.auth, case.employee.auth
     grants = {
-        "user_ids": [case.employee.id],
+        "user_ids": sorted([case.employee.id, case.domain_denied.id]),
         "department_ids": [case.sales],
         "acknowledge_restricted": True,
     }
@@ -43,7 +43,8 @@ def test_report_owner_can_inspect_revoke_and_delete_shares(playbook_case: Playbo
     checked(client.get(f"{path}/export", headers=employee), 200)
 
     shared = read(client, owner, f"{path}/shares")
-    assert [item["id"] for item in shared["users"]] == [case.employee.id]
+    assert {item["id"] for item in shared["users"]} == set(grants["user_ids"])
+    checked(client.get(path, headers=case.domain_denied.auth), 404)
     assert [item["id"] for item in shared["departments"]] == [case.sales]
     for unauthorized in (employee, case.manager.auth, case.outsider.auth):
         checked(client.get(f"{path}/shares", headers=unauthorized), 403, 404)
@@ -60,6 +61,14 @@ def test_report_owner_can_inspect_revoke_and_delete_shares(playbook_case: Playbo
         checked(denied, 403)
         assert denied.json()["detail"] == "当前可查范围没有此报告"
 
+    (role,) = read(client, owner, f"{API}/auth/me")["role_ids"]
+    newcomer = account(client, case.admin, "after_revoke_reader", case.sales, [role])
+    for identity in (newcomer.auth, case.domain_denied.auth):
+        for route in (path, f"{path}/export"):
+            missing = client.get(route, headers=identity)
+            checked(missing, 404)
+            assert missing.json()["detail"] == "当前可查范围没有此报告"
+
     checked(client.post(f"{path}/share", headers=owner, json=grants), 204)
     assert read(client, employee, path)["title"]
     assert read(client, case.manager.auth, path)["title"]
@@ -74,7 +83,7 @@ def test_report_owner_can_inspect_revoke_and_delete_shares(playbook_case: Playbo
     events = [item for item in audit if item["resource_id"] == report_id]
     (revoke,) = [item for item in events if item["action"] == "analytics.report.revoke"]
     (deleted,) = [item for item in events if item["action"] == "analytics.report.delete"]
-    before = {"user_ids": [case.employee.id], "department_ids": [case.sales]}
+    before = {"user_ids": grants["user_ids"], "department_ids": [case.sales]}
     for row in (revoke, deleted):
         assert row["diff"] == {"before": before, "after": {"user_ids": [], "department_ids": []}}
     for route in (path, f"{path}/export"):

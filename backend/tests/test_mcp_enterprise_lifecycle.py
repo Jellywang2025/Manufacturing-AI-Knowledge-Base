@@ -149,27 +149,31 @@ async def protocol_stream(token: str):
     )
     send, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     writer, receive = anyio.create_memory_object_stream[SessionMessage](0)
-    with anyio.fail_after(15):
-        async with send, receive, anyio.create_task_group() as tasks:
-            tasks.start_soon(run_protocol, reader, writer, action)
-            await protocol_send(
-                send,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 0,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-11-25",
-                        "capabilities": {},
-                        "clientInfo": {"name": "会话退出回归", "version": "1"},
+    try:
+        with anyio.fail_after(15):
+            async with send, receive, anyio.create_task_group() as tasks:
+                tasks.start_soon(run_protocol, reader, writer, action)
+                await protocol_send(
+                    send,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": {"name": "会话退出回归", "version": "1"},
+                        },
                     },
-                },
-            )
-            initialized = (await receive.receive()).message.root
-            assert isinstance(initialized, types.JSONRPCResponse) and initialized.id == 0
-            await protocol_send(send, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-            yield send, receive, writer, app
-            await send.aclose()
+                )
+                initialized = (await receive.receive()).message.root
+                assert isinstance(initialized, types.JSONRPCResponse) and initialized.id == 0
+                await protocol_send(send, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+                yield send, receive, writer, app
+                await send.aclose()
+    finally:
+        app.state.model_gateway.close_observations()
+        app.state.database_engine.dispose()
 
 
 async def protocol_send(
@@ -638,6 +642,57 @@ def test_sdk_cancellation_before_handoff_records_one_cancelled_audit(case: Case)
         "mcp.call.query_orders.allowed",
         "mcp.call.query_orders.cancelled",
         "mcp.call.query_orders.allowed",
+    ]
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_cancellation_received_during_denial_audit_keeps_only_cancelled_terminal(case: Case) -> None:
+    contract.ready_green(case)
+    token_id, token = issue(case, "ALL")
+    audit_started, release = Event(), Event()
+
+    def wait_at_commit(db: Session, _flush: object, _instances: object) -> None:
+        if any(
+            isinstance(row, AuditLog)
+            and row.mcp_token_id == token_id
+            and row.action == "mcp.call.query_orders.denied"
+            for row in db.new
+        ):
+            audit_started.set()
+            assert release.wait(7), "协议取消未按时进入已接纳的工具请求"
+
+    async def probe() -> None:
+        async with protocol_stream(token) as (send, receive, _, _):
+            await protocol_send(send, {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": ORDERS, "arguments": {"unexpected_parameter": True}},
+            })
+            try:
+                assert await asyncio.to_thread(audit_started.wait, 7), "请求未到达拒绝审计提交点"
+                await protocol_send(send, {
+                    "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1},
+                })
+                await protocol_send(send, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            finally:
+                release.set()
+            for request_id in (1, 2):
+                answer = (await receive.receive()).message.root
+                if request_id == 1:
+                    assert isinstance(answer, types.JSONRPCError) and answer.id == 1
+                    assert answer.error.message == "Request cancelled"
+                else:
+                    assert isinstance(answer, types.JSONRPCResponse) and answer.id == 2
+
+    event.listen(Session, "before_flush", wait_at_commit)
+    try:
+        asyncio.run(probe())
+    finally:
+        event.remove(Session, "before_flush", wait_at_commit)
+    assert audit_started.is_set()
+    rows = read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+    assert [row["action"] for row in rows if row["mcp_token_id"] == token_id] == [
+        "mcp.call.query_orders.cancelled"
     ]
 
 

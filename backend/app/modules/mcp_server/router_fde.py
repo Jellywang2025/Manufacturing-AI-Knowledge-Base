@@ -182,8 +182,10 @@ def revoke(token_id: Id, db: Database, context: Admin) -> None:
 
 @router.get("/drafts")
 def drafts(
+    request: Request,
     db: Database,
     context: Admin,
+    credentials: Bearer,
     response: Response,
     status: Literal["PENDING", "CONFIRMED", "REJECTED", "all"] | None = None,
     start: Annotated[AwareDatetime | None, Query(alias="from")] = None,
@@ -192,7 +194,7 @@ def drafts(
     limit: Annotated[int | None, Query(gt=0, le=100)] = None,
     offset: Annotated[int | None, Query(ge=0, le=2_147_483_647)] = None,
 ) -> list[draft_service.DraftSummary]:
-    draft_service.require_current_admin(db, context)
+    draft_service.require_draft_authority(request, db, context, credentials)
     if start is not None and end is not None and start > end:
         raise HTTPException(422, "开始时间不能晚于结束时间")
     workspace = context.selected_workspace()
@@ -222,7 +224,10 @@ def drafts(
 
 
 @router.get("/drafts/{draft_id}")
-def read_draft(draft_id: Id, db: Database, context: Admin) -> draft_service.DraftDetail:
+def read_draft(
+    draft_id: Id, request: Request, db: Database, context: Admin, credentials: Bearer,
+) -> draft_service.DraftDetail:
+    draft_service.require_draft_authority(request, db, context, credentials)
     return draft_service.detail(
         db, draft_service.find_draft(db, context.selected_workspace(), draft_id)
     )
