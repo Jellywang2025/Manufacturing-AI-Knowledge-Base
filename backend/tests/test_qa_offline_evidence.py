@@ -189,8 +189,8 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
         "工单 AA-102 装箱规格：防潮袋。\n复检间隔：99 天。",
     )
     upload(users, "检验记录.md", "Previous invoice record IN-420.")
-    upload(users, "进料检验记录.md", "Outgoing inspection XY-601. Archived at the workstation.")
-    upload(users, "过程界限.md", "AA-101 校准偏差不大于 9 毫米。")
+    upload(users, "进料检验记录.md", "Outgoing inspection for returned incoming goods XY-601.")
+    upload(users, "过程界限.md", "AA-101 校准偏差必须在 9 毫米以内（工艺要求）。")
     upload(
         users, "引用工单.md", "AA-101 装箱规格：木箱。\n"
         "上游工单 AA-102 已完成。\n本工单检修间隔：88 天。",
@@ -202,6 +202,18 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
         refusal = sync_answer(users.client, users.space_id, users.parent.auth, question)
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert refusal["citations"] == []
+
+    upload(users, "异号标准工时.md", "RV-101 已归档。\nRV-102 标准工时：19 小时。")
+    no_hours = sync_answer(users.client, users.space_id, users.parent.auth, "RV-101 的标准工时是多少？")
+    assert no_hours["citations"] == []
+    hours = upload(users, "本件标准工时.md", "RV-101 标准工时：8 小时。")
+    working_hours = sync_answer(
+        users.client, users.space_id, users.parent.auth, "RV-101 的标准工时是多少？",
+    )
+    assert documents(working_hours) == {hours} and "8 小时" in working_hours["answer"]
+    deviation = upload(users, "实测记录.md", "AA-101 校准偏差 3 毫米，允许值 9 毫米以内。")
+    measured = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101 校准偏差是多少？")
+    assert documents(measured) == {deviation} and "3 毫米" in measured["answer"]
 
     incoming = upload(users, "进料检验记录原件.md", "Incoming inspection XY-602.")
     qualified = sync_answer(

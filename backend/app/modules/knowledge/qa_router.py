@@ -250,6 +250,11 @@ _LOCAL_REFERENCE_LABEL = re.compile(
 )
 
 
+_LOCAL_SCOPE_REFERENCE = re.compile(
+    r"^(?:引用|参考|关联|参照|上游|下游|前序|后序|\b(?:reference|related|upstream|downstream|linked)\b)"
+)
+_LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
+_LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
     r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
     r"\b(?:model|version|specification|operator|reviewer|reviewed|author|employee|by)\b"
@@ -350,7 +355,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
     subjects = set()
     for token in _local_code_tokens(text):
         if first is not None and first.start() == token.start():
-            if not _LOCAL_REFERENCE_LABEL.match(text[token.end():].lstrip()):
+            if not _LOCAL_SCOPE_REFERENCE.match(text[token.end():].lstrip()):
                 subjects.add(token[0])
             continue
         prefix = text[:token.start()]
@@ -382,25 +387,30 @@ def _local_value(intent: _LocalField, compact: str) -> bool:
         return False
     if not intent.quantity:
         return True
-    return not _LOCAL_LIMIT_LABEL.search(suffix) and bool(_LOCAL_NUMBER_VALUE.search(suffix))
+    value = _LOCAL_TRAILING_NOTE.sub("", _LOCAL_VALUE_PART.split(suffix, maxsplit=1)[0])
+    return not _LOCAL_LIMIT_LABEL.search(value) and bool(_LOCAL_NUMBER_VALUE.search(value))
 
 
-def _local_caption_supports(topic: str, clause: str) -> bool:
+def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
     if topic in _local_compact(clause):
         return True
     # 跨语言定位须保留正文类别及限定语，不能用题名补写正文没有的方向。
-    words = set(qa_index.WORD.findall(clause.casefold()))
+    words = qa_index.WORD.findall(clause.casefold())
     for chinese, english in _LOCAL_CAPTION_TYPES:
         role = next((label for label in chinese if label in topic), None)
-        if role is None or not words & english:
+        if role is None or english.isdisjoint(words):
             continue
         qualifiers = topic.replace(role, "", 1)
+        adjacent = {words[index - 1] for index in range(1, len(words)) if words[index] in english}
         for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
+            if any(label in title for label in labels) and not adjacent & expected:
+                break
             for label in labels:
-                if label in qualifiers and words & expected:
+                if label in qualifiers and adjacent & expected:
                     qualifiers = qualifiers.replace(label, "")
-        if _LOCAL_CAPTION_GENERIC.fullmatch(qualifiers):
-            return True
+        else:
+            if _LOCAL_CAPTION_GENERIC.fullmatch(qualifiers):
+                return True
     return False
 
 
@@ -486,7 +496,7 @@ def _local_evidence(
                     or (not intent.title_topic and (requested or prepared.topic is not None))
                 )
                 caption = passage.caption and (
-                    (intent.title_topic and _local_caption_supports(intent.title_topic, clause))
+                    (intent.title_topic and _local_caption_supports(intent.title_topic, title_terms, clause))
                     or (not intent.title_topic and bool(intent.subjects & _local_codes(clause)))
                 )
                 identifier = title_match and (
