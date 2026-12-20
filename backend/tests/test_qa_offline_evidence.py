@@ -752,3 +752,37 @@ def test_demo_keeps_a_same_sentence_field_with_a_single_clear_owner(offline_libr
     record = upload(users, "同句明确主体.md", "工单 VE-605，其复检间隔：12 天。")
     result = sync_answer(users.client, users.space_id, users.parent.auth, "VE-605 的复检间隔是多少？")
     assert documents(result) == {record} and "12 天" in result["answer"]
+
+
+def test_demo_does_not_carry_an_unclear_reference_to_a_later_field(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(
+        users, "指代之后的工时.md",
+        "工单 WA-701。关联工单 WA-702 已登记。其复检间隔：12 天。标准工时：27 小时。",
+    )
+    for code in ("WA-701", "WA-702"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的标准工时是多少？")
+        assert result["citations"] == [] and "27" not in result["answer"]
+
+
+def test_demo_does_not_confirm_unproven_identifiers_or_take_values_from_straight_quotes(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    cases = (
+        ("编号标签带否定.md", "编号：WB-711 并非本件。复检间隔：27 天。", "WB-711"),
+        ("类型括注后带否定.md", "工单 WC-712（复核工单）并非本件。复检间隔：27 天。", "WC-712"),
+        ("直单引号中只有注记.md", "工单 WD-713。复检间隔：'停线后复检 27 次'。", "WD-713"),
+    )
+    for title, text, code in cases:
+        upload(users, title, text)
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert result["citations"] == [] and "27" not in result["answer"]
+    for code in ("WB-711", "WC-712"):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, code)
+        assert answer["citations"] == [] and code not in answer["answer"]
+    reference = upload(
+        users, "同句与跨句的明确编号.md", "编号：WE-714。It's ready.；复检间隔：12 天。",
+    )
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "WE-714 的复检间隔是多少？")
+    assert documents(result) == {reference} and "12 天" in result["answer"]
