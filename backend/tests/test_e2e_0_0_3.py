@@ -17,7 +17,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from knowledge_qa_support import ask
+from knowledge_qa_support import ask, question_url
 from test_analytics_playbook_contract import (
     COLLECTION,
     FULFILLMENT,
@@ -47,9 +47,11 @@ from test_mcp_enterprise_contract import (
     SEARCH,
     SSE,
     WRITE_TOOL,
+    LocalModelTraffic,
     anchor_locations,
     assert_tool_denied,
     mcp_session,
+    numbered_qa_materials,
     result_data,
     serve_http,
 )
@@ -440,7 +442,7 @@ def bypass_loopback_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.slow
 @pytest.mark.usefixtures("bypass_loopback_proxy")
 def test_ac01_through_ac06_order_to_cash_public_journey(
-    open_client: OpenClient, isolated_env: dict[str, str], local_model: list[str]
+    open_client: OpenClient, isolated_env: dict[str, str], local_model: LocalModelTraffic
 ) -> None:
     order_to_cash_public_journey(open_client, isolated_env, local_model)
 
@@ -451,7 +453,7 @@ def test_ac01_through_ac06_order_to_cash_public_journey(
 def test_ac07_chrome_order_to_cash_public_journey(
     open_client: OpenClient,
     isolated_env: dict[str, str],
-    local_model: list[str],
+    local_model: LocalModelTraffic,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chrome = prepare_chrome(monkeypatch)
@@ -462,7 +464,7 @@ def test_ac07_chrome_order_to_cash_public_journey(
 def order_to_cash_public_journey(
     open_client: OpenClient,
     isolated_env: dict[str, str],
-    local_model: list[str],
+    local_model: LocalModelTraffic,
     chrome: ChromeRun | None = None,
 ) -> None:
     """从同一组真实落仓单据读回业务变化，并验证两个 MCP 服务面。"""
@@ -902,14 +904,46 @@ def order_to_cash_public_journey(
         visible = read(client, employee.auth, OVERVIEW)
         question = f"核对海川合同总金额及 {INTERNAL_MARKER}"
 
+        def ask_with_materials(actor: Account) -> tuple[JsonObject, str]:
+            offset = len(local_model)
+            result = ask(client, actor.auth, documents, question)
+            materials = [
+                material
+                for request in local_model[offset:]
+                for material in (numbered_qa_materials(json.loads(request)) or {}).values()
+            ]
+            assert materials, "问答模型须实际收到已授权且有编号的资料"
+            return result, "\n\n".join(materials)
+
         async def compare_enterprise(
             origin: str, transport: str, credentials: str, actor: Account
         ) -> None:
             web = read(client, actor.auth, OVERVIEW)
             web_fulfillment = analysis_for(actor, FULFILLMENT)
             web_collection = analysis_for(actor, COLLECTION)
-            web_citations = ask(client, actor.auth, documents, question)
+            web_citations, model_materials = ask_with_materials(actor)
             expected_docs = {public.id, private.id} if actor == chair else {public.id}
+            web_anchors = anchor_locations(web_citations)
+            assert {document_id for document_id, _, _ in web_anchors} == expected_docs
+            authorized_evidence = (public, private) if actor == chair else (public,)
+            assert {
+                (item.id, item.source["page_no"], tuple(item.source["bbox"]))
+                for item in authorized_evidence
+            } <= web_anchors
+            assert re.search(r"\[[1-9][0-9]*\]", web_citations["answer"])
+            web_output = serialized([web_citations["answer"], web_citations["citations"]])
+            no_material(web_output + model_materials, archive_name, INTERNAL_MARKER)
+            if actor == employee:
+                no_material(web_output + model_materials, PRIVATE_FILE, PRIVATE_AMOUNT, PRIVATE_TEXT)
+                local_model.cite_qa_materials = False
+                try:
+                    uncited, uncited_materials = ask_with_materials(actor)
+                finally:
+                    local_model.cite_qa_materials = True
+                assert uncited_materials == model_materials
+                assert uncited["answer"] and not re.search(r"\[[0-9]+\]", uncited["answer"])
+                assert uncited["citations"] == []
+                assert read(client, actor.auth, question_url(documents, uncited)) == uncited
             async with mcp_session(transport, origin, credentials) as session:
                 assert {tool.name for tool in (await session.list_tools()).tools} == READ_TOOLS
                 order_data = result_data(await session.call_tool(ORDERS, {}))
