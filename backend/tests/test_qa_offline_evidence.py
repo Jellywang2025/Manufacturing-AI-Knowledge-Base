@@ -846,3 +846,39 @@ def test_demo_preserves_same_sentence_facts_with_explicit_subject(
     record = upload(users, "同句字段与用途说明.md", evidence)
     result = sync_answer(users.client, users.space_id, users.parent.auth, "XK-802 的复检间隔是多少？")
     assert documents(result) == {record} and "12 天" in result["answer"]
+
+
+@pytest.mark.parametrize("status", ["并非此工单", "为包装箱型号"])
+def test_demo_does_not_accept_an_identity_disclaimer_under_compound_heading(
+    offline_library: LibraryUsers, status: str,
+) -> None:
+    users = offline_library
+    upload(users, "复查事项附加状态.md", f"复查事项：XM-804 状态：{status}。复检间隔：12 天。")
+    for question in ("XM-804", "XM-804 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "12 天" not in result["answer"] and "XM-804" not in result["answer"]
+
+
+@pytest.mark.parametrize("status", ["（并非本件）", '"并非本件"', "“并非本件”"])
+def test_demo_does_not_treat_wrapped_identity_status_as_an_annotation(
+    offline_library: LibraryUsers, status: str,
+) -> None:
+    users = offline_library
+    upload(users, "成对标记中的真实状态.md", f"编号：XN-805 状态：{status}。复检间隔：12 天。")
+    for question in ("XN-805", "XN-805 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "12 天" not in result["answer"] and "XN-805" not in result["answer"]
+
+
+@pytest.mark.parametrize(("text", "field", "value"), [
+    ("编号：XP-806 保管地点：此工单专用恒温柜。", "保管地点在哪里", "此工单专用恒温柜"),
+    ("编号：XP-806 状态：为审核人所确认。复检间隔：12 天。", "复检间隔是多少", "12 天"),
+    ("编号：XP-806 为复核工单，本工单复检间隔：12 天（仅作参考，本工单存档）。", "复检间隔是多少", "12 天"),
+])
+def test_demo_does_not_treat_an_ordinary_field_as_an_identity_disclaimer(
+    offline_library: LibraryUsers, text: str, field: str, value: str,
+) -> None:
+    users = offline_library
+    record = upload(users, "已明示归属的普通字段.md", text)
+    result = sync_answer(users.client, users.space_id, users.parent.auth, f"XP-806 的{field}？")
+    assert documents(result) == {record} and value in result["answer"]

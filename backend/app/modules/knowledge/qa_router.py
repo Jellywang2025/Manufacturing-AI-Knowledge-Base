@@ -372,18 +372,29 @@ def _local_word_apostrophe(text: str, index: int) -> bool:
 
 
 def _local_disputes_identity(value: str) -> bool:
-    # 普通字段值只有正文可改变对象归属，附加用途不重新声明编号。
     body = "".join(value[index] for index in _local_outer_positions(value)).strip()
-    if _LOCAL_IDENTITY_REFERENCE.search(body):
+    if not body:
+        # 独立包住的是字段值本身。已有正文时，尾随括注仍只说明该值。
+        edges = "".join((*_LOCAL_PAIRED_MARKS, *_LOCAL_PAIRED_MARKS.values()))
+        body = value.strip().strip(edges).strip()
+    if any(reference.end() == len(body) for reference in _LOCAL_IDENTITY_REFERENCE.finditer(body)):
         return True
     declaration = _LOCAL_TYPE_DECLARATION.match(body)
-    return bool(declaration and _LOCAL_NON_IDENTIFIER_LABEL.search(body[declaration.end():]))
+    return declaration is not None and any(
+        label.end() == len(body) for label in _LOCAL_NON_IDENTIFIER_LABEL.finditer(body, declaration.end())
+    )
 
 
 def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
-        text, *notes = _LOCAL_VALUE_PART.split(tail[definition.end():])
+        words = tail[definition.end():]
+        parts = []
+        start = 0
+        for end in (*_local_top_level_commas(words), len(words)):
+            parts.append(words[start:end])
+            start = end + 1
+        text, *notes = parts
         declares_object = _LOCAL_OBJECT_MENTION.search(text) is not None
         if "或" in text:
             return text.strip(), True, ""
@@ -540,7 +551,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         body = remainder.lstrip(" ,，:=")
         field = _local_first_field(body)
         label = _LOCAL_INLINE_FIELD.match(field)
-        if explicit and body and _local_disputes_identity(body[label.end():] if label else body):
+        if body and _local_disputes_identity(body[label.end():] if label else body):
             return None, None
         if labeled or (lead and declared_type):
             if declared_type and not _LOCAL_OBJECT_LABEL.search(declared_type):
