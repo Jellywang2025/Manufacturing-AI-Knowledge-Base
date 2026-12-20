@@ -699,9 +699,19 @@ def test_cancellation_received_during_denial_audit_keeps_only_cancelled_terminal
 
 @pytest.mark.slow
 @pytest.mark.system_postgres
-@pytest.mark.parametrize("committed", [True, False])
-def test_cancellation_recovers_terminal_audit_after_commit_reply_is_lost(
-    case: Case, committed: bool, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("lost_at", "committed", "cancel"),
+    [
+        ("allowed", True, True),
+        ("allowed", False, True),
+        ("allowed", True, False),
+        ("allowed", False, False),
+        ("denied", True, False),
+        ("denied", False, False),
+    ],
+)
+def test_recovers_terminal_audit_after_commit_reply_is_lost(
+    case: Case, lost_at: str, committed: bool, cancel: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     contract.ready_green(case)
     token_id, token = issue(case, "ALL")
@@ -709,10 +719,10 @@ def test_cancellation_recovers_terminal_audit_after_commit_reply_is_lost(
     commit = Session.commit
 
     def lose_reply(db: Session) -> None:
-        if any(
+        if not ready.is_set() and any(
             isinstance(row, AuditLog)
             and row.mcp_token_id == token_id
-            and row.action == "mcp.call.query_orders.allowed"
+            and row.action == f"mcp.call.query_orders.{lost_at}"
             for row in db.new
         ):
             ready.set()
@@ -726,27 +736,39 @@ def test_cancellation_recovers_terminal_audit_after_commit_reply_is_lost(
 
     async def probe() -> None:
         async with protocol_stream(token) as (send, receive, _, _):
-            await query_orders(send, 1)
-            try:
-                assert await asyncio.to_thread(ready.wait, 7), "工具未到达成功审计提交点"
+            if lost_at == "allowed":
+                await query_orders(send, 1)
+            else:
                 await protocol_send(send, {
-                    "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1},
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": ORDERS, "arguments": {"unexpected_parameter": True}},
                 })
+            try:
+                assert await asyncio.to_thread(ready.wait, 7), "工具未到达审计提交点"
+                if cancel:
+                    await protocol_send(send, {
+                        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1},
+                    })
                 await protocol_send(send, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
             finally:
                 release.set()
-            cancelled = (await receive.receive()).message.root
+            response = (await receive.receive()).message.root
             ping = (await receive.receive()).message.root
-            assert isinstance(cancelled, types.JSONRPCError) and cancelled.id == 1
-            assert cancelled.error.message == "Request cancelled"
+            if cancel:
+                assert isinstance(response, types.JSONRPCError) and response.id == 1
+                assert response.error.message == "Request cancelled"
+            else:
+                refusal = order_result(response, 1)
+                assert refusal.isError and refusal.structuredContent is None
             assert isinstance(ping, types.JSONRPCResponse) and ping.id == 2
 
     with monkeypatch.context() as scoped:
         scoped.setattr(Session, "commit", lose_reply)
         asyncio.run(probe())
     rows = read_list(case.client, case.admin, f"{AUDIT_LOGS}?category=enterprise_mcp_calls")
+    terminal = "cancelled" if cancel else "denied"
     assert [row["action"] for row in rows if row["mcp_token_id"] == token_id] == [
-        "mcp.call.query_orders.cancelled"
+        f"mcp.call.query_orders.{terminal}"
     ]
 
 

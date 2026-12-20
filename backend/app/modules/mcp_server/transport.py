@@ -63,7 +63,7 @@ MESSAGE_PATH = "/messages"
 UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
-type ToolInterruption = Literal["cancelled", "aborted"]
+type ToolAuditOutcome = Literal["denied", "cancelled", "aborted"]
 type ToolResult = Callable[[Session], dict[str, Any]]
 
 
@@ -205,29 +205,21 @@ class EnterpriseRequest:
             action=f"mcp.{operation}.{result}",
         )
 
-    def audit(self, db: Session, operation: str | ToolCallAudit, allowed: bool) -> bool:
+    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
         token = self.token(db, lock=allowed)
         allowed = bool(
             allowed and token and token.revoked_at is None and as_utc(token.expires_at) > utc_now()
         )
-        name = operation.operation if isinstance(operation, ToolCallAudit) else operation
-        entry = self.audit_entry(token, name, "allowed" if allowed else "denied")
-        if isinstance(operation, ToolCallAudit):
-            db.add(EnterpriseCallReceipt(call_id=operation.call_id, audit=entry))
-        else:
-            db.add(entry)
+        db.add(self.audit_entry(token, operation, "allowed" if allowed else "denied"))
         db.commit()
-        if isinstance(operation, ToolCallAudit):
-            operation.entry_id = entry.id
-            operation.denied = not allowed
         return allowed
 
-    async def record(self, operation: str | ToolCallAudit, allowed: bool) -> bool:
+    async def record(self, operation: str, allowed: bool) -> bool:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
     def update_tool_audit(
-        self, db: Session, call: ToolCallAudit, outcome: ToolInterruption
+        self, db: Session, call: ToolCallAudit, outcome: ToolAuditOutcome
     ) -> None:
         # 审计与唯一回执同事务提交。即使提交结果未知，也能核对原调用而不猜测自增编号。
         lookup = (
@@ -252,14 +244,23 @@ class EnterpriseRequest:
         entry.action = f"mcp.{call.operation}.{outcome}"
         db.commit()
 
-    async def record_interruption(self, call: ToolCallAudit, outcome: ToolInterruption) -> None:
-        call.cancelled.set()
+    async def reconcile_tool_audit(self, call: ToolCallAudit, outcome: ToolAuditOutcome) -> None:
+        if outcome != "denied":
+            call.cancelled.set()
         try:
             with anyio.CancelScope(shield=True):
-                async with db_session(self.request) as db:
-                    await run_in_threadpool(self.update_tool_audit, db, call, outcome)
-        except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
-            logger.warning("企业 MCP 中断审计写入失败 kind=%s", type(error).__name__)
+                for attempt in range(2):
+                    try:
+                        async with db_session(self.request) as db:
+                            await run_in_threadpool(self.update_tool_audit, db, call, outcome)
+                    except DBAPIError as error:
+                        if attempt or not error.connection_invalidated:
+                            raise
+                    else:
+                        call.denied = outcome == "denied"
+                        break
+        except Exception as error:  # noqa: BLE001 - 协议响应及日志不回显凭据或正文。
+            logger.warning("企业 MCP 终态审计写入失败 kind=%s", type(error).__name__)
 
     def prepare_delivery(
         self, db: Session, call: ToolCallAudit
@@ -630,7 +631,6 @@ async def finish_tool(
     message: types.JSONRPCResponse | types.JSONRPCError,
 ) -> SessionMessage:
     action, call = pending.action, pending.call
-    commit_unknown = False
     if (
         isinstance(message, types.JSONRPCResponse)
         and call.prepare_result is not None
@@ -654,19 +654,15 @@ async def finish_tool(
                 except Exception as error:  # noqa: BLE001 - 审计提交未确认，不放行业务结果。
                     logger.warning("企业 MCP 出口复核失败 kind=%s", type(error).__name__)
                     await run_in_threadpool(db.rollback)
-                    # 提交结果未知时不再尝试写拒绝行。若随后需要记取消，使用回执查明结果。
-                    commit_unknown = isinstance(error, DBAPIError) and error.connection_invalidated
                 else:
                     envelope = outbound
 
-    if not (call.cancelled.is_set() or call.entry_id is not None or call.denied or commit_unknown):
-        try:
-            await action.record(call, False)
-        except Exception as error:  # noqa: BLE001 - 审计故障不影响错误响应的脱敏。
-            logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(error).__name__)
-    # 拒绝审计提交期间也可能收到取消。已有审计行时原地更新为唯一终态。
+    # 提交回执丢失时也要核对原行。现有结论若已落库，在同一行修正终态。
+    if not call.cancelled.is_set() and call.entry_id is None:
+        await action.reconcile_tool_audit(call, "denied")
+    # 拒绝审计提交期间也可能收到取消，交付前以最新终态为准。
     if call.cancelled.is_set():
-        await action.record_interruption(call, "cancelled")
+        await action.reconcile_tool_audit(call, "cancelled")
         return SessionMessage(
             types.JSONRPCMessage(
                 types.JSONRPCError(
@@ -783,7 +779,7 @@ async def run_protocol(
     finally:
         for pending in calls.values():
             if pending.started and not pending.call.denied:
-                await pending.action.record_interruption(
+                await pending.action.reconcile_tool_audit(
                     pending.call,
                     "cancelled" if pending.call.cancelled.is_set() else "aborted",
                 )
