@@ -369,7 +369,7 @@ def _local_requested_fields(
     return fields
 
 
-def _local_word_apostrophe(text: str, index: int) -> bool:
+def _local_has_ascii_word_neighbors(text: str, index: int) -> bool:
     if not 0 < index < len(text) - 1:
         return False
     neighbors = normalize("NFKC", text[index - 1] + text[index + 1])
@@ -433,7 +433,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     ignored = 0
     words: list[str] = []
     for index, char in enumerate(tail[1:], 1):
-        if char in "'’" and _local_word_apostrophe(tail, index):
+        if char in "'’" and _local_has_ascii_word_neighbors(tail, index):
             if not ignored:
                 words.append(char)
             continue
@@ -677,7 +677,7 @@ class _LocalPassage:
 def _local_outer_positions(text: str) -> Iterator[int]:
     endings: list[str] = []
     for index, char in enumerate(normalize("NFKC", char) for char in text):
-        if char in "'’" and _local_word_apostrophe(text, index):
+        if char in "'’" and _local_has_ascii_word_neighbors(text, index):
             if not endings:
                 yield index
             continue
@@ -763,6 +763,8 @@ def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool]]:
     left = 0
     for separator in _local_top_level_breaks(text, _LOCAL_EVIDENCE_CANDIDATE):
         if separator[0] == ".":
+            if _local_has_ascii_word_neighbors(text, separator.start()):
+                continue
             # 同一行的独立声明先结束旧主体，后段归属另行判断。
             right = text[separator.end():].split("\n", 1)[0]
             if (

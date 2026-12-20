@@ -1175,3 +1175,24 @@ def test_demo_retains_verified_facts_before_an_unproven_declaration(
             else:
                 assert expected in result["answer"] and documents(result) == {document}
             assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize(("field", "text", "value"), [
+    ("额定电流", "1.5A 为上限", "1.5A"),
+    ("固件版本", "v1.2b 为正式版本", "v1.2b"),
+])
+def test_demo_keeps_periods_inside_field_values(
+    offline_library: LibraryUsers, field: str, text: str, value: str,
+) -> None:
+    users = offline_library
+    document = upload(users, "含点号的原文值.md", f"工单 QC-101 {field}：{text}。")
+    question = f"QC-101 的{field}是什么？"
+    synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    assert synced["answer"] == streamed["answer"]
+    for result in (synced, streamed):
+        assert value in result["answer"] and documents(result) == {document}
+        assert value in result["citations"][0]["excerpt"]
+        assert_history(users, users.space_id, users.parent.auth, result)
