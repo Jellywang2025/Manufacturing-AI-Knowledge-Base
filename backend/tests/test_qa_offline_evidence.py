@@ -1,12 +1,17 @@
 """用同编号不同事实验证本地问答只引用能作答的已授权证据。"""
 
 from collections.abc import Iterator
+from os import environ
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.core.config import Settings
 from app.infra.model_gateway import ModelConfig
 from app.modules.knowledge import qa_index, qa_material, qa_router
 from tests.knowledge_qa_support import recognized, upload_original
+from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_04b_qa_security_contract import (
     assert_history,
     questions,
@@ -14,6 +19,7 @@ from tests.test_04b_qa_security_contract import (
     sync_answer,
 )
 from tests.test_knowledge_library_contract import (
+    LibrarySeed,
     LibraryUsers,
     library_users,
     provision_library,
@@ -24,12 +30,44 @@ from tests.test_system_contract import JsonObject, ObjectId, OpenClient
 
 @pytest.fixture
 def offline_library(
-    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sqlite_case_restore: SqliteCaseRestore,
+    sqlite_case_templates: SqliteCaseTemplates,
 ) -> Iterator[LibraryUsers]:
     monkeypatch.setenv("LLM_MOCK_MODE", "true")
-    with open_client() as client:
+    logins = frozenset({"parent", "child"})
+
+    def provision(client: TestClient) -> LibraryUsers:
         token, workspace = provision_library(client, isolated_env)
-        yield library_users((client, token, workspace), frozenset({"parent", "child"}))
+        return library_users((client, token, workspace), logins)
+
+    database_url = f"sqlite+pysqlite:///{(tmp_path / 'test.db').as_posix()}"
+    standard = (
+        request.node.get_closest_marker("slow") is None
+        and environ.get("DATABASE_URL") == isolated_env["DATABASE_URL"] == database_url
+        and isolated_env["STORAGE_BACKEND"] == "local"
+        and Path(isolated_env["STORAGE_LOCAL_ROOT"]) == tmp_path / "storage"
+        and Path(isolated_env["DUCKDB_DATA_DIR"]) == tmp_path / "duckdb"
+        and not Path(".env").exists()
+        and all(
+            # 镜像的前端静态目录不参与资料库建档。
+            key.casefold() == "frontend_dist_dir"
+            or key.casefold() not in Settings.model_fields
+            or value == isolated_env.get(key.upper())
+            for key, value in environ.items()
+        )
+    )
+    if not standard:
+        with open_client() as client:
+            yield provision(client)
+        return
+
+    with prepared_sqlite_case(
+        request, isolated_env, open_client, sqlite_case_restore, sqlite_case_templates,
+        "qa_offline_evidence", provision, LibrarySeed.capture,
+        lambda client, seed: seed.open(client, isolated_env, logins),
+    ) as users:
+        yield users
 
 
 def upload(
