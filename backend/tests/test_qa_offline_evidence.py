@@ -177,3 +177,27 @@ def test_demo_covers_both_fields_when_three_candidates_repeat_one_field(
     assert documents(answer).isdisjoint({process, placeholder})
     assert documents(answer) & copies
     assert "1,250 件" in answer["answer"] and "11 天" in answer["answer"]
+
+def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    heading = upload(users, "校准标题.md", "校准清单 AA-101。")
+    limits = upload(users, "校准上限.md", "AA-101 校准偏差上限 8 毫米。")
+    upload(
+        users, "分工单巡检.md", "AA-101 装箱规格：双层木箱。\n"
+        "工单 AA-102 装箱规格：防潮袋。\n复检间隔：99 天。",
+    )
+    upload(users, "检验记录.md", "Previous invoice record IN-420.")
+    for question in (
+        "AA-101 校准偏差是多少？", "AA-101 的复检间隔是多少？", "检验记录的编号是什么？",
+    ):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []
+
+    lookup = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101")
+    assert heading in documents(lookup)
+    limit_answer = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101 的校准偏差上限是多少？")
+    assert documents(limit_answer) == {limits}
+    assert "8 毫米" in limit_answer["answer"]

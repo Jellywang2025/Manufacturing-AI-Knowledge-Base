@@ -224,6 +224,17 @@ _LOCAL_QUESTION_END = re.compile(
     r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
     r"(?:核对|确认)?(?:是|有)?(?:多少|几)[\u3400-\u9fff]{0,3})$"
 )
+_LOCAL_OBJECT_LABEL = re.compile(r"(?:工单|订单|合同|文档|记录|批次|单据)\s*[:=]?\s*$")
+_LOCAL_LIMIT_LABEL = re.compile(r"^(?:上限|下限|阈值|限值|限额|最多|至少|不超过|不得超过|不低于|[≤≥<>])")
+_LOCAL_CAPTION_TYPES = (
+    (("交接", "移交"), {"handover", "handoff", "transfer"}),
+    (("检验", "验收", "检测"), {"inspection", "acceptance"}),
+    (("校验", "校准"), {"calibration", "verification"}),
+    (("合同", "协议"), {"contract", "agreement"}),
+    (("发票",), {"invoice"}),
+    (("工单", "订单"), {"order", "ticket"}),
+    (("报告",), {"report"}),
+)
 _LOCAL_ID_LABEL = re.compile(r"(?:编号|单号|号码|代号|\b(?:id|code)\b)\s*[:=]?\s*$")
 _LOCAL_REFERENCE_LABEL = re.compile(
     r"适用|标准|规范|依据|引用|参考|关联|参照|\b(?:applicable|standard|reference|related)\b"
@@ -336,7 +347,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
         if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
         before, after = _local_compact(prefix), _local_compact(text[token.end():])
-        if _LOCAL_ID_LABEL.search(prefix) or any(
+        if _LOCAL_ID_LABEL.search(prefix) or _LOCAL_OBJECT_LABEL.search(prefix) or any(
             phrase in after and phrase not in before for phrase in phrases
         ):
             subjects.add(token[0])
@@ -361,7 +372,18 @@ def _local_value(intent: _LocalField, compact: str) -> bool:
         return False
     if not intent.quantity:
         return True
-    return bool(_LOCAL_NUMBER_VALUE.search(suffix))
+    return not _LOCAL_LIMIT_LABEL.match(suffix) and bool(_LOCAL_NUMBER_VALUE.search(suffix))
+
+
+def _local_caption_supports(topic: str, clause: str) -> bool:
+    if topic in _local_compact(clause):
+        return True
+    # 允许题名与原文语言不同，但要求两边标明一致的原件类别。
+    words = set(qa_index.WORD.findall(clause.casefold()))
+    return any(
+        words & english and any(label in topic for label in chinese)
+        for chinese, english in _LOCAL_CAPTION_TYPES
+    )
 
 
 @dataclass(frozen=True)
@@ -429,10 +451,10 @@ def _local_evidence(
             if requested and not (requested & scope):
                 continue
             clause = passage.clause
-            if lookup and requested & passage.subjects:
+            if lookup and requested & passage.boundary:
                 excerpts.append(clause)
                 sources[passage.source] = None
-                answered.update(requested & passage.subjects)
+                answered.update(requested & passage.boundary)
                 continue
             if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
@@ -445,10 +467,9 @@ def _local_evidence(
                     (intent.title_topic and intent.title_topic in title_terms)
                     or (not intent.title_topic and (requested or prepared.topic is not None))
                 )
-                caption = passage.caption and not passage.subjects and (
-                    (intent.title_topic and intent.title_topic in compact)
-                    or (len(passages) == 1 and clause.isascii()
-                        and len(qa_index.WORD.findall(clause.casefold())) >= 3)
+                caption = passage.caption and (
+                    (intent.title_topic and _local_caption_supports(intent.title_topic, clause))
+                    or (not intent.title_topic and bool(intent.subjects & _local_codes(clause)))
                 )
                 identifier = title_match and (
                     caption or (bool(passage.subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
