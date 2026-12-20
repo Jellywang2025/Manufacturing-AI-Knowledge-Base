@@ -30,7 +30,7 @@ from app.core.policy import (
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.infra.worker_queue import limit_lock_wait
-from app.modules.knowledge import qa_index, review_service, service
+from app.modules.knowledge import _qa_boundaries, qa_index, review_service, service
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import READ
@@ -266,10 +266,8 @@ _LOCAL_SCOPE_REFERENCE = re.compile(
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_DECLARATION_BREAK = re.compile(f"(?:{_LOCAL_EVIDENCE_BREAK.pattern})|(?:{_LOCAL_VALUE_PART.pattern})")
-_LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
-_LOCAL_PAIRED_MARKS = {
-    **_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’", '"': '"', "'": "'",
-}
+_LOCAL_CLOSING_BRACKET = _qa_boundaries.CLOSING_BRACKETS
+_LOCAL_PAIRED_MARKS = _qa_boundaries.PAIRED_MARKS
 _LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
 _LOCAL_IDENTITY_DENIAL = re.compile(
     r"^(?:并|也)?(?:非|不是|不属于|不对应|(?:不能|无法|尚未)(?:确认|确定)(?:是否)?)\s*"
@@ -293,6 +291,10 @@ _LOCAL_PROCESS = re.compile(
     r"^(?:的)?(?:(?:核对|核验|审核|检查|登记|记录|确认|计算|校验))?(?:流程|方法|要求|步骤|规则|标准|说明)"
 )
 _LOCAL_GENERIC_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号", "id", "code"})
+_LOCAL_ASCII_LABEL = re.compile(r"[a-z]+(?:\s+[a-z]+)*")
+_LOCAL_ASCII_QUALIFIER = re.compile(
+    r"\b(?:not|no|or|nor|either|neither|without|pending|unknown|unconfirmed|unverified)\b"
+)
 
 
 def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
@@ -307,6 +309,62 @@ def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
 
 def _local_codes(text: str) -> set[str]:
     return {token[0] for token in _local_code_tokens(normalize("NFKC", text).casefold())}
+
+
+@dataclass(frozen=True)
+class _LocalInlineIdentifier:
+    subject: str
+    field: str
+    value: str
+
+    def answers(self, question: tuple[str, str] | None) -> bool:
+        return question is not None and question[0] == self.subject and question[1] in (
+            self.field, f"{self.field} number",
+        )
+
+
+def _local_inline_identifier(line: str, *, legacy: bool = False) -> _LocalInlineIdentifier | None:
+    text = normalize("NFKC", line).casefold()
+    header, separator, _ = text.partition(":")
+    if not separator or (not legacy and not header.isascii()):
+        return None
+    codes = list(_local_code_tokens(text))
+    if len(codes) != 2:
+        return None
+    subject, value = codes
+    heading = text[:subject.start()].rstrip()
+    after_subject = text[subject.end():value.start()].lstrip()
+    field = after_subject.removeprefix(":").strip()
+    if legacy:
+        role = _LOCAL_ID_LABEL.sub("", heading).rstrip()
+        labeled = not role or _LOCAL_OBJECT_LABEL.fullmatch(role)
+    else:
+        labeled = (
+            _LOCAL_ASCII_LABEL.fullmatch(heading) and not _LOCAL_ID_LABEL.fullmatch(heading)
+            and text[subject.start() - 1].isspace()
+        )
+    if (
+        not labeled
+        or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
+        or text[value.end():].strip() not in {"", ".", "。"}
+        or not _LOCAL_ASCII_LABEL.fullmatch(field)
+        or _LOCAL_ASCII_QUALIFIER.search(f"{heading} {field}") or _LOCAL_REFERENCE_LABEL.search(heading)
+        or _LOCAL_NON_IDENTIFIER_LABEL.search(heading)
+    ):
+        return None
+    return _LocalInlineIdentifier(subject[0], " ".join(field.split()), value[0])
+
+
+def _local_inline_identifier_question(question: str) -> tuple[str, str] | None:
+    text = normalize("NFKC", question).casefold()
+    subject = next(_local_code_tokens(text), None)
+    if subject is None or subject.start() or not text.endswith("?"):
+        return None
+    suffix = text[subject.end():-1]
+    field = suffix.strip()
+    if not suffix[:1].isspace() or not _LOCAL_ASCII_LABEL.fullmatch(field):
+        return None
+    return subject[0], " ".join(field.split())
 
 
 def _local_compact(text: str) -> str:
@@ -370,10 +428,7 @@ def _local_requested_fields(
 
 
 def _local_has_ascii_word_neighbors(text: str, index: int) -> bool:
-    if not 0 < index < len(text) - 1:
-        return False
-    neighbors = normalize("NFKC", text[index - 1] + text[index + 1])
-    return neighbors.isascii() and neighbors.isalnum()
+    return _qa_boundaries.has_ascii_word_neighbors(text, index)
 
 
 def _local_identity_value_conflicts(value: str) -> bool:
@@ -675,18 +730,7 @@ class _LocalPassage:
 
 
 def _local_outer_positions(text: str) -> Iterator[int]:
-    endings: list[str] = []
-    for index, char in enumerate(normalize("NFKC", char) for char in text):
-        if char in "'’" and _local_has_ascii_word_neighbors(text, index):
-            if not endings:
-                yield index
-            continue
-        if endings and char == endings[-1]:
-            endings.pop()
-        elif closing := _LOCAL_PAIRED_MARKS.get(char):
-            endings.append(closing)
-        elif not endings:
-            yield index
+    yield from _qa_boundaries.outer_positions(text, [])
 
 
 def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[re.Match[str]]:
@@ -879,10 +923,52 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
     return output
 
 
+def _local_inline_evidence(
+    matches: list[qa_index.Match], question: tuple[str, str],
+) -> list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] | None:
+    facts: set[tuple[str, str]] = set()
+    evidence: list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] = []
+    unknown = False
+    for index, match in enumerate(matches, 1):
+        sources: dict[material.Source, None] = {}
+        for source in match.item.sources:
+            if source.evidence_id is not None:
+                continue
+            if source.inline_spans is None:
+                # 旧索引只能提示有待核对的同字段内容，不能成为新声明的证明。
+                unknown |= any(
+                    identifier.answers(question) for raw in source.excerpt.splitlines()
+                    if (identifier := _local_inline_identifier(raw.strip())
+                        or _local_inline_identifier(raw.strip(), legacy=True)) is not None
+                )
+                continue
+            for start, end in source.inline_spans:
+                line = source.excerpt[start:end]
+                original = _local_inline_identifier(line)
+                identifier = original or _local_inline_identifier(line, legacy=True)
+                if identifier is None or not identifier.answers(question):
+                    continue
+                facts.add((identifier.field, identifier.value))
+                if original is not None:
+                    # 保留原页与原框，引文只采用已确认归属的原文行。
+                    sources[source._replace(excerpt=line, inline_spans=None)] = None
+        if sources:
+            evidence.append((index, "\n".join(source.excerpt for source in sources), {0}, tuple(sources)))
+    if not evidence:
+        return None
+    # number 仅在完整字段唯一时可作后缀，两个字段的值相同也不能消歧。
+    return evidence if len(facts) == 1 and not unknown else []
+
+
 def _local_evidence(
     prepared: Prepared,
 ) -> Iterator[tuple[int, str, set[int | str], tuple[material.Source, ...]]]:
     question = REFERENCE.sub("", prepared.question, count=1).strip()
+    if inline_question := _local_inline_identifier_question(question):
+        evidence = _local_inline_evidence(prepared.matches, inline_question)
+        if evidence is not None:
+            yield from evidence
+            return
     requested = _local_codes(question) or _local_codes(prepared.topic or "")
     field_question = (
         prepared.topic if prepared.topic and RESTATEMENT.fullmatch(question) else question

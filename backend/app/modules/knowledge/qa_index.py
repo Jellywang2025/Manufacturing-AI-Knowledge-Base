@@ -439,12 +439,31 @@ def expire_ineligible_indexes(db: Session, workspace: int) -> None:
         db.execute(delete(IndexedDocument).where(IndexedDocument.document_id.in_(keys)))
 
 
+def _shared_inline_spans(previous: Source, current: Source) -> Source:
+    if previous.inline_spans == current.inline_spans:
+        return current
+    if previous.inline_spans is None or current.inline_spans is None:
+        return current._replace(inline_spans=None)
+    verified = set(previous.inline_spans)
+    return current._replace(inline_spans=tuple(span for span in current.inline_spans if span in verified))
+
+
 def index_rows(
     entries: Iterable[tuple[Material, list[float]]],
     model_revision: str,
 ) -> list[dict[str, Any]]:
     # 分词、摘要及向量序列化无需持有数据库连接。
-    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
+    items: dict[str, tuple[Material, list[float]]] = {}
+    for item, vector in entries:
+        key = item.digest(model_revision)
+        if (previous := items.get(key)) is not None and previous[0].sources != item.sources:
+            # 同一原文、页及框可能来自完整行或截断片段。仅共同确认的位置可以引用。
+            sources = tuple(
+                _shared_inline_spans(before, after)
+                for before, after in zip(previous[0].sources, item.sources, strict=True)
+            )
+            item = Material(item.document_id, item.filename, sources)
+        items[key] = item, vector
     return [
         {
             "document_id": item.document_id,
@@ -452,7 +471,7 @@ def index_rows(
             "dimensions": len(vector),
             "vector": dumps(vector, separators=(",", ":")),
             "terms": " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
-            "sources": [list(source) for source in item.sources],
+            "sources": [list(source.index_fields()) for source in item.sources],
         }
         for key, (item, vector) in items.items()
     ]
@@ -687,6 +706,22 @@ def _rank_queries(
     return base.add_columns(Embedding.terms, Embedding.dimensions, Embedding.vector), None
 
 
+def _decode_source(row: list[Any]) -> Source:
+    page, box, text, evidence, *metadata = row
+    spans = None
+    if len(metadata) == 1 and isinstance(raw := metadata[0], list) and all(
+        isinstance(pair, list) and len(pair) == 2
+        and all(type(index) is int for index in pair)
+        and 0 <= pair[0] < pair[1] <= len(text)
+        and (pair[0] == 0 or text[pair[0] - 1] == "\n")
+        and (pair[1] == len(text) or text[pair[1]] == "\n")
+        and "\n" not in text[pair[0]:pair[1]]
+        for pair in raw
+    ):
+        spans = tuple((start, end) for start, end in raw)
+    return Source(page, tuple(box), text, evidence, spans)
+
+
 def rank(
     db: Session,
     context: PermissionContext,
@@ -728,9 +763,7 @@ def rank(
     matches = []
     for key in sorted(scores, key=lambda item: (-scores[item], item))[:RESULT_LIMIT]:
         row = excerpts[key]
-        sources = tuple(
-            Source(page, tuple(box), text, evidence) for page, box, text, evidence in row.sources
-        )
+        sources = tuple(_decode_source(source) for source in row.sources)
         matches.append(Match(
             Material(row.document_id, row.filename, sources),
             Stamp(row.recognition_id, row.document_version, row.fact_revision),
