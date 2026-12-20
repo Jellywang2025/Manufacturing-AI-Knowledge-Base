@@ -141,7 +141,7 @@ def test_whole_otc_workbook_preserves_each_sheets_document_trace(
         finished = datetime.now(UTC).replace(tzinfo=None)
         assert response.status_code == 201
         batch = response.json()
-        assert batch["row_count"] == 29
+        assert batch["row_count"] == 45
 
     document_columns = {
         "customers": "customer_no",
@@ -154,7 +154,10 @@ def test_whole_otc_workbook_preserves_each_sheets_document_trace(
         "invoices": "invoice_no",
         "payments": "payment_no",
     }
-    columns = tuple(document_columns.values())
+    for sheet, column in tuple(document_columns.items()):
+        document_columns[f"hx_{sheet}"] = column
+    document_columns["hx_missing_receipt"] = "shipment_no"
+    columns = tuple(dict.fromkeys(document_columns.values()))
     sheets = xlsx_grids(content)
     assert set(sheets) == set(document_columns)
     expected = Counter()
@@ -174,7 +177,7 @@ def test_whole_otc_workbook_preserves_each_sheets_document_trace(
             (*columns, "raw_doc_no", "source_system", "ingest_batch_id", "ingested_at"),
         )
 
-    assert line == len(records) == 29
+    assert line == len(records) == 45
     assert Counter(row[:-3] for row in records) == expected
     assert {(row[-3], row[-2]) for row in records} == {(SOURCE_SYSTEM, batch["batch_id"])}
     [ingested_at] = {row[-1] for row in records}

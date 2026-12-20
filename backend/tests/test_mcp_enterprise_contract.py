@@ -667,6 +667,82 @@ def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None
     assert other["status"] == "red" and not other["published"]
 
 
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
+@pytest.mark.parametrize("received", [5, None])
+def test_receipt_supplement_rechecks_publication_and_fulfillment(
+    case: Case, received: int | None,
+) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    number = "AC05-SH-RECEIPT"
+    land_sheet(
+        case.client, case.admin, "mcp_shipments",
+        ["shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+         "customer_signed_at", "signed_quantity"],
+        [(number, f"{ORD}1", 6, case.day(-7), None, received)],
+    )
+    gap = case.client.post(GAPS, headers=case.admin, json=gap_payload(RECEIPT))
+    assert_status(gap, 201)
+    route = f"{GAPS}/{gap.json()['id']}"
+    before = readiness(case)
+    assert number in serialized(before["warnings"])
+    assert_status(publish(case, confirm=True), 200, 204)
+
+    def supplement(offset: int) -> None:
+        data = (
+            f"shipment_no,signed_date\n{number},{case.day(offset)}\n"
+            f"{GAP_SHIPMENT},{case.day(-2)}\n"
+        )
+        response = case.client.post(
+            f"{route}/supplements", headers=case.admin,
+            files={"file": ("receipt.csv", data.encode(), "text/csv")},
+        )
+        assert_status(response, 201)
+
+    # 签收不得早于出库或晚于业务日。补录日期也不能替代缺失的签收数量。
+    for offset in (-8, 1):
+        supplement(offset)
+        assert number in serialized(readiness(case)["warnings"])
+    for offset in (-6, -5):
+        supplement(offset)
+        state = readiness(case)
+        assert state["status"] == "yellow" and state["gap_basis"]
+        assert (number in serialized(state["warnings"])) == (received is None)
+        visible = orders(read(case.client, case.users["ALL"].auth, OVERVIEW))
+        shipments = {row["shipment_no"]: row for row in visible[f"{ORD}1"]["shipments"]}
+        assert shipments[GAP_SHIPMENT]["signed_date"] == case.day(-6)
+        shipment = shipments[number]
+        assert shipment["signed_date"] == (case.day(offset) if received is not None else None)
+        assert shipment["signed_quantity"] == (str(received) if received is not None else None)
+        limited = read(case.client, case.users["SELF_ONLY"].auth, OVERVIEW)
+        assert number not in serialized(limited)
+        if received is not None:
+            assert "未结案" in serialized(state["warnings"])
+            assert warning_revision(state) != warning_revision(before)
+            assert not state["published"]
+    # 人工台账由经办人结案。真正仍缺数量时，自动门禁必须继续阻止无确认发布。
+    closed = case.client.patch(route, headers=case.admin, json={"status": "RESOLVED"})
+    assert_status(closed, 200, 204)
+    current = readiness(case)
+    assert current["status"] == ("green" if received is not None else "yellow")
+    assert not current["gap_basis"]
+    if received is None:
+        assert number in serialized(current["warnings"])
+        assert_status(publish(case), 409)
+    else:
+        assert current["warnings"] == []
+        run = case.client.post(
+            PLAYBOOK, headers=case.users["ALL"].auth,
+            json={"scene": "fulfillment", "business_date": case.day(0)},
+        )
+        assert_status(run, 201)
+        (record,) = (row for row in run.json()["rows"] if row["number"] == number)
+        assert record["facts"]["签收日期"] == case.day(-5)
+        assert record["facts"]["签收日期来源"] == "人工补录"
+        metrics = run.json()["metrics"]
+        assert Decimal(metrics["awaiting_receipt_quantity"]) == 0
+        assert Decimal(metrics["shipment_difference"]) == 1
+
+
 @pytest.mark.case_account_logins("ALL")
 def test_ac05_yellow_requires_explicit_admin_confirmation(case: Case) -> None:
     confirm_ruling(case, land_warehouse(case, local_gap=True))

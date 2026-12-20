@@ -8,20 +8,20 @@ from logging import getLogger
 from time import perf_counter, sleep
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import StringConstraints
-from sqlalchemy import Select, select
+from sqlalchemy import literal, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     bearer,
-    current_web_credential_condition,
     get_permission_context,
     get_web_context,
     require_web_permission,
@@ -32,7 +32,8 @@ from app.infra.worker_queue import limit_lock_wait
 from app.modules.knowledge import qa_index, review_service, service
 from app.modules.knowledge import qa_material as material
 from app.modules.knowledge.models import Document
-from app.modules.knowledge.permissions import READ, readable_history_document_ids
+from app.modules.knowledge.permissions import READ
+from app.modules.knowledge.qa_history import visible_questions
 from app.modules.knowledge.qa_models import Citation, Question, QuestionBasis
 from app.modules.knowledge.router import Read, no_store
 from app.modules.system.schemas import Id, Input
@@ -60,28 +61,6 @@ class StreamInput(QuestionInput):
 
 def changed() -> HTTPException:
     return HTTPException(409, "可用资料或模型设置已变化，请重新提问", headers=service.NO_STORE)
-
-
-def visible_questions(context: PermissionContext, space_id: int) -> Select[tuple[Question]]:
-    # 重识状态影响新取材；旧回答按引用资料的现时阅读权和正式业务状态回读。
-    readable = readable_history_document_ids(context, space_id)
-    missing_source = (
-        select(Citation.id)
-        .where(Citation.question_id == Question.id, Citation.document_id.not_in(readable))
-        .exists()
-    )
-    missing_basis = (
-        select(QuestionBasis.document_id)
-        .where(QuestionBasis.question_id == Question.id, QuestionBasis.document_id.not_in(readable))
-        .exists()
-    )
-    return select(Question).where(
-        Question.space_id == space_id,
-        Question.asked_by == context.user_id,
-        current_web_credential_condition(context),
-        ~missing_source,
-        ~missing_basis,
-    )
 
 
 def source_view(
@@ -130,20 +109,27 @@ def history(
     space_id: Id,
     context: Read,
     db: Database,
+    response: Response,
+    filters: Filters,
+    page: ListPage,
     before_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
 ) -> list[dict[str, Any]]:
     service.space_for(db, context, space_id, operation=READ)
     visible = visible_questions(context, space_id)
     if before_id is not None:
         visible = visible.where(Question.id < before_id)
-    result = [
-        question_view(db, context, question)
-        for question in db.scalars(visible.order_by(Question.id.desc()).limit(50))
-    ]
+    visible = filters.apply(
+        visible, at=Question.created_at, status=literal("answered"), actor=Question.asked_by,
+        text=(Question.question,),
+    )
+    selected = page.scalars(db, visible, response, Question.id.desc(), default_limit=50)
+    result = [question_view(db, context, question) for question in selected]
     service.space_for(db, context, space_id, operation=READ)
     final = visible_questions(context, space_id).with_only_columns(Question.id)
     readable = set(db.scalars(final.where(Question.id.in_([item["id"] for item in result]))))
-    return [item for item in result if item["id"] in readable]
+    if len(readable) != len(result):
+        raise changed()
+    return result
 
 
 @router.get("/spaces/{space_id}/questions/{question_id}")

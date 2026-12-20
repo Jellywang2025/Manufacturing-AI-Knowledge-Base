@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import Select, String, and_, bindparam, cast, false, literal, or_, select, true
 from sqlalchemy.orm import Session, aliased
-from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
+from sqlalchemy.sql.elements import BindParameter, ColumnElement, SQLCoreOperations
 
 from app.core.security import TOKEN_PREFIX, SessionTokens, WebSession, hash_mcp_token
 from app.infra.db import Database
@@ -151,6 +151,9 @@ def workspace_target(request: Request) -> int | None:
         *request.headers.getlist("X-Workspace-Id"),
         *request.query_params.getlist("workspace_id"),
     ]
+    path_workspace = request.path_params.get("workspace_id")
+    if path_workspace is not None:
+        values.append(str(path_workspace))
     if not values:
         return None
     if any(not item.isascii() or not item.isdecimal() or len(item) > 10 for item in values):
@@ -171,6 +174,80 @@ def current_web_credential_condition(context: PermissionContext) -> ColumnElemen
     return ~select(WebSessionRevocation.identifier).where(
         WebSessionRevocation.identifier == context.web_session_id,
     ).exists()
+
+
+_ACTIVE_OPERATION_USER = active_user_condition()
+
+
+def has_operation(context: PermissionContext, permission: str) -> bool:
+    return context.allows(permission) and (
+        context.credential_type == "mcp" or context.web_auth_version is not None
+    )
+
+
+def operation_condition(
+    workspace_id: int | SQLCoreOperations[int | None],
+    user_id: int | SQLCoreOperations[int],
+    *,
+    is_fde_admin: bool,
+    version: int | SQLCoreOperations[int] | None,
+    role_ids: tuple[int, ...] | BindParameter[tuple[int, ...]],
+    permission: str | SQLCoreOperations[str],
+) -> ColumnElement[bool]:
+    user = select(User.id).where(User.id == user_id, _ACTIVE_OPERATION_USER)
+    if version is not None:
+        user = user.where(User.auth_version == version)
+    if is_fde_admin:
+        return user.where(User.is_fde_admin).exists()
+    user = user.where(User.workspace_id == workspace_id, ~User.is_fde_admin)
+    granted = (
+        select(RolePermission.role_id)
+        .join(Role, Role.id == RolePermission.role_id)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(
+            Role.workspace_id == workspace_id,
+            Role.is_active,
+            Role.deleted_at.is_(None),
+            Role.id.in_(role_ids),
+            RolePermission.permission_code == permission,
+            UserRole.user_id == user_id,
+        )
+    )
+    return and_(user.exists(), granted.exists())
+
+
+def current_operation_condition(context: PermissionContext, permission: str) -> ColumnElement[bool]:
+    """复查当前操作权限。请求建立后提交的岗位降权应在最终数据查询时生效。"""
+    if context.user_id is None or context.workspace_id is None or not has_operation(context, permission):
+        return false()
+    return operation_condition(
+        context.workspace_id,
+        context.user_id,
+        is_fde_admin=context.is_fde_admin,
+        version=context.web_auth_version if context.credential_type != "mcp" else None,
+        role_ids=context.role_ids,
+        permission=permission,
+    )
+
+
+def current_web_operation_condition(
+    context: PermissionContext, permission: str, *, all_company: bool = False,
+) -> ColumnElement[bool]:
+    conditions = [current_web_credential_condition(context), current_operation_condition(context, permission)]
+    if all_company and not context.is_fde_admin:
+        conditions.append(
+            select(Role.id)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(
+                UserRole.user_id == context.user_id,
+                Role.workspace_id == context.workspace_id,
+                Role.data_scope == DataScope.ALL,
+                Role.is_active,
+                Role.deleted_at.is_(None),
+            )
+            .exists()
+        )
+    return and_(*conditions)
 
 
 def _ancestor_ids(path: str) -> set[int]:

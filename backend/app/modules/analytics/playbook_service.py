@@ -41,8 +41,8 @@ from app.modules.analytics.playbook_traces import (
     ReceivablesWarehouse,
 )
 from app.modules.analytics.schemas import Receivable
-from app.modules.analytics.warehouse import BUSINESS_TZ, OWNERSHIP, AnalyticsWarehouse, ContractRow
-from app.modules.ingestion.quality_values import text_value
+from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
+from app.modules.ingestion.quality_values import BUSINESS_TZ, text_value
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.ontology.mapping_allocations import quantity
@@ -394,9 +394,13 @@ def timeline(title: str, unit: str, values: dict[str, dict[date, Decimal]]) -> C
 
 
 def fulfillment(
-    warehouse: FulfillmentWarehouse, day: date, days: int, *, signed: bool
+    db: Session, warehouse: FulfillmentWarehouse, day: date, days: int, *, signed: bool
 ) -> tuple[AnalysisResult, set[str]]:
-    orders = order_views(warehouse, day, days)
+    orders = order_views(warehouse, day, days, db=db)
+    supplemented = {
+        text_value(row["shipment_no"]) for row in warehouse.shipment_headers
+        if row.get("receipt_date_supplemented")
+    }
     historical = day < utc_now().astimezone(BUSINESS_TZ).date()
     work = [] if historical else work_order_views(warehouse)
     order_numbers = {row.sales_order_no for row in orders}
@@ -490,6 +494,8 @@ def fulfillment(
         )
         for shipment in order.shipments:
             facts = {"销售订单": order.sales_order_no}
+            if shipment.shipment_no in supplemented and shipment.signed_date is not None:
+                facts["签收日期来源"] = "人工补录"
             for name, value in {
                 "已发量": shipment.shipped_quantity,
                 "已签收量": shipment.signed_quantity,
@@ -1054,7 +1060,7 @@ def calculate_otc_facts(
             if scene == "fulfillment":
                 warehouse = FulfillmentWarehouse(raw, context, mapping, business_date)
                 result, numbers = fulfillment(
-                    warehouse, business_date, days, signed=ruling.method == "signed_quantity"
+                    db, warehouse, business_date, days, signed=ruling.method == "signed_quantity"
                 )
             else:
                 warehouse = ReceivablesWarehouse(raw, context, mapping, business_date)

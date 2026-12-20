@@ -37,6 +37,7 @@ _ACTIONS = {
     "auth.logout": "账号退出",
     "auth.change_password": "自主修改密码",
     "workspace.create": "创建企业工作空间",
+    "sandbox.otc.create": "创建实景演示工作空间",
     "department.create": "创建部门",
     "department.update": "编辑部门",
     "department.enable": "启用部门",

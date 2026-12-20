@@ -867,3 +867,23 @@ def test_ac01_ac02_overview_respects_union_scope_and_workspace(case: Case) -> No
     assert "0007" not in orders(other) and "HT-77" not in receivables(other)
     wrong_space = {**case.outsider.auth, "X-Workspace-Id": str(case.reader.workspace)}
     checked(client.get(OVERVIEW, headers=wrong_space), 403)
+
+
+@pytest.mark.case_account_logins("scoped", "outsider")
+def test_risk_kpis_follow_authorized_overview_rows(case: Case) -> None:
+    data = read(case.client, case.admin, OVERVIEW)
+    kpis = data["kpis"]
+    assert kpis["confirmed_delayed_order_count"] == 1
+    assert Decimal(kpis["confirmed_overdue_amount"]) == Decimal(450)
+    assert Decimal(kpis["unallocated_production_quantity"]) == 10
+    known_missing = [
+        Decimal(row["outstanding_amount"])
+        for row in data["receivables"]
+        if row["status"] == INSUFFICIENT and row["outstanding_amount"] is not None
+    ]
+    assert Decimal(kpis["insufficient_evidence_amount"]) == sum(known_missing)
+    scoped = read(case.client, case.scoped.auth, OVERVIEW)
+    assert Decimal(scoped["kpis"]["unallocated_production_quantity"]) == 0
+    other = read(case.client, case.outsider.auth, OVERVIEW)
+    assert other["kpis"]["confirmed_delayed_order_count"] == 0
+    assert Decimal(other["kpis"]["confirmed_overdue_amount"]) == 0

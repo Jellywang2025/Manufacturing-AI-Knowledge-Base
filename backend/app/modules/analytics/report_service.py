@@ -1,11 +1,17 @@
 from datetime import datetime
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import and_, insert, literal, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, active_department_condition, active_user_condition
+from app.core.pagination import HistoryFilters, Page
+from app.core.policy import (
+    PermissionContext,
+    active_department_condition,
+    active_user_condition,
+    current_web_credential_condition,
+)
 from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
 from app.modules.analytics.playbook_evidence import (
     DocumentEvidence,
@@ -129,6 +135,7 @@ def scoped_reports(context: PermissionContext):
         .where(
             AnalysisReport.workspace_id == context.selected_workspace(),
             current_operation_condition(context, REPORT_READ),
+            current_web_credential_condition(context),
             eligible_scene(context),
         )
     )
@@ -155,12 +162,18 @@ def summary(
     )
 
 
-def list_reports(db: Session, context: PermissionContext) -> list[ReportSummary]:
+def list_reports(
+    db: Session, context: PermissionContext, filters: HistoryFilters, page: Page, response: Response,
+) -> list[ReportSummary]:
     verify_scope(db, context)
-    query = visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at)
+    query = filters.apply(
+        visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at),
+        at=AnalysisReport.saved_at, status=AnalysisRun.scene, actor=AnalysisReport.user_id,
+        text=(AnalysisReport.title,),
+    )
     return [
         summary(report, scene, generated_at, context)
-        for report, scene, generated_at in db.execute(query.order_by(AnalysisReport.id.desc()))
+        for report, scene, generated_at in page.rows(db, query, response, AnalysisReport.id.desc())
     ]
 
 

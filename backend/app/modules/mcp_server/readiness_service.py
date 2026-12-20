@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import DataScope, PermissionContext
 from app.modules.analytics.overview_service import (
+    apply_receipt_supplements,
     business_date,
     business_event_date,
     effective_ruling,
@@ -36,7 +37,7 @@ from app.modules.mcp_server.schemas import (
     Warning,
 )
 from app.modules.ontology.mapping_allocations import quantity
-from app.modules.ontology.mapping_schemas import Binding, Draft
+from app.modules.ontology.mapping_schemas import Binding
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import validate_mapping
 from app.modules.ontology.ruling_models import RulingCard
@@ -72,6 +73,7 @@ class Gate:
     ruling_version_id: int | None = None
     gap_basis: tuple[GapBasis, ...] = field(default=(), repr=False)
     unallocated_numbers: tuple[str, ...] = field(default=(), repr=False)
+    missing_receipt_numbers: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 def mapped_rows(
@@ -83,31 +85,46 @@ def mapped_rows(
             yield dict(zip(mapped, values, strict=True))
 
 
-def missing_receipts(warehouse: Warehouse, draft: Draft, today: date) -> dict[str, list[str]]:
+def missing_receipts(db: Session, facts: AnalyticsWarehouse, today: date) -> dict[str, list[str]]:
     # 体检沿用生效映射和工作台签收规则。未裁剪的单号只用于计算门禁版本。
-    dispatches: dict[str, set[date]] = defaultdict(set)
-    receipts: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for binding in draft.bindings:
+    dispatches: dict[str, list[date]] = defaultdict(list)
+    headers: dict[str, list[dict[str, object]]] = defaultdict(list)
+    details: dict[str, list[dict[str, object]]] = defaultdict(list)
+    undated: set[str] = set()
+    for binding in facts.draft.bindings:
         if binding.object != "shipments":
             continue
         receipt_fields = ("shipment_no", "customer_signed_at", "signed_quantity")
         fields = receipt_fields if binding.kind == "detail" else (*receipt_fields, "shipped_date")
-        for row in mapped_rows(warehouse, binding, fields):
+        for row in mapped_rows(facts.warehouse, binding, fields):
             number = text_value(row.get("shipment_no"))
             if not number:
                 continue
             if binding.kind == "main":
                 day = business_event_date(row.get("shipped_date"))
-                if day is None or day > today:
+                if day is None:
+                    undated.add(number)
                     continue
-                dispatches[number].add(day)
-            receipts[number].append({name: row.get(name) for name in receipt_fields})
+                if day > today:
+                    continue
+                dispatches[number].append(day)
+                headers[number].append({name: row.get(name) for name in fields})
+            else:
+                details[number].append({name: row.get(name) for name in receipt_fields})
+    unique: dict[str, date | None] = {
+        number: days[0] for number, days in dispatches.items()
+        if len(days) == 1 and number not in undated
+    }
+    apply_receipt_supplements(
+        db, facts, today, [headers[number][0] for number in unique], unique, details, set(),
+    )
     return {
-        number: sorted(day.isoformat() for day in days)
+        number: sorted({day.isoformat() for day in days})
         for number, days in dispatches.items()
-        if len(days) != 1
-        or shipment_view(number, next(iter(days)), None, today, receipts[number]).signed_date
-        is None
+        if len(set(days)) != 1
+        or shipment_view(
+            number, days[0], None, today, headers[number] + details.get(number, [])
+        ).signed_date is None
     }
 
 
@@ -153,7 +170,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         )
         for gap in gaps
     )
-    missing = missing_receipts(warehouse, draft, today)
+    missing = missing_receipts(db, facts, today)
     if missing:
         gap_types.add(RECEIPT_GAP)
     unallocated: list[tuple[str, int | str]] = []
@@ -206,6 +223,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         ruling_version_id=ruling.id,
         gap_basis=gap_basis,
         unallocated_numbers=tuple(sorted({number for number, _ in unallocated})),
+        missing_receipt_numbers=frozenset(missing),
     )
 
 
@@ -257,13 +275,16 @@ def visible_warnings(
     warnings = []
     for kind in gate.gap_types:
         message, limitation = GAP_MESSAGES[kind]
-        if kind == RECEIPT_GAP:
+        if kind == RECEIPT_GAP and not gate.missing_receipt_numbers:
+            message = "签收缺口台账尚有未结案记录"
+        elif kind == RECEIPT_GAP:
             numbers = sorted(
                 {
                     shipment.shipment_no
                     for order in orders
                     for shipment in order.shipments
-                    if shipment.signed_date is None or shipment.signed_quantity is None
+                    if shipment.shipment_no in gate.missing_receipt_numbers
+                    and (shipment.signed_date is None or shipment.signed_quantity is None)
                 }
             )
             if numbers:
@@ -292,8 +313,8 @@ def gate_warnings(
     today: date,
 ) -> list[Warning]:
     orders = []
-    if RECEIPT_GAP in gate.gap_types and facts is not None and context.allows(READ):
-        orders = order_views(facts, today, warning_days(db, context))
+    if gate.missing_receipt_numbers and facts is not None and context.allows(READ):
+        orders = order_views(facts, today, warning_days(db, context), db=db)
     return visible_warnings(gate, context, orders)
 
 

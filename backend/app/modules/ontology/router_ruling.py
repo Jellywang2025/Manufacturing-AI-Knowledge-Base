@@ -2,11 +2,16 @@ from collections.abc import Sequence
 from functools import partial
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, require_web_permission
+from app.core.pagination import Filters, ListPage
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    require_web_permission,
+)
 from app.infra.db import Database
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
@@ -34,6 +39,7 @@ from app.modules.ontology.ruling_service import (
     eligible_owners,
     ensure_current_access,
     lock_sqlite,
+    ruling_history_fields,
     stage_card,
 )
 from app.modules.ontology.ruling_sources import (
@@ -86,15 +92,19 @@ def _card(db: Session, context: Read, card_id: int, *, write: bool = False) -> R
 
 
 @router.get("")
-def cards(db: Database, context: Read) -> list[CardSummary]:
-    return [
-        card_summary(card)
-        for card in db.scalars(
-            select(RulingCard)
-            .where(RulingCard.workspace_id == context.selected_workspace())
-            .order_by(RulingCard.id.desc())
-        )
-    ]
+def cards(
+    db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
+) -> list[CardSummary]:
+    workspace_id = context.selected_workspace()
+    created_at, status = ruling_history_fields(workspace_id)
+    query = filters.apply(
+        select(RulingCard).where(
+            RulingCard.workspace_id == workspace_id,
+            current_web_operation_condition(context, READ, all_company=True),
+        ),
+        at=created_at, status=status, actor=RulingCard.owner_user_id, text=(RulingCard.name,),
+    )
+    return [card_summary(card) for card in page.scalars(db, query, response, RulingCard.id.desc())]
 
 
 @router.get("/creation-options")
@@ -145,8 +155,24 @@ def _versions(card: RulingCard, db: Session) -> Sequence[RulingVersion]:
 
 
 @router.get("/{card_id}/versions")
-def versions(card_id: ResourceId, db: Database, context: Read) -> list[VersionView]:
-    return [VersionView.model_validate(row) for row in _versions(_card(db, context, card_id), db)]
+def versions(
+    card_id: ResourceId, db: Database, context: Read, response: Response,
+    filters: Filters, page: ListPage,
+    version_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+) -> list[VersionView]:
+    card = _card(db, context, card_id)
+    query = select(RulingVersion).join(RulingCard).where(
+        RulingVersion.card_id == card.id, RulingCard.workspace_id == context.selected_workspace(),
+        current_web_operation_condition(context, READ, all_company=True),
+    )
+    if version_id is not None:
+        query = query.where(RulingVersion.id == version_id)
+    query = filters.apply(
+        query, at=RulingVersion.confirmed_at, status=RulingVersion.method,
+        actor=RulingVersion.confirmed_by, text=(RulingVersion.definition, RulingVersion.confirmed_by_name),
+    )
+    rows = page.scalars(db, query, response, RulingVersion.effective_on.desc())
+    return [VersionView.model_validate(row) for row in rows]
 
 
 @router.post("/{card_id}/versions", status_code=201)

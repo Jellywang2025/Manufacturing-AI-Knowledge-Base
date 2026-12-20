@@ -8,10 +8,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
 from app.core.crypto import CredentialCipher
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     WebContext,
     bearer,
+    current_web_operation_condition,
     get_permission_context,
     require_fresh_web_authority,
     require_web_permission,
@@ -176,14 +178,24 @@ def sniff_upload(file: UploadFile, context: Upload) -> UploadPreview:
 
 
 @router.get("/batches")
-def list_batches(db: Database, context: Read) -> list[BatchView]:
-    rows = db.scalars(
-        select(IngestionBatch)
-        .where(
-            IngestionBatch.workspace_id == context.selected_workspace(),
-        )
-        .order_by(IngestionBatch.id.desc())
+def list_batches(
+    db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
+    target_table: Annotated[str | None, Query(max_length=128)] = None,
+    datasource_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+) -> list[BatchView]:
+    query = select(IngestionBatch).where(
+        IngestionBatch.workspace_id == context.selected_workspace(),
+        current_web_operation_condition(context, "ingestion:read"),
     )
+    if target_table is not None:
+        query = query.where(IngestionBatch.target_table == target_table)
+    if datasource_id is not None:
+        query = query.where(IngestionBatch.datasource_id == datasource_id)
+    query = filters.apply(
+        query, at=IngestionBatch.created_at, status=IngestionBatch.status,
+        text=(IngestionBatch.filename, IngestionBatch.target_table, IngestionBatch.source_system),
+    )
+    rows = page.scalars(db, query, response, IngestionBatch.id.desc())
     return [BatchView.model_validate(row) for row in rows]
 
 

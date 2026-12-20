@@ -553,10 +553,13 @@ class RawWorkspace:
         table: str,
         columns: Sequence[str],
         batch_ids: Sequence[int],
+        *,
+        include_fingerprint: bool = False,
     ) -> CTE:
         """建只读 SQL 投影，逻辑列在旧物理布局不存在时以 NULL 补齐。"""
         fields = ("ingest_batch_id", "raw_doc_no", *columns)
         branches = []
+        witness = (FINGERPRINT.value,) if include_fingerprint else ()
         for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
             relation = self._relation(layout)
             actual = {
@@ -569,6 +572,7 @@ class RawWorkspace:
                         for field in fields
                     ),
                     relation.c[ROW_NUMBER.value],
+                    *(relation.c[name] for name in witness),
                 ).where(
                     self._members(
                         relation.c.ingest_batch_id,
@@ -589,6 +593,7 @@ class RawWorkspace:
                     for field in fields[1:]
                 ),
                 sa.cast(sa.null(), sa.BigInteger).label(ROW_NUMBER.value),
+                *(sa.cast(sa.null(), sa.Text).label(name) for name in witness),
             )
             .where(sa.false())
             .cte()

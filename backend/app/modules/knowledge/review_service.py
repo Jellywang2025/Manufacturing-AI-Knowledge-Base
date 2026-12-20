@@ -8,11 +8,12 @@ from typing import Any
 from unicodedata import east_asian_width, normalize
 from uuid import uuid4
 
-from fastapi import HTTPException
-from sqlalchemy import Select, select
+from fastapi import HTTPException, Response
+from sqlalchemy import Select, literal, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.pagination import HistoryFilters, Page
+from app.core.policy import PermissionContext, current_web_credential_condition
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.ocr_release import other_labeled_field_lines
@@ -1548,12 +1549,30 @@ def reference(
     }
 
 
-def calibration_logs(db: Session, document_id: int) -> list[dict[str, Any]]:
-    results = db.execute(
+def calibration_logs(
+    db: Session, context: PermissionContext, document_id: int, *, filters: HistoryFilters | None = None,
+    page: Page | None = None, response: Response | None = None, log_id: int | None = None,
+) -> list[dict[str, Any]]:
+    query = (
         select(CalibrationLog, User.username)
         .outerjoin(User, User.id == CalibrationLog.actor_id)
-        .where(CalibrationLog.document_id == document_id)
-        .order_by(CalibrationLog.id)
+        .where(
+            CalibrationLog.document_id == document_id,
+            CalibrationLog.document_id.in_(readable_documents(context).with_only_columns(Document.id)),
+            current_web_credential_condition(context),
+        )
+    )
+    if log_id is not None:
+        query = query.where(CalibrationLog.id == log_id)
+    if filters is not None:
+        query = filters.apply(
+            query, at=CalibrationLog.created_at, status=literal("recorded"),
+            actor=CalibrationLog.actor_id, text=(CalibrationLog.field, User.username),
+        )
+    result = (
+        page.rows(db, query, response, CalibrationLog.id.asc())
+        if page is not None and response is not None
+        else db.execute(query.order_by(CalibrationLog.id)).tuples().all()
     )
     return [
         {
@@ -1566,5 +1585,5 @@ def calibration_logs(db: Session, document_id: int) -> list[dict[str, Any]]:
             "actor_name": username,
             "created_at": as_utc(event.created_at),
         }
-        for event, username in results
+        for event, username in result
     ]

@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 
@@ -19,6 +19,23 @@ def date_value(value: object) -> date | None:
             return datetime.fromisoformat(value).date()
         except ValueError:
             return None
+
+
+BUSINESS_TZ = timezone(timedelta(hours=8))
+
+
+def business_event_date(value: object) -> date | None:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        timestamp = (
+            value if isinstance(value, datetime) else datetime.fromisoformat(text_value(value))
+        )
+        if timestamp.utcoffset() is not None:
+            timestamp = timestamp.astimezone(BUSINESS_TZ)
+        return timestamp.date()
+    except (ValueError, OverflowError):
+        return None
 
 
 def decimal_value(value: object) -> Decimal | None:

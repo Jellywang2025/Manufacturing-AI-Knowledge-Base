@@ -2,7 +2,7 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, current_web_credential_condition
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.permissions import current_operation_condition
@@ -26,7 +26,7 @@ from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
 from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import AuditLog, DataScope, Role, UserRole, Workspace
+from app.modules.system.models import AuditLog, Workspace
 
 CONTRACT_LABEL = re.compile(r"^本?合同\s*(?:编号|号码|号)\s*:\s*(?P<value>.*)$")
 CUSTOMER_LABEL = re.compile(
@@ -72,25 +72,14 @@ class ProjectedContract:
     amount: str | None
 
 
+def settlement_key(table: str, batch: int, source_no: str, witness: str, number: str) -> str:
+    return sha256(dumps([table, batch, source_no, witness, number]).encode()).hexdigest()
+
+
 def require_contract_access(
     db: Session, context: PermissionContext, *, document_permission: str | None = None
 ) -> None:
-    conditions = [current_operation_condition(context, MAPPING_READ), current_web_credential_condition(context)]
-    if not context.is_fde_admin:
-        # 原始台账没有可靠部门归属，沿用映射模块的全公司数据权限边界。
-        all_company = (
-            select(Role.id)
-            .join(UserRole, UserRole.role_id == Role.id)
-            .where(
-                UserRole.user_id == context.user_id,
-                Role.workspace_id == context.workspace_id,
-                Role.data_scope == DataScope.ALL,
-                Role.is_active,
-                Role.deleted_at.is_(None),
-            )
-            .exists()
-        )
-        conditions.append(all_company)
+    conditions = [current_web_operation_condition(context, MAPPING_READ, all_company=True)]
     if document_permission:
         conditions.append(current_operation_condition(context, document_permission))
     if db.scalar(select(1).where(*conditions)) is None:
@@ -266,6 +255,21 @@ def historical_batches(
     }
 
 
+def contract_timeline(db: Session, version: MappingVersion) -> list[MappingVersion]:
+    timeline = list(
+        db.scalars(
+            select(MappingVersion)
+            .where(
+                MappingVersion.workspace_id == version.workspace_id,
+                MappingVersion.id < version.id,
+            )
+            .order_by(MappingVersion.id)
+        )
+    )
+    timeline.append(version)
+    return timeline
+
+
 def conflicting_digests(
     db: Session,
     warehouse: Warehouse,
@@ -273,21 +277,15 @@ def conflicting_digests(
     number: str,
     current: list[ProjectedContract],
     read_rows: ContractRowReader | None = None,
+    timeline: Sequence[MappingVersion] | None = None,
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, len(row.columns)) for row in current}
     batches = {row.batch for row in current}
-    timeline = list(
-        db.scalars(
-            select(MappingVersion)
-            .where(
-                MappingVersion.workspace_id == warehouse.workspace_id,
-                MappingVersion.id < version.id,
-            )
-            .order_by(MappingVersion.id)
-        )
-    )
-    timeline.append(version)
+    if timeline is None:
+        timeline = contract_timeline(db, version)
+    if len(timeline) < 2:
+        return set()
     audit_order = legacy_audit_order(
         db,
         warehouse.workspace_id,
@@ -352,15 +350,51 @@ def contract_records(
     ]
 
 
-def contract_numbers(warehouse: Warehouse, version: MappingVersion) -> list[str]:
-    draft = Draft.model_validate(version.public_draft)
-    numbers = set()
-    for binding, _ in contract_projections(draft):
-        column = binding.fields["contract_no"]
-        for (value,) in warehouse.rows(binding.source, (column,)):
-            if value is not None and (number := str(value).strip()) and len(number) <= 120:
-                numbers.add(number)
-    return sorted(numbers)
+def contract_page_candidates(
+    db: Session, warehouse: Warehouse, version: MappingVersion, draft: Draft, numbers: set[str],
+) -> dict[str, list[tuple[ProjectedContract, ContractRecord]]]:
+    if not numbers:
+        return {}
+    timeline = contract_timeline(db, version)
+    row_cache: dict[tuple[str, int | None, str | None, tuple[str, ...], str],
+                    dict[str, list[tuple[object, ...]]]] = {}
+
+    def rows(
+        binding: Binding, fields: tuple[str, ...], column: str, number: str,
+        visible_batches: set[int] | None,
+    ) -> Iterator[tuple[object, ...]]:
+        ref = binding.source
+        key = (ref.table_name, ref.batch_id, ref.sheet_name, fields, column)
+        if key not in row_cache:
+            projection: dict[str, list[tuple[object, ...]]] = defaultdict(list)
+            for values in warehouse.matching_rows(
+                ref, fields, column, sorted(numbers), include_row_witness=True,
+            ):
+                projection[text_value(values[3 + fields.index(column)])].append(values)
+            row_cache[key] = projection
+        return (
+            values for values in row_cache[key].get(number, ())
+            if visible_batches is None or values[0] in visible_batches
+        )
+
+    selected = {
+        number: identified_contracts(db, warehouse, version, draft, number, read_rows=rows, timeline=timeline)
+        for number in numbers
+    }
+    names = customers(warehouse, draft, {
+        row.customer_code for entries in selected.values() for row, _ in entries if row.customer_code
+    })
+    return {
+        number: [
+            (row, ContractRecord(
+                identifier, number, names.get(row.customer_code), row.batch, row.source_no,
+                row.signed_date if date_value(row.signed_date) is not None else None,
+                displayed_amount(row.amount),
+            ))
+            for row, identifier in entries
+        ]
+        for number, entries in selected.items()
+    }
 
 
 def identified_contracts(
@@ -371,11 +405,12 @@ def identified_contracts(
     number: str,
     *,
     read_rows: ContractRowReader | None = None,
+    timeline: Sequence[MappingVersion] | None = None,
 ) -> list[tuple[ProjectedContract, str]]:
     rows = projected_contracts(warehouse, draft, number, read_rows=read_rows)
     if not rows:
         return []
-    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows)
+    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows, timeline)
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     records = []
     for row in rows:

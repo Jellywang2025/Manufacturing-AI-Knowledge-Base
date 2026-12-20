@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 
 from fastapi import HTTPException, Request
-from sqlalchemy import Select, or_, select, update
+from sqlalchemy import Select, case, or_, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -15,7 +15,7 @@ from app.core.policy import (
     active_user_condition,
     require_current_web_session,
 )
-from app.modules.ontology.ruling_models import RulingCard
+from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.ontology.ruling_schemas import (
     DEFINITIONS,
     CardDetails,
@@ -32,6 +32,7 @@ from app.modules.ontology.ruling_sources import (
     ruling_warehouse,
 )
 from app.modules.system.models import (
+    AuditLog,
     DataScope,
     Department,
     Role,
@@ -265,3 +266,19 @@ def stage_card(
     with db.no_autoflush:
         authorize()
     return card_details(card)
+
+
+def ruling_history_fields(workspace_id: int):
+    created_at = (
+        select(AuditLog.created_at)
+        .where(
+            AuditLog.workspace_id == workspace_id,
+            AuditLog.action == "ontology.ruling.create",
+            AuditLog.resource_id == RulingCard.id,
+        )
+        .order_by(AuditLog.id)
+        .limit(1)
+        .scalar_subquery()
+    )
+    confirmed = select(RulingVersion.id).where(RulingVersion.card_id == RulingCard.id).exists()
+    return created_at, case((confirmed, "confirmed"), else_="pending")
