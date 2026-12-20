@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from threading import Event
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from psycopg.errors import QueryCanceled
 from sqlalchemy import select, text
@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     _build_context,
@@ -412,8 +413,13 @@ def evidence_reference(
 
 
 @router.get("/documents/{document_id}/calibration-logs")
-def logs(document_id: Id, context: Read, db: Database) -> list[dict[str, Any]]:
+def logs(
+    document_id: Id, context: Read, db: Database, response: Response, filters: Filters, page: ListPage,
+    log_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+) -> list[dict[str, Any]]:
     service.readable_document(db, context, document_id)
-    entries = review_service.calibration_logs(db, document_id)
+    entries = review_service.calibration_logs(
+        db, document_id, filters=filters, page=page, response=response, log_id=log_id,
+    )
     service.readable_document(db, context, document_id)
     return entries

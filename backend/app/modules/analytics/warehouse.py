@@ -2,8 +2,6 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from hashlib import sha256
-from json import dumps
 
 from sqlalchemy.orm import Session
 from sqlglot import exp
@@ -15,6 +13,7 @@ from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
     identified_contracts,
+    settlement_key,
 )
 from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_models import MappingVersion
@@ -436,17 +435,8 @@ class AnalyticsWarehouse:
             for original, record_id in identities:
                 if (visible_row := items.get(original.key)) is not None:
                     values, witness = visible_row
-                    source_key = sha256(
-                        dumps(
-                            [
-                                original.table,
-                                original.batch,
-                                original.source_no,
-                                witness,
-                                key,
-                            ]
-                        ).encode()
-                    ).hexdigest()
+                    assert isinstance(witness, str)
+                    source_key = settlement_key(original.table, original.batch, original.source_no, witness, key)
                     result.append(
                         ContractRow(
                             record_id, source_key, values, key in unique and len(identities) == 1

@@ -7,11 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from minio.error import MinioException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import String, cast, literal, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from urllib3.exceptions import HTTPError
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     bearer,
@@ -171,12 +172,15 @@ def validate(
 
 
 @router.get("/versions", response_model=list[VersionSummary])
-def list_versions(db: Database, context: Read) -> Sequence[MappingVersion]:
-    return db.scalars(
-        select(MappingVersion)
-        .where(MappingVersion.workspace_id == context.selected_workspace())
-        .order_by(MappingVersion.id.desc())
-    ).all()
+def list_versions(
+    db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
+) -> Sequence[MappingVersion]:
+    query = filters.apply(
+        select(MappingVersion).where(MappingVersion.workspace_id == context.selected_workspace()),
+        at=MappingVersion.created_at, status=literal("published"), actor=MappingVersion.created_by,
+        text=(MappingVersion.yaml, cast(MappingVersion.id, String)),
+    )
+    return db.scalars(page.apply(db, query.order_by(MappingVersion.id.desc()), response)).all()
 
 
 @router.get("/versions/{version_id}", response_model=VersionView)

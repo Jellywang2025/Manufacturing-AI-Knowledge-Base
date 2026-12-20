@@ -7,13 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import StringConstraints
 from sqlalchemy import select
 
+from app.core.pagination import counted_page
 from app.core.policy import require_current_web_session
 from app.infra.db import Database
-from app.modules.ingestion.quality_values import date_value
 from app.modules.knowledge import service
+from app.modules.knowledge.contract_list_queries import contract_rows
 from app.modules.knowledge.contract_projection_service import (
     automatic,
-    contract_numbers,
+    contract_page_candidates,
+    contract_projections,
     contract_records,
     link_number,
     link_view,
@@ -34,6 +36,7 @@ from app.modules.knowledge.permissions import (
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.router import no_store
+from app.modules.ontology.mapping_schemas import Draft
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import User
@@ -155,6 +158,7 @@ def list_contracts(
     source_batch_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
     signed_from: date | None = None,
     signed_to: date | None = None,
+    q: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
 ) -> list[dict[str, object]]:
@@ -168,26 +172,38 @@ def list_contracts(
     if version is None or (contract_no is not None and not contract_no.strip()):
         return []
     with ruling_warehouse(request, db, workspace) as warehouse:
-        numbers = [contract_no.strip()] if contract_no is not None else contract_numbers(warehouse, version)
-        all_records = {number: contract_records(db, warehouse, version, number) for number in numbers}
-    customer = customer_name.strip().casefold() if customer_name is not None else None
-    filtered = []
-    for group in all_records.values():
-        for row in group:
-            if customer is not None and customer not in (row.customer_name or "").casefold():
-                continue
-            if source_batch_id is not None and row.source_batch_id != source_batch_id:
-                continue
-            signed = date_value(row.signed_date)
-            if signed_from is not None and (signed is None or signed < signed_from):
-                continue
-            if signed_to is not None and (signed is None or signed > signed_to):
-                continue
-            filtered.append(row)
+        draft = Draft.model_validate(version.public_draft)
+        projected = contract_rows(
+            warehouse, draft,
+            exact=contract_no.strip() if contract_no is not None else None,
+            number_search=q, batch_id=source_batch_id,
+            customer_name=customer_name.strip().casefold() if customer_name is not None else None,
+            signed_from=signed_from, signed_to=signed_to,
+        )
+        if projected is None:
+            return []
+        page, total = counted_page(
+            db, projected, (("number", False), ("binding", False), ("batch", False), ("position", False)),
+            limit=limit, offset=offset,
+        )
+        candidates = contract_page_candidates(
+            db, warehouse, version, draft, {row["number"] for row in page},
+        )
+        indexed = {
+            (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
+            for number, entries in candidates.items() for raw, record in entries
+        }
+        projections = contract_projections(draft)
+        records = [
+            indexed[(row["number"], row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
+            for row in page
+        ]
+        all_records = {
+            number: [record for _, record in entries] for number, entries in candidates.items()
+        }
     require_contract_access(db, context)
     verify_mapping(db, workspace, version.id)
-    response.headers["X-Total-Count"] = str(len(filtered))
-    records = filtered[offset:offset + limit]
+    response.headers["X-Total-Count"] = str(total)
     if not records:
         return []
     eligible = readable_documents(context).where(formal_document_condition()).subquery()

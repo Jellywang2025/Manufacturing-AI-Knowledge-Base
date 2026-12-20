@@ -5,12 +5,13 @@ from datetime import date
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import Field
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     get_permission_context,
@@ -153,8 +154,10 @@ async def run(
 
 
 @router.get("/reports")
-def reports(db: Database, context: ReportRead) -> list[ReportSummary]:
-    return report_service.list_reports(db, context)
+def reports(
+    db: Database, context: ReportRead, response: Response, filters: Filters, page: ListPage,
+) -> list[ReportSummary]:
+    return report_service.list_reports(db, context, filters, page, response)
 
 
 @router.post("/reports", status_code=201)

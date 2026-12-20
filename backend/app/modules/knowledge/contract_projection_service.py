@@ -2,7 +2,7 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -70,6 +70,10 @@ class ProjectedContract:
     customer_code: str
     signed_date: str | None
     amount: str | None
+
+
+def settlement_key(table: str, batch: int, source_no: str, witness: str, number: str) -> str:
+    return sha256(dumps([table, batch, source_no, witness, number]).encode()).hexdigest()
 
 
 def require_contract_access(
@@ -266,6 +270,21 @@ def historical_batches(
     }
 
 
+def contract_timeline(db: Session, version: MappingVersion) -> list[MappingVersion]:
+    timeline = list(
+        db.scalars(
+            select(MappingVersion)
+            .where(
+                MappingVersion.workspace_id == version.workspace_id,
+                MappingVersion.id < version.id,
+            )
+            .order_by(MappingVersion.id)
+        )
+    )
+    timeline.append(version)
+    return timeline
+
+
 def conflicting_digests(
     db: Session,
     warehouse: Warehouse,
@@ -273,21 +292,15 @@ def conflicting_digests(
     number: str,
     current: list[ProjectedContract],
     read_rows: ContractRowReader | None = None,
+    timeline: Sequence[MappingVersion] | None = None,
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, len(row.columns)) for row in current}
     batches = {row.batch for row in current}
-    timeline = list(
-        db.scalars(
-            select(MappingVersion)
-            .where(
-                MappingVersion.workspace_id == warehouse.workspace_id,
-                MappingVersion.id < version.id,
-            )
-            .order_by(MappingVersion.id)
-        )
-    )
-    timeline.append(version)
+    if timeline is None:
+        timeline = contract_timeline(db, version)
+    if len(timeline) < 2:
+        return set()
     audit_order = legacy_audit_order(
         db,
         warehouse.workspace_id,
@@ -352,15 +365,51 @@ def contract_records(
     ]
 
 
-def contract_numbers(warehouse: Warehouse, version: MappingVersion) -> list[str]:
-    draft = Draft.model_validate(version.public_draft)
-    numbers = set()
-    for binding, _ in contract_projections(draft):
-        column = binding.fields["contract_no"]
-        for (value,) in warehouse.rows(binding.source, (column,)):
-            if value is not None and (number := str(value).strip()) and len(number) <= 120:
-                numbers.add(number)
-    return sorted(numbers)
+def contract_page_candidates(
+    db: Session, warehouse: Warehouse, version: MappingVersion, draft: Draft, numbers: set[str],
+) -> dict[str, list[tuple[ProjectedContract, ContractRecord]]]:
+    if not numbers:
+        return {}
+    timeline = contract_timeline(db, version)
+    row_cache: dict[tuple[str, int | None, str | None, tuple[str, ...], str],
+                    dict[str, list[tuple[object, ...]]]] = {}
+
+    def rows(
+        binding: Binding, fields: tuple[str, ...], column: str, number: str,
+        visible_batches: set[int] | None,
+    ) -> Iterator[tuple[object, ...]]:
+        ref = binding.source
+        key = (ref.table_name, ref.batch_id, ref.sheet_name, fields, column)
+        if key not in row_cache:
+            projection: dict[str, list[tuple[object, ...]]] = defaultdict(list)
+            for values in warehouse.matching_rows(
+                ref, fields, column, sorted(numbers), include_row_witness=True,
+            ):
+                projection[text_value(values[3 + fields.index(column)])].append(values)
+            row_cache[key] = projection
+        return (
+            values for values in row_cache[key].get(number, ())
+            if visible_batches is None or values[0] in visible_batches
+        )
+
+    selected = {
+        number: identified_contracts(db, warehouse, version, draft, number, read_rows=rows, timeline=timeline)
+        for number in numbers
+    }
+    names = customers(warehouse, draft, {
+        row.customer_code for entries in selected.values() for row, _ in entries if row.customer_code
+    })
+    return {
+        number: [
+            (row, ContractRecord(
+                identifier, number, names.get(row.customer_code), row.batch, row.source_no,
+                row.signed_date if date_value(row.signed_date) is not None else None,
+                displayed_amount(row.amount),
+            ))
+            for row, identifier in entries
+        ]
+        for number, entries in selected.items()
+    }
 
 
 def identified_contracts(
@@ -371,11 +420,12 @@ def identified_contracts(
     number: str,
     *,
     read_rows: ContractRowReader | None = None,
+    timeline: Sequence[MappingVersion] | None = None,
 ) -> list[tuple[ProjectedContract, str]]:
     rows = projected_contracts(warehouse, draft, number, read_rows=read_rows)
     if not rows:
         return []
-    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows)
+    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows, timeline)
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     records = []
     for row in rows:

@@ -10,16 +10,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AwareDatetime, JsonValue
-from sqlalchemy import Select, select
+from sqlalchemy import Select, or_, select
 
 from app.core.audit_actions import AuditActionRegistry
 from app.core.crypto import CredentialCipher
+from app.core.pagination import count_rows
 from app.core.policy import (
     Context,
     PermissionContext,
     WebContext,
     active_user,
-    active_user_condition,
     bearer,
     descendants,
     get_permission_context,
@@ -34,6 +34,7 @@ from app.core.security import LoginGuard, SessionTokens, hash_password, verify_p
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, validate_visual_url
 from app.modules.system import service
+from app.modules.system.audit_history import AUDIT_ORDER, visible_audit
 from app.modules.system.models import (
     AuditLog,
     DataScope,
@@ -41,7 +42,6 @@ from app.modules.system.models import (
     McpToken,
     Permission,
     Role,
-    RolePermission,
     User,
     UserRole,
     Workspace,
@@ -715,44 +715,14 @@ def audit_query(
     action: Annotated[str, Query(min_length=1, max_length=80)] | None = None,
     category: Literal["enterprise_mcp_calls"] | None = None,
     scope: Literal["workspace", "platform"] = "workspace",
+    q: SearchTerm | None = None,
 ) -> Select[tuple[AuditLog]]:
     if start_at is not None and end_at is not None and start_at > end_at:
         raise HTTPException(422, "开始时间不得晚于结束时间")
-    if scope == "platform":
-        if not context.is_fde_admin:
-            raise HTTPException(403, "平台审计仅向 FDE 超管开放")
-        query = select(AuditLog).where(AuditLog.workspace_id.is_(None))
-    else:
-        query = select(AuditLog).where(AuditLog.workspace_id == context.selected_workspace())
-    current = select(User.id).where(
-        User.id == context.user_id,
-        User.auth_version == context.web_auth_version,
-        User.is_fde_admin.is_(context.is_fde_admin),
-        active_user_condition(),
-    )
+    query = visible_audit(context, scope)
     if category == "enterprise_mcp_calls":
         registry: AuditActionRegistry = request.app.state.audit_actions
         query = query.where(AuditLog.action.in_(registry.enterprise_mcp_calls))
-    if not context.is_fde_admin:
-        granted = (
-            select(UserRole.user_id)
-            .join(Role, Role.id == UserRole.role_id)
-            .join(RolePermission, RolePermission.role_id == Role.id)
-            .where(
-                UserRole.user_id == User.id,
-                Role.workspace_id == context.workspace_id,
-                Role.is_active,
-                Role.deleted_at.is_(None),
-                RolePermission.permission_code == "system:audit:read",
-            )
-            .exists()
-        )
-        current = current.where(User.workspace_id == context.workspace_id, granted)
-        query = query.where(
-            ~AuditLog.action.startswith("mcp.fde."),
-            ~AuditLog.action.startswith("fde."),
-            AuditLog.fde_mcp_token_id.is_(None),
-        )
     if start_at is not None:
         query = query.where(AuditLog.created_at >= as_utc(start_at))
     if end_at is not None:
@@ -761,12 +731,14 @@ def audit_query(
         query = query.where(AuditLog.user_id == user_id)
     if action is not None:
         query = query.where(AuditLog.action == action)
-    # 流开始读取数据时由数据库在同一快照验证权限，避免沿用入口取得的旧权限。
-    return query.where(current.exists())
+    if q is not None:
+        query = query.where(or_(
+            AuditLog.actor_name.icontains(q, autoescape=True), AuditLog.action.icontains(q, autoescape=True),
+        ))
+    return query
 
 
 AuditQuery = Annotated[Select[tuple[AuditLog]], Depends(audit_query)]
-AUDIT_ORDER = (AuditLog.created_at.desc(), AuditLog.id.desc())
 
 
 def audit_view(request: Request, row: AuditLog) -> AuditView:
@@ -792,9 +764,11 @@ def list_audit_logs(
     request: Request,
     db: Database,
     query: AuditQuery,
+    response: Response,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: PageOffset = 0,
 ) -> list[AuditView]:
+    response.headers["X-Total-Count"] = str(count_rows(db, query))
     return [
         audit_view(request, row)
         for row in db.scalars(query.order_by(*AUDIT_ORDER).offset(offset).limit(limit))

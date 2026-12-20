@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.infra.raw_warehouse import RawFilter
 from app.modules.analytics.models import OverviewPreference, OverviewSettings, SettlementRevision
 from app.modules.analytics.schemas import (
     AllocationView,
@@ -21,6 +22,7 @@ from app.modules.analytics.schemas import (
     Receivable,
     ReceivableStatus,
     ReferenceLetter,
+    RiskKpis,
     Shipment,
     SupplementSource,
     WorkOrder,
@@ -31,6 +33,7 @@ from app.modules.analytics.warehouse import (
     ContractRow,
     business_event_date,
 )
+from app.modules.ingestion.data_gap_service import RECEIPT, supplement_targets
 from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.ontology.mapping_allocations import classifications, quantity
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
@@ -197,7 +200,30 @@ def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter
     ]
 
 
-def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[Order]:
+def supplemental_receipt_dates(
+    db: Session, warehouse: AnalyticsWarehouse, shipment_numbers: set[str],
+) -> dict[str, date]:
+    raw = warehouse.warehouse.raw
+    if raw is None or not shipment_numbers:
+        return {}
+    sources: dict[str, list[int]] = defaultdict(list)
+    for batch, (kind, table) in supplement_targets(db, warehouse.context.selected_workspace()).items():
+        if kind == RECEIPT:
+            sources[table].append(batch)
+    choices: dict[str, set[date]] = defaultdict(set)
+    for table, batches in sources.items():
+        for number, value in raw.rows(
+            table, ("shipment_no", "signed_date"), batches,
+            relation=RawFilter("shipment_no", shipment_numbers),
+        ):
+            if (day := date_value(value)) is not None:
+                choices[text_value(number)].add(day)
+    return {number: next(iter(dates)) for number, dates in choices.items() if len(dates) == 1}
+
+
+def order_views(
+    warehouse: AnalyticsWarehouse, today: date, days: int, *, db: Session | None = None,
+) -> list[Order]:
     def current_activity(_number: str, value: object) -> bool:
         event_date = business_event_date(value)
         return event_date is None or event_date <= today
@@ -251,6 +277,13 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
         receipt_fields,
         activity=("customer_signed_at", current_receipt),
     )
+    corrections = supplemental_receipt_dates(db, warehouse, set(unique_dates)) if db else {}
+    for shipment in shipment_rows:
+        number = text_value(shipment["shipment_no"])
+        if not text_value(shipment["customer_signed_at"]) and (
+            signed_on := corrections.get(number)
+        ) is not None and signed_on <= today:
+            shipment["customer_signed_at"] = signed_on
     receipt_details = group_by(receipts, "shipment_no")
     related = group_by(shipment_rows, "sales_order_no")
     orders = []
@@ -663,6 +696,9 @@ def build_overview(
             )
             is not None
         ]
+        orders = order_views(warehouse, today, days, db=db)
+        work_orders = work_order_views(warehouse)
+        totals = receivable_totals(receivables)
         return Overview(
             priority=preference(db, context),
             warning_days=days,
@@ -675,8 +711,16 @@ def build_overview(
             ]
             if ruling
             else [],
-            orders=order_views(warehouse, today, days),
-            work_orders=work_order_views(warehouse),
+            orders=orders,
+            work_orders=work_orders,
+            kpis=RiskKpis(
+                confirmed_delayed_order_count=sum("已确认延期" in row.labels for row in orders),
+                confirmed_overdue_amount=totals["overdue_receivables"],
+                insufficient_evidence_amount=totals["insufficient_receivables"],
+                unallocated_production_quantity=sum(
+                    (row.unallocated_quantity for row in work_orders), ZERO
+                ),
+            ),
             receivables=[entry for entry in receivables if entry.status is not None],
             monitored_receivables=[entry for entry in receivables if entry.status is None],
         )

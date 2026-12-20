@@ -151,6 +151,9 @@ def workspace_target(request: Request) -> int | None:
         *request.headers.getlist("X-Workspace-Id"),
         *request.query_params.getlist("workspace_id"),
     ]
+    path_workspace = request.path_params.get("workspace_id")
+    if path_workspace is not None:
+        values.append(str(path_workspace))
     if not values:
         return None
     if any(not item.isascii() or not item.isdecimal() or len(item) > 10 for item in values):

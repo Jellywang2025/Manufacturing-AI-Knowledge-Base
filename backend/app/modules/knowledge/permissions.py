@@ -13,6 +13,7 @@ from sqlalchemy import (
     select,
     true,
 )
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import BindParameter, ColumnElement, SQLCoreOperations
 
 from app.core.policy import PermissionContext, active_user_condition
@@ -246,12 +247,14 @@ def readable_documents(context: PermissionContext) -> Select[tuple[Document]]:
     )
 
 
-def readable_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
+def readable_document_ids(context: PermissionContext, space_id: int | InstrumentedAttribute[int],
+) -> Select[tuple[int]]:
     """按当前身份返回可读资料 ID 查询，供检索在相关性计算和分页之前组合。"""
     return readable_documents(context).with_only_columns(Document.id).where(Space.id == space_id)
 
 
-def readable_history_document_ids(context: PermissionContext, space_id: int) -> Select[tuple[int]]:
+def readable_history_document_ids(context: PermissionContext, space_id: int | InstrumentedAttribute[int],
+) -> Select[tuple[int]]:
     """按当前授权回读正式历史，并保留从生效状态换出的旧原件。"""
     return readable_document_ids(context, space_id).where(
         Document.version.is_not(None),

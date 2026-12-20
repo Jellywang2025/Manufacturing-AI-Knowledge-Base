@@ -165,6 +165,13 @@ class MetricDefinition(BaseModel):
     ruling_version_id: int
 
 
+class RiskKpis(BaseModel):
+    confirmed_delayed_order_count: int = 0
+    confirmed_overdue_amount: Decimal | None = Decimal(0)
+    insufficient_evidence_amount: Decimal | None = Decimal(0)
+    unallocated_production_quantity: Decimal = Decimal(0)
+
+
 class Overview(BaseModel):
     priority: Priority
     warning_days: int
@@ -176,3 +183,4 @@ class Overview(BaseModel):
     work_orders: list[WorkOrder] = Field(default_factory=list)
     receivables: list[Receivable] = Field(default_factory=list)
     monitored_receivables: list[Receivable] = Field(default_factory=list)
+    kpis: RiskKpis = Field(default_factory=RiskKpis)

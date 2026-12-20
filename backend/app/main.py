@@ -26,6 +26,7 @@ from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
+from app.modules.history.router import router as history_router
 from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
 from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
@@ -53,6 +54,7 @@ from app.modules.ontology.mapping_service import PERMISSIONS as MAPPING_PERMISSI
 from app.modules.ontology.router_mapping import router as mapping_router
 from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.ontology.ruling_service import PERMISSIONS as RULING_PERMISSIONS
+from app.modules.sandbox.router import router as sandbox_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -198,6 +200,8 @@ def create_app(
         return {"status": "ok"}
 
     app.include_router(system_router, prefix="/api/v1")
+    app.include_router(history_router, prefix="/api/v1")
+    app.include_router(sandbox_router, prefix="/api/v1")
     app.include_router(checklist_router, prefix="/api/v1")
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")

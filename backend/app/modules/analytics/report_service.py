@@ -1,10 +1,11 @@
 from datetime import datetime
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.pagination import HistoryFilters, Page
 from app.core.policy import PermissionContext, active_department_condition, active_user_condition
 from app.modules.analytics.playbook_access import ScopeEnvelope, verify_scope
 from app.modules.analytics.playbook_evidence import (
@@ -133,12 +134,18 @@ def summary(
     )
 
 
-def list_reports(db: Session, context: PermissionContext) -> list[ReportSummary]:
+def list_reports(
+    db: Session, context: PermissionContext, filters: HistoryFilters, page: Page, response: Response,
+) -> list[ReportSummary]:
     verify_scope(db, context)
-    query = visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at)
+    query = filters.apply(
+        visible_reports(context).add_columns(AnalysisRun.scene, AnalysisRun.generated_at),
+        at=AnalysisReport.saved_at, status=AnalysisRun.scene, actor=AnalysisReport.user_id,
+        text=(AnalysisReport.title,),
+    ).order_by(AnalysisReport.id.desc())
     return [
         summary(report, scene, generated_at, context)
-        for report, scene, generated_at in db.execute(query.order_by(AnalysisReport.id.desc()))
+        for report, scene, generated_at in db.execute(page.apply(db, query, response))
     ]
 
 
