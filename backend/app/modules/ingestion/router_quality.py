@@ -1,7 +1,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import Response
@@ -9,15 +9,18 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
     bearer,
     get_permission_context,
+    get_web_context,
     require_current_web_session,
     require_web_permission,
 )
-from app.infra.db import Database
+from app.infra.db import Database, db_session
+from app.infra.document_export import MEDIA_TYPES, PdfUnavailable, render
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import data_gap_service as gaps
 from app.modules.ingestion import quality_engine as engine
@@ -39,8 +42,14 @@ from app.modules.ingestion.quality_schemas import (
     QualityView,
     ReconciliationView,
 )
+from app.modules.ingestion.remediation import (
+    RemediationOrderPayload,
+    build_remediation_order_payload,
+)
+from app.modules.ingestion.remediation_export import remediation_document
 from app.modules.system.models import User
 from app.modules.system.service import audit
+from app.web_authority import current_web_authority
 
 PERMISSIONS = {
     "ingestion:quality:read": "查看数据质量与白话核对单",
@@ -224,6 +233,84 @@ def latest_check(db: Database, context: QualityRead) -> QualityView | None:
         .order_by(QualityIssue.id)
     )
     return quality_view(run, list(issues))
+
+
+def _remediation_authority(
+    request: Request,
+    db: Session,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> PermissionContext:
+    latest = current_web_authority(request, db, context, credentials)
+    for permission in ("ingestion:quality:read", "ingestion:gap:read", "ingestion:quality:export"):
+        require_web_permission(permission)(latest)
+    return latest
+
+
+@router.get("/quality/remediation")
+def preview_remediation(
+    request: Request,
+    response: Response,
+    db: Database,
+    context: ReconciliationExport,
+    credentials: Bearer,
+    check_id: RunFilter = None,
+) -> RemediationOrderPayload:
+    current = _remediation_authority(request, db, context, credentials)
+    response.headers["Cache-Control"] = "no-store"
+    return build_remediation_order_payload(db, current.selected_workspace(), check_id)
+
+
+async def remediation_export_context(request: Request, credentials: Bearer) -> PermissionContext:
+    async with db_session(request) as db:
+        context = await run_in_threadpool(get_permission_context, request, db, credentials)
+        return require_web_permission("ingestion:quality:export")(get_web_context(context))
+
+
+RemediationExport = Annotated[PermissionContext, Depends(remediation_export_context)]
+
+
+@router.get("/quality/remediation/export", response_class=Response)
+async def export_remediation(
+    request: Request,
+    context: RemediationExport,
+    credentials: Bearer,
+    format: Literal["pdf", "docx"] = "pdf",
+    check_id: RunFilter = None,
+) -> Response:
+    def snapshot(db: Session) -> RemediationOrderPayload:
+        current = _remediation_authority(request, db, context, credentials)
+        return build_remediation_order_payload(db, current.selected_workspace(), check_id)
+
+    async with db_session(request) as db:
+        payload = await run_in_threadpool(snapshot, db)
+    try:
+        content = await run_in_threadpool(lambda: render(remediation_document(payload), format))
+    except PdfUnavailable as error:
+        raise HTTPException(503, str(error)) from None
+
+    def record_export(db: Session) -> None:
+        current = _remediation_authority(request, db, context, credentials)
+        audit(
+            db,
+            current.user_id,
+            current.selected_workspace(),
+            "ingestion.quality.remediation_export",
+            payload.check_id,
+        )
+        db.commit()
+
+    async with db_session(request) as db:
+        await run_in_threadpool(record_export, db)
+    return Response(
+        content,
+        media_type=MEDIA_TYPES[format],
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="remediation-{payload.check_id}.{format}"',
+        },
+    )
 
 
 @router.get("/quality/reconciliation")

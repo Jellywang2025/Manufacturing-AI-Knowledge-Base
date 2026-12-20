@@ -2,7 +2,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 from pydantic import BaseModel
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, insert, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, active_department_condition, active_user_condition
@@ -19,13 +19,30 @@ from app.modules.analytics.playbook_service import (
     RESTRICTED_NOTICE,
     AnalysisResult,
 )
-from app.modules.analytics.report_models import AnalysisReport, AnalysisRun, ReportGrant
+from app.modules.analytics.report_models import (
+    AnalysisReport,
+    AnalysisRun,
+    ReportGrant,
+    RevokedReportRecipient,
+)
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.system.models import Department, Role, RolePermission, User, UserRole, as_utc
+from app.modules.system.models import (
+    AuditLog,
+    Department,
+    Role,
+    RolePermission,
+    User,
+    UserRole,
+    as_utc,
+    utc_now,
+)
 from app.modules.system.service import audit, lock_organization
 
 REPORT_READ = "analytics:report:read"
 SHARE_ACTION = "analytics.report.share"
+REVOKE_ACTION = "analytics.report.revoke"
+DELETE_ACTION = "analytics.report.delete"
+REPORT_UNAVAILABLE = "当前可查范围没有此报告"
 DATA_SCOPE_NOTICE = "报告包含超出当前可查范围的经营数据，本次仅显示报告信息。"
 SHARE_RISK = "报告引用了受限合同条款。请核对分享对象并确认风险。报告分享不授予合同原件查阅权限。"
 
@@ -80,27 +97,25 @@ def eligible_scene(context: PermissionContext):
     )
 
 
-def visible_reports(context: PermissionContext):
+def recipient_grant(context: PermissionContext):
     workspace_id, user_id = context.selected_workspace(), actor(context)
     current_department = (
         select(User.dept_id)
         .where(User.id == user_id, User.workspace_id == workspace_id, ~User.must_change_password)
         .scalar_subquery()
     )
-    shared = (
-        select(ReportGrant.report_id)
-        .where(
-            ReportGrant.report_id == AnalysisReport.id,
-            or_(
-                and_(ReportGrant.target_type == "user", ReportGrant.target_id == user_id),
-                and_(
-                    ReportGrant.target_type == "department",
-                    ReportGrant.target_id == current_department,
-                ),
+    return select(ReportGrant.report_id).where(
+        ReportGrant.report_id == AnalysisReport.id,
+        or_(
+            and_(ReportGrant.target_type == "user", ReportGrant.target_id == user_id),
+            and_(
+                ReportGrant.target_type == "department", ReportGrant.target_id == current_department
             ),
-        )
-        .exists()
+        ),
     )
+
+
+def scoped_reports(context: PermissionContext):
     return (
         select(AnalysisReport)
         .join(
@@ -112,11 +127,18 @@ def visible_reports(context: PermissionContext):
             ),
         )
         .where(
-            AnalysisReport.workspace_id == workspace_id,
-            or_(AnalysisReport.user_id == user_id, shared),
+            AnalysisReport.workspace_id == context.selected_workspace(),
             current_operation_condition(context, REPORT_READ),
             eligible_scene(context),
         )
+    )
+
+
+def visible_reports(context: PermissionContext):
+    shared = recipient_grant(context).where(ReportGrant.revoked_at.is_(None)).exists()
+    return scoped_reports(context).where(
+        AnalysisReport.deleted_at.is_(None),
+        or_(AnalysisReport.user_id == actor(context), shared),
     )
 
 
@@ -172,28 +194,38 @@ def require_report(
     *,
     owner: bool = False,
     lock: bool = False,
+    for_read: bool = False,
 ) -> tuple[AnalysisReport, AnalysisRun]:
     query = visible_reports(context).where(AnalysisReport.id == report_id)
     if owner:
         query = query.where(AnalysisReport.user_id == actor(context))
-    if lock:
-        query = query.with_for_update(of=AnalysisReport)
+    if lock or for_read:
+        query = query.with_for_update(of=AnalysisReport, read=for_read)
     row = db.execute(query.add_columns(AnalysisRun)).one_or_none()
     if row is None:
-        raise HTTPException(404, "当前可查范围没有此报告")
+        if not owner and db.scalar(
+            scoped_reports(context).join(RevokedReportRecipient).with_only_columns(AnalysisReport.id)
+            .where(AnalysisReport.id == report_id, RevokedReportRecipient.user_id == actor(context))
+        ) is not None:
+            raise HTTPException(403, REPORT_UNAVAILABLE)
+        raise HTTPException(404, REPORT_UNAVAILABLE)
     return row[0], row[1]
 
 
 def read_report(db: Session, context: PermissionContext, report_id: int) -> ReportDetail:
+    report, run = require_report(db, context, report_id, for_read=True)
+    # 行锁等待之后，重新读取独立授权行及当前岗位条件。
     report, run = require_report(db, context, report_id)
     metadata = summary(report, run.scene, run.generated_at, context).model_dump()
     if not can_read_snapshot(context, run):
         verify_scope(db, context)
+        require_report(db, context, report_id)
         return ReportDetail(**metadata, snapshot=None, data_notice=DATA_SCOPE_NOTICE)
     result = AnalysisResult.model_validate(run.snapshot)
     ids = {row.document_id for row in result.evidence if isinstance(row, DocumentEvidence)}
     lock_documents(db, context.selected_workspace(), ids)
     verify_scope(db, context)
+    require_report(db, context, report_id)
     allowed = current_document_ids(db, context, ids)
     if ids - allowed:
         retained = [
@@ -222,9 +254,8 @@ def require_snapshot_scope(context: PermissionContext, run: AnalysisRun) -> None
         raise HTTPException(403, "当前经营数据范围无法覆盖该分析")
 
 
-def report_recipient_condition(workspace_id: int):
-    return and_(
-        active_user_condition(),
+def recipient_permission(workspace_id: int, permission: str):
+    return (
         select(UserRole.user_id)
         .join(Role, Role.id == UserRole.role_id)
         .join(RolePermission, RolePermission.role_id == Role.id)
@@ -233,10 +264,14 @@ def report_recipient_condition(workspace_id: int):
             Role.workspace_id == workspace_id,
             Role.is_active,
             Role.deleted_at.is_(None),
-            RolePermission.permission_code == REPORT_READ,
+            RolePermission.permission_code == permission,
         )
-        .exists(),
+        .exists()
     )
+
+
+def report_recipient_condition(workspace_id: int):
+    return and_(active_user_condition(), recipient_permission(workspace_id, REPORT_READ))
 
 
 def share_options(db: Session, context: PermissionContext, report_id: int) -> ShareOptions:
@@ -320,38 +355,124 @@ def share(
     )
     if restricted and not acknowledged:
         raise HTTPException(409, SHARE_RISK)
-    existing = set(
-        db.execute(
-            select(ReportGrant.target_type, ReportGrant.target_id).where(
-                ReportGrant.report_id == report.id,
-            )
-        ).tuples()
-    )
+    grants = {(row.target_type, row.target_id): row for row in report_grants(db, report.id)}
+    existing = {key for key, row in grants.items() if row.revoked_at is None}
     selected = {("user", key) for key in users} | {("department", key) for key in departments}
     new = selected - existing
     for target_type, target_id in sorted(new):
-        db.add(
-            ReportGrant(
-                report_id=report.id,
-                target_type=target_type,
-                target_id=target_id,
-                acknowledged=acknowledged,
+        row = grants.get((target_type, target_id))
+        if row is None:
+            db.add(
+                ReportGrant(
+                    report_id=report.id,
+                    target_type=target_type,
+                    target_id=target_id,
+                    acknowledged=acknowledged,
+                )
             )
-        )
+        else:
+            row.revoked_at = None
+            row.granted_at = utc_now()
+            row.acknowledged = acknowledged
     if new:
-        combined = existing | new
         audit(
             db,
             context.user_id,
             workspace_id,
             SHARE_ACTION,
             report.id,
-            before={
-                "user_ids": [key for kind, key in sorted(existing) if kind == "user"],
-                "department_ids": [key for kind, key in sorted(existing) if kind == "department"],
-            },
-            after={
-                "user_ids": [key for kind, key in sorted(combined) if kind == "user"],
-                "department_ids": [key for kind, key in sorted(combined) if kind == "department"],
+            before={key: list(ids) for key, ids in grant_ids(existing).items()},
+            after={key: list(ids) for key, ids in grant_ids(existing | new).items()},
+        )
+
+
+def report_grants(db: Session, report_id: int, *, active: bool = False) -> list[ReportGrant]:
+    query = select(ReportGrant).where(ReportGrant.report_id == report_id)
+    if active:
+        query = query.where(ReportGrant.revoked_at.is_(None))
+    return list(db.scalars(query))
+
+
+def grant_ids(grants: set[tuple[str, int]]) -> dict[str, list[int]]:
+    return {
+        "user_ids": sorted(key for kind, key in grants if kind == "user"),
+        "department_ids": sorted(key for kind, key in grants if kind == "department"),
+    }
+
+
+def shared_with(db: Session, context: PermissionContext, report_id: int) -> ShareOptions:
+    report, _ = require_report(db, context, report_id, owner=True, for_read=True)
+    context = verify_scope(db, context)
+    require_report(db, context, report_id, owner=True)
+    ids = grant_ids(
+        {(row.target_type, row.target_id) for row in report_grants(db, report.id, active=True)}
+    )
+    workspace = context.selected_workspace()
+    # 列出仍登记的授权对象，包括转岗或停用但尚未被撤回的对象。
+    users = db.execute(
+        select(User.id, User.username)
+        .where(User.workspace_id == workspace, User.id.in_(ids["user_ids"]))
+        .order_by(User.username, User.id)
+    )
+    departments = db.execute(
+        select(Department.id, Department.name)
+        .where(Department.workspace_id == workspace, Department.id.in_(ids["department_ids"]))
+        .order_by(Department.name, Department.id)
+    )
+    return ShareOptions(
+        users=[ShareOption(id=key, name=name) for key, name in users],
+        departments=[ShareOption(id=key, name=name) for key, name in departments],
+    )
+
+
+def record_revoked_recipients(
+    db: Session, report: AnalysisReport, scene: str, ids: dict[str, list[int]],
+) -> None:
+    # 撤回后只对当时确实可见的个人保留中性拒绝，部门后来加入的人不应看到差异。
+    recorded = select(RevokedReportRecipient.user_id).where(
+        RevokedReportRecipient.report_id == report.id,
+        RevokedReportRecipient.user_id == User.id,
+    ).exists()
+    recipients = select(literal(report.id), User.id).where(
+        User.workspace_id == report.workspace_id,
+        User.id != report.user_id,
+        or_(User.id.in_(ids["user_ids"]), User.dept_id.in_(ids["department_ids"])),
+        report_recipient_condition(report.workspace_id),
+        ~recorded,
+    )
+    if scene == "receivables":
+        recipients = recipients.where(recipient_permission(report.workspace_id, RECEIVABLES_DOMAIN))
+    db.execute(insert(RevokedReportRecipient).from_select(["report_id", "user_id"], recipients))
+
+
+def change_report_access(
+    db: Session, context: PermissionContext, report_id: int, *, delete: bool
+) -> None:
+    require_report(db, context, report_id, owner=True, lock=True)
+    lock_organization(db, context.selected_workspace())
+    context = verify_scope(db, context)
+    report, run = require_report(db, context, report_id, owner=True)
+    active = report_grants(db, report.id, active=True)
+    if not (active or delete):
+        return
+    before = grant_ids({(row.target_type, row.target_id) for row in active})
+    if active:
+        record_revoked_recipients(db, report, run.scene, before)
+    now = utc_now()
+    for grant in active:
+        grant.revoked_at = now
+    if delete:
+        report.deleted_at = now
+    # 这两类审计只记录授权目标编号，保留清单供全局历史按事件读取。
+    db.add(
+        AuditLog(
+            user_id=context.user_id,
+            workspace_id=context.selected_workspace(),
+            action=DELETE_ACTION if delete else REVOKE_ACTION,
+            resource_id=report.id,
+            diff={
+                "before": before,
+                "after": grant_ids(set()),
             },
         )
+    )

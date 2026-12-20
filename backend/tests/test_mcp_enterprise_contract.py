@@ -502,14 +502,19 @@ def gap_publisher(case: Case, *, can_read_gap: bool) -> Account:
 
 
 @contextmanager
-def serve_http() -> Iterator[str]:
-    # 先走完上传和识别，再开真实回环 TCP，避免两个识别队列竞争夹具的 SQLite 写入。
+def serve_http(*, sqlite_inline_worker: bool | None = None) -> Iterator[str]:
+    # 用例已经在主测试应用里完成数据准备，可避免在同一 SQLite 上再启动一个消费者。
+    from app.core.config import Settings
     from app.main import create_app
+
+    settings = Settings()  # pyright: ignore[reportCallIssue]
+    if sqlite_inline_worker is not None:
+        settings = settings.model_copy(update={"sqlite_inline_worker": sqlite_inline_worker})
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="warning", access_log=False))
+        server = uvicorn.Server(uvicorn.Config(create_app(settings), log_level="warning", access_log=False))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:
@@ -551,6 +556,11 @@ async def mcp_session(transport: str, origin: str, token: str) -> AsyncIterator[
                     "DEFAULT_LLM_MODEL",
                     "BOOTSTRAP_FDE_ADMIN_USERNAME",
                     "BOOTSTRAP_FDE_ADMIN_PASSWORD",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "PYTHONPYCACHEPREFIX",
+                    "PYTHONDONTWRITEBYTECODE",
                 }
             }
             environment[STDIO_TOKEN_VARIABLE] = token

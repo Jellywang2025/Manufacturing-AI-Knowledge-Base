@@ -233,6 +233,15 @@ def require_current_admin(db: Session, context: PermissionContext) -> User:
     return user
 
 
+def require_draft_authority(
+    request: Request, db: Session, context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> User:
+    user = require_current_admin(db, context)
+    require_fde_admin(current_web_authority(request, db, context, credentials))
+    return user
+
+
 def decide(
     request: Request,
     db: Session,
@@ -242,15 +251,17 @@ def decide(
     credentials: HTTPAuthorizationCredentials | None,
     warning_revision: str | None = None,
 ) -> DraftDetail:
+    require_fde_admin(current_web_authority(request, db, context, credentials))
     workspace = context.selected_workspace()
     target_status = "CONFIRMED" if decision == "confirm" else "REJECTED"
     draft = find_draft(db, workspace, draft_id)
     if draft.status == target_status:
+        require_draft_authority(request, db, context, credentials)
         return detail(db, draft)
     form = DRAFT_SCHEMA[draft.kind].model_validate(draft.arguments)
 
     def pending_decision() -> tuple[User, GovernanceDraft]:
-        user = require_current_admin(db, context)
+        user = require_draft_authority(request, db, context, credentials)
         current = find_draft(db, workspace, draft_id, lock=True)
         if current.status != "PENDING":
             raise HTTPException(409, "该草案已经处理")
