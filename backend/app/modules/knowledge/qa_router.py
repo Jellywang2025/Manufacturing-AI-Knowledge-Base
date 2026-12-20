@@ -355,10 +355,13 @@ def _local_requested_fields(
 def _local_declared_type(tail: str) -> str:
     definition = re.match(r"^(?:是|为|作为)\s*", tail)
     if definition:
-        return tail[definition.end():].strip()
-    closing = _LOCAL_CLOSING_BRACKET.get(tail[:1])
-    if closing and tail.endswith(closing):
-        return tail[1:-1].strip()
+        return _LOCAL_VALUE_PART.split(tail[definition.end():], maxsplit=1)[0].strip()
+    opening = tail[:1]
+    closing = _LOCAL_CLOSING_BRACKET.get(opening)
+    if closing:
+        description, end, _ = tail[1:].partition(closing)
+        if end and opening not in description:
+            return description.strip()
     return ""
 
 

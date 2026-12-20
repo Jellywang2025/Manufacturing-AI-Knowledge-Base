@@ -330,3 +330,39 @@ def test_demo_distinguishes_labeled_subject_from_reference_and_field_values(offl
         assert refusal["citations"] == []
         answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{verified} 的复检间隔是多少？")
         assert documents(answer) == {record} and value in answer["answer"]
+
+    next_with_note = upload(
+        users, "复核工单与补充说明.md",
+        "工单 KR-623。工单 KR-624 为验收工单，需确认包装箱型号。本工单复检间隔：21 天。",
+    )
+    value_with_note = upload(
+        users, "型号与补充说明.md",
+        "工单 CP-351。CP-354 是包装箱型号，采用图册维护。本工单复检间隔：27 天。",
+    )
+    for absent, verified, record, value in (
+        ("KR-623", "KR-624", next_with_note, "21 天"),
+        ("CP-354", "CP-351", value_with_note, "27 天"),
+    ):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, f"{absent} 的复检间隔是多少？")
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{verified} 的复检间隔是多少？")
+        assert documents(answer) == {record} and value in answer["answer"]
+
+    model_for_order = upload(
+        users, "限本工单的备件型号.md",
+        "工单 DW-840。DW-841 为包装箱型号，仅用于本工单。本工单复检间隔：31 天。",
+    )
+    model_with_status = upload(
+        users, "已登记的备件型号.md",
+        "工单 HB-252。HB-254（包装箱型号）已登记。本工单复检间隔：36 天。",
+    )
+    for absent, verified, record, value in (
+        ("DW-841", "DW-840", model_for_order, "31 天"),
+        ("HB-254", "HB-252", model_with_status, "36 天"),
+    ):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, f"{absent} 的复检间隔是多少？")
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{verified} 的复检间隔是多少？")
+        assert documents(answer) == {record} and value in answer["answer"]
