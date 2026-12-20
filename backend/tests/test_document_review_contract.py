@@ -18,7 +18,6 @@ import test_knowledge_library_contract as knowledge_library
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import select
 from test_knowledge_library_contract import (
     SPACES,
     Member,
@@ -42,7 +41,6 @@ from test_system_contract import (
     serialized,
 )
 
-from app.infra.worker_queue import Task
 from app.modules.knowledge.preview import PDF_LOCK
 from tests.sqlite_case_template import (
     SQLITE_MEMORY_URL,
@@ -50,6 +48,7 @@ from tests.sqlite_case_template import (
     SqliteCaseTemplates,
     prepared_sqlite_case,
     standard_memory_environment,
+    wait_for_template_indexes,
 )
 
 PDF = Path(__file__).with_name("fixtures") / "document_review" / "mixed-delivery.pdf"
@@ -257,22 +256,7 @@ def review_case(
     def provision_recognized(client: TestClient) -> ReviewCase:
         prepared = upload_review_input(provision(client), monkeypatch)
         recognize(prepared)
-        # READY 只表示识别完成。模板须等本次上传的异步索引提交后才能复制。
-        app = client.app
-        assert isinstance(app, FastAPI)
-        deadline = monotonic() + 10
-        query = select(Task.state).where(
-            Task.kind == "index_recognition",
-            Task.payload["document_id"].as_integer() == int(prepared.document_id),
-        )
-        while True:
-            with app.state.session_factory() as db:
-                states = set(db.scalars(query))
-            if not states.intersection({"QUEUED", "RUNNING"}):
-                assert states == {"SUCCEEDED"}, states
-                break
-            assert monotonic() < deadline, "模板中的资料索引未在 10 秒内完成"
-            sleep(0.05)
+        wait_for_template_indexes(client, {int(prepared.document_id)})
         return prepared
 
     with knowledge_library.library_database(monkeypatch):

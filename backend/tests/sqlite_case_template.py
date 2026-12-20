@@ -4,16 +4,40 @@ from dataclasses import dataclass
 from os import environ
 from pathlib import Path
 from sqlite3 import Connection, connect
+from time import monotonic, sleep
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.engine import Engine, make_url
 
 from app.core.config import Settings
+from app.infra.worker_queue import Task
 
 SQLITE_MEMORY_URL = "sqlite+pysqlite:///:memory:"
+
+
+def wait_for_template_indexes(client: TestClient, document_ids: set[int]) -> None:
+    """识别 READY 后，等本模板的每份资料完成异步索引再复制。"""
+    app = client.app
+    assert isinstance(app, FastAPI)
+    document_id = Task.payload["document_id"].as_integer()
+    query = select(document_id, Task.state).where(
+        Task.kind == "index_recognition", document_id.in_(document_ids),
+    )
+    deadline = monotonic() + 10
+    while True:
+        with app.state.session_factory() as db:
+            rows = db.execute(query).all()
+        if not any(state in {"QUEUED", "RUNNING"} for _, state in rows):
+            assert {(doc, state) for doc, state in rows} == {
+                (doc, "SUCCEEDED") for doc in document_ids
+            }, rows
+            return
+        assert monotonic() < deadline, f"模板中的资料索引未在 10 秒内完成，任务状态为 {rows}"
+        sleep(0.05)
 
 
 @dataclass(frozen=True)
