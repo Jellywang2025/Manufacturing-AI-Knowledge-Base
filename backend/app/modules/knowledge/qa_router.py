@@ -1,12 +1,13 @@
 import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from json import dumps
 from logging import getLogger
 from time import perf_counter, sleep
 from typing import Annotated, Any
+from unicodedata import category, normalize
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -214,6 +215,773 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
         return True
     terms = qa_index.search_terms(FOLLOWUP_SUFFIX.sub("", field))
     return bool(qa_index.lexical_weight(terms, " ".join(qa_index.search_terms(text))))
+
+
+_LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
+_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
+_LOCAL_EVIDENCE_CANDIDATE = re.compile(rf"(?:{_LOCAL_EVIDENCE_BREAK.pattern})|\.")
+_LOCAL_CAPTION_QUALIFIERS = (
+    (("进料", "来料", "入库", "入场"), {"incoming", "inbound", "receiving"}),
+    (("出货", "出库", "发货", "出场"), {"outgoing", "outbound", "shipping", "shipment"}),
+)
+_LOCAL_CAPTION_GENERIC = re.compile(r"^(?:设备|资料|文件|文档|记录|登记|清单|表|单)*$")
+_LOCAL_QUESTION_PREFIX = re.compile(r"^(?:请(?:问|核对|查找|查询|查看|确认|说明|列出)|请|想知道)\s*")
+_LOCAL_QUESTION_END = re.compile(
+    r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
+    r"(?:核对|确认)?(?:是|有)?(?:多少|几)[\u3400-\u9fff]{0,3})$"
+)
+_LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
+_LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
+_LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
+_LOCAL_CURRENT_OBJECT = re.compile(r"^本" + _LOCAL_OBJECT_ROLES)
+_LOCAL_IDENTITY_REFERENCE = re.compile(r"(?:本|此|该)(?:" + _LOCAL_OBJECT_ROLES + r"|件)")
+_LOCAL_UNBOUND_REFERENCE = re.compile(r"^(?:其|该(?:" + _LOCAL_OBJECT_ROLES + r"|件))")
+_LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
+_LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
+_LOCAL_ADJACENT_FIELD = re.compile(r"[^\W\d]\w*\s*[:=]")
+_LOCAL_LIMIT_LABEL = re.compile(
+    r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
+    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
+)
+_LOCAL_CAPTION_TYPES = (
+    (("交接", "移交"), {"handover", "handoff", "transfer"}),
+    (("检验", "验收", "检测"), {"inspection", "acceptance"}),
+    (("校验", "校准"), {"calibration", "verification"}),
+    (("合同", "协议"), {"contract", "agreement"}),
+    (("发票",), {"invoice"}),
+    (("工单", "订单"), {"order", "ticket"}),
+    (("报告",), {"report"}),
+)
+_LOCAL_ID_LABEL = re.compile(r"(?:编号|单号|号码|代号|\b(?:id|code)\b)\s*[:=]?\s*$")
+_LOCAL_REFERENCE_LABEL = re.compile(
+    r"适用|标准|规范|依据|引用|参考|关联|参照|上游|下游|前序|后序|"
+    r"\b(?:applicable|standard|reference|related|upstream|downstream|linked)\b"
+)
+
+
+_LOCAL_SCOPE_REFERENCE = re.compile(
+    r"^(?:引用|参考|关联|参照|上游|下游|前序|后序|\b(?:reference|related|upstream|downstream|linked)\b)"
+    r"|^(?:标准|规范)(?:(?:为|是|作为).*?(?:依据|参考)"
+    r"|\s*[:=]\s*[^的以为:=]+的[^以为:=]*(?:依据|参考)$)"
+)
+_LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
+_LOCAL_DECLARATION_BREAK = re.compile(f"(?:{_LOCAL_EVIDENCE_BREAK.pattern})|(?:{_LOCAL_VALUE_PART.pattern})")
+_LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
+_LOCAL_PAIRED_MARKS = {
+    **_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’", '"': '"', "'": "'",
+}
+_LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
+_LOCAL_IDENTITY_DENIAL = re.compile(
+    r"^(?:并|也)?(?:非|不是|不属于|不对应|(?:不能|无法|尚未)(?:确认|确定)(?:是否)?)\s*"
+)
+_LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
+_LOCAL_NON_IDENTIFIER_LABEL = re.compile(
+    r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
+    r"\b(?:model|version|specification|operator|reviewer|reviewed|author|employee|by)\b"
+)
+_LOCAL_PLACEHOLDER = re.compile(r"^(?:(?:由|须经|需经|待).*(?:确认|批准|核实|确定|填写)|[-—–/]+)$")
+_LOCAL_UNAVAILABLE = re.compile(
+    r"未(?:记载|记录|注明|填写|提供|核实|确认|公布)|(?:暂|尚)无|"
+    r"未知|待(?:填写|核实|确认|补充)|另行(?:确定|提供|约定)|"
+    r"\b(?:unknown|not (?:available|recorded|provided))\b"
+)
+
+
+_LOCAL_QUANTITY_QUESTION = re.compile(r"(?:多少|几)[\u3400-\u9fff]{0,3}[吗]?$")
+_LOCAL_NUMBER_VALUE = re.compile(r"(?<![a-z0-9./-])[-+]?\d|[零〇一二三四五六七八九十百千万亿两]{2,}|^[零〇一二三四五六七八九十两]")
+_LOCAL_PROCESS = re.compile(
+    r"^(?:的)?(?:(?:核对|核验|审核|检查|登记|记录|确认|计算|校验))?(?:流程|方法|要求|步骤|规则|标准|说明)"
+)
+_LOCAL_GENERIC_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号", "id", "code"})
+
+
+def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
+    for token in qa_index.WORD.finditer(text):
+        word = token[0]
+        if (
+            word.isascii() and any(char.isalpha() for char in word)
+            and any(char.isdigit() for char in word)
+        ):
+            yield token
+
+
+def _local_codes(text: str) -> set[str]:
+    return {token[0] for token in _local_code_tokens(normalize("NFKC", text).casefold())}
+
+
+def _local_compact(text: str) -> str:
+    return "".join(normalize("NFKC", text).casefold().split()).replace("的", "")
+
+
+def _local_fields(question: str) -> list[tuple[str, set[str], bool]]:
+    fields = []
+    scope: set[str] = set()
+    for clause in _LOCAL_QUESTION_BREAK.split(question):
+        normalized = normalize("NFKC", clause).casefold()
+        identifiers = list(_local_code_tokens(normalized))
+        if identifiers:
+            scope = {code[0] for code in identifiers}
+        for code in reversed(identifiers):
+            normalized = normalized[:code.start()] + " " + normalized[code.end():]
+        text = _LOCAL_QUESTION_PREFIX.sub("", normalized.strip()).removesuffix("吗")
+        quantity = _LOCAL_QUANTITY_QUESTION.search(text) is not None
+        field = _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", text)).strip(" ：:的")
+        if field.endswith("分别"):
+            parts = re.split(r"[和与]", field.removesuffix("分别"))
+            fields.extend((part, scope, quantity) for part in parts if part)
+        elif field:
+            fields.append((field, scope, quantity))
+    return fields
+
+
+@dataclass(frozen=True)
+class _LocalField:
+    phrase: str
+    subjects: set[str]
+    title_topic: str | None
+    quantity: bool
+
+
+def _local_requested_fields(
+    questions: list[tuple[str, set[str], bool]], topic: str | None, requested: set[str],
+) -> list[_LocalField]:
+    fields = []
+    inherited = _local_fields(topic or "")
+    for field_text, subjects, quantity in questions:
+        phrase = _local_compact(field_text)
+        previous = [(codes, numeric) for old, codes, numeric in inherited if _local_compact(old) == phrase]
+        if not subjects:
+            subjects = {code for codes, _ in previous for code in codes}
+            if not subjects and len(requested) == 1:
+                subjects = requested
+        quantity = quantity or any(
+            numeric and (not codes or not subjects or bool(codes & subjects))
+            for codes, numeric in previous
+        )
+        if not subjects and len(requested) > 1:
+            continue
+        label = _LOCAL_ID_LABEL.search(field_text)
+        title_topic = (
+            _local_compact(field_text[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
+            if label else None
+        )
+        fields.append(_LocalField(phrase, subjects, title_topic, quantity))
+    return fields
+
+
+def _local_has_ascii_word_neighbors(text: str, index: int) -> bool:
+    if not 0 < index < len(text) - 1:
+        return False
+    neighbors = normalize("NFKC", text[index - 1] + text[index + 1])
+    return neighbors.isascii() and neighbors.isalnum()
+
+
+def _local_identity_value_conflicts(value: str) -> bool:
+    value = value.strip()
+    if closing := _LOCAL_PAIRED_MARKS.get(value[:1]):
+        end = _local_field_end(value, len(value))
+        if value[end - 1:end] == closing:
+            value = value[:end]
+    while len(value) > 1 and _LOCAL_PAIRED_MARKS.get(value[0]) == value[-1]:
+        if any(not value[index].isspace() for index in _local_outer_positions(value)):
+            break
+        value = value[1:-1].strip()
+    body = "".join(value[index] for index in _local_outer_positions(value)).strip(" .")
+    body = body[:_local_field_end(body, len(body))]
+    denial = _LOCAL_IDENTITY_DENIAL.match(body)
+    if denial:
+        reference = _LOCAL_IDENTITY_REFERENCE.match(body, denial.end())
+        if reference:
+            suffix = body[reference.end():].strip().removeprefix("的").lstrip()
+            if not suffix:
+                return True
+            label = _LOCAL_ID_LABEL.search(suffix)
+            if label and (not suffix[:label.start()].strip() or _LOCAL_OBJECT_LABEL.fullmatch(suffix[:label.start()])):
+                return True
+    declaration = _LOCAL_TYPE_DECLARATION.match(body)
+    return declaration is not None and any(
+        label.end() == len(body) for label in _LOCAL_NON_IDENTIFIER_LABEL.finditer(body, declaration.end())
+    )
+
+
+def _local_disputes_identity(text: str) -> bool:
+    for part in _local_field_parts(text):
+        field = _LOCAL_INLINE_FIELD.match(part)
+        if _local_identity_value_conflicts(part[field.end():] if field else part):
+            return True
+    return False
+
+
+def _local_declared_type(tail: str) -> tuple[str, bool, str]:
+    definition = _LOCAL_TYPE_DECLARATION.match(tail)
+    if definition:
+        parts = _local_field_parts(tail[definition.end():])
+        text = next(parts, "").removesuffix(".").rstrip()
+        if "或" in text:
+            return text.strip(), True, ""
+        for note in parts:
+            if _local_disputes_identity(note) or (
+                not _LOCAL_INLINE_FIELD.match(note)
+                and (_local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note))
+            ):
+                return text.strip(), True, ""
+        return text.strip(), False, ""
+    closing = _LOCAL_PAIRED_MARKS.get(tail[:1])
+    if not closing:
+        return "", False, tail
+    endings = [(closing, False)]
+    ignored = 0
+    words: list[str] = []
+    for index, char in enumerate(tail[1:], 1):
+        if char in "'’" and _local_has_ascii_word_neighbors(tail, index):
+            if not ignored:
+                words.append(char)
+            continue
+        if char == endings[-1][0]:
+            _, annotation = endings.pop()
+            ignored -= annotation
+            if not endings:
+                text, *notes = _LOCAL_VALUE_PART.split("".join(words))
+                detail = ",".join(notes)
+                # 补充括注里的“本件”不声明另一对象，其他竞争角色仍须检查。
+                value_role = _LOCAL_NON_IDENTIFIER_LABEL.search(text + "," + detail)
+                object_role = _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NEW_OBJECT_MENTION.search(detail)
+                remainder = tail[index + 1:].lstrip(" ,，")
+                competing_type = (
+                    "或" in text or any(note.lstrip().startswith("或") for note in notes)
+                    or _local_role_alternative(remainder)
+                    or _local_disputes_identity(detail)
+                )
+                conflicting = competing_type or bool(notes and value_role and object_role) or (
+                    _LOCAL_TYPE_DECLARATION.match(remainder) is not None
+                )
+                return text.strip(), conflicting, remainder
+        elif nested := _LOCAL_PAIRED_MARKS.get(char):
+            # 引号保留被引用的角色文字，只有内层注记才从角色声明中排除。
+            annotation = char in _LOCAL_CLOSING_BRACKET
+            endings.append((nested, annotation))
+            ignored += annotation
+        elif not ignored:
+            words.append(char)
+    return "", True, ""
+
+
+def _local_first_field(tail: str) -> str:
+    end = next((index for index, char in enumerate(tail) if char in _LOCAL_CLOSING_BRACKET), len(tail))
+    return _LOCAL_VALUE_PART.split(tail[:end], maxsplit=1)[0]
+
+
+def _local_statement_head(text: str) -> str:
+    normalized = normalize("NFKC", text)
+    start = next(
+        (index for index, char in enumerate(normalized) if not (char.isspace() or category(char).startswith("P"))),
+        len(normalized),
+    )
+    return normalized[start:]
+
+
+def _local_role_alternative(text: str) -> bool:
+    return _local_statement_head(text).startswith("或")
+
+
+def _local_references_object(text: str) -> bool:
+    head = _local_statement_head(text)
+    label = _LOCAL_REFERENCE_LABEL.match(head)
+    return bool(label and _LOCAL_OBJECT_MENTION.match(_local_compact(head[label.end():]).lstrip(":=")))
+
+
+def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
+    text = normalize("NFKC", clause).casefold()
+    if _local_role_alternative(text) or any(
+        _local_role_alternative(text[separator.end():])
+        for separator in _local_top_level_breaks(text, _LOCAL_DECLARATION_BREAK)
+    ):
+        return None, None
+    if _local_references_object(text) and any(phrase in _local_compact(text) for phrase in phrases):
+        # 关联件省略编号时，存有它的字段也不能让主件继承。
+        return None, None
+    first = qa_index.WORD.search(text)
+    subjects = set()
+    inline_field = None
+    for token in _local_code_tokens(text):
+        prefix = text[:token.start()].rstrip()
+        tail = text[token.end():].lstrip()
+        closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
+        if closing and tail.startswith(closing):
+            prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
+        if _LOCAL_REFERENCE_LABEL.search(prefix):
+            # 括注也是实际摘录会读到的原文，不能让其中的关联件字段沿用主件范围。
+            reference_text = _local_compact(tail)
+            if any(phrase in reference_text for phrase in phrases):
+                return None, None
+            start = 0
+            for end in (*_local_top_level_commas(tail), len(tail)):
+                reference_field = _local_first_field(tail[start:end].strip())
+                if _LOCAL_INLINE_FIELD.match(reference_field):
+                    return None, None
+                start = end + 1
+            continue
+        if _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
+            continue
+        if _local_role_alternative(tail):
+            return None, None
+        if _local_references_object(tail) and any(phrase in _local_compact(tail) for phrase in phrases):
+            return None, None
+        if _LOCAL_SCOPE_REFERENCE.match(tail):
+            continue
+        lead = first is not None and first.start() == token.start()
+        role_prefix = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
+        heading = _LOCAL_OBJECT_LABEL.search(role_prefix)
+        exact_heading = _LOCAL_OBJECT_LABEL.fullmatch(role_prefix)
+        labeled = _LOCAL_ID_LABEL.fullmatch(prefix) or exact_heading
+        explicit = lead or labeled
+        if not explicit:
+            if prefix.endswith((":", "=")):
+                if (subjects and not heading) or _local_compact(prefix.rstrip(" :=")) in phrases:
+                    continue
+                # 复合标题只能与紧接编号的行内字段相互证明。
+                field = _local_first_field(tail)
+                compact_field = _local_compact(field)
+                if not (_LOCAL_INLINE_FIELD.match(field) or any(compact_field.startswith(p) for p in phrases)):
+                    return None, None
+                inline_field = compact_field
+            else:
+                before, after = _local_compact(prefix), _local_compact(tail)
+                if heading or any(phrase in after and phrase not in before for phrase in phrases):
+                    return None, None
+                continue
+        declared_type, conflicting, remainder = _local_declared_type(tail)
+        if conflicting:
+            return None, None
+        value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
+        if value_roles:
+            if (
+                not (heading or labeled) and not _LOCAL_OBJECT_MENTION.search(declared_type)
+                and value_roles[-1].end() == len(declared_type)
+            ):
+                continue
+            return None, None
+        relation = _LOCAL_REFERENCE_LABEL.match(tail)
+        if relation and tail[relation.end():].lstrip().startswith((":", "=")):
+            return None, None
+        body = remainder.lstrip(" ,，:=")
+        field = _local_first_field(body)
+        label = _LOCAL_INLINE_FIELD.match(field)
+        if _local_disputes_identity(body):
+            return None, None
+        if labeled or (lead and declared_type):
+            if declared_type and not _LOCAL_OBJECT_LABEL.search(declared_type):
+                return None, None
+            # 尾注只证明其声明的类型，后续文字仍需独立证明是该编号的事实。
+            if body.strip(" .") and not label:
+                compact_field = _local_compact(field)
+                if not any(compact_field.startswith(p) for p in phrases):
+                    return None, None
+                inline_field = compact_field
+        if lead and tail.strip(" .") and not (
+            _LOCAL_OBJECT_LABEL.fullmatch(tail.rstrip(".").rstrip())
+            or _LOCAL_OBJECT_LABEL.fullmatch(declared_type)
+        ):
+            field = _local_first_field(tail)
+            if not _LOCAL_INLINE_FIELD.match(field):
+                compact_field = _local_compact(field)
+                if phrases:
+                    if not any(compact_field.startswith(p) for p in phrases):
+                        return None, None
+                elif declared_type:
+                    return None, None
+                # 单独查号可用本句中直述的编号，正文仍不能承接到下一句。
+                inline_field = compact_field
+        subjects.add(token[0])
+    if len(subjects) > 1:
+        return None, None
+    return subjects, inline_field
+
+
+
+def _local_identifier_caption(clause: str) -> bool:
+    # 无显式编号标签的短标题可提供正文编号，但关系、规范和字段值不充当本件编号。
+    text = normalize("NFKC", clause).casefold()
+    words = qa_index.WORD.findall(text)
+    codes = _local_codes(text)
+    return (
+        len(words) >= 2 and len(codes) == 1 and words[-1] in codes
+        and not re.search(r"[:=]", text)
+        and not (_LOCAL_REFERENCE_LABEL.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text))
+    )
+
+
+def _local_value(intent: _LocalField, compact: str) -> bool:
+    suffix = MARKER.sub("", compact.partition(intent.phrase)[2]).strip(":=")
+    if not suffix or _LOCAL_PROCESS.match(suffix) or _LOCAL_PLACEHOLDER.fullmatch(suffix):
+        return False
+    if not intent.quantity:
+        return True
+    value = _LOCAL_TRAILING_NOTE.sub("", _LOCAL_VALUE_PART.split(suffix, maxsplit=1)[0])
+    return not _LOCAL_LIMIT_LABEL.search(value) and bool(_LOCAL_NUMBER_VALUE.search(value))
+
+
+def _local_title_caption(title: str) -> str:
+    normalized = normalize("NFKC", title).casefold()
+    # 题名前置区位和末尾编号不是事实，只采用最后一个描述性标题段定位。
+    parts = re.split(r"(?<![a-z0-9])-|-(?![a-z0-9])|[–—|:]", normalized)
+    heading = next(
+        (part for part in reversed(parts) if any(word.isalpha() for word in qa_index.WORD.findall(part))),
+        title,
+    )
+    return _local_compact(heading)
+
+
+def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
+    heading = re.sub(r"\([^()]*\)", " ", normalize("NFKC", clause).casefold())
+    if "(" in heading or ")" in heading:
+        return False
+    if topic in _local_compact(heading):
+        return True
+    # 只对齐主标题类别及其限定语。正文括注和题名区位都不参与类别匹配。
+    words = qa_index.WORD.findall(heading)
+    for chinese, english in _LOCAL_CAPTION_TYPES:
+        role = next((label for label in chinese if label in topic), None)
+        if role is None or english.isdisjoint(words):
+            continue
+        qualifiers = topic.replace(role, "", 1)
+        directions = set().union(*(expected for _, expected in _LOCAL_CAPTION_QUALIFIERS))
+        adjacent = {
+            cue for index, word in enumerate(words) if word in english
+            if (cue := next((item for item in reversed(words[max(0, index - 2):index]) if item in directions), ""))
+        }
+        explicit = any(label in topic for labels, _ in _LOCAL_CAPTION_QUALIFIERS for label in labels)
+        for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
+            if not explicit and any(f"{label}{role}" in title for label in labels) and not adjacent & expected:
+                break
+            for label in labels:
+                if label in qualifiers and adjacent & expected:
+                    qualifiers = qualifiers.replace(label, "")
+        else:
+            if _LOCAL_CAPTION_GENERIC.fullmatch(qualifiers):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class _LocalPassage:
+    source: material.Source
+    clause: str
+    subjects: set[str]
+    boundary: set[str] | None
+    local_subjects: set[str]
+    inline_field: str | None
+    caption: bool
+
+
+def _local_outer_positions(text: str) -> Iterator[int]:
+    endings: list[str] = []
+    for index, char in enumerate(normalize("NFKC", char) for char in text):
+        if char in "'’" and _local_has_ascii_word_neighbors(text, index):
+            if not endings:
+                yield index
+            continue
+        if endings and char == endings[-1]:
+            endings.pop()
+        elif closing := _LOCAL_PAIRED_MARKS.get(char):
+            endings.append(closing)
+        elif not endings:
+            yield index
+
+
+def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    candidates = {separator.start(): separator for separator in separators.finditer(text)}
+    for index in _local_outer_positions(text):
+        if index in candidates:
+            yield candidates[index]
+
+
+def _local_top_level_commas(text: str) -> Iterator[int]:
+    for separator in _local_top_level_breaks(text, _LOCAL_VALUE_PART):
+        yield separator.start()
+
+
+def _local_field_end(text: str, end: int) -> int:
+    # 只去掉字段外的分隔区间，保留实际值的关闭符。
+    closing = _LOCAL_PAIRED_MARKS.values()
+    while end:
+        preceding = text[end - 1]
+        if preceding in closing or not (preceding.isspace() or category(preceding).startswith("P")):
+            break
+        end -= 1
+    return end
+
+
+def _local_field_parts(text: str) -> Iterator[str]:
+    # 字段头保留在片段中，成对标记内的冒号和数字的千分位都不另开字段。
+    boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
+    for label in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD):
+        index = label.start()
+        boundary = _local_field_end(text, index)
+        if boundary < index or (boundary and text[boundary - 1] in _LOCAL_PAIRED_MARKS.values()):
+            boundaries[boundary] = index
+    start = 0
+    for end, next_start in sorted(boundaries.items()):
+        if end < start:
+            continue
+        if part := text[start:end].strip():
+            yield part
+        start = next_start
+    if part := text[start:].strip():
+        yield part
+
+
+def _local_starts_number_declaration(text: str, *, require_label: bool = False) -> bool:
+    text = normalize("NFKC", text).casefold().lstrip()
+    identifier = next(_local_code_tokens(text), None)
+    if identifier is None:
+        return False
+    prefix = text[:identifier.start()].rstrip()
+    tail = text[identifier.end():].lstrip()
+    closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
+    if closing and tail.startswith(closing):
+        prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
+    if not prefix:
+        return not require_label and _LOCAL_TYPE_DECLARATION.match(tail) is not None
+    role = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
+    return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
+
+
+def _local_has_complete_subject(text: str) -> bool:
+    body = normalize("NFKC", text).casefold().rstrip()
+    subjects, inline_field = _local_subjects(body, [])
+    if not subjects or inline_field is not None:
+        return False
+    if body[-1].isascii() and body[-1].isalpha():
+        # 末尾编号属于词法边界，普通字段引用的编号不会改变已核实主体。
+        return any(code.end() == len(body) for code in _local_code_tokens(body))
+    return True
+
+
+def _local_complete_number_declaration(text: str) -> bool:
+    if _local_has_complete_subject(text):
+        return True
+    boundary = max(_local_clause_breaks(text), default=-1)
+    return boundary >= 0 and _local_has_complete_subject(text[boundary + 1:])
+
+
+def _local_ambiguous_dotted_declaration(text: str, period: int) -> bool:
+    body = normalize("NFKC", text).casefold()
+    offset = len(normalize("NFKC", text[:period]).casefold())
+    compound = next((code for code in _local_code_tokens(body) if code.start() < offset < code.end()), None)
+    if compound is None:
+        return False
+    left, right = body[:offset], body[offset + 1:]
+    if not (_local_starts_number_declaration(left) and _local_starts_number_declaration(right)):
+        return False
+    before, _ = _local_subjects(left, [])
+    after, _ = _local_subjects(right, [])
+    position = offset - compound.start()
+    if before != {compound[0][:position]} or after != {compound[0][position + 1:]}:
+        return False
+    subjects, _ = _local_subjects(body, [])
+    return subjects == {compound[0]}
+
+
+def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool]]:
+    breaks = []
+    left = 0
+    for separator in _local_top_level_breaks(text, _LOCAL_EVIDENCE_CANDIDATE):
+        if separator[0] == ".":
+            right = text[separator.end():].split("\n", 1)[0]
+            inside_word = _local_has_ascii_word_neighbors(text, separator.start())
+            # 同一行的独立声明先结束旧主体，后段归属另行判断。
+            if (
+                not _local_complete_number_declaration(text[left:separator.start()])
+                or not _local_starts_number_declaration(right, require_label=inside_word)
+            ):
+                continue
+        breaks.append(separator)
+        left = separator.end()
+    start = 0
+    independent_declaration = False
+    for index, separator in enumerate(breaks):
+        end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
+        if _local_role_alternative(text[separator.end():end].strip()):
+            continue
+        yield text[start:separator.start()], independent_declaration
+        start = separator.end()
+        independent_declaration = separator[0] == "."
+    yield text[start:], independent_declaration
+
+
+def _local_clause_breaks(text: str) -> Iterator[int]:
+    commas = list(_local_top_level_commas(text))
+    for index, comma in enumerate(commas):
+        end = commas[index + 1] if index + 1 < len(commas) else len(text)
+        part = text[comma + 1:end].strip()
+        if _local_role_alternative(part):
+            continue
+        subjects, _ = _local_subjects(part, [])
+        normalized = normalize("NFKC", part).casefold()
+        identifier = next(_local_code_tokens(normalized), None)
+        reference = _local_references_object(normalized) or (
+            identifier is not None and _LOCAL_REFERENCE_LABEL.search(normalized[:identifier.start()])
+        )
+        if subjects is None or subjects or reference:
+            yield comma
+
+
+def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool]]:
+    for fragment, independent_declaration in _local_evidence_sentences(text):
+        start = 0
+        for comma in _local_clause_breaks(fragment):
+            yield fragment[start:comma], independent_declaration
+            start = comma + 1
+            independent_declaration = False
+        yield fragment[start:], independent_declaration
+
+
+def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
+    output = []
+    for source in match.item.sources:
+        for fragment, independent_declaration in _local_evidence_clauses(source.excerpt):
+            clause = fragment.strip()
+            if not clause:
+                continue
+            if any(
+                separator[0] == "."
+                and _local_has_ascii_word_neighbors(clause, separator.start())
+                and _local_ambiguous_dotted_declaration(clause, separator.start())
+                for separator in _local_top_level_breaks(clause, _LOCAL_EVIDENCE_CANDIDATE)
+            ):
+                # 两种声明都成立时，保留原文并清空此处归属。
+                output.append(_LocalPassage(source, clause, set(), set(), set(), None, False))
+                continue
+            detected, inline_field = _local_subjects(clause, phrases)
+            subjects = detected or set()
+            unbound_reference = False
+            if not subjects:
+                starts = [0, *(comma + 1 for comma in _local_top_level_commas(clause))]
+                unbound_reference = any(
+                    _LOCAL_UNBOUND_REFERENCE.match(_local_statement_head(clause[start:])) for start in starts
+                )
+            caption = detected is not None and not unbound_reference and _local_identifier_caption(clause)
+            local_subjects = set()
+            boundary = subjects or None
+            if inline_field is not None:
+                local_subjects = subjects
+                clause = clause[:next(_local_top_level_commas(clause), len(clause))].rstrip()
+            elif caption and not subjects and source.evidence_id is None:
+                local_subjects = _local_codes(clause)
+            if (
+                detected is None or unbound_reference or local_subjects
+                or (independent_declaration and not subjects)
+            ):
+                # 独立声明先结束旧主体，新的归属仍需正文证明。
+                boundary = set()
+            output.append(_LocalPassage(source, clause, subjects, boundary, local_subjects, inline_field, caption))
+    return output
+
+
+def _local_evidence(
+    prepared: Prepared,
+) -> Iterator[tuple[int, str, set[int | str], tuple[material.Source, ...]]]:
+    question = REFERENCE.sub("", prepared.question, count=1).strip()
+    requested = _local_codes(question) or _local_codes(prepared.topic or "")
+    field_question = (
+        prepared.topic if prepared.topic and RESTATEMENT.fullmatch(question) else question
+    )
+    questions = _local_fields(field_question)
+    fields = _local_requested_fields(questions, prepared.topic, requested)
+    phrases = [intent.phrase for intent in fields]
+    lookup = bool(requested) and not questions
+
+    candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
+    document_subjects: dict[int, set[str]] = {}
+    local_subjects: dict[int, set[str]] = {}
+    uncertain_documents: set[int] = set()
+    for match, passages in candidates:
+        document_id = match.item.document_id
+        known = document_subjects.setdefault(document_id, set())
+        inline = local_subjects.setdefault(document_id, set())
+        for passage in passages:
+            known.update(passage.boundary or ())
+            inline.update(passage.local_subjects)
+            if (
+                passage.boundary is not None and not (passage.boundary or passage.local_subjects)
+                and _local_codes(passage.clause)
+            ):
+                uncertain_documents.add(document_id)
+
+    for index, (match, passages) in enumerate(candidates, 1):
+        title = match.item.filename.rsplit(".", 1)[0]
+        title_terms = _local_title_caption(title)
+        formal = any(source.evidence_id is not None for source in match.item.sources)
+        known = document_subjects[match.item.document_id]
+        # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
+        # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
+        inherited: set[str] | None = set()
+        if formal and match.item.document_id not in uncertain_documents:
+            owner = known if len(known) == 1 else (_local_codes(title) if not known else set())
+            # 当前正文身份冲突时，正式证据需要直接的归属证明。
+            inherited = owner if local_subjects[match.item.document_id] <= owner else set()
+
+        excerpts = []
+        sources: dict[material.Source, None] = {}
+        answered: set[int | str] = set()
+        for passage in passages:
+            if passage.boundary is not None:
+                inherited = passage.boundary or None
+            scope = passage.local_subjects or inherited
+            if scope is None or (requested and not (requested & scope)):
+                continue
+            clause = passage.clause
+            declared = passage.local_subjects or passage.boundary
+            if lookup and declared and requested & declared:
+                excerpts.append(clause)
+                sources[passage.source] = None
+                answered.update(requested & declared)
+                continue
+            if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
+                continue
+            fact_clause = clause
+            if passage.source.evidence_id is None:
+                visible = list(_local_outer_positions(clause))
+                compact = _local_compact("".join(clause[index] for index in visible))
+                end = visible[-1] + 1 if visible else 0
+                if MARKER.sub("", clause[end:]).strip():
+                    fact_clause = clause[:end].rstrip()
+            else:
+                compact = _local_compact(clause)
+            inherited_field = _LOCAL_CURRENT_OBJECT.sub("", compact, count=1)
+            covered = set()
+            uses_identity = False
+            for number, intent in enumerate(fields):
+                if intent.subjects and (not scope or not scope <= intent.subjects):
+                    continue
+                inline_field = passage.inline_field
+                if inline_field is not None and not inline_field.startswith(intent.phrase):
+                    continue
+                title_match = intent.title_topic is not None and (
+                    (intent.title_topic and intent.title_topic in title_terms)
+                    or (not intent.title_topic and (requested or prepared.topic is not None))
+                )
+                caption = passage.caption and (
+                    (intent.title_topic and _local_caption_supports(intent.title_topic, title_terms, clause))
+                    or (not intent.title_topic and bool(intent.subjects & _local_codes(clause)))
+                )
+                identifier = title_match and (
+                    caption or (bool(passage.subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
+                )
+                field_bound = (
+                    passage.source.evidence_id is not None or bool(passage.subjects) or not scope
+                    or inherited_field.startswith(intent.phrase)
+                )
+                if identifier or (field_bound and _local_value(intent, compact)):
+                    covered.add(number)
+                    uses_identity = uses_identity or bool(identifier)
+            if covered:
+                excerpts.append(clause if uses_identity else fact_clause)
+                sources[passage.source] = None
+                answered.update(covered)
+        if excerpts:
+            yield index, "\n".join(excerpts), answered, tuple(sources)
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -734,12 +1502,35 @@ class AskRequest:
             self.keep(db, prepared)
             return result
 
-    def local_answer(self, prepared: Prepared) -> str:
-        if not prepared.matches:
-            return NO_EVIDENCE
-        return "\n".join(
-            f"{match.item.text}[{index}]" for index, match in enumerate(prepared.matches[:3], 1)
+    def local_answer(self, prepared: Prepared) -> tuple[Prepared, str]:
+        available = list(_local_evidence(prepared))
+        selected: dict[int, tuple[str, tuple[material.Source, ...]]] = {}
+        answered: set[int | str] = set()
+        # 先覆盖不同字段，再用余下名额补充相关证据。标号沿用检索数组位置。
+        for index, excerpt, fields, sources in available:
+            if fields - answered:
+                selected[index] = (excerpt, sources)
+                answered.update(fields)
+            if len(selected) == 3:
+                break
+        for index, excerpt, _, sources in available:
+            if len(selected) == 3:
+                break
+            selected.setdefault(index, (excerpt, sources))
+        if not selected:
+            return prepared, NO_EVIDENCE
+
+        # 仍保留原编号与完整新鲜度基准，只保存本地答案实际采用的原始证据。
+        matches = [
+            replace(match, item=replace(match.item, sources=selected[index][1]))
+            if index in selected else match
+            for index, match in enumerate(prepared.matches, 1)
+        ]
+        answer = "\n".join(
+            f"{MARKER.sub(lambda marker: f'［{marker[1]}］', excerpt)}[{index}]"
+            for index, (excerpt, _) in sorted(selected.items())
         )
+        return replace(prepared, matches=matches), answer
 
     def record_first(self, protocol: str) -> None:
         if not self.first_sent:
@@ -761,7 +1552,7 @@ class AskRequest:
     def ask(self, question: str) -> dict[str, Any]:
         prepared = self.prepare(question)
         if not prepared.matches or self.gateway.mock_mode:
-            return self.save(prepared, self.local_answer(prepared))
+            return self.save(*self.local_answer(prepared))
         answer = self.gateway.answer(
             prepared.config,
             question,
@@ -779,8 +1570,8 @@ class AskRequest:
         status = "interrupted"
         try:
             if not prepared.matches or self.gateway.mock_mode:
-                answer = self.local_answer(prepared)
-                result = await run_in_threadpool(self.save, prepared, answer)
+                local, answer = self.local_answer(prepared)
+                result = await run_in_threadpool(self.save, local, answer)
                 if prepared.matches:
                     self.record_first("sse")
                     yield event("delta", {"text": result["answer"]})
