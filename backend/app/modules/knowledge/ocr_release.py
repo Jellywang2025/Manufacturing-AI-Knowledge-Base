@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
 from unicodedata import category, normalize
 
 from app.modules.knowledge.ocr_currency import CHINESE_CURRENCY_NAMES, ISO_CURRENCY_CODES
-
-if TYPE_CHECKING:
-    from app.modules.knowledge.review_types import SourceLine
+from app.modules.knowledge.review_source import SourceLine
 
 DESCRIPTION_CONFIDENCE = 0.85
 DESCRIPTION_LABELS = {
