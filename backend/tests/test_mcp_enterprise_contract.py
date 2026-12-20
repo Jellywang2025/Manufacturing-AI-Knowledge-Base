@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging import getLogger
 from pathlib import Path
 from threading import Thread
 from time import monotonic, sleep
@@ -511,21 +512,34 @@ def serve_http(*, sqlite_inline_worker: bool | None = None) -> Iterator[str]:
     if sqlite_inline_worker is not None:
         settings = settings.model_copy(update={"sqlite_inline_worker": sqlite_inline_worker})
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(settings), log_level="warning", access_log=False))
-        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = monotonic() + TRANSPORT_TIMEOUT
-            while not server.started and thread.is_alive() and monotonic() < deadline:
-                sleep(0.02)
-            assert server.started, "正式应用未在回环端口启动"
-            yield f"http://127.0.0.1:{port}"
-        finally:
-            server.should_exit = True
-            thread.join(TRANSPORT_TIMEOUT)
+    # Uvicorn 关闭访问日志时会清除这个进程级 logger 的处理器和传播设置。
+    access_logger = getLogger("uvicorn.access")
+    handlers, propagate = access_logger.handlers, access_logger.propagate
+    try:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            config = uvicorn.Config(
+                create_app(settings),
+                log_config=None,
+                log_level=None,
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+            thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+            thread.start()
+            try:
+                deadline = monotonic() + TRANSPORT_TIMEOUT
+                while not server.started and thread.is_alive() and monotonic() < deadline:
+                    sleep(0.02)
+                assert server.started, "正式应用未在回环端口启动"
+                yield f"http://127.0.0.1:{port}"
+            finally:
+                server.should_exit = True
+                thread.join(TRANSPORT_TIMEOUT)
+    finally:
+        access_logger.handlers = handlers
+        access_logger.propagate = propagate
 
 
 @asynccontextmanager
