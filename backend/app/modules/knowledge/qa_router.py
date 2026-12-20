@@ -695,19 +695,24 @@ def _local_top_level_commas(text: str) -> Iterator[int]:
         yield separator.start()
 
 
-def _local_field_parts(text: str) -> Iterator[str]:
-    # 只在成对标记外拆分。字段头保留在片段中，数字的千分位不视为分隔符。
-    boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
+def _local_field_end(text: str, end: int) -> int:
+    # 只去掉字段外的分隔区间，保留实际值的关闭符。
     closing = _LOCAL_PAIRED_MARKS.values()
+    while end:
+        preceding = text[end - 1]
+        if preceding in closing or not (preceding.isspace() or category(preceding).startswith("P")):
+            break
+        end -= 1
+    return end
+
+
+def _local_field_parts(text: str) -> Iterator[str]:
+    # 字段头保留在片段中，成对标记内的冒号和数字的千分位都不另开字段。
+    boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
     for label in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD):
         index = label.start()
-        boundary = index
-        while boundary:
-            preceding = text[boundary - 1]
-            if preceding in closing or not (preceding.isspace() or category(preceding).startswith("P")):
-                break
-            boundary -= 1
-        if boundary < index or (boundary and text[boundary - 1] in closing):
+        boundary = _local_field_end(text, index)
+        if boundary < index or (boundary and text[boundary - 1] in _LOCAL_PAIRED_MARKS.values()):
             boundaries[boundary] = index
     start = 0
     for end, next_start in sorted(boundaries.items()):
@@ -716,7 +721,7 @@ def _local_field_parts(text: str) -> Iterator[str]:
         if part := text[start:end].strip():
             yield part
         start = next_start
-    if part := text[start:].strip():
+    if part := text[start:_local_field_end(text, len(text))].strip():
         yield part
 
 
