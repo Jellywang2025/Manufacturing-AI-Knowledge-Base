@@ -1,5 +1,6 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cache
 from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
@@ -171,8 +172,12 @@ def _unauthorized() -> HTTPException:
 def current_web_credential_condition(context: PermissionContext) -> ColumnElement[bool]:
     if context.credential_type != "web" or context.web_session_id is None:
         return true()
+    return web_session_not_revoked(context.web_session_id)
+
+
+def web_session_not_revoked(identifier: str | SQLCoreOperations[str]) -> ColumnElement[bool]:
     return ~select(WebSessionRevocation.identifier).where(
-        WebSessionRevocation.identifier == context.web_session_id,
+        WebSessionRevocation.identifier == identifier,
     ).exists()
 
 
@@ -340,34 +345,51 @@ def get_web_user(
     return _web_user(db, request, credentials.credentials)[0]
 
 
+@cache
+def _department_scope_query(
+    has_department: bool, own: bool, descendants_allowed: bool, custom: bool,
+) -> Select[tuple[int, str, bool, bool]]:
+    child = false() if not has_department else or_(
+        Department.ancestors.like(bindparam("ancestor_middle")),
+        Department.ancestors.like(bindparam("ancestor_suffix")),
+    )
+    allowed: list[ColumnElement[bool]] = []
+    if own:
+        allowed.append(Department.id == bindparam("own_department"))
+    if descendants_allowed:
+        allowed.append(child)
+    if custom:
+        allowed.append(Department.id.in_(select(RoleDepartment.dept_id).where(
+            RoleDepartment.role_id.in_(bindparam("custom_roles", expanding=True))
+        )))
+    in_scope = or_(false(), *allowed)
+    return (
+        select(Department.id, Department.ancestors, child.label("child"), in_scope.label("in_scope"))
+        .where(
+            Department.workspace_id == bindparam("scope_workspace"),
+            Department.is_active,
+            Department.deleted_at.is_(None),
+            or_(child, in_scope),
+        )
+    )
+
+
 def _department_scopes(
     db: Session, workspace_id: int | None, dept_id: int | None,
     scopes: set[DataScope], custom_role_ids: list[int],
 ) -> tuple[frozenset[int], frozenset[int]]:
     if workspace_id is None or (dept_id is None and not custom_role_ids):
         return frozenset(), frozenset()
-    child = false() if dept_id is None else or_(
-        Department.ancestors.like(f"%,{dept_id},%"),
-        Department.ancestors.like(f"%,{dept_id}"),
-    )
-    allowed: list[ColumnElement[bool]] = []
-    if dept_id is not None and scopes & {DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD}:
-        allowed.append(Department.id == dept_id)
-    if DataScope.DEPT_AND_CHILD in scopes:
-        allowed.append(child)
-    if custom_role_ids:
-        allowed.append(Department.id.in_(select(RoleDepartment.dept_id).where(
-            RoleDepartment.role_id.in_(custom_role_ids)
-        )))
-    in_scope = or_(false(), *allowed)
+    own = dept_id is not None and bool(scopes & {DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD})
     rows = db.execute(
-        select(Department.id, Department.ancestors, child.label("child"), in_scope.label("in_scope"))
-        .where(
-            Department.workspace_id == workspace_id,
-            Department.is_active,
-            Department.deleted_at.is_(None),
-            or_(child, in_scope),
-        )
+        _department_scope_query(
+            dept_id is not None, own, DataScope.DEPT_AND_CHILD in scopes, bool(custom_role_ids)
+        ),
+        {
+            "scope_workspace": workspace_id, "own_department": dept_id,
+            "ancestor_middle": f"%,{dept_id},%", "ancestor_suffix": f"%,{dept_id}",
+            "custom_roles": custom_role_ids,
+        },
     )
     candidates = [(id_, _ancestor_ids(path), child, in_scope) for id_, path, child, in_scope in rows]
     # 祖先必须全部存在且启用，单查「没有已停用的祖先」无法排除缺失记录。

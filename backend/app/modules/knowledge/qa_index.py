@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import cache, lru_cache
 from json import dumps, loads
 from math import fsum
 from threading import Condition
@@ -18,6 +19,7 @@ from sqlalchemy import (
     String,
     and_,
     any_,
+    bindparam,
     case,
     cast,
     delete,
@@ -33,19 +35,18 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.elements import ColumnElement, SQLCoreOperations
 
 from app.core.policy import PermissionContext
 from app.infra.embed_client import EMBEDDING_DIMENSIONS
 from app.infra.pgvector import Vector, quoted_schema, search_schemas
 from app.infra.worker_queue import Task, enqueue, ticks, utc_now
 from app.modules.knowledge.models import Document, Space
-from app.modules.knowledge.permissions import formal_document_condition
+from app.modules.knowledge.permissions import formal_document_condition, formal_reader_query
 from app.modules.knowledge.qa_material import (
     Material,
     Source,
     index_has_readers,
-    readable_formal_document_ids,
     store_vectors,
 )
 from app.modules.knowledge.qa_models import Embedding, IndexedDocument
@@ -131,11 +132,20 @@ _CURRENT_SOURCE_ROWS = (
     .join(Space, Space.id == Document.space_id)
     .where(RecognitionJob.status == "READY", formal_document_condition())
 )
+_SOURCE_STAMPS = _CURRENT_SOURCE_ROWS.where(
+    Space.workspace_id == bindparam("stamp_workspace"),
+    Document.id.in_(bindparam("stamp_documents", expanding=True)),
+)
 
 
 def current_sources(workspace_id: int) -> Select:
     # 识别代次覆盖重扫。复核事实修订覆盖更正与撤回。
     return _CURRENT_SOURCE_ROWS.where(Space.workspace_id == workspace_id)
+
+
+@cache
+def _readable_stamps(readable: Select[tuple[int]]) -> Select:
+    return _SOURCE_STAMPS.where(Document.id.in_(readable))
 
 
 def source_stamps(
@@ -147,17 +157,20 @@ def source_stamps(
 ) -> dict[int, Stamp]:
     if not documents:
         return {}
-    query = current_sources(workspace).where(Document.id.in_(documents))
+    query = _SOURCE_STAMPS
+    params = {}
     if context is not None:
         assert space is not None
-        query = query.where(Document.id.in_(readable_formal_document_ids(context, space)))
+        readable, params = formal_reader_query(context, space)
+        query = _readable_stamps(readable)
+    params.update(stamp_workspace=workspace, stamp_documents=tuple(documents))
     return {
         doc: Stamp(recognition_id, version, revision)
-        for doc, recognition_id, version, revision in db.execute(query)
+        for doc, recognition_id, version, revision in db.execute(query, params)
     }
 
 
-def matches_index(columns, model_revision: str):
+def matches_index(columns, model_revision: str | SQLCoreOperations[str]):
     return (
         (IndexedDocument.document_id == columns.document_id)
         & (IndexedDocument.recognition_id == columns.recognition_id)
@@ -223,17 +236,70 @@ def schedule_missing(
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
-    # 正常已索引请求直接核验当前资料和索引代次。确需补索引时才构造任务查询的派生表。
-    eligible = current.with_only_columns(Document.id)
-    indexed = (
-        select(IndexedDocument.document_id)
-        .where(matches_index(current.selected_columns, model_revision))
-        .correlate(Document, RecognitionJob)
-        .exists()
+    probe = _index_probe(current, model_revision, db.get_bind().dialect.name == "postgresql")
+    return _schedule_missing(
+        db, workspace, model_revision, current, probe, {}, limit,
     )
-    has_eligible, has_missing = db.execute(
-        select(eligible.exists(), eligible.where(~indexed).exists())
-    ).one()
+
+
+def _index_probe(
+    current: Select, model_revision: str | SQLCoreOperations[str], postgres: bool,
+) -> Select:
+    # 两个 EXISTS 在同一语句核验。PG 只编译一次授权来源，允许优化器内联并提前停止。
+    if postgres:
+        sources = current.cte("qa_eligible").prefix_with("NOT MATERIALIZED", dialect="postgresql")
+        eligible = select(sources.c.document_id)
+        indexed = (
+            select(IndexedDocument.document_id)
+            .where(matches_index(sources.c, model_revision))
+            .correlate(sources)
+            .exists()
+        )
+    else:
+        eligible = current.with_only_columns(Document.id)
+        indexed = (
+            select(IndexedDocument.document_id)
+            .where(matches_index(current.selected_columns, model_revision))
+            .correlate(Document, RecognitionJob)
+            .exists()
+        )
+    return select(eligible.exists(), eligible.where(~indexed).exists())
+
+
+@cache
+def _readable_index_probe(
+    readable: Select[tuple[int]], restricted: bool, postgres: bool,
+) -> tuple[Select, Select]:
+    current = _readable_sources(readable, restricted)
+    return current, _index_probe(current, bindparam("qa_index_revision"), postgres)
+
+
+def schedule_readable(
+    db: Session,
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    documents: set[int] | None,
+) -> IndexBatch:
+    readable, parameters = _read_scope(context, space, model_revision, documents)
+    current, probe = _readable_index_probe(
+        readable, documents is not None, db.get_bind().dialect.name == "postgresql",
+    )
+    return _schedule_missing(
+        db, context.selected_workspace(), model_revision, current, probe, parameters, 12,
+    )
+
+
+def _schedule_missing(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    current: Select,
+    probe: Select,
+    parameters: dict[str, object],
+    limit: int,
+) -> IndexBatch:
+    has_eligible, has_missing = db.execute(probe, parameters).one()
     if not has_missing:
         return IndexBatch(
             sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
@@ -292,7 +358,7 @@ def schedule_missing(
         .order_by(source.c.document_id)
         .limit(limit + 1)
     )
-    candidates = db.execute(missing).all()
+    candidates = db.execute(missing, parameters).all()
     sources, tasks = {}, {}
     existing = enqueued = 0
     for document_id, recognition_id, version, facts, active in candidates[:limit]:
@@ -302,7 +368,8 @@ def schedule_missing(
             if db.scalar(lock.with_for_update(skip_locked=True)) is None:
                 continue
             active = db.scalar(
-                select(task).select_from(source).where(source.c.document_id == document_id)
+                select(task).select_from(source).where(source.c.document_id == document_id),
+                parameters,
             )
             if active is None:
                 active = enqueue(
@@ -411,23 +478,39 @@ def replace_index(
     )
 
 
-def permitted_sources(
-    context: PermissionContext,
-    space: int,
-    model_revision: str,
-    documents: set[int] | None,
-) -> Select:
-    readable = readable_formal_document_ids(context, space)
+def _read_scope(
+    context: PermissionContext, space: int, model_revision: str, documents: set[int] | None,
+) -> tuple[Select[tuple[int]], dict[str, object]]:
+    readable, parameters = formal_reader_query(context, space)
+    parameters.update(qa_scope_workspace=context.selected_workspace(), qa_index_revision=model_revision)
     if documents is not None:
-        readable = readable.where(Document.id.in_(documents))
-    source = (
-        current_sources(context.selected_workspace()).where(Document.id.in_(readable)).subquery()
+        parameters["qa_document_filter"] = tuple(documents)
+    return readable, parameters
+
+
+@cache
+def _readable_sources(
+    readable: Select[tuple[int]],
+    restricted: bool,
+) -> Select:
+    if restricted:
+        readable = readable.where(Document.id.in_(bindparam("qa_document_filter", expanding=True)))
+    return _CURRENT_SOURCE_ROWS.where(
+        Space.workspace_id == bindparam("qa_scope_workspace"), Document.id.in_(readable)
     )
-    return select(source).join(IndexedDocument, matches_index(source.c, model_revision))
 
 
 class RetrievalTimeout(Exception):
     pass
+
+
+_SET_STATEMENT_TIMEOUT = func.set_config("statement_timeout", bindparam("timeout_ms"), True)
+_SET_ITERATIVE_HNSW = func.set_config("hnsw.iterative_scan", "strict_order", True)
+_POSTGRES_LIMITS = {
+    (True, False): select(_SET_STATEMENT_TIMEOUT),
+    (False, True): select(_SET_ITERATIVE_HNSW),
+    (True, True): select(_SET_STATEMENT_TIMEOUT, _SET_ITERATIVE_HNSW),
+}
 
 
 def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) -> None:
@@ -437,34 +520,30 @@ def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) ->
         raise RetrievalTimeout
     postgres = db.get_bind().dialect.name == "postgresql"
     connection = db.connection() if postgres else None
-    settings = []
+    parameters = {}
     if deadline is not None:
         budget = int((deadline - perf_counter()) * 1000)
         if budget <= 0:
             raise RetrievalTimeout
-        settings.append(func.set_config("statement_timeout", str(budget), True))
-    if hnsw:
-        settings.append(func.set_config("hnsw.iterative_scan", "strict_order", True))
+        parameters["timeout_ms"] = str(budget)
     if connection is not None:
-        connection.execute(select(*settings))
+        connection.execute(_POSTGRES_LIMITS[deadline is not None, hnsw], parameters)
 
 
-def postgres_candidates(
-    db: Session,
+@lru_cache(maxsize=48)
+def _postgres_candidate_query(
     base: Select,
     allowed_ids,
-    terms: set[str],
-    query: Sequence[float] | None,
-    deadline: float | None,
-) -> tuple[dict[tuple[int, str], float], dict[tuple[int, str], Row]]:
-    if query is None and not terms:
-        return {}, {}
-    vector_namespace, trgm_namespace = search_schemas(db.connection())
+    vector_namespace: str,
+    trgm_namespace: str,
+    *,
+    dense_search: bool,
+    lexical_search: bool,
+    use_hnsw: bool,
+) -> Select:
     columns = (Embedding.document_id, Embedding.digest)
     branches: list[Select] = []
-    use_hnsw = query is not None and len(query) == EMBEDDING_DIMENSIONS
-    if query is not None:
-        dim = len(query)
+    if dense_search:
         if use_hnsw:
             expression = cast(Embedding.vector, Vector(vector_namespace, EMBEDDING_DIMENSIONS))
             # HNSW 排序直接读取部分表达式索引，按授权和代次先过滤，再计入 LIMIT。
@@ -475,8 +554,8 @@ def postgres_candidates(
             )
         else:
             expression = Embedding.vector
-            dense = base.where(Embedding.dimensions == dim)
-        vector = cast(literal(dumps(query, separators=(",", ":"))), Vector(vector_namespace))
+            dense = base.where(Embedding.dimensions == bindparam("qa_vector_dimensions"))
+        vector = cast(bindparam("qa_query_vector"), Vector(vector_namespace))
         distance = expression.op(
             f"OPERATOR({quoted_schema(vector_namespace)}.<=>)", return_type=None
         )(vector)
@@ -491,11 +570,11 @@ def postgres_candidates(
             .limit(POOL_LIMIT)
         )
 
-    if terms:
+    if lexical_search:
         # PG 生成列在索引写入时分词，匹配和排名共用原位置与词元。
         lexemes = literal_column("kb_qa_embedding.terms_fts", TSVECTOR())
-        expression = func.to_tsquery(literal_column("'simple'"), " | ".join(sorted(terms)))
-        phrase = " ".join(sorted(terms))
+        expression = func.to_tsquery(literal_column("'simple'"), bindparam("qa_tsquery"))
+        phrase = bindparam("qa_phrase")
         similarity = getattr(func, trgm_namespace).similarity(Embedding.terms, phrase)
         metric = cast(similarity, Float).label("metric")
         branches.append(
@@ -522,14 +601,40 @@ def postgres_candidates(
 
     candidates = (union_all(*branches) if len(branches) > 1 else branches[0]).subquery()
     # 两路各自限制候选数。只在同一条授权查询中读取这些候选的引文数据。
-    statement = base.join(
+    return base.join(
         candidates,
         and_(Embedding.document_id == candidates.c.document_id, Embedding.digest == candidates.c.digest),
     ).add_columns(candidates.c.dense, candidates.c.metric, candidates.c.doc_terms)
+
+
+def postgres_candidates(
+    db: Session,
+    base: Select,
+    allowed_ids,
+    terms: set[str],
+    query: Sequence[float] | None,
+    deadline: float | None,
+    *,
+    parameters: dict[str, object],
+) -> tuple[dict[tuple[int, str], float], dict[tuple[int, str], Row]]:
+    if query is None and not terms:
+        return {}, {}
+    vector_namespace, trgm_namespace = search_schemas(db.connection())
+    use_hnsw = query is not None and len(query) == EMBEDDING_DIMENSIONS
+    statement = _postgres_candidate_query(
+        base, allowed_ids, vector_namespace, trgm_namespace,
+        dense_search=query is not None, lexical_search=bool(terms), use_hnsw=use_hnsw,
+    )
+    parameters = parameters.copy()
+    if query is not None:
+        parameters.update(qa_query_vector=dumps(query, separators=(",", ":")), qa_vector_dimensions=len(query))
+    if terms:
+        words = sorted(terms)
+        parameters.update(qa_tsquery=" | ".join(words), qa_phrase=" ".join(words))
     cap_statement(db, deadline, hnsw=use_hnsw)
     scores: dict[tuple[int, str], float] = {}
     excerpts: dict[tuple[int, str], Row] = {}
-    for row in db.execute(statement):
+    for row in db.execute(statement, parameters):
         if row.dense:
             weight = 1 - float(row.metric)
             if weight < MIN_SIMILARITY:
@@ -553,23 +658,15 @@ def lexical_weight(query: set[str], lexemes: str) -> float:
     return 0.0
 
 
-def rank(
-    db: Session,
-    context: PermissionContext,
-    space: int,
-    model_revision: str,
-    question: str,
-    query: Sequence[float] | None,
-    *,
-    documents: set[int] | None = None,
-    deadline: float | None = None,
-) -> list[Match]:
-    source_query = permitted_sources(context, space, model_revision, documents)
-    source = (
-        source_query.cte("qa_current_sources")
-        if db.get_bind().dialect.name == "postgresql"
-        else source_query.subquery()
+@cache
+def _rank_queries(
+    readable: Select[tuple[int]], restricted: bool, postgres: bool
+):
+    current = _readable_sources(readable, restricted).subquery()
+    source_query = select(current).join(
+        IndexedDocument, matches_index(current.c, bindparam("qa_index_revision"))
     )
+    source = source_query.cte("qa_current_sources") if postgres else source_query.subquery()
     base = (
         select(
             Embedding.document_id,
@@ -585,12 +682,33 @@ def rank(
         .join(Document, Document.id == Embedding.document_id)
         .where(Embedding.terms.is_not(None))
     )
+    if postgres:
+        return base, select(func.array_agg(source.c.document_id)).scalar_subquery()
+    return base.add_columns(Embedding.terms, Embedding.dimensions, Embedding.vector), None
+
+
+def rank(
+    db: Session,
+    context: PermissionContext,
+    space: int,
+    model_revision: str,
+    question: str,
+    query: Sequence[float] | None,
+    *,
+    documents: set[int] | None = None,
+    deadline: float | None = None,
+) -> list[Match]:
+    readable, parameters = _read_scope(context, space, model_revision, documents)
+    base, allowed_ids = _rank_queries(
+        readable, documents is not None, db.get_bind().dialect.name == "postgresql"
+    )
     terms = search_terms(question)
-    if db.get_bind().dialect.name == "postgresql":
-        allowed_ids = select(func.array_agg(source.c.document_id)).scalar_subquery()
-        scores, excerpts = postgres_candidates(db, base, allowed_ids, terms, query, deadline)
+    if allowed_ids is not None:
+        scores, excerpts = postgres_candidates(
+            db, base, allowed_ids, terms, query, deadline, parameters=parameters,
+        )
     else:
-        sqlite_rows = db.execute(base.add_columns(Embedding.terms, Embedding.dimensions, Embedding.vector))
+        sqlite_rows = db.execute(base, parameters)
         scores = {}
         excerpts = {}
         for row in sqlite_rows:

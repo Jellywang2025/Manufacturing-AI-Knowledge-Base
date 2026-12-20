@@ -3,12 +3,13 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
+from functools import cache
 from hashlib import sha256
 from json import dumps, loads
 from math import dist, sqrt
 from typing import Any, NamedTuple
 
-from sqlalchemy import Select, cast, literal, or_, select
+from sqlalchemy import Select, bindparam, cast, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -438,6 +439,7 @@ def lock_readers(db: Session, workspace_id: int, user_ids: set[int] | Select[tup
     ).all()
 
 
+@cache
 def index_has_readers():
     company_readers = (
         select(User.id).select_from(User)
@@ -465,12 +467,19 @@ def index_has_readers():
     return or_(company_readers, explicitly_authorized_admin)
 
 
+_INDEXABLE_DOCUMENT = (
+    select(Document.id).join(Space, Space.id == Document.space_id).where(
+        Document.id == bindparam("index_document"),
+        Space.workspace_id == bindparam("index_workspace"),
+        formal_document_condition(),
+        index_has_readers(),
+    )
+)
+
+
 def eligible_for_index(db: Session, document: Document, workspace_id: int) -> bool:
     return db.scalar(
-        select(Document.id).join(Space, Space.id == Document.space_id).where(
-            Document.id == document.id, Space.workspace_id == workspace_id,
-            formal_document_condition(), index_has_readers(),
-        )
+        _INDEXABLE_DOCUMENT, {"index_document": document.id, "index_workspace": workspace_id},
     ) is not None
 
 
