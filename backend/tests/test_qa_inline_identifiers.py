@@ -172,9 +172,11 @@ def test_inline_identifier_keeps_qualifier_words_inside_codes(offline_library: L
 
 
 @pytest.mark.parametrize(("terminator", "label"), [
-    pytest.param(".", "工单", id="ascii"),
-    pytest.param("。", "工单", id="ideographic"),
-    pytest.param("。", "工单编号", id="legacy-label"),
+    pytest.param(".", "工单 ", id="ascii"),
+    pytest.param("。", "工单 ", id="ideographic"),
+    pytest.param("。", "工单编号 ", id="legacy-label"),
+    pytest.param(".", "工单编号：", id="legacy-colon"),
+    pytest.param(".", "工单编号", id="legacy-adjacent"),
 ])
 def test_inline_identifier_reconciles_both_supported_subject_labels(
     offline_library: LibraryUsers, terminator: str, label: str,
@@ -185,7 +187,7 @@ def test_inline_identifier_reconciles_both_supported_subject_labels(
             "中英文主体取材冲突.md",
             (
                 "Work order AB-506: acceptance stamp CP-906.\n"
-                f"{label} AB-506: acceptance stamp CP-907{terminator}"
+                f"{label}AB-506: acceptance stamp CP-907{terminator}"
             ),
         ),
         (
