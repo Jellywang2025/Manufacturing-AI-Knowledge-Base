@@ -904,24 +904,36 @@ def order_to_cash_public_journey(
         visible = read(client, employee.auth, OVERVIEW)
         question = f"核对海川合同总金额及 {INTERNAL_MARKER}"
 
+        def unique_model_fields(pairs: list[tuple[str, object]]) -> JsonObject:
+            fields = dict(pairs)
+            assert len(fields) == len(pairs), "模型出站 JSON 出现重复字段"
+            return fields
+
         def ask_with_materials(actor: Account) -> tuple[JsonObject, str]:
             offset = len(local_model.wire_requests)
             result = ask(client, actor.auth, documents, question)
             materials = []
             safe_question = question.replace(INTERNAL_MARKER, "", 1)
             for endpoint, payload in local_model.wire_requests[offset:]:
-                request = json.loads(payload)
+                request = json.loads(payload, object_pairs_hook=unique_model_fields)
                 numbered = (
                     numbered_qa_materials(request) if endpoint == "/v1/chat/completions" else None
                 )
                 if numbered is not None:
                     materials.extend(numbered.values())
                     user_message = request["messages"][1]
-                    user_input = json.loads(user_message["content"])
-                    if user_input.get("问题") == question:
+                    user_input = json.loads(
+                        user_message["content"], object_pairs_hook=unique_model_fields,
+                    )
+                    if numbered and user_input.get("问题") == question:
                         user_input["问题"] = safe_question
                         user_message["content"] = serialized(user_input)
-                elif endpoint == "/v1/embeddings" and request.get("input") == [question]:
+                elif (
+                    endpoint == "/v1/embeddings"
+                    and isinstance(request.get("model"), str)
+                    and request["model"].strip()
+                    and request.get("input") == [question]
+                ):
                     request["input"] = [safe_question]
                 sent = serialized([endpoint, request])
                 no_material(sent, archive_name, INTERNAL_MARKER)

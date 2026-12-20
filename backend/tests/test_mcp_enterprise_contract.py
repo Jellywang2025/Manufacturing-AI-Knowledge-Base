@@ -1090,7 +1090,7 @@ class LocalModelTraffic(list[str]):
 
     def __init__(self) -> None:
         super().__init__()
-        self.wire_requests: list[tuple[str, str]] = []
+        self.wire_requests: list[tuple[str, bytes]] = []
 
 
 @pytest.fixture
@@ -1103,10 +1103,10 @@ def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalModelTraffic]:
             pass
 
         def do_POST(self) -> None:
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            payload = serialized(request)
-            submitted.append(payload)
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
             submitted.wire_requests.append((self.path, payload))
+            request = json.loads(payload)
+            submitted.append(serialized(request))
             if self.path == "/v1/embeddings":
                 texts = request["input"]
                 reply = {
