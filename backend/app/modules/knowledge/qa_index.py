@@ -372,12 +372,31 @@ def expire_ineligible_indexes(db: Session, workspace: int) -> None:
         db.execute(delete(IndexedDocument).where(IndexedDocument.document_id.in_(keys)))
 
 
+def _shared_inline_spans(previous: Source, current: Source) -> Source:
+    if previous.inline_spans == current.inline_spans:
+        return current
+    if previous.inline_spans is None or current.inline_spans is None:
+        return current._replace(inline_spans=None)
+    verified = set(previous.inline_spans)
+    return current._replace(inline_spans=tuple(span for span in current.inline_spans if span in verified))
+
+
 def index_rows(
     entries: Iterable[tuple[Material, list[float]]],
     model_revision: str,
 ) -> list[dict[str, Any]]:
     # 分词、摘要及向量序列化无需持有数据库连接。
-    items = {item.digest(model_revision): (item, vector) for item, vector in entries}
+    items: dict[str, tuple[Material, list[float]]] = {}
+    for item, vector in entries:
+        key = item.digest(model_revision)
+        if (previous := items.get(key)) is not None and previous[0].sources != item.sources:
+            # 同一原文、页及框可能来自完整行或截断片段。仅共同确认的位置可以引用。
+            sources = tuple(
+                _shared_inline_spans(before, after)
+                for before, after in zip(previous[0].sources, item.sources, strict=True)
+            )
+            item = Material(item.document_id, item.filename, sources)
+        items[key] = item, vector
     return [
         {
             "document_id": item.document_id,

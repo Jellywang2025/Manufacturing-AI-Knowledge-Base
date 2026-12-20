@@ -21,7 +21,7 @@ from app.core.policy import (
     current_web_credential_condition,
 )
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
-from app.modules.knowledge._qa_boundaries import outer_positions
+from app.modules.knowledge._qa_boundaries import has_ascii_word_neighbors, outer_positions
 from app.modules.knowledge.models import Access, Document, Scope, Space, SpaceMember, UserGrant
 from app.modules.knowledge.ocr_release import scan_material_text
 from app.modules.knowledge.permissions import (
@@ -131,7 +131,8 @@ class Material:
         return "\n".join(source.excerpt for source in self.sources)
 
     def digest(self, model: str) -> str:
-        sources = [source.index_fields() for source in self.sources]
+        # 原摘要还用于召回同分排序，行归属信息不进入排序键。
+        sources = [source[:4] for source in self.sources]
         identity = dumps([model, self.document_id, self.filename, sources], ensure_ascii=False)
         return sha256(identity.encode()).hexdigest()
 
@@ -261,6 +262,14 @@ class ReviewExclusions:
         return False
 
 
+def _office_break_in_apostrophe(previous: str, current: str) -> bool:
+    seam = previous + current[:2]
+    return any(
+        seam[index] in "'’＇" and has_ascii_word_neighbors(seam, index)
+        for index in (len(previous) - 1, len(previous))
+    )
+
+
 def recognized_material(
     document_id: int,
     filename: str,
@@ -271,7 +280,8 @@ def recognized_material(
 
     office_rows = PurePath(filename).suffix.casefold() in MIME_TYPES
     endings: list[str] = []
-    previous_full = False
+    previous_tail = ""
+    certain = True
     for page in pages:
         excerpts = []
         boxes = []
@@ -286,8 +296,11 @@ def recognized_material(
             full = office_rows and sum(
                 2 if east_asian_width(char) in {"W", "F", "A"} else 1 for char in raw
             ) >= ROW_CAPACITY - 1
-            complete = fully_visible and not (full or previous_full)
-            previous_full = full
+            if previous_tail and _office_break_in_apostrophe(previous_tail, raw):
+                # 无法确认这条渲染边是换行还是词内撇号，后文不能据此证明已退出引语。
+                certain = False
+            complete = certain and fully_visible and not (full or previous_tail)
+            previous_tail = raw[-2:] if full else ""
             if quality_issue([line]):
                 continue
             text = excluded.clear_text(line) if excluded is not None else original

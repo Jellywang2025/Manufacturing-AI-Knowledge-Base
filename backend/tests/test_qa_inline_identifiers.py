@@ -425,9 +425,14 @@ def test_index_preserves_the_difference_between_original_lines_and_cut_text() ->
     assert truncated.text == complete.text == line
     assert truncated.sources[0].inline_spans == ()
     assert complete.sources[0].inline_spans == ((0, len(line)),)
-    assert truncated.digest("test-model") != complete.digest("test-model")
+    assert truncated.digest("test-model") == complete.digest("test-model")
     for item in (truncated, complete):
         item_key = item.digest("test-model")
         data, = qa_index.index_rows([(item, [1.0])], "test-model")
         assert data["digest"] == item_key
         assert data["sources"] == [list(item.sources[0].index_fields())]
+
+    for first, second in ((complete, truncated), (truncated, complete)):
+        shared, = qa_index.index_rows([(first, [1.0]), (second, [1.0])], "test-model")
+        assert shared["digest"] == complete.digest("test-model")
+        assert shared["sources"] == [list(truncated.sources[0].index_fields())]
