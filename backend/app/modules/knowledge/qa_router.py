@@ -217,7 +217,8 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
     return bool(qa_index.lexical_weight(terms, " ".join(qa_index.search_terms(text))))
 
 
-_LOCAL_CLAUSE_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
+_LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
+_LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
 _LOCAL_QUESTION_PREFIX = re.compile(r"^(?:请(?:问|核对|查找|查询|查看|确认|说明|列出)|请|想知道)\s*")
 _LOCAL_QUESTION_END = re.compile(
     r"(?:在哪里|在哪儿|在哪|是什么|是多少|是哪里|是谁|"
@@ -226,6 +227,14 @@ _LOCAL_QUESTION_END = re.compile(
 _LOCAL_ID_LABEL = re.compile(r"(?:编号|单号|号码|代号|\b(?:id|code)\b)\s*[:=]?\s*$")
 _LOCAL_REFERENCE_LABEL = re.compile(
     r"适用|标准|规范|依据|引用|参考|关联|参照|\b(?:applicable|standard|reference|related)\b"
+)
+
+
+_LOCAL_NON_IDENTIFIER_LABEL = re.compile(r"型号|规格|版本|\b(?:model|version|specification)\b")
+_LOCAL_UNAVAILABLE = re.compile(
+    r"未(?:记载|记录|注明|填写|提供|核实|确认|公布)|(?:暂|尚)无|"
+    r"未知|待(?:填写|核实|确认|补充)|另行(?:确定|提供|约定)|"
+    r"\b(?:unknown|not (?:available|recorded|provided))\b"
 )
 
 
@@ -247,18 +256,54 @@ def _local_compact(text: str) -> str:
     return "".join(normalize("NFKC", text).casefold().split()).replace("的", "")
 
 
-def _local_fields(question: str) -> list[str]:
+def _local_fields(question: str) -> list[tuple[str, set[str]]]:
     fields = []
-    for clause in _LOCAL_CLAUSE_BREAK.split(question):
+    scope: set[str] = set()
+    for clause in _LOCAL_QUESTION_BREAK.split(question):
         normalized = normalize("NFKC", clause).casefold()
-        for code in reversed(list(_local_code_tokens(normalized))):
+        identifiers = list(_local_code_tokens(normalized))
+        if identifiers:
+            scope = {code[0] for code in identifiers}
+        for code in reversed(identifiers):
             normalized = normalized[:code.start()] + " " + normalized[code.end():]
         text = _LOCAL_QUESTION_PREFIX.sub("", normalized.strip()).removesuffix("吗")
         field = _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", text)).strip(" ：:的")
         if field.endswith("分别"):
-            fields.extend(part for part in re.split(r"[和与]", field.removesuffix("分别")) if part)
+            parts = re.split(r"[和与]", field.removesuffix("分别"))
+            fields.extend((part, scope) for part in parts if part)
         elif field:
-            fields.append(field)
+            fields.append((field, scope))
+    return fields
+
+
+@dataclass(frozen=True)
+class _LocalField:
+    phrase: str
+    subjects: set[str]
+    title_topic: str | None
+
+
+def _local_requested_fields(
+    questions: list[tuple[str, set[str]]], topic: str | None, requested: set[str],
+) -> list[_LocalField]:
+    fields = []
+    inherited = _local_fields(topic or "")
+    for field, subjects in questions:
+        phrase = _local_compact(field)
+        if not subjects:
+            subjects = set().union(*(
+                codes for old, codes in inherited if _local_compact(old) == phrase
+            ))
+            if not subjects and len(requested) == 1:
+                subjects = requested
+        if not subjects and len(requested) > 1:
+            continue
+        label = _LOCAL_ID_LABEL.search(field)
+        title_topic = (
+            _local_compact(field[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
+            if label else None
+        )
+        fields.append(_LocalField(phrase, subjects, title_topic))
     return fields
 
 
@@ -281,54 +326,71 @@ def _local_identifier_caption(clause: str) -> bool:
     codes = _local_codes(text)
     return (
         len(words) >= 2 and len(codes) == 1 and words[-1] in codes
-        and not re.search(r"[:=]", text) and not _LOCAL_REFERENCE_LABEL.search(text)
+        and not re.search(r"[:=]", text)
+        and not (_LOCAL_REFERENCE_LABEL.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text))
     )
 
 
-def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str]]:
+def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str, set[int | str]]]:
     question = REFERENCE.sub("", prepared.question, count=1).strip()
     requested = _local_codes(question) or _local_codes(prepared.topic or "")
     field_question = (
         prepared.topic if prepared.topic and RESTATEMENT.fullmatch(question) else question
     )
-    fields = _local_fields(field_question)
-    topics = [
-        _local_compact(field[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
-        for field in fields if (label := _LOCAL_ID_LABEL.search(field))
-    ]
-    phrases = [_local_compact(field) for field in fields]
+    questions = _local_fields(field_question)
+    fields = _local_requested_fields(questions, prepared.topic, requested)
+    lookup = bool(requested) and not questions
 
     for index, match in enumerate(prepared.matches, 1):
         title = match.item.filename.rsplit(".", 1)[0]
-        formal = bool(requested & _local_codes(title)) and any(
-            source.evidence_id is not None for source in match.item.sources
-        )
-        title_supports_identifier = any(
-            (topic and topic in _local_compact(title))
-            or (not topic and (requested or prepared.topic is not None))
-            for topic in topics
-        )
-        scope: set[str] = set()
-        excerpts = []
-        for fragment in _LOCAL_CLAUSE_BREAK.split(match.item.text):
+        title_terms = _local_compact(title)
+        formal = any(source.evidence_id is not None for source in match.item.sources)
+        passages = []
+        known_subjects: set[str] = set()
+        for fragment in _LOCAL_EVIDENCE_BREAK.split(match.item.text):
             clause = fragment.strip()
             if not clause:
                 continue
             subjects = _local_subjects(clause)
-            if subjects:
-                scope = subjects
-            if requested and not (requested & scope) and (scope or not formal):
+            caption = _local_identifier_caption(clause)
+            boundary = subjects or (_local_codes(clause) if caption and not formal else set())
+            known_subjects.update(boundary)
+            passages.append((clause, subjects, boundary, caption))
+        # 题名只定位无正文编号的正式字段，正文编号优先，即使它在字段之后。
+        scope = known_subjects if len(known_subjects) == 1 else set()
+        if formal and not known_subjects:
+            scope = _local_codes(title)
+
+        excerpts = []
+        answered: set[int | str] = set()
+        for clause, subjects, boundary, caption in passages:
+            if boundary:
+                scope = boundary
+            if requested and not (requested & scope):
+                continue
+            if lookup and requested & subjects:
+                excerpts.append(clause)
+                answered.update(requested & subjects)
+                continue
+            if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
             compact = _local_compact(clause)
-            responsive = bool(requested & subjects) if not fields else any(
-                phrase in compact for phrase in phrases
-            )
-            if not responsive and title_supports_identifier:
-                responsive = bool(subjects) or _local_identifier_caption(clause)
-            if responsive:
+            covered = set()
+            for number, field in enumerate(fields):
+                if field.subjects and (not scope or not scope <= field.subjects):
+                    continue
+                value = compact.partition(field.phrase)[2].strip(":=")
+                title_match = field.title_topic is not None and (
+                    (field.title_topic and field.title_topic in title_terms)
+                    or (not field.title_topic and (requested or prepared.topic is not None))
+                )
+                if value or (title_match and (subjects or caption)):
+                    covered.add(number)
+            if covered:
                 excerpts.append(clause)
+                answered.update(covered)
         if excerpts:
-            yield index, "\n".join(excerpts)
+            yield index, "\n".join(excerpts), answered
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -852,11 +914,24 @@ class AskRequest:
     def local_answer(self, prepared: Prepared) -> str:
         if not prepared.matches:
             return NO_EVIDENCE
-        selected = list(_local_evidence(prepared))[:3]
+        available = list(_local_evidence(prepared))
+        selected: dict[int, str] = {}
+        answered: set[int | str] = set()
+        # 先覆盖不同字段，再用余下名额补充相关证据。标号沿用检索数组位置。
+        for index, excerpt, fields in available:
+            if fields - answered:
+                selected[index] = excerpt
+                answered.update(fields)
+            if len(selected) == 3:
+                break
+        for index, excerpt, _ in available:
+            if len(selected) == 3:
+                break
+            selected.setdefault(index, excerpt)
         # 原文中看似引文的标号只能作为原文展示，不能引用其他检索片段。
         return "\n".join(
             f"{MARKER.sub(lambda marker: f'［{marker[1]}］', excerpt)}[{index}]"
-            for index, excerpt in selected
+            for index, excerpt in sorted(selected.items())
         ) or NO_EVIDENCE
 
     def record_first(self, protocol: str) -> None:

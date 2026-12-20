@@ -92,6 +92,7 @@ def test_demo_refuses_an_inaccessible_fact_despite_a_shared_code(offline_library
     visible = upload(users, "装卸.md", "SD-3852 卸车月台：北区七号。")
     hidden = upload(users, "保管.md", "SD-3852 样本保管地点：独立恒温柜。", restricted=True)
     process = upload(users, "流程.md", "SD-3852 样本保管流程：每周巡查。")
+    missing = upload(users, "未记载.md", "SD-3852 样本保管地点：未记载。")
     upload(users, "另一批记录.md", "SD-3853 样本保管地点：中心档案室，关联工单 SD-3852。")
 
     query = "SD-3852 样本保管地点在哪里？"
@@ -108,7 +109,7 @@ def test_demo_refuses_an_inaccessible_fact_despite_a_shared_code(offline_library
         assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
         assert refusal["citations"] == []
     assert documents(allowed) == {hidden} and "独立恒温柜" in allowed["answer"]
-    assert documents(lookup) == {visible, process} and "SD-3852" in lookup["answer"]
+    assert documents(lookup) == {visible, process, missing} and "SD-3852" in lookup["answer"]
     assert "SD-3853" not in lookup["answer"]
     assert documents(short) == {visible} and "北区七号" in short["answer"]
 
@@ -119,13 +120,20 @@ def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
     users = offline_library
     doc = upload(
         users, "分批校准.md",
-        "KT-4208 调试周期：18 天。\nKT-4209 调试周期：71 天，关联工单 KT-4208。",
+        "KT-4208 调试周期：18 天。负载：300 千克。\n"
+        "生产批次 KT-4209\n调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
     )
     parent = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 调试周期是多少？")
     followup = stream_answer(users.client.post(
         questions(users.space_id, True), headers=users.parent.auth,
         json={"question": "刚才提到的调试周期再确认一下。", "parent_question_id": parent["id"]},
     ))
+    combined = sync_answer(
+        users.client, users.space_id, users.parent.auth, "KT-4208 的调试周期是多少？KT-4209 的负载是多少？",
+    )
+    assert documents(combined) == {doc}
+    assert "18 天" in combined["answer"] and "1,250 千克" in combined["answer"]
+    assert "71 天" not in combined["answer"] and "300 千克" not in combined["answer"]
     for answer in (parent, followup):
         assert documents(answer) == {doc}
         assert "18 天" in answer["answer"] and "71 天" not in answer["answer"]
@@ -136,6 +144,23 @@ def test_demo_does_not_treat_a_referenced_standard_as_the_record_identifier(
 ) -> None:
     users = offline_library
     upload(users, "样本保管记录.md", "适用标准 ISO9001。")
+    upload(users, "样本保管记录附页.md", "设备型号 ZX-65。")
     answer = sync_answer(users.client, users.space_id, users.parent.auth, "样本保管记录的编号是什么？")
     assert answer["answer"] == "当前空间没有可用于回答这个问题的资料。"
     assert answer["citations"] == []
+
+def test_demo_covers_both_fields_when_three_candidates_repeat_one_field(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    copies = {
+        upload(users, f"巡回记录{ordinal}.md", "PF-6133 巡检周期：11 天。")
+        for ordinal in range(3)
+    }
+    quantity = upload(users, "发运总量.md", "PF-6133 出库数量：1,250 件。")
+    answer = sync_answer(
+        users.client, users.space_id, users.parent.auth, "PF-6133 出库数量与巡检周期分别是多少？",
+    )
+    assert quantity in documents(answer)
+    assert documents(answer) & copies
+    assert "1,250 件" in answer["answer"] and "11 天" in answer["answer"]
