@@ -385,7 +385,7 @@ def index_rows(
             "dimensions": len(vector),
             "vector": dumps(vector, separators=(",", ":")),
             "terms": " ".join(sorted(search_terms(f"{item.filename} {item.text}"))),
-            "sources": [list(source) for source in item.sources],
+            "sources": [list(source.index_fields()) for source in item.sources],
         }
         for key, (item, vector) in items.items()
     ]
@@ -553,6 +553,22 @@ def lexical_weight(query: set[str], lexemes: str) -> float:
     return 0.0
 
 
+def _decode_source(row: list[Any]) -> Source:
+    page, box, text, evidence, *metadata = row
+    spans = None
+    if len(metadata) == 1 and isinstance(raw := metadata[0], list) and all(
+        isinstance(pair, list) and len(pair) == 2
+        and all(type(index) is int for index in pair)
+        and 0 <= pair[0] < pair[1] <= len(text)
+        and (pair[0] == 0 or text[pair[0] - 1] == "\n")
+        and (pair[1] == len(text) or text[pair[1]] == "\n")
+        and "\n" not in text[pair[0]:pair[1]]
+        for pair in raw
+    ):
+        spans = tuple((start, end) for start, end in raw)
+    return Source(page, tuple(box), text, evidence, spans)
+
+
 def rank(
     db: Session,
     context: PermissionContext,
@@ -610,9 +626,7 @@ def rank(
     matches = []
     for key in sorted(scores, key=lambda item: (-scores[item], item))[:RESULT_LIMIT]:
         row = excerpts[key]
-        sources = tuple(
-            Source(page, tuple(box), text, evidence) for page, box, text, evidence in row.sources
-        )
+        sources = tuple(_decode_source(source) for source in row.sources)
         matches.append(Match(
             Material(row.document_id, row.filename, sources),
             Stamp(row.recognition_id, row.document_version, row.fact_revision),

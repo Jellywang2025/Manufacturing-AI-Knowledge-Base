@@ -6,7 +6,9 @@ from decimal import Decimal
 from hashlib import sha256
 from json import dumps, loads
 from math import dist, sqrt
+from pathlib import PurePath
 from typing import Any, NamedTuple
+from unicodedata import east_asian_width
 
 from sqlalchemy import Select, cast, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -19,6 +21,7 @@ from app.core.policy import (
     current_web_credential_condition,
 )
 from app.infra.pgvector import Vector, quoted_schema, vector_schema
+from app.modules.knowledge._qa_boundaries import outer_positions
 from app.modules.knowledge.models import Access, Document, Scope, Space, SpaceMember, UserGrant
 from app.modules.knowledge.ocr_release import scan_material_text
 from app.modules.knowledge.permissions import (
@@ -96,6 +99,10 @@ class Source(NamedTuple):
     bbox: tuple[float, float, float, float]
     excerpt: str
     evidence_id: int | None = None
+    inline_spans: tuple[tuple[int, int], ...] | None = None
+
+    def index_fields(self) -> tuple[Any, ...]:
+        return self[:4] if self.inline_spans is None else tuple(self)
 
 
 class ReviewedRegion(NamedTuple):
@@ -124,7 +131,8 @@ class Material:
         return "\n".join(source.excerpt for source in self.sources)
 
     def digest(self, model: str) -> str:
-        identity = dumps([model, self.document_id, self.filename, self.sources], ensure_ascii=False)
+        sources = [source.index_fields() for source in self.sources]
+        identity = dumps([model, self.document_id, self.filename, sources], ensure_ascii=False)
         return sha256(identity.encode()).hexdigest()
 
 
@@ -259,35 +267,61 @@ def recognized_material(
     pages: Iterable[RecognitionPage],
     excluded: ReviewExclusions | None = None,
 ) -> Iterable[Material]:
+    from app.modules.knowledge.office_parser import MIME_TYPES, ROW_CAPACITY
+
+    office_rows = PurePath(filename).suffix.casefold() in MIME_TYPES
+    endings: list[str] = []
+    previous_full = False
     for page in pages:
         excerpts = []
         boxes = []
+        inline_spans = []
         size = 0
         for line in page.lines:
+            raw = line.text
+            original = raw.strip()
+            # 即使正文会过滤，也要先经过原文边界扫描。这里不会保存被过滤的文字。
+            fully_visible = sum(1 for _ in outer_positions(raw, endings)) == len(raw)
+            # Office 行可能是渲染换行。满宽行及其紧接的行没有完整原始行证明。
+            full = office_rows and sum(
+                2 if east_asian_width(char) in {"W", "F", "A"} else 1 for char in raw
+            ) >= ROW_CAPACITY - 1
+            complete = fully_visible and not (full or previous_full)
+            previous_full = full
             if quality_issue([line]):
                 continue
-            text = excluded.clear_text(line) if excluded is not None else line.text.strip()
+            text = excluded.clear_text(line) if excluded is not None else original
             if page.source == "LOCAL_CPU":
                 text = scan_material_text(text)
+            inline = (
+                complete and text == original and len(text) <= CHUNK_CHARS
+                and (":" in text or "：" in text) and "\n" not in text and "\r" not in text
+            )
             for start in range(0, len(text), CHUNK_CHARS):
                 excerpt = text[start : start + CHUNK_CHARS]
                 if excerpts and size + len(excerpt) > CHUNK_CHARS:
                     yield Material(
-                        document_id, filename, (page_source(page.page_no, excerpts, boxes),)
+                        document_id, filename, (page_source(page.page_no, excerpts, boxes, inline_spans),)
                     )
-                    excerpts, boxes, size = [], [], 0
+                    excerpts, boxes, inline_spans, size = [], [], [], 0
+                if inline:
+                    inline_spans.append((size, size + len(excerpt)))
                 excerpts.append(excerpt)
                 boxes.append(line.bbox)
                 size += len(excerpt) + 1
         if excerpts:
-            yield Material(document_id, filename, (page_source(page.page_no, excerpts, boxes),))
+            yield Material(document_id, filename, (page_source(page.page_no, excerpts, boxes, inline_spans),))
 
 
 def page_source(
-    page: int, text: list[str], boxes: list[tuple[float, float, float, float]]
+    page: int, text: list[str], boxes: list[tuple[float, float, float, float]],
+    inline_spans: list[tuple[int, int]],
 ) -> Source:
     left, top, right, bottom = zip(*boxes, strict=True)
-    return Source(page, (min(left), min(top), max(right), max(bottom)), "\n".join(text))
+    return Source(
+        page, (min(left), min(top), max(right), max(bottom)), "\n".join(text),
+        inline_spans=tuple(inline_spans),
+    )
 
 
 def formal_source(row: FormalEvidence) -> Source | None:

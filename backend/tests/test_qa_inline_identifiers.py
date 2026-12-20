@@ -1,17 +1,32 @@
 """本地演示问答只能引用同句明确归属的英文字段编号。"""
 
-import pytest
+from collections.abc import Iterator
+from typing import cast
 
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.modules.knowledge import qa_index, qa_material
+from app.modules.knowledge.qa_models import Embedding
+from app.modules.knowledge.review_source import SourceLine
+from app.modules.knowledge.review_types import RecognitionPage
 from tests import test_qa_offline_evidence
-from tests.knowledge_qa_support import recognized, upload_original
+from tests.knowledge_qa_support import qa_database, recognized, upload_original
 from tests.test_04b_qa_security_contract import (
     assert_history,
     questions,
     stream_answer,
     sync_answer,
 )
-from tests.test_knowledge_library_contract import LibraryUsers, user_access
-from tests.test_system_contract import JsonObject, ObjectId
+from tests.test_knowledge_library_contract import (
+    LibraryUsers,
+    library_users,
+    provision_library,
+    user_access,
+)
+from tests.test_system_contract import JsonObject, ObjectId, OpenClient
 
 offline_library = test_qa_offline_evidence.offline_library
 
@@ -156,9 +171,13 @@ def test_inline_identifier_keeps_qualifier_words_inside_codes(offline_library: L
     assert_original(users, result, document, line, "NO-135.2", box)
 
 
-@pytest.mark.parametrize("terminator", [".", "。"], ids=["ascii", "ideographic"])
+@pytest.mark.parametrize(("terminator", "label"), [
+    pytest.param(".", "工单", id="ascii"),
+    pytest.param("。", "工单", id="ideographic"),
+    pytest.param("。", "工单编号", id="legacy-label"),
+])
 def test_inline_identifier_reconciles_both_supported_subject_labels(
-    offline_library: LibraryUsers, terminator: str,
+    offline_library: LibraryUsers, terminator: str, label: str,
 ) -> None:
     users = offline_library
     for filename, lines in (
@@ -166,7 +185,7 @@ def test_inline_identifier_reconciles_both_supported_subject_labels(
             "中英文主体取材冲突.md",
             (
                 "Work order AB-506: acceptance stamp CP-906.\n"
-                f"工单 AB-506: acceptance stamp CP-907{terminator}"
+                f"{label} AB-506: acceptance stamp CP-907{terminator}"
             ),
         ),
         (
@@ -241,3 +260,127 @@ def test_inline_identifier_does_not_merge_two_explicit_field_names(
     for result in (separately, streamed):
         assert result["citations"] == [] and "CP-911" not in result["answer"]
         assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.fixture(params=[
+    pytest.param("sqlite", id="sqlite"),
+    pytest.param("postgresql", marks=pytest.mark.slow, id="postgresql"),
+])
+def inline_boundary_library(
+    request: pytest.FixtureRequest, open_client: OpenClient, isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[LibraryUsers]:
+    if request.param == "sqlite":
+        users: LibraryUsers = request.getfixturevalue("offline_library")
+        assert_inline_dialect(users, "sqlite")
+        yield users
+        return
+    with qa_database() as url:
+        monkeypatch.setenv("DATABASE_URL", url)
+        monkeypatch.setenv("LLM_MOCK_MODE", "true")
+        with open_client() as client:
+            token, workspace = provision_library(client, isolated_env)
+            users = library_users((client, token, workspace), frozenset({"parent", "child"}))
+            assert_inline_dialect(users, "postgresql")
+            yield users
+
+
+def inline_factory(users: LibraryUsers) -> sessionmaker[Session]:
+    return cast(FastAPI, users.client.app).state.session_factory
+
+
+def assert_inline_dialect(users: LibraryUsers, dialect: str) -> None:
+    with inline_factory(users)() as db:
+        assert db.get_bind().dialect.name == dialect
+
+
+def test_cross_chunk_cannot_treat_a_quoted_declaration_as_direct(
+    inline_boundary_library: LibraryUsers,
+) -> None:
+    users = inline_boundary_library
+
+    prefix = "\n".join(["x" * 58] * 20)
+    suffix = "\n".join(["y" * 58] * 21)
+    following = "Review record AB-514: acceptance stamp CP-914."
+    for subject, stamp, opening, closing in (
+        ("AB-513", "CP-913", ".", "."),
+        ("AB-512", "CP-912", '"', '"'),
+        ("AB-515", "CP-915", "(", ")"),
+    ):
+        line = f"Review record {subject}: acceptance stamp {stamp}."
+        original = f"{prefix}\n{opening}\n{line}\n{suffix}\n{closing}\n"
+        if subject == "AB-512":
+            original += following
+        document = upload_original(
+            users.client, users.admin, users.space_id, f"{subject}.md", original.encode(), scope_type="COMPANY",
+        )
+        recognized(users.client, users.parent.auth, document)
+        question = f"{subject} acceptance stamp number?"
+        separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ))
+        for result in (separately, streamed):
+            if opening == ".":
+                citation, = result["citations"]
+                assert citation["document_id"] == document and citation["excerpt"] == line
+                assert stamp in result["answer"]
+            else:
+                assert result["citations"] == [] and stamp not in result["answer"]
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+        # 目标块中没有开闭符，两种拒答不能依靠召回文本局部的标点。
+        with inline_factory(users)() as db:
+            rows = db.scalars(select(Embedding).where(Embedding.document_id == document)).all()
+            source, = [source for row in rows for source in (row.sources or []) if line in source[2]]
+            if opening != ".":
+                assert opening not in source[2] and closing not in source[2]
+            assert len(source) == 5
+            assert (line in [source[2][start:end] for start, end in source[4]]) == (opening == ".")
+
+    after_quote = sync_answer(users.client, users.space_id, users.parent.auth, "AB-514 acceptance stamp number?")
+    citation, = after_quote["citations"]
+    assert citation["excerpt"] == following and "CP-914" in after_quote["answer"]
+    assert_history(users, users.space_id, users.parent.auth, after_quote)
+
+
+def test_legacy_four_field_sources_have_no_new_inline_evidence(
+    inline_boundary_library: LibraryUsers,
+) -> None:
+    users = inline_boundary_library
+    line = "Inspection record MR-311: release stamp VF-420."
+    document, box = upload_line(users, "原始编号.pdf", line)
+    question = "MR-311 release stamp number?"
+    original = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    assert_original(users, original, document, line, "VF-420", box)
+
+    with inline_factory(users).begin() as db:
+        rows = db.scalars(select(Embedding).where(Embedding.document_id == document)).all()
+        assert rows
+        for row in rows:
+            assert row.sources and all(len(source) == 5 for source in row.sources)
+            row.sources = [source[:4] for source in row.sources]
+
+    legacy = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    assert legacy["citations"] == [] and "VF-420" not in legacy["answer"]
+    assert_history(users, users.space_id, users.parent.auth, legacy)
+    assert_history(users, users.space_id, users.parent.auth, original)
+
+
+def test_index_preserves_the_difference_between_original_lines_and_cut_text() -> None:
+    bbox = (0.1, 0.1, 0.2, 0.2)
+    line = "Fixture LR-4802: dispatch tag WM-6224."
+    part = SourceLine(page_no=1, text="x" * qa_material.CHUNK_CHARS + line, confidence=1, bbox=bbox)
+    whole = SourceLine(page_no=1, text=line, confidence=1, bbox=bbox)
+    page = RecognitionPage(page_no=1, source="ELECTRONIC", lines=[part])
+    _, truncated = qa_material.recognized_material(1, "原始行.pdf", [page])
+    complete, = qa_material.recognized_material(1, "原始行.pdf", [page.model_copy(update={"lines": [whole]})])
+    assert truncated.text == complete.text == line
+    assert truncated.sources[0].inline_spans == ()
+    assert complete.sources[0].inline_spans == ((0, len(line)),)
+    assert truncated.digest("test-model") != complete.digest("test-model")
+    for item in (truncated, complete):
+        item_key = item.digest("test-model")
+        data, = qa_index.index_rows([(item, [1.0])], "test-model")
+        assert data["digest"] == item_key
+        assert data["sources"] == [list(item.sources[0].index_fields())]
