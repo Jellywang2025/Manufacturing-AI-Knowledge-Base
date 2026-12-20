@@ -293,6 +293,7 @@ _LOCAL_PROCESS = re.compile(
     r"^(?:的)?(?:(?:核对|核验|审核|检查|登记|记录|确认|计算|校验))?(?:流程|方法|要求|步骤|规则|标准|说明)"
 )
 _LOCAL_GENERIC_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号", "id", "code"})
+_LOCAL_INLINE_LINE_BREAK = re.compile(r"\r\n?|\n")
 _LOCAL_ASCII_LABEL = re.compile(r"[a-z]+(?:\s+[a-z]+)*")
 _LOCAL_ASCII_QUALIFIER = re.compile(
     r"\b(?:not|no|or|nor|either|neither|without|pending|unknown|unconfirmed|unverified)\b"
@@ -344,7 +345,7 @@ def _local_inline_identifier(line: str, *, legacy: bool = False) -> _LocalInline
     if (
         not labeled or (heading and not text[subject.start() - 1].isspace())
         or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
-        or text[value.end():].strip() not in {"", "."}
+        or text[value.end():].strip() not in {"", ".", "。"}
         or not _LOCAL_ASCII_LABEL.fullmatch(field)
         or _LOCAL_ASCII_QUALIFIER.search(f"{heading} {field}") or _LOCAL_REFERENCE_LABEL.search(heading)
         or _LOCAL_NON_IDENTIFIER_LABEL.search(heading)
@@ -728,7 +729,6 @@ class _LocalPassage:
     local_subjects: set[str]
     inline_field: str | None
     caption: bool
-    inline_identifier: _LocalInlineIdentifier | None = None
 
 
 def _local_outer_positions(text: str) -> Iterator[int]:
@@ -897,19 +897,9 @@ def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool]]:
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
-        # 只核对完整原文行，逗号、分号或括注内的限定不能被拆掉后变成确定事实。
-        inline_identifiers = {
-            line: identifier for raw in source.excerpt.splitlines() if (line := raw.strip())
-            and (identifier := _local_inline_identifier(line)) is not None
-        } if source.evidence_id is None else {}
         for fragment, independent_declaration in _local_evidence_clauses(source.excerpt):
             clause = fragment.strip()
             if not clause:
-                continue
-            if identifier := inline_identifiers.get(clause):
-                output.append(_LocalPassage(
-                    source, clause, set(), set(), {identifier.subject}, None, False, identifier,
-                ))
                 continue
             if any(
                 separator[0] == "."
@@ -946,39 +936,49 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
     return output
 
 
+def _local_inline_lines(excerpt: str) -> Iterator[str]:
+    start = 0
+    # 保留完整行，括注、引号、逗号和分号内的限定不能被切掉。
+    for separator in _local_top_level_breaks(excerpt, _LOCAL_INLINE_LINE_BREAK):
+        yield excerpt[start:separator.start()].strip()
+        start = separator.end()
+    yield excerpt[start:].strip()
+
+
 def _local_inline_evidence(
-    candidates: list[tuple[qa_index.Match, list[_LocalPassage]]], question: tuple[str, str],
+    matches: list[qa_index.Match], question: tuple[str, str],
 ) -> list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] | None:
-    if not any(
-        identifier.answers(question) for _, passages in candidates for passage in passages
-        if (identifier := passage.inline_identifier) is not None
-    ):
-        return None
-    # 同一题按已确认的完整字段比较新旧主体标签，禁用普通摘录的前缀匹配。
-    values: set[str] = set()
+    facts: set[tuple[str, str]] = set()
     evidence: list[tuple[int, str, set[int | str], tuple[material.Source, ...]]] = []
-    for index, (_, passages) in enumerate(candidates, 1):
+    for index, match in enumerate(matches, 1):
         sources: dict[material.Source, None] = {}
-        for passage in passages:
-            identifier = passage.inline_identifier
-            source = passage.source
-            if identifier is None and passage.clause in map(str.strip, source.excerpt.splitlines()):
-                identifier = _local_inline_identifier(passage.clause, legacy=True)
-            if identifier is None or not identifier.answers(question):
-                continue
-            values.add(identifier.value)
-            if passage.inline_identifier is not None:
-                # 保留原页与原框，引文只采用已确认归属的英文原文行。
-                sources[source._replace(excerpt=passage.clause)] = None
+        for source in match.item.sources:
+            for line in _local_inline_lines(source.excerpt):
+                original = _local_inline_identifier(line) if source.evidence_id is None else None
+                identifier = original or _local_inline_identifier(line, legacy=True)
+                if identifier is None or not identifier.answers(question):
+                    continue
+                facts.add((identifier.field, identifier.value))
+                if original is not None:
+                    # 保留原页与原框，引文只采用已确认归属的原文行。
+                    sources[source._replace(excerpt=line)] = None
         if sources:
             evidence.append((index, "\n".join(source.excerpt for source in sources), {0}, tuple(sources)))
-    return evidence if len(values) == 1 else []
+    if not evidence:
+        return None
+    # number 仅在完整字段唯一时可作后缀，两个字段的值相同也不能消歧。
+    return evidence if len(facts) == 1 else []
 
 
 def _local_evidence(
     prepared: Prepared,
 ) -> Iterator[tuple[int, str, set[int | str], tuple[material.Source, ...]]]:
     question = REFERENCE.sub("", prepared.question, count=1).strip()
+    if inline_question := _local_inline_identifier_question(question):
+        evidence = _local_inline_evidence(prepared.matches, inline_question)
+        if evidence is not None:
+            yield from evidence
+            return
     requested = _local_codes(question) or _local_codes(prepared.topic or "")
     field_question = (
         prepared.topic if prepared.topic and RESTATEMENT.fullmatch(question) else question
@@ -989,11 +989,6 @@ def _local_evidence(
     lookup = bool(requested) and not questions
 
     candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
-    if inline_question := _local_inline_identifier_question(question):
-        evidence = _local_inline_evidence(candidates, inline_question)
-        if evidence is not None:
-            yield from evidence
-            return
     document_subjects: dict[int, set[str]] = {}
     local_subjects: dict[int, set[str]] = {}
     uncertain_documents: set[int] = set()
@@ -1033,8 +1028,6 @@ def _local_evidence(
             if scope is None or (requested and not (requested & scope)):
                 continue
             clause = passage.clause
-            if passage.inline_identifier is not None:
-                continue
             declared = passage.local_subjects or passage.boundary
             if lookup and declared and requested & declared:
                 excerpts.append(clause)

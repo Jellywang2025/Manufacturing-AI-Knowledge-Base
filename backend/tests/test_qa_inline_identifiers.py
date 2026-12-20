@@ -118,6 +118,7 @@ def test_inline_identifier_requires_exact_owner_field_and_unqualified_value(
             ),
         ),
         ("分号限定.md", "Review record AB-507: acceptance stamp CP-908; unconfirmed."),
+        ("跨行引语.md", '"\nReview record AB-512: acceptance stamp CP-912.\n"'),
     ):
         other = upload_original(
             users.client, users.admin, users.space_id, filename, text.encode(), scope_type="COMPANY",
@@ -136,6 +137,7 @@ def test_inline_identifier_requires_exact_owner_field_and_unqualified_value(
         "AB-505 acceptance stamp number?",
         "AB-506 acceptance stamp number?",
         "AB-507 acceptance stamp number?",
+        "AB-512 acceptance stamp number?",
     )
     for question in negative:
         result = sync_answer(users.client, users.space_id, users.parent.auth, question)
@@ -154,14 +156,17 @@ def test_inline_identifier_keeps_qualifier_words_inside_codes(offline_library: L
     assert_original(users, result, document, line, "NO-135.2", box)
 
 
-def test_inline_identifier_reconciles_both_supported_subject_labels(offline_library: LibraryUsers) -> None:
+@pytest.mark.parametrize("terminator", [".", "。"], ids=["ascii", "ideographic"])
+def test_inline_identifier_reconciles_both_supported_subject_labels(
+    offline_library: LibraryUsers, terminator: str,
+) -> None:
     users = offline_library
     for filename, lines in (
         (
             "中英文主体取材冲突.md",
             (
                 "Work order AB-506: acceptance stamp CP-906.\n"
-                "工单 AB-506: acceptance stamp CP-907."
+                f"工单 AB-506: acceptance stamp CP-907{terminator}"
             ),
         ),
         (
@@ -213,3 +218,26 @@ def test_inline_identifier_ignores_another_field_with_the_same_prefix(
         result = sync_answer(users.client, users.space_id, users.parent.auth, f"{subject} acceptance stamp?")
         assert_original(users, result, document, line, "CP-909", original_box)
         assert nearby not in result["answer"]
+
+
+def test_inline_identifier_does_not_merge_two_explicit_field_names(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    for title, line in (
+        ("标签.md", "Work order AB-511: acceptance stamp CP-911."),
+        ("标签编号.md", "Work order AB-511: acceptance stamp number CP-911."),
+    ):
+        upload_line(users, title, line)
+    unambiguous = sync_answer(users.client, users.space_id, users.parent.auth, "AB-511 acceptance stamp?")
+    assert [source["excerpt"] for source in unambiguous["citations"]] == [
+        "Work order AB-511: acceptance stamp CP-911.",
+    ]
+    question = "AB-511 acceptance stamp number?"
+    separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    for result in (separately, streamed):
+        assert result["citations"] == [] and "CP-911" not in result["answer"]
+        assert_history(users, users.space_id, users.parent.auth, result)
