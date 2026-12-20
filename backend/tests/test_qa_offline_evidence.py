@@ -92,7 +92,7 @@ def test_demo_refuses_an_inaccessible_fact_despite_a_shared_code(offline_library
     visible = upload(users, "装卸.md", "SD-3852 卸车月台：北区七号。")
     hidden = upload(users, "保管.md", "SD-3852 样本保管地点：独立恒温柜。", restricted=True)
     process = upload(users, "流程.md", "SD-3852 样本保管流程：每周巡查。")
-    missing = upload(users, "未记载.md", "SD-3852 样本保管地点：未记载。")
+    missing = upload(users, "未记载.md", "SD-3852 样本保管地点由双方确认。")
     upload(users, "另一批记录.md", "SD-3853 样本保管地点：中心档案室，关联工单 SD-3852。")
 
     query = "SD-3852 样本保管地点在哪里？"
@@ -120,7 +120,7 @@ def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
     users = offline_library
     doc = upload(
         users, "分批校准.md",
-        "巡回记录：KT-4208 调试周期：18 天。负载：300 千克。\n"
+        "工单 KT-4208 调试周期：18 天。调试周期须经班组批准。负载：300 千克。\n"
         "巡回记录：KT-4209 调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
     )
     parent = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 调试周期是多少？")
@@ -137,6 +137,7 @@ def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
     for answer in (parent, followup):
         assert documents(answer) == {doc}
         assert "18 天" in answer["answer"] and "71 天" not in answer["answer"]
+        assert "批准" not in answer["answer"]
 
 
 def test_demo_does_not_treat_a_referenced_standard_as_the_record_identifier(
@@ -150,6 +151,7 @@ def test_demo_does_not_treat_a_referenced_standard_as_the_record_identifier(
     assert answer["citations"] == []
 
     upload(users, "设备验收单.md", "批次编号 QX-108。")
+    upload(users, "设备验收单附页.md", "复核人员 HR-21。")
     mismatched = sync_answer(
         users.client, users.space_id, users.parent.auth, "设备验收单的验收编号是什么？",
     )
@@ -166,10 +168,12 @@ def test_demo_covers_both_fields_when_three_candidates_repeat_one_field(
         for ordinal in range(3)
     }
     process = upload(users, "清点流程.md", "PF-6133 出库数量核对流程：每班登记。")
+    placeholder = upload(users, "数量占位.md", "PF-6133 出库数量：[2]。")
     quantity = upload(users, "发运总量.md", "PF-6133 出库数量：1,250 件。")
     answer = sync_answer(
         users.client, users.space_id, users.parent.auth, "PF-6133 出库数量与巡检周期分别是多少？",
     )
-    assert quantity in documents(answer) and process not in documents(answer)
+    assert quantity in documents(answer)
+    assert documents(answer).isdisjoint({process, placeholder})
     assert documents(answer) & copies
     assert "1,250 件" in answer["answer"] and "11 天" in answer["answer"]

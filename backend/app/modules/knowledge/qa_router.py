@@ -230,7 +230,11 @@ _LOCAL_REFERENCE_LABEL = re.compile(
 )
 
 
-_LOCAL_NON_IDENTIFIER_LABEL = re.compile(r"型号|规格|版本|\b(?:model|version|specification)\b")
+_LOCAL_NON_IDENTIFIER_LABEL = re.compile(
+    r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
+    r"\b(?:model|version|specification|operator|reviewer|reviewed|author|employee|by)\b"
+)
+_LOCAL_PLACEHOLDER = re.compile(r"^(?:(?:由|须经|需经|待).*(?:确认|批准|核实|确定|填写)|[-—–/]+)$")
 _LOCAL_UNAVAILABLE = re.compile(
     r"未(?:记载|记录|注明|填写|提供|核实|确认|公布)|(?:暂|尚)无|"
     r"未知|待(?:填写|核实|确认|补充)|另行(?:确定|提供|约定)|"
@@ -300,12 +304,15 @@ def _local_requested_fields(
     inherited = _local_fields(topic or "")
     for field_text, subjects, quantity in questions:
         phrase = _local_compact(field_text)
+        previous = [(codes, numeric) for old, codes, numeric in inherited if _local_compact(old) == phrase]
         if not subjects:
-            subjects = set().union(*(
-                codes for old, codes, _ in inherited if _local_compact(old) == phrase
-            ))
+            subjects = {code for codes, _ in previous for code in codes}
             if not subjects and len(requested) == 1:
                 subjects = requested
+        quantity = quantity or any(
+            numeric and (not codes or not subjects or bool(codes & subjects))
+            for codes, numeric in previous
+        )
         if not subjects and len(requested) > 1:
             continue
         label = _LOCAL_ID_LABEL.search(field_text)
@@ -320,19 +327,20 @@ def _local_requested_fields(
 def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
     text = normalize("NFKC", clause).casefold()
     first = qa_index.WORD.search(text)
-    return {
-        token[0] for token in _local_code_tokens(text)
-        if (first is not None and first.start() == token.start()) or (
-            (
-                _LOCAL_ID_LABEL.search(text[:token.start()])
-                or (
-                    text[:token.start()].rstrip().endswith(":")
-                    and any(phrase in _local_compact(text[token.end():]) for phrase in phrases)
-                )
-            )
-            and not _LOCAL_REFERENCE_LABEL.search(text[:token.start()])
-        )
-    }
+    subjects = set()
+    for token in _local_code_tokens(text):
+        if first is not None and first.start() == token.start():
+            subjects.add(token[0])
+            continue
+        prefix = text[:token.start()]
+        if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
+            continue
+        before, after = _local_compact(prefix), _local_compact(text[token.end():])
+        if _LOCAL_ID_LABEL.search(prefix) or any(
+            phrase in after and phrase not in before for phrase in phrases
+        ):
+            subjects.add(token[0])
+    return subjects
 
 
 def _local_identifier_caption(clause: str) -> bool:
@@ -348,12 +356,37 @@ def _local_identifier_caption(clause: str) -> bool:
 
 
 def _local_value(intent: _LocalField, compact: str) -> bool:
-    suffix = compact.partition(intent.phrase)[2].strip(":=")
-    if not suffix or _LOCAL_PROCESS.match(suffix):
+    suffix = MARKER.sub("", compact.partition(intent.phrase)[2]).strip(":=")
+    if not suffix or _LOCAL_PROCESS.match(suffix) or _LOCAL_PLACEHOLDER.fullmatch(suffix):
         return False
     if not intent.quantity:
         return True
     return bool(_LOCAL_NUMBER_VALUE.search(suffix))
+
+
+@dataclass(frozen=True)
+class _LocalPassage:
+    source: material.Source
+    clause: str
+    subjects: set[str]
+    boundary: set[str]
+    caption: bool
+
+
+def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
+    output = []
+    for source in match.item.sources:
+        for fragment in _LOCAL_EVIDENCE_BREAK.split(source.excerpt):
+            clause = fragment.strip()
+            if not clause:
+                continue
+            subjects = _local_subjects(clause, phrases)
+            caption = _local_identifier_caption(clause)
+            boundary = subjects or (
+                _local_codes(clause) if caption and source.evidence_id is None else set()
+            )
+            output.append(_LocalPassage(source, clause, subjects, boundary, caption))
+    return output
 
 
 def _local_evidence(
@@ -369,39 +402,37 @@ def _local_evidence(
     phrases = [intent.phrase for intent in fields]
     lookup = bool(requested) and not questions
 
-    for index, match in enumerate(prepared.matches, 1):
+    candidates = [(match, _local_passages(match, phrases)) for match in prepared.matches]
+    document_subjects: dict[int, set[str]] = {}
+    for match, passages in candidates:
+        known = document_subjects.setdefault(match.item.document_id, set())
+        for passage in passages:
+            known.update(passage.boundary)
+
+    for index, (match, passages) in enumerate(candidates, 1):
         title = match.item.filename.rsplit(".", 1)[0]
         title_terms = _local_compact(title)
         formal = any(source.evidence_id is not None for source in match.item.sources)
-        passages = []
-        known_subjects: set[str] = set()
-        for source in match.item.sources:
-            for fragment in _LOCAL_EVIDENCE_BREAK.split(source.excerpt):
-                clause = fragment.strip()
-                if not clause:
-                    continue
-                subjects = _local_subjects(clause, phrases)
-                caption = _local_identifier_caption(clause)
-                boundary = subjects or (_local_codes(clause) if caption and not formal else set())
-                known_subjects.update(boundary)
-                passages.append((source, clause, subjects, boundary, caption))
-        # 题名只定位无正文编号的正式字段，正文编号优先，即使它在字段之后。
-        scope = known_subjects if len(known_subjects) == 1 else set()
-        if formal and not known_subjects:
-            scope = _local_codes(title)
+        known = document_subjects[match.item.document_id]
+        # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
+        # 正式证据缺少编号时才定位归属，并优先采用同件已召回正文的编号。
+        scope = set()
+        if formal:
+            scope = known if len(known) == 1 else (_local_codes(title) if not known else set())
 
         excerpts = []
         sources: dict[material.Source, None] = {}
         answered: set[int | str] = set()
-        for source, clause, subjects, boundary, caption in passages:
-            if boundary:
-                scope = boundary
+        for passage in passages:
+            if passage.boundary:
+                scope = passage.boundary
             if requested and not (requested & scope):
                 continue
-            if lookup and requested & subjects:
+            clause = passage.clause
+            if lookup and requested & passage.subjects:
                 excerpts.append(clause)
-                sources[source] = None
-                answered.update(requested & subjects)
+                sources[passage.source] = None
+                answered.update(requested & passage.subjects)
                 continue
             if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
@@ -414,15 +445,19 @@ def _local_evidence(
                     (intent.title_topic and intent.title_topic in title_terms)
                     or (not intent.title_topic and (requested or prepared.topic is not None))
                 )
+                caption = passage.caption and not passage.subjects and (
+                    (intent.title_topic and intent.title_topic in compact)
+                    or (len(passages) == 1 and clause.isascii()
+                        and len(qa_index.WORD.findall(clause.casefold())) >= 3)
+                )
                 identifier = title_match and (
-                    (caption and not subjects)
-                    or (bool(subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
+                    caption or (bool(passage.subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
                 )
                 if _local_value(intent, compact) or identifier:
                     covered.add(number)
             if covered:
                 excerpts.append(clause)
-                sources[source] = None
+                sources[passage.source] = None
                 answered.update(covered)
         if excerpts:
             yield index, "\n".join(excerpts), answered, tuple(sources)
