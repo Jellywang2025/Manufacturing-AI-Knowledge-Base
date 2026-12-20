@@ -960,3 +960,24 @@ def test_demo_quotes_an_ordinary_field_that_discusses_a_number(
         )
         assert detail.status_code == 200
         assert detail.json() == citation
+
+
+@pytest.mark.parametrize("declaration", [
+    "为工单、\n型号。\n复检间隔：12 天。",
+    "为工单、\r\n型号。\r\n复检间隔：12 天。",
+    "为工单（",
+])
+def test_demo_does_not_confirm_an_incomplete_type_declaration(
+    offline_library: LibraryUsers, declaration: str,
+) -> None:
+    users = offline_library
+    upload(users, "未完成的编号类型声明.md", f"工单 XV-910。编号：XV-911 {declaration}")
+    for question in ("XV-911", "XV-911 的复检间隔是多少？", "XV-910 的复检间隔是多少？"):
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=False)
+        for result in (synced, streamed):
+            assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+            assert result["citations"] == []
+            assert_history(users, users.space_id, users.parent.auth, result)

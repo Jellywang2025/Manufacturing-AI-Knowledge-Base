@@ -377,11 +377,16 @@ def _local_word_apostrophe(text: str, index: int) -> bool:
 
 def _local_identity_value_conflicts(value: str) -> bool:
     value = value.strip()
+    if closing := _LOCAL_PAIRED_MARKS.get(value[:1]):
+        end = _local_field_end(value, len(value))
+        if value[end - 1:end] == closing:
+            value = value[:end]
     while len(value) > 1 and _LOCAL_PAIRED_MARKS.get(value[0]) == value[-1]:
         if any(not value[index].isspace() for index in _local_outer_positions(value)):
             break
         value = value[1:-1].strip()
     body = "".join(value[index] for index in _local_outer_positions(value)).strip(" .")
+    body = body[:_local_field_end(body, len(body))]
     denial = _LOCAL_IDENTITY_DENIAL.match(body)
     if denial:
         reference = _LOCAL_IDENTITY_REFERENCE.match(body, denial.end())
@@ -721,7 +726,7 @@ def _local_field_parts(text: str) -> Iterator[str]:
         if part := text[start:end].strip():
             yield part
         start = next_start
-    if part := text[start:_local_field_end(text, len(text))].strip():
+    if part := text[start:].strip():
         yield part
 
 
