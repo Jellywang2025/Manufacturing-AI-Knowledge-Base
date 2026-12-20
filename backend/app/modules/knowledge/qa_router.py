@@ -7,6 +7,7 @@ from json import dumps
 from logging import getLogger
 from time import perf_counter, sleep
 from typing import Annotated, Any
+from unicodedata import normalize
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -214,6 +215,77 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
         return True
     terms = qa_index.search_terms(FOLLOWUP_SUFFIX.sub("", field))
     return bool(qa_index.lexical_weight(terms, " ".join(qa_index.search_terms(text))))
+
+
+_LOCAL_CLAUSE_BREAK = re.compile(r"[。；;！？!?，,、\n]+")
+_LOCAL_QUESTION_END = re.compile(r"(?:在哪里|在哪儿|在哪|多少)$")
+_LOCAL_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号"})
+
+
+def _local_codes(text: str) -> set[str]:
+    return {
+        word for word in qa_index.WORD.findall(normalize("NFKC", text).casefold())
+        if word.isascii() and any(char.isalpha() for char in word) and any(char.isdigit() for char in word)
+    }
+
+
+def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, qa_index.Match]]:
+    question = REFERENCE.sub("", prepared.question, count=1).strip()
+    if prepared.topic is not None and RESTATEMENT.fullmatch(question):
+        yield from enumerate(prepared.matches, 1)
+        return
+
+    requested = _local_codes(question)
+    fields = [
+        {
+            term for term in qa_index.search_terms(
+                _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", clause.strip()))
+            )
+            if not any(char.isdigit() for char in term)
+            and not (term.startswith("的") or term.endswith("的"))
+        }
+        for clause in _LOCAL_CLAUSE_BREAK.split(question)
+    ]
+    fields = [field for field in fields if field]
+    matches = [
+        (index, match, _local_codes(match.item.text))
+        for index, match in enumerate(prepared.matches, 1)
+    ]
+    addressed_documents = {
+        match.item.document_id for _, match, codes in matches if codes & requested
+    }
+    for index, match, codes in matches:
+        if not fields:
+            if requested & codes:
+                yield index, match
+            continue
+
+        text_terms = " ".join(qa_index.search_terms(match.item.text))
+        responsive = any(qa_index.lexical_weight(field, text_terms) for field in fields)
+        title = match.item.filename.rsplit(".", 1)[0]
+        if requested and not (requested & codes):
+            if codes:
+                continue
+            # 已核准的独立事实片段可能不重复资料编号。原件题名只定位归属，不能提供字段值。
+            addressed_formal = (
+                responsive and bool(requested & _local_codes(title))
+                and any(source.evidence_id is not None for source in match.item.sources)
+            )
+            if match.item.document_id not in addressed_documents and not addressed_formal:
+                continue
+
+        if not responsive and codes:
+            # 编号类问句可以按题名定位资料，但答复的编号须在当前证据正文中。
+            title_terms = " ".join(qa_index.search_terms(title))
+            responsive = any(
+                field & _LOCAL_ID_FIELDS and (
+                    (field <= _LOCAL_ID_FIELDS and (requested or prepared.topic is not None))
+                    or qa_index.lexical_weight(field - _LOCAL_ID_FIELDS, title_terms)
+                )
+                for field in fields
+            )
+        if responsive:
+            yield index, match
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -737,9 +809,12 @@ class AskRequest:
     def local_answer(self, prepared: Prepared) -> str:
         if not prepared.matches:
             return NO_EVIDENCE
+        selected = list(_local_evidence(prepared))[:3]
+        # 原文中看似引文的标号只能作为原文展示，不能引用其他检索片段。
         return "\n".join(
-            f"{match.item.text}[{index}]" for index, match in enumerate(prepared.matches[:3], 1)
-        )
+            f"{MARKER.sub(lambda marker: f'［{marker[1]}］', match.item.text)}[{index}]"
+            for index, match in selected
+        ) or NO_EVIDENCE
 
     def record_first(self, protocol: str) -> None:
         if not self.first_sent:
