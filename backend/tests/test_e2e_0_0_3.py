@@ -907,11 +907,24 @@ def order_to_cash_public_journey(
         def ask_with_materials(actor: Account) -> tuple[JsonObject, str]:
             offset = len(local_model)
             result = ask(client, actor.auth, documents, question)
-            materials = [
-                material
-                for request in local_model[offset:]
-                for material in (numbered_qa_materials(json.loads(request)) or {}).values()
-            ]
+            materials = []
+            safe_question = question.replace(INTERNAL_MARKER, "", 1)
+            for payload in local_model[offset:]:
+                request = json.loads(payload)
+                numbered = numbered_qa_materials(request)
+                if numbered is not None:
+                    materials.extend(numbered.values())
+                    user_message = request["messages"][1]
+                    user_input = json.loads(user_message["content"])
+                    if user_input.get("问题") == question:
+                        user_input["问题"] = safe_question
+                        user_message["content"] = serialized(user_input)
+                elif "messages" not in request and request.get("input") == [question]:
+                    request["input"] = [safe_question]
+                sent = serialized(request)
+                no_material(sent, archive_name, INTERNAL_MARKER)
+                if actor == employee:
+                    no_material(sent, PRIVATE_FILE, PRIVATE_AMOUNT, PRIVATE_TEXT)
             assert materials, "问答模型须实际收到已授权且有编号的资料"
             return result, "\n\n".join(materials)
 
@@ -932,9 +945,9 @@ def order_to_cash_public_journey(
             } <= web_anchors
             assert re.search(r"\[[1-9][0-9]*\]", web_citations["answer"])
             web_output = serialized([web_citations["answer"], web_citations["citations"]])
-            no_material(web_output + model_materials, archive_name, INTERNAL_MARKER)
+            no_material(web_output, archive_name, INTERNAL_MARKER)
             if actor == employee:
-                no_material(web_output + model_materials, PRIVATE_FILE, PRIVATE_AMOUNT, PRIVATE_TEXT)
+                no_material(web_output, PRIVATE_FILE, PRIVATE_AMOUNT, PRIVATE_TEXT)
                 local_model.cite_qa_materials = False
                 try:
                     uncited, uncited_materials = ask_with_materials(actor)
