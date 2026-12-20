@@ -237,6 +237,7 @@ _LOCAL_IDENTITY_REFERENCE = re.compile(r"(?:本|此|该)(?:" + _LOCAL_OBJECT_ROL
 _LOCAL_UNBOUND_REFERENCE = re.compile(r"^(?:其|该(?:" + _LOCAL_OBJECT_ROLES + r"|件))")
 _LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
 _LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
+_LOCAL_ADJACENT_FIELD = re.compile(r"(?:^|(?<=[\s,，、]))[^\W\d]\w*\s*[:=]")
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
     r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
@@ -269,6 +270,9 @@ _LOCAL_PAIRED_MARKS = {
     **_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’", '"': '"', "'": "'",
 }
 _LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
+_LOCAL_IDENTITY_DENIAL = re.compile(
+    r"^(?:并|也)?(?:非|不是|不属于|不对应|(?:不能|无法|尚未)(?:确认|确定)(?:是否)?)\s*"
+)
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
     r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
@@ -372,31 +376,32 @@ def _local_word_apostrophe(text: str, index: int) -> bool:
 
 
 def _local_identity_value_conflicts(value: str) -> bool:
-    body = "".join(value[index] for index in _local_outer_positions(value)).strip()
-    if not body:
-        # 独立包住的是字段值本身。已有正文时，尾随括注仍只说明该值。
-        edges = "".join((*_LOCAL_PAIRED_MARKS, *_LOCAL_PAIRED_MARKS.values()))
-        body = value.strip().strip(edges).strip()
-    for reference in _LOCAL_IDENTITY_REFERENCE.finditer(body):
-        suffix = body[reference.end():].strip(" .的")
-        if suffix and not _LOCAL_ID_LABEL.fullmatch(suffix):
-            continue
-        prefix = body[:reference.start()].rstrip()
-        # 字段中明确写出的引用关系不构成编号声明。
-        if not any(link.end() == len(prefix) for link in _LOCAL_REFERENCE_LABEL.finditer(prefix)):
-            return True
+    value = value.strip()
+    while len(value) > 1 and _LOCAL_PAIRED_MARKS.get(value[0]) == value[-1]:
+        if any(not value[index].isspace() for index in _local_outer_positions(value)):
+            break
+        value = value[1:-1].strip()
+    body = "".join(value[index] for index in _local_outer_positions(value)).strip(" .")
+    denial = _LOCAL_IDENTITY_DENIAL.match(body)
+    if denial:
+        reference = _LOCAL_IDENTITY_REFERENCE.match(body, denial.end())
+        if reference:
+            suffix = body[reference.end():].strip().removeprefix("的").lstrip()
+            if not suffix:
+                return True
+            label = _LOCAL_ID_LABEL.search(suffix)
+            if label and (not suffix[:label.start()].strip() or _LOCAL_OBJECT_LABEL.fullmatch(suffix[:label.start()])):
+                return True
     declaration = _LOCAL_TYPE_DECLARATION.match(body)
     return declaration is not None and any(
         label.end() == len(body) for label in _LOCAL_NON_IDENTIFIER_LABEL.finditer(body, declaration.end())
     )
 
 
-def _local_disputes_identity(value: str) -> bool:
-    # 只在同层切开后续字段，分别判定当前字段的完整值。
-    for part in _local_comma_parts(value):
-        part = part.lstrip()
-        label = _LOCAL_INLINE_FIELD.match(part)
-        if _local_identity_value_conflicts(part[label.end():] if label else part):
+def _local_disputes_identity(text: str) -> bool:
+    for part in _local_field_parts(text):
+        field = _LOCAL_INLINE_FIELD.match(part)
+        if _local_identity_value_conflicts(part[field.end():] if field else part):
             return True
     return False
 
@@ -404,19 +409,14 @@ def _local_disputes_identity(value: str) -> bool:
 def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
-        text, *notes = _local_comma_parts(tail[definition.end():])
-        declares_object = _LOCAL_OBJECT_MENTION.search(text) is not None
+        parts = _local_field_parts(tail[definition.end():])
+        text = next(parts, "")
         if "或" in text:
             return text.strip(), True, ""
-        for note in notes:
-            note = note.lstrip()
-            field = _LOCAL_INLINE_FIELD.match(note)
-            if field:
-                if _local_disputes_identity(note[field.end():]):
-                    return text.strip(), True, ""
-            elif (
-                _local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note)
-                or (declares_object and _LOCAL_IDENTITY_REFERENCE.search(note))
+        for note in parts:
+            if _local_disputes_identity(note) or (
+                not _LOCAL_INLINE_FIELD.match(note)
+                and (_local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note))
             ):
                 return text.strip(), True, ""
         return text.strip(), False, ""
@@ -444,7 +444,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
                 competing_type = (
                     "或" in text or any(note.lstrip().startswith("或") for note in notes)
                     or _local_role_alternative(remainder)
-                    or bool(_LOCAL_OBJECT_MENTION.search(text) and _LOCAL_IDENTITY_REFERENCE.search(detail))
+                    or _local_disputes_identity(detail)
                 )
                 conflicting = competing_type or bool(notes and value_role and object_role) or (
                     _LOCAL_TYPE_DECLARATION.match(remainder) is not None
@@ -561,7 +561,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         body = remainder.lstrip(" ,，:=")
         field = _local_first_field(body)
         label = _LOCAL_INLINE_FIELD.match(field)
-        if body and _local_disputes_identity(body[label.end():] if label else body):
+        if _local_disputes_identity(body):
             return None, None
         if labeled or (lead and declared_type):
             if declared_type and not _LOCAL_OBJECT_LABEL.search(declared_type):
@@ -695,11 +695,17 @@ def _local_top_level_commas(text: str) -> Iterator[int]:
         yield separator.start()
 
 
-def _local_comma_parts(text: str) -> Iterator[str]:
+def _local_field_parts(text: str) -> Iterator[str]:
+    # 只在成对标记外拆分。字段头保留在片段中，数字的千分位不视为分隔符。
+    boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
+    boundaries.update((field.start(), field.start()) for field in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD))
     start = 0
-    for end in (*_local_top_level_commas(text), len(text)):
-        yield text[start:end]
-        start = end + 1
+    for end, next_start in sorted(boundaries.items()):
+        if part := text[start:end].strip():
+            yield part
+        start = next_start
+    if part := text[start:].strip():
+        yield part
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:

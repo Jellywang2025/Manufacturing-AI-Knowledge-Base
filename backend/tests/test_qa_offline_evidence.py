@@ -7,7 +7,7 @@ import pytest
 from app.infra.model_gateway import ModelConfig
 from app.modules.knowledge import qa_index, qa_material, qa_router
 from tests.knowledge_qa_support import recognized, upload_original
-from tests.test_04b_qa_security_contract import questions, stream_answer, sync_answer
+from tests.test_04b_qa_security_contract import assert_history, questions, stream_answer, sync_answer
 from tests.test_knowledge_library_contract import (
     LibraryUsers,
     library_users,
@@ -900,3 +900,52 @@ def test_demo_keeps_a_reference_in_the_body_of_an_explicit_field(offline_library
     record = upload(users, "直接归档说明.md", "复查事项：XR-810 归档说明：柜内目录参照此工单。")
     result = sync_answer(users.client, users.space_id, users.parent.auth, "XR-810 的归档说明是什么？")
     assert documents(result) == {record} and "柜内目录参照此工单" in result["answer"]
+
+
+@pytest.mark.parametrize("state", [
+    "“并非本件” 保管地点：恒温柜",
+    "“并非本件”，保管地点：恒温柜",
+    "并非本件的工单编号",
+    "（并非本件的工单编号） 保管地点：恒温柜",
+])
+def test_demo_rejects_an_explicit_identity_denial_before_other_fields(
+    offline_library: LibraryUsers, state: str,
+) -> None:
+    users = offline_library
+    upload(users, "身份否定与相邻字段.md", f"工单 XS-900。编号：XS-901 状态：{state}。复检间隔：12 天。")
+    for question in ("XS-901", "XS-901 的复检间隔是多少？", "XS-900 的复检间隔是多少？"):
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=False)
+        for result in (synced, streamed):
+            assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+            assert result["citations"] == []
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("归档说明", "柜内目录参照了此工单编号"),
+    ("核对说明", "审核人已核对本工单编号"),
+])
+def test_demo_quotes_an_ordinary_field_that_discusses_a_number(
+    offline_library: LibraryUsers, field: str, value: str,
+) -> None:
+    users = offline_library
+    document = upload(users, "明确归属的说明.md", f"复查事项：XT-902 {field}：{value}。复检间隔：23 天。")
+    question = f"XT-902 的{field}是什么？"
+    synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    assert synced["answer"] == streamed["answer"]
+    for result in (synced, streamed):
+        assert value in result["answer"] and "23 天" not in result["answer"]
+        assert documents(result) == {document}
+        assert_history(users, users.space_id, users.parent.auth, result)
+        citation, = result["citations"]
+        detail = users.client.get(
+            f"{questions(users.space_id)}/{result['id']}/citations/{citation['id']}", headers=users.parent.auth,
+        )
+        assert detail.status_code == 200
+        assert detail.json() == citation
