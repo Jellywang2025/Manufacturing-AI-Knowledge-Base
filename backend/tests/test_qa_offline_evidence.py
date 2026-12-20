@@ -190,11 +190,12 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     )
     upload(users, "检验记录.md", "Previous invoice record IN-420.")
     upload(users, "进料检验记录.md", "Outgoing inspection for returned incoming goods XY-601.")
+    upload(users, "进料检验记录备注.md", "Outgoing inspection (unrelated to incoming quality inspection) QA-654.")
     upload(users, "过程界限.md", "AA-101 校准偏差必须在 9 毫米以内（工艺要求）。")
-    upload(users, "复核界限.md", "AA-101 校准偏差须控制在 9 毫米以内并经复核。")
+    upload(users, "复核界限.md", "AA-101 校准偏差须控制在 9 毫米以内方可放行。")
     interval = upload(
         users, "附检验依据.md",
-        "QA-101 工单。\nISO-9001 标准为本工单的检验依据。\n本工单复检间隔：8 天。",
+        "QA-101 工单。\nISO-9001 标准：本工单的检验依据。\n本工单复检间隔：8 天。",
     )
     upload(
         users, "引用工单.md", "AA-101 装箱规格：木箱。\n"
@@ -233,6 +234,9 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     )
     assert documents(qualified) == {incoming, quality}
     assert "XY-602" in qualified["answer"] and "QA-652" in qualified["answer"]
+    general = sync_answer(users.client, users.space_id, users.parent.auth, "检验记录的编号是什么？")
+    assert documents(general) == {incoming, quality, outgoing}
+    assert "QA-653" in general["answer"] and "QA-654" not in general["answer"]
 
     lookup = sync_answer(users.client, users.space_id, users.parent.auth, "AA-101")
     assert heading in documents(lookup)

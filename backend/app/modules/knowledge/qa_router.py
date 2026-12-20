@@ -232,7 +232,7 @@ _LOCAL_QUESTION_END = re.compile(
 _LOCAL_OBJECT_LABEL = re.compile(r"(?:工单|订单|合同|文档|记录|批次|单据)\s*[:=]?\s*$")
 _LOCAL_LIMIT_LABEL = re.compile(
     r"^(?:上限|下限|阈值|限值|限额|最多|最少|至少|至多|最大|最小|"
-    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)(?=$|[并且])"
+    r"(?:不|不得)?(?:超过|高于|低于|大于|小于)|[≤≥<>])|(?:以上|以下|以内)"
 )
 _LOCAL_CAPTION_TYPES = (
     (("交接", "移交"), {"handover", "handoff", "transfer"}),
@@ -252,7 +252,7 @@ _LOCAL_REFERENCE_LABEL = re.compile(
 
 _LOCAL_SCOPE_REFERENCE = re.compile(
     r"^(?:引用|参考|关联|参照|上游|下游|前序|后序|\b(?:reference|related|upstream|downstream|linked)\b)"
-    r"|^(?:标准|规范)(?:为|是|作为).*?(?:依据|参考)"
+    r"|^(?:标准|规范)(?:(?:为|是|作为)|(?=\W|$)).*?(?:依据|参考)"
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
@@ -393,10 +393,13 @@ def _local_value(intent: _LocalField, compact: str) -> bool:
 
 
 def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
-    if topic in _local_compact(clause):
+    heading = re.sub(r"\([^()]*\)", " ", normalize("NFKC", clause).casefold())
+    if "(" in heading or ")" in heading:
+        return False
+    if topic in _local_compact(heading):
         return True
-    # 跨语言定位须保留正文类别及限定语，不能用题名补写正文没有的方向。
-    words = qa_index.WORD.findall(clause.casefold())
+    # 只对齐主标题类别及其限定语。正文括注和题名区位都不参与类别匹配。
+    words = qa_index.WORD.findall(heading)
     for chinese, english in _LOCAL_CAPTION_TYPES:
         role = next((label for label in chinese if label in topic), None)
         if role is None or english.isdisjoint(words):
@@ -409,7 +412,7 @@ def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
         }
         explicit = any(label in topic for labels, _ in _LOCAL_CAPTION_QUALIFIERS for label in labels)
         for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
-            if not explicit and any(label in title for label in labels) and not adjacent & expected:
+            if not explicit and any(f"{label}{role}" in title for label in labels) and not adjacent & expected:
                 break
             for label in labels:
                 if label in qualifiers and adjacent & expected:
