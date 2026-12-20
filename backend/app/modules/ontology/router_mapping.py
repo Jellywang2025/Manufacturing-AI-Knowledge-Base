@@ -1,4 +1,3 @@
-from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePath
 from typing import Annotated
@@ -175,16 +174,19 @@ def validate(
 @router.get("/versions", response_model=list[VersionSummary])
 def list_versions(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
-) -> Sequence[MappingVersion]:
+) -> list[VersionSummary]:
     query = filters.apply(
-        select(MappingVersion).where(
+        select(MappingVersion.id, MappingVersion.created_by, MappingVersion.created_at).where(
             MappingVersion.workspace_id == context.selected_workspace(),
             current_web_operation_condition(context, READ, all_company=True),
         ),
         at=MappingVersion.created_at, status=literal("published"), actor=MappingVersion.created_by,
         text=(MappingVersion.yaml, cast(MappingVersion.id, String)),
     )
-    return page.scalars(db, query, response, MappingVersion.id.desc())
+    return [
+        VersionSummary(id=version_id, created_by=actor_id, created_at=created_at)
+        for version_id, actor_id, created_at in page.rows(db, query, response, MappingVersion.id.desc())
+    ]
 
 
 @router.get("/versions/{version_id}", response_model=VersionView)

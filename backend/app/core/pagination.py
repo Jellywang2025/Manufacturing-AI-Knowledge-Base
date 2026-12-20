@@ -58,20 +58,20 @@ class Page:
         self, db: Session, statement: Select[Row], response: Response, *order: ColumnElement[Any],
         default_limit: int | None = None,
     ) -> list[Row]:
-        ranked = statement.order_by(None).add_columns(
-            func.row_number().over(order_by=order).label("_history_position"),
-        ).cte()
-        total = select(func.count().label("_history_total")).select_from(ranked).cte()
-        page = (
-            select(ranked).order_by(ranked.c._history_position)
-            .offset(self.offset).limit(self.limit or default_limit).subquery()
-        )
+        filtered = statement.order_by(None)
+        # 同一 SQL 快照内分别规划计数与有序取页，计数无需排序或物化页面字段。
+        total = select(func.count().label("_history_total")).select_from(filtered.subquery()).cte()
+        page_rows = filtered.add_columns(func.row_number().over(order_by=order).label("_history_position"))
+        if self.offset:
+            # 同一条语句已取精确总数，越界页无需再次排序或扫描。
+            page_rows = page_rows.where(select(total.c._history_total).scalar_subquery() > self.offset)
+        page = page_rows.order_by(*order).offset(self.offset).limit(self.limit or default_limit).subquery()
         query = (
             select(page, total.c._history_total).select_from(total.outerjoin(page, true()))
             .order_by(page.c._history_position)
         )
         result = db.execute(
-            statement.add_columns(ranked.c._history_position, total.c._history_total)
+            statement.add_columns(page.c._history_position, total.c._history_total)
             .from_statement(query),
         ).all()
         response.headers["X-Total-Count"] = str(result[0][-1])
@@ -89,19 +89,20 @@ ListPage = Annotated[Page, Depends(Page)]
 
 def counted_page(
     db: Session, relation: FromClause, order: tuple[tuple[str, bool], ...], *,
-    limit: int, offset: int,
+    limit: int, offset: int, reuse_rows: bool = True,
 ) -> tuple[list[Mapping[Any, Any]], int]:
     # 总数和页面共用已授权的关系及同一次 SQL 快照，空页也保留总数。
-    rows = select(relation).cte()
+    # 普通历史直接使用同一个子查询声明，数据库可分别规划计数与有序取页。
+    rows = select(relation).cte() if reuse_rows else relation
     count = select(func.count().label("_page_total")).select_from(rows).cte()
 
     def ordering(source: FromClause):
         return [source.c[name].desc() if descending else source.c[name] for name, descending in order]
 
-    page = (
-        select(rows, literal(True).label("_page_has_item"))
-        .order_by(*ordering(rows)).limit(limit).offset(offset).subquery()
-    )
+    page_rows = select(rows, literal(True).label("_page_has_item"))
+    if offset:
+        page_rows = page_rows.where(select(count.c._page_total).scalar_subquery() > offset)
+    page = page_rows.order_by(*ordering(rows)).limit(limit).offset(offset).subquery()
     result = db.execute(
         select(page, count.c._page_total).select_from(count.outerjoin(page, true()))
         .order_by(*ordering(page))

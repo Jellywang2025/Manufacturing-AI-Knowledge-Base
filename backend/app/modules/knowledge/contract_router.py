@@ -11,7 +11,7 @@ from app.core.pagination import counted_page
 from app.core.policy import current_web_operation_condition, require_current_web_session
 from app.infra.db import Database
 from app.modules.knowledge import service
-from app.modules.knowledge.contract_list_queries import contract_rows
+from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
 from app.modules.knowledge.contract_projection_service import (
     automatic,
     contract_page_candidates,
@@ -177,8 +177,8 @@ def list_contracts(
         record_id is not None and (detail_number is None or number not in (None, detail_number))
     ):
         return []
-    with ruling_warehouse(request, db, workspace) as warehouse:
-        draft = Draft.model_validate(version.public_draft)
+    draft = Draft.model_validate(version.public_draft)
+    with contract_warehouse(request, db, workspace, draft) as warehouse:
         projected = contract_rows(
             warehouse, draft,
             exact=detail_number or number, number_search=q, batch_id=source_batch_id,

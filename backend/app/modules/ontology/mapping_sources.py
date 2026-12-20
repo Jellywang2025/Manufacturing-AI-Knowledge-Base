@@ -1,10 +1,12 @@
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from json import dumps
 from pathlib import PurePath
 
-from sqlalchemy import select
+from sqlalchemy import Text, all_, func, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from app.infra.minio_client import StorageProvider
@@ -126,15 +128,32 @@ class Warehouse:
 
 @contextmanager
 def open_warehouse(
-    db: Session, _storage: StorageProvider, workspace_id: int
+    db: Session, _storage: StorageProvider, workspace_id: int, *,
+    source_tables: Collection[str] | None = None,
 ) -> Iterator[Warehouse]:
     batches: dict[str, dict[int, IngestionBatch]] = defaultdict(dict)
-    for batch in db.scalars(
-        select(IngestionBatch)
-        .where(IngestionBatch.workspace_id == workspace_id, IngestionBatch.status == "completed")
-        .order_by(IngestionBatch.id.desc())
-    ):
-        batches[batch.target_table][batch.id] = batch
+    query = select(IngestionBatch).where(
+        IngestionBatch.workspace_id == workspace_id, IngestionBatch.status == "completed",
+    )
+    keys = {table.casefold() for table in source_tables} if source_tables is not None else None
+    if keys is not None:
+        if not keys:
+            yield Warehouse(workspace_id, None, {})
+            return
+        # 只排除已知无关拼写，下一次查询仍能纳入并发提交的目标表别名。
+        targets = query.with_only_columns(IngestionBatch.target_table).distinct()
+        unrelated = sorted(name for name in db.scalars(targets) if name.casefold() not in keys)
+        if unrelated:
+            target_table = IngestionBatch.target_table
+            # 工作空间表名数量没有固定上限，排除集合只绑定一个参数。
+            if db.get_bind().dialect.name == "postgresql":
+                query = query.where(target_table != all_(literal(unrelated, type_=ARRAY(Text()))))
+            else:
+                names = func.json_each(dumps(unrelated)).table_valued("value")
+                query = query.where(target_table.not_in(select(names.c.value)))
+    for batch in db.scalars(query.order_by(IngestionBatch.id.desc())):
+        if keys is None or batch.target_table.casefold() in keys:
+            batches[batch.target_table][batch.id] = batch
 
     if not batches:
         yield Warehouse(workspace_id, None, {})

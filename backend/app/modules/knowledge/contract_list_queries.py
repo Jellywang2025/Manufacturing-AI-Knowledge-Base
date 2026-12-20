@@ -5,6 +5,7 @@ from functools import cache
 from sqlite3 import Connection
 from typing import Any
 
+from fastapi import Request
 from sqlalchemy import (
     Date,
     Integer,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     union_all,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
+from sqlalchemy.orm import Session
 from sqlalchemy.sql.expression import Grouping
 from sqlalchemy.sql.selectable import Subquery
 
@@ -38,7 +40,16 @@ from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_schemas import Binding, Draft
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
+from app.modules.ontology.ruling_sources import ruling_warehouse
 from app.modules.system.models import DataScope
+
+
+def contract_warehouse(request: Request, db: Session, workspace_id: int, draft: Draft):
+    # 历史中的合同与结算只依赖生效映射涵盖的合同表及客户主表。
+    bindings = [binding for binding, _ in contract_projections(draft)]
+    bindings.extend(main_bindings(draft, "customers", {"customer_no", "customer_name"}))
+    tables = {binding.source.table_name for binding in bindings}
+    return ruling_warehouse(request, db, workspace_id, source_tables=tables)
 
 
 def mapped_source(
