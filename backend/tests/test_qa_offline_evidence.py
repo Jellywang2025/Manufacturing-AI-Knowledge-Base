@@ -686,3 +686,43 @@ def test_demo_keeps_unassigned_reference_fields_out_of_the_primary_scope(offline
     result = sync_answer(users.client, users.space_id, users.parent.auth, "DD-430 的复检间隔是多少？")
     assert documents(result) == {confirmed}
     assert "12 天" in result["answer"] and "27" not in result["answer"]
+
+
+def test_demo_does_not_treat_quoted_conflicts_and_negative_choices_as_certain(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    cases = (
+        ("引号内冲突角色.md", "工单 UA-510（「包装箱型号」）。复检间隔：27 天。", "UA-510"),
+        ("型号是否本件未确认.md", "工单 UB-512 或非本件。复检间隔：27 天。", "UB-512"),
+    )
+    for title, text, code in cases:
+        upload(users, title, text)
+        for question in (code, f"{code} 的复检间隔是多少？"):
+            result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+            assert result["citations"] == [] and code not in result["answer"] and "27" not in result["answer"]
+
+
+def test_demo_does_not_inherit_the_referred_objects_field_across_a_sentence(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    cases = (
+        (
+            "直引号内分号.md", '工单 UC-520。关联工单 UC-522"已登记；其复检间隔为 27 天"。',
+            ("UC-520", "UC-522"),
+        ),
+        (
+            "有号关联件的下一句.md", "工单 UD-530。关联工单 UD-532 已登记。其复检间隔为 27 天。",
+            ("UD-530", "UD-532"),
+        ),
+        ("无号关联件的下一句.md", "工单 UE-540。关联工单已登记。其复检间隔为 27 天。", ("UE-540",)),
+        ("编号后冒号引出关联件.md", "工单 UF-550：关联工单（已登记；其复检间隔为 27 天）。", ("UF-550",)),
+    )
+    for title, text, codes in cases:
+        upload(users, title, text)
+        for code in codes:
+            result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+            assert result["citations"] == [] and "27" not in result["answer"]
+    certain = upload(
+        users, "实值与操作附注.md",
+        "工单 UG-560。复检间隔：12 天「操作说明；或在停线后复检」。",
+    )
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "UG-560 的复检间隔是多少？")
+    assert documents(result) == {certain} and "12 天" in result["answer"]

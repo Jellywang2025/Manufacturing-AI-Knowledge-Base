@@ -260,8 +260,11 @@ _LOCAL_SCOPE_REFERENCE = re.compile(
     r"|\s*[:=]\s*[^的以为:=]+的[^以为:=]*(?:依据|参考)$)"
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
+_LOCAL_DECLARATION_BREAK = re.compile(f"(?:{_LOCAL_EVIDENCE_BREAK.pattern})|(?:{_LOCAL_VALUE_PART.pattern})")
 _LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
-_LOCAL_PAIRED_MARKS = {**_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’"}
+_LOCAL_PAIRED_MARKS = {
+    **_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’", '"': '"',
+}
 _LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
@@ -363,14 +366,16 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
     if definition:
         text, *notes = _LOCAL_VALUE_PART.split(tail[definition.end():])
         return text.strip(), "或" in text or any(note.lstrip().startswith("或") for note in notes)
-    closing = _LOCAL_CLOSING_BRACKET.get(tail[:1])
+    closing = _LOCAL_PAIRED_MARKS.get(tail[:1])
     if not closing:
         return "", False
-    endings = [closing]
+    endings = [(closing, False)]
+    ignored = 0
     words: list[str] = []
     for index, char in enumerate(tail[1:], 1):
-        if char == endings[-1]:
-            endings.pop()
+        if char == endings[-1][0]:
+            _, annotation = endings.pop()
+            ignored -= annotation
             if not endings:
                 text, *notes = _LOCAL_VALUE_PART.split("".join(words))
                 detail = ",".join(notes)
@@ -387,8 +392,11 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
                 )
                 return text.strip(), conflicting
         elif nested := _LOCAL_PAIRED_MARKS.get(char):
-            endings.append(nested)
-        elif len(endings) == 1:
+            # 引号保留被引用的角色文字，只有内层注记才从角色声明中排除。
+            annotation = char in _LOCAL_CLOSING_BRACKET
+            endings.append((nested, annotation))
+            ignored += annotation
+        elif not ignored:
             words.append(char)
     return "", True
 
@@ -419,10 +427,9 @@ def _local_references_object(text: str) -> bool:
 
 def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
     text = normalize("NFKC", clause).casefold()
-    if any(
-        _local_role_alternative(part.strip())
-        for section in _LOCAL_EVIDENCE_BREAK.split(text)
-        for part in _LOCAL_VALUE_PART.split(section)
+    if _local_statement_head(text).startswith("其") or _local_role_alternative(text) or any(
+        _local_role_alternative(text[separator.end():])
+        for separator in _local_top_level_breaks(text, _LOCAL_DECLARATION_BREAK)
     ):
         return None, None
     if _local_references_object(text) and any(phrase in _local_compact(text) for phrase in phrases):
@@ -451,6 +458,10 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
             continue
         if _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
+        if _local_role_alternative(tail):
+            return None, None
+        if _local_references_object(tail) and any(phrase in _local_compact(tail) for phrase in phrases):
+            return None, None
         if _LOCAL_SCOPE_REFERENCE.match(tail):
             continue
         lead = first is not None and first.start() == token.start()
