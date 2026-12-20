@@ -822,3 +822,27 @@ def test_demo_treats_a_fullwidth_apostrophe_inside_a_word_as_prose(offline_libra
     record = upload(users, "全角撇号说明.md", "编号：XH-618。It＇s ready；复检间隔：12 天。")
     result = sync_answer(users.client, users.space_id, users.parent.auth, "XH-618 的复检间隔是多少？")
     assert documents(result) == {record} and "12 天" in result["answer"]
+
+
+@pytest.mark.parametrize("status", ["并非此工单", "为包装箱型号"])
+def test_demo_does_not_turn_an_identity_status_into_number_confirmation(
+    offline_library: LibraryUsers, status: str,
+) -> None:
+    users = offline_library
+    upload(users, "编号状态补充.md", f"编号：XJ-801 状态：{status}。复检间隔：12 天。")
+    for question in ("XJ-801", "XJ-801 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "12 天" not in result["answer"] and "XJ-801" not in result["answer"]
+
+
+@pytest.mark.parametrize("evidence", [
+    "编号：XK-802 复检间隔：12 天（仅用于本工单）。",
+    "编号：XK-802 为复核工单，本工单复检间隔：12 天。",
+])
+def test_demo_preserves_same_sentence_facts_with_explicit_subject(
+    offline_library: LibraryUsers, evidence: str,
+) -> None:
+    users = offline_library
+    record = upload(users, "同句字段与用途说明.md", evidence)
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "XK-802 的复检间隔是多少？")
+    assert documents(result) == {record} and "12 天" in result["answer"]

@@ -233,7 +233,7 @@ _LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
 _LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
 _LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
 _LOCAL_CURRENT_OBJECT = re.compile(r"^本" + _LOCAL_OBJECT_ROLES)
-_LOCAL_SELF_REFERENCE = re.compile(r"本(?:" + _LOCAL_OBJECT_ROLES + r"|件)")
+_LOCAL_IDENTITY_REFERENCE = re.compile(r"(?:本|此|该)(?:" + _LOCAL_OBJECT_ROLES + r"|件)")
 _LOCAL_UNBOUND_REFERENCE = re.compile(r"^(?:其|该(?:" + _LOCAL_OBJECT_ROLES + r"|件))")
 _LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
 _LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
@@ -371,17 +371,34 @@ def _local_word_apostrophe(text: str, index: int) -> bool:
     return neighbors.isascii() and neighbors.isalnum()
 
 
+def _local_disputes_identity(value: str) -> bool:
+    # 普通字段值只有正文可改变对象归属，附加用途不重新声明编号。
+    body = "".join(value[index] for index in _local_outer_positions(value)).strip()
+    if _LOCAL_IDENTITY_REFERENCE.search(body):
+        return True
+    declaration = _LOCAL_TYPE_DECLARATION.match(body)
+    return bool(declaration and _LOCAL_NON_IDENTIFIER_LABEL.search(body[declaration.end():]))
+
+
 def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
         text, *notes = _LOCAL_VALUE_PART.split(tail[definition.end():])
         declares_object = _LOCAL_OBJECT_MENTION.search(text) is not None
-        competing_type = "或" in text or any(
-            _local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note)
-            or (declares_object and _LOCAL_SELF_REFERENCE.search(note))
-            for note in notes
-        )
-        return text.strip(), competing_type, ""
+        if "或" in text:
+            return text.strip(), True, ""
+        for note in notes:
+            note = note.lstrip()
+            field = _LOCAL_INLINE_FIELD.match(note)
+            if field:
+                if _local_disputes_identity(note[field.end():]):
+                    return text.strip(), True, ""
+            elif (
+                _local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note)
+                or (declares_object and _LOCAL_IDENTITY_REFERENCE.search(note))
+            ):
+                return text.strip(), True, ""
+        return text.strip(), False, ""
     closing = _LOCAL_PAIRED_MARKS.get(tail[:1])
     if not closing:
         return "", False, tail
@@ -406,7 +423,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
                 competing_type = (
                     "或" in text or any(note.lstrip().startswith("或") for note in notes)
                     or _local_role_alternative(remainder)
-                    or bool(_LOCAL_OBJECT_MENTION.search(text) and _LOCAL_SELF_REFERENCE.search(detail))
+                    or bool(_LOCAL_OBJECT_MENTION.search(text) and _LOCAL_IDENTITY_REFERENCE.search(detail))
                 )
                 conflicting = competing_type or bool(notes and value_role and object_role) or (
                     _LOCAL_TYPE_DECLARATION.match(remainder) is not None
@@ -520,22 +537,20 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
         if relation and tail[relation.end():].lstrip().startswith((":", "=")):
             return None, None
+        body = remainder.lstrip(" ,，:=")
+        field = _local_first_field(body)
+        label = _LOCAL_INLINE_FIELD.match(field)
+        if explicit and body and _local_disputes_identity(body[label.end():] if label else body):
+            return None, None
         if labeled or (lead and declared_type):
             if declared_type and not _LOCAL_OBJECT_LABEL.search(declared_type):
                 return None, None
             # 尾注只证明其声明的类型，后续文字仍需独立证明是该编号的事实。
-            if remainder.strip(" ."):
-                body = remainder.lstrip(" ,，:=")
-                field = _local_first_field(body)
-                label = _LOCAL_INLINE_FIELD.match(field)
-                value = body[label.end():] if label else body
-                if _LOCAL_SELF_REFERENCE.search(value):
+            if body.strip(" .") and not label:
+                compact_field = _local_compact(field)
+                if not any(compact_field.startswith(p) for p in phrases):
                     return None, None
-                if not label:
-                    compact_field = _local_compact(field)
-                    if not any(compact_field.startswith(p) for p in phrases):
-                        return None, None
-                    inline_field = compact_field
+                inline_field = compact_field
         if lead and tail.strip(" .") and not (
             _LOCAL_OBJECT_LABEL.fullmatch(tail.rstrip(".").rstrip())
             or _LOCAL_OBJECT_LABEL.fullmatch(declared_type)
