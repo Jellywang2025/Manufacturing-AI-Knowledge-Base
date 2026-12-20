@@ -726,3 +726,29 @@ def test_demo_does_not_inherit_the_referred_objects_field_across_a_sentence(offl
     )
     result = sync_answer(users.client, users.space_id, users.parent.auth, "UG-560 的复检间隔是多少？")
     assert documents(result) == {certain} and "12 天" in result["answer"]
+
+
+def test_demo_does_not_use_annotation_numbers_or_unproven_ownership(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    cases = (
+        ("次数并非间隔.md", "工单 VA-601。复检间隔：「操作说明；或在停线后复检 27 次」。", "VA-601"),
+        ("主件注记提及关联工单.md", "工单 VB-602（已登记；关联工单复检间隔：27 天）。", "VB-602"),
+        (
+            "该工单未指定.md", "工单 VC-603。关联工单 VC-613 已登记。该工单复检间隔为 27 天。",
+            "VC-603",
+        ),
+        ("非本件声明.md", "工单 VD-604 并非本件。复检间隔：27 天。", "VD-604"),
+    )
+    for title, text, code in cases:
+        upload(users, title, text)
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert result["citations"] == [] and "27" not in result["answer"]
+    lookup = sync_answer(users.client, users.space_id, users.parent.auth, "VD-604")
+    assert lookup["citations"] == [] and "VD-604" not in lookup["answer"]
+
+
+def test_demo_keeps_a_same_sentence_field_with_a_single_clear_owner(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    record = upload(users, "同句明确主体.md", "工单 VE-605，其复检间隔：12 天。")
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "VE-605 的复检间隔是多少？")
+    assert documents(result) == {record} and "12 天" in result["answer"]

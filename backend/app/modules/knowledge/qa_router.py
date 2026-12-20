@@ -232,6 +232,7 @@ _LOCAL_QUESTION_END = re.compile(
 _LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
 _LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
 _LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
+_LOCAL_CURRENT_OBJECT = re.compile(r"^本" + _LOCAL_OBJECT_ROLES)
 _LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
 _LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
 _LOCAL_LIMIT_LABEL = re.compile(
@@ -427,7 +428,7 @@ def _local_references_object(text: str) -> bool:
 
 def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
     text = normalize("NFKC", clause).casefold()
-    if _local_statement_head(text).startswith("其") or _local_role_alternative(text) or any(
+    if _local_role_alternative(text) or any(
         _local_role_alternative(text[separator.end():])
         for separator in _local_top_level_breaks(text, _LOCAL_DECLARATION_BREAK)
     ):
@@ -498,6 +499,13 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
         if relation and tail[relation.end():].lstrip().startswith((":", "=")):
             return None, None
+        if exact_heading and tail.strip(" .") and not _LOCAL_OBJECT_LABEL.search(declared_type):
+            field = _local_first_field(tail.lstrip(" ,，:="))
+            if not _LOCAL_INLINE_FIELD.match(field):
+                compact_field = _local_compact(field)
+                if not any(compact_field.startswith(p) for p in phrases):
+                    return None, None
+                inline_field = compact_field
         if lead and tail.strip(" .") and not (
             _LOCAL_OBJECT_LABEL.fullmatch(tail.rstrip(".").rstrip())
             or _LOCAL_OBJECT_LABEL.fullmatch(declared_type)
@@ -594,15 +602,21 @@ class _LocalPassage:
     caption: bool
 
 
-def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[re.Match[str]]:
-    candidates = {separator.start(): separator for separator in separators.finditer(text)}
+def _local_outer_positions(text: str) -> Iterator[int]:
     endings: list[str] = []
     for index, char in enumerate(normalize("NFKC", char) for char in text):
         if endings and char == endings[-1]:
             endings.pop()
         elif closing := _LOCAL_PAIRED_MARKS.get(char):
             endings.append(closing)
-        elif not endings and index in candidates:
+        elif not endings:
+            yield index
+
+
+def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    candidates = {separator.start(): separator for separator in separators.finditer(text)}
+    for index in _local_outer_positions(text):
+        if index in candidates:
             yield candidates[index]
 
 
@@ -722,8 +736,18 @@ def _local_evidence(
                 continue
             if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
-            compact = _local_compact(clause)
+            fact_clause = clause
+            if passage.source.evidence_id is None:
+                visible = list(_local_outer_positions(clause))
+                compact = _local_compact("".join(clause[index] for index in visible))
+                end = visible[-1] + 1 if visible else 0
+                if MARKER.sub("", clause[end:]).strip():
+                    fact_clause = clause[:end].rstrip()
+            else:
+                compact = _local_compact(clause)
+            inherited_field = _LOCAL_CURRENT_OBJECT.sub("", compact, count=1)
             covered = set()
+            uses_identity = False
             for number, intent in enumerate(fields):
                 if intent.subjects and (not scope or not scope <= intent.subjects):
                     continue
@@ -741,10 +765,15 @@ def _local_evidence(
                 identifier = title_match and (
                     caption or (bool(passage.subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
                 )
-                if _local_value(intent, compact) or identifier:
+                field_bound = (
+                    passage.source.evidence_id is not None or bool(passage.subjects) or not scope
+                    or inherited_field.startswith(intent.phrase)
+                )
+                if identifier or (field_bound and _local_value(intent, compact)):
                     covered.add(number)
+                    uses_identity = uses_identity or bool(identifier)
             if covered:
-                excerpts.append(clause)
+                excerpts.append(clause if uses_identity else fact_clause)
                 sources[passage.source] = None
                 answered.update(covered)
         if excerpts:
