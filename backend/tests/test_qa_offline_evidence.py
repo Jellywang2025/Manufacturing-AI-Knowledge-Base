@@ -786,3 +786,39 @@ def test_demo_does_not_confirm_unproven_identifiers_or_take_values_from_straight
     )
     result = sync_answer(users.client, users.space_id, users.parent.auth, "WE-714 的复检间隔是多少？")
     assert documents(result) == {reference} and "12 天" in result["answer"]
+
+
+@pytest.mark.parametrize("ordinary_prefix", ["停线后，其", "该工单"])
+def test_demo_does_not_resume_an_old_owner_after_an_unbound_reference(
+    offline_library: LibraryUsers, ordinary_prefix: str,
+) -> None:
+    users = offline_library
+    upload(
+        users, "状态之后的工时.md",
+        f"工单 XF-601。关联工单 XF-602 已登记。{ordinary_prefix}复检间隔：12 天。标准工时：27 小时。",
+    )
+    for code in ("XF-601", "XF-602"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的标准工时是多少？")
+        assert result["citations"] == [] and "27" not in result["answer"]
+
+
+@pytest.mark.parametrize("declaration", [
+    "编号：XG-611 为复核工单，并非本件",
+    "编号：XG-611 状态：并非本件",
+    "工单 XG-611（复核工单）状态：并非本件",
+])
+def test_demo_requires_a_declaration_and_its_suffix_to_agree_on_identity(
+    offline_library: LibraryUsers, declaration: str,
+) -> None:
+    users = offline_library
+    upload(users, "声明与状态.md", f"{declaration}。复检间隔：12 天。")
+    for question in ("XG-611", "XG-611 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "12 天" not in result["answer"] and "XG-611" not in result["answer"]
+
+
+def test_demo_treats_a_fullwidth_apostrophe_inside_a_word_as_prose(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    record = upload(users, "全角撇号说明.md", "编号：XH-618。It＇s ready；复检间隔：12 天。")
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "XH-618 的复检间隔是多少？")
+    assert documents(result) == {record} and "12 天" in result["answer"]

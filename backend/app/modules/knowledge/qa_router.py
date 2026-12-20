@@ -233,6 +233,8 @@ _LOCAL_OBJECT_ROLES = r"(?:工单|订单|合同|文档|记录|批次|单据)"
 _LOCAL_OBJECT_LABEL = re.compile(_LOCAL_OBJECT_ROLES + r"\s*[:=]?\s*$")
 _LOCAL_OBJECT_MENTION = re.compile(_LOCAL_OBJECT_ROLES)
 _LOCAL_CURRENT_OBJECT = re.compile(r"^本" + _LOCAL_OBJECT_ROLES)
+_LOCAL_SELF_REFERENCE = re.compile(r"本(?:" + _LOCAL_OBJECT_ROLES + r"|件)")
+_LOCAL_UNBOUND_REFERENCE = re.compile(r"^(?:其|该(?:" + _LOCAL_OBJECT_ROLES + r"|件))")
 _LOCAL_NEW_OBJECT_MENTION = re.compile(r"(?<!本)" + _LOCAL_OBJECT_ROLES)
 _LOCAL_INLINE_FIELD = re.compile(r"^\w+\s*[:=]")
 _LOCAL_LIMIT_LABEL = re.compile(
@@ -266,7 +268,6 @@ _LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "�
 _LOCAL_PAIRED_MARKS = {
     **_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’", '"': '"', "'": "'",
 }
-_LOCAL_WORD_APOSTROPHE = re.compile(r"(?<=[a-z0-9])['’](?=[a-z0-9])", re.IGNORECASE)
 _LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
@@ -363,11 +364,23 @@ def _local_requested_fields(
     return fields
 
 
+def _local_word_apostrophe(text: str, index: int) -> bool:
+    if not 0 < index < len(text) - 1:
+        return False
+    neighbors = normalize("NFKC", text[index - 1] + text[index + 1])
+    return neighbors.isascii() and neighbors.isalnum()
+
+
 def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
         text, *notes = _LOCAL_VALUE_PART.split(tail[definition.end():])
-        competing_type = "或" in text or any(note.lstrip().startswith("或") for note in notes)
+        declares_object = _LOCAL_OBJECT_MENTION.search(text) is not None
+        competing_type = "或" in text or any(
+            _local_role_alternative(note) or _LOCAL_NEW_OBJECT_MENTION.search(note)
+            or (declares_object and _LOCAL_SELF_REFERENCE.search(note))
+            for note in notes
+        )
         return text.strip(), competing_type, ""
     closing = _LOCAL_PAIRED_MARKS.get(tail[:1])
     if not closing:
@@ -376,7 +389,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
     ignored = 0
     words: list[str] = []
     for index, char in enumerate(tail[1:], 1):
-        if char in "'’" and _LOCAL_WORD_APOSTROPHE.match(tail, index):
+        if char in "'’" and _local_word_apostrophe(tail, index):
             if not ignored:
                 words.append(char)
             continue
@@ -393,6 +406,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool, str]:
                 competing_type = (
                     "或" in text or any(note.lstrip().startswith("或") for note in notes)
                     or _local_role_alternative(remainder)
+                    or bool(_LOCAL_OBJECT_MENTION.search(text) and _LOCAL_SELF_REFERENCE.search(detail))
                 )
                 conflicting = competing_type or bool(notes and value_role and object_role) or (
                     _LOCAL_TYPE_DECLARATION.match(remainder) is not None
@@ -511,8 +525,13 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
                 return None, None
             # 尾注只证明其声明的类型，后续文字仍需独立证明是该编号的事实。
             if remainder.strip(" ."):
-                field = _local_first_field(remainder.lstrip(" ,，:="))
-                if not _LOCAL_INLINE_FIELD.match(field):
+                body = remainder.lstrip(" ,，:=")
+                field = _local_first_field(body)
+                label = _LOCAL_INLINE_FIELD.match(field)
+                value = body[label.end():] if label else body
+                if _LOCAL_SELF_REFERENCE.search(value):
+                    return None, None
+                if not label:
                     compact_field = _local_compact(field)
                     if not any(compact_field.startswith(p) for p in phrases):
                         return None, None
@@ -616,7 +635,7 @@ class _LocalPassage:
 def _local_outer_positions(text: str) -> Iterator[int]:
     endings: list[str] = []
     for index, char in enumerate(normalize("NFKC", char) for char in text):
-        if char in "'’" and _LOCAL_WORD_APOSTROPHE.match(text, index):
+        if char in "'’" and _local_word_apostrophe(text, index):
             if not endings:
                 yield index
             continue
@@ -682,7 +701,12 @@ def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPas
                 continue
             detected, inline_field = _local_subjects(clause, phrases)
             subjects = detected or set()
-            unbound_reference = not subjects and _local_statement_head(clause).startswith("其")
+            unbound_reference = False
+            if not subjects:
+                starts = [0, *(comma + 1 for comma in _local_top_level_commas(clause))]
+                unbound_reference = any(
+                    _LOCAL_UNBOUND_REFERENCE.match(_local_statement_head(clause[start:])) for start in starts
+                )
             caption = detected is not None and not unbound_reference and _local_identifier_caption(clause)
             local_subjects = set()
             boundary = subjects or None
