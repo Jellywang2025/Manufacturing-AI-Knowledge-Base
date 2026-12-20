@@ -622,3 +622,40 @@ def test_demo_does_not_attach_the_related_objects_own_field_to_the_record(offlin
     answer = sync_answer(users.client, users.space_id, users.parent.auth, "RG-520 的复检间隔是多少？")
     assert documents(answer) == {precise}
     assert "12 天" in answer["answer"] and "27" not in answer["answer"]
+
+
+def test_demo_checks_parenthetical_alternatives_before_quoting_an_identifier(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    cases = (
+        ("分号后括注备选.md", "工单 RH-410（复核工单）；（或包装箱型号）。", "RH-410"),
+        ("逗号后括注备选.md", "工单 RI-411（复核工单），（或包装箱型号）。", "RI-411"),
+        ("引号内备选.md", "工单 RL-412（复核工单）；「或包装箱型号」。", "RL-412"),
+    )
+    for label, text, code in cases:
+        upload(users, label, f"{text}本工单复检间隔：27 天。")
+        for question in (code, f"{code} 的复检间隔是多少？"):
+            answer = sync_answer(users.client, users.space_id, users.parent.auth, question)
+            assert answer["citations"] == [] and code not in answer["answer"] and "27" not in answer["answer"]
+            streamed = stream_answer(users.client.post(
+                questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+            ), require_delta=False)
+            assert streamed["citations"] == [] and code not in streamed["answer"] and "27" not in streamed["answer"]
+
+
+def test_demo_does_not_quote_fields_in_a_related_objects_note(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(users, "关联件的括注事实.md", "工单 RJ-420。关联工单 RJ-422（其复检间隔为 27 天）。")
+    for code in ("RJ-420", "RJ-422"):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert answer["citations"] == [] and "27" not in answer["answer"]
+    direct = upload(
+        users, "主件确定而关联件在括注.md",
+        "工单 RK-430 复检间隔：12 天，关联工单 RK-431（其复检间隔为 27 天）。",
+    )
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "RK-430 的复检间隔是多少？")
+    assert documents(answer) == {direct}
+    assert "12 天" in answer["answer"] and "27" not in answer["answer"]
+
+    upload(users, "关联括注内分号.md", "工单 RM-440。关联工单 RM-442（已登记；其复检间隔为 27 天）。")
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "RM-440 的复检间隔是多少？")
+    assert answer["citations"] == [] and "27" not in answer["answer"]

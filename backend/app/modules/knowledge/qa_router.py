@@ -7,7 +7,7 @@ from json import dumps
 from logging import getLogger
 from time import perf_counter, sleep
 from typing import Annotated, Any
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -379,7 +379,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
                 remainder = tail[index + 1:].lstrip(" ,，")
                 competing_type = (
                     "或" in text or any(note.lstrip().startswith("或") for note in notes)
-                    or remainder.startswith("或")
+                    or _local_role_alternative(remainder)
                 )
                 conflicting = competing_type or bool(notes and value_role and object_role) or (
                     _LOCAL_TYPE_DECLARATION.match(remainder) is not None
@@ -398,8 +398,14 @@ def _local_first_field(tail: str) -> str:
 
 
 def _local_role_alternative(text: str) -> bool:
-    return text.startswith("或") and bool(
-        _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text)
+    normalized = normalize("NFKC", text)
+    start = next(
+        (index for index, char in enumerate(normalized) if not (char.isspace() or category(char).startswith("P"))),
+        len(normalized),
+    )
+    role = normalized[start:]
+    return role.startswith("或") and bool(
+        _LOCAL_OBJECT_MENTION.search(role) or _LOCAL_NON_IDENTIFIER_LABEL.search(role)
     )
 
 
@@ -421,13 +427,14 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         if closing and tail.startswith(closing):
             prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
         if _LOCAL_REFERENCE_LABEL.search(prefix):
-            # 引用行的字段不能继承主件范围，编号后的逗号也不会结束引用。
+            # 括注也是实际摘录会读到的原文，不能让其中的关联件字段沿用主件范围。
+            reference_text = _local_compact(tail)
+            if any(phrase in reference_text for phrase in phrases):
+                return None, None
             start = 0
             for end in (*_local_top_level_commas(tail), len(tail)):
                 reference_field = _local_first_field(tail[start:end].strip())
-                if _LOCAL_INLINE_FIELD.match(reference_field) or any(
-                    phrase in _local_compact(reference_field) for phrase in phrases
-                ):
+                if _LOCAL_INLINE_FIELD.match(reference_field):
                     return None, None
                 start = end + 1
             continue
@@ -565,20 +572,25 @@ class _LocalPassage:
     caption: bool
 
 
-def _local_top_level_commas(text: str) -> Iterator[int]:
-    commas = {comma.start() for comma in _LOCAL_VALUE_PART.finditer(text)}
+def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    candidates = {separator.start(): separator for separator in separators.finditer(text)}
     endings: list[str] = []
     for index, char in enumerate(normalize("NFKC", char) for char in text):
         if endings and char == endings[-1]:
             endings.pop()
         elif closing := _LOCAL_CLOSING_BRACKET.get(char):
             endings.append(closing)
-        elif not endings and index in commas:
-            yield index
+        elif not endings and index in candidates:
+            yield candidates[index]
+
+
+def _local_top_level_commas(text: str) -> Iterator[int]:
+    for separator in _local_top_level_breaks(text, _LOCAL_VALUE_PART):
+        yield separator.start()
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:
-    breaks = list(_LOCAL_EVIDENCE_BREAK.finditer(text))
+    breaks = list(_local_top_level_breaks(text, _LOCAL_EVIDENCE_BREAK))
     start = 0
     for index, separator in enumerate(breaks):
         end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
