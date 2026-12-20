@@ -236,29 +236,42 @@ def schedule_missing(
         current = current.where(Document.id.in_(allowed))
     else:
         current = current.where(index_has_readers())
+    probe = _index_probe(current, model_revision, db.get_bind().dialect.name == "postgresql")
     return _schedule_missing(
-        db, workspace, model_revision, current, _index_probe(current, model_revision), {}, limit,
+        db, workspace, model_revision, current, probe, {}, limit,
     )
 
 
-def _index_probe(current: Select, model_revision: str | SQLCoreOperations[str]) -> Select:
-    # 正常已索引请求直接核验当前资料和索引代次。确需补索引时才构造任务查询的派生表。
-    eligible = current.with_only_columns(Document.id)
-    indexed = (
-        select(IndexedDocument.document_id)
-        .where(matches_index(current.selected_columns, model_revision))
-        .correlate(Document, RecognitionJob)
-        .exists()
-    )
+def _index_probe(
+    current: Select, model_revision: str | SQLCoreOperations[str], postgres: bool,
+) -> Select:
+    # 两个 EXISTS 在同一语句核验。PG 只编译一次授权来源，允许优化器内联并提前停止。
+    if postgres:
+        sources = current.cte("qa_eligible").prefix_with("NOT MATERIALIZED", dialect="postgresql")
+        eligible = select(sources.c.document_id)
+        indexed = (
+            select(IndexedDocument.document_id)
+            .where(matches_index(sources.c, model_revision))
+            .correlate(sources)
+            .exists()
+        )
+    else:
+        eligible = current.with_only_columns(Document.id)
+        indexed = (
+            select(IndexedDocument.document_id)
+            .where(matches_index(current.selected_columns, model_revision))
+            .correlate(Document, RecognitionJob)
+            .exists()
+        )
     return select(eligible.exists(), eligible.where(~indexed).exists())
 
 
 @cache
 def _readable_index_probe(
-    readable: Select[tuple[int]], restricted: bool,
+    readable: Select[tuple[int]], restricted: bool, postgres: bool,
 ) -> tuple[Select, Select]:
     current = _readable_sources(readable, restricted)
-    return current, _index_probe(current, bindparam("qa_index_revision"))
+    return current, _index_probe(current, bindparam("qa_index_revision"), postgres)
 
 
 def schedule_readable(
@@ -269,7 +282,9 @@ def schedule_readable(
     documents: set[int] | None,
 ) -> IndexBatch:
     readable, parameters = _read_scope(context, space, model_revision, documents)
-    current, probe = _readable_index_probe(readable, documents is not None)
+    current, probe = _readable_index_probe(
+        readable, documents is not None, db.get_bind().dialect.name == "postgresql",
+    )
     return _schedule_missing(
         db, context.selected_workspace(), model_revision, current, probe, parameters, 12,
     )
