@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -120,6 +121,10 @@ ONLINE_COVERAGE = {
     "metadata": "metadata.dump", "database_properties": "database-properties.enc",
     "files": "app-data.tar", "objects": "objects",
 }
+
+
+DEFAULT_COMPOSE_WAIT = 90
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 class RecoveryRequired(RuntimeError):
@@ -347,6 +352,20 @@ def container_environment(container):
     return dict(item.split("=", 1) for item in (container["Config"].get("Env") or []) if "=" in item)
 
 
+def healthcheck_wait_seconds(probe):
+    if not probe or not probe.get("Test") or probe["Test"][0] == "NONE":
+        return DEFAULT_COMPOSE_WAIT
+    interval = probe.get("Interval") or 30 * NANOSECONDS_PER_SECOND
+    timeout = probe.get("Timeout") or 30 * NANOSECONDS_PER_SECOND
+    start_period = probe.get("StartPeriod") or 0
+    start_interval = probe.get("StartInterval") or 5 * NANOSECONDS_PER_SECOND
+    retries = probe.get("Retries") or 3
+    # 启动宽限结束时可能仍有一次探测在执行，随后给正常探测留出完整重试窗口。
+    window = start_period + max(start_interval, interval) + (retries - 1) * interval + (retries + 1) * timeout
+    # Compose 轮询须能读到最后一次探测的状态。
+    return max(DEFAULT_COMPOSE_WAIT, math.ceil(window / NANOSECONDS_PER_SECOND) + 1)
+
+
 class ComposeState:
     def __init__(self, deploy_dir):
         env_file = env_path("BACKUP_ENV_FILE", deploy_dir / ".env")
@@ -366,6 +385,7 @@ class ComposeState:
         self.image = containers["app"]["Image"]
         services = run([*self.compose, "config", "--services"], capture_output=True, text=True).stdout.split()
         self.has_worker = "worker" in services
+        self.worker_wait = DEFAULT_COMPOSE_WAIT
         self.writers = {name: [containers[name]["Id"]] for name in ("app", "minio")}
         if self.has_worker:
             worker = run([*self.compose, "ps", "-a", "-q", "worker"], capture_output=True, text=True).stdout.split()
@@ -413,9 +433,11 @@ class ComposeState:
                     "--username", self.user, *args], **kwargs)
 
     def start_services(self, *services):
-        scale = ["--scale", f"worker={len(self.writers['worker'])}"] if "worker" in services else []
+        waiting_for_worker = "worker" in services
+        scale = ["--scale", f"worker={len(self.writers['worker'])}"] if waiting_for_worker else []
+        timeout = self.worker_wait if waiting_for_worker else DEFAULT_COMPOSE_WAIT
         run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
-             "--no-build", "--wait", "--wait-timeout", "90", *scale, *services], stdout=sys.stderr)
+             "--no-build", "--wait", "--wait-timeout", str(timeout), *scale, *services], stdout=sys.stderr)
 
     @staticmethod
     def status(container):
@@ -432,6 +454,13 @@ class ComposeState:
                 if not states.issubset({"running", "restarting", "created", "exited"}):
                     raise ValueError(f"{service} 状态不支持离线维护：{', '.join(sorted(states))}")
                 if states & {"running", "restarting"}:
+                    if service == "worker":
+                        # 恢复使用 --no-recreate，以各现存副本的实际探针为准。
+                        probes = run(
+                            ["docker", "inspect", "--format", "{{json .Config.Healthcheck}}", *containers],
+                            capture_output=True, text=True, encoding="utf-8",
+                        ).stdout.splitlines()
+                        self.worker_wait = max(healthcheck_wait_seconds(json.loads(probe)) for probe in probes)
                     stopped.append(service)
                     run([*self.compose, "stop", service], stdout=sys.stderr)
             yield stopped
