@@ -95,7 +95,6 @@ def stage_documents(
                     ("finance-director", Access.READ), ("commerce-clerk", Access.DISCOVER),
                 )
             )
-        enqueue(db, space.workspace_id, document.id, force=original.scan)
         audit(
             db, context.user_id, space.workspace_id, "knowledge.document.upload", document.id,
             after={
@@ -104,4 +103,7 @@ def stage_documents(
             },
         )
         document_ids[original.code] = document.id
+    # 保留建档顺序，优先派发无需扫描识别的原件。
+    for original in sorted(originals, key=lambda item: item.scan):
+        enqueue(db, space.workspace_id, document_ids[original.code], force=original.scan)
     return document_ids

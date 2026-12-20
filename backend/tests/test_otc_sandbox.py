@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from knowledge_qa_support import recognized, upload_original
 from openpyxl import Workbook, load_workbook
+from sqlalchemy import select
 from test_04b_report_exports import docx_text
 from test_system_contract import (
     API,
@@ -25,12 +26,46 @@ from test_system_contract import (
     role_payload,
 )
 
+from app.infra.worker_queue import Task
 from app.modules.analytics.overview_service import business_date
 from app.modules.ingestion.cde_catalog import XLSX_MIME
+from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.sandbox import otc
 from tests.fixtures.otc.generate import generate
 from tests.sqlite_case_template import PreparedAdminClient
 from tests.test_ontology_mapping_contract import activate
+
+
+@pytest.mark.slow
+def test_otc_sandbox_dispatches_non_scan_originals_first(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        response = client.post(
+            f"{API}/workspaces/sandbox/otc", headers=headers(token), json={"code": "otc-dispatch"},
+        )
+        assert_status(response, 201)
+        case = response.json()
+        documents = case["document_ids"]
+        assert documents["red_seal"] < documents["price"] < documents["terms"]
+        app = client.app
+        assert isinstance(app, FastAPI)
+        with app.state.session_factory() as db:
+            queued = db.execute(
+                select(RecognitionJob.document_id, RecognitionJob.force_ocr)
+                .join(Task, Task.id == RecognitionJob.worker_task_id)
+                .where(
+                    Task.workspace_id == case["workspace"]["id"],
+                    Task.kind == "recognize",
+                    RecognitionJob.document_id.in_(documents.values()),
+                )
+                .order_by(Task.available_at, Task.id)
+            ).all()
+        assert queued == [
+            (documents["terms"], False),
+            (documents["red_seal"], True),
+            (documents["price"], True),
+        ]
 
 
 @pytest.mark.slow
