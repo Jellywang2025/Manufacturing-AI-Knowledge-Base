@@ -20,6 +20,7 @@ from sqlalchemy import (
     union_all,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
+from sqlalchemy.sql.expression import Grouping
 from sqlalchemy.sql.selectable import Subquery
 
 from app.core.policy import PermissionContext
@@ -121,13 +122,13 @@ def signed_day(expression: Any, *, postgres: bool):
         return func.contract_iso_day(expression)
 
     value = trim(expression, postgres)
-    date_parts = cast(func.regexp_match(
+    date_parts = Grouping(cast(func.regexp_match(
         value, r"^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})(.*)$",
-    ), ARRAY(Text))
+    ), ARRAY(Text)))
     calendar = func.regexp_replace(date_parts[1], r"^([0-9]{4})([0-9]{2})([0-9]{2})$", r"\1-\2-\3")
-    week_parts = cast(func.regexp_match(
+    week_parts = Grouping(cast(func.regexp_match(
         value, r"^([0-9]{4})-?W(0[1-9]|[1-4][0-9]|5[0-3])(?:-?([1-7]))?(.*)$",
-    ), ARRAY(Text))
+    ), ARRAY(Text)))
     week_text = func.concat(week_parts[1], "-", week_parts[2], "-", func.coalesce(week_parts[3], "1"))
     week_date = case(
         (week_parts[1] != "0000", func.to_date(week_text, "IYYY-IW-ID")),
