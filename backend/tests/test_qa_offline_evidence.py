@@ -588,3 +588,37 @@ def test_inline_subject_can_disprove_formal_title_fallback() -> None:
             assert facts == []
         else:
             assert [(number, sources) for number, _, _, sources in facts] == [(1, (approved,))]
+
+
+def test_demo_looks_up_only_an_unambiguous_identifier(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    documents_with_alternatives = (
+        ("备选角色同句.md", "工单 RB-402（复核工单），或包装箱型号。", "RB-402"),
+        ("备选角色分句.md", "工单 RC-403（复核工单）；或包装箱型号。", "RC-403"),
+    )
+    for title, content, code in documents_with_alternatives:
+        upload(users, title, content)
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, code)
+        assert answer["citations"] == [] and code not in answer["answer"]
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": code},
+        ), require_delta=False)
+        assert streamed["citations"] == [] and code not in streamed["answer"]
+    certain = upload(users, "确定的复核工单.md", "工单 RD-404（复核工单）。")
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "RD-404")
+    assert documents(answer) == {certain} and "RD-404" in answer["answer"]
+
+
+def test_demo_does_not_attach_the_related_objects_own_field_to_the_record(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(users, "其间隔只指关联件.md", "工单 RF-510。关联工单 RF-511，其复检间隔为 27 天。")
+    for code in ("RF-510", "RF-511"):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert answer["citations"] == [] and "27" not in answer["answer"]
+    precise = upload(
+        users, "主件与关联件各有字段.md",
+        "工单 RG-520 复检间隔：12 天，关联工单 RG-521，其复检间隔为 27 天。",
+    )
+    answer = sync_answer(users.client, users.space_id, users.parent.auth, "RG-520 的复检间隔是多少？")
+    assert documents(answer) == {precise}
+    assert "12 天" in answer["answer"] and "27" not in answer["answer"]

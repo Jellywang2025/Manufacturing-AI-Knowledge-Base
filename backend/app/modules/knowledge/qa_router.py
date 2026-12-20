@@ -397,10 +397,18 @@ def _local_first_field(tail: str) -> str:
     return _LOCAL_VALUE_PART.split(tail[:end], maxsplit=1)[0]
 
 
+def _local_role_alternative(text: str) -> bool:
+    return text.startswith("或") and bool(
+        _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text)
+    )
+
+
 def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
     text = normalize("NFKC", clause).casefold()
-    if text.startswith("或") and (
-        _LOCAL_OBJECT_MENTION.search(text) or _LOCAL_NON_IDENTIFIER_LABEL.search(text)
+    if any(
+        _local_role_alternative(part.strip())
+        for section in _LOCAL_EVIDENCE_BREAK.split(text)
+        for part in _LOCAL_VALUE_PART.split(section)
     ):
         return None, None
     first = qa_index.WORD.search(text)
@@ -418,7 +426,7 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
             for end in (*_local_top_level_commas(tail), len(tail)):
                 reference_field = _local_first_field(tail[start:end].strip())
                 if _LOCAL_INLINE_FIELD.match(reference_field) or any(
-                    _local_compact(reference_field).startswith(phrase) for phrase in phrases
+                    phrase in _local_compact(reference_field) for phrase in phrases
                 ):
                     return None, None
                 start = end + 1
@@ -569,13 +577,27 @@ def _local_top_level_commas(text: str) -> Iterator[int]:
             yield index
 
 
+def _local_evidence_sentences(text: str) -> Iterator[str]:
+    breaks = list(_LOCAL_EVIDENCE_BREAK.finditer(text))
+    start = 0
+    for index, separator in enumerate(breaks):
+        end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
+        if _local_role_alternative(text[separator.end():end].strip()):
+            continue
+        yield text[start:separator.start()]
+        start = separator.end()
+    yield text[start:]
+
+
 def _local_evidence_clauses(text: str) -> Iterator[str]:
-    for fragment in _LOCAL_EVIDENCE_BREAK.split(text):
+    for fragment in _local_evidence_sentences(text):
         commas = list(_local_top_level_commas(fragment))
         start = 0
         for index, comma in enumerate(commas):
             end = commas[index + 1] if index + 1 < len(commas) else len(fragment)
             part = fragment[comma + 1:end].strip()
+            if _local_role_alternative(part):
+                continue
             subjects, _ = _local_subjects(part, [])
             text = normalize("NFKC", part).casefold()
             identifier = next(_local_code_tokens(text), None)
