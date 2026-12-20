@@ -699,16 +699,20 @@ def _local_field_parts(text: str) -> Iterator[str]:
     # 只在成对标记外拆分。字段头保留在片段中，数字的千分位不视为分隔符。
     boundaries = {comma: comma + 1 for comma in _local_top_level_commas(text)}
     closing = _LOCAL_PAIRED_MARKS.values()
-    for field in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD):
-        index = field.start()
-        if index:
-            preceding = text[index - 1]
-            if preceding.isspace() or preceding in closing:
-                boundaries[index] = index
-            elif category(preceding).startswith("P"):
-                boundaries[index - 1] = index
+    for label in _local_top_level_breaks(text, _LOCAL_ADJACENT_FIELD):
+        index = label.start()
+        boundary = index
+        while boundary:
+            preceding = text[boundary - 1]
+            if preceding in closing or not (preceding.isspace() or category(preceding).startswith("P")):
+                break
+            boundary -= 1
+        if boundary < index or (boundary and text[boundary - 1] in closing):
+            boundaries[boundary] = index
     start = 0
     for end, next_start in sorted(boundaries.items()):
+        if end < start:
+            continue
         if part := text[start:end].strip():
             yield part
         start = next_start
