@@ -342,7 +342,7 @@ def _local_inline_identifier(line: str) -> _LocalInlineIdentifier | None:
         or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
         or text[value.end():].strip() not in {"", "."}
         or not _LOCAL_ASCII_LABEL.fullmatch(heading) or not _LOCAL_ASCII_LABEL.fullmatch(field)
-        or _LOCAL_ASCII_QUALIFIER.search(text) or _LOCAL_REFERENCE_LABEL.search(heading)
+        or _LOCAL_ASCII_QUALIFIER.search(f"{heading} {field}") or _LOCAL_REFERENCE_LABEL.search(heading)
         or _LOCAL_NON_IDENTIFIER_LABEL.search(heading) or _LOCAL_ID_LABEL.fullmatch(heading)
     ):
         return None

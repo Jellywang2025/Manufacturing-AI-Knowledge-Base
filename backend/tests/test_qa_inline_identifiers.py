@@ -2,11 +2,18 @@
 
 import pytest
 
+from tests import test_qa_offline_evidence
 from tests.knowledge_qa_support import recognized, upload_original
-from tests.test_04b_qa_security_contract import assert_history, questions, stream_answer, sync_answer
+from tests.test_04b_qa_security_contract import (
+    assert_history,
+    questions,
+    stream_answer,
+    sync_answer,
+)
 from tests.test_knowledge_library_contract import LibraryUsers, user_access
-from tests.test_qa_offline_evidence import offline_library  # noqa: F401 - 复用真实应用与权限夹具
 from tests.test_system_contract import JsonObject, ObjectId
+
+offline_library = test_qa_offline_evidence.offline_library
 
 
 def electronic_pdf(line: str) -> bytes:
@@ -15,8 +22,10 @@ def electronic_pdf(line: str) -> bytes:
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Resources "
-        b"<< /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Resources "
+            b"<< /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Length %d >>\nstream\n" % len(text) + text + b"endstream",
     ]
@@ -103,8 +112,10 @@ def test_inline_identifier_requires_exact_owner_field_and_unqualified_value(
         ("附注.md", "Review record AB-505: acceptance stamp CP-905 (unconfirmed)."),
         (
             "同字段两个值.md",
-            "Review record AB-506: acceptance stamp CP-906.\n"
-            "Review record AB-506: acceptance stamp CP-907.",
+            (
+                "Review record AB-506: acceptance stamp CP-906.\n"
+                "Review record AB-506: acceptance stamp CP-907."
+            ),
         ),
         ("分号限定.md", "Review record AB-507: acceptance stamp CP-908; unconfirmed."),
     ):
@@ -133,3 +144,11 @@ def test_inline_identifier_requires_exact_owner_field_and_unqualified_value(
 
     result = sync_answer(users.client, users.space_id, users.parent.auth, "QC.142/7 acceptance stamp?")
     assert_original(users, result, document, line, "CP-118.2", box)
+
+
+def test_inline_identifier_keeps_qualifier_words_inside_codes(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    line = "Inspection record OR.712/1: dispatch tag NO-135.2."
+    document, box = upload_line(users, "派发记录.md", line)
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "OR.712/1 dispatch tag number?")
+    assert_original(users, result, document, line, "NO-135.2", box)
