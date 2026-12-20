@@ -339,9 +339,12 @@ def _local_inline_identifier(line: str, *, legacy: bool = False) -> _LocalInline
         role = _LOCAL_ID_LABEL.sub("", heading).rstrip()
         labeled = not role or _LOCAL_OBJECT_LABEL.fullmatch(role)
     else:
-        labeled = _LOCAL_ASCII_LABEL.fullmatch(heading) and not _LOCAL_ID_LABEL.fullmatch(heading)
+        labeled = (
+            _LOCAL_ASCII_LABEL.fullmatch(heading) and not _LOCAL_ID_LABEL.fullmatch(heading)
+            and text[subject.start() - 1].isspace()
+        )
     if (
-        not labeled or (heading and not text[subject.start() - 1].isspace())
+        not labeled
         or not after_subject.startswith(":") or not text[value.start() - 1].isspace()
         or text[value.end():].strip() not in {"", ".", "。"}
         or not _LOCAL_ASCII_LABEL.fullmatch(field)
