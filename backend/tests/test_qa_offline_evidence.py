@@ -1008,6 +1008,8 @@ def test_demo_keeps_a_complete_type_declaration_before_ascii_sentence_end(
     ("编号：ZA-101 为工单.\n或型号。", None),
     ("工单 ZA-101. ZA-102 为工单或型号。", None),
     ("工单 ZA-101 标准工时：11 小时. ZA-102 为工单或型号。", None),
+    ("工单 ZA-101.ZA-102 为工单。", None),
+    ("工单（ZA-101.ZA-102）为工单。", "ZA-101.ZA-102"),
     ("复核附件。", "ZA-102"),
 ])
 def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, owner: str | None) -> None:
@@ -1021,7 +1023,7 @@ def test_demo_does_not_use_a_formal_title_to_override_the_body(caption: str, own
         qa_index.Match(qa_material.Material(1, title, (subject,)), stamp),
         qa_index.Match(qa_material.Material(1, title, (approved,)), stamp),
     ]
-    for code in ("ZA-101", "ZA-102"):
+    for code in ("ZA-101", "ZA-102", "ZA-101.ZA-102"):
         prepared = qa_router.Prepared(config, f"{code} 的复检间隔是多少？", None, None, matches=matches)
         facts = list(qa_router._local_evidence(prepared))
         if code == owner:
@@ -1195,4 +1197,58 @@ def test_demo_keeps_periods_inside_field_values(
     for result in (synced, streamed):
         assert value in result["answer"] and documents(result) == {document}
         assert value in result["citations"][0]["excerpt"]
+        assert_history(users, users.space_id, users.parent.auth, result)
+
+
+def test_demo_does_not_choose_between_two_readings_of_a_dotted_declaration(
+    offline_library: LibraryUsers,
+) -> None:
+    users = offline_library
+    document = upload(
+        users, "不明确的点号与两侧独立证据.md",
+        "编号：ZB-200 为工单。保管地点：北区。\n\n"
+        "工单 ZB-201.ZB-202 为工单。复检间隔：12 天。\n\n"
+        "编号：ZB-203 为工单。复检间隔：13 天。",
+    )
+    codes = ("ZB-201", "ZB-202", "ZB-201.ZB-202")
+    questions_and_values: list[tuple[str, str | None]] = [(code, None) for code in codes]
+    questions_and_values.extend((f"{code} 的复检间隔是多少？", None) for code in (*codes, "ZB-200"))
+    questions_and_values.extend([
+        ("ZB-200 的保管地点在哪里？", "北区"),
+        ("ZB-203 的复检间隔是多少？", "13 天"),
+    ])
+    for question, expected in questions_and_values:
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=expected is not None)
+        assert synced["answer"] == streamed["answer"]
+        for result in (synced, streamed):
+            assert "12 天" not in result["answer"]
+            if expected is None:
+                assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+                assert result["citations"] == []
+            else:
+                assert expected in result["answer"] and documents(result) == {document}
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+@pytest.mark.parametrize("declaration", [
+    "工单 ZC-301.ZC-302。",
+    "工单（ZC-301.ZC-302）为工单。",
+    "ZC-301.ZC-302 为工单。",
+])
+def test_demo_preserves_a_dotted_number_when_its_declaration_is_clear(
+    offline_library: LibraryUsers, declaration: str,
+) -> None:
+    users = offline_library
+    document = upload(users, "已明确的带点单号.md", declaration + "复检间隔：14 天。")
+    question = "ZC-301.ZC-302 的复检间隔是多少？"
+    synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    assert synced["answer"] == streamed["answer"]
+    for result in (synced, streamed):
+        assert "14 天" in result["answer"] and documents(result) == {document}
         assert_history(users, users.space_id, users.parent.auth, result)
