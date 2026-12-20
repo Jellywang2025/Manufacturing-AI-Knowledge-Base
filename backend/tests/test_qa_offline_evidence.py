@@ -120,8 +120,8 @@ def test_demo_keeps_the_cited_subject_when_asking_about_a_mixed_document(
     users = offline_library
     doc = upload(
         users, "分批校准.md",
-        "KT-4208 调试周期：18 天。负载：300 千克。\n"
-        "生产批次 KT-4209\n调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
+        "巡回记录：KT-4208 调试周期：18 天。负载：300 千克。\n"
+        "巡回记录：KT-4209 调试周期：71 天，关联工单 KT-4208。负载：1,250 千克。",
     )
     parent = sync_answer(users.client, users.space_id, users.parent.auth, "KT-4208 调试周期是多少？")
     followup = stream_answer(users.client.post(
@@ -149,6 +149,14 @@ def test_demo_does_not_treat_a_referenced_standard_as_the_record_identifier(
     assert answer["answer"] == "当前空间没有可用于回答这个问题的资料。"
     assert answer["citations"] == []
 
+    upload(users, "设备验收单.md", "批次编号 QX-108。")
+    mismatched = sync_answer(
+        users.client, users.space_id, users.parent.auth, "设备验收单的验收编号是什么？",
+    )
+    assert mismatched["answer"] == "当前空间没有可用于回答这个问题的资料。"
+    assert mismatched["citations"] == []
+
+
 def test_demo_covers_both_fields_when_three_candidates_repeat_one_field(
     offline_library: LibraryUsers,
 ) -> None:
@@ -157,10 +165,11 @@ def test_demo_covers_both_fields_when_three_candidates_repeat_one_field(
         upload(users, f"巡回记录{ordinal}.md", "PF-6133 巡检周期：11 天。")
         for ordinal in range(3)
     }
+    process = upload(users, "清点流程.md", "PF-6133 出库数量核对流程：每班登记。")
     quantity = upload(users, "发运总量.md", "PF-6133 出库数量：1,250 件。")
     answer = sync_answer(
         users.client, users.space_id, users.parent.auth, "PF-6133 出库数量与巡检周期分别是多少？",
     )
-    assert quantity in documents(answer)
+    assert quantity in documents(answer) and process not in documents(answer)
     assert documents(answer) & copies
     assert "1,250 件" in answer["answer"] and "11 天" in answer["answer"]

@@ -1,7 +1,7 @@
 import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from json import dumps
 from logging import getLogger
@@ -238,6 +238,14 @@ _LOCAL_UNAVAILABLE = re.compile(
 )
 
 
+_LOCAL_QUANTITY_QUESTION = re.compile(r"(?:多少|几)[\u3400-\u9fff]{0,3}[吗]?$")
+_LOCAL_NUMBER_VALUE = re.compile(r"(?<![a-z0-9./-])[-+]?\d|[零〇一二三四五六七八九十百千万亿两]{2,}|^[零〇一二三四五六七八九十两]")
+_LOCAL_PROCESS = re.compile(
+    r"^(?:的)?(?:(?:核对|核验|审核|检查|登记|记录|确认|计算|校验))?(?:流程|方法|要求|步骤|规则|标准|说明)"
+)
+_LOCAL_GENERIC_ID_FIELDS = frozenset({"编号", "单号", "号码", "代号", "id", "code"})
+
+
 def _local_code_tokens(text: str) -> Iterator[re.Match[str]]:
     for token in qa_index.WORD.finditer(text):
         word = token[0]
@@ -256,7 +264,7 @@ def _local_compact(text: str) -> str:
     return "".join(normalize("NFKC", text).casefold().split()).replace("的", "")
 
 
-def _local_fields(question: str) -> list[tuple[str, set[str]]]:
+def _local_fields(question: str) -> list[tuple[str, set[str], bool]]:
     fields = []
     scope: set[str] = set()
     for clause in _LOCAL_QUESTION_BREAK.split(question):
@@ -267,12 +275,13 @@ def _local_fields(question: str) -> list[tuple[str, set[str]]]:
         for code in reversed(identifiers):
             normalized = normalized[:code.start()] + " " + normalized[code.end():]
         text = _LOCAL_QUESTION_PREFIX.sub("", normalized.strip()).removesuffix("吗")
+        quantity = _LOCAL_QUANTITY_QUESTION.search(text) is not None
         field = _LOCAL_QUESTION_END.sub("", FOLLOWUP_SUFFIX.sub("", text)).strip(" ：:的")
         if field.endswith("分别"):
             parts = re.split(r"[和与]", field.removesuffix("分别"))
-            fields.extend((part, scope) for part in parts if part)
+            fields.extend((part, scope, quantity) for part in parts if part)
         elif field:
-            fields.append((field, scope))
+            fields.append((field, scope, quantity))
     return fields
 
 
@@ -281,39 +290,46 @@ class _LocalField:
     phrase: str
     subjects: set[str]
     title_topic: str | None
+    quantity: bool
 
 
 def _local_requested_fields(
-    questions: list[tuple[str, set[str]]], topic: str | None, requested: set[str],
+    questions: list[tuple[str, set[str], bool]], topic: str | None, requested: set[str],
 ) -> list[_LocalField]:
     fields = []
     inherited = _local_fields(topic or "")
-    for field, subjects in questions:
-        phrase = _local_compact(field)
+    for field_text, subjects, quantity in questions:
+        phrase = _local_compact(field_text)
         if not subjects:
             subjects = set().union(*(
-                codes for old, codes in inherited if _local_compact(old) == phrase
+                codes for old, codes, _ in inherited if _local_compact(old) == phrase
             ))
             if not subjects and len(requested) == 1:
                 subjects = requested
         if not subjects and len(requested) > 1:
             continue
-        label = _LOCAL_ID_LABEL.search(field)
+        label = _LOCAL_ID_LABEL.search(field_text)
         title_topic = (
-            _local_compact(field[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
+            _local_compact(field_text[:label.start()].split("的", 1)[0].removesuffix("里").removesuffix("中"))
             if label else None
         )
-        fields.append(_LocalField(phrase, subjects, title_topic))
+        fields.append(_LocalField(phrase, subjects, title_topic, quantity))
     return fields
 
 
-def _local_subjects(clause: str) -> set[str]:
+def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
     text = normalize("NFKC", clause).casefold()
     first = qa_index.WORD.search(text)
     return {
         token[0] for token in _local_code_tokens(text)
         if (first is not None and first.start() == token.start()) or (
-            _LOCAL_ID_LABEL.search(text[:token.start()])
+            (
+                _LOCAL_ID_LABEL.search(text[:token.start()])
+                or (
+                    text[:token.start()].rstrip().endswith(":")
+                    and any(phrase in _local_compact(text[token.end():]) for phrase in phrases)
+                )
+            )
             and not _LOCAL_REFERENCE_LABEL.search(text[:token.start()])
         )
     }
@@ -331,7 +347,18 @@ def _local_identifier_caption(clause: str) -> bool:
     )
 
 
-def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str, set[int | str]]]:
+def _local_value(intent: _LocalField, compact: str) -> bool:
+    suffix = compact.partition(intent.phrase)[2].strip(":=")
+    if not suffix or _LOCAL_PROCESS.match(suffix):
+        return False
+    if not intent.quantity:
+        return True
+    return bool(_LOCAL_NUMBER_VALUE.search(suffix))
+
+
+def _local_evidence(
+    prepared: Prepared,
+) -> Iterator[tuple[int, str, set[int | str], tuple[material.Source, ...]]]:
     question = REFERENCE.sub("", prepared.question, count=1).strip()
     requested = _local_codes(question) or _local_codes(prepared.topic or "")
     field_question = (
@@ -339,6 +366,7 @@ def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str, set[int | st
     )
     questions = _local_fields(field_question)
     fields = _local_requested_fields(questions, prepared.topic, requested)
+    phrases = [intent.phrase for intent in fields]
     lookup = bool(requested) and not questions
 
     for index, match in enumerate(prepared.matches, 1):
@@ -347,50 +375,57 @@ def _local_evidence(prepared: Prepared) -> Iterator[tuple[int, str, set[int | st
         formal = any(source.evidence_id is not None for source in match.item.sources)
         passages = []
         known_subjects: set[str] = set()
-        for fragment in _LOCAL_EVIDENCE_BREAK.split(match.item.text):
-            clause = fragment.strip()
-            if not clause:
-                continue
-            subjects = _local_subjects(clause)
-            caption = _local_identifier_caption(clause)
-            boundary = subjects or (_local_codes(clause) if caption and not formal else set())
-            known_subjects.update(boundary)
-            passages.append((clause, subjects, boundary, caption))
+        for source in match.item.sources:
+            for fragment in _LOCAL_EVIDENCE_BREAK.split(source.excerpt):
+                clause = fragment.strip()
+                if not clause:
+                    continue
+                subjects = _local_subjects(clause, phrases)
+                caption = _local_identifier_caption(clause)
+                boundary = subjects or (_local_codes(clause) if caption and not formal else set())
+                known_subjects.update(boundary)
+                passages.append((source, clause, subjects, boundary, caption))
         # 题名只定位无正文编号的正式字段，正文编号优先，即使它在字段之后。
         scope = known_subjects if len(known_subjects) == 1 else set()
         if formal and not known_subjects:
             scope = _local_codes(title)
 
         excerpts = []
+        sources: dict[material.Source, None] = {}
         answered: set[int | str] = set()
-        for clause, subjects, boundary, caption in passages:
+        for source, clause, subjects, boundary, caption in passages:
             if boundary:
                 scope = boundary
             if requested and not (requested & scope):
                 continue
             if lookup and requested & subjects:
                 excerpts.append(clause)
+                sources[source] = None
                 answered.update(requested & subjects)
                 continue
             if _LOCAL_UNAVAILABLE.search(normalize("NFKC", clause).casefold()):
                 continue
             compact = _local_compact(clause)
             covered = set()
-            for number, field in enumerate(fields):
-                if field.subjects and (not scope or not scope <= field.subjects):
+            for number, intent in enumerate(fields):
+                if intent.subjects and (not scope or not scope <= intent.subjects):
                     continue
-                value = compact.partition(field.phrase)[2].strip(":=")
-                title_match = field.title_topic is not None and (
-                    (field.title_topic and field.title_topic in title_terms)
-                    or (not field.title_topic and (requested or prepared.topic is not None))
+                title_match = intent.title_topic is not None and (
+                    (intent.title_topic and intent.title_topic in title_terms)
+                    or (not intent.title_topic and (requested or prepared.topic is not None))
                 )
-                if value or (title_match and (subjects or caption)):
+                identifier = title_match and (
+                    (caption and not subjects)
+                    or (bool(subjects) and intent.phrase in _LOCAL_GENERIC_ID_FIELDS)
+                )
+                if _local_value(intent, compact) or identifier:
                     covered.add(number)
             if covered:
                 excerpts.append(clause)
+                sources[source] = None
                 answered.update(covered)
         if excerpts:
-            yield index, "\n".join(excerpts), answered
+            yield index, "\n".join(excerpts), answered, tuple(sources)
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:
@@ -911,28 +946,35 @@ class AskRequest:
             self.keep(db, prepared)
             return result
 
-    def local_answer(self, prepared: Prepared) -> str:
-        if not prepared.matches:
-            return NO_EVIDENCE
+    def local_answer(self, prepared: Prepared) -> tuple[Prepared, str]:
         available = list(_local_evidence(prepared))
-        selected: dict[int, str] = {}
+        selected: dict[int, tuple[str, tuple[material.Source, ...]]] = {}
         answered: set[int | str] = set()
         # 先覆盖不同字段，再用余下名额补充相关证据。标号沿用检索数组位置。
-        for index, excerpt, fields in available:
+        for index, excerpt, fields, sources in available:
             if fields - answered:
-                selected[index] = excerpt
+                selected[index] = (excerpt, sources)
                 answered.update(fields)
             if len(selected) == 3:
                 break
-        for index, excerpt, _ in available:
+        for index, excerpt, _, sources in available:
             if len(selected) == 3:
                 break
-            selected.setdefault(index, excerpt)
-        # 原文中看似引文的标号只能作为原文展示，不能引用其他检索片段。
-        return "\n".join(
+            selected.setdefault(index, (excerpt, sources))
+        if not selected:
+            return prepared, NO_EVIDENCE
+
+        # 仍保留原编号与完整新鲜度基准，只保存本地答案实际采用的原始证据。
+        matches = [
+            replace(match, item=replace(match.item, sources=selected[index][1]))
+            if index in selected else match
+            for index, match in enumerate(prepared.matches, 1)
+        ]
+        answer = "\n".join(
             f"{MARKER.sub(lambda marker: f'［{marker[1]}］', excerpt)}[{index}]"
-            for index, excerpt in sorted(selected.items())
-        ) or NO_EVIDENCE
+            for index, (excerpt, _) in sorted(selected.items())
+        )
+        return replace(prepared, matches=matches), answer
 
     def record_first(self, protocol: str) -> None:
         if not self.first_sent:
@@ -954,7 +996,7 @@ class AskRequest:
     def ask(self, question: str) -> dict[str, Any]:
         prepared = self.prepare(question)
         if not prepared.matches or self.gateway.mock_mode:
-            return self.save(prepared, self.local_answer(prepared))
+            return self.save(*self.local_answer(prepared))
         answer = self.gateway.answer(
             prepared.config,
             question,
@@ -972,8 +1014,8 @@ class AskRequest:
         status = "interrupted"
         try:
             if not prepared.matches or self.gateway.mock_mode:
-                answer = self.local_answer(prepared)
-                result = await run_in_threadpool(self.save, prepared, answer)
+                local, answer = self.local_answer(prepared)
+                result = await run_in_threadpool(self.save, local, answer)
                 if prepared.matches:
                     self.record_first("sse")
                     yield event("delta", {"text": result["answer"]})
