@@ -275,6 +275,10 @@ def test_combined_history_uses_only_mapped_tables_for_contracts(
             db.commit()
         assert_status(client.get(f"{API}/knowledge/contracts", headers=auth), 503)
         assert_status(client.get(
+            f"{API}/workspaces/{ws}/history", headers=auth,
+            params={"category": "supplements", "kind": "settlement_revision"},
+        ), 503)
+        assert_status(client.get(
             f"{API}/workspaces/{ws}/history", headers=auth, params={"category": "batches"},
         ), 200)
 
@@ -511,3 +515,27 @@ def test_contract_filters_preserve_unicode_names_and_iso_dates_in_postgres(
                 "ISO-COMPACT", "ISO-FRACTION", "ISO-OFFSET-FRACTION", "ISO-STAMP",
                 "ISO-WEEK", "ISO-WEEK-TIME", "ISO-WIDE",
             ]
+
+            app = client.app
+            assert isinstance(app, FastAPI)
+            published = False
+
+            def publish_after_names(conn, cursor, statement, parameters, context, executemany):
+                nonlocal published
+                if published or "SELECT DISTINCT ingestion_batch.target_table" not in statement:
+                    return
+                published = True
+                with app.state.session_factory() as writer:
+                    writer.add(IngestionBatch(
+                        workspace_id=workspace["id"], source_system="合成同期落仓", target_table="raw_STRASSE",
+                        row_count=1, status="completed", filename="缺回执别名.xlsx",
+                    ))
+                    writer.commit()
+
+            event.listen(app.state.database_engine, "after_cursor_execute", publish_after_names)
+            try:
+                # 两次元数据读取之间新增合法等价拼写，仍须发现其缺失回执。
+                assert_status(client.get(f"{API}/knowledge/contracts", headers=auth), 503)
+                assert published
+            finally:
+                event.remove(app.state.database_engine, "after_cursor_execute", publish_after_names)

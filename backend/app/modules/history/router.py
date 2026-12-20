@@ -286,8 +286,8 @@ def history(
         require_contract_access(db, context)
     if contracts_enabled or settlements_enabled:
         lock_mapping(db, workspace_id)
-        if settlements_enabled and context.data_scope == DataScope.ALL:
-            # 补录写入也持有映射锁。整个空间尚无版本时无需构建结算投影。
+        if settlements_enabled and contracts_enabled and category is None and kind is None:
+            # 补录写入也持有映射锁。合查没有结算版本时无需重复构建结算投影。
             settlements_enabled = db.scalar(
                 select(SettlementRevision.id).where(
                     SettlementRevision.workspace_id == workspace_id,
@@ -326,7 +326,7 @@ def history(
     rows, total = counted_page(
         db, data, (("created_at", True), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset, reuse_rows=kind == "contract",
+        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind == "contract",
     )
     records = {}
     if contracts_enabled and mapping is not None and draft is not None:

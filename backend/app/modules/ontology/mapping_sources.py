@@ -133,20 +133,19 @@ def open_warehouse(
     query = select(IngestionBatch).where(
         IngestionBatch.workspace_id == workspace_id, IngestionBatch.status == "completed",
     )
-    if source_tables is not None:
-        keys = {table.casefold() for table in source_tables}
+    keys = {table.casefold() for table in source_tables} if source_tables is not None else None
+    if keys is not None:
         if not keys:
             yield Warehouse(workspace_id, None, {})
             return
-        # 只读取表名目录并沿用原始仓的 Unicode casefold 口径，避免逐批次折叠。
+        # 只排除已知无关拼写，下一次查询仍能纳入并发提交的目标表别名。
         targets = query.with_only_columns(IngestionBatch.target_table).distinct()
-        matching = sorted(name for name in db.scalars(targets) if name.casefold() in keys)
-        if not matching:
-            yield Warehouse(workspace_id, None, {})
-            return
-        query = query.where(IngestionBatch.target_table.in_(matching))
+        unrelated = sorted(name for name in db.scalars(targets) if name.casefold() not in keys)
+        if unrelated:
+            query = query.where(IngestionBatch.target_table.not_in(unrelated))
     for batch in db.scalars(query.order_by(IngestionBatch.id.desc())):
-        batches[batch.target_table][batch.id] = batch
+        if keys is None or batch.target_table.casefold() in keys:
+            batches[batch.target_table][batch.id] = batch
 
     if not batches:
         yield Warehouse(workspace_id, None, {})
