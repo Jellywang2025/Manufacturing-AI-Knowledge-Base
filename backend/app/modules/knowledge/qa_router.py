@@ -261,6 +261,7 @@ _LOCAL_SCOPE_REFERENCE = re.compile(
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
+_LOCAL_PAIRED_MARKS = {**_LOCAL_CLOSING_BRACKET, "「": "」", "『": "』", "〈": "〉", "《": "》", "“": "”", "‘": "’"}
 _LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
@@ -385,7 +386,7 @@ def _local_declared_type(tail: str) -> tuple[str, bool]:
                     _LOCAL_TYPE_DECLARATION.match(remainder) is not None
                 )
                 return text.strip(), conflicting
-        elif nested := _LOCAL_CLOSING_BRACKET.get(char):
+        elif nested := _LOCAL_PAIRED_MARKS.get(char):
             endings.append(nested)
         elif len(endings) == 1:
             words.append(char)
@@ -397,16 +398,23 @@ def _local_first_field(tail: str) -> str:
     return _LOCAL_VALUE_PART.split(tail[:end], maxsplit=1)[0]
 
 
-def _local_role_alternative(text: str) -> bool:
+def _local_statement_head(text: str) -> str:
     normalized = normalize("NFKC", text)
     start = next(
         (index for index, char in enumerate(normalized) if not (char.isspace() or category(char).startswith("P"))),
         len(normalized),
     )
-    role = normalized[start:]
-    return role.startswith("或") and bool(
-        _LOCAL_OBJECT_MENTION.search(role) or _LOCAL_NON_IDENTIFIER_LABEL.search(role)
-    )
+    return normalized[start:]
+
+
+def _local_role_alternative(text: str) -> bool:
+    return _local_statement_head(text).startswith("或")
+
+
+def _local_references_object(text: str) -> bool:
+    head = _local_statement_head(text)
+    label = _LOCAL_REFERENCE_LABEL.match(head)
+    return bool(label and _LOCAL_OBJECT_MENTION.match(_local_compact(head[label.end():]).lstrip(":=")))
 
 
 def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, str | None]:
@@ -416,6 +424,9 @@ def _local_subjects(clause: str, phrases: list[str]) -> tuple[set[str] | None, s
         for section in _LOCAL_EVIDENCE_BREAK.split(text)
         for part in _LOCAL_VALUE_PART.split(section)
     ):
+        return None, None
+    if _local_references_object(text) and any(phrase in _local_compact(text) for phrase in phrases):
+        # 关联件省略编号时，存有它的字段也不能让主件继承。
         return None, None
     first = qa_index.WORD.search(text)
     subjects = set()
@@ -578,7 +589,7 @@ def _local_top_level_breaks(text: str, separators: re.Pattern[str]) -> Iterator[
     for index, char in enumerate(normalize("NFKC", char) for char in text):
         if endings and char == endings[-1]:
             endings.pop()
-        elif closing := _LOCAL_CLOSING_BRACKET.get(char):
+        elif closing := _LOCAL_PAIRED_MARKS.get(char):
             endings.append(closing)
         elif not endings and index in candidates:
             yield candidates[index]
@@ -613,7 +624,9 @@ def _local_evidence_clauses(text: str) -> Iterator[str]:
             subjects, _ = _local_subjects(part, [])
             text = normalize("NFKC", part).casefold()
             identifier = next(_local_code_tokens(text), None)
-            reference = identifier is not None and _LOCAL_REFERENCE_LABEL.search(text[:identifier.start()])
+            reference = _local_references_object(text) or (
+                identifier is not None and _LOCAL_REFERENCE_LABEL.search(text[:identifier.start()])
+            )
             if subjects is None or subjects or reference:
                 yield fragment[start:comma]
                 start = comma + 1

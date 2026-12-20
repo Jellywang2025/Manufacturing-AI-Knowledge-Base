@@ -659,3 +659,30 @@ def test_demo_does_not_quote_fields_in_a_related_objects_note(offline_library: L
     upload(users, "关联括注内分号.md", "工单 RM-440。关联工单 RM-442（已登记；其复检间隔为 27 天）。")
     answer = sync_answer(users.client, users.space_id, users.parent.auth, "RM-440 的复检间隔是多少？")
     assert answer["citations"] == [] and "27" not in answer["answer"]
+
+
+def test_demo_rejects_explicit_identifier_uncertainty_without_repeated_role(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(users, "未确认是否本件.md", "工单 DA-401（复核工单）或非本件。复检间隔：27 天。")
+    for question in ("DA-401", "DA-401 的复检间隔是多少？"):
+        result = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        assert result["citations"] == [] and "27" not in result["answer"] and "DA-401" not in result["answer"]
+
+
+def test_demo_keeps_unassigned_reference_fields_out_of_the_primary_scope(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    cases = (
+        ("关联引号内分号.md", "工单 DB-410。关联工单 DB-412「已登记；其复检间隔为 27 天」。", "DB-410"),
+        ("无编号关联件.md", "工单 DC-420。关联工单（已登记；其复检间隔为 27 天）。", "DC-420"),
+    )
+    for title, text, code in cases:
+        upload(users, title, text)
+        result = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert result["citations"] == [] and "27" not in result["answer"]
+    confirmed = upload(
+        users, "主件先行记录.md",
+        "工单 DD-430 复检间隔：12 天，关联工单（已登记；其复检间隔为 27 天）。",
+    )
+    result = sync_answer(users.client, users.space_id, users.parent.auth, "DD-430 的复检间隔是多少？")
+    assert documents(result) == {confirmed}
+    assert "12 天" in result["answer"] and "27" not in result["answer"]
