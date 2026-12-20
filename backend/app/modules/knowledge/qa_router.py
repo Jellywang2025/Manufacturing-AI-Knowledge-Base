@@ -961,6 +961,9 @@ def _local_evidence(
         identifier.value for _, passages in candidates for passage in passages
         if (identifier := passage.inline_identifier) and identifier.answers(inline_question)
     }
+    if len(inline_values) > 1:
+        return
+    pending = []
     document_subjects: dict[int, set[str]] = {}
     local_subjects: dict[int, set[str]] = {}
     uncertain_documents: set[int] = set()
@@ -1001,7 +1004,7 @@ def _local_evidence(
                 continue
             clause = passage.clause
             if identifier := passage.inline_identifier:
-                if len(inline_values) == 1 and identifier.answers(inline_question):
+                if identifier.answers(inline_question):
                     excerpts.append(clause)
                     sources[passage.source] = None
                     answered.add(0)
@@ -1051,11 +1054,21 @@ def _local_evidence(
                     covered.add(number)
                     uses_identity = uses_identity or bool(identifier)
             if covered:
-                excerpts.append(clause if uses_identity else fact_clause)
+                excerpt = clause if uses_identity else fact_clause
+                if inline_values and inline_question is not None:
+                    # 同字段的旧路径也要提供相同的完整值，才能一起引用。
+                    if _local_codes(excerpt) - {inline_question[0]} != inline_values:
+                        return
+                excerpts.append(excerpt)
                 sources[passage.source] = None
                 answered.update(covered)
         if excerpts:
-            yield index, "\n".join(excerpts), answered, tuple(sources)
+            evidence = index, "\n".join(excerpts), answered, tuple(sources)
+            if inline_values:
+                pending.append(evidence)
+            else:
+                yield evidence
+    yield from pending
 
 
 def cited_answer(text: str, limit: int) -> tuple[str, list[int]]:

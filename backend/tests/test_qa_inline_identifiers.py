@@ -152,3 +152,41 @@ def test_inline_identifier_keeps_qualifier_words_inside_codes(offline_library: L
     document, box = upload_line(users, "派发记录.md", line)
     result = sync_answer(users.client, users.space_id, users.parent.auth, "OR.712/1 dispatch tag number?")
     assert_original(users, result, document, line, "NO-135.2", box)
+
+
+def test_inline_identifier_reconciles_both_supported_subject_labels(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    for filename, lines in (
+        (
+            "中英文主体取材冲突.md",
+            (
+                "Work order AB-506: acceptance stamp CP-906.\n"
+                "工单 AB-506: acceptance stamp CP-907."
+            ),
+        ),
+        (
+            "中英文主体取材一致.md",
+            (
+                "Work order AB-508: acceptance stamp CP-908.\n"
+                "工单 AB-508: acceptance stamp CP-908."
+            ),
+        ),
+    ):
+        doc = upload_original(
+            users.client, users.admin, users.space_id, filename, lines.encode(), scope_type="COMPANY",
+        )
+        recognized(users.client, users.parent.auth, doc)
+
+    agreed = sync_answer(users.client, users.space_id, users.parent.auth, "AB-508 acceptance stamp?")
+    assert "CP-908" in agreed["answer"]
+    assert {source["document_id"] for source in agreed["citations"]} == {doc}
+
+    question = "AB-506 acceptance stamp?"
+    separately = sync_answer(users.client, users.space_id, users.parent.auth, question)
+    streamed = stream_answer(users.client.post(
+        questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+    ))
+    for result in (separately, streamed):
+        assert result["citations"] == []
+        assert "CP-906" not in result["answer"] and "CP-907" not in result["answer"]
+        assert_history(users, users.space_id, users.parent.auth, result)
