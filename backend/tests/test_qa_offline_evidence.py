@@ -1044,17 +1044,43 @@ def test_demo_keeps_an_english_abbreviation_in_an_explicit_field(offline_library
         assert_history(users, users.space_id, users.parent.auth, result)
 
 
+@pytest.mark.parametrize("gap", ["", " "])
 @pytest.mark.parametrize("second", ["编号：ZA-102 为工单", "工单 ZA-102"])
 def test_demo_separates_explicit_number_declarations_across_an_inline_period(
-    offline_library: LibraryUsers, second: str,
+    offline_library: LibraryUsers, second: str, gap: str,
 ) -> None:
     users = offline_library
-    document = upload(users, "相邻的两个主体声明.md", f"编号：ZA-101 为工单. {second}。复检间隔：12 天。")
+    document = upload(users, "相邻的两个主体声明.md", f"编号：ZA-101 为工单.{gap}{second}。复检间隔：12 天。")
     for question, expected in (
         ("ZA-101", "ZA-101"),
         ("ZA-102", "ZA-102"),
         ("ZA-101 的复检间隔是多少？", None),
         ("ZA-102 的复检间隔是多少？", "12 天"),
+    ):
+        synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
+        streamed = stream_answer(users.client.post(
+            questions(users.space_id, True), headers=users.parent.auth, json={"question": question},
+        ), require_delta=expected is not None)
+        assert synced["answer"] == streamed["answer"]
+        for result in (synced, streamed):
+            if expected is None:
+                assert result["answer"] == "当前空间没有可用于回答这个问题的资料。"
+                assert result["citations"] == []
+            else:
+                assert expected in result["answer"] and documents(result) == {document}
+            assert_history(users, users.space_id, users.parent.auth, result)
+
+
+def test_demo_keeps_an_abbreviated_reference_inside_its_own_field(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    document = upload(
+        users, "保留编号引用的字段.md", "工单 ZA-101。归档说明：参照示例 e.g. 工单 ZA-102。复检间隔：12 天。",
+    )
+    for question, expected in (
+        ("ZA-101 的归档说明是什么？", "参照示例 e.g. 工单 ZA-102"),
+        ("ZA-101 的复检间隔是多少？", "12 天"),
+        ("ZA-102", None),
+        ("ZA-102 的复检间隔是多少？", None),
     ):
         synced = sync_answer(users.client, users.space_id, users.parent.auth, question)
         streamed = stream_answer(users.client.post(

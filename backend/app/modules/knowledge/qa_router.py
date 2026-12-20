@@ -219,7 +219,7 @@ def supports_followup(question: str, match: qa_index.Match) -> bool:
 
 _LOCAL_QUESTION_BREAK = re.compile(r"[。；;！？!?，,、\n]+|以及")
 _LOCAL_EVIDENCE_BREAK = re.compile(r"[。；;！？!?\n]+")
-_LOCAL_INLINE_PERIOD = re.compile(r"\.(?=[^\S\r\n]+\S)")
+_LOCAL_EVIDENCE_CANDIDATE = re.compile(rf"(?:{_LOCAL_EVIDENCE_BREAK.pattern})|\.")
 _LOCAL_CAPTION_QUALIFIERS = (
     (("进料", "来料", "入库", "入场"), {"incoming", "inbound", "receiving"}),
     (("出货", "出库", "发货", "出场"), {"outgoing", "outbound", "shipping", "shipment"}),
@@ -731,28 +731,51 @@ def _local_field_parts(text: str) -> Iterator[str]:
         yield part
 
 
-def _local_starts_number_declaration(text: str) -> bool:
+def _local_number_declaration_tail(text: str) -> str | None:
     text = normalize("NFKC", text).casefold().lstrip()
     identifier = next(_local_code_tokens(text), None)
     if identifier is None:
-        return False
+        return None
     prefix = text[:identifier.start()].rstrip()
     tail = text[identifier.end():].lstrip()
     closing = _LOCAL_CLOSING_BRACKET.get(prefix[-1:])
     if closing and tail.startswith(closing):
         prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
     role = _LOCAL_ID_LABEL.sub("", prefix).rstrip()
-    return bool(_LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role))
+    if _LOCAL_ID_LABEL.fullmatch(prefix) or _LOCAL_OBJECT_LABEL.fullmatch(role):
+        return tail
+    return None
+
+
+def _local_complete_number_declaration(text: str) -> bool:
+    tail = _local_number_declaration_tail(text)
+    if tail is None:
+        return False
+    if not tail:
+        return True
+    if len(tuple(_local_field_parts(tail))) != 1:
+        return False
+    role, conflict, remainder = _local_declared_type(tail)
+    return bool(
+        not conflict and not remainder
+        and _LOCAL_OBJECT_LABEL.search(role) and not _LOCAL_NON_IDENTIFIER_LABEL.search(role)
+    )
 
 
 def _local_evidence_sentences(text: str) -> Iterator[str]:
-    breaks = list(_local_top_level_breaks(text, _LOCAL_EVIDENCE_BREAK))
-    # 英文句点只有紧接同层主体声明时才结束本句，保留普通字段中的缩写和数值。
-    breaks.extend(
-        period for period in _local_top_level_breaks(text, _LOCAL_INLINE_PERIOD)
-        if _local_starts_number_declaration(text[period.end():])
-    )
-    breaks.sort(key=lambda separator: separator.start())
+    breaks = []
+    left = 0
+    for separator in _local_top_level_breaks(text, _LOCAL_EVIDENCE_CANDIDATE):
+        if separator[0] == ".":
+            # 仅在同一行的两个明确主体声明之间解释英文句点，保留字段里的缩写和引用。
+            right = text[separator.end():].split("\n", 1)[0]
+            if (
+                not _local_complete_number_declaration(text[left:separator.start()])
+                or _local_number_declaration_tail(right) is None
+            ):
+                continue
+        breaks.append(separator)
+        left = separator.end()
     start = 0
     for index, separator in enumerate(breaks):
         end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
