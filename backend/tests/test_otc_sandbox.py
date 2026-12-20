@@ -451,9 +451,7 @@ def observe_answer(client: TestClient, auth: dict[str, str], space_id: int, ques
     path = f"{API}/knowledge/spaces/{space_id}/questions"
     answer = client.post(path, headers=auth, json={"question": question})
     for attempt in range(2):
-        if answer.status_code != 409 or answer.json().get("detail") not in (
-            "问答检索暂忙，请稍后重试", "问答索引暂未就绪，请稍后重试",
-        ):
+        if answer.status_code != 409 or answer.json().get("detail") != "问答索引暂未就绪，请稍后重试":
             break
         print(f"华兴问答第 {attempt + 1} 次返回 409：{answer.json()['detail']}")
         sleep(0.5)
