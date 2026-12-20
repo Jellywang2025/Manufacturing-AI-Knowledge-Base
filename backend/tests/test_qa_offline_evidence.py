@@ -191,6 +191,7 @@ def test_demo_distinguishes_record_type_quantity_limit_and_next_task(
     upload(users, "检验记录.md", "Previous invoice record IN-420.")
     upload(users, "进料检验记录.md", "Outgoing inspection for returned incoming goods XY-601.")
     upload(users, "进料检验记录备注.md", "Outgoing inspection (unrelated to incoming quality inspection) QA-654.")
+    upload(users, "进料检验记录归档区-出货检验记录.md", "Incoming inspection QA-655.")
     upload(users, "过程界限.md", "AA-101 校准偏差必须在 9 毫米以内（工艺要求）。")
     upload(users, "复核界限.md", "AA-101 校准偏差须控制在 9 毫米以内方可放行。")
     interval = upload(
@@ -255,10 +256,30 @@ def test_demo_keeps_adjacent_objects_and_fields_separate(offline_library: Librar
         assert documents(answer) == {adjacent}
         assert expected in answer["answer"] and other not in answer["answer"]
 
+    reverse = upload(
+        users, "逆序工单.md",
+        "PL-717 复检间隔：12 天，工单 PL-716 复检间隔：6 天。",
+    )
+    mixed = upload(
+        users, "分字段工单.md",
+        "NB-724 复检间隔：17 天，NB-725 装箱规格：纸盒。本工单复检间隔：23 天。",
+    )
+    for code, record, expected, other in (
+        ("PL-716", reverse, "6 天", "12 天"),
+        ("PL-717", reverse, "12 天", "6 天"),
+        ("NB-724", mixed, "17 天", "23 天"),
+        ("NB-725", mixed, "23 天", "17 天"),
+    ):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert documents(answer) == {record}
+        assert expected in answer["answer"] and other not in answer["answer"]
+
+    upload(users, "部分工单.md", "WS-418 工单，WS-417 复检间隔：4 天。")
     upload(
         users, "工单检验要求.md",
         "VX-349 工单。\nVX-350 标准：本工单以目视检查为检验依据。\n本工单复检间隔：8 天。",
     )
-    refusal = sync_answer(users.client, users.space_id, users.parent.auth, "VX-349 的复检间隔是多少？")
-    assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
-    assert refusal["citations"] == []
+    for code in ("WS-418", "VX-349", "VX-350"):
+        refusal = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert refusal["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert refusal["citations"] == []

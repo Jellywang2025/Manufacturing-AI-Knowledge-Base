@@ -351,14 +351,19 @@ def _local_requested_fields(
     return fields
 
 
-def _local_subjects(clause: str, phrases: list[str]) -> set[str]:
+def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
     text = normalize("NFKC", clause).casefold()
     first = qa_index.WORD.search(text)
     subjects = set()
     for token in _local_code_tokens(text):
         if first is not None and first.start() == token.start():
-            if not _LOCAL_SCOPE_REFERENCE.match(text[token.end():].lstrip()):
-                subjects.add(token[0])
+            tail = text[token.end():].lstrip()
+            if _LOCAL_SCOPE_REFERENCE.match(tail):
+                continue
+            relation = _LOCAL_REFERENCE_LABEL.match(tail)
+            if relation and tail[relation.end():].lstrip().startswith((":", "=")):
+                return None
+            subjects.add(token[0])
             continue
         prefix = text[:token.start()]
         if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
@@ -393,6 +398,17 @@ def _local_value(intent: _LocalField, compact: str) -> bool:
     return not _LOCAL_LIMIT_LABEL.search(value) and bool(_LOCAL_NUMBER_VALUE.search(value))
 
 
+def _local_title_caption(title: str) -> str:
+    normalized = normalize("NFKC", title).casefold()
+    # 题名前置区位和末尾编号不是事实，只采用最后一个描述性标题段定位。
+    parts = re.split(r"(?<![a-z0-9])-|-(?![a-z0-9])|[–—|:]", normalized)
+    heading = next(
+        (part for part in reversed(parts) if any(word.isalpha() for word in qa_index.WORD.findall(part))),
+        title,
+    )
+    return _local_compact(heading)
+
+
 def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
     heading = re.sub(r"\([^()]*\)", " ", normalize("NFKC", clause).casefold())
     if "(" in heading or ")" in heading:
@@ -412,9 +428,8 @@ def _local_caption_supports(topic: str, title: str, clause: str) -> bool:
             if (cue := next((item for item in reversed(words[max(0, index - 2):index]) if item in directions), ""))
         }
         explicit = any(label in topic for labels, _ in _LOCAL_CAPTION_QUALIFIERS for label in labels)
-        title_heading = next((part for part in reversed(re.split(r"[-–—|:]", title)) if role in part), title)
         for labels, expected in _LOCAL_CAPTION_QUALIFIERS:
-            if not explicit and any(f"{label}{role}" in title_heading for label in labels) and not adjacent & expected:
+            if not explicit and any(f"{label}{role}" in title for label in labels) and not adjacent & expected:
                 break
             for label in labels:
                 if label in qualifiers and adjacent & expected:
@@ -430,21 +445,18 @@ class _LocalPassage:
     source: material.Source
     clause: str
     subjects: set[str]
-    boundary: set[str]
+    boundary: set[str] | None
     caption: bool
 
 
-def _local_evidence_clauses(text: str, phrases: list[str]) -> Iterator[str]:
+def _local_evidence_clauses(text: str) -> Iterator[str]:
     for fragment in _LOCAL_EVIDENCE_BREAK.split(text):
         commas = list(_LOCAL_VALUE_PART.finditer(fragment))
         start = 0
         for index, comma in enumerate(commas):
             end = commas[index + 1].start() if index + 1 < len(commas) else len(fragment)
-            segment = normalize("NFKC", fragment[comma.end():end]).casefold().lstrip()
-            subject = next(_local_code_tokens(segment), None)
-            if subject is not None and subject.start() == 0 and any(
-                phrase in _local_compact(segment[subject.end():]) for phrase in phrases
-            ):
+            subjects = _local_subjects(fragment[comma.end():end].strip(), [])
+            if subjects is None or subjects:
                 yield fragment[start:comma.start()]
                 start = comma.end()
         yield fragment[start:]
@@ -453,15 +465,19 @@ def _local_evidence_clauses(text: str, phrases: list[str]) -> Iterator[str]:
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
-        for fragment in _local_evidence_clauses(source.excerpt, phrases):
+        for fragment in _local_evidence_clauses(source.excerpt):
             clause = fragment.strip()
             if not clause:
                 continue
-            subjects = _local_subjects(clause, phrases)
+            detected = _local_subjects(clause, phrases)
+            subjects = detected or set()
             caption = _local_identifier_caption(clause)
             boundary = subjects or (
-                _local_codes(clause) if caption and source.evidence_id is None else set()
+                _local_codes(clause) if caption and source.evidence_id is None else None
             )
+            if detected is None:
+                # 标记不明的关系行中断继承，既不沿用前件也不把关系编号当作主件。
+                boundary = set()
             output.append(_LocalPassage(source, clause, subjects, boundary, caption))
     return output
 
@@ -484,11 +500,11 @@ def _local_evidence(
     for match, passages in candidates:
         known = document_subjects.setdefault(match.item.document_id, set())
         for passage in passages:
-            known.update(passage.boundary)
+            known.update(passage.boundary or ())
 
     for index, (match, passages) in enumerate(candidates, 1):
         title = match.item.filename.rsplit(".", 1)[0]
-        title_terms = _local_compact(title)
+        title_terms = _local_title_caption(title)
         formal = any(source.evidence_id is not None for source in match.item.sources)
         known = document_subjects[match.item.document_id]
         # 原文按段落顺读，不能拿后出现的编号回填先出现的普通事实。
@@ -501,12 +517,12 @@ def _local_evidence(
         sources: dict[material.Source, None] = {}
         answered: set[int | str] = set()
         for passage in passages:
-            if passage.boundary:
+            if passage.boundary is not None:
                 scope = passage.boundary
             if requested and not (requested & scope):
                 continue
             clause = passage.clause
-            if lookup and requested & passage.boundary:
+            if lookup and passage.boundary and requested & passage.boundary:
                 excerpts.append(clause)
                 sources[passage.source] = None
                 answered.update(requested & passage.boundary)
