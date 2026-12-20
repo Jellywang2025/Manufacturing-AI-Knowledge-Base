@@ -366,3 +366,37 @@ def test_demo_distinguishes_labeled_subject_from_reference_and_field_values(offl
         assert refusal["citations"] == []
         answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{verified} 的复检间隔是多少？")
         assert documents(answer) == {record} and value in answer["answer"]
+
+
+def test_demo_preserves_only_proven_scope_after_annotations_and_mentions(offline_library: LibraryUsers) -> None:
+    users = offline_library
+    upload(
+        users, "角色相冲突的编号.md",
+        "工单 UA-201。工单 UA-202（复核型号）已登记。本工单复检间隔：21 天。",
+    )
+    upload(
+        users, "仅供另一个工单使用的型号.md",
+        "工单 UB-301。UB-302 为包装箱型号，仅供工单 UB-303 使用。本工单复检间隔：17 天。",
+    )
+    for code in ("UA-201", "UA-202", "UB-301", "UB-302", "UB-303"):
+        rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{code} 的复检间隔是多少？")
+        assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert rejection["citations"] == []
+
+    purpose = upload(
+        users, "型号用途在括注中.md",
+        "工单 UC-401。UC-402（包装箱型号，仅用于本工单）已登记。本工单复检间隔：24 天。",
+    )
+    nested = upload(
+        users, "型号含备用注记.md",
+        "工单 UD-501。UD-502（包装箱型号（备用））已登记。本工单复检间隔：29 天。",
+    )
+    for actual, value_code, record, days in (
+        ("UC-401", "UC-402", purpose, "24 天"), ("UD-501", "UD-502", nested, "29 天"),
+    ):
+        answer = sync_answer(users.client, users.space_id, users.parent.auth, f"{actual} 的复检间隔是多少？")
+        assert documents(answer) == {record}
+        assert days in answer["answer"]
+        rejection = sync_answer(users.client, users.space_id, users.parent.auth, f"{value_code} 的复检间隔是多少？")
+        assert rejection["answer"] == "当前空间没有可用于回答这个问题的资料。"
+        assert rejection["citations"] == []

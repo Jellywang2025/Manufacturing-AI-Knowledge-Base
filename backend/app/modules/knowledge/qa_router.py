@@ -257,6 +257,7 @@ _LOCAL_SCOPE_REFERENCE = re.compile(
 )
 _LOCAL_VALUE_PART = re.compile(r"(?<!\d)[,，]|[,，](?!\d)")
 _LOCAL_CLOSING_BRACKET = {"(": ")", "[": "]", "{": "}", "【": "】", "〔": "〕"}
+_LOCAL_TYPE_DECLARATION = re.compile(r"^(?:是|为|作为)\s*")
 _LOCAL_TRAILING_NOTE = re.compile(r"(?:\([^()]*\))+$")
 _LOCAL_NON_IDENTIFIER_LABEL = re.compile(
     r"型号|规格|版本|人员|经办人|审核人|复核人|责任人|员工|"
@@ -352,17 +353,26 @@ def _local_requested_fields(
     return fields
 
 
-def _local_declared_type(tail: str) -> str:
-    definition = re.match(r"^(?:是|为|作为)\s*", tail)
+def _local_declared_type(tail: str) -> tuple[str, bool]:
+    definition = _LOCAL_TYPE_DECLARATION.match(tail)
     if definition:
-        return _LOCAL_VALUE_PART.split(tail[definition.end():], maxsplit=1)[0].strip()
-    opening = tail[:1]
-    closing = _LOCAL_CLOSING_BRACKET.get(opening)
-    if closing:
-        description, end, _ = tail[1:].partition(closing)
-        if end and opening not in description:
-            return description.strip()
-    return ""
+        return _LOCAL_VALUE_PART.split(tail[definition.end():], maxsplit=1)[0].strip(), False
+    closing = _LOCAL_CLOSING_BRACKET.get(tail[:1])
+    if not closing:
+        return "", False
+    endings = [closing]
+    type_end = len(tail)
+    for index, char in enumerate(tail[1:], 1):
+        if char == endings[-1]:
+            endings.pop()
+            if not endings:
+                text = _LOCAL_VALUE_PART.split(tail[1:min(type_end, index)], maxsplit=1)[0]
+                conflicting = _LOCAL_TYPE_DECLARATION.match(tail[index + 1:].lstrip()) is not None
+                return text.strip(), conflicting
+        elif nested := _LOCAL_CLOSING_BRACKET.get(char):
+            endings.append(nested)
+            type_end = min(type_end, index)
+    return "", True
 
 
 def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
@@ -377,18 +387,26 @@ def _local_subjects(clause: str, phrases: list[str]) -> set[str] | None:
             prefix, tail = prefix[:-1].rstrip(), tail[1:].lstrip()
         if _LOCAL_REFERENCE_LABEL.search(prefix) or _LOCAL_NON_IDENTIFIER_LABEL.search(prefix):
             continue
+        if _LOCAL_SCOPE_REFERENCE.match(tail):
+            continue
         lead = first is not None and first.start() == token.start()
-        if not (lead or _LOCAL_ID_LABEL.search(prefix) or _LOCAL_OBJECT_LABEL.search(prefix)):
+        heading = _LOCAL_OBJECT_LABEL.search(prefix)
+        exact_heading = _LOCAL_OBJECT_LABEL.fullmatch(prefix)
+        if heading and not exact_heading:
+            inline_field = re.search(r"[:=]", tail) or any(phrase in _local_compact(tail) for phrase in phrases)
+            if not (prefix.endswith((":", "=")) and inline_field):
+                return None
+        if not (lead or _LOCAL_ID_LABEL.search(prefix) or heading):
             before, after = _local_compact(prefix), _local_compact(tail)
             if not any(phrase in after and phrase not in before for phrase in phrases):
                 continue
-        if _LOCAL_SCOPE_REFERENCE.match(tail):
-            continue
-        declared_type = _local_declared_type(tail)
+        declared_type, conflicting = _local_declared_type(tail)
+        if conflicting:
+            return None
         value_roles = list(_LOCAL_NON_IDENTIFIER_LABEL.finditer(declared_type))
         if value_roles and not _LOCAL_OBJECT_LABEL.search(declared_type):
-            # 只有直接标注为字段值时才保留前件；含义不明时中断归属。
-            if value_roles[-1].end() == len(declared_type):
+            # 只有无冲突的直接字段值才保留前件，不能拿不明身份承接其他事实。
+            if value_roles[-1].end() == len(declared_type) and not heading:
                 continue
             return None
         relation = _LOCAL_REFERENCE_LABEL.match(tail)
