@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from pydantic import SecretStr
 from fastapi import FastAPI
+from pydantic import SecretStr
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
