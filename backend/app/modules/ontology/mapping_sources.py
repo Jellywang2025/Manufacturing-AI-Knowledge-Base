@@ -2,9 +2,11 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from json import dumps
 from pathlib import PurePath
 
-from sqlalchemy import select
+from sqlalchemy import Text, all_, func, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from app.infra.minio_client import StorageProvider
@@ -142,7 +144,13 @@ def open_warehouse(
         targets = query.with_only_columns(IngestionBatch.target_table).distinct()
         unrelated = sorted(name for name in db.scalars(targets) if name.casefold() not in keys)
         if unrelated:
-            query = query.where(IngestionBatch.target_table.not_in(unrelated))
+            target_table = IngestionBatch.target_table
+            # 工作空间表名数量没有固定上限，排除集合只绑定一个参数。
+            if db.get_bind().dialect.name == "postgresql":
+                query = query.where(target_table != all_(literal(unrelated, type_=ARRAY(Text()))))
+            else:
+                names = func.json_each(dumps(unrelated)).table_valued("value")
+                query = query.where(target_table.not_in(select(names.c.value)))
     for batch in db.scalars(query.order_by(IngestionBatch.id.desc())):
         if keys is None or batch.target_table.casefold() in keys:
             batches[batch.target_table][batch.id] = batch
