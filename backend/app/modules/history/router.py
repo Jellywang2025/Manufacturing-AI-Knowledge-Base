@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import Integer, String, cast, func, literal, null, select, union_all
+from sqlalchemy.orm import aliased
 
 from app.core.pagination import Filters, ListPage, counted_page
 from app.core.policy import (
@@ -24,7 +25,7 @@ from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement, QualityRun
-from app.modules.knowledge.contract_list_queries import contract_rows
+from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
 from app.modules.knowledge.contract_projection_service import (
     contract_page_candidates,
     contract_projections,
@@ -45,7 +46,7 @@ from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.ontology.ruling_service import READ as RULING_READ
 from app.modules.ontology.ruling_service import ruling_history_fields
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.audit_history import visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
@@ -154,33 +155,41 @@ def history(
             criterion.apply(row, at=at, status=status, actor=actor, text=(title, *extra_text))
         )
 
-    def recorded_actor(action: str, resource: Any):
+    def with_recorded_actor(statement: Any, action: str, resource: Any):
+        # 同一工作空间和动作下按资源一次计算末条审计，再保留没有审计的历史行。
+        latest = (
+            select(AuditLog.resource_id, func.max(AuditLog.id).label("audit_id"))
+            .where(AuditLog.workspace_id == workspace_id, AuditLog.action == action)
+            .group_by(AuditLog.resource_id)
+            .subquery()
+        )
+        entry = aliased(AuditLog)
         return (
-            select(AuditLog.user_id).where(
-                AuditLog.workspace_id == workspace_id,
-                AuditLog.action == action,
-                AuditLog.resource_id == resource,
-            ).order_by(AuditLog.id.desc()).limit(1).scalar_subquery()
+            statement.outerjoin(latest, latest.c.resource_id == resource)
+            .outerjoin(entry, entry.id == latest.c.audit_id),
+            entry.user_id,
         )
 
-    if include("quality", "ingestion:quality:read"):
-        add(
-            "quality", "quality_check",
+    if include("quality", "ingestion:quality:read") and kind in (None, "quality_check"):
+        runs, actor = with_recorded_actor(
             select(QualityRun).where(QualityRun.workspace_id == workspace_id),
-            QualityRun.id, QualityRun.created_at, literal("数据质量体检"),
-            literal("completed"),
-            actor=recorded_actor("ingestion.quality.run", QualityRun.id),
-            permission="ingestion:quality:read",
+            "ingestion.quality.run", QualityRun.id,
         )
-    if include("batches", "ingestion:read"):
         add(
-            "batches", "batch",
+            "quality", "quality_check", runs,
+            QualityRun.id, QualityRun.created_at, literal("数据质量体检"),
+            literal("completed"), actor=actor, permission="ingestion:quality:read",
+        )
+    if include("batches", "ingestion:read") and kind in (None, "batch"):
+        batches, actor = with_recorded_actor(
             select(IngestionBatch).where(IngestionBatch.workspace_id == workspace_id),
+            "ingestion.batch.completed", IngestionBatch.id,
+        )
+        add(
+            "batches", "batch", batches,
             IngestionBatch.id, IngestionBatch.created_at,
             func.coalesce(IngestionBatch.filename, IngestionBatch.target_table),
-            IngestionBatch.status,
-            actor=recorded_actor("ingestion.batch.completed", IngestionBatch.id),
-            permission="ingestion:read",
+            IngestionBatch.status, actor=actor, permission="ingestion:read",
             extra_text=(IngestionBatch.source_system, IngestionBatch.target_table),
         )
     if include("mappings", MAPPING_READ, all_company=True):
@@ -285,7 +294,7 @@ def history(
         mapping = active_mapping(db, workspace_id)
         if mapping is not None:
             draft = Draft.model_validate(mapping.public_draft)
-            with ruling_warehouse(request, db, workspace_id) as warehouse:
+            with contract_warehouse(request, db, workspace_id, draft) as warehouse:
                 projected = contract_rows(warehouse, draft, number_search=filters.q)
             if projected is not None:
                 add(
@@ -310,7 +319,7 @@ def history(
     if mapping is not None and draft is not None:
         numbers = {row["title"] for row in rows if row["kind"] == "contract"}
         if numbers:
-            with ruling_warehouse(request, db, workspace_id) as warehouse:
+            with contract_warehouse(request, db, workspace_id, draft) as warehouse:
                 candidates = contract_page_candidates(db, warehouse, mapping, draft, numbers)
             records = {
                 (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
@@ -347,7 +356,7 @@ def visible_settlement_revisions(db: Database, request: Request, context: Permis
     if current is None:
         return None
     draft = Draft.model_validate(current.public_draft)
-    with ruling_warehouse(request, db, workspace_id) as warehouse:
+    with contract_warehouse(request, db, workspace_id, draft) as warehouse:
         rows = contract_rows(warehouse, draft, settlement_scope=context, settlement_day=business_date())
     if rows is None:
         return None

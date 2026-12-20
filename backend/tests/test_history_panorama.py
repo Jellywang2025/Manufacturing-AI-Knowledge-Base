@@ -1,6 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from time import perf_counter
 
 import pytest
@@ -24,6 +24,7 @@ from test_system_contract import (
 )
 
 from app.core.pagination import Page
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.sandbox import otc
 from app.modules.system.models import AuditLog, DataScope, Role, RolePermission
 from tests.sqlite_case_template import PreparedAdminClient
@@ -216,6 +217,119 @@ def test_contract_history_detail_identifies_one_row_among_repeated_numbers(
         hidden = client.get(chosen["detail_url"], headers=other_auth)
         assert_status(hidden, 200)
         assert hidden.json() == [] and hidden.headers["X-Total-Count"] == "0"
+
+
+
+def test_combined_history_uses_only_mapped_tables_for_contracts(
+    prepared_admin_client: PreparedAdminClient,
+) -> None:
+    with prepared_admin_client() as (client, token):
+        workspace = create_workspace(client, token, "history-mapped-warehouse", "历史映射范围")
+        ws = workspace["id"]
+        auth = headers(token, ws)
+        activate(client, auth, landed_mapping(client, auth, merged=False))
+        app = client.app
+        assert isinstance(app, FastAPI)
+        with app.state.session_factory() as db:
+            # 只有历史元数据的无关落仓批次不参与生效合同映射。
+            batch = IngestionBatch(
+                workspace_id=ws, source_system="合成旧仓", target_table="raw_history_unmapped",
+                row_count=1, status="completed", filename="独立批次.xlsx",
+            )
+            db.add(batch)
+            db.flush()
+            batch_id = batch.id
+            db.commit()
+
+        combined = client.get(f"{API}/workspaces/{ws}/history", headers=auth, params={"limit": 200})
+        assert_status(combined, 200)
+        assert combined.json()["total"] == len(combined.json()["items"])
+        assert any(item["kind"] == "batch" and item["id"] == batch_id for item in combined.json()["items"])
+        assert any(item["kind"] == "contract" for item in combined.json()["items"])
+        assert_status(client.get(f"{API}/knowledge/contracts", headers=auth), 200)
+
+        with app.state.session_factory() as db:
+            db.add(IngestionBatch(
+                workspace_id=ws, source_system="合成旧仓", target_table="raw_contracts",
+                row_count=1, status="completed", filename="缺回执合同.xlsx",
+            ))
+            db.commit()
+        assert_status(client.get(f"{API}/knowledge/contracts", headers=auth), 503)
+        assert_status(client.get(
+            f"{API}/workspaces/{ws}/history", headers=auth, params={"category": "batches"},
+        ), 200)
+
+
+
+@pytest.mark.slow
+def test_large_history_combines_categories_and_preserves_filtered_total(
+    open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = datetime(2000, 1, 1, tzinfo=UTC)
+    count = 100_000
+    with qa_database() as url:
+        monkeypatch.setenv("DATABASE_URL", url)
+        with open_client() as client:
+            token = admin_token(client, isolated_env)
+            workspace = create_workspace(client, token, "history-mixed", "历史合查性能验证")
+            ws = workspace["id"]
+            auth = headers(token, ws)
+            mapping = activate(client, auth, landed_mapping(client, auth, merged=False))
+            app = client.app
+            assert isinstance(app, FastAPI)
+            with app.state.session_factory() as db:
+                params = {"ws": ws, "mapping": mapping["id"], "start": start, "count": count}
+                for insert in (
+                    """
+                    INSERT INTO ingestion_quality_run
+                        (workspace_id, overall_score, alignment_rate, dimensions, created_at)
+                    SELECT :ws, 75, 0.75, '[]', :start + n * INTERVAL '1 second'
+                    FROM generate_series(1, :count) n
+                    """,
+                    """
+                    INSERT INTO ingestion_batch
+                        (workspace_id, source_system, target_table, row_count, status, filename, created_at)
+                    SELECT :ws, 'synthetic', 'raw_mixed_history', 0, 'failed',
+                           'hist-' || n || '.xlsx', :start + n * INTERVAL '1 second'
+                    FROM generate_series(1, :count) n
+                    """,
+                    """
+                    INSERT INTO ontology_mapping_version (workspace_id, created_by, created_at, draft, yaml)
+                    SELECT :ws, m.created_by, :start + n * INTERVAL '1 second', m.draft, m.yaml
+                    FROM ontology_mapping_version m CROSS JOIN generate_series(1, :count) n
+                    WHERE m.id = :mapping
+                    """,
+                ):
+                    assert db.execute(text(insert), params).rowcount == count
+                db.commit()
+                db.execute(text("ANALYZE"))
+                db.commit()
+
+            history = f"{API}/workspaces/{ws}/history"
+            for path, category, total in (
+                (history, "quality", count),
+                (history, "batches", count),
+                (f"{API}/ontology/mappings/versions", None, count),
+                (history, None, 99_999),
+            ):
+                bound = 33_333 if total == 99_999 else count
+                parameters = {"from": start.isoformat(), "to": (start + timedelta(seconds=bound)).isoformat()}
+                if category:
+                    parameters["category"] = category
+                for offset in (0, total - 20, total):
+                    began = perf_counter()
+                    result = client.get(path, headers=auth, params={**parameters, "limit": 20, "offset": offset})
+                    elapsed = perf_counter() - began
+                    print(f"history-pressure {category or path} offset={offset} total={total} seconds={elapsed:.6f}")
+                    assert_status(result, 200)
+                    data = result.json()
+                    items = data["items"] if isinstance(data, dict) else data
+                    actual_total = data["total"] if isinstance(data, dict) else int(result.headers["X-Total-Count"])
+                    assert actual_total == total
+                    assert len(items) == (0 if offset == total else 20)
+                    if offset == 0 and total == 99_999:
+                        assert [item["kind"] for item in items[:3]] == ["batch", "mapping_version", "quality_check"]
+                    assert elapsed <= 1.0
 
 
 @pytest.mark.slow
