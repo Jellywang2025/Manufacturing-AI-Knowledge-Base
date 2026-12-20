@@ -1009,6 +1009,7 @@ def test_demo_keeps_a_complete_type_declaration_before_ascii_sentence_end(
     ("工单 ZA-101. ZA-102 为工单或型号。", None),
     ("工单 ZA-101 标准工时：11 小时. ZA-102 为工单或型号。", None),
     ("工单 ZA-101.ZA-102 为工单。", None),
+    ("归档：已完成，工单 ZA-101.ZA-102 为工单。", None),
     ("工单（ZA-101.ZA-102）为工单。", "ZA-101.ZA-102"),
     ("复核附件。", "ZA-102"),
 ])
@@ -1200,14 +1201,22 @@ def test_demo_keeps_periods_inside_field_values(
         assert_history(users, users.space_id, users.parent.auth, result)
 
 
+@pytest.mark.parametrize(("declaration", "independent"), [
+    ("工单 ZB-201.ZB-202 为工单。复检间隔：12 天。", ()),
+    (
+        "工单 ZB-201.ZB-202 为工单. ZB-294 为工单。复检间隔：15 天。",
+        (("ZB-294 的复检间隔是多少？", "15 天"),),
+    ),
+    ("归档：已完成，工单 ZB-201.ZB-202 为工单。复检间隔：12 天。", ()),
+])
 def test_demo_does_not_choose_between_two_readings_of_a_dotted_declaration(
-    offline_library: LibraryUsers,
+    offline_library: LibraryUsers, declaration: str, independent: tuple[tuple[str, str], ...],
 ) -> None:
     users = offline_library
     document = upload(
         users, "不明确的点号与两侧独立证据.md",
         "编号：ZB-200 为工单。保管地点：北区。\n\n"
-        "工单 ZB-201.ZB-202 为工单。复检间隔：12 天。\n\n"
+        f"{declaration}\n\n"
         "编号：ZB-203 为工单。复检间隔：13 天。",
     )
     codes = ("ZB-201", "ZB-202", "ZB-201.ZB-202")
@@ -1216,6 +1225,7 @@ def test_demo_does_not_choose_between_two_readings_of_a_dotted_declaration(
     questions_and_values.extend([
         ("ZB-200 的保管地点在哪里？", "北区"),
         ("ZB-203 的复检间隔是多少？", "13 天"),
+        *independent,
     ])
     for question, expected in questions_and_values:
         synced = sync_answer(users.client, users.space_id, users.parent.auth, question)

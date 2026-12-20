@@ -748,7 +748,8 @@ def _local_starts_number_declaration(text: str, *, require_label: bool = False) 
 
 
 def _local_complete_number_declaration(text: str) -> bool:
-    body = normalize("NFKC", text).casefold().rstrip()
+    start = max(_local_clause_breaks(text), default=-1) + 1
+    body = normalize("NFKC", text[start:]).casefold().rstrip()
     subjects, inline_field = _local_subjects(body, [])
     if not subjects or inline_field is not None:
         return False
@@ -776,21 +777,13 @@ def _local_ambiguous_dotted_declaration(text: str, period: int) -> bool:
     return subjects == {compound[0]}
 
 
-def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool, tuple[int, ...]]]:
+def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool]]:
     breaks = []
-    ambiguous_periods = []
     left = 0
     for separator in _local_top_level_breaks(text, _LOCAL_EVIDENCE_CANDIDATE):
         if separator[0] == ".":
             right = text[separator.end():].split("\n", 1)[0]
             inside_word = _local_has_ascii_word_neighbors(text, separator.start())
-            if inside_word:
-                ending = next(_local_top_level_breaks(right, _LOCAL_EVIDENCE_BREAK), None)
-                right_body = right[:ending.start()] if ending else right
-                segment = text[left:separator.end()] + right_body
-                if _local_ambiguous_dotted_declaration(segment, separator.start() - left):
-                    ambiguous_periods.append(separator.start())
-                    continue
             # 同一行的独立声明先结束旧主体，后段归属另行判断。
             if (
                 not _local_complete_number_declaration(text[left:separator.start()])
@@ -805,44 +798,52 @@ def _local_evidence_sentences(text: str) -> Iterator[tuple[str, bool, tuple[int,
         end = breaks[index + 1].start() if index + 1 < len(breaks) else len(text)
         if _local_role_alternative(text[separator.end():end].strip()):
             continue
-        offset = tuple(period - start for period in ambiguous_periods if start <= period < separator.start())
-        yield text[start:separator.start()], independent_declaration, offset
+        yield text[start:separator.start()], independent_declaration
         start = separator.end()
         independent_declaration = separator[0] == "."
-    yield text[start:], independent_declaration, tuple(period - start for period in ambiguous_periods if period >= start)
+    yield text[start:], independent_declaration
 
 
-def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool, bool]]:
-    for fragment, independent_declaration, ambiguous_periods in _local_evidence_sentences(text):
-        commas = list(_local_top_level_commas(fragment))
+def _local_clause_breaks(text: str) -> Iterator[int]:
+    commas = list(_local_top_level_commas(text))
+    for index, comma in enumerate(commas):
+        end = commas[index + 1] if index + 1 < len(commas) else len(text)
+        part = text[comma + 1:end].strip()
+        if _local_role_alternative(part):
+            continue
+        subjects, _ = _local_subjects(part, [])
+        normalized = normalize("NFKC", part).casefold()
+        identifier = next(_local_code_tokens(normalized), None)
+        reference = _local_references_object(normalized) or (
+            identifier is not None and _LOCAL_REFERENCE_LABEL.search(normalized[:identifier.start()])
+        )
+        if subjects is None or subjects or reference:
+            yield comma
+
+
+def _local_evidence_clauses(text: str) -> Iterator[tuple[str, bool]]:
+    for fragment, independent_declaration in _local_evidence_sentences(text):
         start = 0
-        for index, comma in enumerate(commas):
-            end = commas[index + 1] if index + 1 < len(commas) else len(fragment)
-            part = fragment[comma + 1:end].strip()
-            if _local_role_alternative(part):
-                continue
-            subjects, _ = _local_subjects(part, [])
-            text = normalize("NFKC", part).casefold()
-            identifier = next(_local_code_tokens(text), None)
-            reference = _local_references_object(text) or (
-                identifier is not None and _LOCAL_REFERENCE_LABEL.search(text[:identifier.start()])
-            )
-            if subjects is None or subjects or reference:
-                ambiguous = any(start <= period < comma for period in ambiguous_periods)
-                yield fragment[start:comma], independent_declaration, ambiguous
-                start = comma + 1
-                independent_declaration = False
-        yield fragment[start:], independent_declaration, any(period >= start for period in ambiguous_periods)
+        for comma in _local_clause_breaks(fragment):
+            yield fragment[start:comma], independent_declaration
+            start = comma + 1
+            independent_declaration = False
+        yield fragment[start:], independent_declaration
 
 
 def _local_passages(match: qa_index.Match, phrases: list[str]) -> list[_LocalPassage]:
     output = []
     for source in match.item.sources:
-        for fragment, independent_declaration, ambiguous in _local_evidence_clauses(source.excerpt):
+        for fragment, independent_declaration in _local_evidence_clauses(source.excerpt):
             clause = fragment.strip()
             if not clause:
                 continue
-            if ambiguous:
+            if any(
+                separator[0] == "."
+                and _local_has_ascii_word_neighbors(clause, separator.start())
+                and _local_ambiguous_dotted_declaration(clause, separator.start())
+                for separator in _local_top_level_breaks(clause, _LOCAL_EVIDENCE_CANDIDATE)
+            ):
                 # 两种声明都成立时，保留原文并清空此处归属。
                 output.append(_LocalPassage(source, clause, set(), set(), set(), None, False))
                 continue
