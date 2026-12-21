@@ -18,7 +18,7 @@
 - `Spec-02` = **`0.0.2`**（已验收归档）
 - `Spec-03` = **`0.0.3`**（已验收归档）
 - `Spec-04a` = **`0.0.4a`**（已验收归档 · 后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环）
-- `Spec-04b` = **`0.0.4b`**（实施中 · 多源接入、AI 可信升级、多格式导出与一键沙箱引擎）
+- `Spec-04b` = **`0.0.4b`**（已验收归档 · 多源接入、AI 可信升级、多格式导出与一键沙箱引擎）
 - `Spec-05` = **`0.0.5`**（规划中 · 前端 Ant Design 5 一步到位三中心壳层、统一对话基础壳与全站历史全景）
 - `Spec-06a` = **`0.0.6a`**（规划中 · `ontology_core` 独立子包、通用多指标裁决与交付承诺/多主体）
 - `Spec-06b` = **`0.0.6b`**（规划中 · 规则/指导书库、独立 Harness、双实例 HITL 与三平台 IM 同步直批）
@@ -26,7 +26,7 @@
 
 ### 当前实施中的规格（`implement/`）
 
-1. [Spec-04b（版本 `0.0.4b`）：多源接入、AI 可信升级、多格式导出与一键沙箱引擎](implement/04b-connectors-ai-upgrade-exports-and-sandbox.md)
+当前没有实施中的规格。
 
 ### 规划中的规格（`planned/`）
 
@@ -47,3 +47,5 @@
 3. [Spec-03（版本 `0.0.3`）OTC 经营分析工作台、场景指导书与双面受控 MCP 出口](archived/03-otc-analysis-playbook-and-mcp-server.md)
 
 4. [Spec-04a（版本 `0.0.4a`）：后端安全闭环、PG 独立 raw schema、统一 Worker 与架构消环](archived/04a-backend-hardening-pg-raw-and-worker.md)
+
+5. [Spec-04b（版本 `0.0.4b`）：多源接入、AI 可信升级、多格式导出与一键沙箱引擎](archived/04b-connectors-ai-upgrade-exports-and-sandbox.md)
