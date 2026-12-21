@@ -32,7 +32,7 @@ from app.modules.ingestion.cde_catalog import XLSX_MIME
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.sandbox import otc
 from tests.fixtures.otc.generate import generate
-from tests.sqlite_case_template import PreparedAdminClient
+from tests.sqlite_case_template import PreparedAdminClient, wait_for_template_indexes
 from tests.test_ontology_mapping_contract import activate
 
 
@@ -222,6 +222,43 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
             assert_status(events, 200)
             assert events.json()["total"] == expected
             assert len(events.json()["items"]) == expected
+
+        if environ.get("OCR_PYTHON") and environ.get("OCR_MODELS_DIR"):
+            # 原生扫描在原业务验收之后核验，保留首问的冷态路径。
+            documents = case["document_ids"]
+            assert_sandbox_scans_ready(client, chair, (documents["red_seal"], documents["price"]))
+            restricted_progress = f"{private}/recognition"
+            for actor in (sales, commerce):
+                assert_status(client.get(restricted_progress, headers=actor), 403, 404)
+            wait_for_template_indexes(client, {documents["terms"], documents["red_seal"], documents["price"]})
+
+
+def assert_sandbox_scans_ready(
+    client: TestClient, auth: dict[str, str], document_ids: tuple[int, int],
+) -> None:
+    pending = set(document_ids)
+    deadline = monotonic() + 150
+    while pending and monotonic() < deadline:
+        for document_id in sorted(pending):
+            response = client.get(f"{API}/knowledge/documents/{document_id}/recognition", headers=auth)
+            assert_status(response, 200)
+            progress = response.json()
+            state = progress["status"]
+            if state == "READY":
+                pages = progress["pages"]
+                assert (
+                    0 < len(pages) == progress["current_page"] == progress["total_pages"]
+                ), document_id
+                assert all(
+                    page["source"] == "LOCAL_CPU" and any(line["text"].strip() for line in page["lines"])
+                    for page in pages
+                ), document_id
+                pending.remove(document_id)
+            else:
+                assert state in ("QUEUED", "PROCESSING"), (document_id, state)
+        if pending:
+            sleep(0.5)
+    assert not pending, f"华兴原生扫描未在时限内就绪：{sorted(pending)}"
 
 
 def assert_signed_delivery_exports(
