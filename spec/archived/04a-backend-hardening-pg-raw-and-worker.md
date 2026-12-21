@@ -24,7 +24,7 @@
      - 清理 `ocr_process.py` 对 Unix `resource` 的无条件依赖（Windows 自动降级）与 `x86_64-linux-gnu` 硬编码；依托 PG 原生 MVCC 升级为 `pg_dump` 7×24 在线热备（含定时调度、校验和失败告警与 Windows PowerShell 兼容脚本）；
      - 后端测试引入 `pytest-xdist (-n auto)` 并将 `.github/workflows/ci.yml` 拆为 **`fast`（核心单元+API，≤ 3 分钟，每次 push 必跑）** 与 **`slow`（重型 PDF/OCR/E2E/Eval，合入前跑 1 次）**。
 - **延后处理**：
-  - 多源 ERP + 飞书多维表接入、纯 Python Office、中文水印、`FastEmbed` 混合检索问答、多格式导出、一键沙箱引擎与 8 类历史 API → 见 [Spec-04b](../implement/04b-connectors-ai-upgrade-exports-and-sandbox.md)（`0.0.4b`）；
+  - 多源 ERP + 飞书多维表接入、纯 Python Office、中文水印、`FastEmbed` 混合检索问答、多格式导出、一键沙箱引擎与 8 类历史 API → 见 [Spec-04b](04b-connectors-ai-upgrade-exports-and-sandbox.md)（`0.0.4b`）；
   - 前端 `Ant Design 5 + ProLayout` 三中心壳层与体验闭环 → 见 [Spec-05](../planned/05-frontend-antd-history-panorama-and-demo-sandbox.md)（`0.0.5`）。
 
 引用术语与决策：[GLOSSARY.md](../../GLOSSARY.md)、[PRD-v2](../../docs/PRD-v2.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)、[ADR-0006](../../docs/adr/0006-ontology-core-harness-and-event-driven-hitl.md)、[ADR-0007](../../docs/adr/0007-four-container-worker-tech-lock-and-eval-governance.md)、[Tech Lock](../../docs/tech-lock.md)。

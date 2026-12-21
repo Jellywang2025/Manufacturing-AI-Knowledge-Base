@@ -2,7 +2,7 @@
 
 - 名称：`connectors-ai-upgrade-exports-and-sandbox`
 - 版本：`0.0.4b`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：2026-12-15 老板确认 7 张专题桌 33 项决议与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 老板确认架构排雷细节（纯 Python Office、`FastEmbed` 单点 `worker`、`WeasyPrint` 双路径、飞书多维表格防回环指纹与关系库 SQLAlchemy 多方言）；2026-12-19 基于 `Spec-04a` 实落地代码完成前置排雷与零妥协提速升级，老板确认冻结为 **5 切片 2 波并行** 并移入 `spec/implement/`。
 
 ## 目标和范围
@@ -91,4 +91,30 @@
 
 ## 切片与证据
 
-当前状态为 `implement`（已由老板确认冻结并排入 GitHub Milestone `0.0.4b`）。按 2 波并行拆分为 **5 张高内聚后端切片工单**（第 1 波：S1/AC-01、S2/AC-02、S3/AC-03；第 2 波：S4/AC-04、S5/AC-05；**仅 S3/AC-03 AI 防越权红线保留独立 `ultra` 红灯**，合齐后由全新干净 worktree 的 `Codex ultra` 统一跑 1 次版本级跨模块终审），由独立顶层工作树「`0.0.4b 父会话统筹`」交付并以单一集成 PR 合入 `main`，归档时同步勾销 [65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 对应条目。
+[集成 PR #37](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/37) 以 [`bf307d4e36`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/bf307d4e36b6c9820ea2e9c6be200c57107ee696) 合入 `main`。首批完成接入、识别和问答，第二批完成报告、治理与演示空间。AC-03 的防越权契约先由独立测试官验证失败，再交付实现。独立终审按 Git 对象复核未变动部分，对返修部分增量实测。[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 中 5 项整项勾销，18 项只勾销本期范围。
+
+| 验收项 | 工单 | 实测结果 |
+| --- | --- | --- |
+| AC-01 | [#32 多源接入与体检](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/32) | 独占十万行 CSV 落仓 2.3906 秒，Excel 22.8284 秒。真实 PostgreSQL 两个撤权时序均返回 401，未新增记录。 |
+| AC-02 | [#33 识别与更正](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/33) | OCR 关键字段定位 6/6，描述 7/8，误放行和原值泄漏均为 0。金额误读样本仍待人工核验。 |
+| AC-03 | [#34 检索问答](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/34) | 四模块分进程验证 122 项全部通过，核对 538 笔请求。60 题评测共 68 笔请求，越权 0/60，忠实与前十召回均为 44/44，拒答 16/16。 |
+| AC-04 | [#35 报告、分享与 MCP](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/35) | 履约和回款报告四种格式均能读回，整改单两种格式、分享撤回、草案提交与回滚均通过。 |
+| AC-05 | [#36 历史与华兴演示空间](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/36) | 真实 PostgreSQL 与原生 OCR 同案 5/5，扫描和索引完成后 Worker 退出。十万级历史查询 51 笔最慢 0.785808 秒。 |
+
+### 问答计时与复验
+
+常驻四容器、真实 PostgreSQL 与本地向量服务下，2,901 笔授权请求均首次成功，本地检索 P95 为 62.793 毫秒，最大 275.059 毫秒。同步与流式请求均覆盖自然二代垃圾回收。另有 1 笔同级无权请求，零引用。冷启动时异步索引等待单列，冷流式端到端约 9.24 秒。独立故障恢复对照中的 615.255 毫秒成功请求保留为慢样本。
+
+检索与向量组首次通过 23/24。修正观测顺序测试后，原失败项在 PostgreSQL 和 SQLite 各通过 1 次，其余 23 项按未变更对象继承。[上轮推送](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50776585061) 和 [上轮 PR](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50776592932) 的权限草案创建均报数据库操作异常。本机复现后台索引与草案写入争用，线上持锁者未知。集成提交前的最后一次修改仅隔离该测试的准备步骤，保留原有单次提交和失败回滚检查。
+
+### 线上结果与范围
+
+候选 `a794abf7` 的[推送检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50781536665)和 [PR 检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50781545563)首轮各通过 1,472 项，四片总跨度分别为 116.530 秒、120.642 秒。[治理检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50781545561)通过。前端各通过 91 项、跳过 7 项。PR 慢检 PostgreSQL 通过 652 项、跳过 6 项，SQLite 通过 64 项、跳过 1 项。两组系统测试分别通过 25 和 21 项，四容器备份恢复通过。推送按工作流规则跳过慢检。
+
+[合入后主分支检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50786539328/job/156726669181)发现另一条权限草案路径在写审计记录时遇到 SQLite 写锁，第 2 片通过 404 项、失败 1 项。受控复现确认文档识别完成后后台索引仍可写库。线上持锁者未知。
+
+[补丁 PR #38](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/38) 只调整 SQLite 权限草案的测试准备，等待原件识别与索引结束，并关闭第二个测试应用的重复消费。批准、拒绝、单次提交和审计失败回滚 4 项独立复核均通过。
+
+[推送](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50789386550)和 [PR](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50789425463) 各通过 1,472 项快检，正式跨度分别为 108.360 秒和 117.774 秒。慢检通过 PostgreSQL 652 项、SQLite 64 项及两组系统测试 25 项和 21 项，数据库组分别按环境跳过 6 项和 1 项。四容器备份恢复通过。[补丁合入后的主分支](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/50794097363) 首轮通过 1,472 项快检，跨度 117.200 秒。
+
+外部 ERP 与飞书使用受控模拟，真实供应商首字延迟未测。Office 解析专属安装增量为 2,220,062 字节，计入共享导出依赖为 15,719,110 字节。设计验证代码未合入。
