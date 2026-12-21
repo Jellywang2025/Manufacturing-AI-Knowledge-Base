@@ -13,20 +13,20 @@ from contextlib import (
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
+from importlib import import_module
 from ipaddress import IPv6Address, ip_address, ip_network
 from json import dumps, loads
 from logging import WARNING, getLogger
+from sys import modules
 from threading import BoundedSemaphore, Event
 from time import monotonic, perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from zlib import MAX_WBITS, decompressobj
 from zlib import error as CompressionError
 
 import anyio
 import httpx
-from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, AsyncStream
-from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import JSON, DateTime, String, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
@@ -51,6 +51,10 @@ from app.infra.embed_client import (
     normalize_vectors,
 )
 from app.modules.system.models import utc_now
+
+if TYPE_CHECKING:
+    from openai import APIStatusError, AsyncOpenAI, AsyncStream
+    from openai.types.chat import ChatCompletionChunk
 
 type AuthorizeBody = Callable[[], AbstractContextManager[None]]
 MODEL_REQUEST_SECONDS = 20.0
@@ -308,14 +312,24 @@ def declared_body_exceeds(response: httpx.Response, limit: int) -> bool:
     )
 
 
+def _provider_errors(name: str) -> tuple[type[Exception], ...]:
+    # 离线网关的异常处理不触发导入，混合部署中仍识别已加载的 SDK 异常。
+    error = getattr(modules.get("openai"), name, None)
+    return (error,) if error is not None else ()
+
+
+def _provider_status_errors() -> tuple[type["APIStatusError"], ...]:
+    return cast("tuple[type[APIStatusError], ...]", _provider_errors("APIStatusError"))
+
+
 def retry_model(error: BaseException) -> bool:
     return (
-        isinstance(error, APIConnectionError)
+        isinstance(error, _provider_errors("APIConnectionError"))
         and isinstance(
             error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
         )
     ) or (
-        isinstance(error, APIStatusError)
+        isinstance(error, _provider_status_errors())
         and (error.status_code in {408, 429} or error.status_code >= 500)
     )
 
@@ -333,6 +347,10 @@ class ModelGateway:
             api_key=settings.default_llm_api_key,
         )
         self._mock = settings.llm_mock_mode
+        # 工作空间可在启动后配置供应商，非离线实例总是在构造时准备 SDK。
+        self._provider_client: type[AsyncOpenAI] | None = (
+            None if self._mock else import_module("openai").AsyncOpenAI
+        )
         self._factory = factory
         self._authorization_slots = BoundedSemaphore(16)
         self._observation_reservations = BoundedSemaphore(OBSERVATION_CAPACITY)
@@ -405,10 +423,10 @@ class ModelGateway:
         error_code = None
         try:
             yield usage
-        except APIConnectionError:
+        except _provider_errors("APIConnectionError"):
             error_code = "MODEL_CONNECTION"
             raise ModelUnavailable from None
-        except APIStatusError as error:
+        except _provider_status_errors() as error:
             error_code = f"MODEL_HTTP_{error.status_code}"
             raise ModelUnavailable from None
         except TimeoutError:
@@ -427,7 +445,7 @@ class ModelGateway:
         except EmbeddingUnavailable:
             error_code = "EMBEDDING_UNAVAILABLE"
             raise ModelUnavailable from None
-        except (APIError, TypeError, ValueError, OverflowError, AttributeError):
+        except _provider_errors("APIError") + (TypeError, ValueError, OverflowError, AttributeError):
             error_code = "MODEL_INVALID_RESPONSE"
             raise ModelUnavailable from None
         except ModelUnavailable:
@@ -566,8 +584,9 @@ class ModelGateway:
         network_time: Callable[[float], None] | None = None,
         transport_preflight: Callable[[], None] | None = None,
         authorize_budget: AuthorizeBody | None = None,
-    ) -> AsyncIterator[AsyncOpenAI]:
-        if not self.available(config):
+    ) -> AsyncIterator["AsyncOpenAI"]:
+        provider_client = self._provider_client
+        if provider_client is None or not self.available(config):
             raise ModelUnavailable
         validate_model_url(config.base_url)
         secret = config.api_key.get_secret_value()
@@ -664,7 +683,7 @@ class ModelGateway:
                 response.headers.pop("Content-Encoding", None)
                 response.headers.pop("Content-Length", None)
 
-        client = AsyncOpenAI(
+        client = provider_client(
             base_url=config.base_url,
             api_key=secret or "no-local-credential",
             admin_api_key="",
@@ -685,7 +704,7 @@ class ModelGateway:
         )
         try:
             yield client
-        except APIConnectionError as error:
+        except _provider_errors("APIConnectionError") as error:
             if denied is not None and error.__cause__ is denied:
                 raise denied from None
             if isinstance(error.__cause__, (ModelResponseLimit, TimeoutError)):
@@ -703,7 +722,7 @@ class ModelGateway:
         kind: str,
         prompt_version: str,
         config: ModelConfig,
-        error: APIStatusError | APIConnectionError,
+        error: Exception,
         started: float,
     ) -> ModelInvocation:
         secret = config.api_key.get_secret_value()
@@ -715,7 +734,7 @@ class ModelGateway:
             usage=None,
             error_code=(
                 f"MODEL_HTTP_{error.status_code}"
-                if isinstance(error, APIStatusError)
+                if isinstance(error, _provider_status_errors())
                 else "MODEL_CONNECTION"
             ),
         )
@@ -761,7 +780,7 @@ class ModelGateway:
                     started = monotonic()
                     try:
                         response = await create(**payload)
-                    except (APIStatusError, APIConnectionError) as error:
+                    except _provider_status_errors() + _provider_errors("APIConnectionError") as error:
                         observations.append(
                             self._failed_attempt(operation, prompt_version, config, error, started)
                         )
@@ -772,7 +791,7 @@ class ModelGateway:
                 for index, payload in enumerate(payloads):
                     try:
                         return await self._async_retry()(send, payload)
-                    except APIStatusError as error:
+                    except _provider_status_errors() as error:
                         if index == len(payloads) - 1 or error.status_code not in {400, 422}:
                             raise
         raise ModelUnavailable
@@ -966,7 +985,7 @@ class ModelGateway:
         async with self._observe_stream(config) as (usage, observations):
             async with self._async_client(config, authorize, 100_000) as client:
 
-                async def start(*, include_usage: bool) -> AsyncStream[ChatCompletionChunk]:
+                async def start(*, include_usage: bool) -> "AsyncStream[ChatCompletionChunk]":
                     check_model_deadline()
                     started = monotonic()
                     try:
@@ -976,7 +995,7 @@ class ModelGateway:
                             )
                         else:
                             stream = await client.chat.completions.create(**payload, stream=True)
-                    except (APIStatusError, APIConnectionError) as error:
+                    except _provider_status_errors() + _provider_errors("APIConnectionError") as error:
                         observations.append(
                             self._failed_attempt(
                                 "chat_stream", QA_PROMPT_VERSION, config, error, started
@@ -988,7 +1007,7 @@ class ModelGateway:
                 with anyio.fail_after(max(0, deadline - monotonic())):
                     try:
                         stream = await self._async_retry()(start, include_usage=True)
-                    except APIStatusError as error:
+                    except _provider_status_errors() as error:
                         if error.status_code not in {400, 422}:
                             raise
                         stream = await self._async_retry()(start, include_usage=False)
