@@ -62,10 +62,34 @@ PLACEHOLDER = re.compile(
 
 
 def assert_status(response: PublicResponse, *expected: int) -> None:
-    request = response.request
-    assert response.status_code in expected, (
-        f"{request.method} {request.url.path} 返回 {response.status_code}，预期 {expected}"
-    )
+    status = response.status_code
+    if status in expected:
+        return
+
+    try:
+        request = response.request
+        method, path = request.method, request.url.path
+    except (AttributeError, RuntimeError):
+        raise AssertionError(f"HTTP 响应返回 {status}，预期 {expected}") from None
+
+    message = f"{method} {path} 返回 {status}，预期 {expected}"
+    if status == 409 and method == "POST" and re.fullmatch(
+        r"/api/v1/knowledge/spaces/[0-9]+/questions(?:/stream)?", path,
+    ):
+        category = "unclassified"
+        try:
+            body = response.json() if response.is_stream_consumed else None
+            detail = body.get("detail") if isinstance(body, dict) else None
+            if isinstance(detail, str):
+                category = {
+                    "问答索引暂未就绪，请稍后重试": "index_not_ready",
+                    "问答检索暂忙，请稍后重试": "retrieval_busy",
+                    "可用资料或模型设置已变化，请重新提问": "sources_changed",
+                }.get(detail, category)
+        except Exception:  # noqa: BLE001 - 响应适配器异常不应覆盖原状态或泄露解码内容。
+            category = "unclassified"
+        message += f"（问答失败分类：{category}）"
+    raise AssertionError(message)
 
 
 def headers(token: str, workspace_id: ObjectId | None = None) -> dict[str, str]:
