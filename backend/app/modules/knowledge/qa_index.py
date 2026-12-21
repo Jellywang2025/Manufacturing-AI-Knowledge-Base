@@ -29,6 +29,7 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    true,
     tuple_,
     union_all,
 )
@@ -56,6 +57,7 @@ from app.modules.system.models import AuditLog
 MIN_SIMILARITY = 0.55
 RESULT_LIMIT = 10
 POOL_LIMIT = 32
+_READABLE_INDEX_LIMIT = 12
 WORD = re.compile(r"[a-z0-9]+(?:[-./][a-z0-9]+)*|[\u3400-\u9fff]+")
 CHINESE = re.compile(r"[\u3400-\u9fff]")
 GENERAL_TERMS = frozenset(
@@ -268,10 +270,52 @@ def _index_probe(
 
 @cache
 def _readable_index_probe(
-    readable: Select[tuple[int]], restricted: bool, postgres: bool,
+    readable: Select[tuple[int]], restricted: bool,
 ) -> tuple[Select, Select]:
     current = _readable_sources(readable, restricted)
-    return current, _index_probe(current, bindparam("qa_index_revision"), postgres)
+    return current, _index_probe(current, bindparam("qa_index_revision"), False)
+
+
+def _missing_index_page(source, model_revision: str | SQLCoreOperations[str]) -> Select:
+    return (
+        select(source)
+        .outerjoin(IndexedDocument, matches_index(source.c, model_revision))
+        .where(IndexedDocument.document_id.is_(None))
+        .order_by(source.c.document_id)
+    )
+
+
+@cache
+def _readable_index_page(
+    readable: Select[tuple[int]], restricted: bool,
+) -> tuple[Select, Select, Select]:
+    # 缺索引页和空页的资格检查共享实时来源，允许优化器内联以便使用索引。
+    source = _readable_sources(readable, restricted).cte("qa_index_sources")
+    source = source.prefix_with("NOT MATERIALIZED")
+    revision = bindparam("qa_index_revision")
+    workspace = bindparam("qa_scope_workspace")
+    credential = _index_credential_revision(workspace)
+    cooldown = bindparam("qa_index_cooldown")
+    page = _missing_index_page(source, revision).limit(_READABLE_INDEX_LIMIT + 1).subquery()
+    task = _index_task(page, workspace, revision, credential, cooldown)
+    present = page.c.document_id.is_not(None)
+    # 仅处理有界页中的任务。空页仍返回一行以区分没有可读来源和全部已就绪。
+    sentinel = select(literal(1)).subquery()
+    statement = (
+        select(
+            page,
+            case((present, task)).label("task"),
+            case((present, true()), else_=select(source.c.document_id).exists())
+            .label("has_eligible"),
+        )
+        .select_from(sentinel.outerjoin(page, true()))
+        .order_by(page.c.document_id)
+    )
+    current_task = _index_task(source, workspace, revision, credential, cooldown)
+    recheck = select(current_task).select_from(source).where(
+        source.c.document_id == bindparam("qa_index_document")
+    )
+    return statement, recheck, select(credential)
 
 
 def schedule_readable(
@@ -282,11 +326,78 @@ def schedule_readable(
     documents: set[int] | None,
 ) -> IndexBatch:
     readable, parameters = _read_scope(context, space, model_revision, documents)
-    current, probe = _readable_index_probe(
-        readable, documents is not None, db.get_bind().dialect.name == "postgresql",
+    workspace = context.selected_workspace()
+    dialect = db.get_bind().dialect
+    if dialect.name == "postgresql" or (
+        dialect.name == "sqlite" and (dialect.server_version_info or ()) >= (3, 35)
+    ):
+        statement, recheck, credential_revision = _readable_index_page(readable, documents is not None)
+        parameters["qa_index_cooldown"] = ticks(utc_now()) - 300_000
+        rows = db.execute(statement, parameters).all()
+        if rows[0].document_id is None:
+            return IndexBatch({}, 0, 0, {}, False, bool(rows[0].has_eligible))
+        return _enqueue_index_page(
+            db, workspace, model_revision, rows, True, recheck,
+            credential_revision, parameters, _READABLE_INDEX_LIMIT,
+        )
+
+    # 旧版 SQLite 不支持 NOT MATERIALIZED，继续使用提前返回的资格探测。
+    current, probe = _readable_index_probe(readable, documents is not None)
+    return _schedule_missing(db, workspace, model_revision, current, probe, parameters, _READABLE_INDEX_LIMIT)
+
+
+def _index_credential_revision(workspace: int | SQLCoreOperations[int]) -> ColumnElement:
+    # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
+    return (
+        select(func.coalesce(func.max(AuditLog.id), 0))
+        .where(
+            AuditLog.workspace_id == workspace,
+            AuditLog.action == "model.update",
+            AuditLog.diff["after"]["kind"].as_string().in_(("embedding", "chat")),
+            AuditLog.diff["after"]["credential_changed"].as_boolean().is_(True),
+        )
+        .scalar_subquery()
     )
-    return _schedule_missing(
-        db, context.selected_workspace(), model_revision, current, probe, parameters, 12,
+
+
+def _index_task(
+    source,
+    workspace: int | SQLCoreOperations[int],
+    model_revision: str | SQLCoreOperations[str],
+    credential_revision: ColumnElement,
+    cooldown: int | SQLCoreOperations[int],
+) -> ColumnElement:
+    running = Task.state.in_(("QUEUED", "RUNNING"))
+    task_revision = Task.payload["model_revision"].as_string()
+    task_credential = Task.payload["credential_revision"].as_string()
+    same_credential = task_credential == cast(credential_revision, String)
+    same_generation = (
+        (Task.payload["document_version"].as_string() == source.c.document_version)
+        & (Task.payload["fact_revision"].as_string() == cast(source.c.fact_revision, String))
+        & (task_revision == model_revision)
+    )
+    # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
+    running_task = and_(running, or_(task_revision.is_(None), same_generation))
+    failed_task = and_(
+        same_generation,
+        same_credential,
+        Task.state.in_(("FAILED", "DEAD_LETTER")),
+        Task.available_at > cooldown,
+    )
+    return (
+        select(Task.id)
+        .where(
+            Task.workspace_id == workspace,
+            Task.kind == "index_recognition",
+            Task.payload["document_id"].as_integer() == source.c.document_id,
+            func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
+            == source.c.recognition_id,
+            or_(running_task, failed_task),
+        )
+        .correlate(source)
+        .order_by(case((running, 0), else_=1), Task.id.desc())
+        .limit(1)
+        .scalar_subquery()
     )
 
 
@@ -305,71 +416,42 @@ def _schedule_missing(
             sources={}, existing=0, enqueued=0, tasks={}, more=False, has_eligible=bool(has_eligible)
         )
     source = current.subquery()
-    unindexed = (
-        select(source)
-        .outerjoin(IndexedDocument, matches_index(source.c, model_revision))
-        .where(IndexedDocument.document_id.is_(None))
-    )
-    running = Task.state.in_(("QUEUED", "RUNNING"))
-    task_revision = Task.payload["model_revision"].as_string()
-    # 只用设置审计序号隔离凭据失败冷却。换钥不影响已经完成的向量索引。
-    credential_revision = (
-        select(func.coalesce(func.max(AuditLog.id), 0))
-        .where(
-            AuditLog.workspace_id == workspace,
-            AuditLog.action == "model.update",
-            AuditLog.diff["after"]["kind"].as_string().in_(("embedding", "chat")),
-            AuditLog.diff["after"]["credential_changed"].as_boolean().is_(True),
-        )
-        .scalar_subquery()
-    )
-    task_credential = Task.payload["credential_revision"].as_string()
-    same_credential = task_credential == cast(credential_revision, String)
-    same_generation = (
-        (Task.payload["document_version"].as_string() == source.c.document_version)
-        & (Task.payload["fact_revision"].as_string() == cast(source.c.fact_revision, String))
-        & (task_revision == model_revision)
-    )
-    # 相邻资料模块的旧任务可以接手当前资料，但无完整代次的失败不能挡住新索引。
-    running_task = and_(running, or_(task_revision.is_(None), same_generation))
-    failed_task = and_(
-        same_generation,
-        same_credential,
-        Task.state.in_(("FAILED", "DEAD_LETTER")),
-        Task.available_at > ticks(utc_now()) - 300_000,
-    )
-    task = (
-        select(Task.id)
-        .where(
-            Task.workspace_id == workspace,
-            Task.kind == "index_recognition",
-            Task.payload["document_id"].as_integer() == source.c.document_id,
-            func.coalesce(Task.payload["recognition_id"].as_integer(), 0)
-            == source.c.recognition_id,
-            or_(running_task, failed_task),
-        )
-        .correlate(source)
-        .order_by(case((running, 0), else_=1), Task.id.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
-    missing = (
-        unindexed.add_columns(task.label("task"))
-        .order_by(source.c.document_id)
-        .limit(limit + 1)
-    )
+    credential = _index_credential_revision(workspace)
+    task = _index_task(source, workspace, model_revision, credential, ticks(utc_now()) - 300_000)
+    missing = _missing_index_page(source, model_revision).add_columns(task.label("task")).limit(limit + 1)
     candidates = db.execute(missing, parameters).all()
+    recheck = select(task).select_from(source).where(
+        source.c.document_id == bindparam("qa_index_document")
+    )
+    return _enqueue_index_page(
+        db, workspace, model_revision, candidates, bool(has_eligible), recheck,
+        select(credential), parameters, limit,
+    )
+
+
+def _enqueue_index_page(
+    db: Session,
+    workspace: int,
+    model_revision: str,
+    candidates: Sequence[Row],
+    has_eligible: bool,
+    recheck: Select,
+    credential_revision: Select,
+    parameters: dict[str, object],
+    limit: int,
+) -> IndexBatch:
     sources, tasks = {}, {}
     existing = enqueued = 0
-    for document_id, recognition_id, version, facts, active in candidates[:limit]:
+    for row in candidates[:limit]:
+        document_id, recognition_id, version, facts, active = row[:5]
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
             if db.scalar(lock.with_for_update(skip_locked=True)) is None:
                 continue
             active = db.scalar(
-                select(task).select_from(source).where(source.c.document_id == document_id),
-                parameters,
+                recheck,
+                parameters | {"qa_index_document": document_id},
             )
             if active is None:
                 active = enqueue(
@@ -382,7 +464,7 @@ def _schedule_missing(
                         "document_version": version,
                         "fact_revision": str(facts),
                         "model_revision": model_revision,
-                        "credential_revision": str(db.scalar(select(credential_revision))),
+                        "credential_revision": str(db.scalar(credential_revision, parameters)),
                     },
                 )
                 enqueued += 1
@@ -390,7 +472,7 @@ def _schedule_missing(
                 continue
         existing += 1
         tasks[document_id] = active
-    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, bool(has_eligible))
+    return IndexBatch(sources, existing, enqueued, tasks, len(candidates) > limit, has_eligible)
 
 
 def index_batch_status(
