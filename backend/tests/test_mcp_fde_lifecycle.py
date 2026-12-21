@@ -17,7 +17,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
-from test_mcp_enterprise_contract import Case, serve_http
+from test_mcp_enterprise_contract import Case, serve_http, wait_for_knowledge_fixture
 
 from app.core.policy import PermissionContext, WebContext, require_fde_admin
 from app.infra.raw_warehouse import RawWorkspace
@@ -39,12 +39,18 @@ local_model = contract.local_model
 
 def submit_proposal(case: Case, kind: str, arguments: contract.JsonObject) -> contract.JsonObject:
     token = contract.issue_fde(case)
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    isolate_acl_worker = kind == "acl" and app.state.database_engine.dialect.name == "sqlite"
+    if isolate_acl_worker:
+        # 原件识别就绪后，索引仍可能在共享的 SQLite 文件上写入。
+        wait_for_knowledge_fixture(case)
 
     async def submit(origin: str) -> contract.JsonObject:
         async with contract.fde_session(origin, token) as session:
             return await contract.direct(session, contract.DRAFT_TOOLS[kind], arguments)
 
-    with serve_http() as origin:
+    with serve_http(sqlite_inline_worker=False if isolate_acl_worker else None) as origin:
         return asyncio.run(submit(origin))
 
 
