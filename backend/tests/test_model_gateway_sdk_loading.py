@@ -30,12 +30,23 @@ def test_offline_gateway_owns_no_provider_sdk_and_remote_is_constructed_ready(
             "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
             str(script), str(tmp_path),
         ],
-        cwd=script.parents[1],
-        env={**os.environ, "OPENAI_LOG": "debug"},
+        cwd=tmp_path,
+        env={
+            name: os.environ[name]
+            for name in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+            if name in os.environ
+        } | {
+            "PYTHONPATH": str(script.parents[1]),
+            "OPENAI_LOG": "debug",
+            "DEFAULT_LLM_BASE_URL": "https://synthetic-host.invalid/v1",
+            "DEFAULT_LLM_MODEL": "synthetic-host-model",
+            "DEFAULT_LLM_API_KEY": "unused-synthetic-default",
+            "DEFAULT_EMBEDDING_MODEL": "synthetic-host-embedding",
+        },
         capture_output=True,
         text=True,
         encoding="utf-8",
-            errors="replace",
+        errors="replace",
         timeout=80,
         check=False,
     )
@@ -68,11 +79,13 @@ def verify_gateway(directory: Path) -> None:
 
     offline_loaded = [loaded()]
     snapshot("after-import")
+    received_provider_authorization = Event()
     cancelling = Event()
     release = Event()
     paths: list[str] = []
     rejected_inner = False
-    prompt_marker = "synthetic-chat-log-marker"
+    prompt_marker = token_urlsafe(24)
+    provider_key = token_urlsafe(24)
 
     class Receiver(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -97,6 +110,10 @@ def verify_gateway(directory: Path) -> None:
                     self.reply(504, {})
             else:
                 assert self.path == "/v1/chat/completions"
+                if self.headers.get("Authorization") != f"Bearer {provider_key}":
+                    self.reply(401, {"error": {"message": "合成供应商授权不符"}})
+                    return
+                received_provider_authorization.set()
                 assert any(prompt_marker in message["content"] for message in payload["messages"])
                 self.reply(200, {
                     "id": "chatcmpl-synthetic", "created": 1, "model": "synthetic",
@@ -122,6 +139,7 @@ def verify_gateway(directory: Path) -> None:
         try:
             origin = f"http://127.0.0.1:{server.server_port}"
             settings = Settings(
+                _env_file=None,  # pyright: ignore[reportCallIssue]
                 database_url=SecretStr(f"sqlite+pysqlite:///{(directory / 'gateway.db').as_posix()}"),
                 app_secret_encryption_key=SecretStr(Fernet.generate_key().decode()),
                 storage_backend="local",
@@ -130,6 +148,10 @@ def verify_gateway(directory: Path) -> None:
                 bootstrap_fde_admin_password=SecretStr(token_urlsafe(24) + "Aa9!"),
                 sqlite_inline_worker=False,
                 llm_mock_mode=True,
+                default_llm_base_url=SecretStr(""),
+                default_llm_model="",
+                default_llm_api_key=SecretStr(""),
+                default_embedding_model="",
                 worker_embedding_url=origin + "/internal/embed",
                 worker_embedding_token=SecretStr("synthetic-local-token"),
                 ocr_local_vision_url=SecretStr(origin + "/vision"),
@@ -140,7 +162,9 @@ def verify_gateway(directory: Path) -> None:
                 snapshot("offline-lifespan-ready")
                 offline = app.state.model_gateway
                 factory = app.state.session_factory
-                config = ModelConfig(base_url=origin + "/v1", model_name="synthetic")
+                config = ModelConfig(
+                    base_url=origin + "/v1", model_name="synthetic", api_key=SecretStr(provider_key),
+                )
                 offline_loaded.append(loaded())
                 assert offline.embeddings(config, ["合成资料"])[0] == [1.0, *([0.0] * 511)]
                 rejected_inner = True
@@ -177,6 +201,8 @@ def verify_gateway(directory: Path) -> None:
                 provider_logs = StringIO()
                 provider_logger = getLogger("openai")
                 log_handler = StreamHandler(provider_logs)
+                previous_propagation = provider_logger.propagate
+                provider_logger.propagate = False
                 provider_logger.addHandler(log_handler)
                 remote = ModelGateway(settings.model_copy(update={
                     "llm_mock_mode": False,
@@ -185,10 +211,12 @@ def verify_gateway(directory: Path) -> None:
                 try:
                     # 默认地址为空，使用构造之后提供的工作空间配置。
                     assert not remote.default.base_url and loaded() > 0
+                    assert not remote.default.model_name
+                    assert not remote.default.api_key.get_secret_value()
                     snapshot("remote-constructed")
                     assert remote.test_connection(config)
                     assert remote.answer(config, prompt_marker, "") == "合成答复"
-                    assert prompt_marker not in provider_logs.getvalue(), "SDK 日志包含请求正文"
+                    assert received_provider_authorization.is_set()
                     assert provider_logger.level == WARNING
                     with pytest.raises(ModelUnavailable):
                         remote.answer(config.model_copy(update={"base_url": origin + "/reject"}), "拒绝", "")
@@ -209,9 +237,13 @@ def verify_gateway(directory: Path) -> None:
                     with pytest.raises(ModelUnavailable):
                         offline.answer(config, "混合实例下仍走离线", "")
                     assert paths == sent
+                    logs = provider_logs.getvalue()
+                    assert prompt_marker not in logs, "SDK 日志包含请求正文"
+                    assert provider_key not in logs, "SDK 日志包含供应商授权值"
                 finally:
                     remote.close_observations()
                     provider_logger.removeHandler(log_handler)
+                    provider_logger.propagate = previous_propagation
             snapshot("after-exit")
         finally:
             server.shutdown()
