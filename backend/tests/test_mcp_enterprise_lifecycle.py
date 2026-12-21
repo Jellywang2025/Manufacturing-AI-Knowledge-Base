@@ -9,7 +9,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from sqlite3 import connect
 from threading import Event, Thread
-from time import monotonic, sleep
 from urllib.parse import urljoin
 
 import anyio
@@ -23,11 +22,10 @@ from mcp import types
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from sqlalchemy import event, select
+from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from app.infra.worker_queue import Task
 from app.modules.analytics import playbook_service
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.mcp_server.transport import (
@@ -52,6 +50,7 @@ from tests.test_mcp_enterprise_contract import (
     register_gap,
     result_data,
     serve_http,
+    wait_for_knowledge_fixture,
 )
 from tests.test_ontology_mapping_contract import land_sheet
 from tests.test_system_contract import AUDIT_LOGS, MCP_TOKENS, assert_status, headers
@@ -482,28 +481,6 @@ def test_ac01_enterprise_model_header_has_one_joint_authorization_transaction(
         asyncio.run(verify(origin))
     assert headers_authorized.is_set()
     assert received_model_headers.is_set() and got_body.is_set()
-
-
-def wait_for_knowledge_fixture(case: Case) -> None:
-    # 识别 READY 后索引还在异步提交。先收齐准备任务，再用另一个进程或连接做协议竞态。
-    app = case.client.app
-    assert isinstance(app, FastAPI)
-    factory = app.state.session_factory
-    deadline = monotonic() + 12
-    while monotonic() < deadline:
-        with factory() as db:
-            unfinished = db.scalar(
-                select(Task.id)
-                .where(
-                    Task.kind.in_(("recognize", "index_recognition")),
-                    Task.state.in_(("QUEUED", "RUNNING")),
-                )
-                .limit(1)
-            )
-        if unfinished is None:
-            return
-        sleep(0.04)
-    pytest.fail("协议用例的知识夹具未完成后台准备")
 
 
 @pytest.mark.parametrize(
