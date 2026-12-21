@@ -824,6 +824,7 @@ def test_model_exception_keeps_one_denied_tool_audit(
 ) -> None:
     contract.ready_green(case)
     documents = contract.create_documents(case)
+    wait_for_knowledge_fixture(case)
     token_id, token = issue(case, "ALL")
     received, respond, unavailable = waiting_model
     unavailable.set()
@@ -836,7 +837,7 @@ def test_model_exception_keeps_one_denied_tool_audit(
             )
             assert result.isError and result.structuredContent is None
 
-    with serve_http() as origin:
+    with serve_http(sqlite_inline_worker=False) as origin:
         asyncio.run(use_session(origin))
     assert received.is_set()
     calls = [
