@@ -13,6 +13,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import (
     ARRAY,
+    Boolean,
     Float,
     Integer,
     Select,
@@ -763,6 +764,12 @@ def lexical_weight(query: set[str], lexemes: str) -> float:
 def _rank_queries(
     readable: Select[tuple[int]], restricted: bool, postgres: bool
 ):
+    if postgres:
+        # 只在发送时展开布尔门闩，让 PG 的通用计划也能消去无效分支。
+        unrestricted = bindparam("qa_rank_unrestricted", type_=Boolean, literal_execute=True)
+        readable = readable.where(or_(
+            unrestricted, Document.id.in_(bindparam("qa_document_filter", expanding=True)),
+        ))
     current = _readable_sources(readable, restricted).subquery()
     source_query = select(current).join(
         IndexedDocument, matches_index(current.c, bindparam("qa_index_revision"))
@@ -815,12 +822,16 @@ def rank(
     documents: set[int] | None = None,
     deadline: float | None = None,
 ) -> list[Match]:
-    readable, parameters = _read_scope(context, space, model_revision, documents)
-    base, allowed_ids = _rank_queries(
-        readable, documents is not None, db.get_bind().dialect.name == "postgresql"
-    )
+    postgres = db.get_bind().dialect.name == "postgresql"
+    sqlite_documents = None if postgres else documents
+    readable, parameters = _read_scope(context, space, model_revision, sqlite_documents)
+    base, allowed_ids = _rank_queries(readable, sqlite_documents is not None, postgres)
     terms = search_terms(question)
     if allowed_ids is not None:
+        parameters.update(
+            qa_rank_unrestricted=documents is None,
+            qa_document_filter=tuple(documents) if documents is not None else (),
+        )
         scores, excerpts = postgres_candidates(
             db, base, allowed_ids, terms, query, deadline, parameters=parameters,
         )
