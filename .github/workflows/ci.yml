@@ -58,11 +58,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     outputs:
       shard_0: ${{ steps.fast.outputs.shard_0 }}
       shard_1: ${{ steps.fast.outputs.shard_1 }}
       shard_2: ${{ steps.fast.outputs.shard_2 }}
+      shard_3: ${{ steps.fast.outputs.shard_3 }}
     defaults:
       run:
         working-directory: backend
