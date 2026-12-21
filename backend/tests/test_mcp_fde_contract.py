@@ -21,6 +21,7 @@ import anyio
 import httpx
 import pytest
 import test_mcp_enterprise_contract as enterprise_contract
+from fastapi import FastAPI
 from httpx_sse import aconnect_sse
 from knowledge_qa_support import recognized, upload_original
 from mcp import ClientSession, StdioServerParameters
@@ -40,6 +41,7 @@ from test_mcp_enterprise_contract import (
     readiness,
     ready_green,
     serve_http,
+    wait_for_knowledge_fixture,
 )
 
 from tests.test_analytics_overview_contract import (
@@ -699,6 +701,11 @@ def user_scope(case: Case) -> JsonObject:
     }
 
 
+def _uses_sqlite(case: Case) -> bool:
+    app = case.client.app
+    return isinstance(app, FastAPI) and app.state.database_engine.dialect.name == "sqlite"
+
+
 def acl_draft(case: Case) -> DraftScenario:
     admin_id = read(case.client, case.admin, f"{API}/auth/me")["user_id"]
     document_id = upload_original(
@@ -716,6 +723,9 @@ def acl_draft(case: Case) -> DraftScenario:
     acl = document_url(document_id, "acl")
     evidence = document_url(document_id, "formal-evidence")
     assert_status(case.client.get(evidence, headers=permitted), 403, 404)
+    if _uses_sqlite(case):
+        # 原件识别就绪后，索引任务仍可能在同一 SQLite 文件上写入。
+        wait_for_knowledge_fixture(case)
 
     def current() -> tuple[JsonObject, int, int]:
         return (
@@ -852,7 +862,8 @@ def test_ac06_sensitive_mcp_action_requires_one_authorized_web_decision(
         async with fde_session(origin, token) as session:
             return await direct(session, DRAFT_TOOLS[operation], scenario.arguments)
 
-    with serve_http() as origin:
+    isolate_acl_worker = operation == "acl" and _uses_sqlite(case)
+    with serve_http(sqlite_inline_worker=False if isolate_acl_worker else None) as origin:
         draft = asyncio.run(make_draft(origin))
     # 拟定 id、status、review_url、confirm/reject 与状态值。链接必须能在网页打开。
     draft_id = draft["id"]
