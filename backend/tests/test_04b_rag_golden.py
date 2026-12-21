@@ -6,7 +6,7 @@ import unicodedata
 from asyncio import AbstractEventLoop, get_running_loop
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from logging import Handler, LogRecord, getLogger
 from pathlib import Path
@@ -218,15 +218,41 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
             upstream.rate_limited_chats = 1
             attempts_before = len(upstream.formats)
             retrieved, audit_started = Event(), Event()
+            submission_order: list[bool] = []
             audit_order: list[bool] = []
+            embedding_writes: list[Future[None]] = []
+            retrieval_logs: list[str] = []
             engine = app.state.database_engine
+            gateway = app.state.model_gateway
+            retrieve = qa_router.AskRequest.retrieve
+            submit = gateway._submit_observations
             logger = getLogger("uvicorn.error.app.modules.knowledge.qa_router")
 
-            class RetrievalComplete(Handler):
+            def record_retrieval(
+                action: qa_router.AskRequest, question: str, parent_id: int | None,
+            ) -> qa_router.Prepared:
+                prepared = retrieve(action, question, parent_id)
+                retrieved.set()
+                return prepared
+
+            def record_submission(rows: list[ModelInvocation]) -> Future[None] | None:
+                embedding = rows[-1].kind == "embedding"
+                if embedding:
+                    submission_order.append(retrieved.is_set())
+                pending = submit(rows)
+                if embedding and pending is not None:
+                    embedding_writes.append(pending)
+                return pending
+
+            def finish_embedding_writes() -> None:
+                for pending in embedding_writes:
+                    pending.result(timeout=4)
+
+            class RetrievalLog(Handler):
                 def emit(self, record: LogRecord) -> None:
                     message = record.getMessage()
-                    if message.startswith("qa_retrieval ") and "status=complete" in message:
-                        retrieved.set()
+                    if message.startswith("qa_retrieval "):
+                        retrieval_logs.append(message)
 
             def delay_query_audit(_conn, _cursor, statement, _parameters, state, _many) -> None:
                 if (
@@ -237,20 +263,24 @@ def test_model_sdk_falls_back_and_records_real_provider_usage(
                     audit_started.set()
                     sleep(0.25)
 
-            listener = RetrievalComplete()
-            previous_level = logger.level
-            logger.setLevel("INFO")
-            logger.addHandler(listener)
-            event.listen(engine, "before_cursor_execute", delay_query_audit)
-            try:
+            with monkeypatch.context() as order_probe, ExitStack() as cleanup:
+                order_probe.setattr(qa_router.AskRequest, "retrieve", record_retrieval)
+                order_probe.setattr(gateway, "_submit_observations", record_submission)
+                listener = RetrievalLog()
+                cleanup.callback(logger.setLevel, logger.level)
+                logger.setLevel("INFO")
+                logger.addHandler(listener)
+                cleanup.callback(logger.removeHandler, listener)
+                event.listen(engine, "before_cursor_execute", delay_query_audit)
+                cleanup.callback(event.remove, engine, "before_cursor_execute", delay_query_audit)
+                # 在断言结束后再清退写入，避免移除仍在执行的 SQL 监听器。
+                cleanup.callback(finish_embedding_writes)
                 retry = client.post(
                     endpoint, headers=users.parent.auth, json={"question": "CF-2603 是哪个退库编号？"}
                 )
                 assert audit_started.wait(4) and audit_order == [True]
-            finally:
-                event.remove(engine, "before_cursor_execute", delay_query_audit)
-                logger.removeHandler(listener)
-                logger.setLevel(previous_level)
+                assert submission_order == [True]
+                assert len(retrieval_logs) == 1 and "status=complete" in retrieval_logs[0]
             assert_status(retry, 201)
             assert retry.json()["citations"][0]["document_id"] == doc
             assert upstream.formats[attempts_before:] == ["json_schema", "json_schema"]
