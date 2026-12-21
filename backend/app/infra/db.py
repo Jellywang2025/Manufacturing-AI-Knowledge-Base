@@ -1,6 +1,7 @@
 from asyncio import Lock
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from sqlite3 import Connection as SQLiteConnection
 from typing import Annotated
@@ -10,8 +11,9 @@ from fastapi import Depends, Request
 from fastapi.concurrency import contextmanager_in_threadpool
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import PoolProxiedConnection, QueuePool
 
 from alembic import command
 from app.core.config import DatabaseSettings
@@ -19,6 +21,41 @@ from app.core.config import DatabaseSettings
 
 class Base(DeclarativeBase):
     pass
+
+
+class UnacquiredPoolTimeout(PoolTimeout):
+    """已核验的排队超时，本次未触达驱动或连接回调。"""
+
+
+_pool_touched: ContextVar[bool | None] = ContextVar("pool_touched", default=None)
+_POOL_ACQUISITION_EVENTS = ("do_connect", "checkout", "invalidate", "checkin")
+
+
+def _mark_pool_touched(*_args: object) -> None:
+    if _pool_touched.get() is not None:
+        _pool_touched.set(True)
+
+
+def track_pool_acquisitions(engine: Engine) -> None:
+    # pre-ping 早于 checkout，其失败也会经过池的失效或归还回调。
+    for name in _POOL_ACQUISITION_EVENTS:
+        event.listen(engine, name, _mark_pool_touched, insert=True)
+
+
+def checkout_with_pool_evidence(engine: Engine) -> PoolProxiedConnection:
+    if type(engine.pool) is not QueuePool or not all(
+        event.contains(engine, name, _mark_pool_touched) for name in _POOL_ACQUISITION_EVENTS
+    ):
+        return engine.raw_connection()
+    token = _pool_touched.set(False)
+    try:
+        return engine.raw_connection()
+    except PoolTimeout as error:
+        if _pool_touched.get() is False:
+            raise UnacquiredPoolTimeout from error
+        raise
+    finally:
+        _pool_touched.reset(token)
 
 
 def make_engine(settings: DatabaseSettings) -> Engine:
@@ -37,6 +74,7 @@ def make_engine(settings: DatabaseSettings) -> Engine:
         )
     else:
         engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
+    track_pool_acquisitions(engine)
     if engine.dialect.name == "sqlite":
         # sqlite3 默认不为 DDL 开启事务，需要显式启用现代事务模式和外键。
         @event.listens_for(engine, "connect")

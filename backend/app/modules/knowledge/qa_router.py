@@ -1,10 +1,10 @@
 import re
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from json import dumps
-from logging import getLogger
+from logging import INFO, WARNING, getLogger
 from time import perf_counter, sleep
 from typing import Annotated, Any
 from unicodedata import category, normalize
@@ -13,11 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import StringConstraints
-from sqlalchemy import literal, select
+from sqlalchemy import Connection, Engine, literal, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from app.core.pagination import Filters, ListPage
 from app.core.policy import (
@@ -27,7 +28,7 @@ from app.core.policy import (
     get_web_context,
     require_web_permission,
 )
-from app.infra.db import Database
+from app.infra.db import Database, UnacquiredPoolTimeout, checkout_with_pool_evidence
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.infra.worker_queue import limit_lock_wait
 from app.modules.knowledge import _qa_boundaries, qa_index, review_service, service
@@ -45,9 +46,11 @@ router = APIRouter(prefix="/knowledge", tags=["知识空间问答"], dependencie
 qa_read = require_web_permission(READ)
 NO_EVIDENCE = "当前空间没有可用于回答这个问题的资料。"
 INDEX_WAIT_SECONDS = 20.0
-LOCAL_RETRIEVAL_SECONDS = 0.5
+LOCAL_RETRIEVAL_SECONDS = 2.0
+TIMELY_RETRIEVAL_SECONDS = 0.5
 INDEX_ERROR = "问答索引暂未就绪，请稍后重试"
 RETRIEVAL_ERROR = "问答检索暂忙，请稍后重试"
+CHANGED_ERROR = "可用资料或模型设置已变化，请重新提问"
 
 
 class QuestionInput(Input):
@@ -61,7 +64,7 @@ class StreamInput(QuestionInput):
 
 
 def changed() -> HTTPException:
-    return HTTPException(409, "可用资料或模型设置已变化，请重新提问", headers=service.NO_STORE)
+    return HTTPException(409, CHANGED_ERROR, headers=service.NO_STORE)
 
 
 def source_view(
@@ -1090,7 +1093,17 @@ class AskRequest:
         self, request: Request, credentials: HTTPAuthorizationCredentials | None, space_id: int
     ) -> None:
         self.started = perf_counter()
-        self.preflight_started = self.started
+        self.attempt = 1
+        self.first_failure: tuple[float, str] | None = None
+        self.retrieval_reason: str | None = None
+        self.retrieval_complete = False
+        self.retrieval_result: tuple[str, str, float] | None = None
+        self.terminal_logged = False
+        self.local_elapsed = 0.0
+        self.eligibility_elapsed = 0.0
+        self.vector_elapsed = 0.0
+        self.vector_authorize_elapsed = 0.0
+        self.ranking_elapsed = 0.0
         self.index_wait = 0.0
         self.external_vector = 0.0
         self.first_sent = False
@@ -1122,6 +1135,8 @@ class AskRequest:
         db: Session,
         context: PermissionContext,
         parent_id: int | None,
+        *,
+        deadline: float | None = None,
     ) -> tuple[str | None, dict[int, qa_index.Stamp]]:
         if parent_id is None:
             return None, {}
@@ -1130,6 +1145,7 @@ class AskRequest:
         )
         if parent is None:
             raise service.unavailable()
+        qa_index.cap_statement(db, deadline)
         expected = {
             row.document_id: qa_index.Stamp(
                 row.recognition_id, row.document_version, row.fact_revision
@@ -1139,6 +1155,7 @@ class AskRequest:
             )
         }
         if expected:
+            qa_index.cap_statement(db, deadline)
             current = qa_index.source_stamps(
                 db,
                 context.selected_workspace(),
@@ -1150,8 +1167,10 @@ class AskRequest:
                 raise changed()
         else:
             # 兼容升级前的问答。历史引用可回读，但失效证据不可再进入下一轮。
+            qa_index.cap_statement(db, deadline)
             citations = db.scalars(select(Citation).where(Citation.question_id == parent_id)).all()
             document_ids = {row.document_id for row in citations}
+            qa_index.cap_statement(db, deadline)
             expected = qa_index.source_stamps(
                 db,
                 context.selected_workspace(),
@@ -1162,16 +1181,12 @@ class AskRequest:
             if document_ids != expected.keys():
                 raise changed()
             for row in citations:
-                if (
-                    row.evidence_id is not None
-                    and review_service.reference(
-                        db,
-                        context,
-                        row.document_id,
-                        row.evidence_id,
-                    )["corrected"]
-                ):
-                    raise changed()
+                if row.evidence_id is not None:
+                    qa_index.cap_statement(db, deadline)
+                    if review_service.reference(
+                        db, context, row.document_id, row.evidence_id,
+                    )["corrected"]:
+                        raise changed()
         return parent.question, expected
 
     def lock(
@@ -1192,9 +1207,11 @@ class AskRequest:
         context: PermissionContext,
         parent_id: int,
         question: str,
+        deadline: float,
     ) -> str:
         visible = visible_questions(context, self.space_id)
         while uses_prior_topic(question):
+            qa_index.cap_statement(db, deadline)
             ancestor = db.scalar(visible.where(Question.id == parent_id))
             if ancestor is None:
                 raise changed()
@@ -1202,6 +1219,7 @@ class AskRequest:
             if previous is None or previous >= parent_id:
                 break
             parent_id = previous
+            qa_index.cap_statement(db, deadline)
             preceding = db.scalar(visible.where(Question.id == parent_id))
             if preceding is None:
                 raise changed()
@@ -1248,64 +1266,84 @@ class AskRequest:
         yield
 
     def prepare(self, question: str, parent_id: int | None = None) -> Prepared:
-        self.preflight_started = self.started
-        self.eligibility_elapsed = 0.0
-        self.vector_elapsed = 0.0
-        self.vector_authorize_elapsed = 0.0
-        self.ranking_elapsed = 0.0
         self.deferred_observations: list[Callable[[], None]] = []
         outcome = "failed"
+        ended = None
         try:
             prepared = self.retrieve(question, parent_id)
             self.check_local_budget()
+            if self.deferred_observations:
+                self.phase = "observation"
+            # 召回事务已经释放。同步提交本身仍占用同一次检索的预算。
+            while self.deferred_observations:
+                self.check_local_budget()
+                submit = self.deferred_observations.pop(0)
+                try:
+                    submit()
+                except Exception:
+                    self.check_local_budget()
+                    raise
+            ended = perf_counter()
+            self.check_local_budget(ended)
             outcome = "complete"
             return prepared
         except (qa_index.RetrievalTimeout, PoolTimeout) as error:
             outcome = "pool_timeout" if isinstance(error, PoolTimeout) else "ranking_timeout"
+            self.retrieval_reason = (
+                "pool_contention" if isinstance(error, PoolTimeout) else "retrieval_timeout"
+            )
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except DBAPIError as error:
             sqlstate = getattr(error.orig, "sqlstate", None)
             if sqlstate == "40001":
                 outcome = "sources_changed"
+                self.retrieval_reason = "sources_changed"
                 raise changed() from None
             if sqlstate not in {"55P03", "57014"}:
                 raise
             outcome = "ranking_timeout"
+            self.retrieval_reason = "retrieval_timeout"
             raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
         except HTTPException as error:
             outcome = f"http_{error.status_code}"
+            self.retrieval_reason = self.failure_reason(error)
             raise
         finally:
-            elapsed = perf_counter() - self.preflight_started
-            logger.info(
-                "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
-                "total_preflight_ms=%.3f status=%s phase=%s "
-                "eligibility_ms=%.3f vector_local_ms=%.3f vector_auth_ms=%.3f ranking_ms=%.3f",
-                (elapsed - self.index_wait - max(0, self.external_vector)) * 1000,
-                self.index_wait * 1000,
-                max(0, self.external_vector) * 1000,
-                elapsed * 1000,
-                outcome,
-                self.phase,
-                (elapsed if self.phase == "eligibility" else self.eligibility_elapsed) * 1000,
-                self.vector_elapsed * 1000,
-                self.vector_authorize_elapsed * 1000,
-                self.ranking_elapsed * 1000,
-            )
-            # 写入观测与检索使用同一池。召回及其事务退出后再提交观测，避免争用。
-            for submit in self.deferred_observations:
-                submit()
+            finished = ended if ended is not None else perf_counter()
+            if outcome != "complete":
+                if self.first_failure is None:
+                    self.first_failure = finished - self.started, self.phase
+                # 仅移交已发生模型调用留下的审计并归还预留容量，清退不能改判失败。
+                for submit in self.deferred_observations:
+                    try:
+                        submit()
+                    except BaseException:  # noqa: BLE001 - 清退不能替换已经确定的请求失败。
+                        logger.warning("qa_observation_submit_failed phase=%s", self.phase)
+                self.deferred_observations.clear()
+                self.freeze_retrieval(outcome, perf_counter())
+
+    def freeze_retrieval(self, outcome: str, ended: float) -> None:
+        elapsed = ended - self.started
+        self.local_elapsed = max(0, elapsed - self.index_wait - max(0, self.external_vector))
+        self.retrieval_result = outcome, self.phase, elapsed
+        self.retrieval_complete = outcome == "complete"
+
+    def handoff_retrieval(self) -> None:
+        # 在实际交给答复或 SSE 前冻结计时，日志留到终态再同步写入。
+        ended = perf_counter()
+        if ended >= self.local_deadline():
+            if self.first_failure is None:
+                self.first_failure = ended - self.started, self.phase
+            self.retrieval_reason = "retrieval_timeout"
+            self.freeze_retrieval("ranking_timeout", ended)
+            raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE)
+        self.freeze_retrieval("complete", ended)
 
     def local_deadline(self) -> float:
-        return (
-            self.preflight_started
-            + LOCAL_RETRIEVAL_SECONDS
-            + self.index_wait
-            + max(0, self.external_vector)
-        )
+        return self.started + LOCAL_RETRIEVAL_SECONDS + self.index_wait + max(0, self.external_vector)
 
-    def check_local_budget(self) -> None:
-        if perf_counter() >= self.local_deadline():
+    def check_local_budget(self, now: float | None = None) -> None:
+        if (perf_counter() if now is None else now) >= self.local_deadline():
             raise qa_index.RetrievalTimeout
 
     def measure_external(self, seconds: float) -> None:
@@ -1316,13 +1354,14 @@ class AskRequest:
     ) -> PermissionContext:
         qa_index.cap_statement(db, deadline)
         context = self.access(db)
-        if perf_counter() >= deadline:
-            raise qa_index.RetrievalTimeout
+        qa_index.cap_statement(db, deadline)
         if self.config(db, context) != pending.config:
             raise changed()
         if pending.parent_id is not None:
             qa_index.cap_statement(db, deadline)
-            if self.parent(db, context, pending.parent_id) != (pending.parent_question, pending.basis):
+            if self.parent(db, context, pending.parent_id, deadline=deadline) != (
+                pending.parent_question, pending.basis,
+            ):
                 raise changed()
         if sources:
             qa_index.cap_statement(db, deadline)
@@ -1369,11 +1408,19 @@ class AskRequest:
                     poll_interval = min(1.75, poll_interval * 1.8)
                 iteration_started = perf_counter()
                 last_probe = iteration_started >= deadline
+                self.check_local_budget()
                 try:
                     with self.factory() as db:
                         # 异步等待到期只做一次本地限时读，核对最后一次休眠期间的提交。
                         qa_index.cap_statement(db, self.local_deadline())
-                        ready, failed = qa_index.index_batch_status(db, revision, batch)
+                        try:
+                            ready, failed = qa_index.index_batch_status(db, revision, batch)
+                        except DBAPIError as error:
+                            if getattr(error.orig, "sqlstate", None) != "57014":
+                                raise
+                            outcome = "cancelled"
+                            break
+                        self.check_local_budget()
                         if ready:
                             outcome = "ready"
                             return
@@ -1385,11 +1432,6 @@ class AskRequest:
                 if last_probe:
                     break
                 self.check_local_budget()
-        except DBAPIError as error:
-            if getattr(error.orig, "sqlstate", None) != "57014":
-                raise
-        except qa_index.RetrievalTimeout:
-            pass
         finally:
             logger.info(
                 "qa_index_wait elapsed_ms=%.3f probe_ms=%.3f existing=%d enqueued=%d status=%s",
@@ -1399,26 +1441,69 @@ class AskRequest:
                 batch.enqueued,
                 outcome,
             )
+        self.check_local_budget()
         with self.factory() as db:
             self.verify_snapshot(db, pending, expected, self.local_deadline())
         self.check_local_budget()
         raise HTTPException(409, INDEX_ERROR, headers=service.NO_STORE)
 
+    @contextmanager
+    def eligibility_session(self) -> Iterator[Session]:
+        for attempt in (1, 2):
+            self.check_local_budget()
+            self.attempt = attempt
+            with self.factory() as db:
+                engine = db.get_bind()
+                if not isinstance(engine, Engine):
+                    with db.begin():
+                        yield db
+                    return
+                try:
+                    pooled = checkout_with_pool_evidence(engine)
+                except UnacquiredPoolTimeout:
+                    now = perf_counter()
+                    if attempt == 1:
+                        self.first_failure = now - self.started, self.phase
+                    retry = attempt == 1 and now < self.local_deadline()
+                    logger.warning(
+                        "qa_attempt attempt=%d status=failed reason=pool_contention "
+                        "phase=eligibility elapsed_ms=%.3f retry=%s",
+                        attempt, (now - self.started) * 1000, str(retry).lower(),
+                    )
+                    if not retry:
+                        raise
+                    continue
+                # 引擎连接事件、建事务、权限、查询和清退均在捕获范围之外。
+                try:
+                    self.check_local_budget()
+                    connection = Connection(engine, connection=pooled)
+                except BaseException:
+                    pooled.close()
+                    raise
+                with connection:
+                    db.bind = connection
+                    with db.begin():
+                        yield db
+                return
+
     def retrieve(self, question: str, parent_id: int | None) -> Prepared:
-        with self.factory.begin() as db:
+        with self.eligibility_session() as db:
             qa_index.cap_statement(db, self.local_deadline())
             context = self.access(db)
-            self.check_local_budget()
-            parent, parent_basis = self.parent(db, context, parent_id)
+            qa_index.cap_statement(db, self.local_deadline())
+            parent, parent_basis = self.parent(db, context, parent_id, deadline=self.local_deadline())
+            if parent_id is not None:
+                qa_index.cap_statement(db, self.local_deadline())
             config = self.config(db, context)
-            topic = (
-                self.prior_topic(db, context, parent_id, parent)
-                if parent_id is not None and parent is not None and uses_prior_topic(question)
-                else None
-            )
+            self.check_local_budget()
+            if parent_id is not None and parent is not None and uses_prior_topic(question):
+                topic = self.prior_topic(db, context, parent_id, parent, self.local_deadline())
+            else:
+                topic = None
             pending = Prepared(config, question, parent_id, parent, basis=parent_basis, topic=topic)
             parent_documents = None
             if topic is not None:
+                qa_index.cap_statement(db, self.local_deadline())
                 parent_documents = set(
                     db.scalars(
                         select(Citation.document_id).where(Citation.question_id == parent_id)
@@ -1429,11 +1514,13 @@ class AskRequest:
             if not (self.gateway.embedding_available(config) or self.gateway.mock_mode):
                 raise ModelUnavailable
             revision = self.gateway.embedding_revision(config)
-            qa_index.cap_statement(db, self.local_deadline())
-            batch = qa_index.schedule_readable(db, context, self.space_id, revision, parent_documents)
+            batch = qa_index.schedule_readable(
+                db, context, self.space_id, revision, parent_documents, deadline=self.local_deadline(),
+            )
+            self.check_local_budget()
             if not batch.has_eligible:
                 return pending
-        self.eligibility_elapsed = perf_counter() - self.preflight_started
+        self.eligibility_elapsed = perf_counter() - self.started
         self.phase = "index_wait"
         wait_deadline = perf_counter() + INDEX_WAIT_SECONDS
         waited_sources: dict[int, qa_index.Stamp] = {}
@@ -1441,12 +1528,15 @@ class AskRequest:
             self.check_local_budget()
             waited_sources.update(batch.sources)
             self.await_indexes(pending, revision, batch, waited_sources, wait_deadline)
+            self.check_local_budget()
             if not batch.more:
                 break
             with self.factory.begin() as db:
                 current = self.verify_snapshot(db, pending, waited_sources, self.local_deadline())
-                qa_index.cap_statement(db, self.local_deadline())
-                batch = qa_index.schedule_readable(db, current, self.space_id, revision, parent_documents)
+                batch = qa_index.schedule_readable(
+                    db, current, self.space_id, revision, parent_documents, deadline=self.local_deadline(),
+                )
+                self.check_local_budget()
 
         query = None
         self.phase = "query_vector"
@@ -1455,8 +1545,9 @@ class AskRequest:
 
         def transport_preflight() -> None:
             nonlocal vector_authority_budget
-            self.check_local_budget()
-            vector_authority_budget = self.local_deadline() - perf_counter()
+            started = perf_counter()
+            self.check_local_budget(started)
+            vector_authority_budget = self.local_deadline() - started
 
         @contextmanager
         def authorize_budget() -> Iterator[None]:
@@ -1530,6 +1621,7 @@ class AskRequest:
                 )
         finally:
             self.ranking_elapsed = perf_counter() - ranking_started
+        self.check_local_budget()
         if topic is not None:
             matches = [match for match in matches if supports_followup(question, match)]
         basis = {**parent_basis, **{match.item.document_id: match.stamp for match in matches}}
@@ -1618,36 +1710,99 @@ class AskRequest:
             )
             self.first_sent = True
 
-    def record_complete(self, protocol: str, status: str) -> None:
-        logger.info(
+    @staticmethod
+    def failure_reason(error: BaseException | None) -> str:
+        if isinstance(error, PoolTimeout):
+            return "pool_contention"
+        if isinstance(error, HTTPException):
+            if error.detail == INDEX_ERROR:
+                return "index_not_ready"
+            if error.detail == CHANGED_ERROR:
+                return "sources_changed"
+            if error.detail == RETRIEVAL_ERROR:
+                return "retrieval_timeout"
+            if error.status_code in {401, 403, 404}:
+                return "access_denied"
+        return "model_unavailable" if isinstance(error, ModelUnavailable) else "interrupted"
+
+    def record_complete(self, protocol: str, status: str, error: BaseException | None = None) -> None:
+        if self.terminal_logged:
+            return
+        self.terminal_logged = True
+        level = INFO if status == "complete" else WARNING
+        ended = perf_counter()
+        elapsed = ended - self.started
+        if status != "complete" and self.first_failure is None:
+            self.first_failure = elapsed, self.phase
+        first_elapsed, first_phase = self.first_failure or (-0.001, "none")
+        if self.retrieval_result is None:
+            self.freeze_retrieval("failed", ended)
+        assert self.retrieval_result is not None
+        outcome, phase, retrieval_elapsed = self.retrieval_result
+        logger.log(
+            INFO if outcome == "complete" else WARNING,
+            "qa_retrieval local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f "
+            "total_preflight_ms=%.3f status=%s phase=%s "
+            "eligibility_ms=%.3f vector_local_ms=%.3f vector_auth_ms=%.3f ranking_ms=%.3f",
+            self.local_elapsed * 1000,
+            self.index_wait * 1000,
+            max(0, self.external_vector) * 1000,
+            retrieval_elapsed * 1000,
+            outcome,
+            phase,
+            (retrieval_elapsed if phase == "eligibility" else self.eligibility_elapsed) * 1000,
+            self.vector_elapsed * 1000,
+            self.vector_authorize_elapsed * 1000,
+            self.ranking_elapsed * 1000,
+        )
+        logger.log(
+            level,
             "qa_complete elapsed_ms=%.3f protocol=%s status=%s",
-            (perf_counter() - self.started) * 1000,
+            elapsed * 1000,
             protocol,
             status,
+        )
+        logger.log(
+            level,
+            "qa_attempt_final protocol=%s attempt=%d retried=%s status=%s reason=%s phase=%s "
+            "first_failure_ms=%.3f first_failure_phase=%s "
+            "local_ms=%.3f index_wait_ms=%.3f external_vector_ms=%.3f timely=%s",
+            protocol, self.attempt, str(self.attempt > 1).lower(), status,
+            "none" if status == "complete" else self.retrieval_reason or self.failure_reason(error),
+            self.phase, first_elapsed * 1000, first_phase,
+            self.local_elapsed * 1000, self.index_wait * 1000, max(0, self.external_vector) * 1000,
+            str(self.retrieval_complete and self.local_elapsed <= TIMELY_RETRIEVAL_SECONDS).lower(),
         )
 
     def ask(self, question: str) -> dict[str, Any]:
         prepared = self.prepare(question)
+        self.handoff_retrieval()
+        self.phase = "answer"
         if not prepared.matches or self.gateway.mock_mode:
-            return self.save(*self.local_answer(prepared))
-        answer = self.gateway.answer(
-            prepared.config,
-            question,
-            prepared.excerpts(),
-            authorize=partial(self.outbound, prepared),
-            structured=True,
-        )
+            prepared, answer = self.local_answer(prepared)
+        else:
+            answer = self.gateway.answer(
+                prepared.config,
+                question,
+                prepared.excerpts(),
+                authorize=partial(self.outbound, prepared),
+                structured=True,
+            )
+        self.phase = "save"
         return self.save(prepared, answer)
 
     def publishable(self, prepared: Prepared) -> None:
         with self.outbound(prepared):
             pass
 
-    async def events(self, prepared: Prepared) -> AsyncIterator[str]:
+    async def events(self, prepared: Prepared) -> AsyncGenerator[str, None]:
         status = "interrupted"
+        failure = None
         try:
+            self.phase = "answer"
             if not prepared.matches or self.gateway.mock_mode:
                 local, answer = self.local_answer(prepared)
+                self.phase = "save"
                 result = await run_in_threadpool(self.save, local, answer)
                 if prepared.matches:
                     self.record_first("sse")
@@ -1674,6 +1829,7 @@ class AskRequest:
                             await run_in_threadpool(self.publishable, prepared)
                             self.record_first("sse")
                             yield event("delta", {"text": publish})
+                self.phase = "save"
                 result = await run_in_threadpool(self.save, prepared, answer)
                 if held:
                     self.record_first("sse")
@@ -1681,11 +1837,30 @@ class AskRequest:
             self.record_first("sse")
             status = "complete"
             yield event("done", result)
-        except (HTTPException, ModelUnavailable, PoolTimeout):
+        except (HTTPException, ModelUnavailable, PoolTimeout) as error:
+            failure = error
             status = "failed"
             yield event("error", {"message": "问答未完成，请重新提问"})
         finally:
-            self.record_complete("sse", status)
+            self.record_complete("sse", status, failure)
+
+
+class QuestionStream(StreamingResponse):
+    def __init__(self, action: AskRequest, prepared: Prepared) -> None:
+        self.action = action
+        self.events = action.events(prepared)
+        super().__init__(
+            self.events, media_type="text/event-stream",
+            headers={**service.NO_STORE, "X-Accel-Buffering": "no"},
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            async with aclosing(self.events):
+                await super().__call__(scope, receive, send)
+        finally:
+            # 若客户端在开始迭代前断开，生成器本身不会运行终态代码。
+            self.action.record_complete("sse", "interrupted")
 
 
 def event(name: str, values: dict[str, Any]) -> str:
@@ -1702,14 +1877,14 @@ async def ask(
     action = AskRequest(request, credentials, space_id)
     try:
         result = await run_in_threadpool(action.ask, form.question)
-    except ModelUnavailable:
-        action.record_complete("sync", "failed")
+    except ModelUnavailable as error:
+        action.record_complete("sync", "failed", error)
         raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
-    except PoolTimeout:
-        action.record_complete("sync", "failed")
+    except PoolTimeout as error:
+        action.record_complete("sync", "failed", error)
         raise HTTPException(409, RETRIEVAL_ERROR, headers=service.NO_STORE) from None
-    except HTTPException:
-        action.record_complete("sync", "failed")
+    except BaseException as error:
+        action.record_complete("sync", "failed", error)
         raise
     action.record_first("sync")
     action.record_complete("sync", "complete")
@@ -1726,14 +1901,11 @@ async def ask_stream(
     action = AskRequest(request, credentials, space_id)
     try:
         prepared = await run_in_threadpool(action.prepare, form.question, form.parent_question_id)
-    except ModelUnavailable:
-        action.record_complete("sse", "failed")
+        action.handoff_retrieval()
+    except ModelUnavailable as error:
+        action.record_complete("sse", "failed", error)
         raise HTTPException(503, MODEL_ERROR, headers=service.NO_STORE) from None
-    except HTTPException:
-        action.record_complete("sse", "failed")
+    except BaseException as error:
+        action.record_complete("sse", "failed", error)
         raise
-    return StreamingResponse(
-        action.events(prepared),
-        media_type="text/event-stream",
-        headers={**service.NO_STORE, "X-Accel-Buffering": "no"},
-    )
+    return QuestionStream(action, prepared)

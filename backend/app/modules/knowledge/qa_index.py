@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from json import dumps, loads
-from math import fsum
+from math import ceil, fsum
 from threading import Condition
 from time import perf_counter
 from typing import Any, NamedTuple
@@ -325,6 +325,8 @@ def schedule_readable(
     space: int,
     model_revision: str,
     documents: set[int] | None,
+    *,
+    deadline: float | None = None,
 ) -> IndexBatch:
     readable, parameters = _read_scope(context, space, model_revision, documents)
     workspace = context.selected_workspace()
@@ -334,17 +336,21 @@ def schedule_readable(
     ):
         statement, recheck, credential_revision = _readable_index_page(readable, documents is not None)
         parameters["qa_index_cooldown"] = ticks(utc_now()) - 300_000
+        cap_statement(db, deadline)
         rows = db.execute(statement, parameters).all()
         if rows[0].document_id is None:
             return IndexBatch({}, 0, 0, {}, False, bool(rows[0].has_eligible))
         return _enqueue_index_page(
             db, workspace, model_revision, rows, True, recheck,
-            credential_revision, parameters, _READABLE_INDEX_LIMIT,
+            credential_revision, parameters, _READABLE_INDEX_LIMIT, deadline=deadline,
         )
 
     # 旧版 SQLite 不支持 NOT MATERIALIZED，继续使用提前返回的资格探测。
     current, probe = _readable_index_probe(readable, documents is not None)
-    return _schedule_missing(db, workspace, model_revision, current, probe, parameters, _READABLE_INDEX_LIMIT)
+    return _schedule_missing(
+        db, workspace, model_revision, current, probe, parameters, _READABLE_INDEX_LIMIT,
+        deadline=deadline,
+    )
 
 
 def _index_credential_revision(workspace: int | SQLCoreOperations[int]) -> ColumnElement:
@@ -410,7 +416,10 @@ def _schedule_missing(
     probe: Select,
     parameters: dict[str, object],
     limit: int,
+    *,
+    deadline: float | None = None,
 ) -> IndexBatch:
+    cap_statement(db, deadline)
     has_eligible, has_missing = db.execute(probe, parameters).one()
     if not has_missing:
         return IndexBatch(
@@ -420,13 +429,14 @@ def _schedule_missing(
     credential = _index_credential_revision(workspace)
     task = _index_task(source, workspace, model_revision, credential, ticks(utc_now()) - 300_000)
     missing = _missing_index_page(source, model_revision).add_columns(task.label("task")).limit(limit + 1)
+    cap_statement(db, deadline)
     candidates = db.execute(missing, parameters).all()
     recheck = select(task).select_from(source).where(
         source.c.document_id == bindparam("qa_index_document")
     )
     return _enqueue_index_page(
         db, workspace, model_revision, candidates, bool(has_eligible), recheck,
-        select(credential), parameters, limit,
+        select(credential), parameters, limit, deadline=deadline,
     )
 
 
@@ -440,6 +450,8 @@ def _enqueue_index_page(
     credential_revision: Select,
     parameters: dict[str, object],
     limit: int,
+    *,
+    deadline: float | None = None,
 ) -> IndexBatch:
     sources, tasks = {}, {}
     existing = enqueued = 0
@@ -448,13 +460,18 @@ def _enqueue_index_page(
         sources[document_id] = Stamp(recognition_id, version, facts)
         if active is None:
             lock = select(Document.id).where(Document.id == document_id)
+            cap_statement(db, deadline)
             if db.scalar(lock.with_for_update(skip_locked=True)) is None:
                 continue
+            cap_statement(db, deadline)
             active = db.scalar(
                 recheck,
                 parameters | {"qa_index_document": document_id},
             )
             if active is None:
+                cap_statement(db, deadline)
+                credential = str(db.scalar(credential_revision, parameters))
+                cap_statement(db, deadline)
                 active = enqueue(
                     db,
                     workspace,
@@ -465,7 +482,7 @@ def _enqueue_index_page(
                         "document_version": version,
                         "fact_revision": str(facts),
                         "model_revision": model_revision,
-                        "credential_revision": str(db.scalar(credential_revision, parameters)),
+                        "credential_revision": credential,
                     },
                 )
                 enqueued += 1
@@ -621,15 +638,17 @@ def cap_statement(db: Session, deadline: float | None, *, hnsw: bool = False) ->
     if deadline is not None and perf_counter() >= deadline:
         raise RetrievalTimeout
     postgres = db.get_bind().dialect.name == "postgresql"
-    connection = db.connection() if postgres else None
+    connection = db.connection()
     parameters = {}
     if deadline is not None:
-        budget = int((deadline - perf_counter()) * 1000)
-        if budget <= 0:
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
             raise RetrievalTimeout
-        parameters["timeout_ms"] = str(budget)
-    if connection is not None:
+        parameters["timeout_ms"] = str(ceil(remaining * 1000))
+    if postgres:
         connection.execute(_POSTGRES_LIMITS[deadline is not None, hnsw], parameters)
+        if deadline is not None and perf_counter() >= deadline:
+            raise RetrievalTimeout
 
 
 @lru_cache(maxsize=48)
@@ -836,6 +855,7 @@ def rank(
             db, base, allowed_ids, terms, query, deadline, parameters=parameters,
         )
     else:
+        cap_statement(db, deadline)
         sqlite_rows = db.execute(base, parameters)
         scores = {}
         excerpts = {}
