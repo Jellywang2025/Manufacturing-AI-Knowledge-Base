@@ -336,7 +336,12 @@ def retry_model(error: BaseException) -> bool:
 
 class ModelGateway:
     def __init__(self, settings: Settings, factory: sessionmaker[Session] | None = None):
-        # SDK 调试日志包含原始消息。应用只落下面定义的脱敏调用观测。
+        self._mock = settings.llm_mock_mode
+        # 工作空间可在启动后配置供应商，非离线实例总是在构造时准备 SDK。
+        self._provider_client: type[AsyncOpenAI] | None = (
+            None if self._mock else import_module("openai").AsyncOpenAI
+        )
+        # SDK 导入会读取 OPENAI_LOG。导入后才关闭可能包含原始消息的调试日志。
         getLogger("openai").setLevel(WARNING)
         base_url = settings.default_llm_base_url.get_secret_value()
         if base_url:
@@ -345,11 +350,6 @@ class ModelGateway:
             base_url=base_url,
             model_name=settings.default_llm_model,
             api_key=settings.default_llm_api_key,
-        )
-        self._mock = settings.llm_mock_mode
-        # 工作空间可在启动后配置供应商，非离线实例总是在构造时准备 SDK。
-        self._provider_client: type[AsyncOpenAI] | None = (
-            None if self._mock else import_module("openai").AsyncOpenAI
         )
         self._factory = factory
         self._authorization_slots = BoundedSemaphore(16)

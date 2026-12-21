@@ -1,11 +1,14 @@
 """通过全新解释器及实际回环 HTTP 验证离线与外置网关的启动边界。"""
 
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
+from logging import WARNING, StreamHandler, getLogger
 from pathlib import Path
 from secrets import token_urlsafe
 from threading import Event, Thread
@@ -28,6 +31,7 @@ def test_offline_gateway_owns_no_provider_sdk_and_remote_is_constructed_ready(
             str(script), str(tmp_path),
         ],
         cwd=script.parents[1],
+        env={**os.environ, "OPENAI_LOG": "debug"},
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -68,6 +72,7 @@ def verify_gateway(directory: Path) -> None:
     release = Event()
     paths: list[str] = []
     rejected_inner = False
+    prompt_marker = "synthetic-chat-log-marker"
 
     class Receiver(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -92,6 +97,7 @@ def verify_gateway(directory: Path) -> None:
                     self.reply(504, {})
             else:
                 assert self.path == "/v1/chat/completions"
+                assert any(prompt_marker in message["content"] for message in payload["messages"])
                 self.reply(200, {
                     "id": "chatcmpl-synthetic", "created": 1, "model": "synthetic",
                     "object": "chat.completion",
@@ -168,6 +174,10 @@ def verify_gateway(directory: Path) -> None:
                 offline_loaded.append(loaded())
                 snapshot("offline-business-complete")
 
+                provider_logs = StringIO()
+                provider_logger = getLogger("openai")
+                log_handler = StreamHandler(provider_logs)
+                provider_logger.addHandler(log_handler)
                 remote = ModelGateway(settings.model_copy(update={
                     "llm_mock_mode": False,
                     "worker_embedding_url": "",
@@ -177,7 +187,9 @@ def verify_gateway(directory: Path) -> None:
                     assert not remote.default.base_url and loaded() > 0
                     snapshot("remote-constructed")
                     assert remote.test_connection(config)
-                    assert remote.answer(config, "合成问题", "") == "合成答复"
+                    assert remote.answer(config, prompt_marker, "") == "合成答复"
+                    assert prompt_marker not in provider_logs.getvalue(), "SDK 日志包含请求正文"
+                    assert provider_logger.level == WARNING
                     with pytest.raises(ModelUnavailable):
                         remote.answer(config.model_copy(update={"base_url": origin + "/reject"}), "拒绝", "")
                     stop = Event()
@@ -193,10 +205,13 @@ def verify_gateway(directory: Path) -> None:
                     with factory() as db:
                         row = db.scalars(select(ModelInvocation.error_code).order_by(ModelInvocation.id)).all()
                         assert row[-4:] == [None, "MODEL_HTTP_401", "MODEL_HTTP_401", "MODEL_CANCELLED"]
+                    sent = paths.copy()
                     with pytest.raises(ModelUnavailable):
                         offline.answer(config, "混合实例下仍走离线", "")
+                    assert paths == sent
                 finally:
                     remote.close_observations()
+                    provider_logger.removeHandler(log_handler)
             snapshot("after-exit")
         finally:
             server.shutdown()
