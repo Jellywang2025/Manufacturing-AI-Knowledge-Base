@@ -22,6 +22,7 @@ import httpx
 import httpx2
 import pytest
 import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from knowledge_qa_support import ask, recognized, upload_original
 from mcp import ClientSession, StdioServerParameters
@@ -29,6 +30,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult
+from sqlalchemy import select
 from test_contract_link_transfer_contract import contract_records, linked_document
 from test_fde_checklist_contract import (
     ARCHIVE,
@@ -42,6 +44,7 @@ from test_fde_checklist_contract import (
 from test_knowledge_library_contract import Member, create_space, document_url
 from test_knowledge_qa_contract import handover_pdf
 
+from app.infra.worker_queue import Task
 from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
@@ -1335,6 +1338,28 @@ def anchor_locations(data: JsonObject) -> set[Anchor]:
     }
 
 
+def wait_for_knowledge_fixture(case: Case) -> None:
+    # 识别 READY 后索引还在异步提交。先收齐准备任务，再用另一个进程或连接做协议竞态。
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    factory = app.state.session_factory
+    deadline = monotonic() + 12
+    while monotonic() < deadline:
+        with factory() as db:
+            unfinished = db.scalar(
+                select(Task.id)
+                .where(
+                    Task.kind.in_(("recognize", "index_recognition")),
+                    Task.state.in_(("QUEUED", "RUNNING")),
+                )
+                .limit(1)
+            )
+        if unfinished is None:
+            return
+        sleep(0.04)
+    pytest.fail("协议用例的知识夹具未完成后台准备")
+
+
 def web_document_locations(case: Case, documents: Documents) -> dict[str, set[Anchor]]:
     locations = {}
     for scope, expected in documents.visible.items():
@@ -1363,6 +1388,7 @@ def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
     documents = create_documents(case)
     web = web_document_locations(case, documents)
     assert_status(publish(case), 200, 204)
+    wait_for_knowledge_fixture(case)
 
     async def compare() -> None:
         for scope, anchors in web.items():
@@ -1421,7 +1447,7 @@ def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
                     assert anchor_locations(changed) == anchor_locations(web_changed) == remaining
                     assert "公司交接甲.pdf" not in serialized(changed)
 
-    with serve_http() as http_origin:
+    with serve_http(sqlite_inline_worker=False) as http_origin:
         asyncio.run(compare())
 
 
