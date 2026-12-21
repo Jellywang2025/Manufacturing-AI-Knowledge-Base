@@ -2,8 +2,9 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
+from ctypes import c_double, c_void_p, cast
 from io import BytesIO
 from itertools import pairwise
 from math import ceil
@@ -34,6 +35,7 @@ THREADS = 3
 MAX_PAGES = 250
 MAX_SCAN_PIXELS = 24_000_000
 ALNUM = re.compile(r"[A-Za-z0-9\u3400-\u9fff]")
+_LOW_PUNCTUATION = frozenset(".,．，。、")
 TABLE_HEAD = re.compile(
     r"序号|(?:货物|设备|产品|物料)?(?:名称|参数)|货物|品名|型号|规格|数量|单位|单价|小计|金额|交货日期|备注"
 )
@@ -51,6 +53,7 @@ class OcrChildError(RecognitionError):
 
 def run_ocr_child(
     argv: list[str], environment: Mapping[str, str], work: Path, page_count: int,
+    *, on_page_count: Callable[[int], None] | None = None,
 ) -> int:
     tail = bytearray()
     stderr_size = 0
@@ -80,6 +83,8 @@ def run_ocr_child(
                 progress = len(list(work.glob("*.json")))
                 if progress > completed:
                     deadline, completed = monotonic() + 90, progress
+                    if on_page_count is not None:
+                        on_page_count(completed)
                 if child.poll() is None and monotonic() >= deadline:
                     stalled = True
                     break
@@ -214,6 +219,32 @@ def page_box(
     return max(0, x1), max(0, y1), min(1, x2), min(1, y2)
 
 
+def _adjacent_on_text_baseline(layer: pdfium.PdfTextPage, previous: int, current: int) -> bool:
+    def text_object(index: int) -> int | None:
+        return cast(pdfium.raw.FPDFText_GetTextObject(layer, index), c_void_p).value
+
+    run = text_object(previous)
+    if run is None or any(
+        text_object(index) != run or pdfium.raw.FPDFText_IsGenerated(layer, index) != 0
+        for index in range(previous + 1, current + 1)
+    ):
+        return False
+    x1, y1, x2, y2 = c_double(), c_double(), c_double(), c_double()
+    if not (
+        pdfium.raw.FPDFText_GetCharOrigin(layer, previous, x1, y1)
+        and pdfium.raw.FPDFText_GetCharOrigin(layer, current, x2, y2)
+        and abs(y2.value - y1.value) <= 0.01
+    ):
+        return False
+    # 按字体框估计前进宽度，避免把一个文字对象内的表格间隔当作字距。
+    try:
+        cells = [layer.get_charbox(index, loose=True) for index in range(previous, current)]
+    except pdfium.PdfiumError:
+        return False
+    advance = sum(right - left for left, _, right, _ in cells)
+    return advance > 0 and abs(x2.value - x1.value - advance) <= advance * 0.25
+
+
 def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
     with closing(page.get_textpage()) as layer:
         text = layer.get_text_range()
@@ -226,6 +257,7 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
         chars: list[str] = []
         boxes: list[tuple[float, float, float, float]] = []
         pending_space = False
+        previous_index = -1
 
         def finish() -> None:
             if chars and boxes:
@@ -257,13 +289,24 @@ def electronic_lines(page: pdfium.PdfPage, page_no: int) -> list[SourceLine]:
             box = page_box(page, layer.get_charbox(index))
             if box[2] <= box[0] or box[3] <= box[1]:
                 continue
-            if boxes and (abs(box[1] - boxes[-1][1]) > 0.018 or box[0] - boxes[-1][2] > 0.045):
-                finish()
+            if boxes:
+                previous = boxes[-1]
+                # 低标点的字形顶缘偏低，只有字距和文字基线均相邻时才保留在原行。
+                if box[0] - previous[2] > 0.045 or (
+                    abs(box[1] - previous[1]) > 0.018
+                    and not (
+                        (char in _LOW_PUNCTUATION or chars[-1] in _LOW_PUNCTUATION)
+                        and index - previous_index == (2 if pending_space else 1)
+                        and _adjacent_on_text_baseline(layer, previous_index, index)
+                    )
+                ):
+                    finish()
             if pending_space and chars:
                 chars.append(" ")
             pending_space = False
             chars.append(char)
             boxes.append(box)
+            previous_index = index
         finish()
         return lines
 
@@ -473,7 +516,8 @@ class OfflineOcr:
         self.models = models
 
     def recognize_pages(
-        self, original: bytes, page_numbers: Iterable[int]
+        self, original: bytes, page_numbers: Iterable[int], *,
+        on_page_count: Callable[[int], None] | None = None,
     ) -> list[RecognitionPage]:
         numbers = list(page_numbers)
         if not numbers:
@@ -522,7 +566,7 @@ class OfflineOcr:
                         str(work),
                         *(str(number) for number in numbers),
                     ],
-                    environment, work, len(numbers),
+                    environment, work, len(numbers), on_page_count=on_page_count,
             )
             if code != 0:
                 error = {
@@ -544,21 +588,33 @@ def recognize(
     original: bytes,
     force: bool,
     provider: OcrProvider | OfflineOcr,
+    *, on_progress: Callable[[int, int], None] | None = None,
 ) -> list[RecognitionPage]:
     inspected = inspect_pages(original, force=force)
+    total = len(inspected)
     pending = [page_no for page_no, lines in inspected.items() if not lines]
-    pages = [
-        RecognitionPage(
+    pages: list[RecognitionPage] = []
+
+    def progress(completed: int) -> None:
+        if on_progress is not None:
+            on_progress(completed, total)
+
+    progress(0)
+    for number, lines in inspected.items():
+        if not lines:
+            continue
+        pages.append(RecognitionPage(
             page_no=number,
             source="ELECTRONIC",
             lines=with_stamp_flags(lines, raster(original, number)),
             tables=electronic_tables(lines),
-        )
-        for number, lines in inspected.items()
-        if lines
-    ]
+        ))
+        progress(len(pages))
     if isinstance(provider, OfflineOcr):
-        pages.extend(provider.recognize_pages(original, pending))
+        electronic_count = len(pages)
+        pages.extend(provider.recognize_pages(
+            original, pending, on_page_count=lambda count: progress(electronic_count + count),
+        ))
     else:
         for number in pending:
             raw = provider.recognize_page(original, number, engine="LOCAL_CPU")
@@ -570,6 +626,7 @@ def recognize(
                     lines=with_stamp_flags(lines, raster(original, number)),
                 )
             )
+            progress(len(pages))
     pages.sort(key=lambda page: page.page_no)
     inherited_section = None
     for prior, page in pairwise(pages):

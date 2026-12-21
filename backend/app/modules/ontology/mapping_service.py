@@ -112,13 +112,25 @@ def activate_mapping(
     actor = db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
     require_current_web_session(context, actor)
     context = _authorized_mapping(request, db, workspace_id, credentials)
+    return publish_validated_mapping(db, context, draft, checked.yaml, history, previous)
+
+
+def publish_validated_mapping(
+    db: Session,
+    context: PermissionContext,
+    draft: Draft,
+    yaml_text: str,
+    history: ContractVersionHistory,
+    previous: MappingVersion | None,
+) -> MappingVersion:
+    workspace_id = context.selected_workspace()
     stored_draft = draft.model_dump(mode="json", exclude_unset=True)
     stored_draft[CONTRACT_HISTORY] = history.model_dump(mode="json")
     version = MappingVersion(
         workspace_id=workspace_id,
         created_by=context.user_id,
         draft=stored_draft,
-        yaml=checked.yaml,
+        yaml=yaml_text,
     )
     db.add(version)
     db.flush()

@@ -30,6 +30,7 @@ class AnalysisReport(Base):
     run_id: Mapped[int] = mapped_column(ForeignKey("analytics_analysis_run.id"))
     title: Mapped[str] = mapped_column(String(160))
     saved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ReportGrant(Base):
@@ -40,3 +41,11 @@ class ReportGrant(Base):
     target_id: Mapped[int] = mapped_column(primary_key=True)
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     acknowledged: Mapped[bool]
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RevokedReportRecipient(Base):
+    __tablename__ = "analytics_report_revoked_recipient"
+
+    report_id: Mapped[int] = mapped_column(ForeignKey("analytics_report.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"), primary_key=True)

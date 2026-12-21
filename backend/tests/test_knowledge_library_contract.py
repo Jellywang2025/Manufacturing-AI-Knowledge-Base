@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Integer, Select, column, select, values
 from test_analytics_overview_contract import case_account_logins
@@ -608,6 +609,7 @@ def test_ac03_database_read_condition_filters_before_rank_limit(library: Library
     readable_document_ids = read_filter()
     users = library_users(library)
     client = users.client
+    assert isinstance(client.app, FastAPI)
     allowed = upload(users, "USER", user_grants=[user_access(users.parent)])
     discover_only = upload(users, "USER", user_grants=[user_access(users.parent, "DISCOVER")])
     excluded = upload(

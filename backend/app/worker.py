@@ -7,19 +7,24 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
-from threading import Event
+from contextlib import nullcontext, suppress
+from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
+from cryptography.fernet import InvalidToken
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.infra import worker_health
 from app.infra.db import migrate
-from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, ticks
+from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, limit_lock_wait, ticks
 from app.main import create_app
 from app.modules.ingestion import schedule
-from app.modules.knowledge import recognition_dates, recognition_queue
+from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
+from app.modules.system.models import Workspace
+from app.modules.system.service import effective_model
 
 logger = logging.getLogger("makb.worker")
 LIMITS = {
@@ -29,15 +34,17 @@ LIMITS = {
     "datasource_sync": 120,
     "backup": 3600,
 }
+INDEX_SHUTDOWN_DRAIN_SECONDS = 6
 
 
-def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
+def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None = None) -> None:
     try:
         match claim.kind:
             case "recognize":
                 recognition_queue.execute_recognition(app, queue, claim)
+                recognition_queue.schedule_recognized_index(app, queue, claim)
             case "index_recognition":
-                recognition_queue.execute_index(app, queue, claim)
+                recognition_queue.execute_index(app, queue, claim, shutdown=shutdown)
             case "date_pages":
                 recognition_dates.execute(app, queue, claim)
             case "datasource_sync":
@@ -55,16 +62,29 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         queue.fail(claim, f"任务执行失败 {type(error).__name__}", retryable=True)
 
 
-def run_child(app: FastAPI, queue: Queue, task_id: int, token: str) -> None:
+def run_child(app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None) -> None:
     with queue.factory() as db:
-        task = db.scalar(select(Task).where(
-            Task.id == task_id, Task.state == "RUNNING", Task.token == token,
-            Task.lease_until > ticks(queue.clock()),
-        ))
+        task = db.scalar(
+            select(Task).where(
+                Task.id == task_id,
+                Task.state == "RUNNING",
+                Task.token == token,
+                Task.lease_until > ticks(queue.clock()),
+            )
+        )
         if task is None:
             return
-        claim = Claim(task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline)
-    execute(app, queue, claim)
+        claim = Claim(
+            task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline
+        )
+    execute(app, queue, claim, shutdown=shutdown)
+
+
+def receive_shutdown(shutdown: Event) -> None:
+    # 直接读文件描述符，避免后台线程在解释器关闭前持有 stdin 缓冲锁。
+    with suppress(OSError):
+        if os.read(sys.stdin.fileno(), 1) == b"1":
+            shutdown.set()
 
 
 def stop_child(child: subprocess.Popen) -> None:
@@ -77,7 +97,10 @@ def stop_child(child: subprocess.Popen) -> None:
     elif child.poll() is None:
         subprocess.run(
             ["taskkill", "/PID", str(child.pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
         )
         if child.poll() is None:
             child.terminate()
@@ -97,8 +120,13 @@ def stop_child(child: subprocess.Popen) -> None:
 def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable[[], None]) -> None:
     deadline = monotonic() + LIMITS.get(claim.kind, 30)
     lease_deadline = monotonic() + queue.lease_ms / 1000
+    command = [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token]
+    controls_index = claim.kind == "index_recognition"
+    if controls_index:
+        command.append("--shutdown-stdin")
     child = subprocess.Popen(
-        [sys.executable, "-m", "app.worker", "--task", str(claim.id), "--token", claim.token],
+        command,
+        stdin=subprocess.PIPE if controls_index else None,
         start_new_session=os.name == "posix",
     )
     timed_out = False
@@ -114,7 +142,21 @@ def supervise(queue: Queue, claim: Claim, shutdown: Event, maintenance: Callable
                 lease_deadline = monotonic() + queue.lease_ms / 1000
             maintenance()
             worker_health.pulse()
+        if shutdown.is_set() and not timed_out and child.stdin is not None:
+            # 仅正常停机时协作取消模型请求并排空观测，仍遵守任务截止和租约。
+            remaining = min(deadline, lease_deadline) - monotonic()
+            if remaining > 0 and child.poll() is None:
+                with suppress(OSError):
+                    child.stdin.write(b"1")
+                    child.stdin.flush()
+                try:
+                    child.wait(timeout=min(remaining, INDEX_SHUTDOWN_DRAIN_SECONDS))
+                except subprocess.TimeoutExpired:
+                    logger.warning("问答索引停机等待超时 id=%d", claim.id)
     finally:
+        if child.stdin is not None:
+            with suppress(OSError):
+                child.stdin.close()
         stop_child(child)
         if shutdown.is_set():
             queue.fail(claim, "Worker 结束，执行进程已中断", retryable=True)
@@ -138,8 +180,11 @@ def run(app: FastAPI, queue: Queue) -> None:
     identifier = uuid4().hex
     provider = app.state.ocr_provider
     offline = (
-        app.state.settings.worker_offline_ocr and provider.python is not None
-        and provider.python.is_file() and provider.models is not None and provider.models.is_dir()
+        app.state.settings.worker_offline_ocr
+        and provider.python is not None
+        and provider.python.is_file()
+        and provider.models is not None
+        and provider.models.is_dir()
     )
     kinds = tuple(kind for kind in LIMITS if offline or kind != "date_pages")
     last_maintenance = 0.0
@@ -153,6 +198,10 @@ def run(app: FastAPI, queue: Queue) -> None:
             recognition_dates.reap_expired(queue)
             last_maintenance = monotonic()
 
+    backfill = Thread(
+        target=run_qa_backfill, args=(app, queue, shutdown), name="qa-backfill", daemon=True
+    )
+    backfill.start()
     try:
         while not shutdown.is_set():
             try:
@@ -166,26 +215,74 @@ def run(app: FastAPI, queue: Queue) -> None:
                 logger.warning("调度暂时不可用 kind=%s", type(error).__name__)
             shutdown.wait(0.35)
     finally:
+        shutdown.set()
+        backfill.join(timeout=2)
         with queue.factory.begin() as db:
             db.execute(delete(Presence).where(Presence.id == identifier))
+
+
+def run_qa_backfill(app: FastAPI, queue: Queue, shutdown: Event) -> None:
+    while not shutdown.is_set():
+        try:
+            queue_qa_backfill(app, queue, shutdown)
+        except SQLAlchemyError as error:
+            logger.warning("问答补索引暂不可用 kind=%s", type(error).__name__)
+        shutdown.wait(2)
+
+
+def queue_qa_backfill(app: FastAPI, queue: Queue, shutdown: Event) -> None:
+    gateway = app.state.model_gateway
+    cipher = app.state.credential_cipher
+    with queue.factory() as db:
+        workspaces = db.scalars(select(Workspace.id).order_by(Workspace.id)).all()
+    for workspace in workspaces:
+        if shutdown.is_set():
+            return
+        try:
+            with queue.factory.begin() as db:
+                limit_lock_wait(db)
+                qa_index.expire_ineligible_indexes(db, workspace)
+                config, _ = effective_model(db, workspace, cipher, gateway)
+                if gateway.embedding_available(config) or gateway.mock_mode:
+                    qa_index.queue_missing(
+                        db, workspace, gateway.embedding_revision(config), limit=4
+                    )
+        except (HTTPException, InvalidToken, SQLAlchemyError, ValueError) as error:
+            logger.warning(
+                "工作空间问答补索引暂不可用 workspace=%d kind=%s", workspace, type(error).__name__
+            )
+
+
+def embeddings_lifetime(app: FastAPI):
+    if not app.state.settings.worker_embedding_enabled:
+        return nullcontext()
+    from app.infra.embed_service import serve_embeddings
+
+    return serve_embeddings(app.state.settings)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=int)
     parser.add_argument("--token")
+    parser.add_argument("--shutdown-stdin", action="store_true")
     options = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     app = create_app()
     queue = Queue(app.state.session_factory)
     try:
         if options.task is None:
-            run(app, queue)
+            with embeddings_lifetime(app):
+                run(app, queue)
         elif options.token:
-            run_child(app, queue, options.task, options.token)
+            shutdown = Event() if options.shutdown_stdin else None
+            if shutdown is not None:
+                Thread(target=receive_shutdown, args=(shutdown,), name="worker-shutdown", daemon=True).start()
+            run_child(app, queue, options.task, options.token, shutdown=shutdown)
         else:
             parser.error("任务需要相应的租约")
     finally:
+        app.state.model_gateway.close_observations()
         app.state.database_engine.dispose()
 
 

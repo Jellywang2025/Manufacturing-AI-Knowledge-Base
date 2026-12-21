@@ -9,10 +9,12 @@ from urllib.parse import quote
 
 import knowledge_qa_support as support
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from knowledge_qa_support import (
     ModelTraffic,
     ask,
+    assert_status,
     recognized,
     upload_original,
 )
@@ -42,7 +44,6 @@ from test_system_contract import (
     API,
     JsonObject,
     ObjectId,
-    assert_status,
     create_department,
     create_role,
     create_workspace,
@@ -55,7 +56,7 @@ from app.modules.knowledge.models import Space
 from app.modules.knowledge.qa_material import lock_material
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.ontology import mapping_service
-from app.modules.system.models import AuditLog, Workspace
+from app.modules.system.models import AuditLog, Role, Workspace
 from app.modules.system.service import audit
 from tests.raw_warehouse_support import backend_pid
 from tests.test_knowledge_upload_atomicity import short_upload_session
@@ -128,6 +129,26 @@ def linked_document(client: TestClient, auth: dict[str, str], doc: ObjectId) -> 
         f"合同资料应提供关联核对状态，HTTP {response.status_code}: {response.text}"
     )
     return response.json()
+
+
+def test_contract_list_disregards_inactive_company_scope(qa_library: Library) -> None:
+    client, token, workspace = qa_library
+    admin = headers(token, workspace)
+    department = create_department(client, admin, "合同流转组")["id"]
+    scoped = create_role(client, admin, role_payload(
+        "SELF_ONLY", permissions=["ontology:mapping:read"],
+    ))["id"]
+    company = create_role(client, admin, role_payload("ALL"))["id"]
+    from tests.test_analytics_overview_contract import account
+
+    reader = account(client, admin, "ledger_reader", department, [scoped, company])
+    assert_status(client.get(CONTRACTS, headers=reader.auth), 200)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    with app.state.session_factory.begin() as db:
+        # 模拟旧账保留的绑定。访问检查须使用角色当前状态。
+        db.get_one(Role, company).is_active = False
+    assert_status(client.get(CONTRACTS, headers=reader.auth), 403)
 
 
 def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_handles_ambiguity(
@@ -239,6 +260,18 @@ def test_ac06_contract_auto_link_reads_activated_warehouse_and_manual_review_han
     candidates = contract_records(client, clerk.auth, "HT-77")
     assert len({item["id"] for item in candidates}) == 2
     assert {item["source_batch_id"] for item in candidates} == {duplicate_batch}
+    page = client.get(CONTRACTS, headers=clerk.auth, params={
+        "customer_name": CUSTOMER, "source_batch_id": duplicate_batch, "limit": 1, "offset": 1,
+    })
+    assert_status(page, 200)
+    assert page.headers["X-Total-Count"] == "2"
+    assert [row["id"] for row in page.json()] == [candidates[1]["id"]]
+    signed = client.get(CONTRACTS, headers=clerk.auth, params={
+        "signed_from": "2026-05-03", "signed_to": "2026-05-03", "contract_no": "HT-77",
+    })
+    assert_status(signed, 200)
+    assert signed.headers["X-Total-Count"] == "1"
+    assert signed.json()[0]["signed_date"] == "2026-05-03"
 
     pending = docs["号码模糊"]
     path = contract_link_path(pending)

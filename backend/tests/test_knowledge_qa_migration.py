@@ -19,20 +19,27 @@ def test_0010_upgrade_preserves_documents_and_evidence_and_guards_new_history(
 ) -> None:
     engine: Engine = request.getfixturevalue("history_db")
     with engine.begin() as db:
+        if db.dialect.name == "postgresql":
+            # 0001 会在缺扩展时就地安装。先复现 DBA 在 public 预装扩展的部署。
+            db.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
         migrate(db, "0010")
         if db.dialect.name == "postgresql":
-            # DBA 可预先安装扩展，旧应用 schema 的默认搜索路径仍只包含自身。
-            db.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
             assert db.scalar(sa.text("SELECT to_regtype('vector')")) is None
         seed_document(db)
         seed_scan(db, SCAN_TABLES)
-        originals = db.execute(sa.text("SELECT * FROM kb_document")).all()
+        originals = db.execute(sa.text("SELECT * FROM kb_document")).mappings().all()
         review = scan_rows(db)
         migrate(db, "head")
         assert_current_head(db)
-        assert db.execute(sa.text("SELECT * FROM kb_document")).all() == originals
+        assert db.execute(sa.text("SELECT * FROM kb_document")).mappings().all() == [
+            dict(row) | {"deleted_at": None, "superseded_by_id": None, "superseded_from_status": None}
+            for row in originals
+        ]
         # 已完成的识别属于历史记录，不应在升级时重新入队。
-        review[JOB][0]["worker_task_id"] = None
+        review[JOB][0].update(
+            worker_task_id=None, progress_attempt=0, current_page=0, total_pages=0,
+            critical_pending=0, noncritical_released=0,
+        )
         assert scan_rows(db) == review
         if db.dialect.name == "postgresql":
             assert db.scalar(sa.text("SELECT to_regtype('vector')")) is None

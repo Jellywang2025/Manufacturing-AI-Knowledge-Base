@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -12,10 +13,9 @@ import tarfile
 import tempfile
 import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
-
 
 # 在应用镜像内复用 Python，离线读写两个具名卷并保留 Linux 文件所有者。
 VOLUME_SCRIPT = r"""
@@ -116,10 +116,15 @@ COVERAGE = {
     "local": {"metadata": "metadata", "duckdb": "duckdb", "objects": "objects"},
     "compose": {"metadata": "metadata.dump", "duckdb": "app-data.tar", "objects": "minio-data.tar"},
 }
+LOCAL_COVERAGE = {"metadata": "metadata", "objects": "objects"}
 ONLINE_COVERAGE = {
     "metadata": "metadata.dump", "database_properties": "database-properties.enc",
     "files": "app-data.tar", "objects": "objects",
 }
+
+
+DEFAULT_COMPOSE_WAIT = 90
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 class RecoveryRequired(RuntimeError):
@@ -140,7 +145,7 @@ def ensure_disjoint(*paths):
     for index, left in enumerate(paths):
         for right in paths[index + 1:]:
             if left.is_relative_to(right) or right.is_relative_to(left):
-                raise ValueError(f"备份归档、元数据库、DuckDB 和对象目录须相互独立：{left}、{right}")
+                raise ValueError(f"备份归档与各数据目录须相互独立：{left}、{right}")
 
 
 def check_entry(path):
@@ -179,6 +184,8 @@ def verify_archive(archive, mode):
     if (manifest.get("format") != 1 and not online) or manifest.get("mode") != mode:
         raise ValueError("备份版本或模式与当前恢复命令不匹配")
     coverage = ONLINE_COVERAGE if online else COVERAGE[mode]
+    if mode == "local" and manifest.get("coverage") == LOCAL_COVERAGE:
+        coverage = LOCAL_COVERAGE
     if manifest.get("coverage") != coverage:
         raise ValueError("备份清单不完整")
     for name in coverage.values():
@@ -241,21 +248,22 @@ def remove_staging(stage):
 class LocalState:
     def __init__(self):
         self.metadata = env_path("BACKUP_METADATA_FILE")
-        self.duckdb = env_path("DUCKDB_DATA_DIR", "data/duckdb")
+        self.duckdb = env_path("DUCKDB_DATA_DIR") if os.environ.get("DUCKDB_DATA_DIR") else None
         self.objects = env_path("STORAGE_LOCAL_ROOT", "data/objects")
         self.lock = self.metadata.parent / (self.metadata.name + ".makb-backup-lock")
 
     def guard(self, archive):
-        ensure_disjoint(archive, self.metadata, self.duckdb, self.objects)
+        ensure_disjoint(*(path for path in (archive, self.metadata, self.duckdb, self.objects)
+                          if path is not None))
         for path in (self.duckdb, self.objects):
-            if path.exists() and not path.is_dir():
+            if path is not None and path.exists() and not path.is_dir():
                 raise ValueError(f"数据目录无效：{path}")
         if self.metadata.exists() and not self.metadata.is_file():
             raise ValueError(f"元数据库文件无效：{self.metadata}")
 
     def backup(self, archive):
         check_entry(self.metadata)
-        if not self.duckdb.is_dir():
+        if self.duckdb is not None and not self.duckdb.is_dir():
             raise ValueError(f"DuckDB 数据目录不存在，请检查 DUCKDB_DATA_DIR：{self.duckdb}")
         kind = os.environ.get("BACKUP_METADATA_KIND", "sqlite")
         if kind == "sqlite":
@@ -265,15 +273,16 @@ class LocalState:
         else:
             raise ValueError("BACKUP_METADATA_KIND 仅支持 sqlite 或 dump")
 
-        duckdb = archive / "duckdb"
-        duckdb.mkdir()
-        for path in file_entries(self.duckdb):
-            if path.name.endswith(".duckdb.wal"):
-                raise ValueError(f"请停止 DuckDB 写入并完成检查点后再备份：{path}")
-            if path.suffix == ".duckdb":
-                target = duckdb / path.relative_to(self.duckdb)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
+        if self.duckdb is not None:
+            duckdb = archive / "duckdb"
+            duckdb.mkdir()
+            for path in file_entries(self.duckdb):
+                if path.name.endswith(".duckdb.wal"):
+                    raise ValueError(f"请停止 DuckDB 写入并完成检查点后再备份：{path}")
+                if path.suffix == ".duckdb":
+                    target = duckdb / path.relative_to(self.duckdb)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, target)
         objects = archive / "objects"
         if self.objects.exists():
             list(file_entries(self.objects))
@@ -294,8 +303,13 @@ class LocalState:
             source.rename(target)
             completed.append((source, target))
 
+        targets = {"metadata": self.metadata, "objects": self.objects}
+        if "duckdb" in manifest["coverage"]:
+            if self.duckdb is None:
+                raise ValueError("旧版离线归档含 DuckDB，请显式配置 DUCKDB_DATA_DIR")
+            targets["duckdb"] = self.duckdb
         try:
-            for name, target in (("metadata", self.metadata), ("duckdb", self.duckdb), ("objects", self.objects)):
+            for name, target in targets.items():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 stage = Path(tempfile.mkdtemp(prefix=".makb-restore-", dir=target.parent))
                 staging.append(stage)
@@ -338,6 +352,20 @@ def container_environment(container):
     return dict(item.split("=", 1) for item in (container["Config"].get("Env") or []) if "=" in item)
 
 
+def healthcheck_wait_seconds(probe):
+    if not probe or not probe.get("Test") or probe["Test"][0] == "NONE":
+        return DEFAULT_COMPOSE_WAIT
+    interval = probe.get("Interval") or 30 * NANOSECONDS_PER_SECOND
+    timeout = probe.get("Timeout") or 30 * NANOSECONDS_PER_SECOND
+    start_period = probe.get("StartPeriod") or 0
+    start_interval = probe.get("StartInterval") or 5 * NANOSECONDS_PER_SECOND
+    retries = probe.get("Retries") or 3
+    # 启动宽限结束时可能仍有一次探测在执行，随后给正常探测留出完整重试窗口。
+    window = start_period + max(start_interval, interval) + (retries - 1) * interval + (retries + 1) * timeout
+    # Compose 轮询须能读到最后一次探测的状态。
+    return max(DEFAULT_COMPOSE_WAIT, math.ceil(window / NANOSECONDS_PER_SECOND) + 1)
+
+
 class ComposeState:
     def __init__(self, deploy_dir):
         env_file = env_path("BACKUP_ENV_FILE", deploy_dir / ".env")
@@ -357,6 +385,7 @@ class ComposeState:
         self.image = containers["app"]["Image"]
         services = run([*self.compose, "config", "--services"], capture_output=True, text=True).stdout.split()
         self.has_worker = "worker" in services
+        self.worker_wait = DEFAULT_COMPOSE_WAIT
         self.writers = {name: [containers[name]["Id"]] for name in ("app", "minio")}
         if self.has_worker:
             worker = run([*self.compose, "ps", "-a", "-q", "worker"], capture_output=True, text=True).stdout.split()
@@ -378,7 +407,7 @@ class ComposeState:
             raise ValueError("应用元数据库须位于当前 Compose 的 postgres 服务")
         if app["STORAGE_BACKEND"] == "minio" and urlsplit("//" + app["MINIO_ENDPOINT"]).hostname != "minio":
             raise ValueError("对象存储须位于当前 Compose 的 minio 服务")
-        paths = [app["DUCKDB_DATA_DIR"]]
+        paths = [app["DUCKDB_DATA_DIR"]] if app.get("DUCKDB_DATA_DIR") else []
         if app["STORAGE_BACKEND"] == "local":
             paths.append(app["STORAGE_LOCAL_ROOT"])
         for value in paths:
@@ -404,9 +433,11 @@ class ComposeState:
                     "--username", self.user, *args], **kwargs)
 
     def start_services(self, *services):
-        scale = ["--scale", f"worker={len(self.writers['worker'])}"] if "worker" in services else []
+        waiting_for_worker = "worker" in services
+        scale = ["--scale", f"worker={len(self.writers['worker'])}"] if waiting_for_worker else []
+        timeout = self.worker_wait if waiting_for_worker else DEFAULT_COMPOSE_WAIT
         run([*self.compose, "up", "--detach", "--no-deps", "--no-recreate",
-             "--no-build", "--wait", "--wait-timeout", "90", *scale, *services], stdout=sys.stderr)
+             "--no-build", "--wait", "--wait-timeout", str(timeout), *scale, *services], stdout=sys.stderr)
 
     @staticmethod
     def status(container):
@@ -423,6 +454,13 @@ class ComposeState:
                 if not states.issubset({"running", "restarting", "created", "exited"}):
                     raise ValueError(f"{service} 状态不支持离线维护：{', '.join(sorted(states))}")
                 if states & {"running", "restarting"}:
+                    if service == "worker":
+                        # 恢复使用 --no-recreate，以各现存副本的实际探针为准。
+                        probes = run(
+                            ["docker", "inspect", "--format", "{{json .Config.Healthcheck}}", *containers],
+                            capture_output=True, text=True, encoding="utf-8",
+                        ).stdout.splitlines()
+                        self.worker_wait = max(healthcheck_wait_seconds(json.loads(probe)) for probe in probes)
                     stopped.append(service)
                     run([*self.compose, "stop", service], stdout=sys.stderr)
             yield stopped
@@ -585,7 +623,8 @@ def main():
         description="全量备份或恢复 PostgreSQL、应用文件与对象存储。需要 Python 3.12+。",
         epilog="默认 BACKUP_MODE=compose，使用 deploy/.env（BACKUP_ENV_FILE 可覆盖），恢复期间暂停服务。"
                "离线演练用 BACKUP_MODE=local，停止全部写入后设置 BACKUP_METADATA_FILE、"
-               "DUCKDB_DATA_DIR、STORAGE_LOCAL_ROOT。非 SQLite 文件设 BACKUP_METADATA_KIND=dump。"
+               "STORAGE_LOCAL_ROOT。包含旧版 DuckDB 时额外设置 DUCKDB_DATA_DIR。"
+               "非 SQLite 文件设 BACKUP_METADATA_KIND=dump。"
                "备份输出目录可设 BACKUP_DIR，Compose 恢复需沿用部署配置和加密密钥。",
     )
     parser.add_argument("archive", type=Path, metavar="归档目录" if action == "restore" else "输出目录",
@@ -609,14 +648,17 @@ def main():
             state.restore(path, manifest)
         else:
             path.mkdir(parents=True, exist_ok=True)
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             final = path / f"backup-{now:%Y%m%dT%H%M%S.%fZ}-{uuid.uuid4().hex[:8]}"
             with tempfile.TemporaryDirectory(prefix=".backup-", dir=path, ignore_cleanup_errors=False) as staging:
                 archive = Path(staging)
                 kind = state.backup(archive)
                 if kind != "online":
+                    coverage = COVERAGE[mode]
+                    if isinstance(state, LocalState) and state.duckdb is None:
+                        coverage = LOCAL_COVERAGE
                     manifest = {"format": 1, "mode": mode, "created_at": now.isoformat(),
-                                "coverage": COVERAGE[mode], "metadata_kind": kind}
+                                "coverage": coverage, "metadata_kind": kind}
                     (archive / "manifest.json").write_text(
                         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                     )

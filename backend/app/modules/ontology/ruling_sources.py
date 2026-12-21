@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
@@ -58,10 +58,12 @@ def active_mapping(db: Session, workspace_id: int) -> MappingVersion | None:
 
 
 @contextmanager
-def ruling_warehouse(request: Request, db: Session, workspace_id: int) -> Iterator[Warehouse]:
+def ruling_warehouse(
+    request: Request, db: Session, workspace_id: int, *, source_tables: Collection[str] | None = None,
+) -> Iterator[Warehouse]:
     try:
         with open_warehouse(
-            db, request.app.state.storage_provider, workspace_id
+            db, request.app.state.storage_provider, workspace_id, source_tables=source_tables,
         ) as warehouse:
             yield warehouse
     except (SQLAlchemyError, OSError, ValueError):

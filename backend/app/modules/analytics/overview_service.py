@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.infra.raw_warehouse import RawFilter
 from app.modules.analytics.models import OverviewPreference, OverviewSettings, SettlementRevision
 from app.modules.analytics.schemas import (
     AllocationView,
@@ -21,17 +22,22 @@ from app.modules.analytics.schemas import (
     Receivable,
     ReceivableStatus,
     ReferenceLetter,
+    RiskKpis,
     Shipment,
     SupplementSource,
     WorkOrder,
 )
 from app.modules.analytics.warehouse import (
-    BUSINESS_TZ,
     AnalyticsWarehouse,
     ContractRow,
-    business_event_date,
 )
-from app.modules.ingestion.quality_values import date_value, text_value
+from app.modules.ingestion.data_gap_service import RECEIPT, supplement_targets
+from app.modules.ingestion.quality_values import (
+    BUSINESS_TZ,
+    business_event_date,
+    date_value,
+    text_value,
+)
 from app.modules.ontology.mapping_allocations import classifications, quantity
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.system.models import DataScope, utc_now
@@ -197,7 +203,63 @@ def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter
     ]
 
 
-def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[Order]:
+def supplemental_receipt_dates(
+    db: Session, warehouse: AnalyticsWarehouse, shipment_numbers: set[str],
+) -> dict[str, date]:
+    """按已授权且唯一关联的发货单读取各自最近一次成功补录。"""
+    raw = warehouse.warehouse.raw
+    if raw is None or not shipment_numbers:
+        return {}
+    sources: dict[str, list[int]] = defaultdict(list)
+    for batch, (kind, table) in supplement_targets(db, warehouse.context.selected_workspace()).items():
+        if kind == RECEIPT:
+            sources[table].append(batch)
+    latest: dict[str, tuple[int, date]] = {}
+    for table, batches in sources.items():
+        for batch, number, value in raw.rows(
+            table, ("ingest_batch_id", "shipment_no", "signed_date"), batches,
+            relation=RawFilter("shipment_no", shipment_numbers),
+        ):
+            assert isinstance(batch, int)
+            number = text_value(number)
+            day = date_value(value)
+            if day is not None and (number not in latest or batch >= latest[number][0]):
+                latest[number] = batch, day
+    return {number: day for number, (_, day) in latest.items()}
+
+
+def apply_receipt_supplements(
+    db: Session, warehouse: AnalyticsWarehouse, today: date,
+    shipment_rows: Sequence[dict[str, object]], unique_dates: dict[str, date | None],
+    receipt_details: dict[str, list[dict[str, object]]], incomplete_receipts: set[str],
+) -> None:
+    """只填入唯一发货单缺失的日期，保留原始凭据、数量及冲突。"""
+    corrections = supplemental_receipt_dates(db, warehouse, set(unique_dates))
+    for shipment in shipment_rows:
+        number = text_value(shipment["shipment_no"])
+        shipped_on = unique_dates.get(number)
+        signed_on = corrections.get(number)
+        if (
+            shipped_on is None or signed_on is None or not shipped_on <= signed_on <= today
+            or number in incomplete_receipts or text_value(shipment["customer_signed_at"])
+            or quantity(shipment["signed_quantity"]) is None
+            or business_event_date(shipment["shipped_date"]) != shipped_on
+        ):
+            continue
+        if any(
+            (original_day := business_event_date(detail["customer_signed_at"])) is not None
+            and shipped_on <= original_day <= today
+            and quantity(detail["signed_quantity"]) is not None
+            for detail in receipt_details.get(number, ())
+        ):
+            continue
+        shipment["customer_signed_at"] = signed_on
+        shipment["receipt_date_supplemented"] = True
+
+
+def order_views(
+    warehouse: AnalyticsWarehouse, today: date, days: int, *, db: Session,
+) -> list[Order]:
     def current_activity(_number: str, value: object) -> bool:
         event_date = business_event_date(value)
         return event_date is None or event_date <= today
@@ -252,6 +314,9 @@ def order_views(warehouse: AnalyticsWarehouse, today: date, days: int) -> list[O
         activity=("customer_signed_at", current_receipt),
     )
     receipt_details = group_by(receipts, "shipment_no")
+    apply_receipt_supplements(
+        db, warehouse, today, shipment_rows, unique_dates, receipt_details, incomplete_receipts,
+    )
     related = group_by(shipment_rows, "sales_order_no")
     orders = []
     for number, rows in sorted(source.items()):
@@ -663,6 +728,9 @@ def build_overview(
             )
             is not None
         ]
+        orders = order_views(warehouse, today, days, db=db)
+        work_orders = work_order_views(warehouse)
+        totals = receivable_totals(receivables)
         return Overview(
             priority=preference(db, context),
             warning_days=days,
@@ -675,8 +743,16 @@ def build_overview(
             ]
             if ruling
             else [],
-            orders=order_views(warehouse, today, days),
-            work_orders=work_order_views(warehouse),
+            orders=orders,
+            work_orders=work_orders,
+            kpis=RiskKpis(
+                confirmed_delayed_order_count=sum("已确认延期" in row.labels for row in orders),
+                confirmed_overdue_amount=totals["overdue_receivables"],
+                insufficient_evidence_amount=totals["insufficient_receivables"],
+                unallocated_production_quantity=sum(
+                    (row.unallocated_quantity for row in work_orders), ZERO
+                ),
+            ),
             receivables=[entry for entry in receivables if entry.status is not None],
             monitored_receivables=[entry for entry in receivables if entry.status is None],
         )

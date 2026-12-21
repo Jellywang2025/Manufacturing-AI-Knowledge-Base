@@ -1,10 +1,21 @@
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     bearer,
@@ -129,12 +140,16 @@ def supplement_with_files(
 
 @router.get("/receivables/{record_id}/supplement/history")
 def supplement_history(
-    record_id: str, request: Request, db: Database, context: Read, response: Response
+    record_id: str, request: Request, db: Database, context: Read, response: Response,
+    filters: Filters, page: ListPage,
+    revision_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
 ) -> list[SupplementView]:
     response.headers.update(NO_STORE)
     with overview_source(request, db, context, day=business_date()) as warehouse:
         contract = visible_record(db, warehouse, record_id)
-        return supplement_service.history(db, context, contract.settlement_key)
+        return supplement_service.history(
+            db, context, contract.settlement_key, filters, page, response, revision_id=revision_id,
+        )
 
 
 @router.get("/receivables/{record_id}/supplement/attachments/{attachment_id}")

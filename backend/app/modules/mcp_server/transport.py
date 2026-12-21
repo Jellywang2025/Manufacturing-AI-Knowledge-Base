@@ -5,18 +5,16 @@ import os
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import partial
 from importlib import import_module
 from json import dumps
 from threading import Event
-from typing import Any, Literal, Protocol, cast
-from uuid import UUID
+from typing import Any, Literal, Protocol
+from uuid import UUID, uuid4
 
 import anyio
-from anyio.abc import ObjectSendStream, TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -25,16 +23,14 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
-from mcp.server.session import ServerSession
 from mcp.server.sse import SseServerTransport
 from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
-from mcp.shared.session import RequestResponder
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -48,6 +44,7 @@ from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
+from app.modules.mcp_server.models import EnterpriseCallReceipt
 from app.modules.mcp_server.readiness_service import (
     UNPUBLISHED,
     Gate,
@@ -66,7 +63,7 @@ MESSAGE_PATH = "/messages"
 UNAUTHORIZED = "企业受限令牌无效、已过期或已吊销"
 FORBIDDEN = "当前权限或发布状态不允许此操作"
 logger = logging.getLogger(__name__)
-type ToolInterruption = Literal["cancelled", "aborted"]
+type ToolAuditOutcome = Literal["denied", "cancelled", "aborted"]
 type ToolResult = Callable[[Session], dict[str, Any]]
 
 
@@ -143,9 +140,9 @@ class ApprovedScope:
 @dataclass
 class ToolCallAudit:
     operation: str
+    call_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
     entry_id: int | None = None
     denied: bool = False
-    handed_off: bool = False
     cancelled: Event = field(default_factory=Event)
     prepare_result: ToolResult | None = field(default=None, repr=False)
 
@@ -208,43 +205,62 @@ class EnterpriseRequest:
             action=f"mcp.{operation}.{result}",
         )
 
-    def audit(self, db: Session, operation: str | ToolCallAudit, allowed: bool) -> bool:
+    def audit(self, db: Session, operation: str, allowed: bool) -> bool:
         token = self.token(db, lock=allowed)
         allowed = bool(
             allowed and token and token.revoked_at is None and as_utc(token.expires_at) > utc_now()
         )
-        name = operation.operation if isinstance(operation, ToolCallAudit) else operation
-        entry = self.audit_entry(token, name, "allowed" if allowed else "denied")
-        db.add(entry)
+        db.add(self.audit_entry(token, operation, "allowed" if allowed else "denied"))
         db.commit()
-        if isinstance(operation, ToolCallAudit):
-            operation.entry_id = entry.id
-            operation.denied = not allowed
         return allowed
 
-    async def record(self, operation: str | ToolCallAudit, allowed: bool) -> bool:
+    async def record(self, operation: str, allowed: bool) -> bool:
         async with db_session(self.request) as db:
             return await run_in_threadpool(self.audit, db, operation, allowed)
 
     def update_tool_audit(
-        self, db: Session, call: ToolCallAudit, outcome: ToolInterruption
+        self, db: Session, call: ToolCallAudit, outcome: ToolAuditOutcome
     ) -> None:
-        entry = db.get(AuditLog, call.entry_id) if call.entry_id is not None else None
+        # 审计与唯一回执同事务提交。即使提交结果未知，也能核对原调用而不猜测自增编号。
+        lookup = (
+            select(AuditLog)
+            .join(EnterpriseCallReceipt)
+            .where(EnterpriseCallReceipt.call_id == call.call_id)
+            .with_for_update(of=AuditLog)
+        )
+        entry = db.scalar(lookup)
         if entry is None:
-            db.add(self.audit_entry(self.token(db), call.operation, outcome))
-        else:
-            # 在线程提交结果期间到达的中断沿用原调用的审计行和身份。
-            entry.action = f"mcp.{call.operation}.{outcome}"
+            entry = self.audit_entry(self.token(db), call.operation, outcome)
+            db.add(EnterpriseCallReceipt(call_id=call.call_id, audit=entry))
+            try:
+                db.commit()
+                return
+            except IntegrityError:
+                # 原事务可能刚提交。补写因唯一回执回滚后，改写原行。
+                db.rollback()
+                entry = db.scalar(lookup)
+                if entry is None:
+                    raise
+        entry.action = f"mcp.{call.operation}.{outcome}"
         db.commit()
 
-    async def record_interruption(self, call: ToolCallAudit, outcome: ToolInterruption) -> None:
-        call.cancelled.set()
+    async def reconcile_tool_audit(self, call: ToolCallAudit, outcome: ToolAuditOutcome) -> None:
+        if outcome != "denied":
+            call.cancelled.set()
         try:
             with anyio.CancelScope(shield=True):
-                async with db_session(self.request) as db:
-                    await run_in_threadpool(self.update_tool_audit, db, call, outcome)
-        except Exception as error:  # noqa: BLE001 - 保留协议取消，日志不记录凭据或正文。
-            logger.warning("企业 MCP 中断审计写入失败 kind=%s", type(error).__name__)
+                for attempt in range(2):
+                    try:
+                        async with db_session(self.request) as db:
+                            await run_in_threadpool(self.update_tool_audit, db, call, outcome)
+                    except DBAPIError as error:
+                        if attempt or not error.connection_invalidated:
+                            raise
+                    else:
+                        call.denied = outcome == "denied"
+                        break
+        except Exception as error:  # noqa: BLE001 - 协议响应及日志不回显凭据或正文。
+            logger.warning("企业 MCP 终态审计写入失败 kind=%s", type(error).__name__)
 
     def prepare_delivery(
         self, db: Session, call: ToolCallAudit
@@ -254,7 +270,7 @@ class EnterpriseRequest:
         payload = call.prepare_result(db)
         token = self.require_active_token(db)
         entry = self.audit_entry(token, call.operation, "allowed")
-        db.add(entry)
+        db.add(EnterpriseCallReceipt(call_id=call.call_id, audit=entry))
         return payload, as_utc(token.expires_at), entry
 
     def authorize_protocol(
@@ -549,232 +565,26 @@ async def protocol_access(action: EnterpriseRequest, operation: str) -> Permissi
         raise McpError(protocol_error(error)) from error
 
 
-type ToolResponder = RequestResponder[types.ClientRequest, types.ServerResult]
-
-
-class EnterpriseServer(Server[dict[str, Any], Request]):
-    def __init__(self, local_request: EnterpriseRequest | None) -> None:
-        super().__init__("制造业 AI 知识中心 · 企业消费")
-        self.local_request = local_request
-        self.active_call: ContextVar[tuple[EnterpriseRequest, ToolCallAudit]] = ContextVar(
-            "enterprise_mcp_tool_call"
-        )
-        self.tool_calls: dict[types.RequestId, tuple[ToolResponder, ToolCallAudit]] = {}
-
-    async def action_for(self, request: object) -> EnterpriseRequest:
-        if self.local_request is not None:
-            return self.local_request
-        assert isinstance(request, Request)
-        return EnterpriseRequest(request, await bearer(request))
-
-    async def cancel_tool(self, message: types.JSONRPCNotification) -> bool:
-        try:
-            notice = types.CancelledNotification.model_validate(message.model_dump())
-        except ValidationError:
-            return False
-        request_id = notice.params.requestId
-        active = self.tool_calls.get(request_id) if request_id is not None else None
-        if active is None:
-            return False
-        responder, call = active
-        if not (call.handed_off or call.denied or call.cancelled.is_set()):
-            call.cancelled.set()
-            await responder.cancel()
-        return True
-
-    async def _handle_request(
-        self,
-        message: ToolResponder,
-        req: types.ClientRequestType,
-        session: ServerSession,
-        lifespan_context: dict[str, Any],
-        raise_exceptions: bool,
-    ) -> None:
-        if not isinstance(req, types.CallToolRequest):
-            await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
-            return
-
-        metadata = message.message_metadata
-        request = metadata.request_context if isinstance(metadata, ServerMessageMetadata) else None
-        action = await self.action_for(request)
-        call = ToolCallAudit(tool_operation(req.params.name))
-        self.tool_calls[message.request_id] = (message, call)
-        binding = self.active_call.set((action, call))
-        try:
-            await super()._handle_request(message, req, session, lifespan_context, raise_exceptions)
-        except anyio.get_cancelled_exc_class():
-            # SDK 在工具执行阶段会收束主动取消。响应阶段也只结束对应请求。
-            if not message.cancelled:
-                raise
-        finally:
-            self.active_call.reset(binding)
-            try:
-                if message.cancelled:
-                    await action.record_interruption(call, "cancelled")
-                elif not (call.handed_off or call.denied):
-                    await action.record_interruption(call, "aborted")
-            finally:
-                self.tool_calls.pop(message.request_id, None)
-
-
 @dataclass
-class AcceptedResponse:
-    message: SessionMessage
-    audited: anyio.Event = field(default_factory=anyio.Event)
+class PendingTool:
+    action: EnterpriseRequest
+    call: ToolCallAudit
+    started: bool = False
+    handler_returned: bool = False
 
 
-class ProtocolOutbox(ObjectSendStream[SessionMessage]):
-    def __init__(self, server: EnterpriseServer, tasks: TaskGroup) -> None:
-        self.server = server
-        self.tasks = tasks
-        self.slot = anyio.Semaphore(1)
-        self.send_stream, self.receive_stream = anyio.create_memory_object_stream[
-            SessionMessage | AcceptedResponse
-        ](1)
-
-    async def send(self, item: SessionMessage) -> None:
-        message = item.message.root
-        active = (
-            self.server.tool_calls.get(message.id)
-            if isinstance(message, (types.JSONRPCResponse, types.JSONRPCError))
-            and message.id is not None
-            else None
-        )
-        if isinstance(message, types.JSONRPCError) and active is not None and active[0].cancelled:
-            # SDK 在处理通知的任务内发送取消错误，容量不足时也要继续读取后续通知。
-            self.tasks.start_soon(self.send_cancellation, item)
-            return
-        await self.enqueue(item, active)
-
-    async def send_cancellation(self, item: SessionMessage) -> None:
-        try:
-            await self.enqueue(item, None)
-        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
-            # 客户端已断开时不能交付协议错误，明确取消的审计仍由请求任务写入。
-            pass
-
-    async def enqueue(
-        self, item: SessionMessage, active: tuple[ToolResponder, ToolCallAudit] | None
-    ) -> None:
-        message = item.message.root
-        if (
-            isinstance(message, types.JSONRPCResponse)
-            and active is not None
-            and active[1].prepare_result is not None
-        ):
-            await self.enqueue_result(message, *active)
-            return
-
-        await self.slot.acquire()
-        if (
-            isinstance(message, types.JSONRPCResponse)
-            and active is not None
-            and active[0].cancelled
-        ):
-            # 容量释放可能先于取消异常唤醒发送任务。终态已经选为取消，撤下正常响应。
-            self.slot.release()
-            return
-        try:
-            # 取得仍可用的出口前可取消。入队和标记交接之间不让出事件循环。
-            self.send_stream.send_nowait(item)
-        except BaseException:
-            self.slot.release()
-            raise
-        if active is not None and not active[0].cancelled:
-            active[1].handed_off = True
-
-    async def enqueue_result(
-        self, response: types.JSONRPCResponse, responder: ToolResponder, call: ToolCallAudit
-    ) -> None:
-        action, _ = self.server.active_call.get()
-        # 只有拿到容量才开启最终权限事务，排队期间不持有令牌、权限或工作空间锁。
-        await self.slot.acquire()
-        accepted = False
-        try:
-            if responder.cancelled:
-                return
-            async with db_session(action.request) as db:
-                try:
-                    payload, expires_at, entry = await run_in_threadpool(
-                        action.prepare_delivery, db, call
-                    )
-                    outbound = tool_response(response, tool_success(payload))
-                    pending = AcceptedResponse(tool_response(response, failure(TOOL_FAILURE)))
-                    if expires_at <= utc_now():
-                        raise HTTPException(401, UNAUTHORIZED)
-                except HTTPException as error:
-                    refusal = tool_denial(error)
-                except Exception as error:  # noqa: BLE001 - 出口不回显业务资料或内部异常。
-                    logger.warning("企业 MCP 出口复核失败 kind=%s", type(error).__name__)
-                    refusal = failure(TOOL_FAILURE)
-                else:
-                    if responder.cancelled:
-                        return
-                    # 仍持有当前授权的事务锁。标记交接后也须等成功审计提交才转发正文。
-                    self.send_stream.send_nowait(pending)
-                    call.handed_off = accepted = True
-                    with anyio.CancelScope(shield=True):
-                        await self.commit_result(db, action, call, entry, pending, outbound)
-                    return
-
-                await run_in_threadpool(db.rollback)
-                if responder.cancelled:
-                    return
-                try:
-                    await run_in_threadpool(action.audit, db, call, False)
-                except Exception as audit_error:  # noqa: BLE001 - 数据库故障不回显内部异常。
-                    logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(audit_error).__name__)
-                if not responder.cancelled:
-                    self.send_stream.send_nowait(tool_response(response, refusal))
-                    call.handed_off = accepted = True
-        finally:
-            if not accepted:
-                self.slot.release()
-
-    async def commit_result(
-        self,
-        db: Session,
-        action: EnterpriseRequest,
-        call: ToolCallAudit,
-        entry: AuditLog,
-        pending: AcceptedResponse,
-        outbound: SessionMessage,
-    ) -> None:
-        try:
-            await run_in_threadpool(db.commit)
-        except Exception as error:  # noqa: BLE001 - 审计未确认时撤下业务正文。
-            logger.warning("企业 MCP 出口审计提交失败 kind=%s", type(error).__name__)
-            try:
-                await run_in_threadpool(db.rollback)
-                # 提交结果未知时保留数据库原状。未提交行的编号可能已被其他调用重用。
-                if not (isinstance(error, DBAPIError) and error.connection_invalidated):
-                    await run_in_threadpool(action.audit, db, call, False)
-            except Exception as audit_error:  # noqa: BLE001 - 数据库故障仍只交付受控错误。
-                logger.warning("企业 MCP 拒绝审计写入失败 kind=%s", type(audit_error).__name__)
-        else:
-            call.entry_id = entry.id
-            pending.message = outbound
-        finally:
-            pending.audited.set()
-
-    async def aclose(self) -> None:
-        await self.send_stream.aclose()
-
-    async def forward(self, writer: MemoryObjectSendStream[SessionMessage]) -> None:
-        async with self.receive_stream:
-            async for item in self.receive_stream:
-                if isinstance(item, AcceptedResponse):
-                    await item.audited.wait()
-                    item = item.message
-                await writer.send(item)
-                self.slot.release()
-
-
-def make_server(local_request: EnterpriseRequest | None = None) -> EnterpriseServer:
-    server = EnterpriseServer(local_request)
+def make_server(
+    calls: dict[types.RequestId, PendingTool],
+    local_request: EnterpriseRequest | None,
+) -> Server[dict[str, Any], Request]:
+    server: Server[dict[str, Any], Request] = Server("制造业 AI 知识中心 · 企业消费")
 
     async def incoming() -> EnterpriseRequest:
-        return await server.action_for(server.request_context.request)
+        if local_request is not None:
+            return local_request
+        request = server.request_context.request
+        assert isinstance(request, Request)
+        return EnterpriseRequest(request, await bearer(request))
 
     async def list_tools(_request: types.ListToolsRequest) -> types.ServerResult:
         context = await protocol_access(await incoming(), "list_tools")
@@ -784,66 +594,117 @@ def make_server(local_request: EnterpriseRequest | None = None) -> EnterpriseSer
         await protocol_access(await incoming(), "ping")
         return types.ServerResult(types.EmptyResult())
 
-    async def tool_result(
-        action: EnterpriseRequest, request: types.CallToolRequest, operation: ToolCallAudit
-    ) -> types.ServerResult:
+    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
+        pending = calls[server.request_context.request_id]
+        action, call = pending.action, pending.call
+        pending.started = True
         try:
-            operation.prepare_result = await action.call(
-                request.params.name, request.params.arguments or {}, operation
+            call.prepare_result = await action.call(
+                request.params.name, request.params.arguments or {}, call
             )
         except HTTPException as error:
-            await action.record(operation, False)
             return tool_denial(error)
         except ValidationError:
-            await action.record(operation, False)
             return failure("调用参数格式不正确")
         except ModelUnavailable:
-            await action.record(operation, False)
             return failure("模型暂不可用，请稍后重试")
-        except Exception as error:  # noqa: BLE001 - 协议返回和日志均不得暴露业务载荷
+        except Exception as error:  # noqa: BLE001 - 不记录凭据、工具输入或业务结果。
             logger.warning("企业 MCP 调用失败 kind=%s", type(error).__name__)
-            await action.record(operation, False)
-        # 成功载荷只由已经取得出口容量的最终权限事务填充。
+        finally:
+            pending.handler_returned = True
+        # 只把稳定占位结果交给 SDK。应用出口会在交付前生成经重新授权的业务正文。
         return failure(TOOL_FAILURE)
 
-    async def call_tool(request: types.CallToolRequest) -> types.ServerResult:
-        action, call = server.active_call.get()
-        result = await tool_result(action, request, call)
-        await anyio.lowlevel.checkpoint_if_cancelled()
-        return result
-
-    # 直接注册 SDK 请求处理器，避免工具名缓存跨身份，并在参数校验前保留拒绝审计。
-    server.request_handlers[types.ListToolsRequest] = list_tools
-    server.request_handlers[types.CallToolRequest] = call_tool
-    server.request_handlers[types.PingRequest] = ping
+    server.request_handlers.update(
+        {
+            types.ListToolsRequest: list_tools,
+            types.PingRequest: ping,
+            types.CallToolRequest: call_tool,
+        }
+    )
     return server
 
 
+async def finish_tool(
+    pending: PendingTool,
+    envelope: SessionMessage,
+    message: types.JSONRPCResponse | types.JSONRPCError,
+) -> SessionMessage:
+    action, call = pending.action, pending.call
+    if (
+        isinstance(message, types.JSONRPCResponse)
+        and call.prepare_result is not None
+        and not call.cancelled.is_set()
+    ):
+        with anyio.CancelScope(shield=True):
+            async with db_session(action.request) as db:
+                try:
+                    payload, expires_at, entry = await run_in_threadpool(
+                        action.prepare_delivery, db, call
+                    )
+                    if expires_at <= utc_now():
+                        raise HTTPException(401, UNAUTHORIZED)
+                    outbound = tool_response(message, tool_success(payload))
+                    call.require_running()
+                    await run_in_threadpool(db.commit)
+                    call.entry_id = entry.id
+                except HTTPException as error:
+                    await run_in_threadpool(db.rollback)
+                    envelope = tool_response(message, tool_denial(error))
+                except Exception as error:  # noqa: BLE001 - 审计提交未确认，不放行业务结果。
+                    logger.warning("企业 MCP 出口复核失败 kind=%s", type(error).__name__)
+                    await run_in_threadpool(db.rollback)
+                else:
+                    envelope = outbound
+
+    # 提交回执丢失时也要核对原行。现有结论若已落库，在同一行修正终态。
+    if not call.cancelled.is_set() and call.entry_id is None:
+        await action.reconcile_tool_audit(call, "denied")
+    # 拒绝审计提交期间也可能收到取消，交付前以最新终态为准。
+    if call.cancelled.is_set():
+        await action.reconcile_tool_audit(call, "cancelled")
+        return SessionMessage(
+            types.JSONRPCMessage(
+                types.JSONRPCError(
+                    jsonrpc="2.0",
+                    id=message.id,
+                    error=types.ErrorData(code=0, message="Request cancelled"),
+                )
+            )
+        )
+    return envelope
+
+
 async def run_protocol(
-    server: EnterpriseServer,
     reader: MemoryObjectReceiveStream[SessionMessage | Exception],
     writer: MemoryObjectSendStream[SessionMessage],
     local_request: EnterpriseRequest | None = None,
 ) -> None:
-    send, receive = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    incoming, sdk_input = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    sdk_output, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+    calls: dict[types.RequestId, PendingTool] = {}
+    server = make_server(calls, local_request)
     input_eof = False
 
-    async def verify_messages() -> None:
+    async def verify_messages(errors: MemoryObjectSendStream[SessionMessage]) -> None:
         nonlocal input_eof
-        # SDK 自行处理初始化和通知，凭据校验必须先于会话状态机。
-        async with reader, send:
+        async with reader, incoming, errors:
             async for envelope in reader:
                 if not isinstance(envelope, SessionMessage):
                     if local_request is not None:
                         await local_request.record("message", False)
                     continue
-                message = envelope.message.root
                 action = local_request
                 if action is None:
                     assert isinstance(envelope.metadata, ServerMessageMetadata)
                     request = envelope.metadata.request_context
                     assert isinstance(request, Request)
                     action = EnterpriseRequest(request, await bearer(request))
+                message = envelope.message.root
+                if isinstance(message, types.JSONRPCRequest) and message.id in calls:
+                    # 活跃 ID 属于已接纳的调用，重复请求不得更改其身份或审计。
+                    await action.record(message_operation(message), False)
+                    continue
                 try:
                     if isinstance(message, types.JSONRPCRequest) and message.method == "initialize":
                         await protocol_access(action, "initialize")
@@ -857,39 +718,71 @@ async def run_protocol(
                     else:
                         details = error.error
                     if isinstance(message, types.JSONRPCRequest):
-                        denied = types.JSONRPCError(
-                            jsonrpc="2.0",
-                            id=message.id,
-                            error=details,
-                        )
-                        await outbox.send(SessionMessage(types.JSONRPCMessage(denied)))
+                        denied = types.JSONRPCError(jsonrpc="2.0", id=message.id, error=details)
+                        await errors.send(SessionMessage(types.JSONRPCMessage(denied)))
                     continue
-                if isinstance(message, types.JSONRPCNotification) and (
-                    message.method == "notifications/cancelled"
-                    and await server.cancel_tool(message)
+
+                if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
+                    calls[message.id] = PendingTool(
+                        action, ToolCallAudit(message_operation(message))
+                    )
+                elif (
+                    isinstance(message, types.JSONRPCNotification)
+                    and message.method == "notifications/cancelled"
                 ):
-                    continue
-                await send.send(envelope)
+                    try:
+                        notice = types.CancelledNotification.model_validate(message.model_dump())
+                    except ValidationError:
+                        continue
+                    key = notice.params.requestId
+                    pending = calls.get(key) if key is not None else None
+                    if pending is not None:
+                        if pending.call.cancelled.is_set():
+                            continue
+                        pending.call.cancelled.set()
+                        # 已返回的处理器由应用出口处理取消。在途处理器仍由 SDK 取消。
+                        if pending.handler_returned:
+                            continue
+                await incoming.send(envelope)
             input_eof = True
 
-    # SDK 只关闭内部队列，协议会话还要关闭实际写端，让传输层收到 EOF。
-    async with writer, anyio.create_task_group() as tasks:
-        outbox = ProtocolOutbox(server, tasks)
+    async def deliver() -> None:
+        async with outgoing:
+            async for envelope in outgoing:
+                message = envelope.message.root
+                if (
+                    isinstance(message, (types.JSONRPCResponse, types.JSONRPCError))
+                    and message.id is not None
+                ):
+                    pending = calls.get(message.id)
+                    if pending is not None:
+                        envelope = await finish_tool(pending, envelope, message)
+                        calls.pop(message.id)
+                await writer.send(envelope)
 
-        async def deliver() -> None:
-            try:
-                await outbox.forward(writer)
-            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+    try:
+        async with writer, sdk_output, anyio.create_task_group() as tasks:
+
+            async def forward() -> None:
+                try:
+                    await deliver()
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    tasks.cancel_scope.cancel()
+
+            tasks.start_soon(verify_messages, sdk_output.clone())
+            tasks.start_soon(forward)
+            await server.run(sdk_input, sdk_output, server.create_initialization_options())
+            # 输入半关闭时，仍交付已经被出口接收的最后一条响应。
+            if not input_eof:
                 tasks.cancel_scope.cancel()
-
-        tasks.start_soon(verify_messages)
-        tasks.start_soon(deliver)
-        # SDK 1.30 的会话出口仅使用异步资源和 send，具体注解为内存流。
-        sdk_writer = cast(MemoryObjectSendStream[SessionMessage], outbox)
-        await server.run(receive, sdk_writer, server.create_initialization_options())
-        # 正常半关闭输入后，SDK 已关闭队列入口。先让已接管的响应写完再关闭输出。
-        if not input_eof:
-            tasks.cancel_scope.cancel()
+            await sdk_output.aclose()
+    finally:
+        for pending in calls.values():
+            if pending.started and not pending.call.denied:
+                await pending.action.reconcile_tool_audit(
+                    pending.call,
+                    "cancelled" if pending.call.cancelled.is_set() else "aborted",
+                )
 
 
 class ProtocolResponse(Response):
@@ -919,7 +812,7 @@ def enterprise_router() -> APIRouter:
         reader: MemoryObjectReceiveStream[SessionMessage | Exception],
         writer: MemoryObjectSendStream[SessionMessage],
     ) -> None:
-        await run_protocol(make_server(), reader, writer)
+        await run_protocol(reader, writer)
 
     return sse_router(SSE_PREFIX, EnterpriseRequest, credential_hash, run)
 
@@ -1100,9 +993,8 @@ async def run_stdio(app: FastAPI) -> None:
     except HTTPException:
         await action.record("connect", False)
         return
-    server = make_server(action)
     async with stdio_server() as (reader, writer):
-        await run_protocol(server, reader, writer, action)
+        await run_protocol(reader, writer, action)
 
 
 if __name__ == "__main__":

@@ -1,19 +1,21 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import dumps, loads
 from secrets import token_urlsafe
 from threading import Event, Thread
+from time import perf_counter
 from typing import cast
 
-import httpcore
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
-from httpcore._sync.http11 import HTTP11Connection
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import QueuePool
 from starlette.requests import Request
 from test_analytics_playbook_contract import COLLECTION, RUNS, PlaybookCase
 from test_analytics_playbook_contract import model_traffic as model_traffic  # noqa: PLC0414
@@ -24,7 +26,7 @@ from test_knowledge_upload_atomicity import short_upload_session
 
 from app.core.config import Settings
 from app.core.policy import get_permission_context
-from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
+from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation, ModelUnavailable
 from app.modules.analytics import playbook_service
 from app.modules.analytics.playbook_evidence import ModelContractBasis
 from app.modules.analytics.playbook_service import (
@@ -36,7 +38,8 @@ from app.modules.analytics.playbook_service import (
 from app.modules.analytics.report_models import AnalysisRun
 from app.modules.knowledge.models import Document
 from app.modules.system.models import User, Workspace
-from tests.test_system_contract import API, MODEL_SETTINGS, OpenClient, assert_status
+from tests.test_04b_qa_security_contract import assert_status
+from tests.test_system_contract import API, MODEL_SETTINGS, OpenClient
 
 
 def test_gateway_holds_the_guard_only_across_the_real_http_body(
@@ -50,16 +53,23 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
     header_released = Event()
     bodies: list[bytes] = []
     received = Event()
-    send_headers = HTTP11Connection._send_request_headers  # pyright: ignore[reportPrivateUsage]
+    handle = httpx.AsyncHTTPTransport.handle_async_request
 
-    def write_headers(connection: HTTP11Connection, request: httpcore.Request) -> None:
-        nonlocal expired
-        send_headers(connection, request)
-        if expire_during_connection:
-            expired = True
-        headers_written.set()
+    async def transport(client: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        check = request.extensions["trace"]
 
-    monkeypatch.setattr(HTTP11Connection, "_send_request_headers", write_headers)
+        async def trace(event, info):
+            nonlocal expired
+            await check(event, info)
+            if event == "http11.send_request_headers.complete":
+                if expire_during_connection:
+                    expired = True
+                headers_written.set()
+
+        request.extensions["trace"] = trace
+        return await handle(client, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
 
     class Receiver(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -118,6 +128,20 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
                     config, "合成问题", "不可发送", authorize=authorize_headers, authorize_body=authorize
                 )
             assert received.wait(5) and bodies[1] == b""
+
+            @contextmanager
+            def unified_authority() -> Iterator[None]:
+                if expired:
+                    raise HTTPException(401, "授权已到期")
+                with authorize_headers():
+                    yield
+
+            expired = False
+            headers_written.clear()
+            received.clear()
+            with pytest.raises(HTTPException, match="授权已到期"):
+                gateway.answer(config, "合成问题", "不可发送", authorize=unified_authority)
+            assert received.wait(5) and bodies[2] == b""
             config_changed = True
             headers_written.clear()
             received.clear()
@@ -128,6 +152,119 @@ def test_gateway_holds_the_guard_only_across_the_real_http_body(
                     )
                 assert not headers_written.is_set() and not received.is_set()
         finally:
+            server.shutdown()
+            thread.join(5)
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_gateway_discards_late_body_authorization_and_releases_its_resources(
+    open_client: OpenClient, isolated_env: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    entered = Event()
+    authorized = Event()
+    guard_exited = Event()
+    socket_finished = Event()
+    observations_committed = Event()
+    bodies: list[bytes] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            bodies.append(body)
+            if not body:
+                socket_finished.set()
+                return
+            data = dumps({"choices": [{"message": {"content": "已核对"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with open_client() as client, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        factory = app.state.session_factory
+        engine = factory.kw["bind"]
+        assert isinstance(engine.pool, QueuePool)
+        commits = 0
+
+        @event.listens_for(factory, "after_commit")
+        def record_observation_commit(_session) -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 3:
+                observations_committed.set()
+
+        @contextmanager
+        def authorize_body() -> Iterator[None]:
+            with factory() as db:
+                db.execute(text("SELECT 1"))
+                entered.set()
+                assert authorized.wait(27)
+                yield
+            guard_exited.set()
+
+        gateway = ModelGateway(Settings(
+            database_url=SecretStr(isolated_env["DATABASE_URL"]),
+            app_secret_encryption_key=SecretStr(isolated_env["APP_SECRET_ENCRYPTION_KEY"]),
+            llm_mock_mode=False,
+        ), factory)
+        config = ModelConfig(
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", model_name="synthetic"
+        )
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                started = perf_counter()
+                answer = callers.submit(
+                    gateway.answer, config, "合成问题", "合成正文", authorize_body=authorize_body
+                )
+                try:
+                    assert entered.wait(5) and engine.pool.checkedout() == 1
+                    with pytest.raises(ModelUnavailable):
+                        answer.result(24)
+                    elapsed = perf_counter() - started
+                    assert 19 <= elapsed < 24
+                    assert socket_finished.wait(3) and bodies == [b""]
+                    assert not guard_exited.is_set()
+                    for _ in range(2):
+                        assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
+                    assert not observations_committed.is_set()
+                    assert "模型调用观测等待超时" in caplog.text
+                finally:
+                    authorized.set()
+            assert guard_exited.wait(4)
+            assert observations_committed.wait(4)
+            with factory() as db:
+                timeout = db.query(ModelInvocation).filter_by(
+                    kind="chat", error_code="MODEL_REQUEST_TIMEOUT"
+                ).one()
+                assert 19_000 <= timeout.latency_ms < 22_000 and timeout.usage is None
+                assert db.query(ModelInvocation).filter_by(kind="chat", error_code=None).count() == 2
+            assert engine.pool.checkedout() == 0
+            assert "模型调用观测等待超时" in caplog.text
+
+            observation_rejected = Event()
+
+            def reject_observation(_connection, _cursor, statement, *_parameters):
+                if statement.startswith(f"INSERT INTO {ModelInvocation.__tablename__}"):
+                    observation_rejected.set()
+                    raise OperationalError("hidden-database-value", None, RuntimeError())
+
+            event.listen(engine, "before_cursor_execute", reject_observation)
+            try:
+                assert gateway.answer(config, "合成问题", "合成正文") == "已核对"
+            finally:
+                event.remove(engine, "before_cursor_execute", reject_observation)
+            assert observation_rejected.is_set() and "模型调用观测写入失败" in caplog.text
+            assert "hidden-database-value" not in caplog.text
+            assert engine.pool.checkedout() == 0
+            assert len(bodies) == 4 and all(bodies[1:])
+        finally:
+            gateway.close_observations()
+            event.remove(factory, "after_commit", record_observation_commit)
             server.shutdown()
             thread.join(5)
 
@@ -149,14 +286,14 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
     failure = ModelUnavailable()
     deny = False
     fail_on_write = False
-    handle = httpx.HTTPTransport.handle_request
+    handle = httpx.AsyncHTTPTransport.handle_async_request
 
-    def transport(transport: httpx.HTTPTransport, outbound: httpx.Request) -> httpx.Response:
+    async def transport(transport: httpx.AsyncHTTPTransport, outbound: httpx.Request) -> httpx.Response:
         events.append("transport")
         assert not used
         chunks: list[bytes] = []
-        assert isinstance(outbound.stream, httpx.SyncByteStream)
-        for block in outbound.stream:
+        assert isinstance(outbound.stream, httpx.AsyncByteStream)
+        async for block in outbound.stream:
             assert events[-1] == "authorized"
             if fail_on_write:
                 raise httpx.WriteError("测试传输未完成", request=outbound)
@@ -168,9 +305,9 @@ def test_controlled_analysis_checks_the_actual_model_body_without_holding_the_re
         assert "document_id" not in data.decode() and "contract_record_id" not in data.decode()
         events.append("response")
         replay = httpx.Request(outbound.method, outbound.url, headers=outbound.headers, content=data)
-        return handle(transport, replay)
+        return await handle(transport, replay)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     with state.session_factory() as db:
         context = get_permission_context(
             request, db, HTTPAuthorizationCredentials(scheme="Bearer", credentials=auth)
@@ -261,7 +398,7 @@ def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks
             ):
                 assert verifier.scalar(select(table.id).where(table.id == row).with_for_update(nowait=True)) == row
 
-    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def transport(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         assert str(request.url) == f"{config.base_url}/chat/completions"
         lock_rows()
         if stage == "headers":
@@ -270,15 +407,15 @@ def test_ac01_web_otc_authorizes_headers_and_body_without_holding_postgres_locks
                 "model_name": config.model_name,
                 "api_key": token_urlsafe(24),
             }), 204)
-        assert isinstance(request.stream, httpx.SyncByteStream)
-        for block in request.stream:
+        assert isinstance(request.stream, httpx.AsyncByteStream)
+        async for block in request.stream:
             lock_rows()
             sent.append(block)
         if stage == "response":
             assert_status(case.client.post(f"{API}/auth/logout", headers=case.chair.auth), 204)
         return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     payload = {"scene": COLLECTION, "business_date": case.today.isoformat()}
     assert_status(case.client.post(RUNS, headers=case.chair.auth, json=payload), 409)
     assert not sent
@@ -299,17 +436,17 @@ def test_web_otc_rejects_a_session_that_expires_during_inference(
     auth, expire = short_upload_session(app, case.chair.auth, monkeypatch)
     sent_body = False
 
-    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def transport(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         nonlocal sent_body
         assert str(request.url) == f"{app.state.model_gateway.default.base_url}/chat/completions"
         if stage == "body":
             expire()
-        sent_body = bool(request.read())
+        sent_body = bool(await request.aread())
         if stage == "response":
             expire()
         return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     response = case.client.post(RUNS, headers=auth, json={
         "scene": COLLECTION, "business_date": case.today.isoformat(),
     })
@@ -346,16 +483,16 @@ def test_ac01_web_model_rejects_relinked_evidence_with_same_public_anchor(
         assert_status(case.client.put(link, headers=case.chair.auth, json={"record_id": other["id"]}), 200)
         moved.set()
 
-    def transport(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def transport(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         assert str(request.url) == f"{state.model_gateway.default.base_url}/chat/completions"
         if stage == "body":
             relink()
-        sent.append(request.read())
+        sent.append(await request.aread())
         if stage == "response":
             relink()
         return httpx.Response(200, json={"choices": [{"message": {"content": "合成归因"}}]})
 
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", transport)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
     assert_status(case.client.post(RUNS, headers=case.chair.auth, json={
         "scene": COLLECTION, "business_date": case.today.isoformat(),
     }), 409)

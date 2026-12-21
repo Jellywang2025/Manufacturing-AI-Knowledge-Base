@@ -7,7 +7,7 @@ from decimal import Decimal
 from threading import Barrier
 
 import pytest
-from httpx import Response
+from httpx2 import Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 

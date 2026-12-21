@@ -37,6 +37,9 @@ logger = logging.getLogger(__name__)
 
 type RawGrid = tuple[list[str], list[tuple[object, ...]]]
 type NormalizedRow = tuple[tuple[str | None, ...], str]
+type BatchWriter = Callable[
+    [RawWorkspace, str, Sequence[str], int, str, datetime, Sequence[NormalizedRow]], int
+]
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,9 @@ def _grid(rows: Iterable[Sequence[object]]) -> RawGrid:
     columns: list[str] = []
     values: list[tuple[object, ...]] = []
     for row in rows:
-        if not any(value is not None and value != "" for value in row):
+        if not row or (
+            row[0] in (None, "") and not any(value is not None and value != "" for value in row[1:])
+        ):
             continue
         if not columns:
             header = list(row)
@@ -99,13 +104,17 @@ def _grid(rows: Iterable[Sequence[object]]) -> RawGrid:
     return columns, values
 
 
-def _xlsx_grids(content: bytes, sheet_name: str | None) -> list[RawGrid]:
+def _open_workbook(content: bytes):
     stream = io.BytesIO(content)
     with ZipFile(stream) as archive:
         if sum(item.file_size for item in archive.infolist()) > 120 * 1024 * 1024:
             raise ValueError("工作簿解压体积过大，请拆分后上传")
     stream.seek(0)
-    book = load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+    return load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+
+
+def _xlsx_grids(content: bytes, sheet_name: str | None) -> list[RawGrid]:
+    book = _open_workbook(content)
     try:
         if sheet_name and sheet_name not in book.sheetnames:
             raise ValueError("找不到指定的工作表")
@@ -145,6 +154,37 @@ def parse_upload(filename: str, content: bytes, sheet_name: str | None = None) -
     if not grids:
         raise ValueError("文件中没有可用的列名")
     return grids
+
+
+def _preview_columns(rows: Iterable[Sequence[object]]) -> list[str]:
+    for row in rows:
+        cells = list(row)
+        while cells and cells[-1] in (None, ""):
+            cells.pop()
+        if cells:
+            return [str(cell).strip() if cell is not None else "" for cell in cells]
+    return []
+
+
+def preview_upload(filename: str, content: bytes) -> list[tuple[str | None, list[str]]]:
+    extension = PurePath(filename).suffix.lower()
+    try:
+        if extension == ".csv":
+            with io.TextIOWrapper(io.BytesIO(content), encoding="utf-8-sig", newline="") as stream:
+                return [(None, _preview_columns(csv.reader(stream, strict=True)))]
+        if extension != ".xlsx":
+            raise ValueError("请选择 CSV 或 XLSX 文件")
+        book = _open_workbook(content)
+        try:
+            sheets = []
+            for sheet in book.worksheets:
+                sheet.reset_dimensions()
+                sheets.append((sheet.title, _preview_columns(sheet.values)))
+            return sheets
+        finally:
+            book.close()
+    except (BadZipFile, InvalidFileException, ParseError, UnicodeError, csv.Error, KeyError):
+        raise ValueError("无法读取文件，请检查 XLSX 是否完整，或将 CSV 保存为 UTF-8") from None
 
 
 def _source_value(value: object) -> str | None:
@@ -352,18 +392,25 @@ def land_scheduled_batch(
     grid: RawGrid,
     doc_no_column: str | None,
     authorize_write: Callable[[], None],
+    *,
+    writer: BatchWriter | None = None,
 ) -> None:
     """周期运行不归档外部库原件，落仓、批次和任务回执可一并提交。"""
     workspace = context.selected_workspace()
     if batch.workspace_id != workspace:
         raise HTTPException(403, "批次不属于当前工作空间")
-    columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    try:
+        columns, rows = normalize_rows([grid], doc_no_column, excel=False)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     db.add(batch)
     db.flush()
-    RawWorkspace(db.connection(), workspace).land(
-        batch.target_table, columns, batch.id, batch.source_system,
-        utc_now().replace(tzinfo=None), rows, archive_attempt=None,
-    )
+    raw = RawWorkspace(db.connection(), workspace)
+    stamp = utc_now().replace(tzinfo=None)
+    if writer is not None:
+        writer(raw, batch.target_table, columns, batch.id, batch.source_system, stamp, rows)
+    else:
+        raw.land(batch.target_table, columns, batch.id, batch.source_system, stamp, rows)
     db.scalar(select(Workspace.id).where(Workspace.id == workspace).with_for_update(read=True))
     authorize_write()
     before = {

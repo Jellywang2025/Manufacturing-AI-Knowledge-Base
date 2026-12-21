@@ -141,9 +141,9 @@ def run(models: Path, work: Path, pages: list[int]) -> int:
             "elapsed_seconds": round(perf_counter() - started, 3),
             "peak_memory_bytes": peak_memory_bytes(),
         }
-        (work / f"{number}.json").write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-        )
+        pending = work / f"{number}.part"
+        pending.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        pending.replace(work / f"{number}.json")
     return 0
 
 

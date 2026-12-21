@@ -6,15 +6,21 @@ from logging import getLogger
 from pathlib import PurePosixPath
 from uuid import uuid4
 
-from fastapi import HTTPException, Request, UploadFile
+from fastapi import HTTPException, Request, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials
 from minio.error import S3Error
-from sqlalchemy import select
+from sqlalchemy import literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
 
-from app.core.policy import PermissionContext, get_permission_context, require_current_web_session
+from app.core.pagination import HistoryFilters, Page
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    get_permission_context,
+    require_current_web_session,
+)
 from app.infra.minio_client import StorageProvider
 from app.modules.analytics.models import SettlementAttachment, SettlementRevision
 from app.modules.analytics.overview_service import (
@@ -108,8 +114,32 @@ def attachment_rows(
     }
 
 
-def history(db: Session, context: PermissionContext, record_key: str) -> list[SupplementView]:
-    rows = revisions_for(db, context, record_key)
+def history(
+    db: Session, context: PermissionContext, record_key: str, filters: HistoryFilters,
+    page: Page, response: Response, *, revision_id: int | None = None,
+) -> list[SupplementView]:
+    query = select(SettlementRevision).where(
+        SettlementRevision.workspace_id == context.selected_workspace(),
+        SettlementRevision.record_key == record_key,
+        current_web_operation_condition(context, READ),
+    )
+    if revision_id is not None:
+        query = query.where(SettlementRevision.id == revision_id)
+    query = filters.apply(
+        query, at=SettlementRevision.created_at, status=literal("recorded"),
+        actor=SettlementRevision.user_id,
+        text=(SettlementRevision.explanation, SettlementRevision.username),
+    )
+    rows = page.scalars(db, query, response, SettlementRevision.version.desc())
+    return history_views(db, context, rows)
+
+
+def history_views(
+    db: Session, context: PermissionContext, rows: Sequence[SettlementRevision],
+) -> list[SupplementView]:
+    if not rows:
+        return []
+    record_key = rows[0].record_key
     attachments = attachment_rows(
         db, context, record_key, {item for row in rows for item in row.attachment_ids}
     )

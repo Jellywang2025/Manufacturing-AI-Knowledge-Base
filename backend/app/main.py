@@ -1,4 +1,4 @@
-from asyncio import Event, Lock, create_task, wait_for
+from asyncio import Event, Lock, create_task, gather, get_running_loop, wait_for
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from logging import getLogger
@@ -26,15 +26,21 @@ from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
+from app.modules.history.router import router as history_router
 from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
 from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
 from app.modules.ingestion.router_quality import router as quality_router
 from app.modules.knowledge.contract_router import router as contract_router
 from app.modules.knowledge.permissions import PERMISSIONS as KNOWLEDGE_PERMISSIONS
+from app.modules.knowledge.qa_index import InlineIndexChanges
 from app.modules.knowledge.qa_router import router as knowledge_qa_router
 from app.modules.knowledge.recognition import OfflineOcr
-from app.modules.knowledge.recognition_queue import execute_index, execute_recognition
+from app.modules.knowledge.recognition_queue import (
+    execute_index,
+    execute_recognition,
+    schedule_recognized_index,
+)
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
 from app.modules.mcp_server.fde_tools import CATALOG as GOVERNANCE_MCP_TOOLS
@@ -48,6 +54,7 @@ from app.modules.ontology.mapping_service import PERMISSIONS as MAPPING_PERMISSI
 from app.modules.ontology.router_mapping import router as mapping_router
 from app.modules.ontology.router_ruling import router as ruling_router
 from app.modules.ontology.ruling_service import PERMISSIONS as RULING_PERMISSIONS
+from app.modules.sandbox.router import router as sandbox_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
 
@@ -61,7 +68,7 @@ class SecureApplication(FastAPI):
             allow_origins=settings.cors_allowed_origins,
             allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "X-Workspace-Id"],
-            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
+            expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition", "X-Total-Count"],
         )
         return SecurityHeaders(cors, settings)
 
@@ -76,10 +83,10 @@ def create_app(
     settings = settings or Settings()  # pyright: ignore[reportCallIssue]
     cipher = CredentialCipher(settings.app_secret_encryption_key.get_secret_value())
     tokens = SessionTokens(settings)
-    gateway = ModelGateway(settings)
     storage = create_storage_provider(settings)
     engine = make_engine(settings)
     factory = make_session_factory(engine)
+    gateway = ModelGateway(settings, factory)
     permission_catalog = (
         dict(module_permissions or {})
         | INGESTION_PERMISSIONS
@@ -100,42 +107,61 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         shutdown = Event()
+        recognition_pending = Event()
+        index_pending = Event()
 
-        def local_recognition() -> bool:
+        def local_job(kind: str) -> bool:
             queue = Queue(factory, lease_seconds=25_000)
-            claim = queue.claim(kinds=("recognize", "index_recognition"))
+            claim = queue.claim(kinds=(kind,))
             if claim is None:
                 return False
             if claim.kind == "recognize":
                 execute_recognition(_application, queue, claim)
+                if schedule_recognized_index(_application, queue, claim):
+                    _application.state.notify_inline_index()
             else:
-                execute_index(_application, queue, claim)
+                try:
+                    execute_index(_application, queue, claim)
+                finally:
+                    _application.state.inline_index_changes.publish()
             return True
 
-        async def process_local_sqlite() -> None:
+        async def process_local_sqlite(kind: str, wake: Event) -> None:
             while not shutdown.is_set():
+                wake.clear()
                 try:
-                    if await run_in_threadpool(local_recognition):
+                    if await run_in_threadpool(local_job, kind):
                         continue
                 except Exception as error:  # noqa: BLE001 - 后台任务失败不应结束资料库服务
                     getLogger(__name__).warning("识别队列暂时不可用 kind=%s", type(error).__name__)
                 try:
-                    await wait_for(shutdown.wait(), timeout=0.4)
+                    await wait_for(wake.wait(), timeout=0.4)
                 except TimeoutError:
                     continue
 
         try:
             await run_in_threadpool(prepare_database)
-            worker = None
+            workers = ()
             if engine.dialect.name == "sqlite" and settings.sqlite_inline_worker:
-                worker = create_task(process_local_sqlite())
+                loop = get_running_loop()
+                _application.state.inline_index_changes = InlineIndexChanges()
+                _application.state.notify_inline_index = lambda: loop.call_soon_threadsafe(
+                    index_pending.set
+                )
+                workers = (
+                    create_task(process_local_sqlite("recognize", recognition_pending)),
+                    create_task(process_local_sqlite("index_recognition", index_pending)),
+                )
             try:
                 yield
             finally:
-                if worker is not None:
+                if workers:
                     shutdown.set()
-                    await worker
+                    recognition_pending.set()
+                    index_pending.set()
+                    await gather(*workers)
         finally:
+            await run_in_threadpool(gateway.close_observations)
             await run_in_threadpool(engine.dispose)
 
     app = SecureApplication(title="制造业 AI 知识中心", lifespan=lifespan, debug=False)
@@ -144,6 +170,8 @@ def create_app(
     app.state.database_engine = engine
     app.state.worker_uses_postgres = engine.dialect.name == "postgresql"
     app.state.sqlite_session_lock = Lock() if engine.dialect.name == "sqlite" else None
+    app.state.notify_inline_index = None
+    app.state.inline_index_changes = None
     app.state.credential_cipher = cipher
     app.state.session_tokens = tokens
     app.state.login_guard = LoginGuard(settings)
@@ -172,6 +200,8 @@ def create_app(
         return {"status": "ok"}
 
     app.include_router(system_router, prefix="/api/v1")
+    app.include_router(history_router, prefix="/api/v1")
+    app.include_router(sandbox_router, prefix="/api/v1")
     app.include_router(checklist_router, prefix="/api/v1")
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")

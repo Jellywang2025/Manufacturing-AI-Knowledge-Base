@@ -63,6 +63,13 @@ class User(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class WebSessionRevocation(Base):
+    __tablename__ = "sys_web_session_revocation"
+
+    identifier: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Role(Base):
     __tablename__ = "sys_role"
     __table_args__ = (UniqueConstraint("workspace_id", "code"),)

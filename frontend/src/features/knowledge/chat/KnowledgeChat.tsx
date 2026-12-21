@@ -87,7 +87,13 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) accessLost(error.message);
-      else setView({ kind: 'error', message: errorMessage(error) });
+      else {
+        const message = errorMessage(error);
+        setView({
+          kind: 'error',
+          message: id === undefined ? `${message} 问题已保留。可稍后再次点击「提问」，也可以先修改问题。` : message,
+        });
+      }
     }
   }, [accessLost]);
 
@@ -164,7 +170,11 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
           </div>
         </form>
       </Panel>
-      {view?.kind === 'loading' && <p role="status" className="muted">{currentId === undefined ? '正在查找依据并回答…' : '正在核验并读取记录…'}</p>}
+      {view?.kind === 'loading' && <p role="status" className="muted">
+        {currentId === undefined
+          ? '正在检索资料并准备回答。如果资料索引尚未就绪，可能需要等待片刻。'
+          : '正在核验并读取记录…'}
+      </p>}
       {view?.kind === 'error' && <Feedback error={view.message} />}
       {answer && (!citation || originalReady) && <Panel title="回答">
         <div className="knowledge-answer" aria-live="polite">

@@ -119,7 +119,7 @@ def test_visual_wait_allows_ruling_and_checks_current_permissions(
             data: bytes,
             media_type: str,
             page_no: int,
-            viewer: tuple[int, str | None] | None,
+            viewer: tuple[int, str, str | None] | None,
             *,
             max_edge: int | None = None,
         ) -> tuple[bytes, int, str]:

@@ -5,12 +5,14 @@ from datetime import date
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
-from pydantic import Field
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import Field, ValidationError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
     get_permission_context,
@@ -18,6 +20,16 @@ from app.core.policy import (
     require_web_permission,
 )
 from app.infra.db import Database, db_session
+from app.infra.document_export import (
+    BODY_BYTES,
+    IMAGE_URL_LENGTH,
+    MEDIA_TYPES,
+    ChartImageError,
+    DocumentFormat,
+    PdfUnavailable,
+    read_chart_image,
+    render,
+)
 from app.modules.analytics import playbook_service, report_service
 from app.modules.analytics.playbook_access import verify_scope
 from app.modules.analytics.playbook_evidence import Scene
@@ -27,6 +39,7 @@ from app.modules.analytics.playbook_service import (
     AnalysisResult,
     GuidanceRequest,
 )
+from app.modules.analytics.report_export import report_document
 from app.modules.analytics.report_service import (
     REPORT_READ,
     ReportDetail,
@@ -46,7 +59,17 @@ PERMISSIONS = {
     REPORT_READ: "查看与管理分析报告",
 }
 require_playbook_read = require_web_permission(PLAYBOOK_READ)
-ReportRead = Annotated[PermissionContext, Depends(require_web_permission(REPORT_READ))]
+require_report_read = require_web_permission(REPORT_READ)
+ReportRead = Annotated[PermissionContext, Depends(require_report_read)]
+
+
+async def report_export_context(request: Request, credentials: Bearer) -> PermissionContext:
+    async with db_session(request) as db:
+        context = await run_in_threadpool(get_permission_context, request, db, credentials)
+        return require_report_read(get_web_context(context))
+
+
+ReportExportRead = Annotated[PermissionContext, Depends(report_export_context)]
 
 
 async def playbook_context(request: Request, credentials: Bearer) -> PermissionContext:
@@ -153,8 +176,10 @@ async def run(
 
 
 @router.get("/reports")
-def reports(db: Database, context: ReportRead) -> list[ReportSummary]:
-    return report_service.list_reports(db, context)
+def reports(
+    db: Database, context: ReportRead, response: Response, filters: Filters, page: ListPage,
+) -> list[ReportSummary]:
+    return report_service.list_reports(db, context, filters, page, response)
 
 
 @router.post("/reports", status_code=201)
@@ -169,19 +194,124 @@ def view(report_id: Id, db: Database, context: ReportRead) -> ReportDetail:
     return report_service.read_report(db, context, report_id)
 
 
-@router.get("/reports/{report_id}/export")
-def export(
-    report_id: Id, db: Database, context: ReportRead, format: Literal["json"] = "json"
-) -> JSONResponse:
-    report = report_service.read_report(db, context, report_id)
-    return JSONResponse(
-        report.model_dump(mode="json"),
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f'attachment; filename="analysis-{report_id}.{format}"',
-        },
-    )
+class ChartInput(Input):
+    chart_data_url: str = Field(max_length=IMAGE_URL_LENGTH)
+
+
+def export_headers(report_id: int, kind: str) -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="analysis-{report_id}.{kind}"',
+    }
+
+
+async def read_export_report(
+    request: Request,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+    report_id: int,
+) -> ReportDetail:
+    def snapshot(db: Session) -> ReportDetail:
+        report = report_service.read_report(db, context, report_id)
+        require_report_read(current_web_authority(request, db, context, credentials))
+        return report
+
+    async with db_session(request) as db:
+        return await run_in_threadpool(snapshot, db)
+
+
+async def document_response(
+    request: Request,
+    context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+    report: ReportDetail,
+    kind: DocumentFormat,
+    image: bytes | None = None,
+) -> Response:
+    try:
+        content = await run_in_threadpool(lambda: render(report_document(report, image), kind))
+    except PdfUnavailable as error:
+        raise HTTPException(503, str(error)) from None
+    latest = await read_export_report(request, context, credentials, report.id)
+    if latest != report:
+        raise HTTPException(409, "报告查阅范围已变化，请重新导出")
+    return Response(content, media_type=MEDIA_TYPES[kind], headers=export_headers(report.id, kind))
+
+
+@router.get("/reports/{report_id}/export", response_class=Response)
+async def export(
+    report_id: Id,
+    request: Request,
+    context: ReportExportRead,
+    credentials: Bearer,
+    format: DocumentFormat | Literal["json"] = "json",
+) -> Response:
+    report = await read_export_report(request, context, credentials, report_id)
+    if format == "json":
+        return JSONResponse(
+            report.model_dump(mode="json"), headers=export_headers(report_id, format)
+        )
+    return await document_response(request, context, credentials, report, format)
+
+
+@router.post(
+    "/reports/{report_id}/export",
+    response_class=Response,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": ChartInput.model_json_schema()}},
+        }
+    },
+)
+async def export_with_chart(
+    report_id: Id,
+    request: Request,
+    context: ReportExportRead,
+    credentials: Bearer,
+    format: Literal["pdf"] = "pdf",
+) -> Response:
+    report = await read_export_report(request, context, credentials, report_id)
+    if report.snapshot is None or report.snapshot.evidence_notice:
+        raise HTTPException(403, "当前报告仅可使用服务端图表导出")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > BODY_BYTES:
+            raise HTTPException(413, "图表请求超出大小限制")
+        body.extend(chunk)
+    try:
+        form = ChartInput.model_validate_json(body)
+        image = await run_in_threadpool(read_chart_image, form.chart_data_url)
+    except ValidationError:
+        raise HTTPException(422, "请提交一张限额内的图表图片") from None
+    except ChartImageError as error:
+        raise HTTPException(422, str(error)) from None
+    return await document_response(request, context, credentials, report, format, image)
+
+
+@router.get("/reports/{report_id}/shares")
+def shared_with(report_id: Id, db: Database, context: ReportRead) -> ShareOptions:
+    return report_service.shared_with(db, context, report_id)
+
+
+def require_confirmation(confirm: bool) -> None:
+    if not confirm:
+        raise HTTPException(422, "请确认后再继续")
+
+
+@router.delete("/reports/{report_id}/shares", status_code=204)
+def revoke_shares(report_id: Id, db: Database, context: ReportRead, confirm: bool = False) -> None:
+    require_confirmation(confirm)
+    report_service.change_report_access(db, context, report_id, delete=False)
+    db.commit()
+
+
+@router.delete("/reports/{report_id}", status_code=204)
+def delete_report(report_id: Id, db: Database, context: ReportRead, confirm: bool = False) -> None:
+    require_confirmation(confirm)
+    report_service.change_report_access(db, context, report_id, delete=True)
+    db.commit()
 
 
 @router.get("/reports/{report_id}/share-options")

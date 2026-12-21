@@ -12,14 +12,17 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging import getLogger
 from pathlib import Path
 from threading import Thread
 from time import monotonic, sleep
 
 import anyio
 import httpx
+import httpx2
 import pytest
 import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from knowledge_qa_support import ask, recognized, upload_original
 from mcp import ClientSession, StdioServerParameters
@@ -27,6 +30,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult
+from sqlalchemy import select
 from test_contract_link_transfer_contract import contract_records, linked_document
 from test_fde_checklist_contract import (
     ARCHIVE,
@@ -40,6 +44,7 @@ from test_fde_checklist_contract import (
 from test_knowledge_library_contract import Member, create_space, document_url
 from test_knowledge_qa_contract import handover_pdf
 
+from app.infra.worker_queue import Task
 from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
@@ -442,7 +447,7 @@ def warning_revision(state: JsonObject) -> str:
     return revision
 
 
-def publish(case: Case, *, confirm: bool = False) -> httpx.Response:
+def publish(case: Case, *, confirm: bool = False) -> httpx2.Response:
     payload: JsonObject = {"published": True}
     if confirm:
         payload.update(confirm_warnings=True, warning_revision=warning_revision(readiness(case)))
@@ -501,25 +506,43 @@ def gap_publisher(case: Case, *, can_read_gap: bool) -> Account:
 
 
 @contextmanager
-def serve_http() -> Iterator[str]:
-    # 先走完上传和识别，再开真实回环 TCP，避免两个识别队列竞争夹具的 SQLite 写入。
+def serve_http(*, sqlite_inline_worker: bool | None = None) -> Iterator[str]:
+    # 用例已经在主测试应用里完成数据准备，可避免在同一 SQLite 上再启动一个消费者。
+    from app.core.config import Settings
     from app.main import create_app
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="warning", access_log=False))
-        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = monotonic() + TRANSPORT_TIMEOUT
-            while not server.started and thread.is_alive() and monotonic() < deadline:
-                sleep(0.02)
-            assert server.started, "正式应用未在回环端口启动"
-            yield f"http://127.0.0.1:{port}"
-        finally:
-            server.should_exit = True
-            thread.join(TRANSPORT_TIMEOUT)
+    settings = Settings()  # pyright: ignore[reportCallIssue]
+    if sqlite_inline_worker is not None:
+        settings = settings.model_copy(update={"sqlite_inline_worker": sqlite_inline_worker})
+
+    # Uvicorn 关闭访问日志时会清除这个进程级 logger 的处理器和传播设置。
+    access_logger = getLogger("uvicorn.access")
+    handlers, propagate = access_logger.handlers, access_logger.propagate
+    try:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            config = uvicorn.Config(
+                create_app(settings),
+                log_config=None,
+                log_level=None,
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+            thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+            thread.start()
+            try:
+                deadline = monotonic() + TRANSPORT_TIMEOUT
+                while not server.started and thread.is_alive() and monotonic() < deadline:
+                    sleep(0.02)
+                assert server.started, "正式应用未在回环端口启动"
+                yield f"http://127.0.0.1:{port}"
+            finally:
+                server.should_exit = True
+                thread.join(TRANSPORT_TIMEOUT)
+    finally:
+        access_logger.handlers = handlers
+        access_logger.propagate = propagate
 
 
 @asynccontextmanager
@@ -550,6 +573,11 @@ async def mcp_session(transport: str, origin: str, token: str) -> AsyncIterator[
                     "DEFAULT_LLM_MODEL",
                     "BOOTSTRAP_FDE_ADMIN_USERNAME",
                     "BOOTSTRAP_FDE_ADMIN_PASSWORD",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "PYTHONPYCACHEPREFIX",
+                    "PYTHONDONTWRITEBYTECODE",
                 }
             }
             environment[STDIO_TOKEN_VARIABLE] = token
@@ -654,6 +682,82 @@ def test_ac05_green_can_be_published_without_yellow_override(case: Case) -> None
     assert readiness(case)["blockers"] == []
     other = read(case.client, case.other_admin, READINESS)
     assert other["status"] == "red" and not other["published"]
+
+
+@pytest.mark.case_account_logins("ALL", "SELF_ONLY")
+@pytest.mark.parametrize("received", [5, None])
+def test_receipt_supplement_rechecks_publication_and_fulfillment(
+    case: Case, received: int | None,
+) -> None:
+    confirm_ruling(case, land_warehouse(case))
+    number = "AC05-SH-RECEIPT"
+    land_sheet(
+        case.client, case.admin, "mcp_shipments",
+        ["shipment_no", "sales_order_no", "shipped_quantity", "shipped_date",
+         "customer_signed_at", "signed_quantity"],
+        [(number, f"{ORD}1", 6, case.day(-7), None, received)],
+    )
+    gap = case.client.post(GAPS, headers=case.admin, json=gap_payload(RECEIPT))
+    assert_status(gap, 201)
+    route = f"{GAPS}/{gap.json()['id']}"
+    before = readiness(case)
+    assert number in serialized(before["warnings"])
+    assert_status(publish(case, confirm=True), 200, 204)
+
+    def supplement(offset: int) -> None:
+        data = (
+            f"shipment_no,signed_date\n{number},{case.day(offset)}\n"
+            f"{GAP_SHIPMENT},{case.day(-2)}\n"
+        )
+        response = case.client.post(
+            f"{route}/supplements", headers=case.admin,
+            files={"file": ("receipt.csv", data.encode(), "text/csv")},
+        )
+        assert_status(response, 201)
+
+    # 签收不得早于出库或晚于业务日。补录日期也不能替代缺失的签收数量。
+    for offset in (-8, 1):
+        supplement(offset)
+        assert number in serialized(readiness(case)["warnings"])
+    for offset in (-6, -5):
+        supplement(offset)
+        state = readiness(case)
+        assert state["status"] == "yellow" and state["gap_basis"]
+        assert (number in serialized(state["warnings"])) == (received is None)
+        visible = orders(read(case.client, case.users["ALL"].auth, OVERVIEW))
+        shipments = {row["shipment_no"]: row for row in visible[f"{ORD}1"]["shipments"]}
+        assert shipments[GAP_SHIPMENT]["signed_date"] == case.day(-6)
+        shipment = shipments[number]
+        assert shipment["signed_date"] == (case.day(offset) if received is not None else None)
+        assert shipment["signed_quantity"] == (str(received) if received is not None else None)
+        limited = read(case.client, case.users["SELF_ONLY"].auth, OVERVIEW)
+        assert number not in serialized(limited)
+        if received is not None:
+            assert "未结案" in serialized(state["warnings"])
+            assert warning_revision(state) != warning_revision(before)
+            assert not state["published"]
+    # 人工台账由经办人结案。真正仍缺数量时，自动门禁必须继续阻止无确认发布。
+    closed = case.client.patch(route, headers=case.admin, json={"status": "RESOLVED"})
+    assert_status(closed, 200, 204)
+    current = readiness(case)
+    assert current["status"] == ("green" if received is not None else "yellow")
+    assert not current["gap_basis"]
+    if received is None:
+        assert number in serialized(current["warnings"])
+        assert_status(publish(case), 409)
+    else:
+        assert current["warnings"] == []
+        run = case.client.post(
+            PLAYBOOK, headers=case.users["ALL"].auth,
+            json={"scene": "fulfillment", "business_date": case.day(0)},
+        )
+        assert_status(run, 201)
+        (record,) = (row for row in run.json()["rows"] if row["number"] == number)
+        assert record["facts"]["签收日期"] == case.day(-5)
+        assert record["facts"]["签收日期来源"] == "人工补录"
+        metrics = run.json()["metrics"]
+        assert Decimal(metrics["awaiting_receipt_quantity"]) == 0
+        assert Decimal(metrics["shipment_difference"]) == 1
 
 
 @pytest.mark.case_account_logins("ALL")
@@ -972,17 +1076,53 @@ def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
         asyncio.run(compare())
 
 
+def numbered_qa_materials(request: JsonObject) -> dict[int, str] | None:
+    messages = request.get("messages", [])
+    if (
+        len(messages) < 2
+        or messages[0]["role"] != "system"
+        or "仅用本轮资料编号标注实际引用" not in messages[0]["content"]
+        or messages[1]["role"] != "user"
+    ):
+        return None
+
+    evidence = json.loads(messages[1]["content"]).get("资料")
+    if not isinstance(evidence, str) or not evidence.strip():
+        return {}
+    materials: dict[int, str] = {}
+    for block in re.split(r"\n\n(?=资料 [1-9][0-9]*，)", evidence):
+        header, _, excerpt = block.partition("\n")
+        marker = re.fullmatch(r"资料 ([1-9][0-9]?)，(.+)", header)
+        if marker is None or not marker[2].strip() or not excerpt.strip():
+            return {}
+        index = int(marker[1])
+        if index != len(materials) + 1:
+            return {}
+        materials[index] = block
+    return materials
+
+
+class LocalModelTraffic(list[str]):
+    cite_qa_materials = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wire_requests: list[tuple[str, bytes]] = []
+
+
 @pytest.fixture
-def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalModelTraffic]:
     """仅替换外部模型 HTTP 响应。识别、索引、排序、权限与引用保留实际应用逻辑。"""
-    submitted: list[str] = []
+    submitted = LocalModelTraffic()
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_POST(self) -> None:
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            submitted.wire_requests.append((self.path, payload))
+            request = json.loads(payload)
             submitted.append(serialized(request))
             if self.path == "/v1/embeddings":
                 texts = request["input"]
@@ -992,7 +1132,14 @@ def local_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
                     ]
                 }
             elif self.path == "/v1/chat/completions":
-                reply = {"choices": [{"message": {"content": "请按本次可查依据核对业务。"}}]}
+                content = "请按本次可查依据核对业务。"
+                materials = numbered_qa_materials(request)
+                if materials is not None:
+                    if submitted.cite_qa_materials:
+                        content += "".join(f"[{index}]" for index in materials)
+                    if request.get("response_format", {}).get("type") in {"json_schema", "json_object"}:
+                        content = serialized({"answer": content})
+                reply = {"choices": [{"message": {"content": content}}]}
             else:
                 self.send_error(404)
                 return
@@ -1191,6 +1338,28 @@ def anchor_locations(data: JsonObject) -> set[Anchor]:
     }
 
 
+def wait_for_knowledge_fixture(case: Case) -> None:
+    # 识别 READY 后索引还在异步提交。先收齐准备任务，再用另一个进程或连接做协议竞态。
+    app = case.client.app
+    assert isinstance(app, FastAPI)
+    factory = app.state.session_factory
+    deadline = monotonic() + 12
+    while monotonic() < deadline:
+        with factory() as db:
+            unfinished = db.scalar(
+                select(Task.id)
+                .where(
+                    Task.kind.in_(("recognize", "index_recognition")),
+                    Task.state.in_(("QUEUED", "RUNNING")),
+                )
+                .limit(1)
+            )
+        if unfinished is None:
+            return
+        sleep(0.04)
+    pytest.fail("协议用例的知识夹具未完成后台准备")
+
+
 def web_document_locations(case: Case, documents: Documents) -> dict[str, set[Anchor]]:
     locations = {}
     for scope, expected in documents.visible.items():
@@ -1219,6 +1388,7 @@ def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
     documents = create_documents(case)
     web = web_document_locations(case, documents)
     assert_status(publish(case), 200, 204)
+    wait_for_knowledge_fixture(case)
 
     async def compare() -> None:
         for scope, anchors in web.items():
@@ -1277,7 +1447,7 @@ def test_ac05_protocol_search_uses_same_current_file_acl_and_formal_anchors(
                     assert anchor_locations(changed) == anchor_locations(web_changed) == remaining
                     assert "公司交接甲.pdf" not in serialized(changed)
 
-    with serve_http() as http_origin:
+    with serve_http(sqlite_inline_worker=False) as http_origin:
         asyncio.run(compare())
 
 

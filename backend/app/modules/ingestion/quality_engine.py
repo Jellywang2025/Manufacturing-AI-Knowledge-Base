@@ -13,6 +13,7 @@ from app.modules.ingestion.quality_values import date_value, decimal_value, text
 type Row = dict[str, object]
 type Tables = dict[str, Iterable[Row]]
 type Failure = tuple[str, str]
+type CustomTargets = dict[tuple[str, str], dict[str, list[int]]]
 
 DIMENSIONS: dict[DimensionCode, str] = {
     "completeness": "完整性",
@@ -46,6 +47,16 @@ RELATIONS = {
     "raw_invoices": {"contract_no": "raw_contracts", "sales_order_no": "raw_sales_orders"},
     "raw_payments": {"contract_no": "raw_contracts", "invoice_no": "raw_invoices"},
 }
+COMPARISONS = {
+    "raw_opportunities": (("contract_no", ("customer_no",)),),
+    "raw_sales_orders": (
+        ("contract_no", ("customer_no",)),
+        ("opportunity_no", ("customer_no", "contract_no")),
+    ),
+    "raw_work_orders": (("sales_order_no", ("product_code",)),),
+    "raw_invoices": (("sales_order_no", ("contract_no",)),),
+    "raw_payments": (("invoice_no", ("contract_no",)),),
+}
 
 
 @dataclass
@@ -62,7 +73,7 @@ class Findings:
             return
         issue_type, summary = failure
         self.failures[dimension] += 1
-        doc_no = text_value(row.get("raw_doc_no")) or text_value(row.get(PRIMARY_KEYS[table]))
+        doc_no = text_value(row.get("raw_doc_no")) or text_value(row.get(PRIMARY_KEYS.get(table, "")))
         # 原始文件保持原样，单据定位文本兼容 PostgreSQL。
         doc_no = doc_no.replace("\x00", "�")
         self.issues.append(
@@ -106,6 +117,7 @@ def read_evidence(
     raw: RawWorkspace,
     raw_batches: dict[str, list[int]],
     supplements: dict[int, tuple[str, str]],
+    custom: CustomTargets | None = None,
 ) -> tuple[Tables, Tables]:
     grouped: dict[tuple[str, str], list[int]] = defaultdict(list)
     for batch_id, target in supplements.items():
@@ -113,10 +125,14 @@ def read_evidence(
     tables: Tables = {}
     for name, ids in raw_batches.items():
         raw.require_batches(name, ids)
-        fields = tuple(field.field_code for field in TABLES[name].required_fields)
+        fields = quality_fields(name, custom or {})
         columns = ("ingest_batch_id", "raw_doc_no", *fields)
         # 只读取白话体检所需字段；审计原始表可以含其他大型业务列。
         tables[name] = EvidenceRows(raw, name, ids, columns)
+    for (name, field_name), batches in (custom or {}).items():
+        if name not in tables or not batches:
+            continue
+        tables[name] = _CustomRows(tables[name], name, field_name, custom_values(raw, batches))
     supplied: dict[str, list[EvidenceRows]] = defaultdict(list)
     for (gap_type, name), ids in grouped.items():
         raw.require_batches(name, ids)
@@ -125,6 +141,45 @@ def read_evidence(
         )
         supplied[gap_type].append(EvidenceRows(raw, name, ids, ("ingest_batch_id", *fields)))
     return tables, {gap_type: chain.from_iterable(rows) for gap_type, rows in supplied.items()}
+
+
+def quality_fields(table: str, custom: CustomTargets) -> tuple[str, ...]:
+    base = [field.field_code for field in TABLES[table].required_fields] if table in TABLES else []
+    return tuple(dict.fromkeys([*base, *(field for name, field in custom if name == table)]))
+
+
+def custom_values(
+    raw: RawWorkspace, batches: dict[str, list[int]],
+) -> dict[str, tuple[object, str, int]]:
+    values: dict[str, tuple[object, str, int]] = {}
+    for table, ids in batches.items():
+        raw.require_batches(table, ids)
+        for batch, key, value in raw.rows(
+            table, ("ingest_batch_id", "document_no", "supplement_value"), ids,
+        ):
+            name = text_value(key)
+            prior = values.get(name)
+            if name and isinstance(batch, int) and (prior is None or batch >= prior[2]):
+                values[name] = (value, table, batch)
+    return values
+
+
+@dataclass(frozen=True)
+class _CustomRows:
+    rows: Iterable[Row]
+    table: str
+    field: str
+    values: dict[str, tuple[object, str, int]]
+
+    def __iter__(self) -> Iterator[Row]:
+        key = PRIMARY_KEYS.get(self.table, "raw_doc_no")
+        for row in self.rows:
+            number = text_value(row.get("raw_doc_no")) or text_value(row.get(key))
+            supplied = self.values.get(number)
+            if supplied is not None and not text_value(row.get(self.field)):
+                yield {**row, self.field: supplied[0]}
+            else:
+                yield row
 
 
 def _latest(rows: Iterable[Row], *keys: str) -> dict[tuple[str, ...], Row]:
@@ -152,6 +207,18 @@ def _key_pair(row: Row) -> tuple[str, str]:
     return text_value(row.get("work_order_no")), text_value(row.get("sales_order_no"))
 
 
+def valid_allocation(
+    work: Row | None, sales: Row | None, value: object,
+) -> Decimal | None:
+    quantity = decimal_value(value)
+    if (
+        work is None or sales is None or quantity is None or quantity <= 0
+        or text_value(work.get("product_code")) != text_value(sales.get("product_code"))
+    ):
+        return None
+    return quantity
+
+
 def _allocation_totals(
     tables: Tables, supplements: Tables, index: dict[str, dict[str, Row]]
 ) -> dict[str, Decimal]:
@@ -160,18 +227,10 @@ def _allocation_totals(
 
     def valid_quantity(row: Row, quantity_field: str) -> Decimal | None:
         work_no, sales_no = _key_pair(row)
-        work = index["raw_work_orders"].get(work_no)
-        sales = index["raw_sales_orders"].get(sales_no)
-        qty = decimal_value(row.get(quantity_field))
-        if (
-            work is None
-            or sales is None
-            or qty is None
-            or qty <= 0
-            or text_value(work.get("product_code")) != text_value(sales.get("product_code"))
-        ):
-            return None
-        return qty
+        return valid_allocation(
+            index["raw_work_orders"].get(work_no), index["raw_sales_orders"].get(sales_no),
+            row.get(quantity_field),
+        )
 
     source = {
         text_value(row.get("allocation_no")): row
@@ -230,7 +289,9 @@ def _sequence(row: Row, field: str, other: Row | None, prior: str) -> Failure | 
     return None
 
 
-def assess(tables: Tables, supplements: Tables) -> Findings:
+def assess(
+    tables: Tables, supplements: Tables, custom: CustomTargets | None = None,
+) -> Findings:
     findings = Findings()
     index: dict[str, dict[str, Row]] = {}
     for table, key in PRIMARY_KEYS.items():
@@ -277,6 +338,15 @@ def assess(tables: Tables, supplements: Tables) -> Findings:
                     )
                     findings.verify("alignment", table, row, column, None if other else mismatch)
             _check_relationships(findings, table, row, linked, index, allocations)
+    for table, field_name in custom or {}:
+        if field_name in quality_fields(table, {}):
+            continue
+        for row in tables.get(table, []):
+            findings.verify(
+                "completeness", table, row, field_name, None if text_value(row.get(field_name)) else (
+                    "missing_value", f"这张单据缺少{field_name}，请核对源单。",
+                ),
+            )
     return findings
 
 
@@ -313,17 +383,7 @@ def _check_relationships(
     index: dict[str, dict[str, Row]],
     allocations: dict[str, Decimal],
 ) -> None:
-    comparisons = {
-        "raw_opportunities": (("contract_no", ("customer_no",)),),
-        "raw_sales_orders": (
-            ("contract_no", ("customer_no",)),
-            ("opportunity_no", ("customer_no", "contract_no")),
-        ),
-        "raw_work_orders": (("sales_order_no", ("product_code",)),),
-        "raw_invoices": (("sales_order_no", ("contract_no",)),),
-        "raw_payments": (("invoice_no", ("contract_no",)),),
-    }
-    for ref, fields in comparisons.get(table, ()):
+    for ref, fields in COMPARISONS.get(table, ()):
         for key, issue in _compare_fields(row, linked.get(ref), fields):
             findings.verify("consistency", table, row, key, issue)
 

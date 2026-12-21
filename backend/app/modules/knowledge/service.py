@@ -37,6 +37,8 @@ from app.modules.knowledge.permissions import (
     MANAGE,
     READ,
     UPLOAD,
+    _space_lookup,
+    current_department,
     current_operation_condition,
     document_access,
     readable_document_ids,
@@ -87,15 +89,9 @@ def space_for(
     lock: bool = False,
     operation: str | None = None,
 ) -> Space:
-    query = (
-        select(Space)
-        .where(space_condition(context), Space.id == space_id)
-        .execution_options(populate_existing=True)
-    )
-    if operation is not None:
-        query = query.where(current_operation_condition(context, operation))
-    space = db.scalar(query.with_for_update() if lock else query)
-    if space is None or (lock and db.scalar(query) is None):
+    (query, locked_query), params = _space_lookup(context, space_id, operation)
+    space = db.scalar(locked_query if lock else query, params)
+    if space is None or (lock and db.scalar(query, params) is None):
         raise HTTPException(404, "资料空间不存在或无权访问", headers=NO_STORE)
     return space
 
@@ -104,6 +100,14 @@ def actor_id(context: PermissionContext) -> int:
     if context.user_id is None:
         raise HTTPException(403, "此操作需要使用工作台账号登录", headers=NO_STORE)
     return context.user_id
+
+
+def preview_identity(db: Session, context: PermissionContext) -> tuple[int, str, str | None]:
+    viewer = actor_id(context)
+    row = db.execute(select(User.username, User.display_name).where(User.id == viewer)).one_or_none()
+    if row is None:
+        raise unavailable()
+    return viewer, row.username, row.display_name
 
 
 def space_membership(db: Session, space: Space) -> MembershipView:
@@ -183,13 +187,14 @@ def save_space(
 
 def document_query(context: PermissionContext) -> Select[tuple[Document, str]]:
     access = document_access(
-        context.user_id, context.dept_id, company_member=not context.is_fde_admin
+        context.user_id, current_department(context), company_member=not context.is_fde_admin
     )
     query = (
         select(Document, access.label("access"))
         .join(Space, Space.id == Document.space_id)
         .where(
             space_condition(context),
+            Document.deleted_at.is_(None),
             current_operation_condition(context, MANAGE if context.is_fde_admin else READ),
         )
         .execution_options(populate_existing=True)
@@ -241,11 +246,77 @@ def document_view(document: Document, access: str, context: PermissionContext) -
         view.can_manage = can_manage
         view.space_id = document.space_id
     if can_read:
+        view.media_type = document.media_type
         view.status = Status(document.status)
         view.version = document.version
         view.allow_download = document.allow_download
-        view.excluded_from_formal_qa = not document.version or document.status != Status.ACTIVE
+        view.excluded_from_formal_qa = (
+            not document.version or document.status != Status.ACTIVE
+            or document.superseded_by_id is not None
+        )
     return view
+
+
+def lifecycle_document(
+    db: Session, context: PermissionContext, document_id: int,
+    authorize: Callable[[], PermissionContext],
+) -> Document:
+    current = authorize()
+    document = editable_document(db, current, document_id)
+    space_for(db, current, document.space_id, lock=True, operation=MANAGE)
+    require_fresh_web_authority(db, context, MANAGE)
+    current = authorize()
+    return editable_document(db, current, document_id, lock=True)
+
+
+def require_latest(document: Document) -> None:
+    if document.superseded_by_id is not None:
+        raise HTTPException(409, "资料已有新版本，请打开新版本后重试", headers=NO_STORE)
+
+
+def change_lifecycle(
+    db: Session, context: PermissionContext, document_id: int, *,
+    status: Status | None, authorize: Callable[[], PermissionContext],
+) -> None:
+    document = lifecycle_document(db, context, document_id, authorize)
+    before = {"status": document.status, "deleted_at": None}
+    if status is None:
+        document.deleted_at = utc_now()
+        action = "knowledge.document.delete"
+        enqueue_document_index(db, document, context.selected_workspace(), invalidate=True)
+    else:
+        require_latest(document)
+        if document.status == status:
+            return
+        document.status = status
+        action = "knowledge.document.status"
+        enqueue_document_index(
+            db, document, context.selected_workspace(), invalidate=status != Status.ACTIVE,
+        )
+    audit(
+        db, context.user_id, context.workspace_id, action, document_id, before=before,
+        after={
+            "status": document.status,
+            "deleted_at": document.deleted_at.isoformat() if document.deleted_at else None,
+        },
+    )
+    db.commit()
+
+
+def enqueue_document_index(
+    db: Session, document: Document, workspace_id: int, *, invalidate: bool = False,
+) -> None:
+    if not invalidate and (
+        document.status != Status.ACTIVE or not document.version
+        or document.deleted_at is not None or document.superseded_by_id is not None
+    ):
+        return
+    job = db.get(RecognitionJob, document.id)
+    # 旧 READY 记录可能没有识别任务 ID，仍按文档通知消费者刷新对应证据。
+    if job and (invalidate or job.status == "READY"):
+        enqueue(db, workspace_id, "index_recognition", {
+            "document_id": document.id, "recognition_id": job.worker_task_id,
+        })
 
 
 def verify_targets(db: Session, context: PermissionContext, form: AccessInput) -> None:
@@ -451,7 +522,19 @@ def upload_document(
     data: bytes,
     *,
     authorize: Callable[[], PermissionContext],
+    replace_id: int | None = None,
 ) -> int:
+    if replace_id is not None:
+        source = editable_document(db, authorize(), replace_id)
+        require_latest(source)
+        if not form.version or form.version == source.version:
+            raise HTTPException(422, "换版必须填写不同的新版本号", headers=NO_STORE)
+        if form.model_fields_set - {"status", "version"}:
+            raise HTTPException(422, "换版沿用原授权，授权变更请单独办理", headers=NO_STORE)
+        acl = read_acl(db, source)
+        form = UploadInput.model_validate(
+            acl.model_dump() | {"version": form.version, "status": form.status}
+        )
     space = upload_target(db, context, space_id, form, authorize=authorize)
     workspace_id = space.workspace_id
     object_key = reserve_upload(db, storage, space)
@@ -465,10 +548,28 @@ def upload_document(
         storage.put(NAMESPACE, workspace_id, object_key, data, content_type=media_type)
         writer_settled = True
         space = upload_target(db, context, space_id, form, authorize=authorize)
+        source = None
+        if replace_id is not None:
+            source = editable_document(db, authorize(), replace_id, lock=True)
+            require_latest(source)
+            if source.space_id != space.id or read_acl(db, source).revision != form.revision:
+                raise HTTPException(409, "资料授权已变更，请重新发起换版", headers=NO_STORE)
         document_id = stage_upload(db, context, space, form, object_key, filename, media_type)
+        if source is not None:
+            previous_status = source.status
+            source.superseded_from_status = previous_status
+            source.status, source.superseded_by_id = Status.DEPRECATED, document_id
+            enqueue_document_index(db, source, workspace_id, invalidate=True)
+            audit(
+                db, context.user_id, workspace_id, "knowledge.document.replace", source.id,
+                before={"status": previous_status},
+                after={"status": source.status, "superseded_by_id": document_id},
+            )
         current = authorize()
         space_for(db, current, space_id, operation=UPLOAD)
         verify_targets(db, current, form)
+        if source is not None:
+            editable_document(db, current, source.id)
         authorize()
         db.commit()
     except Exception:
@@ -715,6 +816,8 @@ def update_acl(
         before=old.model_dump(mode="json"),
         after=read_acl(db, document).model_dump(mode="json"),
     )
+    if any(level == Access.READ and before.get(key) != Access.READ for key, level in after.items()):
+        enqueue_document_index(db, document, context.selected_workspace())
 
 
 def permission_logs(

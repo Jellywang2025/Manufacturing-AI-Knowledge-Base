@@ -15,7 +15,7 @@ from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import (
     data_gap_service,
-    quality_engine,
+    quality_pg,
     reconciliation_service,
     router_load,
 )
@@ -113,12 +113,21 @@ def test_manual_quality_rechecks_current_session_before_publishing(
     assert_status(response, 200)
     actor_id = response.json()["user_id"]
     factory = client.app.state.session_factory  # type: ignore[union-attr]
+    auth_version = select(User.auth_version).where(User.id == actor_id)
+    with factory() as db:
+        initial_version = db.scalar(auth_version)
+    assert initial_version is not None
+    committed_version: int | None = None
 
     def revoke() -> None:
+        nonlocal committed_version
         with factory.begin() as db:
             actor = db.get(User, actor_id, with_for_update=True)
             assert actor is not None
             actor.auth_version += 1
+        # 让原请求继续前，用另一个会话确认撤权事务已经提交。
+        with factory() as observer:
+            committed_version = observer.scalar(auth_version)
 
     if stage == "waiting":
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -129,16 +138,20 @@ def test_manual_quality_rechecks_current_session_before_publishing(
                 revoke()
             result = running.result(timeout=15)
     else:
-        assess = quality_engine.assess
+        assess = quality_pg.assess
+        completed_checks: list[int] = []
 
         def assess_then_revoke(*args, **kwargs):
-            result = assess(*args, **kwargs)
+            findings = assess(*args, **kwargs)
+            completed_checks.append(findings.totals["completeness"])
             revoke()
-            return result
+            return findings
 
-        monkeypatch.setattr(quality_engine, "assess", assess_then_revoke)
+        monkeypatch.setattr(quality_pg, "assess", assess_then_revoke)
         result = client.post(CHECKS, headers=auth)
+        assert len(completed_checks) == 1 and completed_checks[0] > 0, "必须完成真实的 PostgreSQL 下推体检"
 
+    assert committed_version == initial_version + 1, "撤权必须在原请求继续前提交"
     assert_status(result, 401)
     with factory() as db:
         for model in (QualityRun, QualityIssue, ReconciliationItem):

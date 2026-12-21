@@ -11,7 +11,6 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from app.infra.raw_warehouse import RawFilter
 from tests.raw_warehouse_support import raw_at, rows_at
@@ -27,6 +26,7 @@ from tests.test_system_contract import (
     JsonObject,
     ObjectId,
     OpenClient,
+    PublicResponse,
     admin_token,
     assert_status,
     create_department,
@@ -89,7 +89,7 @@ def read_list(client: TestClient, auth: Auth, url: str) -> list[JsonObject]:
     return value
 
 
-def checked(response: Response, *expected: int) -> None:
+def checked(response: PublicResponse, *expected: int) -> None:
     assert response.status_code in expected, (
         f"{response.request.method} {response.request.url.path} HTTP {response.status_code}，"
         f"预期 {expected}；{response.text[:200]}"
@@ -867,3 +867,23 @@ def test_ac01_ac02_overview_respects_union_scope_and_workspace(case: Case) -> No
     assert "0007" not in orders(other) and "HT-77" not in receivables(other)
     wrong_space = {**case.outsider.auth, "X-Workspace-Id": str(case.reader.workspace)}
     checked(client.get(OVERVIEW, headers=wrong_space), 403)
+
+
+@pytest.mark.case_account_logins("scoped", "outsider")
+def test_risk_kpis_follow_authorized_overview_rows(case: Case) -> None:
+    data = read(case.client, case.admin, OVERVIEW)
+    kpis = data["kpis"]
+    assert kpis["confirmed_delayed_order_count"] == 1
+    assert Decimal(kpis["confirmed_overdue_amount"]) == Decimal(450)
+    assert Decimal(kpis["unallocated_production_quantity"]) == 10
+    known_missing = [
+        Decimal(row["outstanding_amount"])
+        for row in data["receivables"]
+        if row["status"] == INSUFFICIENT and row["outstanding_amount"] is not None
+    ]
+    assert Decimal(kpis["insufficient_evidence_amount"]) == sum(known_missing)
+    scoped = read(case.client, case.scoped.auth, OVERVIEW)
+    assert Decimal(scoped["kpis"]["unallocated_production_quantity"]) == 0
+    other = read(case.client, case.outsider.auth, OVERVIEW)
+    assert other["kpis"]["confirmed_delayed_order_count"] == 0
+    assert Decimal(other["kpis"]["confirmed_overdue_amount"]) == 0

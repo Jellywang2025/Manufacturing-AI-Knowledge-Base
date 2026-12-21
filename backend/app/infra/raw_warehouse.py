@@ -18,6 +18,7 @@ from psycopg import sql
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import CTE
 
 TRACE = ("source_system", "raw_doc_no", "ingest_batch_id", "ingested_at")
 
@@ -34,6 +35,23 @@ _RESERVED = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
 _SQLITE_COMPOUND_TERMS = 256
 # 沿用 V1 DuckDB 默认 SQL TRIM 的字符集。业务字段与行指纹保留原值。
 _SPACE = "".join(chr(value) for value in (32, 160, 5760, *range(8192, 8203), 8239, 8287, 12288))
+# 体检与其取证沿用 Python str.strip()，原始表值和普通查询规则保持各自口径。
+QUALITY_SPACE = "".join(
+    chr(value)
+    for value in (
+        *range(9, 14),
+        *range(28, 33),
+        133,
+        160,
+        5760,
+        *range(8192, 8203),
+        8232,
+        8233,
+        8239,
+        8287,
+        12288,
+    )
+)
 _ESCAPE = "\ue000"
 _JSON_ESCAPE = {
     **{value: f"\\u{value:04X}" for value in range(32)},
@@ -59,9 +77,16 @@ def fingerprint_fields(columns: Sequence[str]) -> tuple[tuple[int, str], ...]:
     return tuple((position, f'["{name.translate(_JSON_ESCAPE)}","') for position, name in ordered)
 
 
+def _fingerprint_text(value: object) -> str:
+    text = str(value)
+    if text.isprintable() and '"' not in text and "\\" not in text:
+        return text
+    return text.translate(_JSON_ESCAPE)
+
+
 def fingerprint(values: Sequence[object], fields: Sequence[tuple[int, str]]) -> str:
     payload = ",".join(
-        prefix + str(value).translate(_JSON_ESCAPE) + '"]'
+        prefix + _fingerprint_text(value) + '"]'
         for position, prefix in fields
         if (value := values[position]) is not None
     )
@@ -453,23 +478,27 @@ class RawWorkspace:
         values: Sequence[str | int],
         *,
         text: bool,
+        unique: bool = False,
     ) -> ColumnElement[bool]:
         if not values:
             return sa.false()
         if self.postgres:
             array = ARRAY(sa.Text()) if text else ARRAY(sa.BigInteger())
-            parameter_value = sa.bindparam(parameter, list(values))
+            parameter_value = sa.bindparam(parameter, list(values), unique=unique)
             return column == sa.any_(
                 sa.cast(parameter_value, cast(sa.types.TypeEngine[Any], array))
             )
-        elements = sa.func.json_each(sa.bindparam(parameter, dumps(values))).table_valued("value")
+        elements = sa.func.json_each(
+            sa.bindparam(parameter, dumps(values), unique=unique),
+        ).table_valued("value")
         return column.in_(sa.select(elements.c.value))
 
     def _batch_layouts(self, table: str, batch_ids: Sequence[int]) -> list[RawLayout]:
         key = table.casefold()
         available = self.layouts.get(key, [])
         if not available and not sa.inspect(self.connection).has_table(
-            self.receipts.name, schema=self.schema,
+            self.receipts.name,
+            schema=self.schema,
         ):
             return []
         cols = self.receipts.c
@@ -496,7 +525,10 @@ class RawWorkspace:
         return available if legacy else selected
 
     def batch_has_values_outside(
-        self, table: str, batch_id: int, columns: Collection[str],
+        self,
+        table: str,
+        batch_id: int,
+        columns: Collection[str],
     ) -> bool:
         expected = {name.casefold() for name in columns}
         for layout in self._batch_layouts(table, (batch_id,)):
@@ -516,6 +548,61 @@ class RawWorkspace:
                     return True
         return False
 
+    def quality_projection(
+        self,
+        table: str,
+        columns: Sequence[str],
+        batch_ids: Sequence[int],
+        *,
+        include_fingerprint: bool = False,
+    ) -> CTE:
+        """建只读 SQL 投影，逻辑列在旧物理布局不存在时以 NULL 补齐。"""
+        fields = ("ingest_batch_id", "raw_doc_no", *columns)
+        branches = []
+        witness = (FINGERPRINT.value,) if include_fingerprint else ()
+        for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
+            relation = self._relation(layout)
+            actual = {
+                name.casefold(): relation.c[_physical_column(name)] for name in layout.columns
+            }
+            branches.append(
+                sa.select(
+                    *(
+                        self._field(relation, actual, field).label(self.quality_field(field))
+                        for field in fields
+                    ),
+                    relation.c[ROW_NUMBER.value],
+                    *(relation.c[name] for name in witness),
+                ).where(
+                    self._members(
+                        relation.c.ingest_batch_id,
+                        "quality_batches",
+                        batch_ids,
+                        text=False,
+                        unique=True,
+                    )
+                ),
+            )
+        if branches:
+            return (branches[0] if len(branches) == 1 else sa.union_all(*branches)).cte()
+        return (
+            sa.select(
+                sa.cast(sa.null(), sa.BigInteger).label("ingest_batch_id"),
+                *(
+                    sa.cast(sa.null(), sa.Text).label(self.quality_field(field))
+                    for field in fields[1:]
+                ),
+                sa.cast(sa.null(), sa.BigInteger).label(ROW_NUMBER.value),
+                *(sa.cast(sa.null(), sa.Text).label(name) for name in witness),
+            )
+            .where(sa.false())
+            .cte()
+        )
+
+    @staticmethod
+    def quality_field(name: str) -> str:
+        return _physical_column(name)
+
     def rows(
         self,
         table: str,
@@ -524,6 +611,7 @@ class RawWorkspace:
         *,
         relation: RawFilter | None = None,
         organization: Sequence[RawFilter] | None = None,
+        quality_text: bool = False,
     ) -> Iterator[tuple[object, ...]]:
         if not batch_ids or organization == ():
             return
@@ -547,7 +635,10 @@ class RawWorkspace:
             ) -> ColumnElement[bool]:
                 trim = sa.func.btrim if self.postgres else sa.func.trim
                 return self._members(
-                    trim(self._field(relation_table, available, item.field), _SPACE),
+                    trim(
+                        self._field(relation_table, available, item.field),
+                        QUALITY_SPACE if quality_text else _SPACE,
+                    ),
                     parameter,
                     sorted(_encode(value) for value in item.values),
                     text=True,
@@ -582,7 +673,9 @@ class RawWorkspace:
             for group in groups:
                 query = group[0] if len(group) == 1 else sa.union_all(*group)
                 results.append(
-                    stack.enter_context(self.connection.execute(query.order_by("batch", "position")))
+                    stack.enter_context(
+                        self.connection.execute(query.order_by("batch", "position"))
+                    )
                 )
             if len(results) == 1:
                 while page := results[0].fetchmany(2048):

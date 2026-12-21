@@ -17,7 +17,12 @@ from knowledge_qa_support import ModelTraffic, recognized, upload_original
 from test_contract_link_transfer_contract import contract_records, linked_document
 from test_knowledge_library_contract import Member, create_space, document_url, user_access
 
-from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
+from tests.sqlite_case_template import (
+    SqliteCaseRestore,
+    SqliteCaseTemplates,
+    prepared_sqlite_case,
+    wait_for_template_indexes,
+)
 from tests.test_analytics_overview_contract import (
     BUSINESS_TZ,
     INSUFFICIENT,
@@ -424,6 +429,10 @@ def playbook_case(
             422,
         )
 
+        if request.node.get_closest_marker("slow") is None:
+            wait_for_template_indexes(
+                client, {int(unknown)} | {int(doc.id) for doc in documents.values()}
+            )
         return PlaybookCase(
             client,
             admin,

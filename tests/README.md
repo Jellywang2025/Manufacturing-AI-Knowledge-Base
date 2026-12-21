@@ -11,7 +11,7 @@ Spec 写定验收条件和关键用例。Antigravity 父会话通过 [Orca 编�
 ## 后端 CI 分层与零妥协提速规则
 
 - **安全与质量零妥协**：测试严禁弱化生产级 Argon2 密码参数或跳过安全断言；新增重型 Golden Eval、10 万行压测、WeasyPrint PDF、四容器联调与端到端沙箱旅程统一标注 `@pytest.mark.slow`，保持快检纯粹。
-- **180 秒快检红线锚定线上分片 CI**：每次代码 push 和 PR 运行快检。CI 按 `not slow` 收集完整节点并分片并行执行（当前 3 分片，可随测试增长平滑扩至 4 分片）；每片从启动 `uv run pytest -m "not slow" -n auto` 起执行 180 秒硬停，`backend` 汇总检查核对节点齐备且整体跨度不超过 180 秒。
+- **180 秒快检红线锚定线上分片 CI**：每次代码 push 和 PR 运行快检。CI 按 `not slow` 收集完整节点。片 0–2 按原权重均衡分配其余模块，片 3 独立运行 `test_qa_offline_evidence.py` 的完整快检节点。各片沿用 `uv run pytest -m "not slow" -n auto` 与 `worksteal`，仅片 3 加 `--maxprocesses=2` 限制同时运行的进程数。各片仍执行 180 秒硬停，`backend` 核对全片节点并要求最早启动至最晚退出不超过 180 秒。
 - **纯文档/治理 PR 快过**：仅修改 `docs/**`、`spec/**`、`**/*.md` 等文档与编排说明的提交/PR 跳过重型 `CI` 流水线，仅运行必需的 `governance` 门禁检查。
 - **本机开发与慢检分工**：本机开发期从 `backend` 优先跑受影响模块切片（10–30 秒级快反馈），不强求 Windows 单进程把全量快检硬压 180 秒；提交就绪的非草稿 PR 与版本级唯一 `ultra` 终审跑通完整慢检（真实 PostgreSQL、隔离 SQLite 的 PDF/OCR 与协议旅程、系统并发、四容器热备与 Golden Eval）。Spec-04a 归档时快检为 726 项，三组慢检分别为 272、47、16 项，冻结的授权契约另在 PostgreSQL 上复验。
 

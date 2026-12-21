@@ -1,16 +1,21 @@
 from collections import defaultdict
+from datetime import date
 from functools import partial
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import StringConstraints
 from sqlalchemy import select
 
-from app.core.policy import require_current_web_session
+from app.core.pagination import counted_page
+from app.core.policy import current_web_operation_condition, require_current_web_session
 from app.infra.db import Database
 from app.modules.knowledge import service
+from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
 from app.modules.knowledge.contract_projection_service import (
     automatic,
+    contract_page_candidates,
+    contract_projections,
     contract_records,
     link_number,
     link_view,
@@ -31,6 +36,8 @@ from app.modules.knowledge.permissions import (
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.router import no_store
+from app.modules.ontology.mapping_schemas import Draft
+from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.router_mapping import Read as MappingRead
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import User
@@ -144,23 +151,91 @@ def set_link(
 @router.get("/contracts")
 def list_contracts(
     request: Request,
+    response: Response,
     context: MappingRead,
     db: Database,
-    contract_no: Annotated[str, Query(min_length=1, max_length=120)],
+    contract_no: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+    customer_name: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
+    source_batch_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+    signed_from: date | None = None,
+    signed_to: date | None = None,
+    q: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
+    record_id: Annotated[str | None, Query(min_length=1, max_length=705)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 20,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
 ) -> list[dict[str, object]]:
     require_contract_access(db, context)
+    if signed_from is not None and signed_to is not None and signed_from > signed_to:
+        raise HTTPException(422, "签约开始日期不能晚于结束日期", headers=service.NO_STORE)
+    response.headers["X-Total-Count"] = "0"
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
     version = active_mapping(db, workspace)
-    if version is None or not (number := contract_no.strip()):
+    number = contract_no.strip() if contract_no is not None else None
+    detail_number = link_number(record_id) if record_id is not None else None
+    if version is None or number == "" or (
+        record_id is not None and (detail_number is None or number not in (None, detail_number))
+    ):
         return []
-    with ruling_warehouse(request, db, workspace) as warehouse:
-        records = contract_records(db, warehouse, version, number)
+    draft = Draft.model_validate(version.public_draft)
+    with contract_warehouse(request, db, workspace, draft) as warehouse:
+        projected = contract_rows(
+            warehouse, draft,
+            exact=detail_number or number, number_search=q, batch_id=source_batch_id,
+            customer_name=(customer_name or "").strip().casefold() or None,
+            signed_from=signed_from, signed_to=signed_to,
+        )
+        if projected is None:
+            return []
+        visible = select(projected).where(
+            current_web_operation_condition(context, MAPPING_READ, all_company=True),
+        )
+        projections = contract_projections(draft)
+        candidates = None
+        if detail_number is not None:
+            # 复用合同号内原有的版本消歧，精确到原始行后才做 SQL 计数与分页。
+            candidates = contract_page_candidates(db, warehouse, version, draft, {detail_number})
+            target = next((raw for raw, entry in candidates[detail_number] if entry.id == record_id), None)
+            if target is None:
+                return []
+            bindings = [
+                index for index, (binding, fields) in enumerate(projections)
+                if (binding.source.table_name, fields) == (target.table, target.columns)
+            ]
+            visible = visible.where(
+                projected.c.batch == target.batch, projected.c.position == target.row_witness,
+                projected.c.binding.in_(bindings),
+            )
+        page, total = counted_page(
+            db, visible.subquery(), (("number", False), ("binding", False), ("batch", False), ("position", False)),
+            limit=limit, offset=offset,
+        )
+        if candidates is None:
+            candidates = contract_page_candidates(
+                db, warehouse, version, draft, {row["number"] for row in page},
+            )
+        indexed = {
+            (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
+            for number, entries in candidates.items() for raw, record in entries
+        }
+        records = [
+            indexed[(row["number"], row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
+            for row in page
+        ]
+        all_records = {
+            number: [record for _, record in entries] for number, entries in candidates.items()
+        }
+    require_contract_access(db, context)
+    verify_mapping(db, workspace, version.id)
+    response.headers["X-Total-Count"] = str(total)
     if not records:
         return []
     eligible = readable_documents(context).where(formal_document_condition()).subquery()
     documents: dict[str, list[tuple[int, str, tuple[str, str] | None]]] = defaultdict(list)
-    keys = reviewable(records)
+    page_ids = {row.id for row in records}
+    keys = page_ids.intersection(
+        key for number in {row.contract_no for row in records} for key in reviewable(all_records[number])
+    )
     for document_id, filename, saved, status, pages in db.execute(
         select(
             eligible.c.id,
@@ -175,10 +250,10 @@ def list_contracts(
     ):
         found = None
         match = saved
-        if saved is None and status == "READY" and len(records) == 1:
+        if saved is None and status == "READY":
             found = original_contract(pages)
-            if found is not None and found[0] == number:
-                record = automatic(records, found[1])
+            if found is not None:
+                record = automatic(all_records.get(found[0], []), found[1])
                 match = record.id if record is not None else None
         if match is not None and match in keys:
             documents[match].append((document_id, filename, found))

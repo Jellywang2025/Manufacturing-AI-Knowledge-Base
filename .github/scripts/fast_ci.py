@@ -1,4 +1,4 @@
-"""Plan, run and verify the three backend fast shards in CI."""
+"""Plan, run and verify the four backend fast shards in CI."""
 
 import argparse
 import hashlib
@@ -13,13 +13,15 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-SHARDS = 3
+BALANCED_SHARDS = 3
+ISOLATED_MODULE = "tests/test_qa_offline_evidence.py"
+SHARDS = BALANCED_SHARDS + 1
 LIMIT_SECONDS = 180
 LIMIT_NS = LIMIT_SECONDS * 10**9
 # 真实 CI 时间戳为 Unix 纳秒，拒绝把 Unix 秒或毫秒当纳秒的回执。
 MIN_UNIX_NS = 10**18
 
-# 以 6ecb1d2 的完整诊断进程 CPU 秒估算已有模块的开销，新增模块按用例数分配。
+# 以 6ecb1d2 的完整诊断进程 CPU 秒估算已有模块的开销，未标定模块按用例数分配。
 MODULE_COST = {
     "test_mcp_enterprise_lifecycle.py": 135,
     "test_scan_review_lifecycle.py": 126,
@@ -52,6 +54,8 @@ MODULE_COST = {
     "test_knowledge_department_audit.py": 24,
     "test_system_04a_lifecycle.py": 24,
     "test_document_review_resilience.py": 17,
+    # 523 条快检断言的 JUnit 耗时合计 0.873 秒，实际 OCR 和 Golden 回放属于慢检。
+    "test_ocr_golden_04b.py": 1,
 }
 
 
@@ -89,13 +93,19 @@ def plan(nodes: list[str]) -> list[dict]:
             raise GateError(f"Unsupported pytest module in fast collection: {module}")
         by_module[module].append(node)
 
-    weights = {m: MODULE_COST.get(Path(m).name, len(ids)) for m, ids in by_module.items()}
-    groups: list[list[str]] = [[] for _ in range(SHARDS)]
-    totals = [0] * SHARDS
+    if ISOLATED_MODULE not in by_module:
+        raise GateError(f"Missing isolated fast module: {ISOLATED_MODULE}")
+    weights = {
+        module: MODULE_COST.get(Path(module).name, len(ids))
+        for module, ids in by_module.items() if module != ISOLATED_MODULE
+    }
+    groups: list[list[str]] = [[] for _ in range(BALANCED_SHARDS)]
+    totals = [0] * BALANCED_SHARDS
     for module in sorted(weights, key=lambda name: (-weights[name], name)):
         index = totals.index(min(totals))
         groups[index].append(module)
         totals[index] += weights[module]
+    groups.append([ISOLATED_MODULE])
 
     return [
         {"modules": sorted(group), **fingerprint([node for m in group for node in by_module[m]])}
@@ -105,7 +115,7 @@ def plan(nodes: list[str]) -> list[dict]:
 
 def check_plan(planned: list[dict]) -> None:
     if not isinstance(planned, list) or len(planned) != SHARDS:
-        raise GateError("Expected a plan for exactly three fast shards")
+        raise GateError(f"Expected a plan for exactly {SHARDS} fast shards")
     assigned = set()
     for shard in planned:
         if not isinstance(shard, dict):
@@ -126,6 +136,8 @@ def check_plan(planned: list[dict]) -> None:
             if module in assigned:
                 raise GateError(f"Module planned more than once: {module}")
             assigned.add(module)
+    if planned[-1]["modules"] != [ISOLATED_MODULE]:
+        raise GateError(f"Expected only the isolated module in the final fast shard: {ISOLATED_MODULE}")
 
 
 def check_coverage(shard: dict, actual: dict, index: int) -> None:
@@ -248,7 +260,8 @@ def main() -> None:
     if args.command == "run":
         check_plan(planned)
         shard = planned[args.shard]
-        nodes, start_ns, end_ns = run_pytest(["-n", "auto", *shard["modules"]], timed=True)
+        worker_cap = ["--maxprocesses=2"] if args.shard == BALANCED_SHARDS else []
+        nodes, start_ns, end_ns = run_pytest(["-n", "auto", *worker_cap, *shard["modules"]], timed=True)
         actual = fingerprint(nodes)
         check_coverage(shard, actual, args.shard)
         job_output(f"shard_{args.shard}", {**actual, "start_ns": start_ns, "end_ns": end_ns})

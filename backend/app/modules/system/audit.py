@@ -14,6 +14,7 @@ from app.modules.system.models import AuditLog, User
 # 白名单列出操作对象的结构字段。凭据、原文、请求正文、业务金额及诊断详情不进入台账。
 _FIELDS = {
     "workspace": "code name",
+    "sandbox.otc.create": "code name",
     "department": "name parent_id ancestors is_active deleted_at disabled_at",
     "role": "code name data_scope permissions custom_dept_ids is_active disabled_at deleted_at",
     "user": "username display_name dept_id role_ids is_active disabled_at deleted_at must_change_password auth_version",
