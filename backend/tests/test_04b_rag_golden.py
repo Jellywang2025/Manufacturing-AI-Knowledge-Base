@@ -28,7 +28,7 @@ from test_system_contract import OpenClient, admin_token, create_workspace
 
 from app.core.config import Settings
 from app.infra import model_gateway
-from app.infra.db import make_engine, make_session_factory
+from app.infra.db import make_engine, make_session_factory, track_pool_acquisitions
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelInvocation, ModelUnavailable
 from app.modules.knowledge import qa_router
 from evals.rag.replay import REFUSAL, VERSION, replay_model
@@ -520,12 +520,16 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
             assert isinstance(app, FastAPI)
 
             # 仅测试侧替换此问答入口的工厂，真实共享应用池和产品设置照常运行。
-            engine = create_engine(database, pool_size=1, max_overflow=0, pool_timeout=0.65)
+            engine = create_engine(database, pool_size=1, max_overflow=0, pool_timeout=1.10)
+            track_pool_acquisitions(engine)
             assert isinstance(engine.pool, QueuePool)
             timed_authority = Event()
+            observe_authority = Event()
+            authority_budgets: list[int] = []
             authority_delayed = Event()
             dispatch_loop: AbstractEventLoop | None = None
             dispatch_delayed = Event()
+            dispatch_delay = 2.10
             upstream.rate_limited_embeddings = int(fault == "retry")
             header_writes = 0
             handle = httpx.AsyncHTTPTransport.handle_async_request
@@ -539,6 +543,11 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         nonlocal header_writes, dispatch_loop
                         if name == "http11.send_request_headers.complete":
                             header_writes += 1
+                        if fault in {"before_headers", "before_body", "retry"} and name in {
+                            "http11.send_request_headers.started",
+                            "http11.send_request_headers.complete",
+                        }:
+                            observe_authority.set()
                         if (fault, name) in {
                             ("before_headers", "http11.send_request_headers.started"),
                             ("before_body", "http11.send_request_headers.complete"),
@@ -560,18 +569,22 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                 if get_running_loop() is dispatch_loop:
                     dispatch_loop = None
                     dispatch_delayed.set()
-                    await anyio.sleep(0.55)
+                    await anyio.sleep(dispatch_delay)
                 return await run_sync(function, *args, **kwargs)
 
             def delay_before_rollback(connection) -> None:
-                if not timed_authority.is_set():
+                if not observe_authority.is_set():
                     return
-                timed_authority.clear()
+                observe_authority.clear()
                 # 每条语句均在 PG 的单语句预算内，合计耗尽同一次授权预算。
                 with connection.connection.driver_connection.cursor() as cursor:
                     cursor.execute("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
                     budget_ms, = cursor.fetchone()
-                    assert 0 < budget_ms <= 500
+                    assert 0 < budget_ms <= 2000
+                    authority_budgets.append(budget_ms)
+                    if not timed_authority.is_set():
+                        return
+                    timed_authority.clear()
                     if fault == "retry":
                         # 首次出站正常，只让随后 150ms 的退避耗尽余量。
                         assert budget_ms >= 100
@@ -604,14 +617,18 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         record_property("fault_ms", round(elapsed * 1000, 3))
                         record_property("embedding_header_writes", header_writes)
                         record_property("embedding_bodies", len(upstream.embeddings) - embeddings_before)
+                        record_property("wire_authority_budgets_ms", authority_budgets)
                         assert_status(failed, 409)
                         assert failed.json()["detail"] == "问答检索暂忙，请稍后重试"
-                        assert "CF-2621" not in failed.text and 0.30 <= elapsed < 4
+                        assert "CF-2621" not in failed.text and 1.85 <= elapsed < 4
                         assert header_writes == int(fault in {"before_body", "retry", "dispatch_body"})
                         assert len(upstream.embeddings) == embeddings_before + int(fault == "retry")
                         assert upstream.rate_limited_embeddings == 0
                         assert len(upstream.prompts) == prompts_before
                         assert authority_delayed.is_set() == (fault in {"before_headers", "before_body", "retry"})
+                        if fault in {"before_body", "retry"}:
+                            assert len(authority_budgets) == 2
+                            assert authority_budgets[0] > authority_budgets[1] > 0
                         assert dispatch_delayed.is_set() == (fault in {"dispatch_headers", "dispatch_body"})
                         assert engine.pool.checkedout() == (1 if fault == "pool" else 0)
                     assert engine.pool.checkedout() == 0
@@ -619,11 +636,21 @@ def test_postgres_retrieval_timeout_blocks_later_model_traffic_and_recovers(
                         for table in ("kb_qa_question", "kb_qa_citation", "kb_qa_question_basis"):
                             assert connection.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar_one() == 1
                     # 撤掉故障注入后仍用同一个问答工厂完成检索和持久化。
-                    scenario.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
-                    scenario.setattr(anyio.to_thread, "run_sync", run_sync)
+                    if fault == "dispatch_headers":
+                        # 旧超时值在新预算下是有效请求，仍经过同一发头授权路径。
+                        dispatch_delay = 0.55
+                        dispatch_delayed.clear()
+                        started = perf_counter()
+                    else:
+                        scenario.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+                        scenario.setattr(anyio.to_thread, "run_sync", run_sync)
                     recovery = client.post(endpoint, headers=users.parent.auth, json=form)
                     assert_status(recovery, 201)
                     assert recovery.json()["citations"][0]["document_id"] == doc
+                    if fault == "dispatch_headers":
+                        elapsed = perf_counter() - started
+                        record_property("slow_success_http_ms", round(elapsed * 1000, 3))
+                        assert dispatch_delayed.is_set() and elapsed >= 0.55
                     assert engine.pool.checkedout() == 0
             finally:
                 engine.dispose()
