@@ -5,6 +5,7 @@ on:
     branches: ['main']
   pull_request:
     branches: ['main']
+    types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -42,4 +43,17 @@ jobs:
           fi
 
           bash scripts/check-governance.sh "$BASE_SHA" "$HEAD_SHA"
-          printf '### 协作底座检查\n\n- 提交 `%s`\n- 文档入口和差异空白检查通过\n' "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B -m unittest discover -s .github/scripts -p 'test_check_pr_format.py'
+          printf '### 协作底座检查\n\n- 提交 `%s`\n- 文档入口、差异空白与 PR 格式门禁自测通过\n' "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 校验 PR 标题与正文格式（A/B 两档硬门禁）
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/check_pr_format.py \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --write-summary

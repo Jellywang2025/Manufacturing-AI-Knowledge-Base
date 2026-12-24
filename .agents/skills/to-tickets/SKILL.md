@@ -57,49 +57,37 @@ Iterate until the user approves the breakdown.
 
 ### 5. Publish the tickets to the configured tracker
 
-Publish the approved tickets. **How** depends on the tracker `/setup-matt-pocock-skills` configured; the tickets are the same either way, only the shape of the blocking edges changes:
+Publish the approved tickets. **How** depends on the tracker configured for this repository (see `docs/agents/issue-tracker.md` and `docs/agents/triage-labels.md`):
 
-- **Local files** → write one file per ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01` in dependency order (blockers first). Each file's "Blocked by" lists the numbers/titles it depends on. Use the per-ticket file template below: one ticket per file, never a single combined file.
-- **A real issue tracker (GitHub, Linear, …)** → publish one issue per ticket in dependency order (blockers first) so each ticket's blocking edges can reference real identifiers. Use the platform's native blocking relationship where it has one; otherwise set each ticket's "Blocked by" to the blocking issues. If the source was an existing issue, make each ticket its sub-issue (tracker doc's operation). Apply the `ready-for-agent` triage label unless instructed otherwise; the tickets are agent-grabbable by construction.
+- **GitHub Issue Tracker（本仓库唯一标准）** → 按依赖顺序（阻塞项优先）逐票发布切片 Issue，并严格遵守仓库统一规范：
+  1. **唯一标题格式**：`[<版本号>][S<序号>/AC-<序号>] <中文简述>`（例如 `[0.0.5][S1/AC-01] ProLayout 三中心壳层与多标签页工作台`）；
+  2. **必填分诊标签**：每张切片 Issue 必须携带分诊标签（默认 `ready-for-agent`），附加其他标签前须先执行 `gh label list` 核对仓库已有标签；
+  3. **正文模板与发布命令**：正文必须严格遵循 `.github/ISSUE_TEMPLATE/slice.md`（包含 `## 规格、边界与权威上下文` 与适用时的 `## 契约红灯（适用时）`），先写入临时文件再通过 `gh issue create --title "..." --label "ready-for-agent" --body-file <路径>` 发布；
+  4. **依赖声明**：优先使用 GitHub 原生阻塞关系；若当前工具不支持原生依赖，在正文「本片验收编号与前置 Issue」中显式链接前置 Issue 编号。
+- **Local scratch files（仅用于离线草稿或未建远端工单的演练）** → write one file per ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01` in dependency order (blockers first), keeping the same title format and `.github/ISSUE_TEMPLATE/slice.md` sections so it can be passed directly to `--body-file`.
 
 Work the **frontier**: any ticket whose blockers are all done. For a purely linear chain that means top to bottom.
 
 Do NOT close or modify any parent issue.
 
-<local-ticket-template>
-
-# <NN>: <Ticket title>
-
-**What to build:** the end-to-end behaviour this ticket makes work, from the user's perspective, not a layer-by-layer implementation list.
-
-**Blocked by:** the numbers/titles of the tickets that gate this one, or "None (can start immediately)".
-
-**Status:** ready-for-agent
-
-- [ ] Acceptance criterion 1
-- [ ] Acceptance criterion 2
-
-</local-ticket-template>
-
 <issue-template>
 
-## Parent
+<!-- 严格对齐 .github/ISSUE_TEMPLATE/slice.md，通过 --body-file 发布 -->
 
-A reference to the parent issue on the tracker (if the source was an existing issue, otherwise omit this section).
+## 规格、边界与权威上下文
 
-## What to build
+- 已确认的 Spec（路径、版本、提交 SHA）：
+- 本片验收编号（AC-xx）与前置 Issue（无依赖时填「无」）：
+- `In Scope` / `Out of Scope` 与允许修改的文件所有权范围：
+- 权威原件路径（Spec、`GLOSSARY.md` / ADR、相关源码与既有测试）：
+- 已被否决的备选方案及原因（无则填「无」）：
 
-The end-to-end behaviour this ticket makes work, from the user's perspective, not layer-by-layer implementation.
+## 契约红灯（适用时）
 
-## Acceptance criteria
-
-- [ ] Criterion 1
-- [ ] Criterion 2
-
-## Blocked by
-
-- A reference to each blocking ticket, or "None (can start immediately)". Omit this section when blockers were set as native edges.
+- 实现前基线 SHA、包含验收用例的交接 SHA：
+- `Codex ultra` 契约红灯子会话阶段结论（`RED_READY` / `ALREADY_PASSES` / `BLOCKED`）：
+- 复现命令、预期结果和实际观察：
 
 </issue-template>
 
-In either form, avoid specific file paths or code snippets: they go stale fast. Exception: if a prototype produced a snippet that encodes a decision more precisely than prose can (state machine, reducer, schema, type shape), inline it and note briefly that it came from a prototype. Trim to the decision-rich parts, not a working demo, just the important bits.
+In either form, keep authoritative paths accurate (pointing to frozen Spec, `GLOSSARY.md`, `docs/adr/`, and file ownership boundaries), and avoid pasting fragile long code dumps. Exception: if a prototype or bounded POC produced a concise contract snippet (state machine, reducer, schema, API/DTO signature), inline the decision-rich signature and cite the POC evidence.

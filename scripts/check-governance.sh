@@ -48,6 +48,10 @@ required_entries=(
     .agents/skills/README.md
     .agents/skills/implement/SKILL.md
     .agents/skills/implement-spec/SKILL.md
+    .agents/skills/pr/SKILL.md
+    .github/pull_request_template.md
+    .github/ISSUE_TEMPLATE/slice.md
+    .github/scripts/check_pr_format.py
     scripts/check-governance.sh
 )
 
@@ -62,11 +66,14 @@ link_docs=(
     AGENTS.md
     README.md
     docs/README.md
+    docs/agents/issue-tracker.md
+    docs/agents/triage-labels.md
     docs/agents/orchestration.md
     docs/agents/open-code-review.md
     .agents/skills/README.md
     .agents/skills/implement/SKILL.md
     .agents/skills/implement-spec/SKILL.md
+    .agents/skills/pr/SKILL.md
     spec/README.md
     spec/governance/working-agreement.md
     tests/README.md
