@@ -10,6 +10,12 @@ on:
       - '.agents/**'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/pull_request_template.md'
+      - '.github/workflows/governance.yml'
+      - '.github/scripts/check_pr_format.py'
+      - '.github/scripts/test_check_pr_format.py'
+      - '.github/scripts/check_issue_format.py'
+      - '.github/scripts/test_check_issue_format.py'
+      - 'scripts/check-governance.sh'
   push:
     paths-ignore:
       - 'docs/**'
@@ -18,6 +24,12 @@ on:
       - '.agents/**'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/pull_request_template.md'
+      - '.github/workflows/governance.yml'
+      - '.github/scripts/check_pr_format.py'
+      - '.github/scripts/test_check_pr_format.py'
+      - '.github/scripts/check_issue_format.py'
+      - '.github/scripts/test_check_issue_format.py'
+      - 'scripts/check-governance.sh'
 
 permissions:
   contents: read

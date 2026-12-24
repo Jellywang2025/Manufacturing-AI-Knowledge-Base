@@ -1,11 +1,11 @@
 <!--
-PR 标题与正文受 .github/workflows/governance.yml 自动硬门禁校验，请勿修改规定标题格式与章节名：
-- 标题正则：^(feat|fix|docs|test|chore|refactor)\([^)]+\): .+
-  - 版本功能集成（A 档）：feat(<版本号>): <中文简述>
-  - 轻量修复/测试/文档/治理/重构（B 档）：fix/test/docs/chore/refactor(<版本号或范围>): <中文简述>
-- 请按标题前缀二选一：
-  - feat(...) 仅保留「A 档」3 个固定章节（含 6 列表头与逐行 Closes #<编号>），删除下方 B 档示例。
-  - 非 feat(...) 仅保留「B 档」2 个固定章节，删除上方 A 档内容。
+PR 标题、正文与标签受 .github/workflows/governance.yml 自动硬门禁校验，请严格遵守：
+- 标题正则（9 前缀）：^(feat|fix|perf|refactor|test|docs|chore|ci|revert)\([^)]+\): .+
+- 必填标签：至少附带 1 个仓库合法类型或分诊标签（如 enhancement / bug / perf / documentation / spec / chore / ci / ready-for-agent 等，详见 docs/agents/triage-labels.md）。
+- 请按标题前缀三选一，删除其余两档示例：
+  - A 档（feat）：保留下方 3 节（含固定 6 列表头、发布及回滚影响核对、逐行 Closes #<编号>）。
+  - B 档（fix / revert）：替换为「## 问题与根因」「## 修复方案与影响边界」「## 复现与回归验证」。
+  - C 档（perf / refactor / test / docs / chore / ci）：替换为「## 变更范围与关联」「## 核验与留档」。
 -->
 
 ## 规格与设计期 POC
@@ -23,20 +23,44 @@ PR 标题与正文受 .github/workflows/governance.yml 自动硬门禁校验，�
 
 - `Codex ultra` 最终跨模块整体意图终审结论与候选 SHA：
 - 本地全量测试与 GitHub Actions 链接（如曾有失败，注明四分类归因与处置）：
+- 发布及回滚影响核对（数据库迁移 / 环境变量 / 依赖变更 / 回滚方式）：
 - 剩余风险与待老板确认后清理的 Orca 子会话/worktree 清单（显式标注 POC 会话）：
 - 关联关闭（每张子 Issue 单独一行 `Closes #编号`）：
 
 <!--
-========== B 档 · 轻量修复 / 文档 / 治理 PR（fix/test/docs/chore/refactor(...) 专用，使用时替换以上内容） ==========
+========== B 档 · 缺陷修复与紧急回滚 PR（fix(...) / revert(...) 专用，使用时替换以上内容） ==========
+
+## 问题与根因
+
+- 关联工单 / CI 失败链接（如 `Fixes #<编号>`）：
+- 故障现象与触发条件：
+- 真实根因：
+- 同类隐患全仓排查结论：
+
+## 修复方案与影响边界
+
+- 核心改动点：
+- 数据 / 配置 / 兼容性影响：
+- 回滚方案：
+
+## 复现与回归验证
+
+- 修前复现失败证据：
+- 修后回归测试通过证据（精确命令与 `pass/fail/skip/not-run`）：
+- 剩余未测边界：
+-->
+
+<!--
+========== C 档 · 性能 / 重构 / 测试 / 文档 / 治理 / CI PR（perf / refactor / test / docs / chore / ci(...) 专用，使用时替换以上内容） ==========
 
 ## 变更范围与关联
 
 - 关联版本 / 文档 / Issue：
-- 核心变更点：
+- 核心改动点（`perf` 须附前后基准对照）：
 - 影响范围与回滚边界：
 
 ## 核验与留档
 
-- 本地实测命令与结果（pass / fail / skip / not-run）：
+- 本地实测命令与结果（`pass / fail / skip / not-run`）：
 - 限制边界与留档说明：
 -->

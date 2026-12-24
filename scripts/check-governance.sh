@@ -51,7 +51,12 @@ required_entries=(
     .agents/skills/pr/SKILL.md
     .github/pull_request_template.md
     .github/ISSUE_TEMPLATE/slice.md
+    .github/ISSUE_TEMPLATE/bug.md
+    .github/ISSUE_TEMPLATE/feature.md
+    .github/ISSUE_TEMPLATE/chore.md
+    .github/ISSUE_TEMPLATE/config.yml
     .github/scripts/check_pr_format.py
+    .github/scripts/check_issue_format.py
     scripts/check-governance.sh
 )
 

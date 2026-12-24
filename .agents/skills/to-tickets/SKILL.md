@@ -59,10 +59,12 @@ Iterate until the user approves the breakdown.
 
 Publish the approved tickets. **How** depends on the tracker configured for this repository (see `docs/agents/issue-tracker.md` and `docs/agents/triage-labels.md`):
 
-- **GitHub Issue Tracker（本仓库唯一标准）** → 按依赖顺序（阻塞项优先）逐票发布切片 Issue，并严格遵守仓库统一规范：
-  1. **唯一标题格式**：`[<版本号>][S<序号>/AC-<序号>] <中文简述>`（例如 `[0.0.5][S1/AC-01] ProLayout 三中心壳层与多标签页工作台`）；
-  2. **必填分诊标签**：每张切片 Issue 必须携带分诊标签（默认 `ready-for-agent`），附加其他标签前须先执行 `gh label list` 核对仓库已有标签；
-  3. **正文模板与发布命令**：正文必须严格遵循 `.github/ISSUE_TEMPLATE/slice.md`（包含 `## 规格、边界与权威上下文` 与适用时的 `## 契约红灯（适用时）`），先写入临时文件再通过 `gh issue create --title "..." --label "ready-for-agent" --body-file <路径>` 发布；
+- **GitHub Issue Tracker（本仓库唯一标准）** → 按依赖顺序（阻塞项优先）逐票发布切片 Issue，并严格遵守仓库统一规范（受 `.github/workflows/governance.yml` 的 `issue-governance` 与 `.github/scripts/check_issue_format.py` 自动校验）：
+  1. **唯一标题格式**：
+     - Spec 实现切片：`[<版本号>][S<序号>/AC-<序号>] <中文简述>`（例如 `[0.0.5][S1/AC-01] ProLayout 三中心壳层与多标签页工作台`）；
+     - 其余非切片工单分别遵循 `[Bug][<模块或版本>] <中文简述>`、`[Feat][<业务域>] <中文简述>`、`[Chore][<范围>] <中文简述>`（见 `.github/ISSUE_TEMPLATE/`）；
+  2. **必填双维标签**：每张切片 Issue 必须携带合法状态/类型标签（默认 `ready-for-agent`，可按需叠加类型标签如 `enhancement` / `spec`），附加其他标签前须先执行 `gh label list` 核对仓库已有标签；
+  3. **正文模板与发布命令**：切片正文必须严格遵循 `.github/ISSUE_TEMPLATE/slice.md`（包含 `## 规格、边界与权威上下文` 与适用时的 `## 契约红灯（适用时）`），先写入临时文件再通过 `gh issue create --title "..." --label "ready-for-agent" --body-file <路径>` 发布；
   4. **依赖声明**：优先使用 GitHub 原生阻塞关系；若当前工具不支持原生依赖，在正文「本片验收编号与前置 Issue」中显式链接前置 Issue 编号。
 - **Local scratch files（仅用于离线草稿或未建远端工单的演练）** → write one file per ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01` in dependency order (blockers first), keeping the same title format and `.github/ISSUE_TEMPLATE/slice.md` sections so it can be passed directly to `--body-file`.
 
