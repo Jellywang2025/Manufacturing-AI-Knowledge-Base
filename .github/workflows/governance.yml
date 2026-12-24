@@ -5,6 +5,9 @@ on:
     branches: ['main']
   pull_request:
     branches: ['main']
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  issues:
+    types: [opened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -12,6 +15,7 @@ permissions:
 jobs:
   governance:
     name: governance
+    if: github.event_name != 'issues'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -21,7 +25,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: 检查协作底座
+      - name: 检查协作底座与门禁自测
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -42,4 +46,39 @@ jobs:
           fi
 
           bash scripts/check-governance.sh "$BASE_SHA" "$HEAD_SHA"
-          printf '### 协作底座检查\n\n- 提交 `%s`\n- 文档入口和差异空白检查通过\n' "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B -m unittest discover -s .github/scripts -p 'test_check_*_format.py'
+          printf '### 协作底座检查\n\n- 提交 `%s`\n- 文档入口、差异空白与 PR/Issue 双端门禁自测通过\n' "$actual_sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 校验 PR 标题、三档正文与必填标签（硬门禁）
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/check_pr_format.py \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --write-summary
+
+  issue-governance:
+    name: issue-governance
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 校验 Issue 标题格式与必填标签
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/check_issue_format.py \
+            --event-path "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --write-summary

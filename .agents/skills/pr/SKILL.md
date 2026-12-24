@@ -1,170 +1,101 @@
 ---
 name: pr
-description: "Use when writing a PR body."
-metadata:
-  credits:
-    skill: show-me
-    author: Dex Horthy
-    organisation: Humanlayer
-    url: "https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md"
+description: "按仓库中文 PR 规范撰写合并请求标题、三档正文与标签（A 档版本功能集成 / B 档缺陷修复与回滚 / C 档性能重构测试文档治理 CI），并附高密度核验证据与风险说明。"
 ---
 
-Use this template for writing the PR body:
+# 撰写合规 PR（唯一对齐仓库中文规范）
+
+本仓库所有 PR 均受 `.github/workflows/governance.yml` 与 `.github/scripts/check_pr_format.py` 自动硬门禁校验。严禁使用与仓库冲突的英文模板（如 `Summary / Evidence / Merge Danger`），必须严格遵守 [GitHub 工单与 PR 规范](../../../docs/agents/issue-tracker.md)、[标签规范](../../../docs/agents/triage-labels.md) 与 [PR 模板](../../../.github/pull_request_template.md)。
+
+## 1. PR 标题与必填标签规范（CI 强校验）
+
+标题正则（9 前缀）：`^(feat|fix|perf|refactor|test|docs|chore|ci|revert)\([^)]+\): .+`
+
+- **A 档 · 版本功能集成**：`feat(<版本号>): <中文简述>`
+- **B 档 · 缺陷修复与紧急回滚**：`fix(<版本号或模块>): <中文简述>` / `revert(<版本号或模块>): <中文简述>`
+- **C 档 · 性能 / 重构 / 测试 / 文档 / 治理 / CI**：
+  - `perf(<版本号或模块>): <中文简述>`
+  - `refactor(<版本号或模块>): <中文简述>`
+  - `test(<版本号或模块>): <中文简述>`
+  - `docs(<版本号或范围>): <中文简述>`
+  - `chore(<范围>): <中文简述>`
+  - `ci(<范围>): <中文简述>`
+- **必填标签（CI 强校验）**：每份 PR 必须附带至少 1 个仓库合法类型或分诊标签（如 `enhancement`、`bug`、`perf`、`documentation`、`spec`、`chore`、`ci`、`ready-for-agent` 等），提交前先执行 `gh label list` 核对仓库已有标签。
+
+## 2. PR 正文三档模板（按标题前缀三选一）
+
+### A 档 · 版本功能集成 PR（`feat(...)`）
+
+严格保留以下 3 个二级标题、固定 6 列表头、发布与回滚核对及逐行 `Closes #<编号>`：
 
 ```markdown
-## Summary
+## 规格与设计期 POC
 
-<diagram, diff-sketch, or tree>
+- 仓库内 Spec 路径、版本、确认提交、候选提交及各票依赖：
+- 设计期有界 POC 结论与未合入说明（无则填「无」）：
 
-## Evidence
+## 逐票验收
 
-- **Before:** <screenshot/output/failing test run>
-  **After:** <screenshot/output/passing test run>
+| 子工单 | 红灯交接 SHA | 编码 SHA | 自测（pass/fail/skip/not-run） | OCR 与处置 | `Codex ultra` 独立验收 |
+| --- | --- | --- | --- | --- | --- |
+| #<编号> | <SHA 或「跳过（常规切片）」> | <SHA> | <命令与实测结果> | <审查发现与处置> | <`PASS` / 归入版本终审> |
 
-## Merge Danger
+## 整体验收与清理确认
 
-**Door:** <one-way or two-way>
-
-<optional: description>
-
-**Blast Radius:** <one-word description>
-
-<optional: potential ramifications of merge>
+- `Codex ultra` 最终跨模块整体意图终审结论与候选 SHA：
+- 本地全量测试与 GitHub Actions 链接（如曾有失败，注明四分类归因与处置）：
+- 发布及回滚影响核对（数据库迁移 / 环境变量 / 依赖变更 / 回滚方式）：
+- 剩余风险与待确认清理的 Orca 子会话/worktree 清单（显式标注 POC 会话）：
+- 关联关闭（每张子 Issue 单独一行 `Closes #<编号>`）：
+Closes #<编号>
 ```
 
-## Sections
+### B 档 · 缺陷修复与紧急回滚 PR（`fix(...)` / `revert(...)`）
 
-Skip all preambles and keep prose brief. Use the user's domain language from `GLOSSARY.md`.
+独立成档，专治故障根因不明与打地鼠式返修，严格保留以下 3 个二级标题：
 
-### Summary
+```markdown
+## 问题与根因
 
-Pick the smallest view that makes the key point clear.
+- 关联工单 / CI 失败链接（如 `Fixes #<编号>`）：
+- 故障现象与触发条件：
+- 真实根因：
+- 同类隐患全仓排查结论：
 
-- Show logic or an algorithm as pseudocode:
+## 修复方案与影响边界
 
-```text
-on(save)
-  if content is unchanged
-    return cached result
-  write new content
-  return fresh result
+- 核心改动点（可用关键 diff 或调用链说明）：
+- 数据 / 配置 / 兼容性影响：
+- 回滚方案：
+
+## 复现与回归验证
+
+- 修前复现失败证据：
+- 修后回归测试通过证据（精确命令、退出码及 `pass / fail / skip / not-run`）：
+- 剩余未测边界：
 ```
 
-- Show runtime control flow as a call tree:
+### C 档 · 性能 / 重构 / 测试 / 文档 / 治理 / CI PR（`perf` / `refactor` / `test` / `docs` / `chore` / `ci(...)`）
 
-```text
-submitForm
-  createSession
-    persistPrompt
-    launchAgent
-  navigateToSession
+固定保留以下 2 个二级标题：
+
+```markdown
+## 变更范围与关联
+
+- 关联版本 / 文档 / Issue：
+- 核心改动点与结构说明（可用浅层文件树、关键 diff 或 Mermaid 图呈现；`perf` 须附前后基准对照）：
+- 影响范围与回滚边界（明确是否触及生产代码/数据库迁移/公开契约，标注可逆或不可逆风险）：
+
+## 核验与留档
+
+- 本地实测命令与结果（如实区分 `pass` / `fail` / `skip` / `not-run`，含改动前后对比或视觉截图证据）：
+- 限制边界与留档说明：
 ```
 
-- Show UI structure as a component tree, including state and module boundaries that matter:
+## 3. 证据与表达原则（高信噪比、零废话）
 
-```text
-<SessionPage> (apps/example/src/routes/session.tsx)
-  useSessionEvents()
-  <SessionToolbar>
-    <RunSkillButton> (packages/ui)
-```
-
-- Show file responsibility or a broad refactor as a shallow file tree:
-
-```text
-src/
-├── commands/       # parses user actions
-├── sessions/       # owns session state
-└── transport/      # sends API requests
-```
-
-- Show component interaction, control flow, or data flow with Mermaid:
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant UI
-    participant Daemon
-    User->>UI: choose command
-    UI->>Daemon: send expanded prompt
-    Daemon-->>UI: stream result
-```
-
-- Use `diff` when the point is what changes and the surrounding shape already exists. Match the diff shape to the topic.
-
-For a component change:
-
-```diff
- <SessionPage>
-   useSessionEvents()
-   <SessionToolbar>
-+    <RunSkillButton />
-   <SessionTimeline>
-+    <SkillResultCard />
-```
-
-For a file-layout change:
-
-```diff
- src/
- ├── commands/
-+│   └── show-me.ts       # expands the slash command
- ├── sessions/
--└── transport.ts
-+└── transport/
-+    ├── client.ts
-+    └── stream.ts
-```
-
-For a call-tree or call-stack change:
-
-```diff
- submitForm
-   createSession
-     persistPrompt
-+    expandSkillMention
-     launchAgent
--  navigateToSession
-+  navigateToSession
-+    subscribeToEvents
-```
-
-For a state or control-flow change:
-
-```diff
- on(save)
--  write content
-+  if content is unchanged
-+    return cached result
-+  write new content
-+  invalidate cache
-```
-
-- Show the whole block when most of it is new, when omitted context would hide ownership or order, or when the user needs a copyable target shape:
-
-```ts
-function expandSkill(command: string): string {
-  const skillName = command.slice(1);
-  return `use the ${skillName} skill`;
-}
-```
-
-#### Guidance
-
-Place each visual next to the short text it supports. Keep only the calls, files, props, states, and boundaries needed to answer the user's current question or the options to resolve the current discussion point.
-
-You may use one of these, you may use several, it is unlikely you will use all of them. Use your judgement and don't overwhelm the user.
-
-### Evidence
-
-Concrete evidence that the change works. Show a before and after.
-
-Screenshots are S-tier - when the environment is set up for it and the change is visual.
-
-Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
-
-### Merge Danger
-
-Describe whether it's a one-way or two-way door. You can walk back through two-way doors, but not one-way doors. A PR that is cheap to roll back is lower risk. Changes that involve destructive actions or hard-to-reverse decisions are one-way doors.
-
-The blast radius is the potential impact or scope of the changes introduced by this PR. Consider all possibilities. Examples are layout shift, breakages for consumers, mobile responsiveness, etc.
+- **用领域语言直奔重点**：跳过寒暄与冗长背景，统一使用 `GLOSSARY.md` 中的业务术语。
+- **最小可视化表达**：涉及结构重构、调用链变化或界面调整时，优先在对应章节内嵌 1 份最紧凑的图示（浅层文件树、状态/控制流 `diff`、Mermaid 时序/流程图），不堆砌无关源码。
+- **分级实测证据**：视觉/交互改动优先附前后对比截图与三档视口验证；缺陷修复必附修前失败 → 修后通过的对照证据；逻辑/门禁/脚本改动必附精确命令、退出码及正反例观察结果。
+- **诚实标注风险与回滚面**：明确说明本次改动是可低成本回退的双向门，还是涉及数据库迁移/环境变量/公开契约变更的单向门，并列出具体回滚方式。
+- **创建命令**：始终将正文写入临时文件并通过 `gh pr create --body-file <路径> --label <标签>` 提交，严禁在命令行拼接多行正文。
