@@ -116,6 +116,7 @@ def history(
 ) -> HistoryPage:
     response.headers["Cache-Control"] = "no-store"
     branches = []
+    query_has_nul = filters.q is not None and "\x00" in filters.q
 
     def include(group: Category, permission: str, *, all_company: bool = False) -> bool:
         return (
@@ -142,6 +143,9 @@ def history(
         all_company: bool = False,
     ) -> None:
         if kind is not None and kind != row_kind:
+            return
+        # 合同分支已在原始层按编码匹配。普通文本没有零字符，也不能把它绑定到 PostgreSQL。
+        if query_has_nul and not search_already_applied:
             return
         row = statement.with_only_columns(
             literal(group).label("category"),

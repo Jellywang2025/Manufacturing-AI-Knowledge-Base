@@ -287,6 +287,8 @@ def contract_rows(
             return columns[name] if name in columns else cast(null(), Text)
 
         number = cast(trim(field("contract_no"), pg, matching=True), Text)
+        # 结算锁定原有存储号长度口径。台账、合同历史和快搜按逻辑号计数。
+        number_for_length = number if settlement_scope is not None else func.replace(number, _ESCAPE, "")
         batch = source.c.ingest_batch_id
         position = source.c[ROW_NUMBER.value]
         query = select(
@@ -295,7 +297,7 @@ def contract_rows(
             field("signed_date").label("signed_raw"),
             cast(trim(field("customer_no"), pg), Text).label("customer_code"),
         ).where(
-            number != "", func.length(func.replace(number, _ESCAPE, "")) <= 120,
+            number != "", func.length(number_for_length) <= 120,
             number == trim(field("contract_no"), pg),
         )
         if "contract_type" in binding.fields:
