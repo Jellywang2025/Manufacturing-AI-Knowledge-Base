@@ -8,7 +8,7 @@ import { paths } from '../../../routes/registry';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { reportsPath, type Report } from '../reports/api';
 import { scenes, todayInChina, type AnalysisRun, type Scene } from './api';
-import type { AnalysisTarget } from './analysis-target';
+import { scopedBusinessLink, verifyContractFact, type AnalysisTarget, type ContractFact } from './analysis-target';
 import './analysis.css';
 
 const AnalysisResultView = lazy(() => import('./AnalysisResultView'));
@@ -16,6 +16,7 @@ const AnalysisResultView = lazy(() => import('./AnalysisResultView'));
 type Props = {
   api: Api; signal?: AbortSignal; transfer: LibraryTransfer; available: boolean; canRead: boolean;
   canReadReceivables: boolean; canSave: boolean; authorityKey?: string;
+  workspaceId?: number; isFde?: boolean; canVerifyContracts?: boolean;
   configure?: { mapping?: NextStep; ruling?: NextStep; sources?: NextStep };
 };
 
@@ -30,12 +31,17 @@ export function PlaybookPage(props: Props) {
   const [search] = useOptionalSearch();
   const order = search.get('sales_order_no');
   const contract = search.get('contract_no');
+  const workspace = search.get('workspace');
+  const wrongWorkspace = workspace !== null && workspace !== String(props.workspaceId ?? '');
+  const missingWorkspace = props.isFde && workspace === null && Boolean(order || contract);
   const denied = Boolean(contract && !props.canReadReceivables);
   const target: AnalysisTarget | undefined = order && !contract ? { kind: 'order', number: order }
-    : contract && !order && !denied ? { kind: 'contract', number: contract } : undefined;
+    : contract && !order && !denied ? { kind: 'contract', number: contract, recordId: search.get('record_id') } : undefined;
   return <div className="page-stack analysis-page">
     <header className="page-heading"><h1>OTC 场景分析</h1></header>
-    {!props.available ? <Feedback error="请先选择企业工作空间。" /> : !props.canRead
+    {wrongWorkspace ? <Feedback error="无法访问链接指定的企业工作空间" />
+      : missingWorkspace ? <Feedback error="链接缺少企业工作空间，请从经营单据重新进入。" />
+      : !props.available ? <Feedback error="请先选择企业工作空间。" /> : !props.canRead
       ? <Feedback error="当前账号无场景分析查看权限。" /> : <>
         {denied && <Feedback error="当前范围无法查看指定回款场景。" />}
         <AnalysisSession key={JSON.stringify([target, props.canReadReceivables, props.authorityKey])} {...props} target={target} />
@@ -43,12 +49,13 @@ export function PlaybookPage(props: Props) {
   </div>;
 }
 
-function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, configure, target }: Props & {
+function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, workspaceId, canVerifyContracts, configure, target }: Props & {
   target?: AnalysisTarget;
 }) {
   const [scene, setScene] = useState<Scene>(target?.kind === 'contract' ? 'receivables' : 'fulfillment');
   const [date, setDate] = useState(todayInChina);
-  const [result, setResult] = useState<AnalysisRun>();
+  const [analysis, setAnalysis] = useState<{ result: AnalysisRun; contract?: ContractFact }>();
+  const result = analysis?.result;
   const [error, setError] = useState<{ message: string; action?: NextStep }>();
   const [busy, setBusy] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
@@ -58,7 +65,7 @@ function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, c
   useEffect(() => () => request.current?.abort(), [api, signal]);
 
   function clearResult() {
-    setResult(undefined);
+    setAnalysis(undefined);
     setSaved(undefined);
     setSaveOpen(false);
     setError(undefined);
@@ -75,8 +82,10 @@ function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, c
       const run = await api<AnalysisRun>('/analysis/otc/runs', {
         method: 'POST', body: { scene, business_date: date }, signal: currentSignal,
       });
+      const contract = scopedTarget?.kind === 'contract'
+        ? await verifyContractFact(run, scopedTarget, api, Boolean(canVerifyContracts), currentSignal) : undefined;
       currentSignal.throwIfAborted();
-      setResult(run);
+      setAnalysis({ result: run, contract });
     } catch (problem) {
       if (!currentSignal.aborted) setError({ message: errorMessage(problem), action: nextStep(problem, configure) });
     } finally {
@@ -101,7 +110,7 @@ function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, c
     <Feedback error={error?.message} message={canSave && saved ? '已保存至分析报告库。' : undefined} />
     {error?.action && <NextStepLink action={error.action} />}
     {canSave && saved && <NextStepLink action={{
-      to: paths.reports + '?' + new URLSearchParams({ report_id: String(saved) }),
+      to: scopedBusinessLink(paths.reports, new URLSearchParams({ report_id: String(saved) }), workspaceId),
       label: '前往报告库查看/分享',
     }} />}
     {busy && <p role="status" className="muted">正在核对经营数据与依据…</p>}
@@ -112,7 +121,8 @@ function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, c
       {result.rows.length === 0 && configure?.sources && <EmptyJourney
         description="当前日期和权限范围内没有可核对的单据。" action={configure.sources} />}
       <Suspense fallback={<p role="status" className="muted">正在准备分析结果…</p>}>
-        <AnalysisResultView key={result.analysis_id} result={result} api={api} transfer={transfer} target={scopedTarget} />
+        <AnalysisResultView key={result.analysis_id} result={result} api={api} transfer={transfer}
+          target={scopedTarget} contract={analysis?.contract} />
       </Suspense>
     </>}
     {result && canSave && saveOpen && <SaveReport api={api} signal={signal} result={result} onClose={() => setSaveOpen(false)}

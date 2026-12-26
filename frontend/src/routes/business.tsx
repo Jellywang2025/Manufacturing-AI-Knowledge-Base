@@ -2,6 +2,7 @@ import { page, type PageContext } from './page';
 import { pageAllows, paths, routeAt } from './registry';
 import { configureOverview, readOverview, supplementOverview } from '../features/analytics/api';
 import { playbookRead, receivablesRead } from '../features/analytics/playbook/api';
+import { scopedBusinessLink } from '../features/analytics/playbook/analysis-target';
 import { reportRead } from '../features/analytics/reports/api';
 import { publishPermission } from '../features/mcp-services/api';
 
@@ -11,7 +12,8 @@ function canOpen(ctx: PageContext, pathname: string) {
 }
 
 function nextStep(ctx: PageContext, to: string, label: string) {
-  return canOpen(ctx, to) ? { to, label } : undefined;
+  if (!canOpen(ctx, to)) return undefined;
+  return { to: routeAt(to)?.workspaceLink ? scopedBusinessLink(to, new URLSearchParams(), ctx.workspace?.id) : to, label };
 }
 
 function authorityKey(ctx: PageContext) {
@@ -31,7 +33,8 @@ export const businessRoutes = {
   overview: page(() => import('../features/analytics/overview/OverviewPage'))((m) => m.OverviewPage,
     (ctx: PageContext) => ({
       api: ctx.api, signal: ctx.signal, token: ctx.token, workspaceId: ctx.workspace?.id ?? null, logout: ctx.logout,
-      canRead: ctx.allows(readOverview), canConfigure: ctx.allows(configureOverview), authorityKey: authorityKey(ctx),
+      canRead: ctx.allows(readOverview), canConfigure: ctx.allows(configureOverview), isFde: ctx.profile.is_fde_admin,
+      authorityKey: authorityKey(ctx),
       canAnalyze: canOpen(ctx, paths.playbook),
       canAnalyzeReceivables: canOpen(ctx, paths.playbook) && ctx.allows(receivablesRead),
       canPreviewContract: canOpen(ctx, paths.contracts) && ctx.allows('knowledge:read'),
@@ -41,6 +44,7 @@ export const businessRoutes = {
   playbook: page(() => import('../features/analytics/playbook/PlaybookPage'))((m) => m.PlaybookPage,
     (ctx: PageContext) => ({
       api: ctx.api, signal: ctx.signal, transfer: ctx.libraryTransfer, available: Boolean(ctx.workspace),
+      workspaceId: ctx.workspace?.id, isFde: ctx.profile.is_fde_admin, canVerifyContracts: canOpen(ctx, paths.contracts),
       canRead: ctx.allows(playbookRead), canReadReceivables: ctx.allows(receivablesRead),
       canSave: canOpen(ctx, paths.reports) && ctx.allows(reportRead), authorityKey: authorityKey(ctx),
       configure: {

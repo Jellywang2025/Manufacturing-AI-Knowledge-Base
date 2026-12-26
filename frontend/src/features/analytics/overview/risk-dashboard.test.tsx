@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 import { ApiError, type Api } from '../../../lib/api';
 import { BrowserSearchProvider } from '../../../lib/use-optional-search';
@@ -27,6 +27,7 @@ const available = {
 
 function setup(data: Overview, path = '/analysis/overview', api: Api = async <T,>() => data as T) {
   return <MemoryRouter initialEntries={[path]}><BrowserSearchProvider><WorkbenchTheme>
+    <Link to="/analysis/overview">经营预警概览菜单</Link>
     <OverviewPage api={api} token="" workspaceId={1} logout={() => undefined}
       canRead canConfigure={false} />
   </WorkbenchTheme></BrowserSearchProvider></MemoryRouter>;
@@ -39,6 +40,66 @@ test('KPI 表示服务端值，订单深链精确打开没有跟进标签的记�
   const dialog = within(await screen.findByRole('dialog', { name: '经营单据明细' }));
   expect(dialog.getByRole('heading', { name: '订单 ON-TIME-0007' })).toBeVisible();
   expect(dialog.queryByRole('link', { name: '查看关联合同原文' })).not.toBeInTheDocument();
+});
+
+test('金额按十进制尾数升降序排序并导出跨页匹配行', async () => {
+  let downloaded: Blob | undefined;
+  const capture = vi.fn((blob: Blob) => { downloaded = blob; return 'blob:test-precise'; });
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: capture, revokeObjectURL: vi.fn() }));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  const order = [2, 1, ...Array.from({ length: 22 }, (_, index) => index + 3)];
+  const records = order.map((cents) => ({
+    id: `REC-${cents}`, contract_no: `REC-${cents}`, status: '已确认逾期' as const,
+    due_date: null, payment_node: null, trigger_date: null, missing_items: [], paid_amount: null,
+    outstanding_amount: '10000000000000000.' + String(cents).padStart(2, '0'),
+    prepayment_status: null, can_supplement: false, source: null,
+  }));
+  render(setup({ ...available, receivables: records }));
+  const user = userEvent.setup();
+  const list = within(await screen.findByRole('region', { name: '回款催收' }));
+  const header = list.getByRole('columnheader', { name: /未收/ });
+  await user.click(header);
+  expect(header).toHaveAttribute('aria-sort', 'ascending');
+  expect(within(list.getAllByRole('row')[1]).getByRole('button', { name: 'REC-1' })).toBeVisible();
+  expect(list.queryByRole('button', { name: 'REC-24' })).not.toBeInTheDocument();
+  await user.click(header);
+  expect(header).toHaveAttribute('aria-sort', 'descending');
+  expect(within(list.getAllByRole('row')[1]).getByRole('button', { name: 'REC-24' })).toBeVisible();
+  expect(list.queryByRole('button', { name: 'REC-1' })).not.toBeInTheDocument();
+  await user.click(list.getByRole('button', { name: '导出 CSV' }));
+  await waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
+  const csv = await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsText(downloaded!);
+  });
+  expect(csv.split('\r\n').slice(1).map((row) => row.split(',')[0])).toEqual(
+    Array.from({ length: 24 }, (_, index) => `"REC-${24 - index}"`),
+  );
+});
+
+test('同页入口清除 URL 排序后表头、行序和导出同时恢复', async () => {
+  let downloaded: Blob | undefined;
+  const capture = vi.fn((blob: Blob) => { downloaded = blob; return 'blob:test-reset'; });
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: capture, revokeObjectURL: vi.fn() }));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  render(setup(available, '/analysis/overview?orders.sort=unshipped_quantity%3Adescend'));
+  const user = userEvent.setup();
+  const list = within(await screen.findByRole('region', { name: '订单跟进' }));
+  const header = list.getByRole('columnheader', { name: /未发件数/ });
+  expect(header).toHaveAttribute('aria-sort', 'descending');
+  expect(list.getAllByRole('row')[1]).toHaveTextContent('=ORDER()');
+  await user.click(screen.getByRole('link', { name: '经营预警概览菜单' }));
+  expect(list.getByRole('columnheader', { name: /未发件数/ })).not.toHaveAttribute('aria-sort');
+  expect(list.getAllByRole('row')[1]).toHaveTextContent('0000');
+  await user.click(list.getByRole('button', { name: '导出 CSV' }));
+  await waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
+  const csv = await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsText(downloaded!);
+  });
+  expect(csv.split('\r\n')[1]).toMatch(/^"0000",/);
 });
 
 test('导出前重新读取授权，撤权后不下载旧表格或保留可见订单', async () => {

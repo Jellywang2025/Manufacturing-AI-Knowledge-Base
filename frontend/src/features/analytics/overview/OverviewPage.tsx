@@ -3,6 +3,7 @@ import { EmptyJourney, NextStepLink, type NextStep } from '../../../components/e
 import { useOptionalSearch } from '../../../lib/use-optional-search';
 import { paths } from '../../../routes/registry';
 import { contractQuery } from '../../knowledge/contracts/api';
+import { scopedBusinessLink } from '../playbook/analysis-target';
 import { OverviewGrid } from './OverviewGrid';
 import { CalendarClock, ChevronRight, Package, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -46,7 +47,7 @@ const risks = new Set<string>(['delayed', 'overdue', 'insufficient', 'unallocate
 
 type Props = {
   api: Api; token: string; workspaceId: number | null; signal?: AbortSignal; logout: () => void;
-  canRead: boolean; canConfigure: boolean;
+  canRead: boolean; canConfigure: boolean; isFde?: boolean;
   canAnalyze?: boolean; canAnalyzeReceivables?: boolean; canPreviewContract?: boolean; canSupplement?: boolean;
   configureMapping?: NextStep; authorityKey?: string;
 };
@@ -58,24 +59,28 @@ export function OverviewPage(props: Props) {
 }
 
 function OverviewSession({
-  api, token, workspaceId, logout, canRead, canConfigure, signal, canAnalyze, canAnalyzeReceivables,
+  api, token, workspaceId, logout, canRead, canConfigure, isFde, signal, canAnalyze, canAnalyzeReceivables,
   canPreviewContract, canSupplement, configureMapping,
 }: Props) {
   const mutation = useMutation();
   const [selection, setSelection] = useState<Selection>();
   const [search, , setSearch] = useOptionalSearch();
+  const requestedWorkspace = search.get('workspace');
   const orderNumber = search.get('sales_order_no');
+  const workspaceError = requestedWorkspace !== null && requestedWorkspace !== String(workspaceId ?? '')
+    ? '无法访问链接指定的企业工作空间'
+    : isFde && requestedWorkspace === null && orderNumber ? '链接缺少企业工作空间，请重新选择订单。' : undefined;
   const selected: Selection | undefined = orderNumber ? { type: 'order', key: orderNumber } : selection;
   const riskValue = search.get('risk');
   const risk = riskValue && risks.has(riskValue) ? riskValue as Risk : undefined;
   const [settings, setSettings] = useState(false);
   const [pendingPriority, setPriority] = useState<Priority>();
   const [denied, setDenied] = useState<string>();
-  const state = useResource<Overview>(api, canRead && workspaceId !== null && !denied ? overviewPath : null,
+  const state = useResource<Overview>(api, canRead && workspaceId !== null && !workspaceError && !denied ? overviewPath : null,
     mutation.revision, true, true);
   const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout, signal), [api, token, workspaceId, logout, signal]);
   const detailRef = useRef<HTMLDivElement>(null);
-  const data = state.error ? undefined : state.value;
+  const data = workspaceError || state.error ? undefined : state.value;
   const priority = pendingPriority ?? data?.priority;
 
   async function changePriority(next: Priority) {
@@ -96,7 +101,10 @@ function OverviewSession({
     setSelection(next?.type === 'order' ? undefined : next);
     if (!orderNumber && next?.type !== 'order') return;
     const params = new URLSearchParams(search);
-    if (next?.type === 'order') params.set('sales_order_no', next.key);
+    if (next?.type === 'order') {
+      params.set('sales_order_no', next.key);
+      if (workspaceId !== null) params.set('workspace', String(workspaceId));
+    }
     else params.delete('sales_order_no');
     setSearch(params);
   }
@@ -131,10 +139,11 @@ function OverviewSession({
       <h1>经营预警概览</h1>
       <div className="overview-window">
         {data && <span><CalendarClock size={15} aria-hidden="true" /> 提前 {data.warning_days} 天预警</span>}
-        {canRead && canConfigure && workspaceId !== null && !denied && <Button onClick={() => setSettings(true)}>预警设置</Button>}
+        {canRead && canConfigure && workspaceId !== null && !workspaceError && !denied && <Button onClick={() => setSettings(true)}>预警设置</Button>}
       </div>
     </div>
-    {!workspaceId ? <EmptyJourney description="请选择企业工作空间。" />
+    {workspaceError ? <Feedback error={workspaceError} />
+      : !workspaceId ? <EmptyJourney description="请选择企业工作空间。" />
       : !canRead ? <Feedback error="当前账号暂无经营预警查看权限。" />
         : denied ? <Feedback error={denied} />
           : <ResourceState state={state}>{(value) => {
@@ -166,13 +175,13 @@ function OverviewSession({
                   <div className="panel-body">
                     {order && <>
                       {canAnalyze && <div className="overview-actions"><NextStepLink action={{
-                        to: paths.playbook + '?' + new URLSearchParams({ sales_order_no: order.sales_order_no }),
+                        to: scopedBusinessLink(paths.playbook, new URLSearchParams({ sales_order_no: order.sales_order_no }), workspaceId),
                         label: '进入场景归因',
                       }} /></div>}
                       <OrderDetail item={order} />
                     </>}
                     {work && <WorkDetail item={work} />}
-                    {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer}
+                    {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer} workspaceId={workspaceId}
                       canPreviewContract={canPreviewContract} canAnalyze={canAnalyzeReceivables} canSupplement={canSupplement}
                       refresh={async () => { await mutation.run(async () => {}, '结算依据已保存'); }} />}
                   </div>
@@ -367,9 +376,10 @@ function WorkDetail({ item }: { item: WorkOrder }) {
   </div>;
 }
 
-function ReceivableDetail({ item, api, transfer, refresh, canAnalyze, canPreviewContract, canSupplement }: {
+function ReceivableDetail({ item, api, transfer, refresh, canAnalyze, canPreviewContract, canSupplement, workspaceId }: {
   item: Receivable; api: Api; transfer: AnalyticsApi; refresh: () => Promise<void>;
   canAnalyze?: boolean; canPreviewContract?: boolean; canSupplement?: boolean;
+  workspaceId: number | null;
 }) {
   const [editing, setEditing] = useState(false);
   const [historyOpen, setHistory] = useState(false);
@@ -409,9 +419,10 @@ function ReceivableDetail({ item, api, transfer, refresh, canAnalyze, canPreview
       {' · '}{item.source.username}{' · '}{supplementDate(item.source.created_at)}
     </p>}
     <div className="overview-actions">
-      {canPreviewContract && <NextStepLink action={{ to: paths.contracts + '?' + originalQuery,
+      {canPreviewContract && <NextStepLink action={{ to: scopedBusinessLink(paths.contracts, originalQuery, workspaceId),
         label: '查看关联合同原文' }} />}
-      {canAnalyze && <NextStepLink action={{ to: paths.playbook + '?' + new URLSearchParams({ contract_no: item.contract_no }),
+      {canAnalyze && <NextStepLink action={{ to: scopedBusinessLink(paths.playbook,
+        new URLSearchParams(contractQuery(item.contract_no, item.id)), workspaceId),
         label: '进入场景归因' }} />}
       {mayEdit && <Button variant="primary" onClick={() => {
         setRevision((value) => value + 1);

@@ -37,11 +37,12 @@ type Props<Row extends object> = {
 };
 
 const collator = new Intl.Collator('zh-CN', { numeric: true });
+const decimal = /^([+-]?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i;
 
 function csvCell(value: Value, numeric: boolean) {
   let text = String(value ?? '');
   // 沿用审计导出的表格公式防护。经验证的数值保留数值格式。
-  if (!(numeric && /^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(text))
+  if (!(numeric && decimal.test(text))
       && (/^[\t\r\n]/.test(text) || /^[=+\-@]/.test(text.trimStart()))) text = "'" + text;
   return '"' + text.replaceAll('"', '""') + '"';
 }
@@ -58,9 +59,28 @@ function saveCsv<Row>(id: string, columns: Column<Row>[], rows: Row[]) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function decimalParts(value: string | number) {
+  const match = decimal.exec(String(value));
+  if (!match) return undefined;
+  const [, prefix, whole, fraction = '', exponent = '0'] = match;
+  const significant = (whole + fraction).replace(/^0+/, '');
+  return {
+    sign: !significant ? 0 : prefix === '-' ? -1 : 1,
+    magnitude: BigInt(exponent) + BigInt(significant.length - fraction.length),
+    digits: significant.replace(/0+$/, ''),
+  };
+}
+
 function compare(a: Value, b: Value, numeric?: boolean) {
   if (a == null || b == null) return a == null ? (b == null ? 0 : -1) : 1;
-  return numeric ? Number(a) - Number(b) : collator.compare(String(a), String(b));
+  if (!numeric) return collator.compare(String(a), String(b));
+  const left = decimalParts(a);
+  const right = decimalParts(b);
+  if (!left || !right) return Number(Boolean(left)) - Number(Boolean(right));
+  if (left.sign !== right.sign || left.sign === 0) return left.sign - right.sign;
+  if (left.magnitude !== right.magnitude) return left.magnitude < right.magnitude ? -left.sign : left.sign;
+  if (left.digits === right.digits) return 0;
+  return left.digits < right.digits ? -left.sign : left.sign;
 }
 
 export function OverviewGrid<Row extends object>({
@@ -78,6 +98,10 @@ export function OverviewGrid<Row extends object>({
   const [sortColumn, direction] = (params.get(field('sort')) ?? '').split(':');
   const sort = columns.find(({ key }) => key === sortColumn);
   const order: Direction | null = direction === 'ascend' || direction === 'descend' ? direction : null;
+  const urlSort = sort && order ? sort.key + ':' + order : '';
+  const [tableSort, setTableSort] = useState({ value: urlSort, revision: 0 });
+  // ProTable 只在挂载时读取默认排序。外部改写 URL 时重建表头，表内操作保留焦点。
+  if (tableSort.value !== urlSort) setTableSort({ value: urlSort, revision: tableSort.revision + 1 });
   function matchesKeyword(row: Row, query: string) {
     return columns.some(({ value }) => String(value(row) ?? '').toLocaleLowerCase().includes(query));
   }
@@ -112,7 +136,9 @@ export function OverviewGrid<Row extends object>({
   const sortRows: NonNullable<ProTableProps<Row, object>['onChange']> = (_, __, sorter, extra) => {
     if (extra.action !== 'sort') return;
     const current = Array.isArray(sorter) ? sorter[0] : sorter;
-    setField('sort', current?.order ? [String(current.columnKey) + ':' + current.order] : []);
+    const value = current?.order ? String(current.columnKey) + ':' + current.order : '';
+    setTableSort({ value, revision: tableSort.revision });
+    setField('sort', value ? [value] : []);
   };
 
   async function exportMatches() {
@@ -141,7 +167,7 @@ export function OverviewGrid<Row extends object>({
 
   return <div className="overview-table">
     <Feedback error={exportError} />
-    <BusinessTable id={id} rows={rows} rowKey={rowKey} columns={gridColumns}
+    <BusinessTable key={tableSort.revision} id={id} rows={rows} rowKey={rowKey} columns={gridColumns}
       empty={empty} onChange={sortRows} onFilter={matchesKeyword} toolbar={[
         filters && <Select key="filters" mode="multiple" allowClear maxTagCount="responsive" className="overview-filter"
           aria-label={filters.label} placeholder={filters.label} value={selection}

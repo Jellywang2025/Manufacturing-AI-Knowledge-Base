@@ -8,7 +8,7 @@ import { documentPath, type LibraryTransfer } from '../../knowledge/library/api'
 import type { EvidenceReference } from '../../knowledge/review/api';
 import { OriginalPage } from '../../knowledge/review/OriginalPage';
 import Chart from './Charts';
-import { matchingFacts, relatedFactEvidence, type AnalysisTarget } from './analysis-target';
+import { matchingFacts, relatedFactEvidence, type AnalysisTarget, type ContractFact } from './analysis-target';
 import { displayTime, type DocumentEvidence, type Evidence, type Snapshot } from './api';
 
 const metrics: Record<string, [string, string]> = {
@@ -67,18 +67,23 @@ function OriginalEvidence({ api, transfer, item }: {
   </>}</ResourceState>;
 }
 
-function TargetFacts({ result, target, onEvidence }: {
-  result: Snapshot; target: AnalysisTarget; onEvidence: (item: Evidence, trigger: HTMLButtonElement) => void;
+function TargetFacts({ result, target, contract, onEvidence }: {
+  result: Snapshot; target: AnalysisTarget; contract?: ContractFact;
+  onEvidence: (item: Evidence, trigger: HTMLButtonElement) => void;
 }) {
   const [picked, setPicked] = useState<number>();
   const matches = matchingFacts(result, target);
-  const match = matches.length === 1 ? matches[0] : matches.find(({ index }) => index === picked);
-  const related = match ? relatedFactEvidence(result, target, match.index, matches.length === 1) : [];
+  const chosenIndex = target.kind === 'contract' ? contract?.index : matches.length === 1 ? matches[0].index : undefined;
+  const match = matches.find(({ index }) => index === (chosenIndex ?? picked));
+  const related = match ? relatedFactEvidence(result, target, match.index, contract) : [];
+  const uncertainContract = target.kind === 'contract' && chosenIndex === undefined;
   const title = (target.kind === 'order' ? '所选订单 ' : '所选合同 ') + target.number;
   return <Panel title={title}>
-    {matches.length === 0 && <p className="muted">本次分析的可查范围内没有此单据的事实。</p>}
-    {matches.length > 1 && <>
-      <p className="analysis-warning">同号单据有多条可查事实，请选择要核对的一条。</p>
+    {uncertainContract && <p className="analysis-warning">当前业务日及权限范围内无法核实所选合同的事实。</p>}
+    {target.kind === 'order' && matches.length === 0 && <p className="muted">本次分析的可查范围内没有此单据的事实。</p>}
+    {chosenIndex === undefined && matches.length > 0 && <>
+      <p className="analysis-warning">{uncertainContract ? '可核对本次分析中的同号候选事实。'
+        : '同号单据有多条可查事实，请选择要核对的一条。'}</p>
       <ul className="analysis-focus-options">{matches.map(({ row, index }, position) => <li key={index}>
         <Button aria-pressed={picked === index} onClick={() => setPicked(index)}>
           第 {position + 1} 条 · {row.category}{Object.entries(row.facts).map(([label, value]) => ' · ' + label + ' ' + value)}
@@ -86,6 +91,7 @@ function TargetFacts({ result, target, onEvidence }: {
       </li>)}</ul>
     </>}
     {match && <>
+      {uncertainContract && <p>同号候选事实</p>}
       <p>{match.row.category}</p>
       <dl className="analysis-detail-list">{Object.entries(match.row.facts).map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
@@ -98,8 +104,8 @@ function TargetFacts({ result, target, onEvidence }: {
   </Panel>;
 }
 
-export default function AnalysisResultView({ result, api, transfer, target }: {
-  result: Snapshot; api: Api; transfer: LibraryTransfer; target?: AnalysisTarget;
+export default function AnalysisResultView({ result, api, transfer, target, contract }: {
+  result: Snapshot; api: Api; transfer: LibraryTransfer; target?: AnalysisTarget; contract?: ContractFact;
 }) {
   const [selected, setSelected] = useState<Evidence>();
   const drawer = useRef<HTMLDivElement>(null);
@@ -121,7 +127,7 @@ export default function AnalysisResultView({ result, api, transfer, target }: {
     ? result.rows[selected.fact_row_index] : undefined;
   return <div className="analysis-result">
     <div className="analysis-result-main">
-      {target && <TargetFacts result={result} target={target} onEvidence={(item, button) => {
+      {target && <TargetFacts result={result} target={target} contract={contract} onEvidence={(item, button) => {
         trigger.current = button;
         setSelected(item);
       }} />}
