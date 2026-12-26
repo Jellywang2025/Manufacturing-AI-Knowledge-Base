@@ -193,7 +193,7 @@ test.each([false, true])('导出拿到最新范围后同步 KPI、列表、已�
   await user.click(list.getByRole('button', { name: '导出 CSV' }));
   expect(await screen.findByRole('button', { name: /已确认逾期总额.*12\.50.*元/ })).toBeVisible();
   expect(screen.getByText(/提前 12 天预警/)).toBeVisible();
-  expect(screen.getByLabelText('概览来向')).not.toHaveTextContent('sales_order_no');
+  await waitFor(() => expect(screen.getByLabelText('概览来向')).not.toHaveTextContent('sales_order_no'));
   expect(screen.queryByRole('dialog', { name: '经营单据明细' })).not.toBeInTheDocument();
   expect(list.queryByRole('button', { name: '0000' })).not.toBeInTheDocument();
   expect(list.getByRole('columnheader', { name: /未发件数/ })).toHaveAttribute('aria-sort', 'descending');
@@ -232,7 +232,7 @@ test.each([false, true])('概览刷新以新范围清理选中项，导出时拦
       await waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
     }
     expect(await within(screen.getByRole('group', { name: '经营风险', exact: true })).findByRole('button', { name: /^已确认延期单数\s*1\s*单$/ })).toBeVisible();
-    expect(screen.getByLabelText('概览来向')).not.toHaveTextContent('sales_order_no');
+    await waitFor(() => expect(screen.getByLabelText('概览来向')).not.toHaveTextContent('sales_order_no'));
     if (race) await act(async () => { deliverStale(available); });
     expect(screen.queryByRole('dialog', { name: '经营单据明细' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '0000' })).not.toBeInTheDocument();
