@@ -38,7 +38,7 @@
      - 补齐并统一全站 **8 类历史列表与全局「变更与追溯总览」分页筛选接口**（10 万行级 ≤ 1.0 秒；既有列表端点保持原响应结构兼容并通过 `X-Total-Count` 头返回总数，新增总览端点统一返回 `{items, total, limit, offset}`），同时补齐首页驾驶舱 4 张经营风险 KPI 汇总后端接口，供 `Spec-05` 前端直接消费；
      - 交付后端一键创建 **「华兴精密机械有限公司」** 动态相对日期实景演示工作空间引擎（按真实四层岗位分工预置 FDE / 财务专员 / 销售专员 / 商务专员 / 财务总监 / 销售总监 / 老板 7 账号 + 6 条 OTC 故事线，普通企业账号调用返 `403`，供 FDE 超管弹窗与 CLI 同源调用），同步升级 `backend/tests/fixtures/otc/otc-workbook.xlsx` 与生成脚本 `generate.py`，并构建跨模块端到端沙箱回归用例（标注 `@pytest.mark.slow`）。
 - **延后处理**：
-  - 前端 `Ant Design 5 + ProLayout` 三中心壳层、站内统一对话基础壳、驾驶舱与 8 类历史前端页面 → 见 [Spec-05](../planned/05-frontend-antd-history-panorama-and-demo-sandbox.md)（`0.0.5`）；
+  - 前端 `Ant Design 5 + ProLayout` 三中心壳层、站内统一对话基础壳、驾驶舱与 8 类历史前端页面 → 见 [Spec-05](../implement/05-frontend-antd-history-panorama-and-demo-sandbox.md)（`0.0.5`）；
   - `ontology_core` 独立子包、通用多指标裁决、交付承诺与多主体 → 见 [Spec-06a](../planned/06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）。
 
 引用术语与决策：[GLOSSARY.md](../../GLOSSARY.md)、[PRD-v2](../../docs/PRD-v2.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)、[ADR-0007](../../docs/adr/0007-four-container-worker-tech-lock-and-eval-governance.md)、[Tech Lock](../../docs/tech-lock.md)。
