@@ -54,9 +54,9 @@ const groups: Group[] = [
   ] },
   { path: 'data', name: '数据中心', icon: Database, routes: [
     { path: paths.sources, name: '数据源与落仓', Page: dataRoutes.sources,
-      permissions: ['ingestion:read', 'ingestion:upload', 'ingestion:datasource:create', 'ingestion:datasource:sync'] },
+      permissions: ['ingestion:read', 'ingestion:upload', 'ingestion:datasource:create', 'ingestion:datasource:sync'], workspaceLink: true },
     { path: paths.dataQuality, name: '体检与 Data Gap', Page: dataRoutes.quality,
-      permissions: ['ingestion:quality:read', 'ingestion:quality:run', 'ingestion:quality:export', 'ingestion:gap:read', 'ingestion:gap:write'] },
+      permissions: ['ingestion:quality:read', 'ingestion:quality:run', 'ingestion:quality:export', 'ingestion:gap:read', 'ingestion:gap:write'], workspaceLink: true },
     { path: paths.dataMapping, name: '对象与表映射', Page: dataRoutes.mapping,
       permissions: ['ontology:mapping:read'], authorize: canReadMapping },
     { path: paths.dataMetrics, name: '指标口径裁决', Page: dataRoutes.rulings,
@@ -107,6 +107,7 @@ export function findMenu(profile: Profile, keyword: string) {
 }
 
 export function homeFor(profile: Profile) {
-  return profile.is_fde_admin ? paths.organization
-    : findMenu(profile, '').find((entry) => entry.path !== assistantRoute.path)?.path ?? paths.overview;
+  if (profile.is_fde_admin) return paths.organization;
+  const accessible = registry.filter((entry) => pageAllows(entry, profile));
+  return accessible.find((entry) => entry !== assistantRoute)?.path ?? accessible[0]?.path ?? '/';
 }

@@ -1,6 +1,6 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { FormDrawer, WorkbenchDrawer } from '../../components/WorkbenchDrawer';
+import { useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { FormDrawer, useDiscardChanges, WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { Button, Feedback, Field } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation } from '../../lib/use-resource';
@@ -13,10 +13,11 @@ import { ArchiveBoundary, ConfirmDelete, FdeResourceState, ToolLink } from './sh
 import { AttachmentTransferAction } from './TransferAttachment';
 
 type RecordToDelete = { kind: 'note'; value: ArchiveNote } | { kind: 'attachment'; value: ArchiveAttachment };
+export type ProcessDrawerHandle = { requestClose: (action: () => void) => void };
 
-export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange }: {
+export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange, ref }: {
   drawerId: string; item: ChecklistItem; api: Api; transfer: AttachmentTransfer;
-  onClose: () => void; onChange: () => void;
+  onClose: () => void; onChange: () => void; ref: Ref<ProcessDrawerHandle>;
 }) {
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState('');
@@ -24,17 +25,18 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
   const [deleting, setDeleting] = useState<RecordToDelete>();
   const heading = useRef<HTMLHeadingElement>(null);
   const changes = useMutation();
+  const discard = useDiscardChanges();
   const itemPath = `${fdePaths.items}/${item.id}`;
   const notes = useFdeResource<ArchiveNote[]>(api, `${itemPath}/notes`, revision);
   const attachments = useFdeResource<ArchiveAttachment[]>(api, `${itemPath}/attachments`, revision);
   const canChange = !changes.pending && !item.deletion_pending;
 
-  useEffect(() => {
-    if (window.matchMedia?.('(width < 1180px)').matches) {
-      heading.current?.scrollIntoView?.({ block: 'nearest' });
-    }
-    heading.current?.focus({ preventScroll: true });
-  }, []);
+  const blocked = changes.pending || Boolean(editing || deleting);
+  function requestClose(action: () => void) {
+    if (!blocked) discard(draft.length > 0, action);
+  }
+  useImperativeHandle(ref, () => ({ requestClose }));
+  const dismiss = blocked ? undefined : () => requestClose(onClose);
 
   function refresh() {
     setRevision((value) => value + 1);
@@ -69,12 +71,20 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
     }
   }
 
-  return <WorkbenchDrawer title="核对项留痕" inline hideClose autoFocus={false} onDismiss={onClose}>
+  function focusHeading(open: boolean) {
+    if (!open) return;
+    if (window.matchMedia?.('(width < 1180px)').matches) {
+      heading.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+    heading.current?.focus({ preventScroll: true });
+  }
+
+  return <WorkbenchDrawer title="核对项留痕" inline hideClose autoFocus={false} onDismiss={dismiss} afterOpenChange={focusHeading}>
     <div id={drawerId}>
     <ArchiveBoundary />
     <div className="fde-drawer-heading">
       <h2 ref={heading} tabIndex={-1}>{item.title}</h2>
-      <Button aria-label="关闭留痕" onClick={onClose}><X size={16} aria-hidden="true" /></Button>
+      <Button aria-label="关闭留痕" disabled={blocked} onClick={dismiss}><X size={16} aria-hidden="true" /></Button>
     </div>
     <div className="fde-drawer-body">
       <section className="fde-guide">

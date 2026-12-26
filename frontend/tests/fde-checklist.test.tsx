@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
@@ -188,9 +188,23 @@ describe('FDE 核对表与过程档案', () => {
     const controlled = document.getElementById(trigger.getAttribute('aria-controls')!);
     expect(controlled).not.toBeNull();
     expect(region).toContainElement(controlled);
-    expect(drawer.getByRole('heading', { name: originalTitle })).toHaveFocus();
+    await waitFor(() => expect(drawer.getByRole('heading', { name: originalTitle })).toHaveFocus());
     expect(drawer.getByText('内部过程档案 · 默认绝不进入企业员工问答与 MCP 检索')).toBeVisible();
     await user.type(drawer.getByLabelText('添加过程备注'), '经办人已核对');
+    await user.click(drawer.getByRole('button', { name: '关闭留痕' }));
+    const discardTitle = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    const confirmation = discardTitle.closest<HTMLElement>('[role="dialog"]')!;
+    const discard = within(confirmation);
+    await user.click(discard.getByRole('button', { name: '继续编辑' }));
+    expect(drawer.getByLabelText('添加过程备注')).toHaveValue('经办人已核对');
+    await waitFor(() => {
+      if (discardTitle.isConnected) {
+        expect(confirmation).toHaveClass('ant-zoom-leave-active');
+        // jsdom 使用 rc-motion 的 WebKit 事件名，且不会自行完成 CSS 动画。
+        fireEvent(confirmation, new Event('webkitAnimationEnd', { bubbles: true }));
+      }
+      expect(discardTitle).not.toBeInTheDocument();
+    });
     await user.click(drawer.getByRole('button', { name: '添加备注' }));
     expect(await drawer.findByText('经办人已核对')).toBeVisible();
     expect(await screen.findByText('备注 1')).toBeVisible();

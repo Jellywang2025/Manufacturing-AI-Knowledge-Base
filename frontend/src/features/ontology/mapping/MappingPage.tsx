@@ -369,10 +369,10 @@ function MappingDrawer({ mode, check, versions, versionId, onVersion, record, on
 
 function AllocationTable({ value, onPage }: { value: Validation; onPage: (page: number) => void }) {
   const { allocation_page: page, allocation_page_size: size, allocation_count: count } = value;
-  const pages = Math.max(1, Math.ceil(count / size));
   return <div className="mapping-allocations">
     <h3>合产分配</h3>
-    {value.allocation_preview.length ? <BusinessTable id="allocations" rows={value.allocation_preview} rowKey="work_order_no" columns={[
+    <BusinessTable id="allocations" rows={value.allocation_preview} rowKey="work_order_no"
+      remote={{ page, size, total: count, fixedSize: true, onPage }} empty="本页暂无工单" columns={[
       { title: '工单', dataIndex: 'work_order_no', copyable: true },
       { title: '完工数量', dataIndex: 'completed_quantity', align: 'right' },
       { title: '已分配订单', key: 'allocations', render: (_, work) => work.allocations.length
@@ -381,11 +381,6 @@ function AllocationTable({ value, onPage }: { value: Validation; onPage: (page: 
         </li>)}</ul> : '—' },
       { title: '待分配', dataIndex: 'unallocated_quantity', align: 'right', render: (_, work) =>
         <span className={Number(work.unallocated_quantity) > 0 ? 'mapping-pending' : ''}>{work.unallocated_quantity}</span> },
-    ]} /> : <p className="muted">本页暂无工单。</p>}
-    {(pages > 1 || page > 1) && <div className="mapping-actions">
-      <Button disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</Button>
-      <span className="muted">第 {page} 页 · 共 {count} 张工单</span>
-      <Button disabled={page >= pages} onClick={() => onPage(page + 1)}>下一页</Button>
-    </div>}
+    ]} />
   </div>;
 }

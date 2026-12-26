@@ -88,18 +88,25 @@ function WorkspaceSelection({ token, logout, profile, available }: {
   const [preferredWorkspace, setWorkspace] = useState<number | null>(null);
   const [switching, setSwitching] = useState(false);
   const [createdWorkspaces, setCreatedWorkspaces] = useState<Workspace[]>([]);
-  const workspaces = [...available, ...createdWorkspaces.filter((item) => !available.some((workspace) => workspace.id === item.id))];
+  const workspaces = profile.is_fde_admin
+    ? [...available, ...createdWorkspaces.filter((item) => !available.some((workspace) => workspace.id === item.id))]
+    : available.filter((item) => item.id === profile.workspace_id);
   const workspaceFromLink = profile.is_fde_admin && routeAt(location.pathname)?.workspaceLink
     ? new URLSearchParams(location.search).get('workspace') : null;
-  const workspace = workspaces.find((item) => String(item.id) === workspaceFromLink)
-    ?? workspaces.find((item) => item.id === preferredWorkspace)
-    ?? workspaces.find((item) => item.id === profile.workspace_id)
-    ?? workspaces[0];
+  const linkedWorkspace = workspaces.find((item) => String(item.id) === workspaceFromLink);
+  const workspace = workspaceFromLink !== null ? linkedWorkspace
+    : workspaces.find((item) => item.id === preferredWorkspace)
+      ?? workspaces.find((item) => item.id === profile.workspace_id)
+      ?? workspaces[0];
   const home = homeFor(profile);
   const homeReached = location.pathname === home && !location.search && !location.hash;
   useEffect(() => {
     if (switching && homeReached) setSwitching(false);
   }, [switching, homeReached]);
+  const linkedId = linkedWorkspace?.id;
+  useEffect(() => {
+    if (linkedId !== undefined) setWorkspace(linkedId);
+  }, [linkedId]);
 
   function switchWorkspace(id: number) {
     if (workspace?.id === id) return;
@@ -111,9 +118,9 @@ function WorkspaceSelection({ token, logout, profile, available }: {
   // 在地址和工作空间同时切换前卸载旧壳层，避免旧地址被登记成新工作空间的页签。
   if (switching && !homeReached) return <main className="login-page" aria-busy="true"><Spin aria-label="正在切换工作空间" /></main>;
 
-  return <ScopedWorkbench key={workspace?.id ?? 'none'} token={token} logout={logout} profile={profile}
+  return <ScopedWorkbench key={`${profile.user_id}:${workspace?.id ?? 'none'}`} token={token} logout={logout} profile={profile}
     workspace={workspace} workspaces={workspaces} home={home} onWorkspace={switchWorkspace}
-    wrongWorkspace={workspaceFromLink !== null && workspaceFromLink !== String(workspace?.id)}
+    wrongWorkspace={workspaceFromLink !== null && !linkedWorkspace}
     onWorkspaceCreated={(created) => {
       setCreatedWorkspaces((current) => [...current, created]);
       switchWorkspace(created.id);
@@ -140,9 +147,11 @@ function ScopedWorkbench({ token, logout, profile, workspace, workspaces, home, 
 
   return <QueryClientProvider client={scope.client}><Routes>
     <Route element={<Workbench context={context} home={home} onWorkspace={onWorkspace} />}>
-      <Route index element={<Navigate to={home} replace />} />
+      <Route index element={home === '/' ? <PageResult status={403} home={home}
+        description="当前账号没有可进入的工作台页面" /> : <Navigate to={home} replace />} />
       {registry.map((entry) => <Route key={entry.path} path={entry.pattern ?? entry.path}
-        element={pageAllows(entry, profile) ? <entry.Page context={context} /> : <PageResult status={403} home={home} />} />)}
+        element={wrongWorkspace ? <PageResult status={403} home={home} description="无法访问链接指定的企业工作空间" />
+          : pageAllows(entry, profile) ? <entry.Page context={context} /> : <PageResult status={403} home={home} />} />)}
       <Route path="*" element={<PageResult status={404} home={home} />} />
     </Route>
   </Routes></QueryClientProvider>;

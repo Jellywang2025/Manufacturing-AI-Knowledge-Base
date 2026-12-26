@@ -21,14 +21,15 @@ function identity(api: Api) {
   return key;
 }
 
-export function useResource<T>(api: Api, path: string | null, revision = 0, keepPrevious = false, refreshOnFocus = false) {
+function useQueryResource<T>(api: Api, path: string | null, revision: number, keepPrevious: boolean,
+  refreshOnFocus: boolean, load: (path: string, signal: AbortSignal) => Promise<T>, category = 'resource') {
   const client = useContext(QueryClientContext) ?? standaloneClient;
   const key = identity(api);
   const result = useQuery({
-    queryKey: ['resource', key, path, revision],
+    queryKey: [category, key, path, revision],
     enabled: path !== null,
     refetchOnWindowFocus: refreshOnFocus,
-    queryFn: ({ signal }) => api<T>(path!, { signal }),
+    queryFn: ({ signal }) => load(path!, signal),
     placeholderData: keepPrevious ? (previous, query) =>
       query?.queryKey[1] === key && query.queryKey[2] === path ? previous : undefined : undefined,
   }, client);
@@ -36,7 +37,24 @@ export function useResource<T>(api: Api, path: string | null, revision = 0, keep
     value: result.data,
     error: result.isError ? errorMessage(result.error) : undefined,
     errorStatus: result.error instanceof ApiError ? result.error.status : undefined,
+    pending: result.isPending,
   };
+}
+
+export function useResource<T>(api: Api, path: string | null, revision = 0, keepPrevious = false, refreshOnFocus = false) {
+  return useQueryResource(api, path, revision, keepPrevious, refreshOnFocus, (url, signal) => api<T>(url, { signal }));
+}
+
+export function usePagedResource<T>(api: Api, path: string, revision = 0) {
+  return useQueryResource(api, path, revision, false, false, async (url, signal) => {
+    let total: string | null = null;
+    const items = await api<T[]>(url, { signal, headers: (headers) => { total = headers.get('X-Total-Count'); } });
+    const count = Number(total);
+    if (total === null || !Number.isSafeInteger(count) || count < items.length) {
+      throw new ApiError(502, '列表总数不可用，请刷新后重试。');
+    }
+    return { items, total: count };
+  }, 'paged-resource');
 }
 
 export function useMutation() {

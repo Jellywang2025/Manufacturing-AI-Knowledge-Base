@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -29,6 +29,7 @@ function setupSession(admin: boolean, handle?: (path: string, request?: RequestI
 }
 
 test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工作台', async () => {
+  await import('../src/features/system/Organization');
   let changed = false;
   const fetch = setupSession(true, (path, request) => {
     if (path.endsWith('/auth/login')) return json({ access_token: changed ? 'current-token' : 'initial-token', must_change_password: !changed });
@@ -55,6 +56,8 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
   await user.type(screen.getByLabelText('用户名'), 'fde_admin');
   await user.type(screen.getByLabelText('密码'), 'updated123');
   await user.click(screen.getByRole('button', { name: '登录' }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/workspaces',
+    expect.objectContaining({ method: 'GET', headers: expect.any(Headers) })));
   expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
   const navigation = screen.getByRole('navigation', { name: '工作台导航' });
   for (const label of ['业务中心', '知识中心', '数据中心', '开放与权限', 'FDE 入企治理']) {
@@ -86,6 +89,34 @@ test('未分配角色的企业账号在顶栏显示企业成员', async () => {
   mount();
   const header = within(await screen.findByRole('group', { name: '全局操作' }));
   expect(header.getByText('企业成员')).toBeVisible();
+});
+
+test.each([
+  { permissions: ['knowledge:read'], heading: '企业资料库', denied: false },
+  { permissions: ['ontology:mapping:read'], heading: '对象与表映射', denied: true },
+  { permissions: [], heading: '', denied: true },
+])('固定首页按页面准入选择，权限 $permissions', async ({ permissions, heading, denied }) => {
+  const fetcher = vi.fn(async (path: string) => {
+    if (path === '/api/v1/auth/me') return json({
+      workspace_id: 1, user_id: 17, username: 'operator', is_fde_admin: false, permissions,
+      role_ids: [], dept_id: null, dept_descendants: [], data_scope: 'SELF_ONLY',
+    });
+    if (path === '/api/v1/workspaces') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
+    return json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  sessionStorage.setItem('makb.session', 'employee-session');
+  mount();
+  if (denied) {
+    expect(await screen.findByText('当前账号没有可进入的工作台页面')).toBeVisible();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    if (heading) expect(screen.getByRole('link', { name: heading })).toBeVisible();
+    expect(fetcher.mock.calls.some(([path]) => path.includes('/ontology/mappings'))).toBe(false);
+  } else {
+    expect(await screen.findByRole('tab', { name: heading })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: heading })).toBeVisible();
+    expect(screen.getByRole('link', { name: '统一智能对话助手' })).toBeVisible();
+  }
 });
 
 test('部门详情显示完整的父部门和子部门名称', async () => {

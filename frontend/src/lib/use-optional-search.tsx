@@ -19,5 +19,5 @@ export function useOptionalSearch() {
     const next = new URLSearchParams(params);
     if (value) next.set(name, value); else next.delete(name);
     setParams(next);
-  }] as const;
+  }, setParams] as const;
 }

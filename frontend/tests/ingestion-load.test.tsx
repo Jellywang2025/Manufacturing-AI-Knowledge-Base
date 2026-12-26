@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -10,7 +10,7 @@ const batch = {
   storage_key: 'raw-uploads/5/17/original.csv', sheet_name: null,
 };
 
-function openPage(permissions: string[] = [], admin = true) {
+function openPage(permissions: string[] = [], admin = true, ledger?: Array<typeof batch>, path = '/data/sources') {
   sessionStorage.setItem('makb.session', 'session-for-test');
   let failedSync = false;
   const requests = vi.fn(async (url: string, options?: RequestInit) => {
@@ -30,9 +30,21 @@ function openPage(permissions: string[] = [], admin = true) {
       }]);
     }
     if (path === '/ingestion/uploads') return Response.json(batch);
-    if (path === '/ingestion/batches') return Response.json(failedSync ? [
-      { ...batch, batch_id: 19, status: 'failed', row_count: 0 }, batch,
-    ] : [batch]);
+    if (path === '/ingestion/batches') {
+      const items = ledger ?? (failedSync ? [{ ...batch, batch_id: 19, status: 'failed', row_count: 0 }, batch] : [batch]);
+      const status = searchParams.get('status');
+      const keyword = searchParams.get('q');
+      const direction = searchParams.get('row_count_order');
+      const filtered = items.filter((item) => (!status || item.status === status)
+        && (!keyword || item.source_system.includes(keyword)));
+      const ordered = filtered.sort((left, right) => {
+        const difference = left.row_count - right.row_count;
+        return (direction === 'asc' ? difference : direction === 'desc' ? -difference : 0) || right.batch_id - left.batch_id;
+      });
+      const offset = Number(searchParams.get('offset'));
+      const size = Number(searchParams.get('limit')) || items.length;
+      return Response.json(ordered.slice(offset, offset + size), { headers: { 'X-Total-Count': String(filtered.length) } });
+    }
     if (path === '/ingestion/batches/17') return Response.json(batch);
     if (path === '/ingestion/datasources' && options?.method === 'POST') return Response.json({ datasource_id: 3 });
     if (path === '/ingestion/datasources') return Response.json([
@@ -49,9 +61,60 @@ function openPage(permissions: string[] = [], admin = true) {
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal('fetch', requests);
-  render(<MemoryRouter initialEntries={['/data/sources']}><App /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
   return { requests, user: userEvent.setup() };
 }
+
+test('批次远程表头排序重置页码，跨页与页签往返保留服务端结果', async () => {
+  const ledger = Array.from({ length: 26 }, (_, index) => ({
+    ...batch, batch_id: 101 + index, source_system: index === 25 ? '其他来源' : '合成 ERP',
+    row_count: index % 2 ? 10 : 2,
+  }));
+  const { requests } = openPage([], true, ledger, '/data/sources?section=sources&batches.q=合成+ERP&batches.page=2');
+  const grid = within(await screen.findByRole('region', { name: '落仓批次记录' }));
+  const sorter = () => grid.getByRole('columnheader', { name: /^行数/ });
+  const rows = () => grid.getAllByRole('button', { name: /^查看批次 / }).map((button) => Number(button.textContent));
+  const lastRead = () => {
+    const request = requests.mock.calls.filter(([url]) => url.includes('/ingestion/batches?limit=')).at(-1);
+    return new URL(request?.[0] ?? '/', 'http://localhost').searchParams;
+  };
+  await waitFor(() => expect(rows()).toEqual([105, 104, 103, 102, 101]));
+  fireEvent.click(sorter());
+  await waitFor(() => {
+    expect(lastRead().get('row_count_order')).toBe('asc');
+    expect(lastRead().get('offset')).toBe('0');
+    expect(lastRead().get('q')).toBe('合成 ERP');
+    expect(lastRead().get('limit')).toBe('20');
+    expect(rows().slice(0, 2)).toEqual([125, 123]);
+  });
+  fireEvent.click(sorter());
+  await waitFor(() => {
+    expect(lastRead().get('row_count_order')).toBe('desc');
+    expect(rows().slice(0, 2)).toEqual([124, 122]);
+  });
+  fireEvent.click(grid.getByTitle('下一页'));
+  await waitFor(() => {
+    expect(lastRead().get('offset')).toBe('20');
+    expect(rows()).toEqual([109, 107, 105, 103, 101]);
+  });
+  fireEvent.click(screen.getByRole('tab', { name: '组织与权限' }));
+  expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
+  fireEvent.click(screen.getByRole('tab', { name: '数据源与落仓' }));
+  const restored = within(await screen.findByRole('region', { name: '落仓批次记录' }));
+  expect(restored.getByPlaceholderText('筛选列表')).toHaveValue('合成 ERP');
+  await waitFor(() => {
+    expect(restored.getByRole('columnheader', { name: /^行数/ })).toHaveAttribute('aria-sort', 'descending');
+    expect(lastRead().get('offset')).toBe('20');
+    expect(restored.getAllByRole('button', { name: /^查看批次 / }).map((button) => Number(button.textContent)))
+      .toEqual([109, 107, 105, 103, 101]);
+  });
+  fireEvent.click(restored.getByRole('columnheader', { name: /^行数/ }));
+  await waitFor(() => {
+    expect(lastRead().has('row_count_order')).toBe(false);
+    expect(lastRead().get('offset')).toBe('0');
+    expect(restored.getByRole('button', { name: '查看批次 125' })).toBeVisible();
+  });
+});
 
 test('按岗位切换取数清单并查看三行脱敏样例', async () => {
   const { user, requests } = openPage();

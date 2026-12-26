@@ -262,6 +262,7 @@ describe('体检与 Data Gap', () => {
   });
 
   it('关闭登记窗口后消除该次表单错误', async () => {
+    await import('../src/features/ingestion/quality-and-gap/QualityAndGap');
     const { user } = setup();
     await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
     const modal = within(await screen.findByRole('dialog'));
@@ -272,14 +273,22 @@ describe('体检与 Data Gap', () => {
     await user.click(modal.getByRole('button', { name: '保存缺口' }));
     expect(await modal.findByRole('alert')).toHaveTextContent('请填写缺口标题');
     await user.click(modal.getByRole('button', { name: '取消' }));
-    const confirmTitle = await screen.findByText('舍弃未保存的修改？');
-    const confirm = within(confirmTitle.closest<HTMLElement>('[role="dialog"]')!);
+    const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    const confirmation = title.closest<HTMLElement>('[role="dialog"]')!;
+    const confirm = within(confirmation);
     await user.click(confirm.getByRole('button', { name: '继续编辑' }));
     expect(modal.getByRole('alert')).toBeVisible();
-    await waitFor(() => expect(confirmTitle).not.toBeInTheDocument());
+    await waitFor(() => {
+      if (title.isConnected) {
+        expect(confirmation).toHaveClass('ant-zoom-leave-active');
+        // jsdom 使用 rc-motion 的 WebKit 事件名，且不会自行完成 CSS 动画。
+        fireEvent(confirmation, new Event('webkitAnimationEnd', { bubbles: true }));
+      }
+      expect(title).not.toBeInTheDocument();
+    });
     await user.click(modal.getByRole('button', { name: '取消' }));
-    const closingTitle = await screen.findByText('舍弃未保存的修改？');
-    await user.click(within(closingTitle.closest<HTMLElement>('[role="dialog"]')!).getByRole('button', { name: '舍弃' }));
+    const closing = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    await user.click(within(closing.closest<HTMLElement>('[role="dialog"]')!).getByRole('button', { name: '舍弃' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

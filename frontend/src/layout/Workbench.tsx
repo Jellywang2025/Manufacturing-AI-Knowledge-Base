@@ -86,7 +86,7 @@ export function Workbench({ context, home, onWorkspace }: {
       headerContentRender={() => <WorkspacePicker context={context} onChange={onWorkspace} />}
       actionsRender={() => [<Suspense key="account" fallback={<Spin size="small" />}><WorkbenchActions context={context} /></Suspense>]}
       ErrorBoundary={false}>
-      <WorkbenchTabs home={home} profile={profile} reload={reload} />
+      <WorkbenchTabs home={home} profile={profile} reload={reload} wrongWorkspace={context.wrongWorkspace} />
       <div id="workbench-content" className="main-content" tabIndex={-1}>
         <PageContainer title={false} breadcrumb={{ items: crumbs }}>
           <PageBoundary key={`${location.pathname}:${refresh}`} home={home} retry={reload}>

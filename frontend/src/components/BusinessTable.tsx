@@ -1,6 +1,6 @@
 import { ProTable, type ProColumns, type ProTableProps } from '@ant-design/pro-components';
 import { Empty, Input, Skeleton } from 'antd';
-import { useContext, useState } from 'react';
+import { useContext, useState, type ReactNode } from 'react';
 import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import { RefreshPageContext } from '../lib/page-refresh';
 
@@ -18,34 +18,51 @@ type Props<Row extends object> = {
   className?: string;
   loading?: boolean;
   actions?: ProTableProps<Row, GridState>['tableAlertOptionRender'];
+  selection?: ProTableProps<Row, GridState>['rowSelection'];
+  onChange?: ProTableProps<Row, GridState>['onChange'];
+  toolbar?: ReactNode[];
+  remote?: {
+    total: number; page: number; size: number; onPage: (page: number, size: number) => void;
+    keyword?: string; onKeyword?: (keyword: string) => void; fixedSize?: boolean;
+  };
   onFilter?: (row: Row, keyword: string) => boolean;
 };
 
-function DataGrid<Row extends object>({ rows, columns, rowKey, onRefresh, empty, className, loading, actions, onFilter,
+function DataGrid<Row extends object>({ rows, columns, rowKey, onRefresh, empty, className, loading, actions, selection,
+  onChange, toolbar, remote, onFilter,
   state, change }: Props<Row> & { state: GridState; change: (state: GridState) => void }) {
   const reloadPage = useContext(RefreshPageContext);
-  const [selected, select] = useState<React.Key[]>([]);
-  const query = state.keyword.trim().toLocaleLowerCase();
+  const query = remote ? '' : state.keyword.trim().toLocaleLowerCase();
   const visible = query ? rows.filter((row) => onFilter ? onFilter(row, query) :
     columns.some((column) => typeof column.dataIndex === 'string'
       && String(Reflect.get(row, column.dataIndex) ?? '').toLocaleLowerCase().includes(query))) : rows;
-  const current = Math.min(state.page, Math.max(1, Math.ceil(visible.length / state.size)));
-  if (loading) return <div role="status" aria-label="正在读取列表"><Skeleton active /></div>;
+  const current = remote?.page ?? Math.min(state.page, Math.max(1, Math.ceil(visible.length / state.size)));
+  const filter = remote ? remote.onKeyword : (keyword: string) => change({ ...state, keyword, page: 1 });
+  const pageSize = remote?.size ?? state.size;
+  if (loading && !remote) return <div role="status" aria-label="正在读取列表"><Skeleton active /></div>;
 
   return <ProTable<Row, GridState> className={`business-table ${className ?? ''}`}
-    rowKey={rowKey} columns={columns} dataSource={visible} search={false} size="small"
+    rowKey={rowKey} columns={columns} dataSource={visible} search={false} defaultSize="small" loading={loading}
     options={{
       density: true, setting: { draggable: true },
-      reload: onRefresh || reloadPage ? () => { select([]); void (onRefresh ?? reloadPage)?.(); } : false,
+      reload: onRefresh || reloadPage ? () => { void (onRefresh ?? reloadPage)?.(); } : false,
     }}
-    toolBarRender={() => [<Input.Search key="keyword" value={state.keyword} placeholder="筛选列表" allowClear
-      aria-label="筛选列表" onChange={(event) => change({ ...state, keyword: event.target.value, page: 1 })} />]}
-    rowSelection={{ selectedRowKeys: selected, onChange: select }}
+    toolBarRender={() => [
+      ...(toolbar ?? []),
+      ...(filter ? [<Input.Search key="keyword" value={remote?.keyword ?? state.keyword} placeholder="筛选列表" allowClear
+        aria-label="筛选列表" onChange={(event) => filter(event.target.value)} maxLength={remote ? 120 : undefined} />] : []),
+    ]}
+    rowSelection={selection}
+    onChange={onChange}
     tableAlertOptionRender={actions}
     pagination={{
-      current, pageSize: state.size, pageSizeOptions: sizeOptions,
-      showSizeChanger: true, showQuickJumper: true, total: visible.length,
-      onChange: (page, size) => change({ ...state, page: size === state.size ? page : 1, size }),
+      current, pageSize, pageSizeOptions: sizeOptions,
+      showSizeChanger: !remote?.fixedSize, showQuickJumper: true, total: remote?.total ?? visible.length,
+      onChange: (page, size) => {
+        const next = size === pageSize ? page : 1;
+        if (remote) remote.onPage(next, size);
+        else change({ ...state, page: next, size });
+      },
     }}
     scroll={{ x: 'max-content' }} locale={{ emptyText: <Empty description={empty ?? '暂无记录'} /> }} />;
 }
@@ -76,5 +93,6 @@ function LocalTable<Row extends object>(props: Props<Row>) {
 
 export function BusinessTable<Row extends object>(props: Props<Row>) {
   const routed = useInRouterContext();
+  if (props.remote) return <DataGrid {...props} state={initial} change={() => undefined} />;
   return routed ? <UrlTable {...props} /> : <LocalTable {...props} />;
 }

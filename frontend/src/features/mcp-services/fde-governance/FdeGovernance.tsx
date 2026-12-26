@@ -119,7 +119,7 @@ function TokenPanel({ api }: { api: Api }) {
         <dt>本地凭据</dt><dd>在已配置应用运行环境的客户端进程中设置 <code>MAKB_FDE_MCP_TOKEN</code>。</dd>
       </dl>
     </details>
-    {issuing && <FormDrawer title="签发治理令牌" onDismiss={() => { if (!mutation.pending) setIssuing(false); }}>
+    {issuing && <FormDrawer title="签发治理令牌" onDismiss={mutation.pending ? undefined : () => setIssuing(false)}>
       <form className="governance-form" onSubmit={(event) => { event.preventDefault(); issue(); }}>
         <Field label="令牌名称"><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} /></Field>
         <Field label="有效期"><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
@@ -127,7 +127,7 @@ function TokenPanel({ api }: { api: Api }) {
           <option value={30}>30 分钟</option><option value={60}>60 分钟</option>
         </select></Field>
         <Feedback error={mutation.result.error} />
-        <div className="form-actions"><Button disabled={mutation.pending} onClick={() => setIssuing(false)}>取消</Button>
+        <div className="form-actions"><Button data-drawer-dismiss disabled={mutation.pending}>取消</Button>
           <Button type="submit" variant="primary" disabled={!name.trim() || mutation.pending}>确认签发</Button></div>
       </form>
     </FormDrawer>}

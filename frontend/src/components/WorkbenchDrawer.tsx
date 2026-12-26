@@ -1,6 +1,6 @@
 import { DrawerForm } from '@ant-design/pro-components';
 import { App, Drawer, Modal } from 'antd';
-import { useRef, type ReactNode } from 'react';
+import { useCallback, useId, useRef, type ReactNode } from 'react';
 
 const widths = { form: 520, detail: 720, compare: 960 } as const;
 type Width = keyof typeof widths;
@@ -10,24 +10,26 @@ function maxWidth(size: Width) {
   return `min(${widths[size]}px, 100vw)`;
 }
 
-export function WorkbenchDrawer({ title, children, onDismiss, className, size = 'detail', inline = false, hideClose = false, autoFocus = true }: Props & {
-  size?: Width; inline?: boolean; hideClose?: boolean; autoFocus?: boolean;
+export function WorkbenchDrawer({ title, children, onDismiss, className, size = 'detail', inline = false, hideClose = false,
+  autoFocus = true, afterOpenChange }: Props & {
+  size?: Width; inline?: boolean; hideClose?: boolean; autoFocus?: boolean; afterOpenChange?: (open: boolean) => void;
 }) {
-  return <Drawer open autoFocus={autoFocus} title={title} placement="right" width={maxWidth(size)} onClose={onDismiss}
+  const titleId = useId();
+  return <Drawer open autoFocus={autoFocus} title={<span id={titleId}>{title}</span>} aria-labelledby={titleId}
+    placement="right" width={maxWidth(size)} onClose={onDismiss} afterOpenChange={afterOpenChange}
     closable={!hideClose && Boolean(onDismiss)} keyboard={Boolean(onDismiss)} mask={!inline}
     maskClosable={!inline && Boolean(onDismiss)} push={false} className={className}>
     {children}
   </Drawer>;
 }
 
-export function FormDrawer({ title, children, onDismiss, className, size = 'form' }: Props & { size?: Width }) {
+export function useDiscardChanges() {
   const { modal } = App.useApp();
-  const dirty = useRef(false);
   const confirming = useRef(false);
 
-  function close() {
-    if (!onDismiss || confirming.current) return;
-    if (!dirty.current) {
+  return (dirty: boolean, onDismiss: () => void) => {
+    if (confirming.current) return;
+    if (!dirty) {
       onDismiss();
       return;
     }
@@ -36,12 +38,23 @@ export function FormDrawer({ title, children, onDismiss, className, size = 'form
       title: '舍弃未保存的修改？', okText: '舍弃', cancelText: '继续编辑',
       onOk: onDismiss, afterClose: () => { confirming.current = false; },
     });
+  };
+}
+
+export function FormDrawer({ title, children, onDismiss, className, dirty, size = 'form' }: Props & {
+  size?: Width; dirty?: boolean;
+}) {
+  const titleId = useId();
+  const changed = useRef(false);
+  const discard = useDiscardChanges();
+  function close() {
+    if (onDismiss) discard(dirty ?? changed.current, onDismiss);
   }
 
-  return <DrawerForm open title={title} width={maxWidth(size)} component={false} submitter={false}
-    scrollToFirstError drawerProps={{ placement: 'right', onClose: close, className,
+  return <DrawerForm open title={<span id={titleId}>{title}</span>} width={maxWidth(size)} component={false} submitter={false}
+    scrollToFirstError drawerProps={{ placement: 'right', onClose: close, className, 'aria-labelledby': titleId,
       closable: Boolean(onDismiss), keyboard: Boolean(onDismiss), maskClosable: false }}>
-    <div onInputCapture={() => { dirty.current = true; }} onChangeCapture={() => { dirty.current = true; }}
+    <div onInputCapture={() => { changed.current = true; }} onChangeCapture={() => { changed.current = true; }}
       onClickCapture={(event) => {
         if (event.target instanceof Element && event.target.closest('[data-drawer-dismiss]')) {
           event.preventDefault();
@@ -60,7 +73,12 @@ export function FormDrawer({ title, children, onDismiss, className, size = 'form
 }
 
 export function ConfirmDialog({ title, children, onDismiss, className }: Props) {
-  return <Modal open transitionName="" maskTransitionName="" title={title} footer={null} onCancel={onDismiss} className={className}
+  const titleId = useId();
+  const labelDialog = useCallback((label: HTMLSpanElement | null) => {
+    label?.closest('[role="dialog"]')?.setAttribute('aria-labelledby', titleId);
+  }, [titleId]);
+  return <Modal open transitionName="" maskTransitionName="" title={<span id={titleId} ref={labelDialog}>{title}</span>}
+    footer={null} onCancel={onDismiss} className={className}
     closable={Boolean(onDismiss)} keyboard={Boolean(onDismiss)} maskClosable={false} width={440}>
     {children}
   </Modal>;

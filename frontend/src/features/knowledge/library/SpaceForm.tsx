@@ -27,7 +27,7 @@ export function SpaceForm({ api, space, onClose, onSaved }: {
     }, '资料空间已保存');
   }
 
-  return <FormDrawer title={space ? '编辑资料空间' : '新建资料空间'} onDismiss={onClose}>
+  return <FormDrawer title={space ? '编辑资料空间' : '新建资料空间'} onDismiss={mutation.pending ? undefined : onClose}>
     <ResourceState state={directory}>{(people) =>
       <ResourceState state={space ? members : { value: { name: '', member_ids: [] } }}>{(membership) =>
         <form className="form-stack" onSubmit={(event) => submit(event, membership.revision)}>

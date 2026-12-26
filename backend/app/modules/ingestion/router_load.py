@@ -182,6 +182,7 @@ def list_batches(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
     target_table: Annotated[str | None, Query(max_length=128)] = None,
     datasource_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
+    row_count_order: Annotated[Literal["asc", "desc"] | None, Query()] = None,
 ) -> list[BatchView]:
     query = select(IngestionBatch).where(
         IngestionBatch.workspace_id == context.selected_workspace(),
@@ -195,7 +196,12 @@ def list_batches(
         query, at=IngestionBatch.created_at, status=IngestionBatch.status,
         text=(IngestionBatch.filename, IngestionBatch.target_table, IngestionBatch.source_system),
     )
-    rows = page.scalars(db, query, response, IngestionBatch.id.desc())
+    order = (IngestionBatch.id.desc(),)
+    if row_count_order == "asc":
+        order = (IngestionBatch.row_count.asc(), *order)
+    elif row_count_order == "desc":
+        order = (IngestionBatch.row_count.desc(), *order)
+    rows = page.scalars(db, query, response, *order)
     return [BatchView.model_validate(row) for row in rows]
 
 

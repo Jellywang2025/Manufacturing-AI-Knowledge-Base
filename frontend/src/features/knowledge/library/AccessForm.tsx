@@ -141,7 +141,7 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
     }, '文件已上传');
   }
 
-  return <FormDrawer title="上传文件" onDismiss={mutation.pending ? undefined : onClose}>
+  return <FormDrawer title="上传文件" dirty={acl !== initialAcl || undefined} onDismiss={mutation.pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={submit}>
       <Field label="选择文件" hint="支持 PDF、JPG、PNG、TIFF，单份不超过 25 MB。">
         <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" required />
@@ -183,14 +183,16 @@ function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
     }, '授权已保存');
   }
 
-  return <form className="form-stack" onSubmit={submit}>
-    <GrantFields api={api} spaceId={spaceId} acl={acl} setAcl={setAcl} />
-    <Feedback {...mutation.result} />
-    <div className="form-actions">
-      <Button onClick={onClose} disabled={mutation.pending}>取消</Button>
-      <Button type="submit" variant="primary" disabled={mutation.pending}>保存授权</Button>
-    </div>
-  </form>;
+  return <FormDrawer title="文件授权" dirty={acl !== value} onDismiss={mutation.pending ? undefined : onClose}>
+    <form className="form-stack" onSubmit={submit}>
+      <GrantFields api={api} spaceId={spaceId} acl={acl} setAcl={setAcl} />
+      <Feedback {...mutation.result} />
+      <div className="form-actions">
+        <Button data-drawer-dismiss disabled={mutation.pending}>取消</Button>
+        <Button type="submit" variant="primary" disabled={mutation.pending}>保存授权</Button>
+      </div>
+    </form>
+  </FormDrawer>;
 }
 
 export function EditAccessForm(props: {
@@ -199,7 +201,8 @@ export function EditAccessForm(props: {
   const resource = useResource<Acl>(props.api, `${documentPath(props.item.id)}/acl`);
   const spaceId = props.item.space_id;
   if (spaceId == null) return null;
-  return <FormDrawer title="文件授权" onDismiss={props.onClose}>
-    <ResourceState state={resource}>{(value) => <EditAcl {...props} spaceId={spaceId} value={value} />}</ResourceState>
-  </FormDrawer>;
+  return resource.value ? <EditAcl {...props} spaceId={spaceId} value={resource.value} />
+    : <FormDrawer title="文件授权" onDismiss={props.onClose}>
+        {resource.error ? <Feedback error={resource.error} /> : <p role="status">正在读取文件授权…</p>}
+      </FormDrawer>;
 }

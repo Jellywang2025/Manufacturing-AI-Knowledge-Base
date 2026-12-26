@@ -15,6 +15,7 @@ type Locator = {
   count(): Promise<number>;
   first(): Locator;
   innerText(): Promise<string>;
+  press(key: string): Promise<void>;
   waitFor(options?: { state: 'visible' | 'hidden' }): Promise<void>;
 };
 type Page = {
@@ -80,9 +81,24 @@ async function signIn(page: Page, role: 'CHAIR' | 'EMPLOYEE' | 'ADMIN', build: B
   const kind = role === 'ADMIN' ? 'ADMIN' : 'EMPLOYEE';
   await page.getByLabel('密码', { exact: true }).fill(required(`MAKB_E2E_${kind}_PASSWORD`));
   await button(page, '登录').click();
-  await button(page, '退出登录').waitFor();
+  await button(page, '个人中心').waitFor();
   if (role === 'ADMIN') {
-    await page.getByLabel('企业工作空间').selectOption(required('MAKB_E2E_WORKSPACE'));
+    const workspaces = await page.evaluate(async () => {
+      const response = await fetch('/api/v1/workspaces', {
+        headers: { Authorization: `Bearer ${sessionStorage.getItem('makb.session')}` },
+      });
+      if (!response.ok) throw new Error(`读取可用企业工作空间失败，HTTP ${response.status}`);
+      return await response.json() as Array<{ id: number; name: string }>;
+    });
+    const target = workspaces.find(({ id }) => String(id) === required('MAKB_E2E_WORKSPACE'));
+    expect(target, '联测指定企业工作空间可访问').toBeDefined();
+    const select = page.getByRole('combobox', { name: '企业工作空间' });
+    if (workspaces.length > 1) {
+      await select.press('ArrowDown');
+      await page.getByRole('option', { name: target!.name, exact: true }).click();
+    } else {
+      await visible(page, target!.name);
+    }
   }
 }
 

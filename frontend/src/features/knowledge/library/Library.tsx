@@ -34,8 +34,11 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
   const spaces = useResource<Space[]>(api, workspace && (canRead || canManage || canUpload) ? spacesPath : null, revision);
   const detail = useResource<LibraryDocument>(api, workspace && documentId && (canRead || canManage)
     ? documentPath(documentId) : null, revision);
-  const selectedId = detail.value?.space_id ?? Number(search.get('space'));
-  const active = spaces.value?.find((space) => space.id === selectedId) ?? spaces.value?.[0];
+  const requestedSpace = search.get('space');
+  const requestedReview = search.get('review') === '1' && requestedSpace !== null;
+  const selectedId = detail.value?.space_id ?? Number(requestedSpace);
+  const active = spaces.value?.find((space) => space.id === selectedId)
+    ?? (requestedReview ? undefined : spaces.value?.[0]);
   function libraryQuery(spaceId?: string | number) {
     const params = new URLSearchParams();
     if (spaceId !== undefined) params.set('space', String(spaceId));
@@ -45,7 +48,9 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
     return params.size ? `?${params.toString()}` : '';
   }
   const spaceQuery = libraryQuery(active?.id);
-  const reviewScope = manualReview ?? (active && search.get('review') === '1' ? { spaceId: active.id, documentId: undefined } : undefined);
+  const reviewScope = requestedReview
+    ? (active ? { spaceId: active.id, documentId: undefined } : undefined)
+    : manualReview ?? (active && search.get('review') === '1' ? { spaceId: active.id, documentId: undefined } : undefined);
   const documents = useResource<LibraryDocument[]>(api, active && (canRead || canManage)
     ? `${spacesPath}/${active.id}/documents` : null, revision);
   const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout, signal), [token, workspace?.id, logout, signal]);
@@ -63,11 +68,12 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
     {workspace && (canRead || canUpload || canManage) && <>
       <section className="panel library-toolbar" aria-label="资料空间">
         <ResourceState state={spaces}>{(items) => items.length ? <Field label="资料空间">
-          <select value={active?.id} onChange={(event) => {
+          <select value={active?.id ?? ''} onChange={(event) => {
             setNotice(undefined);
             setReviewScope(undefined);
             navigate(`${libraryPath}${libraryQuery(event.target.value)}`);
           }}>
+            {!active && <option value="" disabled>选择资料空间</option>}
             {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
           </select>
         </Field> : <p className="muted">暂无可访问的资料空间。</p>}</ResourceState>
@@ -84,6 +90,7 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
         </div>
       </section>
       <Feedback message={notice} />
+      {requestedReview && spaces.value && !active && <Feedback error="指定的资料空间已不可用或您无权访问。" />}
       {reviewScope && canRead && <ReviewWorkspace key={`${reviewScope.spaceId}-${reviewScope.documentId}-${revision}`}
         api={api} transfer={transfer} spaceId={reviewScope.spaceId} documentId={reviewScope.documentId}
         revision={revision} canReview={canManage && (!reviewScope.documentId || detail.value?.can_manage === true)}

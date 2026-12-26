@@ -123,7 +123,8 @@ function ShareReport({ api, report, onClose, onShared }: {
     </div>}
     <Feedback error={error} />
     <div className="form-actions">
-      <Button onClick={risk ? () => setRisk(undefined) : onClose} disabled={busy}>{risk ? '返回修改' : '取消'}</Button>
+      {risk ? <Button onClick={() => setRisk(undefined)} disabled={busy}>返回修改</Button>
+        : <Button data-drawer-dismiss disabled={busy}>取消</Button>}
       <Button variant={risk ? 'danger' : 'primary'} onClick={() => void submit(Boolean(risk))}
         disabled={busy || !(users.length || departments.length)}>{risk ? '确认分享' : '分享'}</Button>
     </div>

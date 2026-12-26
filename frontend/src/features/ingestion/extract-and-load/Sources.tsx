@@ -1,12 +1,12 @@
-import { Typography } from 'antd';
+import { App, Select, Typography } from 'antd';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { RefreshCw } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Key } from 'react';
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
-import type { Api } from '../../../lib/api';
-import { useMutation, useResource } from '../../../lib/use-resource';
+import { errorMessage, type Api } from '../../../lib/api';
+import { useMutation, usePagedResource, useResource } from '../../../lib/use-resource';
 import { dbNames, formText, ingestionPath, landedMessage, type Batch, type DbType, type Source } from './api';
 import { TargetFields } from './Upload';
 
@@ -122,28 +122,120 @@ function BatchDetail({ api, id, onClose }: { api: Api; id: number; onClose: () =
   </WorkbenchDrawer>;
 }
 
-function BatchLedger({ api, revision }: { api: Api; revision: number }) {
-  const [search, update] = useOptionalSearch();
+function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync: boolean }) {
+  const [search, update, setSearch] = useOptionalSearch();
+  const { modal } = App.useApp();
   const batchId = Number(search.get('batch'));
   const detail = Number.isSafeInteger(batchId) && batchId > 0 ? batchId : undefined;
+  const requestedSize = Number(search.get('batches.size'));
+  const size = [20, 50, 100].includes(requestedSize) ? requestedSize : 20;
+  const requestedPage = Number(search.get('batches.page'));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 && (requestedPage - 1) * size <= 2_147_483_647
+    ? requestedPage : 1;
+  const keyword = search.get('batches.q')?.slice(0, 120) ?? '';
+  const requestedStatus = search.get('batches.status');
+  const status = requestedStatus === 'completed' || requestedStatus === 'failed' || requestedStatus === 'processing'
+    ? requestedStatus : undefined;
+  const order = search.get('batches.order');
+  const query = new URLSearchParams({ limit: String(size), offset: String((page - 1) * size) });
+  if (keyword.trim()) query.set('q', keyword.trim());
+  if (status) query.set('status', status);
+  if (order === 'asc' || order === 'desc') query.set('row_count_order', order);
   const [refresh, setRefresh] = useState(0);
-  const batches = useResource<Batch[]>(api, `${ingestionPath}/batches`, revision + refresh);
+  const reload = () => setRefresh((value) => value + 1);
+  const batches = usePagedResource<Batch>(api, `${ingestionPath}/batches?${query}`, revision + refresh);
+  const selected = useRef<Key[]>([]);
+  const [selectedKeys, select] = useState<Key[]>([]);
+  const [rerunResult, setRerunResult] = useState<string>();
+  const rerun = useMutation();
+  const authority = useRef<AbortController | null>(null);
+  const confirmation = useRef<ReturnType<typeof modal.confirm> | null>(null);
+  useEffect(() => {
+    if (!sync) return;
+    const controller = new AbortController();
+    authority.current = controller;
+    return () => {
+      controller.abort();
+      authority.current = null;
+      confirmation.current?.destroy();
+      confirmation.current = null;
+    };
+  }, [api, sync]);
+
+  function setSelected(keys: Key[]) {
+    selected.current = keys;
+    select(keys);
+  }
+
+  function changeGrid(values: Record<string, string | number | undefined>) {
+    const next = new URLSearchParams(search);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) next.set(`batches.${key}`, String(value)); else next.delete(`batches.${key}`);
+    }
+    setSearch(next);
+  }
+
+  function confirmRerun() {
+    const ids = selected.current.slice();
+    const signal = authority.current?.signal;
+    if (!sync || !signal || !ids.length || rerun.pending || confirmation.current) return;
+    confirmation.current = modal.confirm({
+      title: `重跑所选的 ${ids.length} 个同步批次？`, okText: '重跑', cancelText: '取消',
+      afterClose: () => { confirmation.current = null; },
+      onOk: () => rerun.run(async () => {
+        const failures: string[] = [];
+        for (const id of ids) {
+          signal.throwIfAborted();
+          try {
+            const result = await api<Batch>(`${ingestionPath}/batches/${id}/rerun`, { method: 'POST', signal });
+            if (result.status !== 'completed') failures.push(`批次 ${id} · 未完成落仓`);
+          } catch (error) {
+            signal.throwIfAborted();
+            failures.push(`批次 ${id} · ${errorMessage(error)}`);
+          }
+        }
+        setRerunResult(`已重跑 ${ids.length - failures.length} 个批次${failures.length ? `，${failures.length} 个失败：${failures.join('；')}` : '。'}`);
+        setSelected([]);
+        reload();
+      }, ''),
+    });
+  }
+
   return <Panel title="落仓批次台账">
-    <div className="list-actions"><Button onClick={() => setRefresh((current) => current + 1)}>
+    <div className="list-actions"><Button onClick={reload}>
       <RefreshCw size={14} aria-hidden="true" />刷新台账
     </Button></div>
-    <ResourceState state={batches}>{(items) => items.length ? <div className="table-scroll" tabIndex={0} aria-label="落仓批次记录">
-      <BusinessTable id="batches" rows={items} rowKey="batch_id" onRefresh={() => setRefresh((value) => value + 1)} columns={[
+    <Feedback error={batches.error ?? (sync ? rerun.result.error : undefined)} message={sync ? rerunResult : undefined} />
+    <div className="table-scroll" role="region" tabIndex={0} aria-label="落仓批次记录">
+      <BusinessTable id="batches" rows={batches.value?.items ?? []} rowKey="batch_id" onRefresh={reload}
+        loading={batches.pending}
+        remote={{ total: batches.value?.total ?? 0, page, size, keyword,
+          onPage: (nextPage, nextSize) => changeGrid({ page: nextPage === 1 ? undefined : nextPage, size: nextSize === 20 ? undefined : nextSize }),
+          onKeyword: (q) => { setSelected([]); changeGrid({ q, page: undefined }); } }}
+        toolbar={[<Select key="status" aria-label="批次状态" placeholder="全部状态" virtual={false} allowClear value={status}
+          onChange={(value) => { setSelected([]); changeGrid({ status: value, page: undefined }); }}
+          options={[{ value: 'completed', label: '已落仓' }, { value: 'processing', label: '处理中' },
+            { value: 'failed', label: '落仓失败' }]} />]}
+        onChange={(_, __, sorter, extra) => {
+          if (extra.action !== 'sort' || Array.isArray(sorter)) return;
+          const direction = sorter.order === 'ascend' ? 'asc' : sorter.order === 'descend' ? 'desc' : undefined;
+          changeGrid({ order: direction, page: undefined });
+        }}
+        selection={sync ? { selectedRowKeys: selectedKeys, onChange: setSelected, preserveSelectedRowKeys: true,
+          getCheckboxProps: (item) => ({ disabled: rerun.pending || item.datasource_id === null || item.status === 'processing' }) } : undefined}
+        actions={sync ? () => <Button onClick={confirmRerun} disabled={rerun.pending}>重跑所选批次</Button> : undefined}
+        empty="当前筛选没有落仓批次" columns={[
         { title: '批次', dataIndex: 'batch_id',
           render: (_, item) => <Typography.Text copyable={{ text: String(item.batch_id) }}><Button className="ingestion-detail-button tabular" aria-label={`查看批次 ${item.batch_id}`}
             onClick={() => update('batch', String(item.batch_id))}>{item.batch_id}</Button></Typography.Text> },
         { title: '来源系统', dataIndex: 'source_system', ellipsis: true },
         { title: '目标原始表', dataIndex: 'target_table', render: (_, item) => <code>{item.target_table}</code> },
-        { title: '行数', dataIndex: 'row_count', align: 'right', sorter: (a, b) => a.row_count - b.row_count },
+        { title: '行数', dataIndex: 'row_count', align: 'right', sorter: true,
+          defaultSortOrder: order === 'asc' ? 'ascend' : order === 'desc' ? 'descend' : undefined },
         { title: '状态', dataIndex: 'status', render: (_, item) => <BatchStatus status={item.status} /> },
         { title: '创建时间', dataIndex: 'created_at', render: (_, item) => dateTime.format(new Date(item.created_at)) },
       ]} />
-    </div> : <p className="muted">当前工作空间还没有落仓批次。</p>}</ResourceState>
+    </div>
     {detail !== undefined && <BatchDetail api={api} id={detail} onClose={() => update('batch')} />}
   </Panel>;
 }
@@ -167,6 +259,6 @@ export function Sources({ api, read, configure, sync, revision, refreshBatches }
         </> : <p className="muted">当前工作空间还没有配置只读数据源。</p>}</ResourceState>
       </Panel>}
     </div>
-    {read && <BatchLedger api={api} revision={revision} />}
+    {read && <BatchLedger key={String(sync)} api={api} revision={revision} sync={sync} />}
   </>;
 }

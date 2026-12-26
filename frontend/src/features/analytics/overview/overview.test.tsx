@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -105,12 +105,21 @@ async function expectFirst(name: 'orders' | 'receivables') {
 }
 
 test('AC-01 两个账号从工作台切换置顶视角并在重新进入后独立保持', async () => {
-  installServer();
-  const user = userEvent.setup();
+  const server = installServer();
+  async function pin(option: RegExp, first: 'orders' | 'receivables', account: Account) {
+    const control = screen.getByRole('button', { name: option });
+    expect(control).toBeVisible();
+    expect(control).toBeEnabled();
+    fireEvent.click(control);
+    const preference = first === 'orders' ? 'order_first' : 'receivables_first';
+    await waitFor(() => expect(server.fetch.mock.calls.some(([path, request]) => path === `${api}/preference`
+      && request?.method === 'PUT' && new Headers(request.headers).get('Authorization') === `Bearer overview-${account}`
+      && JSON.parse(String(request.body)).priority === preference)).toBe(true));
+    await expectFirst(first);
+  }
   const sales = await openApp('sales', '/');
   await expectFirst('orders');
-  await user.click(screen.getByRole('button', { name: /回款催收优先/ }));
-  await expectFirst('receivables');
+  await pin(/回款催收优先/, 'receivables', 'sales');
   sales.unmount();
   const reopenedSales = await openApp('sales');
   await expectFirst('receivables');
@@ -118,10 +127,8 @@ test('AC-01 两个账号从工作台切换置顶视角并在重新进入后独�
 
   const finance = await openApp('finance');
   await expectFirst('orders');
-  await user.click(screen.getByRole('button', { name: /回款催收优先/ }));
-  await expectFirst('receivables');
-  await user.click(screen.getByRole('button', { name: /订单跟进优先/ }));
-  await expectFirst('orders');
+  await pin(/回款催收优先/, 'receivables', 'finance');
+  await pin(/订单跟进优先/, 'orders', 'finance');
   finance.unmount();
   await openApp('sales');
   await expectFirst('receivables');
@@ -182,8 +189,7 @@ test('AC-02 销售可看缺项但不能补录，财务无附件保存后看到�
   await openApp('finance');
   await user.click(await screen.findByText('HT-77', { exact: true }));
   await user.click(await screen.findByRole('button', { name: '补充结算依据' }));
-  const title = await screen.findByText('补充结算依据', { selector: '.ant-drawer-title' });
-  const dialog = within(title.closest<HTMLElement>('[role="dialog"]')!);
+  const dialog = within(await screen.findByRole('dialog', { name: '补充结算依据' }));
   const due = dialog.getByLabelText(/到期日/);
   await user.type(due, '2026-05-13');
   await user.type(dialog.getByLabelText(/情况说明/), '与财务核对，余款按约定到期。');

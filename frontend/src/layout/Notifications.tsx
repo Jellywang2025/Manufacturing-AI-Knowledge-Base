@@ -1,6 +1,6 @@
-import { useQueries } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { Alert, Badge, Button, Empty, List, Spin } from 'antd';
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { WorkbenchDrawer } from '../components/WorkbenchDrawer';
 import { ingestionPath, type Batch } from '../features/ingestion/extract-and-load/api';
@@ -62,21 +62,23 @@ async function syncFailures(api: Api, signal: AbortSignal) {
 export function Notifications({ context, open, toggle, icon }: {
   context: PageContext; open: boolean; toggle: () => void; icon: ReactNode;
 }) {
-  const { api, workspace, allows, profile } = context;
-  const sources = useQueries({ queries: [
+  const { api, workspace, allows, profile, wrongWorkspace } = context;
+  const client = useQueryClient();
+  const scope = !wrongWorkspace && workspace ? `${profile.user_id}:${workspace.id}` : undefined;
+  const definitions = [
     {
-      queryKey: ['notifications', 'drafts'], enabled: Boolean(workspace) && profile.is_fde_admin,
+      name: 'drafts', allowed: profile.is_fde_admin,
       queryFn: async ({ signal }: { signal: AbortSignal }): Promise<Notice[]> => {
         const total = await count(api, `${drafts}?status=PENDING&limit=1`, signal);
         return total ? [{ title: '待审 FDE 治理草案', url: paths.fdeGovernance, count: total }] : [];
       },
     },
     {
-      queryKey: ['notifications', 'ocr'], enabled: Boolean(workspace) && allows('knowledge:read') && allows('knowledge:manage'),
+      name: 'ocr', allowed: allows('knowledge:read') && allows('knowledge:manage'),
       queryFn: ({ signal }: { signal: AbortSignal }) => ocrNotices(api, signal),
     },
     {
-      queryKey: ['notifications', 'gaps'], enabled: Boolean(workspace) && allows('ingestion:gap:read'),
+      name: 'gaps', allowed: allows('ingestion:gap:read'),
       queryFn: async ({ signal }: { signal: AbortSignal }): Promise<Notice[]> => {
         const open = await count<DataGap>(api, `${gaps}?status=OPEN&limit=1`, signal);
         const inProgress = await count<DataGap>(api, `${gaps}?status=IN_PROGRESS&limit=1`, signal);
@@ -85,10 +87,25 @@ export function Notifications({ context, open, toggle, icon }: {
       },
     },
     {
-      queryKey: ['notifications', 'sync'], enabled: Boolean(workspace) && allows('ingestion:read'),
+      name: 'sync', allowed: allows('ingestion:read'),
       queryFn: ({ signal }: { signal: AbortSignal }) => syncFailures(api, signal),
     },
-  ] });
+  ];
+  const active = scope ? definitions.filter(({ allowed }) => allowed) : [];
+  const permittedSources = active.map(({ name }) => name).join(',');
+  const sources = useQueries({ queries: active.map(({ name, queryFn }) => ({
+    queryKey: ['notifications', scope, name], queryFn,
+  })) });
+
+  useEffect(() => {
+    const permitted = new Set(permittedSources.split(','));
+    for (const { queryKey } of client.getQueryCache().findAll({ queryKey: ['notifications'] })) {
+      if (queryKey[1] === scope && typeof queryKey[2] === 'string' && permitted.has(queryKey[2])) continue;
+      void client.cancelQueries({ queryKey, exact: true });
+      client.removeQueries({ queryKey, exact: true });
+    }
+  }, [permittedSources, client, scope]);
+
   const notices = sources.flatMap((source) => source.data ?? []);
   const loading = sources.some((source) => source.isLoading);
   const failed = sources.some((source) => source.isError);
@@ -100,6 +117,14 @@ export function Notifications({ context, open, toggle, icon }: {
     toggle();
   }
 
+  function destination(url: string) {
+    if (!profile.is_fde_admin || !workspace) return url;
+    const [path, search] = url.split('?');
+    const params = new URLSearchParams(search);
+    params.set('workspace', String(workspace.id));
+    return `${path}?${params}`;
+  }
+
   return <>
     <Badge dot={notices.length > 0}><Button type="text" aria-label="通知消息中心" title="通知消息中心" icon={icon}
       onClick={openDrawer} /></Badge>
@@ -107,7 +132,7 @@ export function Notifications({ context, open, toggle, icon }: {
       {failed && <Alert type="warning" message="部分通知暂时无法读取" />}
       {loading && <Spin aria-label="正在加载通知" />}
       {notices.length > 0 && <List dataSource={notices} rowKey="url" renderItem={(notice) =>
-        <List.Item><Link to={notice.url} onClick={toggle}>{notice.title}{notice.count !== undefined && `（${notice.count}）`}</Link></List.Item>} />}
+        <List.Item><Link to={destination(notice.url)} onClick={toggle}>{notice.title}{notice.count !== undefined && `（${notice.count}）`}</Link></List.Item>} />}
       {!loading && !failed && !notices.length && <Empty description="没有待处理通知" />}
     </WorkbenchDrawer>}
   </>;

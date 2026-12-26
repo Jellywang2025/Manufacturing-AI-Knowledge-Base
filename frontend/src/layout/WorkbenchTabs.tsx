@@ -1,6 +1,6 @@
 import { Button, Dropdown, Tabs } from 'antd';
 import { Ellipsis } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { pageAllows, routeAt } from '../routes/registry';
 import type { Profile } from '../features/system/types';
@@ -8,11 +8,13 @@ import type { Profile } from '../features/system/types';
 type Tab = { key: string; label: string; url: string };
 type Operation = 'refresh' | 'current' | 'others' | 'right' | 'all';
 
-export function WorkbenchTabs({ home, profile, reload }: { home: string; profile: Profile; reload: () => void }) {
+export function WorkbenchTabs({ home, profile, reload, wrongWorkspace }: {
+  home: string; profile: Profile; reload: () => void; wrongWorkspace: boolean;
+}) {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   const entry = routeAt(pathname);
-  const current = entry && pageAllows(entry, profile)
+  const current = !wrongWorkspace && entry && pageAllows(entry, profile)
     ? { key: entry.path, label: entry.name, url: pathname + search + hash } : undefined;
   const fixed: Tab = { key: home, label: routeAt(home)?.name ?? '首页', url: home };
   const [saved, setSaved] = useState<Tab[]>([]);
@@ -23,13 +25,13 @@ export function WorkbenchTabs({ home, profile, reload }: { home: string; profile
     const route = routeAt(tab.key);
     return route && pageAllows(route, profile);
   });
-  const tabs = [existing.find((tab) => tab.key === home) ?? fixed, ...existing.filter((tab) => tab.key !== home)];
+  const tabs = home === '/' ? existing : [existing.find((tab) => tab.key === home) ?? fixed, ...existing.filter((tab) => tab.key !== home)];
   if (current) {
     const index = tabs.findIndex((tab) => tab.key === current.key);
     if (index < 0) tabs.push(current); else tabs[index] = current;
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!currentKey || !currentLabel || !currentUrl) return;
     setSaved((previous) => {
       const tab = { key: currentKey, label: currentLabel, url: currentUrl };
@@ -38,7 +40,7 @@ export function WorkbenchTabs({ home, profile, reload }: { home: string; profile
     });
   }, [currentKey, currentLabel, currentUrl]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSaved((previous) => {
       const authorized = previous.filter((tab) => {
         const route = routeAt(tab.key);
@@ -62,7 +64,7 @@ export function WorkbenchTabs({ home, profile, reload }: { home: string; profile
       || (operation === 'right' && position <= index));
     setSaved(kept);
     if (currentKey && !kept.some((item) => item.key === currentKey)) {
-      navigate(kept[Math.min(Math.max(index - 1, 0), kept.length - 1)].url, { replace: true });
+      navigate(kept[Math.min(Math.max(index - 1, 0), kept.length - 1)]?.url ?? home, { replace: true });
     }
   }
 
@@ -79,6 +81,7 @@ export function WorkbenchTabs({ home, profile, reload }: { home: string; profile
     };
   }
 
+  if (!tabs.length) return null;
   return <Tabs aria-label="工作台页签" className="workbench-tabs" type="editable-card" hideAdd
     activeKey={currentKey ?? home}
     onChange={(key) => {
