@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
 
@@ -11,7 +11,7 @@ function LocationProbe() {
 }
 
 function open(path: string, permissions: string[], reply: Reply, fde = false, currentPermissions = () => permissions,
-  trackLocation = false) {
+  trackLocation = false, replacement?: string) {
   const fetch = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     if (url.pathname === '/api/v1/auth/me') return Response.json({
@@ -25,7 +25,8 @@ function open(path: string, permissions: string[], reply: Reply, fde = false, cu
   });
   vi.stubGlobal('fetch', fetch);
   sessionStorage.setItem('makb.session', 'synthetic-history-security');
-  render(<MemoryRouter initialEntries={[path]}><App />{trackLocation && <LocationProbe />}</MemoryRouter>);
+  render(<MemoryRouter initialEntries={[path]}><App />{trackLocation && <LocationProbe />}
+    {replacement && <Link to={replacement}>替换恢复地址</Link>}</MemoryRouter>);
   return fetch;
 }
 
@@ -389,9 +390,9 @@ test('当前业务生效记录的单版、两版和恢复权限跟随最新读�
     expect(await drawer().findByRole('region', { name: '变更对比' })).toBeVisible();
     pause = true;
     await act(async () => { window.dispatchEvent(new Event('focus')); });
-    expect(waiting.map(({ id }) => id).sort()).toEqual([7, 8]);
     expect(drawer().queryByRole('region', { name: '变更对比' })).not.toBeInTheDocument();
     expect(drawer().queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
+    await waitFor(() => expect(waiting.map(({ id }) => id).sort()).toEqual([7, 8]));
     await act(async () => { waiting.find(({ id }) => id === 8)?.resolve(Response.json(mappingVersion(8, 'direct'))); });
     expect(drawer().queryByText('来源: 合成生效版本 8')).not.toBeInTheDocument();
     expect(drawer().queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
@@ -461,7 +462,9 @@ test('复审切至历史页签取消待授权恢复，晚到版本不覆盖草�
   }, false, () => mappingGrants, true);
   const user = userEvent.setup();
   try {
-    const restore = await screen.findByRole('button', { name: '恢复为草稿' });
+    expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
+    const recovery = within(screen.getByRole('region', { name: '恢复历史映射' }));
+    const restore = await recovery.findByRole('button', { name: /^恢复为草稿$/ });
     hold = true;
     await user.click(restore);
     await waitFor(() => expect(request).toBeDefined());
@@ -510,6 +513,46 @@ test('复审重新打开映射生效记录选最新版本，刷新后保留主�
   await user.click(drawer().getByRole('button', { name: '刷新记录' }));
   expect(await drawer().findByText('来源: 合成生效版本 7')).toBeVisible();
   expect(drawer().getByLabelText('选择生效记录')).toHaveValue('7');
+});
+
+test('同版恢复地址变为无效对比参数时，拒绝迟到版本并保留当前草稿和地址', async () => {
+  const replacement = '/data/mapping?history.restore=7&history.restorePeer=invalid&history.q=保留新地址';
+  let request: RequestInit | undefined;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  let hold = false;
+  open('/data/mapping?history.restore=7', mappingGrants, (url, options) => {
+    if (url.pathname === mappingApi + '/versions/8') return Response.json(mappingVersion(8, 'direct'));
+    if (url.pathname === mappingApi + '/versions/7') {
+      if (!hold) return Response.json(mappingVersion(7, 'framework'));
+      request = options;
+      return delayed;
+    }
+    return mappingRequest(url);
+  }, false, () => mappingGrants, true, replacement);
+  const user = userEvent.setup();
+  try {
+    expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
+    await user.click(screen.getByRole('checkbox', { name: '框架合同' }));
+    const initial = within(screen.getByRole('region', { name: '恢复历史映射' }));
+    await user.click(await initial.findByRole('button', { name: /^恢复为草稿$/ }));
+    const discard = await screen.findByRole('button', { name: /^舍弃$/ });
+    hold = true;
+    await user.click(discard);
+    await waitFor(() => expect(request).toBeDefined());
+    await user.click(screen.getByRole('link', { name: '替换恢复地址' }));
+    expect(await screen.findByText('当前范围内没有指定的映射版本')).toBeVisible();
+    const address = screen.getByLabelText('工作台测试地址');
+    const latest = address.textContent;
+    expect(latest).toContain('history.restorePeer=invalid');
+    await act(async () => { release(Response.json(mappingVersion(7, 'framework'))); });
+    expect(screen.getByRole('checkbox', { name: '直接合同' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '框架合同' })).toBeChecked();
+    expect(address.textContent).toBe(latest);
+    expect(request?.signal?.aborted).toBe(true);
+  } finally {
+    release(notFound());
+  }
 });
 
 test('UTC 浏览器跨午夜的列表和详情采用筛选及 CSV 的东八区业务日', async () => {
