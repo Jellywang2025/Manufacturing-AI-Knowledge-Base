@@ -203,6 +203,47 @@ test('台账读取权限收回后不得用场景同号事实替代精确合同',
   expect(api).toHaveBeenCalledWith('/knowledge/contracts?contract_no=0005%2B%26&limit=200', expect.any(Object));
 });
 
+test.each([
+  { label: '下划线原值', signed: '2026-12-10_10:00:00', day: '2026-12-10', expected: 'resolved' },
+  { label: 'ISO 周日期原值', signed: '2026-W50-4_10:00:00', day: '2026-12-10', expected: 'resolved' },
+  { label: '后端归一偏移', signed: '2026-12-09T23:59:00+08:72', day: '2026-12-09', expected: 'resolved' },
+  { label: '亚秒边界内', signed: '2026-12-10T15:59:59.999999Z', day: '2026-12-10', expected: 'resolved' },
+  { label: '亚秒偏移跨日', signed: '2026-12-10T16:00:00+00:00:00.500000', day: '2026-12-11', expected: 'rejected' },
+  { label: '权威日优先于可解析的原日期', signed: '2026-12-09', day: '2026-12-11', expected: 'rejected' },
+  { label: '历史日允许', signed: '2026-12-11', day: '2026-12-09', expected: 'resolved' },
+  { label: '原签约日缺失但权威日明确', signed: null, day: '2026-12-10', expected: 'resolved' },
+  { label: '显式空值不回退', signed: '2026-12-10', day: null, expected: 'pending' },
+  { label: '缺签约日但有独立精确原单', signed: null, day: null, expected: 'pending' },
+  { label: '权威日为空但有精确补录', signed: '2026-12-10', day: null, expected: 'pending', supplement: true },
+  { label: '缺签约日和独立原单', signed: null, day: null, expected: 'rejected', noSource: true },
+  { label: '权威日不存在', signed: '2026-12-10', day: '2026-02-30', expected: 'rejected' },
+  { label: '权威日为零年', signed: '2026-12-10', day: '0000-12-10', expected: 'rejected' },
+  { label: '权威日带时间', signed: '2026-12-10', day: '2026-12-10T00:00:00Z', expected: 'rejected' },
+  { label: '权威日含尾部空白', signed: '2026-12-10', day: '2026-12-10\n', expected: 'rejected' },
+])('优先核对合同台账的权威签约业务日 $label', async ({ signed, day, expected, noSource, supplement }) => {
+  const record = { ...contractRows[1], signed_date: signed, signed_business_date: day };
+  let run = sameNumberResult;
+  if (noSource) run = { ...run, evidence: run.evidence.slice(0, 1) };
+  if (supplement) run = { ...run, rows: [run.rows[1]], evidence: [{
+    kind: 'settlement', revision_id: 60, record_id: String(record.id), contract_no: record.contract_no,
+    version: 1, username: '财务专员', created_at: run.generated_at, explanation: '已按原始回单核实。',
+  }] };
+  open(run, '0005+&', true, 'newer-record', [contractRows[0], record]);
+  fireEvent.change(screen.getByLabelText('业务日期'), { target: { value: run.business_date } });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  if (expected === 'rejected') {
+    expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+    expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  } else {
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByRole('button', { name: supplement ? '人工补录说明' : '合同台账 · SRC-5' })).toBeVisible();
+    expect(target.queryByText('73.01')).not.toBeInTheDocument();
+    if (expected === 'pending') expect(target.getByText('签约日待核')).toBeVisible();
+    else expect(target.queryByText('签约日待核')).not.toBeInTheDocument();
+  }
+});
+
 test('业务日没有已确认口径时提供对应配置页入口', async () => {
   open(new ApiError(409, '所选业务日没有生效指标口径，请先确认口径'), '0007+&');
   await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));

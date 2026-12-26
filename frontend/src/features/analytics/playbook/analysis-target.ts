@@ -76,6 +76,15 @@ function signingBusinessDay(value: string) {
   return shifted.toISOString().slice(0, 10);
 }
 
+function contractSigningBusinessDay(record: ContractRecord) {
+  if (!Object.hasOwn(record, 'signed_business_date')) {
+    return record.signed_date == null ? null : signingBusinessDay(record.signed_date);
+  }
+  const day = record.signed_business_date;
+  if (day === null) return null;
+  return typeof day === 'string' && day.length === 10 && signingBusinessDay(day) === day ? day : undefined;
+}
+
 export function matchingFacts(result: Snapshot, target: AnalysisTarget) {
   return result.rows.flatMap((row, index) => {
     if (row.number !== target.number) return [];
@@ -105,11 +114,9 @@ export async function verifyContractFact(
     const record = records.find((candidate) => candidate.id === target.recordId && candidate.contract_no === target.number);
     if (!record) return undefined;
     // 签约日未核实时，只有独立的原单关系或精确补录可确认记录身份。
-    const signingDatePending = record.signed_date == null;
-    if (record.signed_date != null) {
-      const signedDay = signingBusinessDay(record.signed_date);
-      if (signedDay === undefined || signedDay > result.business_date) return undefined;
-    }
+    const signedDay = contractSigningBusinessDay(record);
+    if (signedDay === undefined || (signedDay !== null && signedDay > result.business_date)) return undefined;
+    const signingDatePending = signedDay === null;
     if (settlement && signingDatePending) settlement = { ...settlement, signingDatePending };
     const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
     if (mapping?.id !== result.mapping_version_id) return settlement;

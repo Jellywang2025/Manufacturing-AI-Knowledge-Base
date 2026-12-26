@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.core.pagination import counted_page
 from app.core.policy import current_web_operation_condition, require_current_web_session
 from app.infra.db import Database
+from app.modules.ingestion.quality_values import business_event_date
 from app.modules.knowledge import service
 from app.modules.knowledge.contract_list_queries import (
     contract_rows,
@@ -308,6 +309,7 @@ def list_contracts(
             "source_batch_id": record.source_batch_id,
             "source_record_no": record.source_record_no,
             "signed_date": record.signed_date,
+            "signed_business_date": business_event_date(record.signed_date),
             "contract_amount": record.contract_amount,
             "documents": links[record.id],
         }

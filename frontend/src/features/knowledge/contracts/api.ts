@@ -11,6 +11,7 @@ export type ContractRecord = {
   source_record_no: string | null;
   source_row_no?: number | null;
   signed_date?: string | null;
+  signed_business_date?: string | null;
   contract_amount?: string | null;
   documents: ContractDocument[];
 };
