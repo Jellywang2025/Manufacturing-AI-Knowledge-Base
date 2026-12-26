@@ -2,8 +2,8 @@
 
 - 名称：`frontend-antd-history-panorama-and-demo-sandbox`
 - 版本：`0.0.5`
-- 状态 `planned`
-- 确认记录：2026-12-15 老板确认桌 3（`D3.1`）、桌 5（`D5.1 ~ D5.4` 及全站历史数据全景加强要求）与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 原型演练评审补充锁定 **9 大成熟中后台壳层硬规范**（`ProLayout` 可折叠多级菜单 / 面包屑 / 多标签页 / 声明式路由注册表 / 统一右侧抽屉 / `ProTable` 标准工具栏 / 全局容错与反馈 / 站内统一智能对话基础壳）与 Stitch 22 屏视觉基准。
+- 状态 `implement`
+- 确认记录：2026-12-15 老板确认桌 3（`D3.1`）、桌 5（`D5.1 ~ D5.4` 及全站历史数据全景加强要求）与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 原型演练评审补充锁定 **9 大成熟中后台壳层硬规范**（`ProLayout` 可折叠多级菜单 / 面包屑 / 多标签页 / 声明式路由注册表 / 统一右侧抽屉 / `ProTable` 标准工具栏 / 全局容错与反馈 / 站内统一智能对话基础壳）与 Stitch 22 屏视觉基准；2026-12-26 老板正式拍板启动 0.0.5（Codex gpt-6.3-astra ultra · 全流程临时授权带3轮返修/2次崩溃熔断），正式冻结移入 spec/implement/。
 
 ## 目标和范围
 
@@ -32,9 +32,9 @@
      - `Ctrl+K / Cmd+K` 全局搜索升级为受 `PermissionContext` 约束的「订单号 + 合同号 + 文档标题 + 页面菜单」四合一快搜弹窗，键盘上下键直达详情；本版明确允许新增 1 个轻量只读后端聚合搜索接口 `GET /api/v1/workspaces/{id}/quick-search`（统一走 `PermissionContext` 鉴权过滤，返回有权限的订单号、合同号与文档标题，并与前端声明式菜单注册表合并展示）；
      - 在仅 FDE 超管可见的「工作空间管理」弹窗内新增「创建 OTC 实景演示工作空间」按钮（普通企业账号彻底不可见，严守生产界面零 Mock/演示开关红线），一键生成「华兴精密机械」并自动切换进入，5 分钟内亲手走通 6 条完整 OTC 冲突故事线。
 - **延后处理**：
-  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
-  - 规则/指导书库、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
-  - 外部主流系统受控动作、透明三步举一反三与订单毛利副场景 → 见 [Spec-07](07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
+  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](../planned/06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
+  - 规则/指导书库、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../planned/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
+  - 外部主流系统受控动作、透明三步举一反三与订单毛利副场景 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
 引用术语与决策：[PRD-v2](../../docs/PRD-v2.md)、[视觉与交互设计规范](../../docs/visual-design-spec.md)、[Tech Lock](../../docs/tech-lock.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)。
 
@@ -71,4 +71,4 @@
 
 ## 切片与证据
 
-当前状态为 `planned`（待老板批准后在 `Spec-04b` 合入 `main` 之后移入 `spec/implement/` 并拆出 GitHub Milestone `0.0.5` 工单）。按分级提速规范拆分为 5 张前端与联调切片工单（对应 AC-01 ~ AC-05，仅 AC-05 跨角色权限检索红线保留独立 `ultra` 红灯，合齐后统一跑 1 次 `ultra` 跨模块终审），交付完毕后须由老板亲自点开一键「华兴精密机械」空间 3 分钟走通验收，并同步勾销 [65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 对应条目。
+当前状态为 `implement`（已由老板批准冻结，对应 GitHub Milestone `0.0.5` 与 5 张切片工单）。按分级提速规范拆分为 5 张前端与联调切片工单（对应 AC-01 ~ AC-05，仅 AC-05 跨角色权限检索红线保留独立 `ultra` 红灯，合齐后统一跑 1 次 `ultra` 跨模块终审），交付完毕后须由老板亲自点开一键「华兴精密机械」空间 3 分钟走通验收，并同步勾销 [65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 对应条目。
