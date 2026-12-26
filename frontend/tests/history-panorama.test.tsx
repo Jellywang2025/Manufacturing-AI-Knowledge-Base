@@ -98,8 +98,12 @@ test('审计字段前后值与中文动作来自实际详情契约，CSV 沿用�
     expect(screen.getByText('192.0.2.5')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '查看审计 82' }));
     expect(await screen.findByRole('heading', { name: '变更对比' })).toBeVisible();
-    expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('仓储查阅');
-    expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('财务查阅');
+    await waitFor(() => {
+      const diff = screen.getByRole('region', { name: '变更对比' });
+      expect(diff).toBeVisible();
+      expect(diff).toHaveTextContent('仓储查阅');
+      expect(diff).toHaveTextContent('财务查阅');
+    });
     const drawer = screen.getByRole('dialog', { name: '审计日志详情' });
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     await user.click(screen.getByRole('button', { name: '导出 CSV' }));
@@ -146,8 +150,12 @@ test('映射历史比较两份 YAML 并将旧版载入编辑草稿，没有发�
   sessionStorage.setItem('makb.session', 'mapping-history-session');
   render(<MemoryRouter initialEntries={['/history?history.category=mappings&history.before=7&history.after=8&history.compare=1']}><App /></MemoryRouter>);
   expect(await screen.findByRole('heading', { name: '变更对比' })).toBeVisible();
-  expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('历史发货台账');
-  expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('当前发货台账');
+  await waitFor(() => {
+    const diff = screen.getByRole('region', { name: '变更对比' });
+    expect(diff).toBeVisible();
+    expect(diff).toHaveTextContent('历史发货台账');
+    expect(diff).toHaveTextContent('当前发货台账');
+  });
   const user = userEvent.setup();
   await user.click(await screen.findByRole('link', { name: '恢复版本 7 为草稿' }));
   await user.click(await screen.findByRole('button', { name: '恢复为草稿' }));
