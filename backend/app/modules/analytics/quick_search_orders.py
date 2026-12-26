@@ -1,9 +1,11 @@
-from sqlalchemy import case, false, func, literal, or_, select, union_all
+from re import escape
+
+from sqlalchemy import and_, case, false, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.selectable import CTE, Subquery
 
 from app.core.policy import current_web_operation_condition
-from app.infra.raw_warehouse import RawWorkspace
+from app.infra.raw_warehouse import _ESCAPE, RawWorkspace, _decode, _encode
 from app.modules.analytics.schemas import READ
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
@@ -36,8 +38,13 @@ def order_candidates(warehouse: AnalyticsWarehouse, query: str, *, pg: bool) -> 
             continue
         number = trim(source.c[RawWorkspace.quality_field(number_field)], pg)
         contract = trim(source.c[RawWorkspace.quality_field(contract_field)], pg)
+        escaped_number = number.contains(_ESCAPE)
+        # 以完整的原始层编码字符为边界，避免把转义尾部匹配成业务文本。
+        pattern = f"(?i)^(?:[^{_ESCAPE}]|{_ESCAPE}[01])*{escape(_encode(query))}"
         branch = select(number.label("number"), contract.label("contract")).where(
-            number != "", number.icontains(query, autoescape=True),
+            number != "",
+            or_(and_(~escaped_number, number.icontains(query, autoescape=True)),
+                and_(escaped_number, number.regexp_match(pattern))),
         )
         if scope is not None:
             branch = branch.where(or_(false(), *(
@@ -73,7 +80,7 @@ def enabled_contracts(warehouse: AnalyticsWarehouse, orders: CTE, *, pg: bool) -
             paths = enabled if binding.declared_path is None else enabled & {binding.declared_path}
             active = (
                 trim(source.c[RawWorkspace.quality_field(type_field)], pg)
-                .in_([name for name, path in types.items() if path in paths])
+                .in_([_encode(name) for name, path in types.items() if path in paths])
                 if type_field else literal((binding.declared_path or default) in enabled)
             )
             branches.append(
@@ -98,9 +105,10 @@ def visible_order_numbers(
     contracts = enabled_contracts(warehouse, orders, pg=raw.postgres)
     if contracts is None:
         return []
-    return list(db.scalars(
+    numbers = db.scalars(
         select(orders.c.number)
         .join(contracts, contracts.c.number == orders.c.contract)
         .where(current_web_operation_condition(warehouse.context, READ))
         .distinct().order_by(orders.c.number).limit(limit)
-    ))
+    )
+    return [str(_decode(number)) for number in numbers]
