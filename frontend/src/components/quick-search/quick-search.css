@@ -1,0 +1,13 @@
+.workspace-tool-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.workspace-tool-row .workspace-title { max-width: clamp(96px, 16vw, 170px); }
+.quick-search-trigger kbd { padding: 0 4px; border: 1px solid var(--border-default); border-radius: 4px; color: var(--text-muted); font-size: 11px; }
+.quick-search-panel { display: grid; gap: 12px; }
+.quick-search-options { max-height: min(52vh, 380px); overflow-y: auto; }
+.quick-search-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 12px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary); text-align: start; cursor: pointer; }
+.quick-search-option span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.quick-search-option span:last-child { flex: none; color: var(--text-secondary); font-size: 12px; }
+.quick-search-option[aria-selected='true'], .quick-search-option:hover { background: var(--accent-enterprise-bg); }
+.quick-search-status { padding: 8px 2px; color: var(--text-secondary); }
+@media (width < 860px) {
+  .quick-search-trigger :is(kbd, .quick-search-label) { display: none; }
+}
