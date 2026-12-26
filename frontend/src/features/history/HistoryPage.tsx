@@ -33,7 +33,10 @@ export function HistoryArea({ context, pool, auditCategory }: {
 }) {
   const [search, , write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
+  const [listInvalidations, setListInvalidations] = useState(0);
   const refresh = useCallback(() => setRevision((prior) => prior + 1), []);
+  const refreshListAfterDenial = useCallback(() => setListInvalidations((prior) => prior + 1), []);
+  const listRevision = revision + listInvalidations;
   const available = availableHistory(context.profile, pool);
   const permitted = categoryOrder.filter((category) => available.some((kind) => kindCategory(kind) === category));
   const requestedWorkspace = search.get('workspace');
@@ -135,21 +138,21 @@ export function HistoryArea({ context, pool, auditCategory }: {
       <QualityTrend api={context.api} revision={revision} />
     </Suspense>}
     {audit ? <AuditTable key={workspace.id} context={context} url={auditPath + '?' + list}
-      revision={revision} refresh={refresh} open={(auditRow) => open({
+      revision={listRevision} refresh={refresh} open={(auditRow) => open({
         category: 'audit', kind: 'audit', id: auditRow.id, title: auditRow.action_label, status: auditRow.action,
         created_at: auditRow.created_at, actor_id: auditRow.user_id, parent_id: null,
       })}
       toolbar={[<AuditExport key={auditFilter} context={context} filter={auditFilter} />]} remote={remote} />
       : <RecordsTable context={context} category={category}
-        url={'/workspaces/' + workspace.id + '/history?' + list} revision={revision}
+        url={'/workspaces/' + workspace.id + '/history?' + list} revision={listRevision}
         refresh={refresh} open={open} remote={remote}
         choose={mapping ? (slot, id) => change({ [slot]: String(id), compare: undefined }, 'record') : undefined}
         before={before} after={after} compare={() => change({ compare: '1' })} />}
     {comparing && <MappingComparison key={before + '-' + after} context={context} before={before} after={after}
-      close={() => change({ compare: undefined })} />}
+      revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({ compare: undefined })} />}
     {selection && !comparing && <HistoryDetails key={selection.kind + ':' + selection.id + ':' + selection.parent}
       context={context} selection={selection} auditCategory={auditCategory}
-      onQuestionAccessLost={refresh} close={() => change({}, 'record')} />}
+      revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({}, 'record')} />}
   </section>;
 }
 

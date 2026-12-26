@@ -113,12 +113,18 @@ function restoreLink(id: string, context: PageContext) {
   return paths.dataMapping + '?' + params;
 }
 
-export function MappingComparison({ context, before, after, close }: {
-  context: PageContext; before: number; after: number; close: () => void;
+const accessRejected = (status: number | undefined) => status === 401 || status === 403 || status === 404;
+
+export function MappingComparison({ context, before, after, revision, onAccessLost, close }: {
+  context: PageContext; before: number; after: number; revision: number; onAccessLost: () => void; close: () => void;
 }) {
-  const older = useResource<Version>(context.api, endpoints + '/versions/' + before);
-  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after);
-  const error = older.error ?? newer.error;
+  const older = useResource<Version>(context.api, endpoints + '/versions/' + before, revision);
+  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after, revision);
+  const wrongVersion = (older.value !== undefined && older.value.id !== before)
+    || (newer.value !== undefined && newer.value.id !== after);
+  const rejected = wrongVersion || accessRejected(older.errorStatus) || accessRejected(newer.errorStatus);
+  useEffect(() => { if (rejected) onAccessLost(); }, [onAccessLost, rejected]);
+  const error = older.error ?? newer.error ?? (wrongVersion ? '当前范围内没有指定的映射版本' : undefined);
   const versions = older.value?.id === before && newer.value?.id === after
     ? [older.value, newer.value] as const : null;
   return <WorkbenchDrawer title="映射版本对比" size="compare" onDismiss={close}>
@@ -146,16 +152,19 @@ type CitationCheck = {
   anchor?: Pick<Citation, 'document_id' | 'page_no' | 'preview_url'>;
 };
 
-const accessRejected = (status: number | undefined) => status === 401 || status === 403 || status === 404;
-
-function AnswerDetails({ answer, request, context, reject }: {
-  answer: Answer; request: string; context: PageContext; reject: (message: string) => void;
+function AnswerDetails({ answer, request, context, onAccessLost }: {
+  answer: Answer; request: string; context: PageContext; onAccessLost: () => void;
 }) {
   const [reading, setReading] = useState<Reading>({ phase: 'answer', answer });
   const active = useRef<AbortController>(null);
   const api = context.api;
   const answerId = answer.id;
   useEffect(() => () => active.current?.abort(), []);
+  const reject = useCallback((message: string) => {
+    active.current?.abort();
+    setReading({ phase: 'error', message });
+    onAccessLost();
+  }, [onAccessLost]);
 
   const verify = useCallback(async (check?: CitationCheck) => {
     active.current?.abort();
@@ -189,18 +198,6 @@ function AnswerDetails({ answer, request, context, reject }: {
       else setReading({ phase: 'error', message: errorMessage(error) });
     }
   }, [api, answerId, reject, request]);
-
-  useEffect(() => {
-    function recheck() {
-      if (document.visibilityState !== 'hidden') void verify();
-    }
-    window.addEventListener('focus', recheck);
-    document.addEventListener('visibilitychange', recheck);
-    return () => {
-      window.removeEventListener('focus', recheck);
-      document.removeEventListener('visibilitychange', recheck);
-    };
-  }, [verify]);
 
   const source = reading.phase === 'preview' ? reading.source : undefined;
   const id = source?.id;
@@ -237,29 +234,25 @@ function AnswerDetails({ answer, request, context, reject }: {
   </>;
 }
 
-export function HistoryDetails({ context, selection, close, auditCategory, onQuestionAccessLost }: {
+export function HistoryDetails({ context, selection, close, auditCategory, revision, onAccessLost }: {
   context: PageContext; selection: HistorySelection; close: () => void; auditCategory?: AuditCategory;
-  onQuestionAccessLost: () => void;
+  revision: number; onAccessLost: () => void;
 }) {
-  const [denied, setDenied] = useState<string>();
   const kind = selection.kind;
   const url = context.workspace ? detailPath(context.workspace.id, selection, auditCategory) : null;
-  const detail = useResource<unknown>(context.api, url);
-  useEffect(() => {
-    if (kind === 'question' && accessRejected(detail.errorStatus)) onQuestionAccessLost();
-  }, [detail.errorStatus, kind, onQuestionAccessLost]);
-  const rejectQuestion = useCallback((message: string) => {
-    setDenied(message);
-    onQuestionAccessLost();
-  }, [onQuestionAccessLost]);
+  const detail = useResource<unknown>(context.api, url, revision);
   const data = exactRecord(detail.value, selection);
+  const missing = detail.value !== undefined && !data;
+  const rejected = missing || accessRejected(detail.errorStatus);
+  useEffect(() => { if (rejected) onAccessLost(); }, [onAccessLost, rejected]);
   const link = data && sourceLink(selection, data, context);
-  const error = denied ?? detail.error ?? (!url || (detail.value !== undefined && !data) ? '当前范围内没有这条历史记录' : undefined);
+  const error = detail.error ?? (!url || missing ? '当前范围内没有这条历史记录' : undefined);
   const calibration = kind === 'ocr_calibration' && data;
   return <WorkbenchDrawer title={sources[kind].label + '详情'} size={kind === 'audit' || kind === 'mapping_version' ? 'compare' : 'detail'} onDismiss={close}>
     {error ? <Alert type="error" showIcon message={error} /> : data ? <div className="history-record">
       {kind !== 'question' && <Descriptions column={1} size="small" items={summary(kind, data)} />}
-      {kind === 'question' && url && <AnswerDetails answer={data as Answer} request={url} context={context} reject={rejectQuestion} />}
+      {kind === 'question' && url && <AnswerDetails key={revision} answer={data as Answer} request={url}
+        context={context} onAccessLost={onAccessLost} />}
       {kind === 'quality_check' && Array.isArray(data.issues) && <p>发现 {data.issues.length} 项需核查的问题。</p>}
       {kind === 'mapping_version' && typeof data.yaml === 'string' && <>
         <pre tabIndex={0}>{data.yaml}</pre>

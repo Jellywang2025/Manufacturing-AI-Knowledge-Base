@@ -205,6 +205,105 @@ test('详情被撤权时重新读取同空间问答历史的列表和总数', as
   expect(calls).toBe(2);
 });
 
+test.each([
+  { kind: 'report', category: 'business', parent: undefined, permission: 'analytics:report:read', event: 'focus',
+    endpoint: '/analysis/reports/7', dialog: '已保存报告详情', oldText: '已撤回分享的履约报告',
+    restored: '重新授权后取得的履约报告', payload: (text: string) => ({ id: 7, title: text, scene: 'fulfillment', saved_at: day }) },
+  { kind: 'report_share', category: 'business', parent: 17, permission: 'analytics:report:read', event: 'visibilitychange',
+    endpoint: '/analysis/reports/17/share-history', dialog: '报告分享记录详情', oldText: '已撤权分享明细',
+    restored: '重新授权后的分享明细', payload: (text: string) => [{ id: 7, action: 'analytics.report.share',
+      created_at: day, diff: { before: { name: text }, after: {} } }] },
+  { kind: 'ocr_calibration', category: 'supplements', parent: 8, permission: 'knowledge:read', event: 'focus',
+    endpoint: '/knowledge/documents/8/calibration-logs', dialog: 'OCR 校准详情', oldText: '已撤权的原件字段',
+    restored: '复权后取得的原件字段', payload: (text: string) => [{ id: 7, field: text, created_at: day }] },
+] as const)('切回历史重验 $kind 的精确记录，清除旧详情并允许授权恢复', async (entry) => {
+  const params = new URLSearchParams({ 'history.category': entry.category, 'history.kind': entry.kind,
+    'history.record': entry.kind, 'history.id': '7' });
+  if (entry.parent) params.set('history.parent', String(entry.parent));
+  const pending: Array<{ resolve: (value: Response) => void; signal?: AbortSignal | null }> = [];
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  let attempts = 0;
+  let lists = 0;
+  open('/history?' + params, [entry.permission], (url, options) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') {
+      lists += 1;
+      return itemPage([]);
+    }
+    if (url.pathname !== '/api/v1' + entry.endpoint) return notFound();
+    if (entry.kind === 'report_share') expect(url.searchParams.get('event_id')).toBe('7');
+    if (entry.kind === 'ocr_calibration') expect(url.searchParams.get('log_id')).toBe('7');
+    attempts += 1;
+    if (attempts === 1) return Response.json(entry.payload(entry.oldText));
+    return new Promise<Response>((resolve) => pending.push({ resolve, signal: options?.signal }));
+  });
+  const target = entry.event === 'focus' ? window : document;
+  const reenter = () => act(async () => { target.dispatchEvent(new Event(entry.event)); });
+  const current = () => screen.getByRole('dialog', { name: entry.dialog });
+  const drawer = () => within(current());
+  try {
+    await screen.findByRole('dialog', { name: entry.dialog });
+    await waitFor(() => expect(current()).toHaveTextContent(entry.oldText));
+    expect(drawer().getByRole('link', { name: '前往业务页面' })).toBeVisible();
+    await reenter();
+    expect(attempts).toBe(2);
+    expect(current()).not.toHaveTextContent(entry.oldText);
+    expect(drawer().queryByRole('link', { name: '前往业务页面' })).not.toBeInTheDocument();
+    await reenter();
+    expect(attempts).toBe(3);
+    expect(pending[0].signal?.aborted).toBe(true);
+    const status = entry.kind === 'ocr_calibration' ? 404 : 403;
+    await act(async () => { pending[1].resolve(Response.json({ detail: '资料授权已收回' }, { status })); });
+    expect(await drawer().findByText('资料授权已收回')).toBeVisible();
+    await waitFor(() => expect(lists).toBe(4));
+    expect(attempts).toBe(3);
+    await act(async () => { pending[0].resolve(Response.json(entry.payload(entry.oldText))); });
+    expect(current()).not.toHaveTextContent(entry.oldText);
+    expect(drawer().queryByRole('link', { name: '前往业务页面' })).not.toBeInTheDocument();
+    await reenter();
+    await act(async () => { pending[2].resolve(Response.json(entry.payload(entry.restored))); });
+    await waitFor(() => expect(current()).toHaveTextContent(entry.restored));
+    expect(drawer().getByRole('link', { name: '前往业务页面' })).toBeVisible();
+    expect(attempts).toBe(4);
+  } finally {
+    pending.forEach(({ resolve }) => resolve(notFound()));
+    visibility.mockRestore();
+  }
+});
+
+test('切回映射对比时独立复核两份旧版本并撤下旧差异与恢复链接', async () => {
+  const replies: Array<{ id: number; resolve: (value: Response) => void }> = [];
+  const version = (id: number) => ({ id, yaml: `合成版本 ${id}`, draft: {}, created_at: day, created_by: 17 });
+  const requests = new Map<number, number>();
+  open('/history?history.category=mappings&history.before=7&history.after=8&history.compare=1',
+    ['ontology:mapping:read', 'ontology:mapping:activate'], (url) => {
+      if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+      const suffix = url.pathname.match(/\/ontology\/mappings\/versions\/(7|8)$/)?.[1];
+      if (!suffix) return notFound();
+      const id = Number(suffix);
+      const count = (requests.get(id) ?? 0) + 1;
+      requests.set(id, count);
+      if (count === 1) return Response.json(version(id));
+      return new Promise<Response>((resolve) => replies.push({ id, resolve }));
+    });
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  try {
+    expect(await screen.findByRole('region', { name: '变更对比' })).toBeVisible();
+    expect(screen.getByRole('link', { name: '恢复版本 7 为草稿' })).toBeVisible();
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(Array.from(requests.values())).toEqual([2, 2]);
+    expect(screen.queryByRole('region', { name: '变更对比' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: '恢复版本 7 为草稿' })).not.toBeInTheDocument();
+    await act(async () => {
+      replies.forEach(({ id, resolve }) => resolve(id === 7 ? notFound() : Response.json(version(id))));
+    });
+    expect(await screen.findByText('当前范围内没有这条记录')).toBeVisible();
+    expect(screen.queryByRole('link', { name: '恢复版本 8 为草稿' })).not.toBeInTheDocument();
+  } finally {
+    replies.forEach(({ resolve }) => resolve(notFound()));
+    visibility.mockRestore();
+  }
+});
+
 test('UTC 浏览器跨午夜的列表和详情采用筛选及 CSV 的东八区业务日', async () => {
   const path = '/api/v1/system/audit-logs';
   const row = { id: 91, action: 'role.update', action_label: '编辑角色', user_id: 17, actor_name: '合成经办人',
