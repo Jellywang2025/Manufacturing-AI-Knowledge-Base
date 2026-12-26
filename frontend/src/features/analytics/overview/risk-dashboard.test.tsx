@@ -231,7 +231,7 @@ test.each([false, true])('概览刷新以新范围清理选中项，导出时拦
       await userEvent.setup().click(list.getByRole('button', { name: '导出 CSV' }));
       await waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
     }
-    expect(await within(screen.getByRole('group', { name: '经营风险', exact: true })).findByRole('button', { name: /^已确认延期单数\s*1\s*单$/ })).toBeVisible();
+    expect(await within(screen.getByRole('group', { name: /^经营风险$/ })).findByRole('button', { name: /^已确认延期单数\s*1\s*单$/ })).toBeVisible();
     await waitFor(() => expect(screen.getByLabelText('概览来向')).not.toHaveTextContent('sales_order_no'));
     if (race) await act(async () => { deliverStale(available); });
     expect(screen.queryByRole('dialog', { name: '经营单据明细' })).not.toBeInTheDocument();
