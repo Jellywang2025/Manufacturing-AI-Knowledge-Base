@@ -52,7 +52,7 @@ def export_chunks(
 
     async def capture(scope: Scope, receive: Receive, send: Send) -> None:
         async def observe(message: Message) -> None:
-            messages.append(message.copy())
+            messages.append(dict(message))
             if trace is not None and message.get("body") == CSV_HEADER:
                 trace.append("header")
             await send(message)
