@@ -4,6 +4,7 @@ import { useLayoutEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { pageAllows, routeAt } from '../routes/registry';
 import type { Profile } from '../features/system/types';
+import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 
 type Tab = { key: string; label: string; url: string };
 type Operation = 'refresh' | 'current' | 'others' | 'right' | 'all';
@@ -13,6 +14,7 @@ export function WorkbenchTabs({ home, profile, reload, wrongWorkspace }: {
 }) {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
+  const { run } = useWorkbenchNavigation();
   const entry = routeAt(pathname);
   const current = !wrongWorkspace && entry && pageAllows(entry, profile)
     ? { key: entry.path, label: entry.name, url: pathname + search + hash } : undefined;
@@ -54,18 +56,22 @@ export function WorkbenchTabs({ home, profile, reload, wrongWorkspace }: {
     const index = tabs.findIndex((item) => item.key === target);
     if (index < 0) return;
     if (operation === 'refresh') {
-      if (target !== currentKey) navigate(tabs[index].url);
-      reload();
+      run(() => {
+        if (target !== currentKey) void navigate(tabs[index].url);
+        reload();
+      });
       return;
     }
     const kept = tabs.filter((item, position) => item.key === home
       || (operation === 'current' && item.key !== target)
       || (operation === 'others' && item.key === target)
       || (operation === 'right' && position <= index));
-    setSaved(kept);
     if (currentKey && !kept.some((item) => item.key === currentKey)) {
-      navigate(kept[Math.min(Math.max(index - 1, 0), kept.length - 1)]?.url ?? home, { replace: true });
-    }
+      run(() => {
+        setSaved(kept);
+        void navigate(kept[Math.min(Math.max(index - 1, 0), kept.length - 1)]?.url ?? home, { replace: true });
+      });
+    } else setSaved(kept);
   }
 
   function tabMenu(target: string) {

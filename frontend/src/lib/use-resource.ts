@@ -57,6 +57,12 @@ export function usePagedResource<T>(api: Api, path: string, revision = 0) {
   }, 'paged-resource');
 }
 
+export function refreshNotifications(client: QueryClient) {
+  const filters = { queryKey: ['notifications'], type: 'active' as const };
+  void client.cancelQueries(filters);
+  return client.invalidateQueries(filters);
+}
+
 export function useMutation() {
   const client = useContext(QueryClientContext) ?? standaloneClient;
   const [pending, setPending] = useState(false);
@@ -74,7 +80,7 @@ export function useMutation() {
       await mutation.mutateAsync(operation);
       setResult({ message });
       setRevision((value) => value + 1);
-      void client.invalidateQueries({ queryKey: ['notifications'] });
+      void refreshNotifications(client);
     } catch (error) {
       setResult({ error: errorMessage(error) });
     } finally {

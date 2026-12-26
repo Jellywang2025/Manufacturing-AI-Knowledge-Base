@@ -1,7 +1,8 @@
-import { App, Select, Typography } from 'antd';
+import type { ColumnsState } from '@ant-design/pro-components';
+import { App, Button as AntButton, Select, Typography } from 'antd';
 import { BusinessTable } from '../../../components/BusinessTable';
-import { RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent, type Key } from 'react';
+import { ArrowDown, ArrowDownUp, ArrowUp, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent, type Key, type ThHTMLAttributes } from 'react';
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
@@ -122,11 +123,23 @@ function BatchDetail({ api, id, onClose }: { api: Api; id: number; onClose: () =
   </WorkbenchDrawer>;
 }
 
+function BatchHeaderCell({ children, ...props }: ThHTMLAttributes<HTMLTableCellElement>) {
+  const sort = props['aria-sort'];
+  const Icon = sort === 'ascending' ? ArrowUp : sort === 'descending' ? ArrowDown : ArrowDownUp;
+  return <th {...props}>{sort
+    ? <AntButton type="text" size="small" icon={<Icon size={14} aria-hidden="true" />} iconPosition="end">{children}</AntButton>
+    : children}</th>;
+}
+
+const batchTableComponents = { header: { cell: BatchHeaderCell } };
+
 function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync: boolean }) {
   const [search, update, setSearch] = useOptionalSearch();
   const { modal } = App.useApp();
   const batchId = Number(search.get('batch'));
   const detail = Number.isSafeInteger(batchId) && batchId > 0 ? batchId : undefined;
+  const compact = detail !== undefined;
+  const [columns, setColumns] = useState<Record<string, ColumnsState>>({});
   const requestedSize = Number(search.get('batches.size'));
   const size = [20, 50, 100].includes(requestedSize) ? requestedSize : 20;
   const requestedPage = Number(search.get('batches.page'));
@@ -167,12 +180,12 @@ function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync
     select(keys);
   }
 
-  function changeGrid(values: Record<string, string | number | undefined>) {
+  function changeGrid(values: Record<string, string | number | undefined>, replace = true) {
     const next = new URLSearchParams(search);
     for (const [key, value] of Object.entries(values)) {
       if (value) next.set(`batches.${key}`, String(value)); else next.delete(`batches.${key}`);
     }
-    setSearch(next);
+    setSearch(next, { replace });
   }
 
   function confirmRerun() {
@@ -208,6 +221,9 @@ function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync
     <Feedback error={batches.error ?? (sync ? rerun.result.error : undefined)} message={sync ? rerunResult : undefined} />
     <div className="table-scroll" role="region" tabIndex={0} aria-label="落仓批次记录">
       <BusinessTable id="batches" rows={batches.value?.items ?? []} rowKey="batch_id" onRefresh={reload}
+        components={batchTableComponents} compact={compact}
+        columnsState={{ value: compact ? { ...columns, batch_id: { ...columns.batch_id, show: true } } : columns,
+          onChange: compact ? undefined : setColumns }}
         loading={batches.pending}
         remote={{ total: batches.value?.total ?? 0, page, size, keyword,
           onPage: (nextPage, nextSize) => changeGrid({ page: nextPage === 1 ? undefined : nextPage, size: nextSize === 20 ? undefined : nextSize }),
@@ -216,11 +232,6 @@ function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync
           onChange={(value) => { setSelected([]); changeGrid({ status: value, page: undefined }); }}
           options={[{ value: 'completed', label: '已落仓' }, { value: 'processing', label: '处理中' },
             { value: 'failed', label: '落仓失败' }]} />]}
-        onChange={(_, __, sorter, extra) => {
-          if (extra.action !== 'sort' || Array.isArray(sorter)) return;
-          const direction = sorter.order === 'ascend' ? 'asc' : sorter.order === 'descend' ? 'desc' : undefined;
-          changeGrid({ order: direction, page: undefined });
-        }}
         selection={sync ? { selectedRowKeys: selectedKeys, onChange: setSelected, preserveSelectedRowKeys: true,
           getCheckboxProps: (item) => ({ disabled: rerun.pending || item.datasource_id === null || item.status === 'processing' }) } : undefined}
         actions={sync ? () => <Button onClick={confirmRerun} disabled={rerun.pending}>重跑所选批次</Button> : undefined}
@@ -229,11 +240,17 @@ function BatchLedger({ api, revision, sync }: { api: Api; revision: number; sync
           render: (_, item) => <Typography.Text copyable={{ text: String(item.batch_id) }}><Button className="ingestion-detail-button tabular" aria-label={`查看批次 ${item.batch_id}`}
             onClick={() => update('batch', String(item.batch_id))}>{item.batch_id}</Button></Typography.Text> },
         { title: '来源系统', dataIndex: 'source_system', ellipsis: true },
-        { title: '目标原始表', dataIndex: 'target_table', render: (_, item) => <code>{item.target_table}</code> },
-        { title: '行数', dataIndex: 'row_count', align: 'right', sorter: true,
-          defaultSortOrder: order === 'asc' ? 'ascend' : order === 'desc' ? 'descend' : undefined },
+        { title: '目标原始表', dataIndex: 'target_table', hideInTable: compact,
+          render: (_, item) => <code>{item.target_table}</code> },
+        { title: '行数', dataIndex: 'row_count', align: 'right',
+          onHeaderCell: () => ({
+            'aria-sort': order === 'asc' ? 'ascending' : order === 'desc' ? 'descending' : 'none',
+            onClick: () => changeGrid({ order: order === 'asc' ? 'desc' : order === 'desc' ? undefined : 'asc',
+              page: undefined }, false),
+          }) },
         { title: '状态', dataIndex: 'status', render: (_, item) => <BatchStatus status={item.status} /> },
-        { title: '创建时间', dataIndex: 'created_at', render: (_, item) => dateTime.format(new Date(item.created_at)) },
+        { title: '创建时间', dataIndex: 'created_at', hideInTable: compact,
+          render: (_, item) => dateTime.format(new Date(item.created_at)) },
       ]} />
     </div>
     {detail !== undefined && <BatchDetail api={api} id={detail} onClose={() => update('batch')} />}

@@ -1,6 +1,6 @@
 import { DrawerForm } from '@ant-design/pro-components';
 import { App, Drawer, Modal } from 'antd';
-import { useCallback, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, type ReactNode } from 'react';
 
 const widths = { form: 520, detail: 720, compare: 960 } as const;
 type Width = keyof typeof widths;
@@ -25,19 +25,40 @@ export function WorkbenchDrawer({ title, children, onDismiss, className, size = 
 
 export function useDiscardChanges() {
   const { modal } = App.useApp();
-  const confirming = useRef(false);
+  const confirming = useRef<{ destroy: () => void; stay?: () => void } | null>(null);
+  useEffect(() => () => {
+    const previous = confirming.current;
+    confirming.current = null;
+    previous?.destroy();
+    previous?.stay?.();
+  }, []);
 
-  return (dirty: boolean, onDismiss: () => void) => {
-    if (confirming.current) return;
+  return (dirty: boolean, onDismiss: () => void, onStay?: () => void) => {
+    if (confirming.current) {
+      onStay?.();
+      return;
+    }
     if (!dirty) {
       onDismiss();
       return;
     }
-    confirming.current = true;
-    modal.confirm({
+    const { destroy } = modal.confirm({
       title: '舍弃未保存的修改？', okText: '舍弃', cancelText: '继续编辑',
-      onOk: onDismiss, afterClose: () => { confirming.current = false; },
+      onOk: () => {
+        if (confirming.current?.destroy !== destroy) return;
+        confirming.current.stay = undefined;
+        onDismiss();
+      },
+      onCancel: () => {
+        if (confirming.current?.destroy !== destroy) return;
+        confirming.current.stay = undefined;
+        onStay?.();
+      },
+      afterClose: () => {
+        if (confirming.current?.destroy === destroy) confirming.current = null;
+      },
     });
+    confirming.current = { destroy, stay: onStay };
   };
 }
 

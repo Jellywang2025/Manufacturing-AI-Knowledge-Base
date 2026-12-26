@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/app/App';
+import { WorkbenchNavigationProvider } from '../src/lib/workbench-navigation';
 import type { ArchiveAttachment, ArchiveNote, ChecklistItem, ItemStatus, Stage } from '../src/features/fde-checklist/api';
 
 const stages = [
@@ -17,12 +18,18 @@ function RouteProbe() {
   return <output aria-label="当前地址">{useLocation().pathname}</output>;
 }
 
-function openRoute(path: string) {
+function openRoute(path: string, previous?: string) {
   sessionStorage.setItem('makb.session', 'fixture-session');
-  render(<MemoryRouter initialEntries={[path]}><App /><RouteProbe /></MemoryRouter>);
+  const router = createMemoryRouter([{
+    path: '*', element: <WorkbenchNavigationProvider><App /><RouteProbe /></WorkbenchNavigationProvider>,
+  }], { initialEntries: previous ? [previous, path] : [path] });
+  render(<RouterProvider router={router} />);
+  return router;
 }
 
-function fixture(admin: boolean, { populated = false, rejectCompletion = false } = {}) {
+function fixture(admin: boolean, { populated = false, rejectCompletion = false, beforeNoteSave }: {
+  populated?: boolean; rejectCompletion?: boolean; beforeNoteSave?: () => Promise<void>;
+} = {}) {
   const workspace = { id: 27, code: 'factory-a', name: '一号工厂' };
   const profile = {
     is_fde_admin: admin, user_id: 5, username: admin ? '实施工程师' : '生产经办人',
@@ -100,7 +107,10 @@ function fixture(admin: boolean, { populated = false, rejectCompletion = false }
       return json(item);
     }
     if (url.endsWith('/notes') && url.includes('/items/')) {
-      if (method === 'POST') notes.push({ ...note, content: body.content });
+      if (method === 'POST') {
+        await beforeNoteSave?.();
+        notes.push({ ...note, content: body.content });
+      }
       return json(method === 'POST' ? notes.at(-1) : notes, method === 'POST' ? 201 : 200);
     }
     if (url === '/fde/checklists/notes/21') {
@@ -139,6 +149,72 @@ function fixture(admin: boolean, { populated = false, rejectCompletion = false }
 }
 
 describe('FDE 核对表与过程档案', () => {
+  it('从留痕工具或工作台刷新离开前保护原备注', async () => {
+    fixture(true);
+    const user = userEvent.setup();
+    openRoute('/fde/checklists');
+    await user.click(await screen.findByRole('button', { name: originalTitle }));
+    const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
+    const draft = drawer.getByLabelText('添加过程备注');
+    fireEvent.change(draft, { target: { value: '尚未保存的内容' } });
+    await user.click(drawer.getByRole('link', { name: '组织与权限' }));
+    const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    await user.click(screen.getByRole('button', { name: '继续编辑' }));
+    await waitFor(() => {
+      if (title.isConnected) {
+        const dialog = title.closest('[role="dialog"]')!;
+        expect(dialog).toHaveClass('ant-zoom-leave-active');
+        fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+      }
+      expect(title).not.toBeInTheDocument();
+    });
+    expect(draft).toHaveValue('尚未保存的内容');
+    await user.click(screen.getByRole('button', { name: '页签操作' }));
+    await user.click(await screen.findByRole('menuitem', { name: '刷新当前页' }));
+    expect(await screen.findByRole('button', { name: '继续编辑' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '舍弃' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '核对项留痕' })).not.toBeInTheDocument());
+    expect(screen.getByLabelText('当前地址')).toHaveTextContent('/fde/checklists');
+  });
+
+  it('提交中的留痕阻止链接、页签刷新和历史返回，保存后可正常离开', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const requests = fixture(true, { beforeNoteSave: () => pending });
+    const router = openRoute('/fde/checklists', '/system/organization');
+    fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
+    const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
+    const note = drawer.getByLabelText('添加过程备注');
+    fireEvent.change(note, { target: { value: '等待真实保存回执' } });
+    fireEvent.click(drawer.getByRole('button', { name: '添加备注' }));
+    await waitFor(() => expect(requests.mock.calls.some(([url, init]) =>
+      String(url).endsWith('/items/11/notes') && init?.method === 'POST')).toBe(true));
+    fireEvent.click(drawer.getByRole('link', { name: '组织与权限' }));
+    fireEvent.click(screen.getByRole('button', { name: '页签操作' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '刷新当前页' }));
+    await act(async () => { await router.navigate(-1); });
+    expect(screen.getByLabelText('当前地址')).toHaveTextContent('/fde/checklists');
+    expect(note).toBeVisible();
+    expect(note).toHaveValue('等待真实保存回执');
+    expect(screen.queryByRole('button', { name: '舍弃' })).not.toBeInTheDocument();
+    await act(async () => { finish(); });
+    expect(await drawer.findByText('等待真实保存回执', { exact: true })).toBeVisible();
+    fireEvent.click(drawer.getByRole('link', { name: '组织与权限' }));
+    expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
+  });
+
+  it('退出时清除未保存的留痕，不阻止安全卸载', async () => {
+    fixture(true);
+    openRoute('/fde/checklists');
+    fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
+    fireEvent.change(await screen.findByLabelText('添加过程备注'), { target: { value: '退出即清空' } });
+    fireEvent.click(screen.getByRole('button', { name: '个人中心' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '退出登录' }));
+    expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
+    expect(screen.getByLabelText('当前地址')).toHaveTextContent(/^\/$/);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(sessionStorage.getItem('makb.session')).toBeNull();
+  });
   it('筛选阶段、完成核对并支持新增、编辑、跳过及删除', async () => {
     fixture(true);
     const user = userEvent.setup();

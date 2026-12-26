@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
+import type { Batch } from '../src/features/ingestion/extract-and-load/api';
 
 const batch = {
   batch_id: 17, source_system: 'ERP', status: 'completed', target_table: 'raw_orders', row_count: 2,
@@ -10,7 +11,7 @@ const batch = {
   storage_key: 'raw-uploads/5/17/original.csv', sheet_name: null,
 };
 
-function openPage(permissions: string[] = [], admin = true, ledger?: Array<typeof batch>, path = '/data/sources') {
+function openPage(permissions: string[] = [], admin = true, ledger?: Batch[], path = '/data/sources') {
   sessionStorage.setItem('makb.session', 'session-for-test');
   let failedSync = false;
   const requests = vi.fn(async (url: string, options?: RequestInit) => {
@@ -46,6 +47,10 @@ function openPage(permissions: string[] = [], admin = true, ledger?: Array<typeo
       return Response.json(ordered.slice(offset, offset + size), { headers: { 'X-Total-Count': String(filtered.length) } });
     }
     if (path === '/ingestion/batches/17') return Response.json(batch);
+    if (path.startsWith('/ingestion/batches/')) {
+      const found = ledger?.find(({ batch_id }) => path.endsWith(`/${batch_id}`));
+      return found ? Response.json(found) : new Response(null, { status: 404 });
+    }
     if (path === '/ingestion/datasources' && options?.method === 'POST') return Response.json({ datasource_id: 3 });
     if (path === '/ingestion/datasources') return Response.json([
       { datasource_id: 3, source_system: 'ERP', name: '订单库', db_type: 'postgresql', password_masked: '****9876' },
@@ -64,6 +69,41 @@ function openPage(permissions: string[] = [], admin = true, ledger?: Array<typeo
   render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
   return { requests, user: userEvent.setup() };
 }
+
+test('从同路径批次通知清除排序，保留表实例并同步默认结果', async () => {
+  const ledger = [
+    { ...batch, batch_id: 17, row_count: 80 },
+    { ...batch, batch_id: 18, row_count: 1, status: 'failed', datasource_id: 3 },
+  ];
+  const { requests } = openPage([], true, ledger, '/data/sources?section=sources&batches.order=desc');
+  const region = await screen.findByRole('region', { name: '落仓批次记录' });
+  const grid = within(region);
+  await waitFor(() => expect(grid.getByRole('columnheader', { name: /^行数/ })).toHaveAttribute('aria-sort', 'descending'));
+  fireEvent.click(screen.getByRole('button', { name: '通知消息中心' }));
+  fireEvent.click(await screen.findByRole('link', { name: /同步失败 · 批次 18/ }));
+  expect(await screen.findByRole('dialog', { name: '落仓批次 18' })).toBeVisible();
+  await waitFor(() => {
+    expect(requests.mock.calls.some(([url]) => url.endsWith('/ingestion/batches?limit=20&offset=0'))).toBe(true);
+    expect(grid.getByRole('columnheader', { name: /^行数/ })).not.toHaveAttribute('aria-sort', 'descending');
+    expect(grid.getAllByRole('button', { name: /^查看批次 / })[0]).toHaveAccessibleName('查看批次 18');
+  });
+  expect(screen.getByRole('region', { name: '落仓批次记录' })).toBe(region);
+});
+
+test('批次详情收拢实际表列并在关闭后恢复', async () => {
+  openPage([], true, [batch], '/data/sources?section=sources');
+  const grid = within(await screen.findByRole('region', { name: '落仓批次记录' }));
+  const count = () => grid.getAllByRole('columnheader').length;
+  const initial = count();
+  expect(initial).toBeGreaterThan(5);
+  fireEvent.click(await grid.findByRole('button', { name: '查看批次 17' }));
+  const drawer = within(await screen.findByRole('dialog', { name: '落仓批次 17' }));
+  expect(count()).toBeLessThanOrEqual(5);
+  expect(grid.getByRole('button', { name: '查看批次 17' })).toBeVisible();
+  expect(await drawer.findByText('创建时间', { exact: true })).toBeVisible();
+  fireEvent.click(drawer.getByRole('button', { name: '关闭详情' }));
+  expect(count()).toBe(initial);
+});
 
 test('批次远程表头排序重置页码，跨页与页签往返保留服务端结果', async () => {
   const ledger = Array.from({ length: 26 }, (_, index) => ({

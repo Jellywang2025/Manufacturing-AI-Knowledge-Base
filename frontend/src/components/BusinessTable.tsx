@@ -20,6 +20,9 @@ type Props<Row extends object> = {
   actions?: ProTableProps<Row, GridState>['tableAlertOptionRender'];
   selection?: ProTableProps<Row, GridState>['rowSelection'];
   onChange?: ProTableProps<Row, GridState>['onChange'];
+  components?: ProTableProps<Row, GridState>['components'];
+  columnsState?: ProTableProps<Row, GridState>['columnsState'];
+  compact?: boolean;
   toolbar?: ReactNode[];
   remote?: {
     total: number; page: number; size: number; onPage: (page: number, size: number) => void;
@@ -29,7 +32,7 @@ type Props<Row extends object> = {
 };
 
 function DataGrid<Row extends object>({ rows, columns, rowKey, onRefresh, empty, className, loading, actions, selection,
-  onChange, toolbar, remote, onFilter,
+  onChange, toolbar, remote, onFilter, components, columnsState, compact,
   state, change }: Props<Row> & { state: GridState; change: (state: GridState) => void }) {
   const reloadPage = useContext(RefreshPageContext);
   const query = remote ? '' : state.keyword.trim().toLocaleLowerCase();
@@ -44,7 +47,7 @@ function DataGrid<Row extends object>({ rows, columns, rowKey, onRefresh, empty,
   return <ProTable<Row, GridState> className={`business-table ${className ?? ''}`}
     rowKey={rowKey} columns={columns} dataSource={visible} search={false} defaultSize="small" loading={loading}
     options={{
-      density: true, setting: { draggable: true },
+      density: true, setting: compact ? false : { draggable: true },
       reload: onRefresh || reloadPage ? () => { void (onRefresh ?? reloadPage)?.(); } : false,
     }}
     toolBarRender={() => [
@@ -54,6 +57,8 @@ function DataGrid<Row extends object>({ rows, columns, rowKey, onRefresh, empty,
     ]}
     rowSelection={selection}
     onChange={onChange}
+    components={components}
+    columnsState={columnsState}
     tableAlertOptionRender={actions}
     pagination={{
       current, pageSize, pageSizeOptions: sizeOptions,

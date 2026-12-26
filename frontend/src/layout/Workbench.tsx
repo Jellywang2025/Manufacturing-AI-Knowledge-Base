@@ -1,9 +1,12 @@
 import { PageContainer, ProLayout, type MenuDataItem } from '@ant-design/pro-components';
+import { useQueryClient } from '@tanstack/react-query';
 import { Drawer, Spin } from 'antd';
 import { Suspense, useState, useSyncExternalStore } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { BrowserSearchProvider } from '../lib/use-optional-search';
 import { RefreshPageContext } from '../lib/page-refresh';
+import { refreshNotifications } from '../lib/use-resource';
+import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 import { PageBoundary } from '../components/PageResult';
 import { assistantIcon as AssistantIcon, assistantRoute, groupOf, menuAllows, routeAt, visibleNavigation } from '../routes/registry';
 import type { PageContext } from '../routes/page';
@@ -30,6 +33,8 @@ export function Workbench({ context, home, onWorkspace }: {
   context: PageContext; home: string; onWorkspace: (id: number) => void;
 }) {
   const { profile } = context;
+  const queries = useQueryClient();
+  const { run } = useWorkbenchNavigation();
   const location = useLocation();
   const narrow = useViewport(narrowQuery);
   const compact = useViewport(compactQuery);
@@ -51,7 +56,10 @@ export function Workbench({ context, home, onWorkspace }: {
     ...(group ? [{ title: group.name }] : []), { title: current.name },
     ...(current.path !== location.pathname ? [{ title: '详情' }] : []),
   ] : [];
-  const reload = () => setRefresh((value) => value + 1);
+  const reload = () => {
+    setRefresh((value) => value + 1);
+    void refreshNotifications(queries);
+  };
 
   function toggleNavigation() {
     if (narrow) {
@@ -90,7 +98,7 @@ export function Workbench({ context, home, onWorkspace }: {
       <div id="workbench-content" className="main-content" tabIndex={-1}>
         <PageContainer title={false} breadcrumb={{ items: crumbs }}>
           <PageBoundary key={`${location.pathname}:${refresh}`} home={home} retry={reload}>
-            <Suspense fallback={<Spin aria-label="正在加载页面" />}><RefreshPageContext.Provider value={reload}><BrowserSearchProvider><Outlet /></BrowserSearchProvider></RefreshPageContext.Provider></Suspense>
+            <Suspense fallback={<Spin aria-label="正在加载页面" />}><RefreshPageContext.Provider value={() => run(reload)}><BrowserSearchProvider><Outlet /></BrowserSearchProvider></RefreshPageContext.Provider></Suspense>
           </PageBoundary>
         </PageContainer>
       </div>

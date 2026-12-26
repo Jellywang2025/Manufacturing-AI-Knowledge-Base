@@ -1,12 +1,137 @@
 import { QueryClientProvider } from '@tanstack/react-query';
+import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
 import { Notifications } from '../src/layout/Notifications';
-import type { Api } from '../src/lib/api';
+import { ApiError, type Api } from '../src/lib/api';
 import { makeQueryClient } from '../src/lib/use-resource';
 import type { PageContext } from '../src/routes/page';
+
+const notificationPaths = {
+  drafts: '/services/mcp/fde/drafts',
+  ocr: '/knowledge/spaces',
+  gaps: '/ingestion/data-gaps',
+  sync: '/ingestion/batches',
+};
+
+function openNotifications(result: (path: string, options?: Parameters<Api>[1]) => Promise<unknown>) {
+  const client = makeQueryClient();
+  const fetcher = vi.fn(result);
+  const workspace = { id: 2, name: '合成二厂', code: 'plant-two' };
+  const context: PageContext = {
+    profile: { user_id: 8, workspace_id: null, username: 'fde', is_fde_admin: true,
+      role_ids: [], dept_id: null, dept_descendants: [], permissions: [] },
+    workspace, workspaces: [workspace], token: 'test', wrongWorkspace: false,
+    signal: new AbortController().signal, logout: vi.fn(), onWorkspaceCreated: vi.fn(),
+    attachmentTransfer: { download: vi.fn(), upload: vi.fn() },
+    libraryTransfer: { download: vi.fn(), preview: vi.fn(), upload: vi.fn() },
+    reportDownload: vi.fn(), api: fetcher as Api, allows: () => true,
+  };
+  function Tray() {
+    const [open, setOpen] = useState(false);
+    return <Notifications context={context} open={open} toggle={() => setOpen((value) => !value)} icon={null} />;
+  }
+  render(<MemoryRouter><QueryClientProvider client={client}><Tray /></QueryClientProvider></MemoryRouter>);
+  return { client, fetcher, bell: () => screen.getByRole('button', { name: '通知消息中心' }) };
+}
+
+function readNotifications(path: string, options?: Parameters<Api>[1]) {
+  if (path.includes('/review-items')) return [{ document_id: 9, status: 'PENDING', can_review: true }];
+  if (path === notificationPaths.ocr) return [{ id: 7, name: '需核对资料室' }];
+  if (path.startsWith(notificationPaths.sync)) {
+    return [{ batch_id: 17, source_system: '企业订单源', status: 'failed', datasource_id: 3 }];
+  }
+  options?.headers?.(new Headers({ 'X-Total-Count': '1' }));
+  return [];
+}
+
+test.each([
+  ['drafts', /待审 FDE 治理草案/], ['ocr', /需核对资料室/],
+  ['gaps', /未关闭 Data Gap/], ['sync', /企业订单源/],
+] as const)('服务端禁止 %s 后清除旧通知且不受原 Profile 触发重试', async (source, name) => {
+  let denied = false;
+  const target = notificationPaths[source];
+  const { bell, client, fetcher } = openNotifications(async (path, options) => {
+    if (denied && (path === target || path.startsWith(target + '?'))) throw new ApiError(403, '权限已收回');
+    return readNotifications(path, options);
+  });
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name })).toBeVisible();
+  denied = true;
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  await waitFor(() => expect(screen.queryByRole('link', { name })).not.toBeInTheDocument());
+  expect(screen.getByRole('link', { name: source === 'gaps' ? /待审 FDE 治理草案/ : /未关闭 Data Gap/ })).toBeVisible();
+  const reads = () => fetcher.mock.calls.filter(([path]) => path === target || path.startsWith(target + '?')).length;
+  const deniedReads = reads();
+  fireEvent.click(bell());
+  fireEvent.click(bell());
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  expect(reads()).toBe(deniedReads);
+  expect(screen.queryByRole('link', { name })).not.toBeInTheDocument();
+});
+
+test('操作码未变时重开通知，按新资料访问权撤下名称和计数', async () => {
+  let access: 'initial' | 'late' | 'empty' | 'granted' = 'initial';
+  let oldSignal: AbortSignal | undefined;
+  let resolveOld: (() => void) | undefined;
+  const { bell, client } = openNotifications(async (path, options) => {
+    if (path.includes('/review-items')) {
+      if (access === 'late') {
+        oldSignal = options?.signal;
+        return new Promise((resolve) => { resolveOld = () => resolve(readNotifications(path, options)); });
+      }
+      if (access === 'empty') return [];
+    }
+    return readNotifications(path, options);
+  });
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: '需核对资料室 · 待复核 OCR（1）' })).toBeVisible();
+  access = 'late';
+  act(() => { void client.invalidateQueries({ queryKey: ['notifications', '8:2', 'ocr'], exact: true }); });
+  await waitFor(() => expect(resolveOld).toBeTypeOf('function'));
+  fireEvent.click(bell());
+  access = 'empty';
+  fireEvent.click(bell());
+  await waitFor(() => expect(oldSignal?.aborted).toBe(true));
+  await act(async () => { resolveOld?.(); });
+  await waitFor(() => expect(screen.queryByRole('link', { name: /需核对资料室/ })).not.toBeInTheDocument());
+  expect(await screen.findByRole('link', { name: /未关闭 Data Gap/ })).toBeVisible();
+  fireEvent.click(bell());
+  access = 'granted';
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: '需核对资料室 · 待复核 OCR（1）' })).toBeVisible();
+});
+
+test('资料队列临时故障保留其他可读空间，明确拒绝则停止该通知来源', async () => {
+  let mode: 'ready' | 'temporary' | 'forbidden' = 'ready';
+  const { bell, client, fetcher } = openNotifications(async (path, options) => {
+    if (path === notificationPaths.ocr) return [
+      { id: 7, name: '需核对资料室' }, { id: 8, name: '其他可读资料室' },
+    ];
+    if (path.endsWith('/7/review-items') && mode !== 'ready') {
+      throw new ApiError(mode === 'temporary' ? 503 : 403, '合成服务回执');
+    }
+    return readNotifications(path, options);
+  });
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: /需核对资料室/ })).toBeVisible();
+  mode = 'temporary';
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  expect(await screen.findByText('部分通知暂时无法读取')).toBeVisible();
+  expect(screen.getByRole('link', { name: /其他可读资料室/ })).toBeVisible();
+  expect(screen.queryByRole('link', { name: /需核对资料室/ })).not.toBeInTheDocument();
+  mode = 'forbidden';
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  await waitFor(() => expect(screen.queryByRole('link', { name: /资料室/ })).not.toBeInTheDocument());
+  const reads = () => fetcher.mock.calls.filter(([path]) => path.startsWith(notificationPaths.ocr)).length;
+  const before = reads();
+  fireEvent.click(bell());
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: /未关闭 Data Gap/ })).toBeVisible();
+  expect(reads()).toBe(before);
+});
 
 test('撤回落仓读取后清除通知、取消在途查询，重开和恢复授权均不复用旧结果', async () => {
   const client = makeQueryClient();

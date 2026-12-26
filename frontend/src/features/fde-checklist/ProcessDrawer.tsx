@@ -4,6 +4,7 @@ import { FormDrawer, useDiscardChanges, WorkbenchDrawer } from '../../components
 import { Button, Feedback, Field } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation } from '../../lib/use-resource';
+import { useWorkbenchLeaveGuard } from '../../lib/workbench-navigation';
 import {
   fdePaths, maxAttachmentMiB, type ArchiveAttachment, type ArchiveNote, type AttachmentTransfer,
   type ChecklistItem, useFdeResource,
@@ -32,9 +33,11 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
   const canChange = !changes.pending && !item.deletion_pending;
 
   const blocked = changes.pending || Boolean(editing || deleting);
-  function requestClose(action: () => void) {
-    if (!blocked) discard(draft.length > 0, action);
+  function requestClose(action: () => void, stay?: () => void) {
+    if (blocked) stay?.();
+    else discard(draft.length > 0, action, stay);
   }
+  useWorkbenchLeaveGuard(blocked || draft.length > 0, requestClose);
   useImperativeHandle(ref, () => ({ requestClose }));
   const dismiss = blocked ? undefined : () => requestClose(onClose);
 

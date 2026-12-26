@@ -14,6 +14,7 @@ import { Workbench } from '../layout/Workbench';
 import { createApi } from '../lib/api';
 import { useRequestScope } from '../lib/use-request-scope';
 import { useResource } from '../lib/use-resource';
+import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 import { homeFor, pageAllows, registry, routeAt } from '../routes/registry';
 import type { PageContext } from '../routes/page';
 import { WorkbenchTheme } from '../theme/WorkbenchTheme';
@@ -23,6 +24,7 @@ const publicApi = createApi();
 
 export function App() {
   const navigate = useNavigate();
+  const { bypass } = useWorkbenchNavigation();
   const navigation = useRef(navigate);
   useEffect(() => { navigation.current = navigate; }, [navigate]);
   const [token, setToken] = useState(() => sessionStorage.getItem(sessionKey) ?? '');
@@ -34,8 +36,8 @@ export function App() {
     setToken('');
     setInitialToken('');
     setNotice(undefined);
-    navigation.current('/', { replace: true });
-  }, []);
+    bypass(() => { void navigation.current('/', { replace: true }); });
+  }, [bypass]);
 
   function login(result: LoginResult) {
     setNotice(undefined);
@@ -84,6 +86,7 @@ function WorkspaceSelection({ token, logout, profile, available }: {
 }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const { bypass } = useWorkbenchNavigation();
   const { message } = AntApp.useApp();
   const [preferredWorkspace, setWorkspace] = useState<number | null>(null);
   const [switching, setSwitching] = useState(false);
@@ -112,7 +115,7 @@ function WorkspaceSelection({ token, logout, profile, available }: {
     if (workspace?.id === id) return;
     setSwitching(true);
     setWorkspace(id);
-    navigate(home, { replace: true });
+    bypass(() => { void navigate(home, { replace: true }); });
   }
 
   // 在地址和工作空间同时切换前卸载旧壳层，避免旧地址被登记成新工作空间的页签。
