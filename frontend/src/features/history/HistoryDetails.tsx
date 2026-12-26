@@ -8,6 +8,7 @@ import { Correction, CitationDrawer } from '../knowledge/chat/CitationDrawer';
 import type { Answer, Citation } from '../knowledge/chat/api';
 import '../knowledge/chat/knowledge-chat.css';
 import '../knowledge/review/review.css';
+import { mappingHistoryRevision, useMappingRestoreAccess } from '../ontology/mapping/history-access';
 import { activatePermission, endpoints, type Version } from '../ontology/mapping/types';
 import { ApiError, errorMessage } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
@@ -107,8 +108,9 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
   }
 }
 
-function restoreLink(id: string, context: PageContext) {
+function restoreLink(id: string, context: PageContext, pairedId?: number) {
   const params = new URLSearchParams({ [historyQuery('restore')]: id });
+  if (pairedId !== undefined) params.set(historyQuery('restorePeer'), String(pairedId));
   if (context.profile.is_fde_admin && context.workspace) params.set('workspace', String(context.workspace.id));
   return paths.dataMapping + '?' + params;
 }
@@ -118,8 +120,10 @@ const accessRejected = (status: number | undefined) => status === 401 || status 
 export function MappingComparison({ context, before, after, revision, onAccessLost, close }: {
   context: PageContext; before: number; after: number; revision: number; onAccessLost: () => void; close: () => void;
 }) {
-  const older = useResource<Version>(context.api, endpoints + '/versions/' + before, revision);
-  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after, revision);
+  const versionRevision = mappingHistoryRevision(revision);
+  const older = useResource<Version>(context.api, endpoints + '/versions/' + before, versionRevision);
+  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after, versionRevision);
+  const mayRestore = useMappingRestoreAccess(context.api, context.allows(activatePermission), revision);
   const wrongVersion = (older.value !== undefined && older.value.id !== before)
     || (newer.value !== undefined && newer.value.id !== after);
   const rejected = wrongVersion || accessRejected(older.errorStatus) || accessRejected(newer.errorStatus);
@@ -133,9 +137,9 @@ export function MappingComparison({ context, before, after, revision, onAccessLo
         <Diff before={versions[0].yaml} after={versions[1].yaml}
           beforeTitle={'基准版本 ' + before} afterTitle={'对比版本 ' + after} />
       </Suspense>
-      {context.allows(activatePermission) && <Space wrap>
-        <Link to={restoreLink(String(before), context)}>恢复版本 {before} 为草稿</Link>
-        <Link to={restoreLink(String(after), context)}>恢复版本 {after} 为草稿</Link>
+      {mayRestore && <Space wrap>
+        <Link to={restoreLink(String(before), context, after)}>恢复版本 {before} 为草稿</Link>
+        <Link to={restoreLink(String(after), context, before)}>恢复版本 {after} 为草稿</Link>
       </Space>}
     </> : <Spin aria-label="正在读取映射版本" />}
   </WorkbenchDrawer>;
@@ -240,7 +244,8 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
 }) {
   const kind = selection.kind;
   const url = context.workspace ? detailPath(context.workspace.id, selection, auditCategory) : null;
-  const detail = useResource<unknown>(context.api, url, revision);
+  const mayRestore = useMappingRestoreAccess(context.api, kind === 'mapping_version' && context.allows(activatePermission), revision);
+  const detail = useResource<unknown>(context.api, url, kind === 'mapping_version' ? mappingHistoryRevision(revision) : revision);
   const data = exactRecord(detail.value, selection);
   const missing = detail.value !== undefined && !data;
   const rejected = missing || accessRejected(detail.errorStatus);
@@ -256,7 +261,7 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
       {kind === 'quality_check' && Array.isArray(data.issues) && <p>发现 {data.issues.length} 项需核查的问题。</p>}
       {kind === 'mapping_version' && typeof data.yaml === 'string' && <>
         <pre tabIndex={0}>{data.yaml}</pre>
-        {context.allows(activatePermission) && historyNumber(selection.id) && <Link to={restoreLink(selection.id, context)}>恢复为草稿</Link>}
+        {mayRestore && historyNumber(selection.id) && <Link to={restoreLink(selection.id, context)}>恢复为草稿</Link>}
       </>}
       {(kind === 'audit' || kind === 'report_share') && <FieldChanges changes={data.diff} />}
       {calibration && ('old_value' in calibration || 'new_value' in calibration) && <FieldChanges changes={{

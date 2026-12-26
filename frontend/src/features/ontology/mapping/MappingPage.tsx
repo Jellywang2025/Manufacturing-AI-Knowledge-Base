@@ -1,13 +1,17 @@
 import { WorkbenchDrawer, useDiscardChanges } from '../../../components/WorkbenchDrawer';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { CheckCircle2, FileCode2, History, Link2, X } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, Feedback, Field } from '../../../components/Controls';
-import { errorMessage, type Api } from '../../../lib/api';
+import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { historyNumber, historyQuery } from '../../history/api';
+import { historyDate } from '../../history/catalog';
+import { useHistoryRecheck } from '../../history/use-history-recheck';
+import type { Profile } from '../../system/types';
+import { canRestoreMapping, mappingHistoryRevision, useMappingRestoreAccess } from './history-access';
 import { BindingEditor, ConfirmJoin, JoinEditor } from './MappingEditors';
 import {
   emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type JoinPath, type PathCode,
@@ -28,9 +32,12 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
   const history = useResource<VersionSummary[]>(api, hasWorkspace ? `${endpoints}/versions` : null, retry);
   const latest = history.value?.[0];
   const active = useResource<Version>(api, latest ? `${endpoints}/versions/${latest.id}` : null, retry);
-  const [search, updateSearch] = useOptionalSearch();
+  const [search, , write] = useOptionalSearch();
   const restoreId = hasWorkspace && canEdit ? historyNumber(search.get(historyQuery('restore'))) : undefined;
-  const restore = useResource<Version>(api, restoreId ? `${endpoints}/versions/${restoreId}` : null, retry);
+  const pairedParameter = search.get(historyQuery('restorePeer'));
+  const pairedRestoreId = restoreId === undefined ? undefined : historyNumber(pairedParameter);
+  const invalidPair = restoreId !== undefined && pairedParameter !== null
+    && (pairedRestoreId === undefined || pairedRestoreId === restoreId);
   const error = templates.error ?? sources.error ?? history.error ?? active.error;
 
   return <div className="page-stack mapping-page">
@@ -41,8 +48,13 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
         : templates.value && sources.value && history.value && (!latest || active.value)
           ? <MappingWorkbench api={api} template={templates.value} sources={sources.value}
             initial={active.value} history={history.value} canEdit={canEdit}
-            requestedRestore={restoreId ? restore : undefined}
-            cancelRestore={() => updateSearch(historyQuery('restore'))} />
+            restoreId={restoreId} pairedRestoreId={pairedRestoreId} invalidPair={invalidPair}
+            cancelRestore={() => {
+              const next = new URLSearchParams(search);
+              next.delete(historyQuery('restore'));
+              next.delete(historyQuery('restorePeer'));
+              write(next);
+            }} />
           : <p className="muted" role="status">正在加载映射与落仓来源…</p>}
   </div>;
 }
@@ -76,9 +88,18 @@ function useValidation(api: Api, draft: Draft) {
 
 type Drawer = 'yaml' | 'history' | 'validation';
 
-function MappingWorkbench({ api, template, sources, initial, history, canEdit, requestedRestore, cancelRestore }: {
+function useHistoryVersion(api: Api, id: number | undefined, revision: number) {
+  const result = useResource<Version>(api, id === undefined ? null : `${endpoints}/versions/${id}`, revision);
+  if (result.value !== undefined && result.value?.id !== id) {
+    return { ...result, value: undefined, error: '当前范围内没有指定的映射版本' };
+  }
+  return result;
+}
+
+function MappingWorkbench({ api, template, sources, initial, history, canEdit,
+  restoreId, pairedRestoreId, invalidPair, cancelRestore }: {
   api: Api; template: Template; sources: Source[]; initial?: Version; history: VersionSummary[]; canEdit: boolean;
-  requestedRestore?: ReturnType<typeof useResource<Version>>; cancelRestore: () => void;
+  restoreId?: number; pairedRestoreId?: number; invalidPair: boolean; cancelRestore: () => void;
 }) {
   const [draft, setDraft] = useState(initial?.draft ?? emptyDraft);
   const [published, setPublished] = useState(initial?.draft ?? emptyDraft);
@@ -92,14 +113,36 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit, r
   const [versionId, setVersionId] = useState<number>();
   const [compareId, setCompareId] = useState<number>();
   const [confirmJoin, setConfirmJoin] = useState<{ join: Join; paths: JoinPath[] }>();
-  const record = useResource<Version>(api, drawer === 'history' && versionId ? `${endpoints}/versions/${versionId}` : null);
-  const compare = useResource<Version>(api, drawer === 'history' && compareId && compareId !== versionId
-    ? `${endpoints}/versions/${compareId}` : null);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string>();
+  const restoreOperation = useRef<AbortController>(null);
+  const archiveOpen = drawer === 'history';
+  const revision = mappingHistoryRevision(historyRevision);
+  const cancelPendingRestore = useCallback(() => {
+    restoreOperation.current?.abort();
+    restoreOperation.current = null;
+    setRestoring(false);
+  }, []);
+  const refreshHistory = useCallback(() => {
+    cancelPendingRestore();
+    setRestoreError(undefined);
+    setHistoryRevision((current) => current + 1);
+  }, [cancelPendingRestore]);
+  useHistoryRecheck(archiveOpen || restoreId !== undefined, refreshHistory);
+  useLayoutEffect(() => cancelPendingRestore, [api, canEdit, cancelPendingRestore, pairedRestoreId, restoreId]);
+  const archive = useResource<VersionSummary[]>(api, archiveOpen ? `${endpoints}/versions` : null, revision);
+  const currentVersionId = versionId ?? archive.value?.[0]?.id;
+  const record = useHistoryVersion(api, archiveOpen ? currentVersionId : undefined, revision);
+  const compare = useHistoryVersion(api, archiveOpen && compareId !== currentVersionId ? compareId : undefined, revision);
+  const requestedRestore = useHistoryVersion(api, invalidPair ? undefined : restoreId, revision);
+  const pairedRestore = useHistoryVersion(api, invalidPair ? undefined : pairedRestoreId, revision);
+  const mayRestore = useMappingRestoreAccess(api, canEdit && (archiveOpen || restoreId !== undefined), historyRevision);
   const check = useValidation(api, draft);
   const sourceColumns = useSourceColumns(api, sources, draft.bindings);
   const save = useMutation();
   const discard = useDiscardChanges();
-  const editable = canEdit && !save.pending;
+  const editable = canEdit && !save.pending && !restoring;
   const selected = template.objects.find((item) => item.code === object);
   const siblings = draft.bindings.filter((item) => item.object === object);
   const focused = draft.bindings[bindingIndex];
@@ -116,16 +159,51 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit, r
     && currentPaths.length === 1 && !draft.path_values?.[currentPaths[0].code] ? currentPaths[0] : undefined;
   const status = check.pending ? '校验中' : check.error ? '校验暂不可用' : check.value?.valid ? '校验通过'
     : check.value ? '待修正' : '待校验';
-  const restoreCandidate = requestedRestore?.value;
+  const requestError = restoreError ?? requestedRestore.error ?? pairedRestore.error
+    ?? (invalidPair ? '当前范围内没有指定的映射版本' : undefined);
+  const restoreCandidate = mayRestore && !restoring && !requestError
+    && (pairedRestoreId === undefined || pairedRestore.value) ? requestedRestore.value : undefined;
 
-  function restoreDraft(version: Version) {
-    if (!editable) return;
-    discard(draft !== published, () => {
-      setDraft(version.draft);
+  async function applyVerifiedRestore(id: number, pairedId: number | undefined, controller: AbortController) {
+    const signal = controller.signal;
+    setRestoring(true);
+    setRestoreError(undefined);
+    try {
+      const ids = pairedId === undefined ? [id] : [id, pairedId];
+      const checked = await Promise.all(ids.map((version) => api<Version>(`${endpoints}/versions/${version}`, { signal })));
+      signal.throwIfAborted();
+      if (checked.some((version, index) => version?.id !== ids[index])) {
+        throw new ApiError(404, '当前范围内没有指定的映射版本');
+      }
+      const profile = await api<Profile>('/auth/me', { signal });
+      signal.throwIfAborted();
+      if (!canRestoreMapping(profile)) throw new ApiError(403, '当前账号无权恢复映射草稿');
+      setDraft(checked[0].draft);
       setMode('binding');
       chooseObject('');
       setDrawer(undefined);
       cancelRestore();
+    } catch (error) {
+      if (signal.aborted) return;
+      controller.abort();
+      setRestoreError(errorMessage(error));
+      setHistoryRevision((current) => current + 1);
+    } finally {
+      if (restoreOperation.current === controller) {
+        restoreOperation.current = null;
+        setRestoring(false);
+      }
+    }
+  }
+
+  function restoreDraft(id: number, pairedId?: number) {
+    if (!editable || !mayRestore || restoreOperation.current) return;
+    const controller = new AbortController();
+    restoreOperation.current = controller;
+    discard(draft !== published, () => {
+      if (!controller.signal.aborted) void applyVerifiedRestore(id, pairedId, controller);
+    }, () => {
+      if (restoreOperation.current === controller) cancelPendingRestore();
     });
   }
 
@@ -233,14 +311,15 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit, r
   }
 
   return <>
-    {requestedRestore && <section className="panel mapping-editor" aria-label="恢复历史映射">
-      <Feedback error={requestedRestore.error} />
-      {requestedRestore.pending && <p role="status">正在读取历史映射…</p>}
+    {restoreId !== undefined && <section className="panel mapping-editor" aria-label="恢复历史映射">
+      <Feedback error={requestError} />
+      {(!invalidPair && (requestedRestore.pending || (pairedRestoreId !== undefined && pairedRestore.pending)) || restoring)
+        && <p role="status">正在读取历史映射…</p>}
       {restoreCandidate && <p>版本 {restoreCandidate.id} 将载入编辑草稿。</p>}
       <div className="mapping-actions">
         {restoreCandidate && <Button variant="primary" disabled={!editable}
-          onClick={() => restoreDraft(restoreCandidate)}>恢复为草稿</Button>}
-        <Button onClick={cancelRestore}>取消恢复</Button>
+          onClick={() => restoreDraft(restoreCandidate.id, pairedRestoreId)}>恢复为草稿</Button>}
+        <Button onClick={() => { cancelPendingRestore(); setRestoreError(undefined); cancelRestore(); }}>取消恢复</Button>
       </div>
     </section>}
     <div className="panel mapping-paths">
@@ -276,6 +355,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit, r
         </div>
         <div className="mapping-actions">
           <Button onClick={() => {
+            refreshHistory();
             setVersionId(versions[0]?.id);
             setCompareId(undefined);
             setDrawer('history');
@@ -354,53 +434,66 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit, r
       onConfirm={(join) => { linkKeys(join); setConfirmJoin(undefined); }}
       onDismiss={() => setConfirmJoin(undefined)} />}
     <Feedback {...save.result} />
-    {drawer && <MappingDrawer mode={drawer} check={check} versions={versions} versionId={versionId}
+    {drawer && <MappingDrawer mode={drawer} check={check} archive={archive} versionId={currentVersionId}
       onVersion={(id) => {
+        refreshHistory();
         setVersionId(id);
         if (id === compareId) setCompareId(undefined);
-      }} record={record} compareId={compareId} compare={compare} onCompare={setCompareId}
-      onRestore={editable ? restoreDraft : undefined} onClose={() => setDrawer(undefined)} />}
+      }} record={record} compareId={compareId} compare={compare} onCompare={(id) => {
+        refreshHistory();
+        setCompareId(id);
+      }} onRefresh={refreshHistory} restoring={restoring} restoreError={restoreError}
+      onRestore={editable && mayRestore ? restoreDraft : undefined}
+      onClose={() => { cancelPendingRestore(); setDrawer(undefined); }} />}
   </>;
 }
 
-function MappingDrawer({ mode, check, versions, versionId, onVersion, record, compareId, compare, onCompare, onRestore, onClose }: {
-  mode: Drawer; check: ReturnType<typeof useValidation>; versions: VersionSummary[];
-  versionId?: number; onVersion: (id: number) => void; record: { value?: Version; error?: string };
-  compareId?: number; compare: ReturnType<typeof useResource<Version>>;
-  onCompare: (id?: number) => void; onRestore?: (version: Version) => void;
-  onClose: () => void;
+function MappingDrawer({ mode, check, archive, versionId, onVersion, record, compareId, compare, onCompare,
+  onRefresh, restoring, restoreError, onRestore, onClose }: {
+  mode: Drawer; check: ReturnType<typeof useValidation>; archive: ReturnType<typeof useResource<VersionSummary[]>>;
+  versionId?: number; onVersion: (id: number) => void; record: ReturnType<typeof useHistoryVersion>;
+  compareId?: number; compare: ReturnType<typeof useHistoryVersion>;
+  onCompare: (id?: number) => void; onRefresh: () => void; restoring: boolean; restoreError?: string;
+  onRestore?: (id: number, pairedId?: number) => void; onClose: () => void;
 }) {
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => { close.current?.focus(); }, []);
   const heading = { yaml: 'YAML 预览', history: '生效记录', validation: '校验详情' }[mode];
   const value = check.value;
+  const versions = archive.value ?? [];
+  const comparing = compareId !== undefined && compareId !== versionId;
+  const historyError = archive.error ?? record.error ?? (comparing ? compare.error : undefined);
+  const shown = !restoring && !historyError && versions.length > 0 && (!comparing || compare.value)
+    ? record.value : undefined;
   return <WorkbenchDrawer title={heading} size={mode === 'validation' ? 'detail' : 'compare'} onDismiss={onClose} hideClose>
     <div className="mapping-toolbar">
       <Button ref={close} onClick={onClose} aria-label={`关闭${heading}`}><X size={17} aria-hidden="true" /></Button>
     </div>
     <div className="mapping-sheet-body">
-      {mode === 'history' && (versions.length ? <>
-        <Field label="选择生效记录"><select value={versionId} onChange={(event) => onVersion(Number(event.target.value))}>
-          {versions.map((version, index) => <option key={version.id} value={version.id}>
-            {new Date(version.created_at).toLocaleString('zh-CN')} · 记录 {version.id}{index === 0 ? ' · 当前生效' : ''}
-          </option>)}
-        </select></Field>
-        <Feedback error={record.error} />
-        <Field label="选择对比版本"><select value={compareId ?? ''} onChange={(event) => onCompare(historyNumber(event.target.value))}>
-          <option value="">查看单份记录</option>
-          {versions.filter((version) => version.id !== versionId).map((version) =>
-            <option key={version.id} value={version.id}>版本 {version.id}</option>)}
-        </select></Field>
-        <Feedback error={compare.error} />
-        {record.value && (!compareId || compareId === versionId) && <pre tabIndex={0}>{record.value.yaml}</pre>}
-        {record.value && compare.value && <Suspense fallback={<p role="status">正在加载版本对比…</p>}>
-          <ChangeDiff before={record.value.yaml} after={compare.value.yaml}
-            beforeTitle={`版本 ${record.value.id}`} afterTitle={`版本 ${compare.value.id}`} />
-        </Suspense>}
-        {((!record.value && !record.error) || (compareId !== undefined && compareId !== versionId && compare.pending)) &&
-          <p role="status" className="muted">正在读取生效记录…</p>}
-        {record.value && onRestore && <Button onClick={() => onRestore(record.value!)}>恢复为草稿</Button>}
-      </> : <p className="muted">尚未保存生效记录。</p>)}
+      {mode === 'history' && <>
+        <Button onClick={onRefresh}>刷新记录</Button>
+        <Feedback error={restoreError ?? historyError} />
+        {(archive.pending || (versionId !== undefined && record.pending) || (comparing && compare.pending) || restoring)
+          && <p role="status" className="muted">正在读取生效记录…</p>}
+        {versions.length > 0 ? <>
+          <Field label="选择生效记录"><select value={versionId} onChange={(event) => onVersion(Number(event.target.value))}>
+            {versions.map((version, index) => <option key={version.id} value={version.id}>
+              {historyDate(version.created_at)} · 记录 {version.id}{index === 0 ? ' · 当前生效' : ''}
+            </option>)}
+          </select></Field>
+          <Field label="选择对比版本"><select value={compareId ?? ''} onChange={(event) => onCompare(historyNumber(event.target.value))}>
+            <option value="">查看单份记录</option>
+            {versions.filter((version) => version.id !== versionId).map((version) =>
+              <option key={version.id} value={version.id}>版本 {version.id}</option>)}
+          </select></Field>
+          {shown && !comparing && <pre tabIndex={0}>{shown.yaml}</pre>}
+          {shown && comparing && compare.value && <Suspense fallback={<p role="status">正在加载版本对比…</p>}>
+            <ChangeDiff before={shown.yaml} after={compare.value.yaml}
+              beforeTitle={`版本 ${shown.id}`} afterTitle={`版本 ${compare.value.id}`} />
+          </Suspense>}
+          {shown && onRestore && <Button onClick={() => onRestore(shown.id, comparing ? compareId : undefined)}>恢复为草稿</Button>}
+        </> : !archive.pending && !archive.error && <p className="muted">尚未保存生效记录。</p>}
+      </>}
       {mode !== 'history' && <>
         <Feedback error={check.error} />
         {check.pending && <p role="status">正在校验落仓表与对单键…</p>}

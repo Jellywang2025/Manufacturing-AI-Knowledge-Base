@@ -16,6 +16,7 @@ import {
 } from './catalog';
 import { HistoryDetails, MappingComparison } from './HistoryDetails';
 import { HistoryFilters } from './HistoryFilters';
+import { useHistoryRecheck } from './use-history-recheck';
 import './history.css';
 
 const QualityTrend = lazy(async () => ({ default: (await import('./QualityTrend')).QualityTrend }));
@@ -43,19 +44,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const workspace = context.workspace;
   const wrongWorkspace = context.wrongWorkspace || (requestedWorkspace !== null && requestedWorkspace !== String(workspace?.id));
   const canView = Boolean(workspace && !wrongWorkspace && available.length);
-  useEffect(() => {
-    if (!canView) return;
-    function recheck() {
-      // 用新查询键同时移除旧页和总数，过期请求只属于原查询键。
-      if (document.visibilityState !== 'hidden') refresh();
-    }
-    window.addEventListener('focus', recheck);
-    document.addEventListener('visibilitychange', recheck);
-    return () => {
-      window.removeEventListener('focus', recheck);
-      document.removeEventListener('visibilitychange', recheck);
-    };
-  }, [canView, refresh]);
+  useHistoryRecheck(canView, refresh);
   if (!workspace) return <Alert type="warning" showIcon message="请选择企业工作空间查看历史" />;
   if (wrongWorkspace) {
     return <Alert type="warning" showIcon message="403 · 无法访问链接指定的企业工作空间" />;

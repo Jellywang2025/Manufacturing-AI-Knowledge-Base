@@ -149,7 +149,7 @@ test('映射历史比较两份 YAML 并将旧版载入编辑草稿，没有发�
   expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('历史发货台账');
   expect(screen.getByRole('region', { name: '变更对比' })).toHaveTextContent('当前发货台账');
   const user = userEvent.setup();
-  await user.click(screen.getByRole('link', { name: '恢复版本 7 为草稿' }));
+  await user.click(await screen.findByRole('link', { name: '恢复版本 7 为草稿' }));
   await user.click(await screen.findByRole('button', { name: '恢复为草稿' }));
   expect(await screen.findByText('有未保存的改动')).toBeVisible();
   await waitFor(() => expect(calls.mock.calls.some(([url, options]) =>

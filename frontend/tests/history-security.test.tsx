@@ -6,12 +6,12 @@ import { App } from '../src/app/App';
 
 type Reply = (url: URL, options?: RequestInit) => Response | Promise<Response>;
 
-function open(path: string, permissions: string[], reply: Reply, fde = false) {
+function open(path: string, permissions: string[], reply: Reply, fde = false, currentPermissions = () => permissions) {
   const fetch = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     if (url.pathname === '/api/v1/auth/me') return Response.json({
       user_id: 17, workspace_id: fde ? null : 9, username: '合成履历审阅人', is_fde_admin: fde,
-      data_scope: 'ALL', permissions,
+      data_scope: 'ALL', permissions: currentPermissions(),
     });
     if (url.pathname === '/api/v1/workspaces') return Response.json([
       { id: 2, code: 'isolated', name: '隔离合成厂' }, { id: 9, code: 'selected', name: '目标合成厂' },
@@ -288,7 +288,7 @@ test('切回映射对比时独立复核两份旧版本并撤下旧差异与恢�
   const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
   try {
     expect(await screen.findByRole('region', { name: '变更对比' })).toBeVisible();
-    expect(screen.getByRole('link', { name: '恢复版本 7 为草稿' })).toBeVisible();
+    expect(await screen.findByRole('link', { name: '恢复版本 7 为草稿' })).toBeVisible();
     await act(async () => { window.dispatchEvent(new Event('focus')); });
     expect(Array.from(requests.values())).toEqual([2, 2]);
     expect(screen.queryByRole('region', { name: '变更对比' })).not.toBeInTheDocument();
@@ -302,6 +302,103 @@ test('切回映射对比时独立复核两份旧版本并撤下旧差异与恢�
     replies.forEach(({ resolve }) => resolve(notFound()));
     visibility.mockRestore();
   }
+});
+
+const mappingApi = '/api/v1/ontology/mappings';
+const mappingGrants = ['ontology:mapping:read', 'ontology:mapping:activate'];
+const mappingVersion = (id: number, path: string) => ({ id, created_at: day, created_by: 17,
+  yaml: `来源: 合成生效版本 ${id}`, draft: { enabled_paths: [path], bindings: [], joins: [] } });
+
+function mappingRequest(url: URL) {
+  switch (url.pathname) {
+    case mappingApi + '/templates': return Response.json({ objects: [], paths: [
+      { code: 'direct', name: '直接合同' }, { code: 'framework', name: '框架合同' },
+    ] });
+    case mappingApi + '/sources': return Response.json([]);
+    case mappingApi + '/versions': return Response.json([mappingVersion(8, 'direct'), mappingVersion(7, 'framework')]);
+    case mappingApi + '/validate': return Response.json({
+      valid: true, coverage: { mapped: 0, required: 0 }, issues: [], allocation_count: 0,
+    });
+    default: return notFound();
+  }
+}
+
+test('当前业务生效记录的单版、两版和恢复权限跟随最新读取', async () => {
+  const waiting: Array<{ id: number; resolve: (response: Response) => void }> = [];
+  let pause = false;
+  open('/data/mapping', mappingGrants, (url, options) => {
+    if (url.pathname === mappingApi + '/versions/7' || url.pathname === mappingApi + '/versions/8') {
+      expect(new Headers(options?.headers).get('X-Workspace-Id')).toBe('9');
+      const id = Number(url.pathname.split('/').at(-1));
+      if (pause) return new Promise<Response>((resolve) => waiting.push({ id, resolve }));
+      return Response.json(mappingVersion(id, id === 7 ? 'framework' : 'direct'));
+    }
+    return mappingRequest(url);
+  });
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const user = userEvent.setup();
+  const drawer = () => within(screen.getByRole('dialog', { name: '生效记录' }));
+  try {
+    await user.click(await screen.findByRole('button', { name: '生效记录' }));
+    expect(await drawer().findByText('来源: 合成生效版本 8')).toBeVisible();
+    expect(await drawer().findByRole('button', { name: '恢复为草稿' })).toBeVisible();
+    await user.selectOptions(drawer().getByLabelText('选择对比版本'), '7');
+    expect(await drawer().findByRole('region', { name: '变更对比' })).toBeVisible();
+    pause = true;
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(waiting.map(({ id }) => id).sort()).toEqual([7, 8]);
+    expect(drawer().queryByRole('region', { name: '变更对比' })).not.toBeInTheDocument();
+    expect(drawer().queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
+    await act(async () => { waiting.find(({ id }) => id === 8)?.resolve(Response.json(mappingVersion(8, 'direct'))); });
+    expect(drawer().queryByText('来源: 合成生效版本 8')).not.toBeInTheDocument();
+    expect(drawer().queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
+    await act(async () => { waiting.find(({ id }) => id === 7)?.resolve(notFound()); });
+    expect(await drawer().findByText('当前范围内没有这条记录')).toBeVisible();
+    expect(drawer().queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
+    pause = false;
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(await drawer().findByRole('region', { name: '变更对比' })).toBeVisible();
+    expect(await drawer().findByRole('button', { name: '恢复为草稿' })).toBeVisible();
+  } finally {
+    waiting.forEach(({ resolve }) => resolve(notFound()));
+    visibility.mockRestore();
+  }
+});
+
+test.each(['version', 'activate', 'peer'] as const)('确认恢复草稿前重验版本和权限，收回 %s 时保留未保存草稿', async (withdrawn) => {
+  let revoked = false;
+  let targetReads = 0;
+  let writes = 0;
+  const address = '/data/mapping?history.restore=7' + (withdrawn === 'peer' ? '&history.restorePeer=6' : '');
+  open(address, mappingGrants, (url, options) => {
+    if (url.pathname === mappingApi + '/versions' && options?.method === 'POST') writes += 1;
+    if (url.pathname === mappingApi + '/versions/8') return Response.json(mappingVersion(8, 'direct'));
+    if (url.pathname === mappingApi + '/versions/6') {
+      return revoked && withdrawn === 'peer' ? notFound() : Response.json(mappingVersion(6, 'direct'));
+    }
+    if (url.pathname === mappingApi + '/versions/7') {
+      targetReads += 1;
+      if (revoked && withdrawn === 'version') return notFound();
+      return Response.json(mappingVersion(7, 'framework'));
+    }
+    return mappingRequest(url);
+  }, false, () => revoked && withdrawn === 'activate' ? ['ontology:mapping:read'] : mappingGrants);
+  const user = userEvent.setup();
+  const direct = await screen.findByRole('checkbox', { name: '直接合同' });
+  const framework = screen.getByRole('checkbox', { name: '框架合同' });
+  await user.click(framework);
+  await user.click(await screen.findByRole('button', { name: '恢复为草稿' }));
+  const discard = await screen.findByRole('button', { name: '舍弃', exact: true });
+  const before = targetReads;
+  revoked = true;
+  await user.click(discard);
+  await waitFor(() => expect(targetReads).toBeGreaterThan(before));
+  expect(direct).toBeChecked();
+  expect(framework).toBeChecked();
+  expect(writes).toBe(0);
+  const panel = screen.getByRole('region', { name: '恢复历史映射' });
+  expect(await within(panel).findByRole('alert')).toBeVisible();
+  expect(within(panel).queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
 });
 
 test('UTC 浏览器跨午夜的列表和详情采用筛选及 CSV 的东八区业务日', async () => {
