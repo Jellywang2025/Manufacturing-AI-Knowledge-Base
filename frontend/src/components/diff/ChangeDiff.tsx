@@ -10,6 +10,6 @@ export function ChangeDiff({ before, after, beforeTitle = '变更前', afterTitl
   return <section className="history-diff" aria-labelledby={title} tabIndex={0}>
     <h3 id={title}>变更对比</h3>
     <ReactDiffViewer oldValue={before} newValue={after} leftTitle={beforeTitle} rightTitle={afterTitle}
-      splitView={false} showDiffOnly={false} />
+      splitView={false} showDiffOnly={false} disableWorker />
   </section>;
 }
