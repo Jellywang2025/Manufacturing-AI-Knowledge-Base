@@ -155,6 +155,7 @@ describe('FDE 核对表与过程档案', () => {
     fixture(true);
     const router = openRoute('/fde/checklists', ['/system/settings', '/system/organization']);
     const originalKey = router.state.location.key;
+    expect(await screen.findByRole('heading', { name: 'FDE 入企治理里程碑核对表', level: 1 })).toBeVisible();
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
     const note = drawer.getByLabelText('添加过程备注');
