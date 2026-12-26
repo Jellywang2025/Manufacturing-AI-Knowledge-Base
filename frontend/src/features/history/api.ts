@@ -14,6 +14,7 @@ export type AuditRow = {
 };
 
 export const auditPath = '/system/audit-logs';
+export type AuditCategory = 'enterprise_mcp_calls';
 export const historyQuery = (name: string) => 'history.' + name;
 const field = historyQuery;
 
@@ -38,8 +39,9 @@ function dayBoundary(value: string, end: boolean) {
   return value + (end ? 'T23:59:59.999999' : 'T00:00:00') + '+08:00';
 }
 
-export function historyFilter(search: URLSearchParams, audit: boolean) {
+export function historyFilter(search: URLSearchParams, audit: boolean, auditCategory?: AuditCategory) {
   const params = new URLSearchParams();
+  if (audit && auditCategory) params.set('category', auditCategory);
   const actor = historyNumber(search.get(field('actor')));
   const from = dayBoundary(search.get(field('from')) ?? '', false);
   const to = dayBoundary(search.get(field('to')) ?? '', true);
@@ -71,7 +73,7 @@ export function setSelection(search: URLSearchParams, row?: HistoryRow) {
   if (row.parent_id !== null) search.set(field('parent'), String(row.parent_id));
 }
 
-export function detailPath(workspace: number, { kind, id, parent }: HistorySelection) {
+export function detailPath(workspace: number, { kind, id, parent }: HistorySelection, auditCategory?: AuditCategory) {
   const exact = (path: string, param: string, value = id) => path + '?' + new URLSearchParams({ [param]: value });
   switch (kind) {
     case 'quality_check': return '/ingestion/quality/checks/' + id;
@@ -87,7 +89,7 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
     case 'report': return '/analysis/reports/' + id;
     case 'report_share': return parent ? exact('/analysis/reports/' + parent + '/share-history', 'event_id') : null;
     case 'question': return parent ? '/knowledge/spaces/' + parent + '/questions/' + id : null;
-    case 'audit': return auditPath + '/' + id;
+    case 'audit': return auditCategory ? exact(auditPath + '/' + id, 'category', auditCategory) : auditPath + '/' + id;
   }
 }
 

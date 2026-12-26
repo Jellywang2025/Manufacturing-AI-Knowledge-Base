@@ -8,7 +8,7 @@ import { usePagedResource, useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import {
   auditPath, downloadAudit, historyFilter, historyNumber, historyPaging, historyQuery,
-  kindCategory, readSelection, setSelection, type AuditRow, type HistoryPageData, type HistoryRow,
+  kindCategory, readSelection, setSelection, type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
 } from './api';
 import {
   availableHistory, categories, categoryOrder, historyDate, historyStatuses, sources, statusLabel,
@@ -28,7 +28,9 @@ export function HistoryPage({ context }: { context: PageContext }) {
   </div>;
 }
 
-export function HistoryArea({ context, pool }: { context: PageContext; pool?: Kind[] }) {
+export function HistoryArea({ context, pool, auditCategory }: {
+  context: PageContext; pool?: Kind[]; auditCategory?: AuditCategory;
+}) {
   const [search, , write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
   const available = availableHistory(context.profile, pool);
@@ -79,7 +81,7 @@ export function HistoryArea({ context, pool }: { context: PageContext; pool?: Ki
   const after = historyNumber(search.get(field('after')));
   const comparing = mapping && before !== undefined && after !== undefined && before !== after
     && search.get(field('compare')) === '1';
-  const filter = historyFilter(search, audit);
+  const filter = historyFilter(search, audit, auditCategory);
   const list = new URLSearchParams(filter);
   list.set('limit', String(limit));
   list.set('offset', String(offset));
@@ -131,7 +133,7 @@ export function HistoryArea({ context, pool }: { context: PageContext; pool?: Ki
     {comparing && <MappingComparison key={before + '-' + after} context={context} before={before} after={after}
       close={() => change({ compare: undefined })} />}
     {selection && !comparing && <HistoryDetails key={selection.kind + ':' + selection.id + ':' + selection.parent}
-      context={context} selection={selection} close={() => change({}, 'record')} />}
+      context={context} selection={selection} auditCategory={auditCategory} close={() => change({}, 'record')} />}
   </section>;
 }
 

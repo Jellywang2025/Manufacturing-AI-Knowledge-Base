@@ -48,13 +48,13 @@ const groups: Group[] = [
       permissions: [readOverview] },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead] },
     { path: paths.reports, name: '分析报告库', Page: withHistory(officeRoutes.reports, ['report', 'report_share']),
-      permissions: [reportRead] },
+      permissions: [reportRead], workspaceLink: true },
   ] },
   { path: 'knowledge', name: '知识中心', icon: BookOpen, routes: [
     { path: paths.library, pattern: paths.library + '/:documentId?', name: '企业资料库', Page: withHistory(officeRoutes.library, ['ocr_calibration']),
       permissions: ['knowledge:read', 'knowledge:manage', 'knowledge:upload'], workspaceLink: true },
     { path: paths.contracts, name: '合同台账', Page: withHistory(officeRoutes.contracts, ['contract']),
-      permissions: ['ontology:mapping:read'], authorize: canReadMapping },
+      permissions: ['ontology:mapping:read'], authorize: canReadMapping, workspaceLink: true },
   ] },
   { path: 'data', name: '数据中心', icon: Database, routes: [
     { path: paths.sources, name: '数据源与落仓', Page: withHistory(dataRoutes.sources, ['batch']),
@@ -67,7 +67,7 @@ const groups: Group[] = [
       permissions: ['ontology:ruling:read'], authorize: canReadRulings },
   ] },
   { path: 'access', name: '开放与权限', icon: ShieldCheck, routes: [
-    { path: paths.mcpServices, name: 'MCP 服务发布', Page: withHistory(businessRoutes.mcp, ['audit']),
+    { path: paths.mcpServices, name: 'MCP 服务发布', Page: withHistory(businessRoutes.mcp, ['audit'], 'enterprise_mcp_calls'),
       permissions: [publishPermission, 'system:audit:read'] },
     { path: paths.organization, name: '组织与权限', Page: withHistory(officeRoutes.organization, ['audit']),
       permissions: ['system:dept:read', 'system:dept:create', 'system:role:read', 'system:user:read', 'system:audit:read'] },

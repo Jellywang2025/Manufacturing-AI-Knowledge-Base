@@ -1,0 +1,202 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { App } from '../src/app/App';
+
+type Reply = (url: URL, options?: RequestInit) => Response | Promise<Response>;
+
+function open(path: string, permissions: string[], reply: Reply, fde = false) {
+  const fetch = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname === '/api/v1/auth/me') return Response.json({
+      user_id: 17, workspace_id: fde ? null : 9, username: '合成履历审阅人', is_fde_admin: fde,
+      data_scope: 'ALL', permissions,
+    });
+    if (url.pathname === '/api/v1/workspaces') return Response.json([
+      { id: 2, code: 'isolated', name: '隔离合成厂' }, { id: 9, code: 'selected', name: '目标合成厂' },
+    ]);
+    return reply(url, options);
+  });
+  vi.stubGlobal('fetch', fetch);
+  sessionStorage.setItem('makb.session', 'synthetic-history-security');
+  render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+  return fetch;
+}
+
+const notFound = () => Response.json({ detail: '当前范围内没有这条记录' }, { status: 404 });
+const itemPage = (items: unknown[]) => Response.json({ items, total: items.length, offset: 0, limit: 20 });
+const day = '2026-12-01T00:00:00Z';
+
+test.each(['allow', 'deny', 'late'] as const)('历史引用原页加载后复核整答与引用，处理 %s', async (outcome) => {
+  const request = '/api/v1/knowledge/spaces/4/questions/7';
+  const sourcePath = '/api/v1/knowledge/documents/8/preview';
+  const source = { id: 31, document_id: 8, filename: '第一份合成依据.pdf', page_no: 2,
+    bbox: [0.1, 0.2, 0.3, 0.4], excerpt: '第一份合成依据摘录', preview_url: sourcePath + '?page=2' };
+  const other = { ...source, id: 32, document_id: 9, filename: '可撤权的第二份合成依据.pdf' };
+  const answer = (text: string) => Response.json({
+    id: 7, question: '该批实际签收多少件？', answer: text, citations: [source, other],
+  });
+  let reads = 0;
+  let previews = 0;
+  let citationReads = 0;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:synthetic-history-proof'; }
+    static revokeObjectURL() {}
+  });
+  open('/history?history.category=business&history.kind=question&history.record=question&history.id=7&history.parent=4',
+    ['knowledge:read'], (url) => {
+      if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+      if (url.pathname === request) {
+        reads += 1;
+        if (reads === 3) return delayed;
+        return answer(reads > 3 ? '关闭后从服务端再次验证的答案' : '依赖第二份资料的原回答');
+      }
+      if (url.pathname === request + '/citations/31') {
+        citationReads += 1;
+        return Response.json(source);
+      }
+      if (url.pathname === sourcePath) {
+        previews += 1;
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          headers: { 'Content-Type': 'image/png', 'X-Page-Count': '3' },
+        });
+      }
+      return notFound();
+    });
+  const user = userEvent.setup();
+  try {
+    await user.click(await screen.findByRole('button', { name: /第一份合成依据\.pdf/ }));
+    await waitFor(() => expect(reads).toBe(3));
+    expect(screen.queryByText('依赖第二份资料的原回答')).not.toBeInTheDocument();
+    expect(screen.queryByText('第一份合成依据摘录')).not.toBeInTheDocument();
+    if (outcome === 'late') {
+      const citation = screen.getByRole('dialog', { name: '引用证据' });
+      await user.click(within(citation).getByRole('button', { name: '关闭引用证据' }));
+      expect(await screen.findByText('关闭后从服务端再次验证的答案')).toBeVisible();
+      await act(async () => { release(answer('晚到的旧答案')); });
+      expect(screen.queryByText('晚到的旧答案')).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '引用证据' })).not.toBeInTheDocument();
+    } else if (outcome === 'deny') {
+      await act(async () => { release(Response.json({ detail: '依赖资料的阅读授权已变更' }, { status: 404 })); });
+      expect(await screen.findByText('依赖资料的阅读授权已变更')).toBeVisible();
+      expect(screen.queryByText('依赖第二份资料的原回答')).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '引用证据' })).not.toBeInTheDocument();
+    } else {
+      await act(async () => { release(answer('两份资料复核通过后的回答')); });
+      expect(await screen.findByText('两份资料复核通过后的回答')).toBeVisible();
+      expect(await screen.findByText('第一份合成依据摘录')).toBeVisible();
+      expect(citationReads).toBe(2);
+      expect(previews).toBe(1);
+    }
+  } finally {
+    release(notFound());
+  }
+});
+
+test.each([true, false])('MCP 模块与总览的列表、详情和 CSV 各自沿用审计范围，模块=%s', async (module) => {
+  const audit = '/api/v1/system/audit-logs';
+  const common = { user_id: 17, actor_name: '合成经办人', created_at: day, ip: null, request_id: null, resource_id: null, diff: null };
+  const mcp = { ...common, id: 51, action: 'mcp.tools.list.success', action_label: '企业工具目录调用' };
+  const other = { ...common, id: 52, action: 'role.update', action_label: '编辑企业角色' };
+  const actionRequests: string[] = [];
+  const created = vi.fn<(csv: Blob) => string>().mockReturnValue('blob:synthetic-audit-range');
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = created;
+    static revokeObjectURL() {}
+  });
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  const scope = module ? 'enterprise_mcp_calls' : null;
+  const start = module ? '/services/mcp?history.panel=1' : '/history?history.category=audit';
+  open(start + '&history.q=合成', ['system:audit:read'], (url) => {
+    const focused = url.searchParams.get('category') === 'enterprise_mcp_calls';
+    if (url.pathname === audit) {
+      const rows = focused ? [mcp] : [mcp, other];
+      actionRequests.push('page:' + url.searchParams.get('category') + ':' + url.searchParams.get('q'));
+      return Response.json(rows, { headers: { 'X-Total-Count': String(rows.length) } });
+    }
+    if (url.pathname === audit + '/51') {
+      actionRequests.push('detail:' + url.searchParams.get('category'));
+      return Response.json(mcp);
+    }
+    if (url.pathname === audit + '/export') {
+      actionRequests.push('export:' + url.searchParams.get('category') + ':' + url.searchParams.get('q'));
+      return new Response(focused ? 'id\n51' : 'id\n51\n52', { headers: { 'Content-Type': 'text/csv' } });
+    }
+    return notFound();
+  });
+  try {
+    const user = userEvent.setup();
+    expect(await screen.findByText('企业工具目录调用')).toBeVisible();
+    if (module) expect(screen.queryByText('编辑企业角色')).not.toBeInTheDocument();
+    else expect(screen.getByText('编辑企业角色')).toBeVisible();
+    expect(document.querySelector('[data-history-results="audit"]')).toHaveAttribute('data-total', module ? '1' : '2');
+    await user.click(screen.getByRole('button', { name: '查看审计 51' }));
+    const drawer = await screen.findByRole('dialog', { name: '审计日志详情' });
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: '导出 CSV' }));
+    await waitFor(() => expect(created).toHaveBeenCalledTimes(1));
+    expect(await created.mock.calls[0][0].text()).toBe(module ? 'id\n51' : 'id\n51\n52');
+    expect(actionRequests).toEqual(expect.arrayContaining([
+      'page:' + scope + ':合成', 'detail:' + scope, 'export:' + scope + ':合成',
+    ]));
+  } finally {
+    click.mockRestore();
+  }
+});
+
+test.each(['contract', 'report_share'] as const)('FDE 从 %s 发出的深链保持原空间与精确目标', async (kind) => {
+  const contract = kind === 'contract';
+  const id = contract ? 'record+%/ 0007' : '81';
+  const number = '合同+%& 0007';
+  const parent = contract ? null : 34;
+  const params = new URLSearchParams({ workspace: '9', 'history.category': 'business', 'history.kind': kind,
+    'history.record': kind, 'history.id': id });
+  if (parent) params.set('history.parent', String(parent));
+  open('/history?' + params, [], (url, options) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+    if (url.pathname === '/api/v1/knowledge/contracts' && contract) {
+      expect(url.searchParams.get('record_id')).toBe(id);
+      expect(new Headers(options?.headers).get('X-Workspace-Id')).toBe('9');
+      return Response.json([{ id, contract_no: number, customer_name: '合成用户公司' }]);
+    }
+    if (url.pathname === '/api/v1/analysis/reports/34/share-history' && !contract) {
+      expect(url.searchParams.get('event_id')).toBe(id);
+      return Response.json([{ id: 81, action: 'analytics.report.share', actor_id: 17, created_at: day }]);
+    }
+    return notFound();
+  }, true);
+  const link = await screen.findByRole('link', { name: '前往业务页面' });
+  const target = new URL(link.getAttribute('href')!, 'http://localhost');
+  expect(target.searchParams.get('workspace')).toBe('9');
+  if (contract) {
+    expect(target.pathname).toBe('/knowledge/contracts');
+    expect(target.searchParams.get('contract_no')).toBe(number);
+    expect(target.searchParams.get('record_id')).toBe(id);
+  } else {
+    expect(target.pathname).toBe('/analysis/reports');
+    expect(target.searchParams.get('report_id')).toBe('34');
+  }
+});
+
+test('MCP 历史直达同空间非调用审计时不展示旧详情', async () => {
+  const attempts: Array<string | null> = [];
+  open('/services/mcp?history.panel=1&history.record=audit&history.id=52', ['system:audit:read'], (url) => {
+    if (url.pathname === '/api/v1/system/audit-logs') {
+      return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    }
+    if (url.pathname === '/api/v1/system/audit-logs/52') {
+      const category = url.searchParams.get('category');
+      attempts.push(category);
+      return category === 'enterprise_mcp_calls' ? notFound()
+        : Response.json({ id: 52, action_label: '其他模块的角色编辑详情' });
+    }
+    return notFound();
+  });
+  const panel = await screen.findByRole('dialog', { name: '审计日志详情' });
+  expect(await within(panel).findByText('当前范围内没有这条记录')).toBeVisible();
+  expect(screen.queryByText('其他模块的角色编辑详情')).not.toBeInTheDocument();
+  expect(attempts).toEqual(['enterprise_mcp_calls']);
+});

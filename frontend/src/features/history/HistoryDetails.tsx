@@ -1,16 +1,19 @@
 import { Alert, Button, Descriptions, Space, Spin, Typography } from 'antd';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { reportRead } from '../analytics/reports/api';
 import { contractQuery } from '../knowledge/contracts/api';
 import { Correction, CitationDrawer } from '../knowledge/chat/CitationDrawer';
 import type { Answer, Citation } from '../knowledge/chat/api';
+import '../knowledge/chat/knowledge-chat.css';
+import '../knowledge/review/review.css';
 import { activatePermission, endpoints, type Version } from '../ontology/mapping/types';
+import { ApiError, errorMessage } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { paths } from '../../routes/registry';
-import { detailPath, historyNumber, historyQuery, type Changes, type HistorySelection } from './api';
+import { detailPath, historyNumber, historyQuery, type AuditCategory, type Changes, type HistorySelection } from './api';
 import { historyDate, sources, statusLabel, type Kind } from './catalog';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
@@ -86,7 +89,7 @@ function FieldChanges({ changes }: { changes: unknown }) {
 
 function sourceLink(selection: HistorySelection, row: RecordData, context: PageContext) {
   const { kind, id, parent } = selection;
-  const from = (path: string, values: Record<string, string>) => {
+  const from = (path: string, values: Record<string, string> | URLSearchParams) => {
     const params = new URLSearchParams(values);
     if (context.profile.is_fde_admin && context.workspace) params.set('workspace', String(context.workspace.id));
     return params.size ? path + '?' + params : path;
@@ -94,9 +97,10 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
   switch (kind) {
     case 'batch': return from(paths.sources, { section: 'sources', batch: id });
     case 'contract': return typeof row.contract_no === 'string'
-      ? paths.contracts + '?' + contractQuery(row.contract_no, id) : undefined;
-    case 'report': return context.allows(reportRead) ? paths.reports + '?report_id=' + id : undefined;
-    case 'report_share': return parent && context.allows(reportRead) ? paths.reports + '?report_id=' + parent : undefined;
+      ? from(paths.contracts, new URLSearchParams(contractQuery(row.contract_no, id))) : undefined;
+    case 'report': return context.allows(reportRead) ? from(paths.reports, { report_id: id }) : undefined;
+    case 'report_share': return parent && context.allows(reportRead)
+      ? from(paths.reports, { report_id: String(parent) }) : undefined;
     case 'ocr_calibration': return parent ? from(paths.library + '/' + parent, {}) : undefined;
     case 'governance_draft': return from(paths.fdeGovernance, { draft: id });
     default: return undefined;
@@ -131,39 +135,100 @@ export function MappingComparison({ context, before, after, close }: {
   </WorkbenchDrawer>;
 }
 
+type Reading =
+  | { phase: 'answer'; answer: Answer }
+  | { phase: 'preview'; answer: Answer; source: Citation; ready: boolean }
+  | { phase: 'loading' }
+  | { phase: 'error'; message: string };
+
+type CitationCheck = {
+  id: number;
+  anchor?: Pick<Citation, 'document_id' | 'page_no' | 'preview_url'>;
+};
+
 function AnswerDetails({ answer, request, context, reject }: {
   answer: Answer; request: string; context: PageContext; reject: (message: string) => void;
 }) {
-  const [citationId, setCitationId] = useState<number>();
-  const [ready, setReady] = useState(false);
-  const evidence = useResource<Citation>(context.api, citationId ? request + '/citations/' + citationId : null);
-  const unavailable = evidence.error && [401, 403, 404].includes(evidence.errorStatus ?? 0);
-  if (unavailable) return <Alert showIcon type="error" message={evidence.error} />;
+  const [reading, setReading] = useState<Reading>({ phase: 'answer', answer });
+  const active = useRef<AbortController>(null);
+  const api = context.api;
+  const answerId = answer.id;
+  useEffect(() => () => active.current?.abort(), []);
+
+  const verify = useCallback(async (check?: CitationCheck) => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const signal = controller.signal;
+    if (!check?.anchor) setReading({ phase: 'loading' });
+    try {
+      const current = await api<Answer>(request, { signal });
+      signal.throwIfAborted();
+      if (current.id !== answerId) throw new ApiError(404, '当前回答不存在或无权访问');
+      if (!check) {
+        setReading({ phase: 'answer', answer: current });
+        return;
+      }
+      const source = await api<Citation>(request + '/citations/' + check.id, { signal });
+      signal.throwIfAborted();
+      const anchor = check.anchor;
+      if (source.id !== check.id || !current.citations.some((item) =>
+        item.id === check.id && item.document_id === source.document_id)
+        || (anchor && (anchor.document_id !== source.document_id
+          || anchor.page_no !== source.page_no || anchor.preview_url !== source.preview_url))) {
+        throw new ApiError(404, '引用不存在、位置已变更或无权访问');
+      }
+      setReading({ phase: 'preview', source, ready: Boolean(anchor), answer: {
+        ...current, citations: current.citations.map((item) => item.id === check.id ? source : item),
+      } });
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) reject(error.message);
+      else setReading({ phase: 'error', message: errorMessage(error) });
+    }
+  }, [api, answerId, reject, request]);
+
+  const source = reading.phase === 'preview' ? reading.source : undefined;
+  const id = source?.id;
+  const documentId = source?.document_id;
+  const pageNo = source?.page_no;
+  const previewUrl = source?.preview_url ?? null;
+  const sourceReady = useCallback(() => {
+    if (id === undefined || documentId === undefined || pageNo === undefined) return;
+    void verify({ id, anchor: { document_id: documentId, page_no: pageNo, preview_url: previewUrl } });
+  }, [documentId, id, pageNo, previewUrl, verify]);
+  const sourceLoading = useCallback(() => {
+    active.current?.abort();
+    setReading((current) => current.phase === 'preview' ? { ...current, ready: false } : current);
+  }, []);
+  const current = reading.phase === 'answer' || (reading.phase === 'preview' && reading.ready)
+    ? reading.answer : undefined;
+
   return <>
-    <Typography.Title level={4}>{answer.question}</Typography.Title>
-    <Typography.Paragraph className="history-answer">{answer.answer}</Typography.Paragraph>
-    {answer.citations?.length > 0 && <Space direction="vertical">
-      {answer.citations.map((item) => <div key={item.id}>
-        <Button type="link" onClick={() => { setReady(false); setCitationId(item.id); }}>
-          {item.filename} · 第 {item.page_no} 页
-        </Button>
-        <Correction citation={item} />
-      </div>)}
-    </Space>}
-    {evidence.error && <Alert showIcon type="error" message={evidence.error} />}
-    {citationId !== undefined && evidence.pending && <Spin aria-label="正在验证引用权限" />}
-    {evidence.value?.id === citationId && evidence.value && <CitationDrawer api={context.api} citation={evidence.value}
-      transfer={context.libraryTransfer} ready={ready} onClose={() => setCitationId(undefined)}
-      onLoading={() => setReady(false)} onLoaded={() => setReady(true)} onAccessLost={reject} />}
+    {reading.phase === 'loading' && <Spin aria-label="正在验证问答和引用权限" />}
+    {reading.phase === 'error' && <Alert showIcon type="error" message={reading.message} />}
+    {current && <>
+      <Typography.Title level={4}>{current.question}</Typography.Title>
+      <Typography.Paragraph className="history-answer">{current.answer}</Typography.Paragraph>
+      {current.citations.length > 0 && <Space direction="vertical">
+        {current.citations.map((item) => <div key={item.id}>
+          <Button type="link" onClick={() => { void verify({ id: item.id }); }}>{item.filename} · 第 {item.page_no} 页</Button>
+          <Correction citation={item} />
+        </div>)}
+      </Space>}
+    </>}
+    {reading.phase === 'preview' && <CitationDrawer key={reading.source.id} api={api} citation={reading.source}
+      transfer={context.libraryTransfer} ready={reading.ready} onClose={() => { void verify(); }}
+      onLoading={sourceLoading} onLoaded={sourceReady} onAccessLost={reject} />}
   </>;
 }
 
-export function HistoryDetails({ context, selection, close }: {
-  context: PageContext; selection: HistorySelection; close: () => void;
+export function HistoryDetails({ context, selection, close, auditCategory }: {
+  context: PageContext; selection: HistorySelection; close: () => void; auditCategory?: AuditCategory;
 }) {
   const [denied, setDenied] = useState<string>();
   const kind = selection.kind;
-  const url = context.workspace ? detailPath(context.workspace.id, selection) : null;
+  const url = context.workspace ? detailPath(context.workspace.id, selection, auditCategory) : null;
   const detail = useResource<unknown>(context.api, url);
   const data = exactRecord(detail.value, selection);
   const link = data && sourceLink(selection, data, context);
