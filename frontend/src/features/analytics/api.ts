@@ -3,6 +3,7 @@ import { scopedSignal, ApiError, type Api } from '../../lib/api';
 export const overviewPath = '/analysis/overview';
 export const readOverview = 'analytics:overview:read';
 export const configureOverview = 'analytics:overview:configure';
+export const supplementOverview = 'analytics:settlement:supplement';
 
 export type Priority = 'order_first' | 'receivables_first';
 export type Amount = string | number;
@@ -61,6 +62,12 @@ export type Overview = {
   work_orders: WorkOrder[];
   receivables: Receivable[];
   monitored_receivables?: Receivable[];
+  kpis?: {
+    confirmed_delayed_order_count: number;
+    confirmed_overdue_amount: Amount | null;
+    insufficient_evidence_amount: Amount | null;
+    unallocated_production_quantity: Amount;
+  };
 };
 
 export type SupplementInput = {

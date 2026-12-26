@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { EmptyJourney, NextStepLink, type NextStep } from '../../../components/empty/EmptyJourney';
 import { ConfirmDialog } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, type Api } from '../../../lib/api';
@@ -15,20 +16,32 @@ const lightDescription: Record<Light, string> = {
   green: '数据映射和交付口径已就绪。',
 };
 
-function Warnings({ warnings, showMessage = true }: { warnings: GapWarning[]; showMessage?: boolean }) {
+function Warnings({ warnings, showMessage = true, repair }: {
+  warnings: GapWarning[]; showMessage?: boolean; repair?: NextStep;
+}) {
   return <ul className="mcp-findings">{warnings.map((warning) => <li key={warning.code}>
     {showMessage && <p>{warning.message}</p>}<p className="muted">{warning.limitation}</p>
+    {repair && <NextStepLink action={repair} />}
   </li>)}</ul>;
 }
 
-type Props = { api: Api; hasWorkspace: boolean; canPublish: boolean; canAudit: boolean; canManageTokens: boolean };
+type Props = {
+  api: Api; hasWorkspace: boolean; canPublish: boolean; canAudit: boolean; canManageTokens: boolean;
+  authorityKey?: string; repair?: { mapping?: NextStep; ruling?: NextStep; gap?: NextStep };
+};
 
-export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canManageTokens }: Props) {
+export function McpPublication(props: Props) {
+  const { api, authorityKey } = props;
+  const scope = useMemo(() => ({ key: authorityKey, api: ((path, options) => api(path, options)) as Api }), [api, authorityKey]);
+  return <PublicationSession key={scope.key} {...props} api={scope.api} />;
+}
+
+function PublicationSession({ api, hasWorkspace, canPublish, canAudit, canManageTokens, repair }: Props) {
   const [inspection, setInspection] = useState(0);
   const [confirm, setConfirm] = useState<Readiness>();
   const mutation = useMutation();
   const revision = inspection + mutation.revision;
-  const readiness = useResource<Readiness>(api, hasWorkspace && canPublish ? readinessPath : null, revision);
+  const readiness = useResource<Readiness>(api, hasWorkspace && canPublish ? readinessPath : null, revision, false, true);
 
   function publish(published: boolean, warningRevision?: string) {
     setConfirm(undefined);
@@ -46,7 +59,7 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
     <div className="page-heading"><h1>MCP 服务发布</h1>
       {hasWorkspace && (canPublish || canAudit) && <Button onClick={() => setInspection((value) => value + 1)}>重新检查</Button>}
     </div>
-    {!hasWorkspace ? <section className="panel empty-panel"><p>请选择要管理的企业工作空间。</p></section> : <>
+    {!hasWorkspace ? <EmptyJourney description="请选择要管理的企业工作空间。" /> : <>
       <Feedback {...mutation.result} />
       <div className="mcp-publication-grid">
         {canPublish ? <Panel title="发布就绪">
@@ -56,9 +69,12 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
               <span className="mcp-published">{state.published ? '已发布' : state.enabled ? '发布已暂停' : '未发布'}</span>
             </div>
             <p className="muted">{lightDescription[state.status]}</p>
-            {state.blockers.length > 0 && <ul className="mcp-findings">{state.blockers.map((blocker) =>
-              <li key={blocker.code}>{blocker.message}</li>)}</ul>}
-            {state.warnings.length > 0 && <Warnings warnings={state.warnings} />}
+            {state.blockers.length > 0 && <ul className="mcp-findings">{state.blockers.map((blocker) => {
+              const action = blocker.code === 'unconfirmed_ruling' ? repair?.ruling
+                : ['missing_mapping', 'broken_primary_keys'].includes(blocker.code) ? repair?.mapping : undefined;
+              return <li key={blocker.code}><p>{blocker.message}</p>{action && <NextStepLink action={action} />}</li>;
+            })}</ul>}
+            {state.warnings.length > 0 && <Warnings warnings={state.warnings} repair={repair?.gap} />}
             {!!state.gap_basis?.length && <details className="mcp-gap-basis">
               <summary>查看缺口台账详情</summary>
               <ul className="mcp-findings">{state.gap_basis.map((gap) => <li key={gap.id}>
@@ -80,7 +96,8 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
       </div>
       {canAudit && <CallAudit api={api} revision={revision} />}
     </>}
-    {confirm && <ConfirmDialog title="确认黄灯发布" onDismiss={() => setConfirm(undefined)}>
+    {canPublish && confirm && !readiness.error && readiness.value?.warning_revision === confirm.warning_revision
+      && <ConfirmDialog title="确认黄灯发布" onDismiss={() => setConfirm(undefined)}>
       <p>每次调用都会带上数据缺口与以下限制。</p>
       <Warnings warnings={confirm.warnings} showMessage={false} />
       <div className="form-actions"><Button onClick={() => setConfirm(undefined)}>取消</Button>

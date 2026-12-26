@@ -77,6 +77,18 @@ function openPublication(status: Status) {
   };
 }
 
+test('AC-02 红灯口径与黄灯缺口指向不同的受权修复入口', async () => {
+  openPublication('red');
+  expect(await (await publicationPage()).findByRole('link', { name: '去修复' }))
+    .toHaveAttribute('href', '/data/metrics');
+});
+
+test('AC-02 黄灯打开当前空间的未关闭缺口台账', async () => {
+  openPublication('yellow');
+  expect(await (await publicationPage()).findByRole('link', { name: '去修复' }))
+    .toHaveAttribute('href', '/data/quality?section=gaps&gapStatus=open&workspace=31');
+});
+
 async function publicationPage() {
   await screen.findByRole('heading', { name: 'MCP 服务发布' });
   return within(screen.getByRole('main'));

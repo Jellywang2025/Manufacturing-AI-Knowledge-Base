@@ -182,13 +182,13 @@ test('AC-02 销售可看缺项但不能补录，财务无附件保存后看到�
   await user.click(await screen.findByText('HT-88', { exact: true }));
   expect(await screen.findByText(/金额冲突/)).toBeVisible();
   expect(screen.getByText(/缺.*账期|缺.*付款节点|付款节点缺失/)).toBeVisible();
-  const hidden = screen.queryByRole('button', { name: '补充结算依据' });
+  const hidden = screen.queryByRole('button', { name: '在线补录依据' });
   if (hidden) expect(hidden).toBeDisabled();
   sales.unmount();
 
   await openApp('finance');
   await user.click(await screen.findByText('HT-77', { exact: true }));
-  await user.click(await screen.findByRole('button', { name: '补充结算依据' }));
+  await user.click(await screen.findByRole('button', { name: '在线补录依据' }));
   const dialog = within(await screen.findByRole('dialog', { name: '补充结算依据' }));
   const due = dialog.getByLabelText(/到期日/);
   await user.type(due, '2026-05-13');

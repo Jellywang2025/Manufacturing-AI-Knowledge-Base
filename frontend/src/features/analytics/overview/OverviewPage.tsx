@@ -1,5 +1,9 @@
 import { Typography } from 'antd';
-import { BusinessTable } from '../../../components/BusinessTable';
+import { EmptyJourney, NextStepLink, type NextStep } from '../../../components/empty/EmptyJourney';
+import { useOptionalSearch } from '../../../lib/use-optional-search';
+import { paths } from '../../../routes/registry';
+import { contractQuery } from '../../knowledge/contracts/api';
+import { OverviewGrid } from './OverviewGrid';
 import { CalendarClock, ChevronRight, Package, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
@@ -37,91 +41,147 @@ function StateLabel({ status }: { status: string }) {
 }
 
 type Selection = { type: 'order' | 'receivable' | 'work'; key: string };
+type Risk = 'delayed' | 'overdue' | 'insufficient' | 'unallocated';
+const risks = new Set<string>(['delayed', 'overdue', 'insufficient', 'unallocated']);
+
 type Props = {
   api: Api; token: string; workspaceId: number | null; signal?: AbortSignal; logout: () => void;
   canRead: boolean; canConfigure: boolean;
+  canAnalyze?: boolean; canAnalyzeReceivables?: boolean; canPreviewContract?: boolean; canSupplement?: boolean;
+  configureMapping?: NextStep; authorityKey?: string;
 };
 
-export function OverviewPage({ api, token, workspaceId, logout, canRead, canConfigure, signal }: Props) {
+export function OverviewPage(props: Props) {
+  const { api, authorityKey } = props;
+  const scope = useMemo(() => ({ key: authorityKey, api: ((path, options) => api(path, options)) as Api }), [api, authorityKey]);
+  return <OverviewSession key={scope.key} {...props} api={scope.api} />;
+}
+
+function OverviewSession({
+  api, token, workspaceId, logout, canRead, canConfigure, signal, canAnalyze, canAnalyzeReceivables,
+  canPreviewContract, canSupplement, configureMapping,
+}: Props) {
   const mutation = useMutation();
-  const state = useResource<Overview>(api, canRead && workspaceId !== null ? overviewPath : null, mutation.revision, true);
-  const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout, signal), [api, token, workspaceId, logout, signal]);
-  const [selection, select] = useState<Selection>();
+  const [selection, setSelection] = useState<Selection>();
+  const [search, , setSearch] = useOptionalSearch();
+  const orderNumber = search.get('sales_order_no');
+  const selected: Selection | undefined = orderNumber ? { type: 'order', key: orderNumber } : selection;
+  const riskValue = search.get('risk');
+  const risk = riskValue && risks.has(riskValue) ? riskValue as Risk : undefined;
   const [settings, setSettings] = useState(false);
   const [pendingPriority, setPriority] = useState<Priority>();
+  const [denied, setDenied] = useState<string>();
+  const state = useResource<Overview>(api, canRead && workspaceId !== null && !denied ? overviewPath : null,
+    mutation.revision, true, true);
+  const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout, signal), [api, token, workspaceId, logout, signal]);
   const detailRef = useRef<HTMLDivElement>(null);
-  const data = state.value;
+  const data = state.error ? undefined : state.value;
   const priority = pendingPriority ?? data?.priority;
 
   async function changePriority(next: Priority) {
     await mutation.run(async () => {
-      await api(`${overviewPath}/preference`, { method: 'PUT', body: { priority: next } });
-      setPriority(next);
+      await api(overviewPath + '/preference', { method: 'PUT', body: { priority: next }, signal });
+      if (!signal?.aborted) setPriority(next);
     }, '');
   }
 
   async function saveWarning(days: number) {
     await mutation.run(async () => {
-      await api(`${overviewPath}/settings`, { method: 'PUT', body: { warning_days: days } });
-      setSettings(false);
+      await api(overviewPath + '/settings', { method: 'PUT', body: { warning_days: days }, signal });
+      if (!signal?.aborted) setSettings(false);
     }, '预警天数已更新');
   }
 
-  const order = selection?.type === 'order' ? data?.orders.find((row) => row.sales_order_no === selection.key) : null;
-  const work = selection?.type === 'work' ? data?.work_orders.find((row) => row.work_order_no === selection.key) : null;
-  const receivable = selection?.type === 'receivable' && data
-    ? [...data.receivables, ...(data.monitored_receivables ?? [])].find((row) => row.id === selection.key)
-    : null;
-  const showDetail = Boolean(order || work || receivable);
+  function select(next?: Selection) {
+    setSelection(next?.type === 'order' ? undefined : next);
+    if (!orderNumber && next?.type !== 'order') return;
+    const params = new URLSearchParams(search);
+    if (next?.type === 'order') params.set('sales_order_no', next.key);
+    else params.delete('sales_order_no');
+    setSearch(params);
+  }
+
+  function changeRisk(next: Risk) {
+    setSelection(undefined);
+    const params = new URLSearchParams(search);
+    for (const key of ['sales_order_no', 'orders.page', 'receivables.page', 'work.page']) params.delete(key);
+    if (risk === next) params.delete('risk');
+    else params.set('risk', next);
+    setSearch(params);
+  }
+
+  function revoke(message: string) {
+    setDenied(message);
+    setSelection(undefined);
+    setSettings(false);
+  }
+
+  const orders = selected?.type === 'order' ? data?.orders.filter((row) => row.sales_order_no === selected.key) : undefined;
+  const order = orders?.length === 1 ? orders[0] : undefined;
+  const work = selected?.type === 'work' ? data?.work_orders.find((row) => row.work_order_no === selected.key) : undefined;
+  const receivable = selected?.type === 'receivable' && data
+    ? [...data.receivables, ...(data.monitored_receivables ?? [])].find((row) => row.id === selected.key)
+    : undefined;
   useEffect(() => {
-    if (showDetail && selection) {
-      const narrow = window.matchMedia?.('(width < 1180px)').matches ?? false;
-      detailRef.current?.focus({ preventScroll: !narrow });
-    }
-  }, [selection, showDetail]);
+    if (order || work || receivable) detailRef.current?.focus({ preventScroll: true });
+  }, [order, work, receivable]);
 
   return <div className="page-stack overview">
     <div className="page-heading overview-heading">
       <h1>经营预警概览</h1>
       <div className="overview-window">
         {data && <span><CalendarClock size={15} aria-hidden="true" /> 提前 {data.warning_days} 天预警</span>}
-        {canRead && canConfigure && workspaceId !== null && <Button onClick={() => setSettings(true)}>预警设置</Button>}
+        {canRead && canConfigure && workspaceId !== null && !denied && <Button onClick={() => setSettings(true)}>预警设置</Button>}
       </div>
     </div>
-    {!workspaceId ? <section className="panel empty-panel">请选择企业工作空间。</section>
-      : !canRead ? <section className="panel empty-panel">当前账号暂无经营预警查看权限。</section>
-        : <ResourceState state={state}>{(value) => {
-          const orderList = <OrderList key="order" data={value} onSelect={select} selected={selection} />;
-          const receivableList = <ReceivableList key="receivable" data={value} onSelect={select} selected={selection} />;
-          return <>
-            <div className="overview-toolbar" role="group" aria-label="首页置顶视角">
-              <Button aria-pressed={priority === 'order_first'} disabled={mutation.pending} onClick={() => void changePriority('order_first')}>订单跟进优先</Button>
-              <Button aria-pressed={priority === 'receivables_first'} disabled={mutation.pending} onClick={() => void changePriority('receivables_first')}>回款催收优先</Button>
-            </div>
-            {!settings && <Feedback {...mutation.result} />}
-            <div className="overview-columns">
-              <div className="overview-lists">
-                {priority === 'receivables_first' ? [receivableList, orderList] : [orderList, receivableList]}
+    {!workspaceId ? <EmptyJourney description="请选择企业工作空间。" />
+      : !canRead ? <Feedback error="当前账号暂无经营预警查看权限。" />
+        : denied ? <Feedback error={denied} />
+          : <ResourceState state={state}>{(value) => {
+            const list = { data: value, api, signal, risk, onSelect: select, selected, onRevoked: revoke };
+            const orderList = <OrderList key="order" {...list} />;
+            const paymentList = <ReceivableList key="receivable" {...list} />;
+            const lists = priority === 'receivables_first' ? [paymentList, orderList] : [orderList, paymentList];
+            return <>
+              <RiskCards data={value} active={risk} onSelect={changeRisk} />
+              <div className="overview-toolbar" role="group" aria-label="首页置顶视角">
+                <Button aria-pressed={priority === 'order_first'} disabled={mutation.pending} onClick={() => void changePriority('order_first')}>订单跟进优先</Button>
+                <Button aria-pressed={priority === 'receivables_first'} disabled={mutation.pending} onClick={() => void changePriority('receivables_first')}>回款催收优先</Button>
+                {risk && <Button onClick={() => changeRisk(risk)}>清除风险筛选</Button>}
               </div>
-              {showDetail && <WorkbenchDrawer title="经营单据明细" inline onDismiss={() => select(undefined)} hideClose>
+              {!settings && <Feedback {...mutation.result} />}
+              {orderNumber && !order && <Feedback error="当前范围内无法唯一定位指定订单。" />}
+              {value.mapping_version_id == null ? <EmptyJourney description="完成经营数据映射后即可查看预警。"
+                action={configureMapping} /> : <div className="overview-lists">
+                {risk === 'delayed' ? orderList : risk === 'overdue' || risk === 'insufficient' ? paymentList
+                  : risk === 'unallocated' ? <Panel title="合产工单"><WorkOrderGrid {...list} /></Panel> : lists}
+              </div>}
+              {(order || work || receivable) && <WorkbenchDrawer title="经营单据明细" size="detail" inline
+                onDismiss={() => select()} hideClose className="overview-detail">
                 <div ref={detailRef} tabIndex={-1}>
-                <div className="panel-heading overview-detail-heading">
-                  <h2>{order ? `订单 ${order.sales_order_no}` : work ? `工单 ${work.work_order_no}` : `合同 ${receivable?.contract_no}`}</h2>
-                  <Button onClick={() => select(undefined)}>关闭</Button>
-                </div>
-                <div className="panel-body">
-                  {order && <OrderDetail item={order} />}
-                  {work && <WorkDetail item={work} />}
-                  {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer}
-                    refresh={async () => { await mutation.run(async () => {}, '结算依据已保存'); }} />}
-                </div>
+                  <div className="panel-heading overview-detail-heading">
+                    <h2>{order ? '订单 ' + order.sales_order_no : work ? '工单 ' + work.work_order_no : '合同 ' + receivable?.contract_no}</h2>
+                    <Button onClick={() => select()}>关闭</Button>
+                  </div>
+                  <div className="panel-body">
+                    {order && <>
+                      {canAnalyze && <div className="overview-actions"><NextStepLink action={{
+                        to: paths.playbook + '?' + new URLSearchParams({ sales_order_no: order.sales_order_no }),
+                        label: '进入场景归因',
+                      }} /></div>}
+                      <OrderDetail item={order} />
+                    </>}
+                    {work && <WorkDetail item={work} />}
+                    {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer}
+                      canPreviewContract={canPreviewContract} canAnalyze={canAnalyzeReceivables} canSupplement={canSupplement}
+                      refresh={async () => { await mutation.run(async () => {}, '结算依据已保存'); }} />}
+                  </div>
                 </div>
               </WorkbenchDrawer>}
-            </div>
-            {settings && <WarningSettings initial={value.warning_days} pending={mutation.pending}
-              error={mutation.result.error} save={saveWarning} close={() => setSettings(false)} />}
-          </>;
-        }}</ResourceState>}
+              {settings && <WarningSettings initial={value.warning_days} pending={mutation.pending}
+                error={mutation.result.error} save={saveWarning} close={() => setSettings(false)} />}
+            </>;
+          }}</ResourceState>}
   </div>;
 }
 
@@ -131,52 +191,114 @@ function ItemButton({ children, selected, onClick }: { children: ReactNode; sele
   </button>;
 }
 
-type ListProps = { data: Overview; onSelect: (item: Selection) => void; selected?: Selection };
+function RiskCards({ data, active, onSelect }: { data: Overview; active?: Risk; onSelect: (risk: Risk) => void }) {
+  if (!data.kpis || data.mapping_version_id == null) return null;
+  const { kpis } = data;
+  const cards: { risk: Risk; label: string; value: Amount | null; unit: string }[] = [
+    { risk: 'delayed', label: '已确认延期单数', value: kpis.confirmed_delayed_order_count, unit: '单' },
+    { risk: 'overdue', label: '已确认逾期总额', value: kpis.confirmed_overdue_amount, unit: '元' },
+    { risk: 'insufficient', label: '资料不足待补总额', value: kpis.insufficient_evidence_amount, unit: '元' },
+    { risk: 'unallocated', label: '合产未分配件数', value: kpis.unallocated_production_quantity, unit: '件' },
+  ];
+  return <div className="overview-kpis" role="group" aria-label="经营风险">
+    {cards.map(({ risk, label, value, unit }) => <Button key={risk} className="overview-kpi"
+      aria-pressed={active === risk} onClick={() => onSelect(risk)}>
+      <span>{label}</span><span className="overview-kpi-value"><strong>{number(value)}</strong>{value != null && <span> {unit}</span>}</span>
+    </Button>)}
+  </div>;
+}
 
-function OrderList({ data, onSelect, selected }: ListProps) {
-  const orders = data.orders.filter((item) =>
-    item.labels.length > 0 || item.review_sources?.length || item.review_shipment_nos?.length);
+function CopyableNumber({ value, selected, onClick }: { value: string; selected: boolean; onClick: () => void }) {
+  return <Typography.Text copyable={{ text: value }}><ItemButton selected={selected} onClick={onClick}>{value}</ItemButton></Typography.Text>;
+}
+
+const orderLabels = ['已确认延期', '临期未发齐', '发收有差异', '缺签收凭据',
+  '订单归属待核对', '出库记录待核对'];
+const receivableStatuses = ['已确认逾期', '即将到期', '资料不足·待补依据', '已结清'];
+
+function orderStates(item: Order) {
+  return [...item.labels, ...(item.review_sources?.length ? ['订单归属待核对'] : []),
+    ...(item.review_shipment_nos?.length ? ['出库记录待核对'] : [])];
+}
+
+type ListProps = {
+  data: Overview;
+  api: Api;
+  signal?: AbortSignal;
+  risk?: Risk;
+  onSelect: (item: Selection) => void;
+  selected?: Selection;
+  onRevoked: (message: string) => void;
+};
+
+function OrderList({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
+  const selectRows = (overview: Overview) => overview.orders.filter((item) =>
+    risk === 'delayed' ? item.labels.includes('已确认延期') : orderStates(item).length > 0);
   return <Panel title="订单跟进">
-    <div className="overview-summary"><Package size={17} aria-hidden="true" /><span>需要跟进</span><strong>{orders.length}</strong><span>单</span></div>
-    {orders.length ? <div className="overview-table"><BusinessTable id="orders" rows={orders} rowKey="sales_order_no" columns={[
-      { title: '订单号', dataIndex: 'sales_order_no', ellipsis: true,
-        render: (_, item) => <Typography.Text copyable={{ text: item.sales_order_no }}><ItemButton selected={selected?.type === 'order' && selected.key === item.sales_order_no}
-          onClick={() => onSelect({ type: 'order', key: item.sales_order_no })}>{item.sales_order_no}</ItemButton></Typography.Text> },
-      { title: '正式交期', dataIndex: 'promised_date', render: (_, item) => tableDate(item.promised_date) },
-      { title: '未发件数', dataIndex: 'unshipped_quantity', align: 'right',
-        sorter: (a, b) => Number(a.unshipped_quantity) - Number(b.unshipped_quantity), render: (_, item) => number(item.unshipped_quantity) },
-      { title: '状态', key: 'labels', render: (_, item) => <div className="overview-states">
-        {item.labels.map((label) => <StateLabel key={label} status={label} />)}
-        {!!item.review_sources?.length && <span className="muted">订单归属待核对</span>}
-        {!!item.review_shipment_nos?.length && <span className="muted">出库记录待核对</span>}
-      </div> },
-    ]} /></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有需要跟进的订单。' : '完成经营数据映射后，可查看订单跟进。'}</p>}
-    {data.work_orders.length > 0 && <div className="overview-work">
+    <div className="overview-summary"><Package size={17} aria-hidden="true" /><span>需要跟进</span>
+      <strong>{selectRows(data).length}</strong><span>单</span></div>
+    <OverviewGrid id="orders" data={data} api={api} signal={signal} selectRows={selectRows} rowKey="sales_order_no"
+      filters={{ label: '订单标签', options: orderLabels, values: orderStates }}
+      empty="没有符合条件的订单。" onRevoked={onRevoked} columns={[
+        { title: '订单号', key: 'sales_order_no', value: (item) => item.sales_order_no,
+          cell: (item) => <CopyableNumber value={item.sales_order_no}
+            selected={selected?.type === 'order' && selected.key === item.sales_order_no}
+            onClick={() => onSelect({ type: 'order', key: item.sales_order_no })} /> },
+        { title: '正式交期', key: 'promised_date', value: (item) => item.promised_date,
+          cell: (item) => tableDate(item.promised_date) },
+        { title: '未发件数', key: 'unshipped_quantity', value: (item) => item.unshipped_quantity, numeric: true },
+        { title: '状态', key: 'labels', value: (item) => orderStates(item).join('、'),
+          cell: (item) => <div className="overview-states">{orderStates(item).map((label) =>
+            <StateLabel key={label} status={label} />)}</div> },
+      ]} />
+    {!risk && data.work_orders.length > 0 && <div className="overview-work">
       <h3>合产工单</h3>
-      <ul>{data.work_orders.map((work) => <li key={work.work_order_no}>
-        <ItemButton selected={selected?.type === 'work' && selected.key === work.work_order_no}
-          onClick={() => onSelect({ type: 'work', key: work.work_order_no })}>{work.work_order_no}</ItemButton>
-        <span>完工 {quantity(work.completed_quantity)}</span>
-        {work.unallocated_label && <span>{work.unallocated_label} {quantity(work.unallocated_quantity)}</span>}
-      </li>)}</ul>
+      <WorkOrderGrid {...{ data, api, signal, onSelect, selected, onRevoked }} />
     </div>}
   </Panel>;
 }
 
-function ReceivableList({ data, onSelect, selected }: ListProps) {
-  const count = data.receivables.filter((row) => row.status !== '已结清').length;
+function WorkOrderGrid({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
+  return <OverviewGrid id="work" data={data} api={api} signal={signal}
+    selectRows={(overview) => risk === 'unallocated'
+      ? overview.work_orders.filter((work) => Number(work.unallocated_quantity) > 0) : overview.work_orders}
+    rowKey="work_order_no" empty="没有符合条件的合产工单。" onRevoked={onRevoked} columns={[
+      { title: '工单号', key: 'work_order_no', value: (work) => work.work_order_no,
+        cell: (work) => <CopyableNumber value={work.work_order_no}
+          selected={selected?.type === 'work' && selected.key === work.work_order_no}
+          onClick={() => onSelect({ type: 'work', key: work.work_order_no })} /> },
+      { title: '完工件数', key: 'completed_quantity', value: (work) => work.completed_quantity, numeric: true,
+        cell: (work) => quantity(work.completed_quantity) },
+      { title: '未分配件数', key: 'unallocated_quantity', value: (work) => work.unallocated_quantity, numeric: true,
+        cell: (work) => quantity(work.unallocated_quantity) },
+      { title: '状态', key: 'unallocated_label', value: (work) => work.unallocated_label,
+        cell: (work) => work.unallocated_label ? <StateLabel status={work.unallocated_label} /> : '—' },
+    ]} />;
+}
+
+function ReceivableList({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
+  const selectRows = (overview: Overview) => overview.receivables.filter(({ status }) => {
+    if (risk === 'overdue') return status === '已确认逾期';
+    if (risk === 'insufficient') return status === '资料不足·待补依据';
+    return true;
+  });
+  const count = selectRows(data).filter((row) => row.status !== '已结清').length;
   return <Panel title="回款催收">
     <div className="overview-summary"><Wallet size={17} aria-hidden="true" /><span>需要跟进</span><strong>{count}</strong><span>份合同</span></div>
-    {data.receivables.length ? <div className="overview-table"><BusinessTable id="receivables" rows={data.receivables} rowKey="id" columns={[
-      { title: '合同号', dataIndex: 'contract_no', ellipsis: true,
-        render: (_, row) => <Typography.Text copyable={{ text: row.contract_no }}><ItemButton selected={selected?.type === 'receivable' && selected.key === row.id}
-          onClick={() => onSelect({ type: 'receivable', key: row.id })}>{row.contract_no}</ItemButton></Typography.Text> },
-      { title: '到期日', dataIndex: 'due_date', render: (_, row) => row.due_date ?? '—' },
-      { title: '未收金额', dataIndex: 'outstanding_amount', align: 'right',
-        sorter: (a, b) => Number(a.outstanding_amount) - Number(b.outstanding_amount), render: (_, row) => amount(row.outstanding_amount) },
-      { title: '状态', dataIndex: 'status', render: (_, row) => row.status && <StateLabel status={row.status} /> },
-    ]} /></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有回款记录需要展示。' : '完成经营数据映射后，可查看回款催收。'}</p>}
-    {!!data.monitored_receivables?.length && <div className="overview-work"><h3>已补录、待进入预警期</h3>
+    <OverviewGrid id="receivables" data={data} api={api} signal={signal} selectRows={selectRows} rowKey="id"
+      filters={{ label: '回款状态', options: receivableStatuses, values: (row) => row.status ? [row.status] : [] }}
+      empty="没有符合条件的回款记录。" onRevoked={onRevoked} columns={[
+        { title: '合同号', key: 'contract_no', value: (row) => row.contract_no,
+          cell: (row) => <CopyableNumber value={row.contract_no}
+            selected={selected?.type === 'receivable' && selected.key === row.id}
+            onClick={() => onSelect({ type: 'receivable', key: row.id })} /> },
+        { title: '到期日', key: 'due_date', value: (row) => row.due_date },
+        { title: '未收金额', key: 'outstanding_amount', value: (row) => row.outstanding_amount, numeric: true,
+          cell: (row) => amount(row.outstanding_amount) },
+        { title: '状态', key: 'status', value: (row) => row.status,
+          cell: (row) => row.status ? <StateLabel status={row.status} /> : '—' },
+      ]} />
+    {!risk && !!data.monitored_receivables?.length && <div className="overview-work"><h3>已补录、待进入预警期</h3>
       <ul>{data.monitored_receivables.map((row) => <li key={row.id}>
         <ItemButton selected={selected?.type === 'receivable' && selected.key === row.id}
           onClick={() => onSelect({ type: 'receivable', key: row.id })}>{row.contract_no}</ItemButton>
@@ -245,8 +367,9 @@ function WorkDetail({ item }: { item: WorkOrder }) {
   </div>;
 }
 
-function ReceivableDetail({ item, api, transfer, refresh }: {
+function ReceivableDetail({ item, api, transfer, refresh, canAnalyze, canPreviewContract, canSupplement }: {
   item: Receivable; api: Api; transfer: AnalyticsApi; refresh: () => Promise<void>;
+  canAnalyze?: boolean; canPreviewContract?: boolean; canSupplement?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [historyOpen, setHistory] = useState(false);
@@ -257,6 +380,9 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
   const load = useResource<SupplementRevision[]>(api, historyOpen || (editing && item.source)
     ? `${supplementPath(item.id)}/history` : null, revision);
   const readyToEdit = !item.source || Boolean(load.value?.length);
+  const mayEdit = canSupplement && item.can_supplement;
+  const originalQuery = new URLSearchParams(contractQuery(item.contract_no, item.id));
+  originalQuery.set('preview', '1');
 
   async function download(attachment: SupplementAttachment) {
     downloadController.current?.abort();
@@ -283,10 +409,14 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
       {' · '}{item.source.username}{' · '}{supplementDate(item.source.created_at)}
     </p>}
     <div className="overview-actions">
-      {item.can_supplement && <Button variant="primary" onClick={() => {
+      {canPreviewContract && <NextStepLink action={{ to: paths.contracts + '?' + originalQuery,
+        label: '查看关联合同原文' }} />}
+      {canAnalyze && <NextStepLink action={{ to: paths.playbook + '?' + new URLSearchParams({ contract_no: item.contract_no }),
+        label: '进入场景归因' }} />}
+      {mayEdit && <Button variant="primary" onClick={() => {
         setRevision((value) => value + 1);
         setEditing(true);
-      }}>补充结算依据</Button>}
+      }}>在线补录依据</Button>}
       {item.source && <Button aria-expanded={historyOpen} onClick={() => setHistory(!historyOpen)}>补录历史</Button>}
     </div>
     {historyOpen && <ResourceState state={load}>{(revisions) => <section className="overview-history">
@@ -300,7 +430,7 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
           <Button key={attachment.id} onClick={() => void download(attachment)}>{attachment.filename}</Button>)}
       </div>)}
     </section>}</ResourceState>}
-    {editing && (readyToEdit
+    {editing && mayEdit && (readyToEdit
       ? <SupplementForm item={item} saved={load.value?.[0]} transfer={transfer}
         close={() => setEditing(false)}
         onSaved={async () => { setEditing(false); setRevision((value) => value + 1); await refresh(); }} />
