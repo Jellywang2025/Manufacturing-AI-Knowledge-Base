@@ -7,11 +7,9 @@ from sqlalchemy.orm import Session
 from app.core.policy import (
     PermissionContext,
     current_web_credential_condition,
-    get_permission_context,
-    get_web_context,
+    get_readonly_web_context,
     get_web_user,
 )
-from app.core.security import TOKEN_PREFIX
 from app.infra.db import Database
 from app.modules.analytics.quick_search_contracts import visible_contract_ids
 from app.modules.analytics.quick_search_orders import visible_order_numbers
@@ -46,14 +44,7 @@ class SearchResults(BaseModel):
     items: list[SearchHit]
 
 
-def _web_search_context(request: Request, db: Database, credentials: Bearer) -> PermissionContext:
-    # 工作台搜索不认证 MCP 凭据，避免通用鉴权写入协议访问审计。
-    if credentials is not None and credentials.credentials.startswith(TOKEN_PREFIX):
-        raise HTTPException(403, "此操作需要使用工作台账号登录", headers=NO_STORE)
-    return get_web_context(get_permission_context(request, db, credentials))
-
-
-SearchContext = Annotated[PermissionContext, Depends(_web_search_context)]
+SearchContext = Annotated[PermissionContext, Depends(get_readonly_web_context)]
 
 
 def _business_hits(
@@ -103,20 +94,22 @@ def quick_search(
 ) -> SearchResults:
     response.headers.update(NO_STORE)
     query = q.strip()
-    if not query or "\x00" in query:
+    if not query:
         raise HTTPException(422, "请输入有效的搜索关键词", headers=NO_STORE)
     hits = _business_hits(request, db, context, workspace_id, query)
-    documents = (
-        readable_documents(context).with_only_columns(Document.id, Document.filename)
-        .where(
-            current_web_credential_condition(context),
-            Document.filename.icontains(query, autoescape=True),
+    # 文件名不包含零字符。也不要把此类参数传给 PostgreSQL text。
+    if "\x00" not in query:
+        documents = (
+            readable_documents(context).with_only_columns(Document.id, Document.filename)
+            .where(
+                current_web_credential_condition(context),
+                Document.filename.icontains(query, autoescape=True),
+            )
+            .order_by(Document.filename, Document.id).limit(RESULTS_PER_KIND)
         )
-        .order_by(Document.filename, Document.id).limit(RESULTS_PER_KIND)
-    )
-    hits.extend(
-        SearchHit(kind="document", id=str(id_), label=filename)
-        for id_, filename in db.execute(documents)
-    )
+        hits.extend(
+            SearchHit(kind="document", id=str(id_), label=filename)
+            for id_, filename in db.execute(documents)
+        )
     get_web_user(request, db, credentials)
     return SearchResults(items=hits)

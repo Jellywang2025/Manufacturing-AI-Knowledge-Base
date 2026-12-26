@@ -25,7 +25,11 @@ from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement, QualityRun
-from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
+from app.modules.knowledge.contract_list_queries import (
+    contract_rows,
+    contract_warehouse,
+    logical_contract_number,
+)
 from app.modules.knowledge.contract_projection_service import (
     contract_page_candidates,
     contract_projections,
@@ -330,7 +334,7 @@ def history(
     )
     records = {}
     if contracts_enabled and mapping is not None and draft is not None:
-        numbers = {row["title"] for row in rows if row["kind"] == "contract"}
+        numbers = {logical_contract_number(row["title"]) for row in rows if row["kind"] == "contract"}
         if numbers:
             with contract_warehouse(request, db, workspace_id, draft) as warehouse:
                 candidates = contract_page_candidates(db, warehouse, mapping, draft, numbers)
@@ -343,9 +347,11 @@ def history(
     projections = contract_projections(draft) if draft is not None else []
     items = []
     for row in rows:
+        title = row["title"]
         if row["kind"] == "contract":
+            title = logical_contract_number(title)
             binding, columns = projections[row["binding"]]
-            record = records[(row["title"], binding.source.table_name, columns, row["parent_id"], row["id"])]
+            record = records[(title, binding.source.table_name, columns, row["parent_id"], row["id"])]
             identifier = record.id
             detail = "/knowledge/contracts?" + urlencode({"record_id": identifier})
         else:
@@ -354,7 +360,7 @@ def history(
                 id=row["id"], parent_id=row["parent_id"], workspace_id=workspace_id,
             )
         items.append(HistoryItem(
-            category=row["category"], kind=row["kind"], id=identifier, title=row["title"],
+            category=row["category"], kind=row["kind"], id=identifier, title=title,
             status=row["status"], created_at=as_utc(row["created_at"]),
             actor_id=row["actor_id"], parent_id=row["parent_id"],
             detail_url=BASE + detail,

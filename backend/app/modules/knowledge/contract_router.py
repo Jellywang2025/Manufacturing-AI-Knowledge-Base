@@ -11,7 +11,11 @@ from app.core.pagination import counted_page
 from app.core.policy import current_web_operation_condition, require_current_web_session
 from app.infra.db import Database
 from app.modules.knowledge import service
-from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
+from app.modules.knowledge.contract_list_queries import (
+    contract_rows,
+    contract_warehouse,
+    logical_contract_number,
+)
 from app.modules.knowledge.contract_projection_service import (
     automatic,
     contract_page_candidates,
@@ -210,17 +214,20 @@ def list_contracts(
             db, visible.subquery(), (("number", False), ("binding", False), ("batch", False), ("position", False)),
             limit=limit, offset=offset,
         )
+        logical_page = [
+            (logical_contract_number(row["number"]), row) for row in page
+        ]
         if candidates is None:
             candidates = contract_page_candidates(
-                db, warehouse, version, draft, {row["number"] for row in page},
+                db, warehouse, version, draft, {number for number, _ in logical_page},
             )
         indexed = {
             (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
             for number, entries in candidates.items() for raw, record in entries
         }
         records = [
-            indexed[(row["number"], row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
-            for row in page
+            indexed[(number, row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
+            for number, row in logical_page
         ]
         all_records = {
             number: [record for _, record in entries] for number, entries in candidates.items()

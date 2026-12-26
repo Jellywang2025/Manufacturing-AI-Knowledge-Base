@@ -6,8 +6,13 @@ from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
-from app.infra.raw_warehouse import ROW_NUMBER, RawWorkspace, _decode
-from app.modules.knowledge.contract_list_queries import contract_rows, mapped_source, trim
+from app.infra.raw_warehouse import ROW_NUMBER, RawWorkspace, _decode, _encode
+from app.modules.knowledge.contract_list_queries import (
+    contract_rows,
+    logical_contract_number,
+    mapped_source,
+    trim,
+)
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
     contract_timeline,
@@ -50,7 +55,8 @@ def identity_rows(
     if not scope:
         return
     projection = select(batch, source_no, position, *values).where(
-        or_(*scope), trim(source.c[RawWorkspace.quality_field(number_field)], raw.postgres, matching=True) == number,
+        or_(*scope),
+        trim(source.c[RawWorkspace.quality_field(number_field)], raw.postgres, matching=True) == _encode(number),
     )
     ranked = projection.add_columns(
         func.row_number().over(partition_by=(batch, source_no, *values), order_by=position),
@@ -71,11 +77,14 @@ def visible_contract_ids(
     rows = contract_rows(warehouse, draft, number_search=query)
     if rows is None:
         return []
-    page = db.execute(
-        select(rows.c.number, rows.c.binding, rows.c.batch, rows.c.position)
-        .where(allowed).order_by(rows.c.number, rows.c.binding, rows.c.batch, rows.c.position)
-        .limit(limit)
-    ).all()
+    page = [
+        (logical_contract_number(number), binding, batch, position)
+        for number, binding, batch, position in db.execute(
+            select(rows.c.number, rows.c.binding, rows.c.batch, rows.c.position)
+            .where(allowed).order_by(rows.c.number, rows.c.binding, rows.c.batch, rows.c.position)
+            .limit(limit)
+        )
+    ]
     if not page:
         return []
     projections = contract_projections(draft)

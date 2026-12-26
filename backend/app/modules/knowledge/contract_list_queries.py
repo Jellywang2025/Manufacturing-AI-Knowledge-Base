@@ -2,11 +2,13 @@
 
 from datetime import date
 from functools import cache
+from re import escape
 from sqlite3 import Connection
 from typing import Any
 
 from fastapi import Request
 from sqlalchemy import (
+    ColumnElement,
     Date,
     Integer,
     Numeric,
@@ -28,7 +30,7 @@ from sqlalchemy.sql.expression import Grouping
 from sqlalchemy.sql.selectable import Subquery
 
 from app.core.policy import PermissionContext
-from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace
+from app.infra.raw_warehouse import _ESCAPE, FINGERPRINT, ROW_NUMBER, RawWorkspace, _decode, _encode
 from app.modules.ingestion.quality_values import business_event_date, date_value
 from app.modules.knowledge.contract_projection_service import (
     contract_projections,
@@ -233,6 +235,22 @@ def postgres_casefold(expression: Any):
     )
 
 
+def stored_number_contains(number: ColumnElement[str], query: str) -> ColumnElement[bool]:
+    encoded = _encode(query)
+    # 先经过完整编码单元，避免误匹配原始层转义的尾字符。
+    pattern = f"(?i)^(?:[^{_ESCAPE}]|{_ESCAPE}[01])*{escape(encoded)}"
+    if encoded != query:
+        return number.regexp_match(pattern)
+    return case(
+        (number.contains(_ESCAPE), number.regexp_match(pattern)),
+        else_=number.icontains(query, autoescape=True),
+    )
+
+
+def logical_contract_number(stored: str) -> str:
+    return str(_decode(stored))
+
+
 def contract_rows(
     warehouse: Warehouse, draft: Draft, *,
     exact: str | None = None, number_search: str | None = None,
@@ -277,7 +295,7 @@ def contract_rows(
             field("signed_date").label("signed_raw"),
             cast(trim(field("customer_no"), pg), Text).label("customer_code"),
         ).where(
-            number != "", func.length(number) <= 120,
+            number != "", func.length(func.replace(number, _ESCAPE, "")) <= 120,
             number == trim(field("contract_no"), pg),
         )
         if "contract_type" in binding.fields:
@@ -309,9 +327,9 @@ def contract_rows(
                 .label("settlement_key"),
             )
         if exact is not None:
-            query = query.where(number == exact)
+            query = query.where(number == _encode(exact))
         if number_search is not None:
-            query = query.where(number.icontains(number_search, autoescape=True))
+            query = query.where(stored_number_contains(number, number_search))
         if batch_id is not None:
             query = query.where(batch == batch_id)
         if len(projections) > 1:
