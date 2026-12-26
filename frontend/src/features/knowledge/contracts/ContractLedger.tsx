@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Button, Feedback, Modal, Panel } from '../../../components/ui';
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Panel } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { controlledPreviewPage, type LibraryTransfer } from '../library/api';
 import { OriginalPage } from '../review/OriginalPage';
@@ -68,10 +69,10 @@ function ContractLookup({ api, transfer, number, recordId, onQuery }: {
         </li>)}
       </ul>;
     }}</ContractSearch>
-    {document && <Modal title="合同原件" className="contract-original" onDismiss={close}>
+    {document && <WorkbenchDrawer size="compare" title="合同原件" className="contract-original" onDismiss={close}>
       <OriginalPage documentId={document.file.id} filename={document.file.filename} initialPage={document.page}
         transfer={transfer} evidence={[]} context={[]} onAccessLost={denied} />
       <div className="form-actions"><Button onClick={close} aria-label="关闭合同原件">关闭</Button></div>
-    </Modal>}
+    </WorkbenchDrawer>}
   </Panel>;
 }

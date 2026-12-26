@@ -1,7 +1,8 @@
 import { ArrowUpRight, ShieldCheck } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, Modal } from '../../components/ui';
+import { ConfirmDialog } from '../../components/WorkbenchDrawer';
+import { Button, Feedback } from '../../components/Controls';
 import { paths } from '../../layout/navigation';
 import type { Api } from '../../lib/api';
 import { useMutation } from '../../lib/use-resource';
@@ -67,7 +68,7 @@ export function ConfirmDelete({ title, children, onCancel, onConfirm }: {
   title: string; children: ReactNode; onCancel: () => void; onConfirm: () => Promise<void>;
 }) {
   const { pending, result, run } = useMutation();
-  return <Modal title={title} onDismiss={pending ? undefined : onCancel}>
+  return <ConfirmDialog title={title} onDismiss={pending ? undefined : onCancel}>
     <p className="fde-wrap">{children}</p>
     <Feedback error={result.error} />
     <div className="form-actions">
@@ -76,5 +77,5 @@ export function ConfirmDelete({ title, children, onCancel, onConfirm }: {
         {pending ? '正在删除…' : '确认删除'}
       </Button>
     </div>
-  </Modal>;
+  </ConfirmDialog>;
 }

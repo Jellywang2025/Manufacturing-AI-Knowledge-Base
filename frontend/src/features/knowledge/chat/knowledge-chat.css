@@ -35,7 +35,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.knowledge-history button[aria-pressed="true"] { background: var(--accent-soft); }
+.knowledge-history button[aria-pressed="true"] { background: var(--accent-enterprise-bg); }
 .knowledge-drawer { display: grid; gap: 12px; padding: 12px 14px; }
 .knowledge-drawer-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .knowledge-drawer-heading h2 { font-size: 14px; font-weight: 600; }

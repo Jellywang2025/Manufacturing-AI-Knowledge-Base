@@ -12,15 +12,15 @@ export type ShareOptions = {
   departments: { id: number; name: string }[];
 };
 
-export function createReportDownload(token: string, workspaceId: number | null, logout: () => void) {
+export function createReportDownload(token: string, workspaceId: number | null, logout: () => void, scope?: AbortSignal) {
   return async (report: Report) => {
     const headers = new Headers({ Authorization: `Bearer ${token}` });
     if (workspaceId !== null) headers.set('X-Workspace-Id', String(workspaceId));
     const response = await fetch(`/api/v1${reportsPath}/${report.id}/export?format=json`, {
-      headers, cache: 'no-store', redirect: 'error',
+      headers, signal: scope, cache: 'no-store', redirect: 'error',
     });
     if (!response.ok) {
-      if (response.status === 401) logout();
+      if (response.status === 401 && !scope?.aborted) logout();
       const body: { detail?: unknown } = await response.json().catch(() => ({}));
       throw new ApiError(response.status, typeof body.detail === 'string' ? body.detail : '报告导出失败，请重试');
     }

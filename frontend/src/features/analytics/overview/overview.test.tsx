@@ -133,9 +133,10 @@ test('AC-01 从订单单号核对未生效征询函、发收差额和缺签收�
   const app = await openApp('sales');
   const main = within(screen.getByRole('main'));
   await user.click(await main.findByText('0007', { exact: true }));
-  expect(await main.findByText('SH-101', { exact: true })).toBeVisible();
-  expect(main.getByText(/未生效参考函件/)).toBeVisible();
-  expect(main.getByText(/2026[-/]0?5[-/]11/)).toBeVisible();
+  const details = within(await screen.findByRole('dialog', { name: '经营单据明细' }));
+  expect(await details.findByText('SH-101', { exact: true })).toBeVisible();
+  expect(details.getByText(/未生效参考函件/)).toBeVisible();
+  expect(details.getByText(/2026[-/]0?5[-/]11/)).toBeVisible();
   expect(main.queryAllByText(/已确认延期/).length).toBeGreaterThan(0);
   expect(main.queryAllByText(/发收有差异/).length).toBeGreaterThan(0);
   app.unmount();
@@ -143,8 +144,9 @@ test('AC-01 从订单单号核对未生效征询函、发收差额和缺签收�
   await openApp('sales');
   const reopened = within(screen.getByRole('main'));
   await user.click(await reopened.findByText('0019', { exact: true }));
-  expect(await reopened.findByText('SH-103', { exact: true })).toBeVisible();
-  expect(reopened.getByText(/不判延期/)).toBeVisible();
+  const nextDetails = within(await screen.findByRole('dialog', { name: '经营单据明细' }));
+  expect(await nextDetails.findByText('SH-103', { exact: true })).toBeVisible();
+  expect(nextDetails.getByText(/不判延期/)).toBeVisible();
 });
 
 test('AC-01 管理员可从预警设置选择 15 天并保存', async () => {
@@ -180,7 +182,8 @@ test('AC-02 销售可看缺项但不能补录，财务无附件保存后看到�
   await openApp('finance');
   await user.click(await screen.findByText('HT-77', { exact: true }));
   await user.click(await screen.findByRole('button', { name: '补充结算依据' }));
-  const dialog = within(await screen.findByRole('dialog'));
+  const title = await screen.findByText('补充结算依据', { selector: '.ant-drawer-title' });
+  const dialog = within(title.closest<HTMLElement>('[role="dialog"]')!);
   const due = dialog.getByLabelText(/到期日/);
   await user.type(due, '2026-05-13');
   await user.type(dialog.getByLabelText(/情况说明/), '与财务核对，余款按约定到期。');

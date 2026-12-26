@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { Button, Feedback, Field, Modal } from '../../components/ui';
+import { FormDrawer, WorkbenchDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation } from '../../lib/use-resource';
 import {
@@ -68,7 +69,8 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
     }
   }
 
-  return <aside id={drawerId} className="panel fde-drawer" aria-label="核对项留痕">
+  return <WorkbenchDrawer title="核对项留痕" inline hideClose autoFocus={false} onDismiss={onClose}>
+    <div id={drawerId}>
     <ArchiveBoundary />
     <div className="fde-drawer-heading">
       <h2 ref={heading} tabIndex={-1}>{item.title}</h2>
@@ -131,7 +133,8 @@ export function ProcessDrawer({ drawerId, item, api, transfer, onClose, onChange
       onCancel={() => setDeleting(undefined)} onConfirm={() => removeRecord(deleting)}>
       {deleting.kind === 'note' ? '确认删除这条过程备注？' : `确认删除「${deleting.value.filename}」？`}
     </ConfirmDelete>}
-  </aside>;
+    </div>
+  </WorkbenchDrawer>;
 }
 
 function EditNote({ note, onClose, onSave }: {
@@ -139,7 +142,7 @@ function EditNote({ note, onClose, onSave }: {
 }) {
   const [content, setContent] = useState(note.content);
   const { pending, result, run } = useMutation();
-  return <Modal title="编辑过程备注" onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title="编辑过程备注" onDismiss={pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
       if (!pending && content.trim()) void run(() => onSave(content.trim()), '');
@@ -148,9 +151,9 @@ function EditNote({ note, onClose, onSave }: {
         onChange={(event) => setContent(event.target.value)} /></Field>
       <Feedback error={result.error} />
       <div className="form-actions">
-        <Button onClick={onClose} disabled={pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={onClose} disabled={pending}>取消</Button>
         <Button type="submit" className="fde-primary" disabled={pending || !content.trim()}>保存备注</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

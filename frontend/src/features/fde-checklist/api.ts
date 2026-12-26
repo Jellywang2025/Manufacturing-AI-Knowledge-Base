@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ApiError, errorMessage, type Api } from '../../lib/api';
+import { scopedSignal, ApiError, errorMessage, type Api } from '../../lib/api';
 
 export const fdePaths = {
   checklist: '/fde/checklists',
@@ -56,8 +56,10 @@ export type Archive = { notes: ArchiveNote[]; attachments: ArchiveAttachment[] }
 
 export const maxAttachmentMiB = 25;
 
-export function createAttachmentTransfer(token: string, workspaceId: number | null, expired: () => void) {
+export function createAttachmentTransfer(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
   async function request(path: string, body?: FormData, signal?: AbortSignal) {
+    signal = scopedSignal(scope, signal);
+    signal?.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}` });
     if (workspaceId != null) headers.set('X-Workspace-Id', String(workspaceId));
     const response = await fetch(`/api/v1${path}`, { method: body ? 'POST' : 'GET', headers, body, signal });

@@ -1,77 +1,99 @@
-import { LogOut, Search, Shield } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { Link, NavLink, Outlet } from 'react-router-dom';
-import { Brand, Button, Field, Modal } from '../components/ui';
-import { canReadMapping } from '../features/ontology/mapping/types';
-import { canReadRulings } from '../features/ontology/rulings/types';
-import type { Profile, Workspace } from '../features/system/types';
-import { paths, visibleNavigation } from './navigation';
+import { PageContainer, ProLayout, type MenuDataItem } from '@ant-design/pro-components';
+import { Drawer, Spin } from 'antd';
+import { Suspense, useState, useSyncExternalStore } from 'react';
+import { Link, Outlet, useLocation } from 'react-router-dom';
+import { BrowserSearchProvider } from '../lib/use-optional-search';
+import { RefreshPageContext } from '../lib/page-refresh';
+import { PageBoundary } from '../components/PageResult';
+import { assistantIcon as AssistantIcon, assistantRoute, groupOf, menuAllows, routeAt, visibleNavigation } from '../routes/registry';
+import type { PageContext } from '../routes/page';
+import { WorkbenchActions, WorkbenchBrand } from './WorkbenchActions';
+import { WorkspacePicker } from './WorkspaceTools';
+import { WorkbenchTabs } from './WorkbenchTabs';
 
-export function Workbench({ profile, workspaces, workspaceId, onWorkspace, onLogout }: {
-  profile: Profile; workspaces: Workspace[]; workspaceId: number | null;
-  onWorkspace: (id: number) => void; onLogout: () => void;
+const collapseKey = 'makb.sider.collapsed';
+const narrowQuery = '(width < 860px)';
+const compactQuery = '(width < 1180px)';
+
+function useViewport(query: string) {
+  return useSyncExternalStore(
+    (notify) => {
+      const media = window.matchMedia(query);
+      media.addEventListener('change', notify);
+      return () => media.removeEventListener('change', notify);
+    },
+    () => window.matchMedia(query).matches,
+  );
+}
+
+export function Workbench({ context, home, onWorkspace }: {
+  context: PageContext; home: string; onWorkspace: (id: number) => void;
 }) {
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [keyword, setKeyword] = useState('');
-  const groups = visibleNavigation(profile.is_fde_admin, canReadMapping(profile), canReadRulings(profile));
-  const matches = groups.flatMap((group) => group.links).filter((link) =>
-    link.label.toLowerCase().includes(keyword.trim().toLowerCase()));
+  const { profile } = context;
+  const location = useLocation();
+  const narrow = useViewport(narrowQuery);
+  const compact = useViewport(compactQuery);
+  const [preferred, setPreferred] = useState(() => localStorage.getItem(collapseKey) === '1');
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const collapsed = !narrow && (compact || preferred);
+  const current = routeAt(location.pathname);
+  const currentVisible = current && menuAllows(current, profile);
+  const group = currentVisible && groupOf(current.path);
+  const menu: MenuDataItem[] = visibleNavigation(profile).map((item) => ({
+    path: item.path, name: item.name, icon: <item.icon size={16} />, className: item.fde ? 'workbench-fde-menu' : undefined,
+    children: item.routes.map((route) => ({ path: route.path, name: route.name })),
+  }));
+  if (menuAllows(assistantRoute, profile)) {
+    menu.unshift({ path: assistantRoute.path, name: assistantRoute.name, icon: <AssistantIcon size={16} /> });
+  }
+  const crumbs = currentVisible ? [
+    ...(group ? [{ title: group.name }] : []), { title: current.name },
+    ...(current.path !== location.pathname ? [{ title: '详情' }] : []),
+  ] : [];
+  const reload = () => setRefresh((value) => value + 1);
 
-  useEffect(() => {
-    function openSearch(event: KeyboardEvent) {
-      if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
-      event.preventDefault();
-      if (searchOpen || document.querySelector('dialog[open]')) return;
-      setSearchOpen(true);
+  function toggleNavigation() {
+    if (narrow) {
+      setMobileOpen((open) => !open);
+    } else if (!compact) {
+      localStorage.setItem(collapseKey, preferred ? '0' : '1');
+      setPreferred(!preferred);
     }
-    window.addEventListener('keydown', openSearch);
-    return () => window.removeEventListener('keydown', openSearch);
-  }, [searchOpen]);
-
-  function closeSearch() {
-    setSearchOpen(false);
-    setKeyword('');
   }
 
-  return <div className="workbench">
+  return <>
     <a className="skip-link" href="#workbench-content">跳转到主内容</a>
-    <header className="topbar">
-      <div className="topbar-start">
-        <Brand />
-        <div className="workspace-switch">
-          {profile.is_fde_admin && workspaces.length > 1
-            ? <select aria-label="企业工作空间" value={workspaceId ?? ''} onChange={(event) => onWorkspace(Number(event.target.value))}>
-              {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-            </select>
-            : <span>{workspaces.find((workspace) => workspace.id === workspaceId)?.name ?? '尚未建立企业工作空间'}</span>}
-        </div>
+    <ProLayout className="manufacturing-layout" layout="mix" title="" logo={false} locale="zh-CN" disableMobile
+      breakpoint={false} siderWidth={220} collapsed={collapsed} splitMenus={false} menuHeaderRender={false}
+      collapsedButtonRender={false} menu={{ defaultOpenAll: true }} location={{ pathname: current?.path ?? location.pathname }}
+      route={{ path: '/', routes: menu }} selectedKeys={currentVisible ? [current.path] : []}
+      token={{
+        bgLayout: '#F6F8FA',
+        header: { heightLayoutHeader: 52, colorBgHeader: '#FFFFFF' },
+        sider: { colorMenuBackground: '#FAFBFD', colorTextMenu: '#475569',
+          colorTextMenuSelected: '#1D4ED8', colorBgMenuItemSelected: '#EFF6FF' },
+      }}
+      menuRender={(_, dom) => narrow ? <Drawer title="工作台导航" placement="left" width={220}
+        open={mobileOpen} onClose={() => setMobileOpen(false)} styles={{ body: { padding: 0 } }}>
+        {dom}
+      </Drawer> : dom}
+      menuContentRender={(_, dom) => <nav aria-label="工作台导航">{dom}</nav>}
+      menuItemRender={(item, defaultDom) => <Link to={item.path!} aria-current={current?.path === item.path ? 'page' : undefined}
+        onClick={() => setMobileOpen(false)}>{defaultDom}</Link>}
+      contentStyle={{ padding: 0 }}
+      headerTitleRender={() => <WorkbenchBrand narrow={narrow} compact={compact} collapsed={narrow ? !mobileOpen : collapsed} toggle={toggleNavigation} />}
+      headerContentRender={() => <WorkspacePicker context={context} onChange={onWorkspace} />}
+      actionsRender={() => [<Suspense key="account" fallback={<Spin size="small" />}><WorkbenchActions context={context} /></Suspense>]}
+      ErrorBoundary={false}>
+      <WorkbenchTabs home={home} profile={profile} reload={reload} />
+      <div id="workbench-content" className="main-content" tabIndex={-1}>
+        <PageContainer title={false} breadcrumb={{ items: crumbs }}>
+          <PageBoundary key={`${location.pathname}:${refresh}`} home={home} retry={reload}>
+            <Suspense fallback={<Spin aria-label="正在加载页面" />}><RefreshPageContext.Provider value={reload}><BrowserSearchProvider><Outlet /></BrowserSearchProvider></RefreshPageContext.Provider></Suspense>
+          </PageBoundary>
+        </PageContainer>
       </div>
-      <div className="topbar-end">
-        <Button onClick={() => setSearchOpen(true)} aria-keyshortcuts="Control+K Meta+K"><Search size={15} aria-hidden="true" />搜索功能</Button>
-        {profile.is_fde_admin && <span className="fde-badge"><Shield size={14} aria-hidden="true" />FDE 实施视角 · 仅超管可见</span>}
-        <div className="account-identity">
-          <span>{profile.username}</span>
-          {!profile.is_fde_admin && <small>{profile.role_names?.join('、') || '企业成员'}</small>}
-        </div>
-        <Button aria-label="退出登录" onClick={onLogout}><LogOut size={15} aria-hidden="true" />退出</Button>
-      </div>
-    </header>
-    <aside className="sidebar">
-      <nav aria-label="工作台导航">
-        {groups.map((group) => <section key={group.title} className={group.adminOnly ? 'nav-group nav-fde' : 'nav-group'}>
-          <h2><group.icon size={15} aria-hidden="true" />{group.title}</h2>
-          <ul>{group.links.map((link) => <li key={link.to}>
-            <NavLink to={link.to} end={link.to === paths.mcpServices}>{link.label}</NavLink>
-          </li>)}</ul>
-        </section>)}
-      </nav>
-    </aside>
-    <main id="workbench-content" className="main-content" tabIndex={-1}><Outlet /></main>
-    {searchOpen && <Modal title="搜索工作台功能" onDismiss={closeSearch}>
-      <Field label="功能名称"><input type="search" value={keyword} onChange={(event) => setKeyword(event.target.value)} /></Field>
-      {matches.length ? <ul className="search-results">{matches.map((link) => <li key={link.to}><Link to={link.to} onClick={closeSearch}>{link.label}</Link></li>)}</ul>
-        : <p className="muted">没有找到匹配的功能。</p>}
-      <div className="form-actions"><Button onClick={closeSearch}>关闭搜索</Button></div>
-    </Modal>}
-  </div>;
+    </ProLayout>
+  </>;
 }

@@ -1,5 +1,7 @@
-/* 保留 Tailwind 的预检与工具类。工作台组件使用下方语义类和设计变量。 */
-@import 'tailwindcss';
+/* 仅引入 Tailwind 工具层，避免预检覆盖 Ant Design 的组件默认样式。 */
+@layer theme, base, antd, components, utilities;
+@import 'tailwindcss/theme.css' layer(theme);
+@import 'tailwindcss/utilities.css' layer(utilities);
 @import '../features/ingestion/extract-and-load/styles.css';
 @import '../features/ingestion/quality-and-gap/styles.css';
 
@@ -38,6 +40,12 @@
 
 *, *::before, *::after { min-width: 0; }
 body { margin: 0; }
+*, *::before, *::after { box-sizing: border-box; }
+h1, h2, h3, p, ul, ol, dl, dd, fieldset { margin: 0; }
+ul { list-style: none; padding: 0; }
+fieldset { border: 0; }
+a { color: var(--accent-enterprise); text-decoration: none; }
+strong, b { font-weight: 500; }
 :focus-visible { outline: 2px solid var(--accent-enterprise); outline-offset: 2px; }
 h1 { font-size: 18px; color: var(--text-primary); font-weight: 600; line-height: 1.4; }
 h2, h3, legend, dt { font-weight: 500; color: var(--text-primary); }
@@ -71,24 +79,8 @@ button:disabled { opacity: .55; cursor: default; }
 
 .brand { display: flex; gap: 9px; align-items: center; font-weight: 500; color: var(--text-primary); }
 .brand-mark { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border: 1px solid #D9E5FA; border-radius: 7px; color: var(--accent-enterprise); background: var(--accent-enterprise-bg); }
-.workbench { display: grid; grid-template: auto 1fr / 204px minmax(0, 1fr); min-height: 100dvh; }
-.topbar { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 52px; padding: 8px 20px; border-bottom: 1px solid var(--border-default); background: var(--bg-surface); }
-.topbar-start, .topbar-end { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
-.workspace-switch { border-left: 1px solid var(--border-default); padding-left: 14px; color: var(--text-secondary); overflow-wrap: anywhere; }
-.workspace-switch select { width: auto; max-width: 240px; min-height: 30px; padding: 3px 7px; }
 .fde-badge { display: inline-flex; align-items: center; gap: 5px; border-radius: 20px; background: var(--accent-fde-bg); color: var(--accent-fde); padding: 3px 9px; }
 .fde-badge svg, .nav-group svg, .button svg, .workspace-list svg { flex: none; }
-.account-identity { display: grid; color: var(--text-secondary); overflow-wrap: anywhere; }
-.account-identity small { font-size: 12px; }
-.sidebar { background: var(--bg-sidebar); border-right: 1px solid var(--border-default); padding: 15px 10px; }
-.sidebar nav { display: grid; gap: 10px; }
-.nav-group h2 { display: flex; gap: 7px; align-items: center; padding: 3px 9px; color: var(--text-secondary); font-size: 12px; }
-.nav-group li a { display: block; border-radius: 5px; padding: 3px 9px 3px 31px; color: var(--text-secondary); }
-.nav-group li a:hover { background: var(--border-subtle); }
-.nav-group li a[aria-current='page'] { color: var(--accent-enterprise); background: var(--accent-enterprise-bg); font-weight: 500; }
-.nav-fde { border-top: 1px solid var(--border-default); padding-top: 7px; }
-.nav-fde h2, .nav-fde li a { color: var(--accent-fde); }
-.nav-fde li a[aria-current='page'] { color: var(--accent-fde); background: var(--accent-fde-bg); }
 .main-content { padding: 25px clamp(16px, 2.5vw, 38px) 36px; }
 
 .page-stack { display: grid; gap: 16px; max-width: 1360px; margin-inline: auto; }
@@ -124,8 +116,8 @@ button:disabled { opacity: .55; cursor: default; }
 .form-stack { display: grid; gap: 13px; }
 .field { display: grid; gap: 4px; }
 .field > label { font-weight: 500; }
-input:not([type='checkbox']), select { width: 100%; background: var(--bg-surface); color: var(--text-body); border: 1px solid var(--border-default); border-radius: 6px; min-height: 35px; padding: 5px 9px; font-size: inherit; }
-select { appearance: auto; }
+.field input:not([type='checkbox']), .field select { width: 100%; background: var(--bg-surface); color: var(--text-body); border: 1px solid var(--border-default); border-radius: 6px; min-height: 35px; padding: 5px 9px; font-size: inherit; }
+.field select { appearance: auto; }
 input[type='checkbox'] { appearance: auto; accent-color: var(--accent-enterprise); margin-right: 6px; flex: none; }
 .checkbox-option { display: flex; align-items: baseline; gap: 2px; padding-block: 2px; overflow-wrap: anywhere; }
 fieldset { display: grid; gap: 1px; padding: 5px 0 0; border-top: 1px solid var(--border-subtle); }
@@ -137,9 +129,6 @@ legend { padding-right: 7px; }
 .feedback-ok { color: #166534; background: var(--status-ok-bg); }
 .list-actions { display: flex; justify-content: flex-end; padding-bottom: 10px; }
 .table-scroll { overflow: auto; }
-table { width: 100%; border-collapse: collapse; }
-td, th { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border-subtle); font-weight: 400; }
-th { color: var(--text-muted); white-space: nowrap; background: var(--bg-sidebar); }
 
 .login-page { display: grid; min-height: 100dvh; place-items: center; padding: 22px; }
 .login-card { padding: clamp(22px, 4vw, 33px); width: min(100%, 390px); border: 1px solid var(--border-default); border-radius: 9px; background: var(--bg-surface); }
@@ -147,29 +136,58 @@ th { color: var(--text-muted); white-space: nowrap; background: var(--bg-sidebar
 .login-intro { display: grid; gap: 4px; margin-bottom: 18px; }
 .login-intro p, .modal-context { color: var(--text-secondary); }
 .login-card button[type='submit'] { margin-top: 3px; }
-dialog { margin: auto; width: min(calc(100% - 30px), 440px); max-height: calc(100dvh - 30px); overflow: auto; border: 1px solid var(--border-default); border-radius: 8px; background: var(--bg-surface); color: var(--text-body); padding: 20px; }
-dialog::backdrop { background: rgb(15 23 42 / 35%); }
-dialog h2 { font-size: 14px; font-weight: 600; margin-bottom: 12px; }
-dialog > :is(p, .field) { margin-bottom: 12px; }
 .modal-context { display: flex; align-items: center; gap: 8px; }
 .search-results { max-height: min(40vh, 260px); overflow: auto; margin-bottom: 12px; }
 .search-results a { display: block; padding: 5px 7px; color: var(--accent-enterprise); }
 .search-results a:hover { background: var(--accent-enterprise-bg); }
 
 @media (width < 1180px) {
-  .workbench { grid-template-columns: 184px minmax(0, 1fr); }
+
   .organization-grid { grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); }
 }
 
 @media (width < 860px) {
-  .workbench { grid-template: auto auto 1fr / minmax(0, 1fr); }
-  .topbar { flex-wrap: wrap; align-items: start; padding-inline: 14px; }
-  .workspace-switch select { max-width: 100%; }
-  .sidebar { border-right: 0; border-bottom: 1px solid var(--border-default); padding: 8px 14px; }
-  .sidebar nav { grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; padding-bottom: 4px; }
-  .nav-group h2 { padding-inline: 7px; }
-  .nav-group li a { padding: 3px 7px; }
-  .nav-fde { border-top: 0; border-left: 1px solid var(--border-default); padding: 0 0 0 6px; }
+
+
+
+
+
+
+
+
   .main-content { padding: 17px 14px 25px; }
   .organization-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.manufacturing-layout .ant-pro-global-header { border-bottom: 1px solid var(--border-default); padding-inline: 12px; }
+.manufacturing-layout .ant-pro-global-header-header-actions { flex: 0 1 auto; }
+.manufacturing-layout .ant-pro-sider { border-inline-end: 1px solid var(--border-default); }
+.manufacturing-layout .ant-menu-item, .manufacturing-layout .ant-menu-submenu-title { font-weight: 400; }
+.manufacturing-layout .ant-menu-item-selected { font-weight: 500; }
+.workbench-fde-menu { color: var(--accent-fde); }
+.workspace-picker { width: clamp(96px, 16vw, 224px); }
+.workspace-title { display: block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-identity { max-width: 200px; }
+.account-identity span, .account-identity small { overflow: hidden; text-overflow: ellipsis; }
+.workbench-tabs { margin-inline: 12px; }
+.workbench-tabs .ant-tabs-nav { margin: 0; }
+.main-content .ant-pro-page-container-children-container { padding: 0; }
+.main-content .ant-page-header { padding: 0 0 12px; }
+.panel :is(h2, h3) { font-size: 13px; }
+.panel .ant-card-head-title { white-space: normal; }
+.field.ant-form-item { margin-block-end: 0; }
+.field .ant-form-item-row { display: grid; gap: 4px; }
+.field .ant-form-item-label { text-align: start; }
+.field .ant-form-item-label > label { height: auto; font-weight: 500; }
+.ant-table-cell { font-weight: 400; font-variant-numeric: tabular-nums; }
+.business-table .ant-pro-table-list-toolbar-container { flex-wrap: wrap; }
+.business-table pre, .business-table code { overflow-wrap: anywhere; }
+@media (width < 1180px) {
+  .fde-badge span { display: none; }
+}
+@media (width < 860px) {
+  .workbench-actions .account-identity > span:not(.ant-btn-icon), .workbench-brand .brand > span:last-child { display: none; }
+}
+.manufacturing-layout .ant-menu-item a { color: inherit; }
+.manufacturing-layout .fde-badge { font-size: 12px; line-height: 1.5; }
+.manufacturing-layout .ant-pro-sider-menu .workbench-fde-menu :is(.ant-menu-title-content, svg) { color: var(--accent-fde); }

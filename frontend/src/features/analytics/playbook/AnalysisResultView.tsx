@@ -1,5 +1,7 @@
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { BusinessTable } from '../../../components/BusinessTable';
 import { useEffect, useRef, useState } from 'react';
-import { Button, Feedback, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { documentPath, type LibraryTransfer } from '../../knowledge/library/api';
@@ -68,13 +70,13 @@ export default function AnalysisResultView({ result, api, transfer }: {
   result: Snapshot; api: Api; transfer: LibraryTransfer;
 }) {
   const [selected, setSelected] = useState<Evidence>();
-  const drawer = useRef<HTMLElement>(null);
+  const drawer = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!selected) return;
     drawer.current?.focus();
     if (window.matchMedia?.('(max-width: 1179px)').matches) {
-      drawer.current?.scrollIntoView({ block: 'start' });
+      drawer.current?.scrollIntoView?.({ block: 'start' });
     }
   }, [selected]);
   function closeEvidence() {
@@ -85,7 +87,7 @@ export default function AnalysisResultView({ result, api, transfer }: {
   const attributedRow = attribution ? result.rows[attribution.row_index] : undefined;
   const sourceRow = selected?.kind === 'raw' && selected.fact_row_index != null
     ? result.rows[selected.fact_row_index] : undefined;
-  return <div className={selected ? 'analysis-result analysis-with-evidence' : 'analysis-result'}>
+  return <div className="analysis-result">
     <div className="analysis-result-main">
       <dl className="analysis-meta">
         <div><dt>业务日期</dt><dd>{result.business_date}</dd></div>
@@ -139,15 +141,13 @@ export default function AnalysisResultView({ result, api, transfer }: {
           <Chart data={result.chart} />
           <Chart data={result.trend} trend />
         </div>
-        {result.rows.length ? <table className="analysis-facts">
-          <thead><tr><th scope="col">业务单号</th><th scope="col">状态</th><th scope="col">核对明细</th></tr></thead>
-          <tbody>{result.rows.map((row, index) => <tr key={`${row.number}-${index}`}>
-            <td>{row.number}</td><td>{row.category}</td>
-            <td><dl>{Object.entries(row.facts).map(([label, value]) => <div key={label}>
-              <dt>{label}</dt><dd>{value}</dd>
-            </div>)}</dl></td>
-          </tr>)}</tbody>
-        </table> : <p className="muted">当前范围暂无可核对单据。</p>}
+        {result.rows.length ? <BusinessTable id="analysisFacts" className="analysis-facts" rows={result.rows.map((row, index) => ({ ...row, tableId: index }))}
+          rowKey="tableId" columns={[
+            { title: '业务单号', dataIndex: 'number', copyable: true, ellipsis: true },
+            { title: '状态', dataIndex: 'category' },
+            { title: '核对明细', key: 'facts', render: (_, row) => <dl>{Object.entries(row.facts).map(([label, value]) =>
+              <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl> },
+          ]} /> : <p className="muted">当前范围暂无可核对单据。</p>}
       </Panel>
       <Panel title="数据自洽校验与口径告警">
         <ul className="analysis-checks">{result.checks.map((check) => <li key={check.label}>
@@ -187,8 +187,8 @@ export default function AnalysisResultView({ result, api, transfer }: {
         {!result.evidence.length && !result.evidence_notice && <p className="muted">暂无可定位的原始依据。</p>}
       </Panel>
     </div>
-    {selected && <aside className="panel analysis-drawer" aria-label="原始依据" ref={drawer} tabIndex={-1}
-      onKeyDown={(event) => { if (event.key === 'Escape') closeEvidence(); }}>
+    {selected && <WorkbenchDrawer title="原始依据" size={selected.kind === 'document' ? 'compare' : 'detail'}
+      onDismiss={closeEvidence} hideClose><div ref={drawer} tabIndex={-1}>
       <div className="panel-heading"><h2>{selected.kind === 'document' ? '合同原文定位'
         : selected.kind === 'settlement' ? '人工补录说明' : '原始单据'}</h2>
         <Button onClick={closeEvidence}>关闭依据</Button>
@@ -224,6 +224,6 @@ export default function AnalysisResultView({ result, api, transfer }: {
             </div>
           </>}
         </dl>}</div>
-    </aside>}
+    </div></WorkbenchDrawer>}
   </div>;
 }

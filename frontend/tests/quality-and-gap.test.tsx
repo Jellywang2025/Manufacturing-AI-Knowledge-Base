@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
@@ -98,7 +98,7 @@ describe('体检与 Data Gap', () => {
     let respond!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { respond = resolve; });
     const { user } = setup({ loadLatest: () => pending });
-    const details = within(await screen.findByRole('tabpanel'));
+    const details = within(await screen.findByRole('tabpanel', { name: '字段体检明细' }));
     const summary = within(screen.getByRole('region', { name: '六维合格率' }));
     expect(details.getByRole('status')).toHaveTextContent('正在加载');
     expect(summary.getByText('正在读取合格率…')).toBeVisible();
@@ -115,11 +115,11 @@ describe('体检与 Data Gap', () => {
     const { user } = setup({ issueCount: 102 });
     await user.click(await screen.findByRole('button', { name: '执行六维质量体检' }));
     const table = within(await screen.findByRole('table'));
-    expect(table.getAllByRole('row')).toHaveLength(101);
-    await user.click(screen.getByRole('button', { name: '下一页' }));
+    expect(table.getAllByRole('row')).toHaveLength(21);
+    await user.click(screen.getByTitle('6'));
     expect(table.getAllByRole('row')).toHaveLength(3);
     expect(table.getByText('0103')).toBeVisible();
-    expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled();
+    expect(screen.getByTitle('下一页')).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('从正式路由执行体检、定位原单并持久提交核对选择', async () => {
@@ -127,7 +127,7 @@ describe('体检与 Data Gap', () => {
     const run = await screen.findByRole('button', { name: '执行六维质量体检' });
     await screen.findByText('执行质量体检后，可在此定位待核对单据。');
     await user.click(run);
-    expect(await screen.findByText('0002')).toHaveClass('tabular');
+    expect((await screen.findByText('0002')).closest('td')).toHaveClass('tabular');
     expect(screen.getAllByRole('progressbar')).toHaveLength(6);
     await user.click(screen.getByRole('tab', { name: '白话核对单' }));
     await user.click(await screen.findByRole('radio', { name: question.options[0] }));
@@ -144,7 +144,7 @@ describe('体检与 Data Gap', () => {
 
   it('登记缺口、流转状态、回传补录并重新体检', async () => {
     const { user } = setup();
-    const tabs = await screen.findByRole('tablist');
+    const tabs = await screen.findByRole('tablist', { name: '体检与核对' });
     expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['字段体检明细', '白话核对单']);
     await user.click(screen.getByRole('button', { name: '执行六维质量体检' }));
     await screen.findByRole('region', { name: '六维合格率' });
@@ -160,7 +160,7 @@ describe('体检与 Data Gap', () => {
     expect(overview.getByText('已登记 Data Gap 数量')).toBeVisible();
 
     const ledger = await screen.findByRole('region', { name: 'Data Gap 与极简补录' });
-    expect(screen.getByRole('tabpanel').compareDocumentPosition(ledger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: '白话核对单' }).compareDocumentPosition(ledger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await user.click(within(ledger).getByRole('button', { name: '登记 Data Gap' }));
     const registration = within(await screen.findByRole('dialog'));
     await user.type(registration.getByLabelText('缺口标题'), '客户签收记录待补');
@@ -194,8 +194,8 @@ describe('体检与 Data Gap', () => {
 
   it('企业成员缺少操作权限时不请求体检与补录数据', async () => {
     const { fetch } = setup({ admin: false });
-    expect(await screen.findByText('当前账号暂无体检与 Data Gap 权限。')).toBeVisible();
-    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    expect(await screen.findByText('403', { exact: true })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '字段体检明细' })).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([path]) => path.startsWith(prefix))).toBe(false);
   });
 
@@ -203,7 +203,7 @@ describe('体检与 Data Gap', () => {
     const { fetch } = setup({ admin: false, permissions: ['ingestion:gap:read', 'ingestion:gap:write'] });
     const ledger = await screen.findByRole('region', { name: 'Data Gap 与极简补录' });
     expect(within(ledger).getByRole('button', { name: '登记 Data Gap' })).toBeVisible();
-    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.queryByRole('tablist', { name: '体检与核对' })).not.toBeInTheDocument();
     expect(fetch.mock.calls.some(([path]) => path.startsWith(`${prefix}/quality`))).toBe(false);
   });
 
@@ -272,6 +272,14 @@ describe('体检与 Data Gap', () => {
     await user.click(modal.getByRole('button', { name: '保存缺口' }));
     expect(await modal.findByRole('alert')).toHaveTextContent('请填写缺口标题');
     await user.click(modal.getByRole('button', { name: '取消' }));
+    const confirmTitle = await screen.findByText('舍弃未保存的修改？');
+    const confirm = within(confirmTitle.closest<HTMLElement>('[role="dialog"]')!);
+    await user.click(confirm.getByRole('button', { name: '继续编辑' }));
+    expect(modal.getByRole('alert')).toBeVisible();
+    await waitFor(() => expect(confirmTitle).not.toBeInTheDocument());
+    await user.click(modal.getByRole('button', { name: '取消' }));
+    const closingTitle = await screen.findByText('舍弃未保存的修改？');
+    await user.click(within(closingTitle.closest<HTMLElement>('[role="dialog"]')!).getByRole('button', { name: '舍弃' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

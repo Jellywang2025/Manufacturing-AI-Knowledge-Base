@@ -1,7 +1,8 @@
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { FileText } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Button, Feedback, Field, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { canReadMapping } from '../../ontology/mapping/types';
@@ -17,8 +18,8 @@ import {
 import './library.css';
 import '../review/review.css';
 
-export function Library({ api, profile, workspace, token, logout }: {
-  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void;
+export function Library({ api, profile, workspace, token, logout, signal }: {
+  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void; signal?: AbortSignal;
 }) {
   const { documentId } = useParams();
   const navigate = useNavigate();
@@ -26,7 +27,7 @@ export function Library({ api, profile, workspace, token, logout }: {
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<string>();
   const [dialog, setDialog] = useState<'upload' | 'create' | 'edit'>();
-  const [reviewScope, setReviewScope] = useState<{ spaceId: number; documentId?: number }>();
+  const [manualReview, setReviewScope] = useState<{ spaceId: number; documentId?: number }>();
   const canRead = profile.is_fde_admin || profile.permissions.includes('knowledge:read');
   const canManage = profile.is_fde_admin || profile.permissions.includes('knowledge:manage');
   const canUpload = profile.is_fde_admin || profile.permissions.includes('knowledge:upload');
@@ -44,9 +45,10 @@ export function Library({ api, profile, workspace, token, logout }: {
     return params.size ? `?${params.toString()}` : '';
   }
   const spaceQuery = libraryQuery(active?.id);
+  const reviewScope = manualReview ?? (active && search.get('review') === '1' ? { spaceId: active.id, documentId: undefined } : undefined);
   const documents = useResource<LibraryDocument[]>(api, active && (canRead || canManage)
     ? `${spacesPath}/${active.id}/documents` : null, revision);
-  const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout), [token, workspace?.id, logout]);
+  const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout, signal), [token, workspace?.id, logout, signal]);
 
   function refresh(message: string) {
     setDialog(undefined);
@@ -85,8 +87,12 @@ export function Library({ api, profile, workspace, token, logout }: {
       {reviewScope && canRead && <ReviewWorkspace key={`${reviewScope.spaceId}-${reviewScope.documentId}-${revision}`}
         api={api} transfer={transfer} spaceId={reviewScope.spaceId} documentId={reviewScope.documentId}
         revision={revision} canReview={canManage && (!reviewScope.documentId || detail.value?.can_manage === true)}
-        onClose={() => { setReviewScope(undefined); setRevision((value) => value + 1); }} />}
-      {!reviewScope && <div className={documentId ? 'library-content with-detail' : 'library-content'}>
+        onClose={() => {
+          setReviewScope(undefined);
+          if (search.has('review')) navigate(`${libraryPath}${spaceQuery}`, { replace: true });
+          setRevision((value) => value + 1);
+        }} />}
+      {!reviewScope && <div className="library-content">
         {active && (canRead || canManage) && <section className="panel library-list" aria-label="资料列表">
           <ResourceState state={documents}>{(items) => items.length ? <ul>
             {items.map((item) => <li key={item.id}>
@@ -100,7 +106,7 @@ export function Library({ api, profile, workspace, token, logout }: {
             </li>)}
           </ul> : <p className="muted">此空间暂无可见资料。</p>}</ResourceState>
         </section>}
-        {documentId && (canRead || canManage) && <aside className="panel library-detail" aria-label="资料详情">
+        {documentId && (canRead || canManage) && <WorkbenchDrawer title="资料详情" inline onDismiss={() => navigate(`${libraryPath}${spaceQuery}`)}>
           {detail.error && <div className="library-detail-heading">
             <Feedback error={detail.error} /><Link to={`${libraryPath}${spaceQuery}`} className="text-button">返回资料库</Link>
           </div>}
@@ -110,7 +116,7 @@ export function Library({ api, profile, workspace, token, logout }: {
               onChanged={() => refresh('文件授权已保存')}
               onReview={() => { if (active) setReviewScope({ spaceId: active.id, documentId: item.id }); }} />
           }</ResourceState>}
-        </aside>}
+        </WorkbenchDrawer>}
       </div>}
       {dialog === 'upload' && active && <UploadForm api={api} transfer={transfer} space={active.id} profile={profile}
         onClose={() => setDialog(undefined)} onSaved={() => refresh('文件已上传')} />}

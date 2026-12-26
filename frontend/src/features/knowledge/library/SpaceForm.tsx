@@ -1,5 +1,6 @@
 import { type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, ResourceState } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { spacesPath, type Person, type Space } from './api';
@@ -26,7 +27,7 @@ export function SpaceForm({ api, space, onClose, onSaved }: {
     }, '资料空间已保存');
   }
 
-  return <Modal title={space ? '编辑资料空间' : '新建资料空间'} onDismiss={onClose}>
+  return <FormDrawer title={space ? '编辑资料空间' : '新建资料空间'} onDismiss={onClose}>
     <ResourceState state={directory}>{(people) =>
       <ResourceState state={space ? members : { value: { name: '', member_ids: [] } }}>{(membership) =>
         <form className="form-stack" onSubmit={(event) => submit(event, membership.revision)}>
@@ -39,11 +40,11 @@ export function SpaceForm({ api, space, onClose, onSaved }: {
           </fieldset>
           <Feedback {...mutation.result} />
           <div className="form-actions">
-            <Button onClick={onClose} disabled={mutation.pending}>取消</Button>
+            <Button data-drawer-dismiss onClick={onClose} disabled={mutation.pending}>取消</Button>
             <Button type="submit" variant="primary" disabled={mutation.pending}>保存空间</Button>
           </div>
         </form>
       }</ResourceState>
     }</ResourceState>
-  </Modal>;
+  </FormDrawer>;
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Button, Feedback, Modal, Panel, ResourceState } from '../../../components/ui';
+import { ConfirmDialog } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { readinessPath, setPublication, type GapWarning, type Light, type Readiness } from '../api';
@@ -79,12 +80,12 @@ export function McpPublication({ api, hasWorkspace, canPublish, canAudit, canMan
       </div>
       {canAudit && <CallAudit api={api} revision={revision} />}
     </>}
-    {confirm && <Modal title="确认黄灯发布" onDismiss={() => setConfirm(undefined)}>
+    {confirm && <ConfirmDialog title="确认黄灯发布" onDismiss={() => setConfirm(undefined)}>
       <p>每次调用都会带上数据缺口与以下限制。</p>
       <Warnings warnings={confirm.warnings} showMessage={false} />
       <div className="form-actions"><Button onClick={() => setConfirm(undefined)}>取消</Button>
         <Button variant="primary" disabled={!confirm.warning_revision}
           onClick={() => publish(true, confirm.warning_revision ?? undefined)}>确认发布</Button></div>
-    </Modal>}
+    </ConfirmDialog>}
   </div>;
 }

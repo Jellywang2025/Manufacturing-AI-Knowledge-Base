@@ -1,6 +1,7 @@
 import { Download, FileUp, Plus } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
+import { ConfirmDialog, FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation } from '../../../lib/use-resource';
 import type { IngestionTransfer } from '../extract-and-load/api';
@@ -34,7 +35,7 @@ function GapEditor({ current, onClose, onSave, pending, error }: {
     });
   }
 
-  return <Modal title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}>
     <form className="form-stack quality-gap-form" onSubmit={submit}>
       <Field label="缺口标题"><input name="title" defaultValue={current?.title} maxLength={160} required /></Field>
       <div className="quality-form-grid">
@@ -55,17 +56,17 @@ function GapEditor({ current, onClose, onSave, pending, error }: {
         maxLength={2000} rows={3} required /></Field>
       <Feedback error={error} />
       <div className="form-actions">
-        <Button disabled={pending} onClick={onClose}>取消</Button>
+        <Button data-drawer-dismiss disabled={pending} onClick={onClose}>取消</Button>
         <Button variant="primary" type="submit" disabled={pending}>{pending ? '正在保存…' : '保存缺口'}</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
 function SupplementUpload({ item, pending, onClose, onUpload, error }: {
   item: DataGap; pending: boolean; onClose: () => void; onUpload: (form: FormData) => void; error?: string;
 }) {
-  return <Modal title="上传补录文件" onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title="上传补录文件" onDismiss={pending ? undefined : onClose}>
     <form className="form-stack quality-gap-form" onSubmit={(event) => {
       event.preventDefault();
       onUpload(new FormData(event.currentTarget));
@@ -77,11 +78,11 @@ function SupplementUpload({ item, pending, onClose, onUpload, error }: {
       </Field>
       <Feedback error={error} />
       <div className="form-actions">
-        <Button disabled={pending} onClick={onClose}>取消</Button>
+        <Button data-drawer-dismiss disabled={pending} onClick={onClose}>取消</Button>
         <Button variant="primary" type="submit" disabled={pending}>{pending ? '正在回传…' : '上传并落仓'}</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
@@ -162,7 +163,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       onClose={() => setDialog(undefined)} error={error} onUpload={(form) => mutate(
         () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，体检结果自动刷新', onSupplemented,
       )} />}
-    {dialog?.kind === 'delete' && <Modal title="删除数据缺口"
+    {dialog?.kind === 'delete' && <ConfirmDialog title="删除数据缺口"
       onDismiss={action.pending ? undefined : () => setDialog(undefined)}>
       <p className="quality-break">确定从台账删除「{dialog.item.title}」？已落仓的补录会继续用于体检。</p>
       <Feedback error={error} />
@@ -172,6 +173,6 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
           () => api(`${gaps}/${dialog.item.id}`, { method: 'DELETE' }), '数据缺口已删除',
         )}>确认删除</Button>
       </div>
-    </Modal>}
+    </ConfirmDialog>}
   </Panel>;
 }

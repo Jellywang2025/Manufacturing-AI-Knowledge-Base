@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { Button, Feedback, ResourceState } from '../../../components/Controls';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { ContractLinkPanel } from '../contracts/ContractLinkPanel';

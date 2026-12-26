@@ -2,11 +2,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { ChangeInitialPassword, Login } from '../src/features/auth/Login';
 import type { Profile } from '../src/features/system/types';
 import { paths } from '../src/layout/navigation';
-import { Workbench } from '../src/layout/Workbench';
+import { App } from '../src/app/App';
 import type { Api } from '../src/lib/api';
 
 const frontend = process.cwd();
@@ -40,7 +40,7 @@ test('源码规则识别大写 CSS 属性、内联字重及字重简写', () => 
 test('产品源文件遵守版本标识、开发文案和字重约束', () => {
   for (const name of ['index.html', ...sourceFiles]) {
     const source = readFileSync(join(frontend, name), 'utf8');
-    for (const pattern of [version, devCopy, forbiddenUtility]) {
+    for (const pattern of [version, devCopy, forbiddenUtility, /<table\b/, /<dialog\b/, /components\/ui['"]/, /--accent-soft/]) {
       expect(source, name).not.toMatch(pattern);
     }
     for (const declaration of source.matchAll(weightDeclaration)) {
@@ -73,9 +73,14 @@ test('精密工业白色彩和三档布局断点由工作台样式定义', () =>
     [...styles.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]),
   );
   expect(declarations).toMatchObject(tokens);
-  expect(styles).toMatch(/grid-template:[^;]*\/\s*204px\s+minmax\(0,\s*1fr\)/);
-  expect(styles).toMatch(/@media\s*\(width < 1180px\)\s*{[^}]*grid-template-columns:\s*184px/);
-  expect(styles).toMatch(/@media\s*\(width < 860px\)\s*{[^}]*\/\s*minmax\(0,\s*1fr\)/);
+  expect(styles).not.toMatch(/@import ['"]tailwindcss['"]/);
+  expect(styles).toMatch(/min-width: 0/);
+  const layout = readFileSync(join(frontend, 'src/layout/Workbench.tsx'), 'utf8');
+  expect(layout).toContain('siderWidth={220}');
+  expect(layout).toContain('(width < 1180px)');
+  expect(layout).toContain('(width < 860px)');
+  expect(layout).toContain('<ProLayout');
+  expect(layout).toContain('<PageContainer');
 });
 
 function expectPureDom(root: HTMLElement) {
@@ -88,29 +93,34 @@ function expectPureDom(root: HTMLElement) {
   expect(text).not.toMatch(devCopy);
 }
 
-test('登录和初始改密只呈现账号操作', () => {
+test('登录和初始改密只呈现账号操作', async () => {
   const unusedApi: Api = () => Promise.reject(new Error('本用例无网络操作'));
   const { container, rerender } = render(<Login api={unusedApi} onLogin={() => {}} />);
   expect(screen.getByRole('heading', { name: '登录工作台' })).toBeVisible();
   expectPureDom(container);
   rerender(<ChangeInitialPassword api={unusedApi} onChanged={() => {}} onCancel={() => {}} />);
-  expect(screen.getByRole('dialog', { name: '修改初始密码' })).toBeVisible();
-  expectPureDom(container);
+  expect(await screen.findByRole('dialog', { name: '修改初始密码' })).toBeVisible();
+  expectPureDom(document.body);
 });
 
-test.each([true, false])('工作台按 FDE 权限裁剪真实导航，is_fde_admin=%s', (isAdmin) => {
+test.each([true, false])('工作台按 FDE 权限裁剪真实导航，is_fde_admin=%s', async (isAdmin) => {
   const profile: Profile = {
     workspace_id: 1, user_id: 1, username: isAdmin ? 'fde_admin' : 'operator',
-    is_fde_admin: isAdmin, role_ids: [], dept_id: null, dept_descendants: [], permissions: [],
+    is_fde_admin: isAdmin, role_ids: [], dept_id: null, dept_descendants: [],
+    permissions: ['analytics:overview:read', 'knowledge:read', 'ingestion:read', 'system:dept:read'],
   };
-  const { container } = render(<MemoryRouter><Workbench
-    profile={profile} workspaces={[{ id: 1, code: 'factory-a', name: '精工制造' }]}
-    workspaceId={1} onWorkspace={() => {}} onLogout={() => {}}
-  /></MemoryRouter>);
-  const navigation = within(screen.getByRole('navigation', { name: '工作台导航' }));
-  expect(navigation.getAllByRole('heading').map((heading) => heading.textContent)).toEqual([
-    '经营分析', '文档知识', '数据与本体', '服务与权限', ...(isAdmin ? ['FDE 入企治理'] : []),
-  ]);
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/auth/me')) return Response.json(profile);
+    if (url.endsWith('/workspaces')) return Response.json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
+    return Response.json([], { headers: { 'X-Total-Count': '0' } });
+  }));
+  sessionStorage.setItem('makb.session', 'synthetic-session');
+  const { container } = render(<MemoryRouter initialEntries={['/system/organization']}><App /></MemoryRouter>);
+  const navigation = within(await screen.findByRole('navigation', { name: '工作台导航' }));
+  for (const group of ['业务中心', '知识中心', '数据中心', '开放与权限']) {
+    expect(navigation.getByText(group)).toBeVisible();
+  }
+  expect(Boolean(navigation.queryByText('FDE 入企治理'))).toBe(isAdmin);
   const links = navigation.getAllByRole('link').map((link) => link.getAttribute('href'));
   expect(links.filter((route) => route?.startsWith('/fde/'))).toEqual(isAdmin ? [paths.fdeChecklist, paths.fdeArchive] : []);
   expect(links.includes(paths.settings)).toBe(isAdmin);

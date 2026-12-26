@@ -1,4 +1,5 @@
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { BusinessTable } from '../../../components/BusinessTable';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { methods, timeLabel, type MethodLog, type Snapshot, type Version } from './types';
@@ -67,13 +68,14 @@ export function AuditLogs({ api, path, revision }: { api: Api; path: string; rev
   const logs = useResource<MethodLog[]>(api, `${path}/audit-logs`, revision);
   return <Panel title="数据日志">
     <ResourceState state={logs}>{(items) => items.length
-      ? <div className="table-scroll"><table>
-        <thead><tr><th>变更项</th><th>原方法</th><th>新方法</th><th>确认人</th><th>确认时间</th><th>生效日期</th></tr></thead>
-        <tbody>{items.map((item) => <tr key={item.effective_on}>
-          <td>计算方法</td><td>{item.old_value ?? '首次确认'}</td><td>{item.new_value}</td>
-          <td>{item.confirmed_by_name}</td><td>{timeLabel(item.confirmed_at)}</td><td>{item.effective_on}</td>
-        </tr>)}</tbody>
-      </table></div>
+      ? <div className="table-scroll"><BusinessTable id="rulingLogs" rows={items.map((item, index) => ({ ...item, auditKey: `${item.confirmed_at}/${item.effective_on}/${index}` }))} rowKey="auditKey" columns={[
+        { title: '变更项', key: 'method', render: () => '计算方法' },
+        { title: '原方法', dataIndex: 'old_value', render: (_, row) => row.old_value ?? '首次确认' },
+        { title: '新方法', dataIndex: 'new_value' },
+        { title: '确认人', dataIndex: 'confirmed_by_name' },
+        { title: '确认时间', dataIndex: 'confirmed_at', render: (_, row) => timeLabel(row.confirmed_at) },
+        { title: '生效日期', dataIndex: 'effective_on' },
+      ]} /></div>
       : <p className="muted">暂无确认记录。</p>}
     </ResourceState>
   </Panel>;

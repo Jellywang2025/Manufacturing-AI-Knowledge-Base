@@ -121,7 +121,7 @@ async function openReview(options?: Parameters<typeof openDocument>[0]) {
   return { ...setup, list };
 }
 
-async function pageImage(page: number, container: HTMLElement = screen.getByRole('main')) {
+async function pageImage(page: number, container: HTMLElement = document.body) {
   const image = await within(container).findByRole('img', { name: new RegExp(`第\\s*${page}\\s*页`) });
   expect(image).toBeVisible();
   return image;

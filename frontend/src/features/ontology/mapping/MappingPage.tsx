@@ -1,7 +1,9 @@
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { BusinessTable } from '../../../components/BusinessTable';
 import { CheckCircle2, FileCode2, History, Link2, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, Field } from '../../../components/ui';
+import { Button, Feedback, Field } from '../../../components/Controls';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { BindingEditor, ConfirmJoin, JoinEditor } from './MappingEditors';
@@ -330,11 +332,8 @@ function MappingDrawer({ mode, check, versions, versionId, onVersion, record, on
   useEffect(() => { close.current?.focus(); }, []);
   const heading = { yaml: 'YAML 预览', history: '生效记录', validation: '校验详情' }[mode];
   const value = check.value;
-  return <aside className="mapping-sheet" aria-label={heading} onKeyDown={(event) => {
-    if (event.key === 'Escape') onClose();
-  }}>
+  return <WorkbenchDrawer title={heading} size={mode === 'validation' ? 'detail' : 'compare'} onDismiss={onClose} hideClose>
     <div className="mapping-toolbar">
-      <h2>{heading}</h2>
       <Button ref={close} onClick={onClose} aria-label={`关闭${heading}`}><X size={17} aria-hidden="true" /></Button>
     </div>
     <div className="mapping-sheet-body">
@@ -365,7 +364,7 @@ function MappingDrawer({ mode, check, versions, versionId, onVersion, record, on
         <Button onClick={check.check}>重新校验</Button>
       </>}
     </div>
-  </aside>;
+  </WorkbenchDrawer>;
 }
 
 function AllocationTable({ value, onPage }: { value: Validation; onPage: (page: number) => void }) {
@@ -373,16 +372,16 @@ function AllocationTable({ value, onPage }: { value: Validation; onPage: (page: 
   const pages = Math.max(1, Math.ceil(count / size));
   return <div className="mapping-allocations">
     <h3>合产分配</h3>
-    {value.allocation_preview.length ? <table>
-      <thead><tr><th>工单</th><th>完工数量</th><th>已分配订单</th><th>待分配</th></tr></thead>
-      <tbody>{value.allocation_preview.map((work) => <tr key={work.work_order_no}>
-        <th scope="row">{work.work_order_no}</th><td>{work.completed_quantity}</td>
-        <td>{work.allocations.length ? <ul>{work.allocations.map((allocation) => <li key={allocation.sales_order_no}>
+    {value.allocation_preview.length ? <BusinessTable id="allocations" rows={value.allocation_preview} rowKey="work_order_no" columns={[
+      { title: '工单', dataIndex: 'work_order_no', copyable: true },
+      { title: '完工数量', dataIndex: 'completed_quantity', align: 'right' },
+      { title: '已分配订单', key: 'allocations', render: (_, work) => work.allocations.length
+        ? <ul>{work.allocations.map((allocation) => <li key={allocation.sales_order_no}>
           {allocation.sales_order_no} · {allocation.allocated_quantity}
-        </li>)}</ul> : '—'}</td>
-        <td><span className={Number(work.unallocated_quantity) > 0 ? 'mapping-pending' : ''}>{work.unallocated_quantity}</span></td>
-      </tr>)}</tbody>
-    </table> : <p className="muted">本页暂无工单。</p>}
+        </li>)}</ul> : '—' },
+      { title: '待分配', dataIndex: 'unallocated_quantity', align: 'right', render: (_, work) =>
+        <span className={Number(work.unallocated_quantity) > 0 ? 'mapping-pending' : ''}>{work.unallocated_quantity}</span> },
+    ]} /> : <p className="muted">本页暂无工单。</p>}
     {(pages > 1 || page > 1) && <div className="mapping-actions">
       <Button disabled={page <= 1} onClick={() => onPage(page - 1)}>上一页</Button>
       <span className="muted">第 {page} 页 · 共 {count} 张工单</span>

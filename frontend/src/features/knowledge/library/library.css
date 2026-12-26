@@ -26,7 +26,7 @@
   color: var(--text-body);
 }
 
-.library-list li > a:hover, .library-list li > a[aria-current] { background: var(--accent-soft); }
+.library-list li > a:hover, .library-list li > a[aria-current] { background: var(--accent-enterprise-bg); }
 .library-list svg { color: var(--text-muted); flex: none; }
 .library-file-name { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
 .library-warning { color: var(--status-warn); font-weight: 400; }

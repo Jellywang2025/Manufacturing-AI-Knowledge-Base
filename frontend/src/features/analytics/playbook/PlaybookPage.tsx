@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
-import { Button, Feedback, Field, Modal } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../../components/Controls';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { scenes, todayInChina, type AnalysisRun, type Scene } from './api';
@@ -85,14 +86,14 @@ function SaveReport({ api, result, onClose, onSaved }: {
       setBusy(false);
     }
   }
-  return <Modal title="保存分析报告" onDismiss={busy ? undefined : onClose}>
+  return <FormDrawer title="保存分析报告" onDismiss={busy ? undefined : onClose}>
     <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
       <Field label="报告名称"><input autoFocus maxLength={160} value={title} placeholder={scenes[result.scene]}
         onChange={(event) => setTitle(event.target.value)} disabled={busy} /></Field>
       <p className="muted">报告将保存本次分析的事实、口径和依据，默认仅本人可查阅。</p>
       <Feedback error={error} />
-      <div className="form-actions"><Button onClick={onClose} disabled={busy}>取消</Button>
+      <div className="form-actions"><Button data-drawer-dismiss onClick={onClose} disabled={busy}>取消</Button>
         <Button variant="primary" type="submit" disabled={busy}>保存</Button></div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

@@ -1,6 +1,9 @@
+import { Typography } from 'antd';
+import { BusinessTable } from '../../../components/BusinessTable';
 import { CalendarClock, ChevronRight, Package, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
+import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { type Api, errorMessage } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import {
@@ -35,18 +38,18 @@ function StateLabel({ status }: { status: string }) {
 
 type Selection = { type: 'order' | 'receivable' | 'work'; key: string };
 type Props = {
-  api: Api; token: string; workspaceId: number | null; logout: () => void;
+  api: Api; token: string; workspaceId: number | null; signal?: AbortSignal; logout: () => void;
   canRead: boolean; canConfigure: boolean;
 };
 
-export function OverviewPage({ api, token, workspaceId, logout, canRead, canConfigure }: Props) {
+export function OverviewPage({ api, token, workspaceId, logout, canRead, canConfigure, signal }: Props) {
   const mutation = useMutation();
   const state = useResource<Overview>(api, canRead && workspaceId !== null ? overviewPath : null, mutation.revision, true);
-  const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout), [api, token, workspaceId, logout]);
+  const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout, signal), [api, token, workspaceId, logout, signal]);
   const [selection, select] = useState<Selection>();
   const [settings, setSettings] = useState(false);
   const [pendingPriority, setPriority] = useState<Priority>();
-  const detailRef = useRef<HTMLElement>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
   const data = state.value;
   const priority = pendingPriority ?? data?.priority;
 
@@ -96,11 +99,12 @@ export function OverviewPage({ api, token, workspaceId, logout, canRead, canConf
               <Button aria-pressed={priority === 'receivables_first'} disabled={mutation.pending} onClick={() => void changePriority('receivables_first')}>回款催收优先</Button>
             </div>
             {!settings && <Feedback {...mutation.result} />}
-            <div className={`overview-columns ${showDetail ? 'overview-with-detail' : ''}`}>
+            <div className="overview-columns">
               <div className="overview-lists">
                 {priority === 'receivables_first' ? [receivableList, orderList] : [orderList, receivableList]}
               </div>
-              {showDetail && <aside ref={detailRef} tabIndex={-1} className="panel overview-detail" aria-label="经营单据明细">
+              {showDetail && <WorkbenchDrawer title="经营单据明细" inline onDismiss={() => select(undefined)} hideClose>
+                <div ref={detailRef} tabIndex={-1}>
                 <div className="panel-heading overview-detail-heading">
                   <h2>{order ? `订单 ${order.sales_order_no}` : work ? `工单 ${work.work_order_no}` : `合同 ${receivable?.contract_no}`}</h2>
                   <Button onClick={() => select(undefined)}>关闭</Button>
@@ -111,7 +115,8 @@ export function OverviewPage({ api, token, workspaceId, logout, canRead, canConf
                   {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer}
                     refresh={async () => { await mutation.run(async () => {}, '结算依据已保存'); }} />}
                 </div>
-              </aside>}
+                </div>
+              </WorkbenchDrawer>}
             </div>
             {settings && <WarningSettings initial={value.warning_days} pending={mutation.pending}
               error={mutation.result.error} save={saveWarning} close={() => setSettings(false)} />}
@@ -133,19 +138,19 @@ function OrderList({ data, onSelect, selected }: ListProps) {
     item.labels.length > 0 || item.review_sources?.length || item.review_shipment_nos?.length);
   return <Panel title="订单跟进">
     <div className="overview-summary"><Package size={17} aria-hidden="true" /><span>需要跟进</span><strong>{orders.length}</strong><span>单</span></div>
-    {orders.length ? <div className="overview-table"><table>
-      <thead><tr><th>订单号</th><th>正式交期</th><th>未发件数</th><th>状态</th></tr></thead>
-      <tbody>{orders.map((item) => <tr key={item.sales_order_no}>
-        <td><ItemButton selected={selected?.type === 'order' && selected.key === item.sales_order_no}
-          onClick={() => onSelect({ type: 'order', key: item.sales_order_no })}>{item.sales_order_no}</ItemButton></td>
-        <td>{tableDate(item.promised_date)}</td><td>{number(item.unshipped_quantity)}</td>
-        <td><div className="overview-states">
-          {item.labels.map((label) => <StateLabel key={label} status={label} />)}
-          {!!item.review_sources?.length && <span className="muted">订单归属待核对</span>}
-          {!!item.review_shipment_nos?.length && <span className="muted">出库记录待核对</span>}
-        </div></td>
-      </tr>)}</tbody>
-    </table></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有需要跟进的订单。' : '完成经营数据映射后，可查看订单跟进。'}</p>}
+    {orders.length ? <div className="overview-table"><BusinessTable id="orders" rows={orders} rowKey="sales_order_no" columns={[
+      { title: '订单号', dataIndex: 'sales_order_no', ellipsis: true,
+        render: (_, item) => <Typography.Text copyable={{ text: item.sales_order_no }}><ItemButton selected={selected?.type === 'order' && selected.key === item.sales_order_no}
+          onClick={() => onSelect({ type: 'order', key: item.sales_order_no })}>{item.sales_order_no}</ItemButton></Typography.Text> },
+      { title: '正式交期', dataIndex: 'promised_date', render: (_, item) => tableDate(item.promised_date) },
+      { title: '未发件数', dataIndex: 'unshipped_quantity', align: 'right',
+        sorter: (a, b) => Number(a.unshipped_quantity) - Number(b.unshipped_quantity), render: (_, item) => number(item.unshipped_quantity) },
+      { title: '状态', key: 'labels', render: (_, item) => <div className="overview-states">
+        {item.labels.map((label) => <StateLabel key={label} status={label} />)}
+        {!!item.review_sources?.length && <span className="muted">订单归属待核对</span>}
+        {!!item.review_shipment_nos?.length && <span className="muted">出库记录待核对</span>}
+      </div> },
+    ]} /></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有需要跟进的订单。' : '完成经营数据映射后，可查看订单跟进。'}</p>}
     {data.work_orders.length > 0 && <div className="overview-work">
       <h3>合产工单</h3>
       <ul>{data.work_orders.map((work) => <li key={work.work_order_no}>
@@ -162,15 +167,15 @@ function ReceivableList({ data, onSelect, selected }: ListProps) {
   const count = data.receivables.filter((row) => row.status !== '已结清').length;
   return <Panel title="回款催收">
     <div className="overview-summary"><Wallet size={17} aria-hidden="true" /><span>需要跟进</span><strong>{count}</strong><span>份合同</span></div>
-    {data.receivables.length ? <div className="overview-table"><table>
-      <thead><tr><th>合同号</th><th>到期日</th><th>未收金额</th><th>状态</th></tr></thead>
-      <tbody>{data.receivables.map((row) => <tr key={row.id}>
-        <td><ItemButton selected={selected?.type === 'receivable' && selected.key === row.id}
-          onClick={() => onSelect({ type: 'receivable', key: row.id })}>{row.contract_no}</ItemButton></td>
-        <td>{row.due_date ?? '—'}</td><td>{amount(row.outstanding_amount)}</td>
-        <td>{row.status && <StateLabel status={row.status} />}</td>
-      </tr>)}</tbody>
-    </table></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有回款记录需要展示。' : '完成经营数据映射后，可查看回款催收。'}</p>}
+    {data.receivables.length ? <div className="overview-table"><BusinessTable id="receivables" rows={data.receivables} rowKey="id" columns={[
+      { title: '合同号', dataIndex: 'contract_no', ellipsis: true,
+        render: (_, row) => <Typography.Text copyable={{ text: row.contract_no }}><ItemButton selected={selected?.type === 'receivable' && selected.key === row.id}
+          onClick={() => onSelect({ type: 'receivable', key: row.id })}>{row.contract_no}</ItemButton></Typography.Text> },
+      { title: '到期日', dataIndex: 'due_date', render: (_, row) => row.due_date ?? '—' },
+      { title: '未收金额', dataIndex: 'outstanding_amount', align: 'right',
+        sorter: (a, b) => Number(a.outstanding_amount) - Number(b.outstanding_amount), render: (_, row) => amount(row.outstanding_amount) },
+      { title: '状态', dataIndex: 'status', render: (_, row) => row.status && <StateLabel status={row.status} /> },
+    ]} /></div> : <p className="overview-empty">{data.mapping_version_id ? '当前没有回款记录需要展示。' : '完成经营数据映射后，可查看回款催收。'}</p>}
     {!!data.monitored_receivables?.length && <div className="overview-work"><h3>已补录、待进入预警期</h3>
       <ul>{data.monitored_receivables.map((row) => <li key={row.id}>
         <ItemButton selected={selected?.type === 'receivable' && selected.key === row.id}
@@ -299,12 +304,12 @@ function ReceivableDetail({ item, api, transfer, refresh }: {
       ? <SupplementForm item={item} saved={load.value?.[0]} transfer={transfer}
         close={() => setEditing(false)}
         onSaved={async () => { setEditing(false); setRevision((value) => value + 1); await refresh(); }} />
-      : <Modal title="补充结算依据" className="overview-modal" onDismiss={() => setEditing(false)}>
+      : <FormDrawer title="补充结算依据" className="overview-modal" onDismiss={() => setEditing(false)}>
         {load.error || load.value
           ? <Feedback error={load.error ?? '补录记录已更新，请重新打开合同。'} />
           : <p className="muted" role="status">正在读取最新补录依据…</p>}
         <div className="form-actions"><Button onClick={() => setEditing(false)}>关闭</Button></div>
-      </Modal>)}
+      </FormDrawer>)}
   </div>;
 }
 
@@ -344,7 +349,7 @@ function SupplementForm({ item, saved, transfer, close, onSaved }: {
       setSaving(false);
     }
   }
-  return <Modal title="补充结算依据" className="overview-modal" onDismiss={saving ? undefined : close}>
+  return <FormDrawer title="补充结算依据" className="overview-modal" onDismiss={saving ? undefined : close}>
     <form onSubmit={(event) => void save(event)} className="overview-form">
       <p className="muted">合同 {item.contract_no}</p>
       <div className="overview-form-grid">
@@ -364,11 +369,11 @@ function SupplementForm({ item, saved, transfer, close, onSaved }: {
         </div>)}
       <Feedback error={error} />
       <div className="form-actions">
-        <Button onClick={close} disabled={saving}>取消</Button>
+        <Button data-drawer-dismiss onClick={close} disabled={saving}>取消</Button>
         <Button variant="primary" type="submit" disabled={saving}>保存</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
 function WarningSettings({ initial, pending, error, save, close }: {
@@ -376,7 +381,7 @@ function WarningSettings({ initial, pending, error, save, close }: {
 }) {
   const [days, setDays] = useState(String(initial));
   const valid = /^[0-9]+$/.test(days) && Number.isSafeInteger(Number(days)) && Number(days) > 0;
-  return <Modal title="经营预警设置" className="overview-modal" onDismiss={pending ? undefined : close}>
+  return <FormDrawer title="经营预警设置" className="overview-modal" onDismiss={pending ? undefined : close}>
     <form className="overview-form" onSubmit={(event) => { event.preventDefault(); if (valid) void save(Number(days)); }}>
       <p>订单交期和合同回款共用此预警天数。</p>
       <div className="overview-presets" role="group" aria-label="快捷天数">
@@ -386,9 +391,9 @@ function WarningSettings({ initial, pending, error, save, close }: {
       <Field label="提前预警天数"><input value={days} onChange={(event) => setDays(event.target.value)} type="text" inputMode="numeric" required /></Field>
       <Feedback error={error} />
       <div className="form-actions">
-        <Button onClick={close} disabled={pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={close} disabled={pending}>取消</Button>
         <Button variant="primary" type="submit" disabled={pending || !valid}>保存预警设置</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

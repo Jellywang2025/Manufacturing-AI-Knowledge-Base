@@ -1,5 +1,6 @@
+import { BusinessTable } from '../../../components/BusinessTable';
 import { Link } from 'react-router-dom';
-import { Panel, ResourceState } from '../../../components/ui';
+import { Panel, ResourceState } from '../../../components/Controls';
 import { paths } from '../../../layout/navigation';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
@@ -45,14 +46,15 @@ export function CallAudit({ api, revision }: { api: Api; revision: number }) {
         return match ? [{ ...entry, tool: labels[match[1]] ?? labels.unknown, outcome: outcomes[match[2]] }] : [];
       });
       if (!calls.length) return <p className="muted">暂无企业服务调用记录。</p>;
-      return <div className="table-scroll"><table className="mcp-audit-table">
-        <thead><tr><th>时间</th><th>工具</th><th>用户编号</th><th>令牌编号</th><th>调用结果</th></tr></thead>
-        <tbody>{calls.map((row) => <tr key={row.id}>
-          <td><time dateTime={row.created_at}>{new Date(row.created_at).toLocaleString('zh-CN', { hour12: false })}</time></td>
-          <td>{row.tool}</td><td>{row.user_id ?? '—'}</td><td>{row.mcp_token_id ?? '—'}</td>
-          <td><span className={`mcp-light mcp-light-${row.outcome.color}`}>{row.outcome.label}</span></td>
-        </tr>)}</tbody>
-      </table></div>;
+      return <div className="table-scroll"><BusinessTable id="mcpAudit" rows={calls} rowKey="id" className="mcp-audit-table" columns={[
+        { title: '时间', dataIndex: 'created_at', render: (_, row) =>
+          <time dateTime={row.created_at}>{new Date(row.created_at).toLocaleString('zh-CN', { hour12: false })}</time> },
+        { title: '工具', dataIndex: 'tool', ellipsis: true },
+        { title: '用户编号', dataIndex: 'user_id', align: 'right' },
+        { title: '令牌编号', dataIndex: 'mcp_token_id', align: 'right' },
+        { title: '调用结果', key: 'outcome',
+          render: (_, row) => <span className={`mcp-light mcp-light-${row.outcome.color}`}>{row.outcome.label}</span> },
+      ]} /></div>;
     }}</ResourceState>
   </Panel>;
 }

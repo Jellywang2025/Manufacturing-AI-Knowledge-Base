@@ -57,10 +57,13 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
   await user.click(screen.getByRole('button', { name: '登录' }));
   expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
   const navigation = screen.getByRole('navigation', { name: '工作台导航' });
-  expect(within(navigation).getAllByRole('heading')).toHaveLength(5);
+  for (const label of ['业务中心', '知识中心', '数据中心', '开放与权限', 'FDE 入企治理']) {
+    expect(within(navigation).getByText(label)).toBeVisible();
+  }
   expect(within(navigation).getByText('FDE 入企治理')).toBeVisible();
   expect(screen.getByText('FDE 实施视角 · 仅超管可见')).toBeVisible();
-  await user.click(screen.getByRole('button', { name: '退出登录' }));
+  await user.click(screen.getByRole('button', { name: '个人中心' }));
+  await user.click(screen.getByRole('menuitem', { name: '退出登录' }));
   expect(screen.getByRole('heading', { name: '登录工作台' })).toBeVisible();
 });
 
@@ -68,10 +71,8 @@ test('企业角色直接打开 FDE 地址也只渲染四组企业导航', async 
   setupSession(false, undefined, ['车间主管', '库存经办人']);
   sessionStorage.setItem('makb.session', 'employee-session');
   mount('/fde/checklists');
-  expect(await screen.findByRole('heading', { name: '经营预警概览' })).toBeVisible();
-  const navigation = screen.getByRole('navigation', { name: '工作台导航' });
-  expect(within(navigation).getAllByRole('heading')).toHaveLength(4);
-  const header = within(screen.getByRole('banner'));
+  expect(await screen.findByText('403', { exact: true })).toBeVisible();
+  const header = within(screen.getByRole('group', { name: '全局操作' }));
   expect(header.getByText('operator')).toBeVisible();
   expect(header.getByText('车间主管、库存经办人')).toBeVisible();
   expect(screen.queryByText('FDE 入企治理')).not.toBeInTheDocument();
@@ -83,7 +84,7 @@ test('未分配角色的企业账号在顶栏显示企业成员', async () => {
   setupSession(false);
   sessionStorage.setItem('makb.session', 'employee-session');
   mount();
-  const header = within(await screen.findByRole('banner'));
+  const header = within(await screen.findByRole('group', { name: '全局操作' }));
   expect(header.getByText('企业成员')).toBeVisible();
 });
 
@@ -117,8 +118,9 @@ test('创建第二个工作空间后保留现有列表并显示创建回执', as
   await user.click(screen.getByRole('button', { name: '建立工作空间' }));
   expect(await screen.findByText('企业工作空间已建立')).toBeVisible();
   const picker = screen.getByRole('combobox', { name: '企业工作空间' });
-  expect(picker).toHaveValue('2');
-  expect(within(picker).getByRole('option', { name: '精工制造' })).toBeInTheDocument();
+  expect(screen.getByText('协作工厂', { selector: '.ant-select-selection-item' })).toBeVisible();
+  await user.click(picker);
+  expect(await screen.findByText('精工制造', { selector: '.ant-select-item-option-content' })).toBeVisible();
 });
 
 test('系统设置仅展示掩码，保存其他字段时不会把掩码作为新 Key 提交', async () => {

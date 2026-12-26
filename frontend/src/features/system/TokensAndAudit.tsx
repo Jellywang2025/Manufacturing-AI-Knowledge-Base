@@ -1,5 +1,7 @@
+import { BusinessTable } from '../../components/BusinessTable';
 import { useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../components/ui';
+import { ConfirmDialog, WorkbenchDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation, useResource } from '../../lib/use-resource';
 import type { AuditLog, Employee, McpToken, Role } from './types';
@@ -39,20 +41,16 @@ export function TokensPanel({ api }: { api: Api }) {
   }
 
   return <div className="organization-grid">
-    <Panel title="受限 MCP 令牌"><ResourceState state={tokens}>{(items) => items.length ? <div className="table-scroll"><table>
-      <thead><tr><th scope="col">名称</th><th scope="col">令牌</th><th scope="col">有效期</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
-      <tbody>{items.map((token) => {
-        const revoked = token.revoked_at !== null;
-        const expired = new Date(token.expires_at).getTime() <= Date.now();
-        let state = '有效';
-        if (revoked) state = '已吊销';
-        else if (expired) state = '已过期';
-        return <tr key={token.id}><td>{token.name}</td><td className="code-text">{token.token_mask}</td>
-          <td className="tabular">{dateText(token.expires_at)}</td><td>{state}</td>
-          <td>{!revoked && !expired && <Button aria-label={`吊销${token.name}`} onClick={() => setRevoking(token)}>吊销</Button>}</td>
-        </tr>;
-      })}</tbody>
-    </table></div> : <p className="muted">尚未签发 MCP 令牌。</p>}</ResourceState>
+    <Panel title="受限 MCP 令牌"><ResourceState state={tokens}>{(items) => items.length ? <div className="table-scroll"><BusinessTable id="restrictedTokens" rows={items} rowKey="id" columns={[
+      { title: '名称', dataIndex: 'name', ellipsis: true },
+      { title: '令牌', dataIndex: 'token_mask', render: (_, token) => <code>{token.token_mask}</code> },
+      { title: '有效期', dataIndex: 'expires_at', render: (_, token) => dateText(token.expires_at) },
+      { title: '状态', key: 'status', render: (_, token) =>
+        token.revoked_at !== null ? '已吊销' : Date.parse(token.expires_at) <= Date.now() ? '已过期' : '有效' },
+      { title: '操作', key: 'actions', fixed: 'right', render: (_, token) =>
+        token.revoked_at === null && !(Date.parse(token.expires_at) <= Date.now()) &&
+          <Button aria-label={`吊销${token.name}`} onClick={() => setRevoking(token)}>吊销</Button> },
+    ]} /></div> : <p className="muted">尚未签发 MCP 令牌。</p>}</ResourceState>
       <Feedback message={revocation.result.message} />
     </Panel>
     <Panel title="签发令牌"><ResourceState state={users}>{(employees) => <ResourceState state={roles}>{(availableRoles) => <form className="form-stack" onSubmit={issue}>
@@ -65,7 +63,7 @@ export function TokensPanel({ api }: { api: Api }) {
       <Field label="有效期至"><input type="datetime-local" name="expires_at" required /></Field>
       <div className="form-actions"><Button variant="primary" type="submit" disabled={issuance.pending}>签发令牌</Button></div>
     </form>}</ResourceState>}</ResourceState><Feedback {...issuance.result} /></Panel>
-    {plainToken && <Modal title="保存新签发的令牌">
+    {plainToken && <WorkbenchDrawer title="保存新签发的令牌">
       <p>令牌仅在此显示一次，请复制后妥善保管。</p>
       <Field label="令牌明文"><input className="code-text" value={plainToken} readOnly onFocus={(event) => event.target.select()} /></Field>
       <Feedback message={copied} />
@@ -76,8 +74,8 @@ export function TokensPanel({ api }: { api: Api }) {
         }}>复制令牌</Button>}
         <Button variant="primary" onClick={() => setPlainToken('')}>关闭</Button>
       </div>
-    </Modal>}
-    {revoking && <Modal title="吊销令牌">
+    </WorkbenchDrawer>}
+    {revoking && <ConfirmDialog title="吊销令牌">
       <p>吊销后，使用「{revoking.name}」的外部应用将立即失去访问权限。</p>
       <Feedback error={revocation.result.error} />
       <div className="form-actions"><Button disabled={revocation.pending} onClick={() => setRevoking(undefined)}>取消</Button>
@@ -85,7 +83,7 @@ export function TokensPanel({ api }: { api: Api }) {
           await api<void>(`${tokenPath}/${revoking.id}/revoke`, { method: 'POST' });
           setRevoking(undefined);
         }, '令牌已吊销')}>确认吊销</Button></div>
-    </Modal>}
+    </ConfirmDialog>}
   </div>;
 }
 
@@ -103,11 +101,11 @@ export function AuditPanel({ api }: { api: Api }) {
 
   return <Panel title="审计日志">
     <div className="list-actions"><Button onClick={() => setRevision((value) => value + 1)}>刷新日志</Button></div>
-    <ResourceState state={logs}>{(items) => items.length ? <div className="table-scroll"><table>
-      <thead><tr><th scope="col">时间</th><th scope="col">操作</th><th scope="col">操作人编号</th><th scope="col">记录编号</th></tr></thead>
-      <tbody>{items.map((item) => <tr key={item.id}><td className="tabular">{dateText(item.created_at)}</td>
-        <td>{actionLabels[item.action] ?? item.action}</td><td className="tabular">{item.user_id ?? '—'}</td><td className="tabular">{item.resource_id ?? '—'}</td>
-      </tr>)}</tbody>
-    </table></div> : <p className="muted">当前工作空间暂无审计日志。</p>}</ResourceState>
+    <ResourceState state={logs}>{(items) => items.length ? <div className="table-scroll"><BusinessTable id="audit" rows={items} rowKey="id" columns={[
+      { title: '时间', dataIndex: 'created_at', render: (_, item) => dateText(item.created_at) },
+      { title: '操作', dataIndex: 'action', render: (_, item) => actionLabels[item.action] ?? item.action },
+      { title: '操作人编号', dataIndex: 'user_id', align: 'right' },
+      { title: '记录编号', dataIndex: 'resource_id', align: 'right' },
+    ]} /></div> : <p className="muted">当前工作空间暂无审计日志。</p>}</ResourceState>
   </Panel>;
 }

@@ -1,0 +1,25 @@
+import { page, type PageContext } from './page';
+import { reportRead } from '../features/analytics/reports/api';
+
+export const officeRoutes = {
+  reports: page(() => import('../features/analytics/reports/ReportsPage'))((m) => m.ReportsPage,
+    (ctx: PageContext) => ({
+      api: ctx.api, transfer: ctx.libraryTransfer, download: ctx.reportDownload,
+      available: Boolean(ctx.workspace), canRead: ctx.allows(reportRead),
+    })),
+  organization: page(() => import('../features/system/Organization'))((m) => m.Organization,
+    (ctx: PageContext) => ({
+      api: ctx.api, profile: ctx.profile, workspace: ctx.workspace, workspaces: ctx.workspaces,
+      onWorkspaceCreated: ctx.onWorkspaceCreated,
+    })),
+  library: page(() => import('../features/knowledge/library/Library'))((m) => m.Library,
+    (ctx: PageContext) => ({
+      api: ctx.api, signal: ctx.signal, profile: ctx.profile, workspace: ctx.workspace, token: ctx.token, logout: ctx.logout,
+    })),
+  contracts: page(() => import('../features/knowledge/contracts/ContractLedger'))((m) => m.ContractLedger,
+    (ctx: PageContext) => ({ api: ctx.api, transfer: ctx.libraryTransfer, hasWorkspace: Boolean(ctx.workspace) })),
+  chat: page(() => import('../features/knowledge/chat/KnowledgeChat'))((m) => m.KnowledgeChat,
+    (ctx: PageContext) => ({
+      api: ctx.api, transfer: ctx.libraryTransfer, hasWorkspace: Boolean(ctx.workspace), canRead: ctx.allows('knowledge:read'),
+    })),
+};

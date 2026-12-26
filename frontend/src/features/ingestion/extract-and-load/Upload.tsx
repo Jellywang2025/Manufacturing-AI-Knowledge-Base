@@ -1,6 +1,6 @@
 import { FileUp } from 'lucide-react';
 import { useRef, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Panel } from '../../../components/ui';
+import { Button, Feedback, Field, Panel } from '../../../components/Controls';
 import { useMutation } from '../../../lib/use-resource';
 import { formText, landedMessage, type Batch, type IngestionTransfer } from './api';
 

@@ -66,6 +66,7 @@ test('合同经办人核对到已生效台账，从业务记录重新鉴权查�
   await user.click(screen.getByRole('button', { name: '确认关联' }));
   expect(await screen.findByText('已关联合同台账')).toBeVisible();
   await user.click(within(screen.getByRole('navigation', { name: '工作台导航' })).getByRole('link', { name: '合同台账' }));
+  await screen.findByRole('heading', { name: '合同台账', level: 1 });
   await user.type(screen.getByLabelText('合同号'), contractNo);
   await user.click(screen.getByRole('button', { name: '查询合同' }));
   await user.click(await screen.findByRole('button', { name: /查看原件.*机架采购合同/ }));

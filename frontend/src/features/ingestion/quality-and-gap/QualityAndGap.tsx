@@ -1,6 +1,7 @@
 import { Activity } from 'lucide-react';
 import { useId, useMemo, useState, type KeyboardEvent } from 'react';
-import { Button, Feedback, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
+import { useOptionalSearch } from '../../../lib/use-optional-search';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile, Workspace } from '../../system/types';
@@ -12,18 +13,19 @@ import { ReconciliationPanel } from './ReconciliationPanel';
 
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
 
-export function QualityAndGap({ api, profile, workspace, token, logout }: {
-  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void;
+export function QualityAndGap({ api, profile, workspace, token, logout, signal }: {
+  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void; signal?: AbortSignal;
 }) {
   const tabsId = useId();
-  const [section, setSection] = useState<string>();
+  const [search, update] = useOptionalSearch();
+  const section = search.get('section');
   const [serverRun, setServerRun] = useState<{ value: QualityRun; revision: number }>();
   const [qualityRevision, setQualityRevision] = useState(0);
   const [gapRevision, setGapRevision] = useState(0);
   const execute = useMutation();
   const workspaceId = workspace?.id;
-  const transfer = useMemo(() => workspaceId == null ? undefined : createIngestionTransfer(token, workspaceId, logout),
-    [token, workspaceId, logout]);
+  const transfer = useMemo(() => workspaceId == null ? undefined : createIngestionTransfer(token, workspaceId, logout, signal),
+    [token, workspaceId, logout, signal]);
   const allows = (permission: string) => profile.is_fde_admin || profile.permissions.includes(`ingestion:${permission}`);
   const canReadQuality = allows('quality:read');
   const canRun = allows('quality:run');
@@ -64,7 +66,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
     const next = position === undefined ? undefined : tabs[position];
     if (!next) return;
     event.preventDefault();
-    setSection(next.key);
+    update('section', next.key);
     document.getElementById(`${tabsId}-${next.key}`)?.focus();
   }
 
@@ -110,7 +112,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
         <div className="section-nav quality-tabs" aria-label="体检与核对" role="tablist" onKeyDown={switchTab}>
           {tabs.map((item) => <Button key={item.key} id={`${tabsId}-${item.key}`}
             role="tab" tabIndex={current.key === item.key ? 0 : -1} aria-selected={current.key === item.key}
-            aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => setSection(item.key)}>{item.label}</Button>)}
+            aria-controls={`${tabsId}-panel-${item.key}`} onClick={() => update('section', item.key)}>{item.label}</Button>)}
         </div>
         <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
           {current.key === 'details' && <ResourceState state={runState}>
@@ -120,7 +122,8 @@ export function QualityAndGap({ api, profile, workspace, token, logout }: {
             runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
         </div>
       </>}
-      {canAccessGaps && <GapLedger api={api} transfer={transfer} ledger={gapList}
+      {canAccessGaps && <GapLedger api={api} transfer={transfer} ledger={{ ...gapList, value: search.get('gapStatus') === 'open'
+        ? gapList.value?.filter((item) => item.status !== 'RESOLVED') : gapList.value }}
         refresh={() => setGapRevision((value) => value + 1)}
         onSupplemented={() => setQualityRevision((value) => value + 1)}
         qualityCheckPending={execute.pending} permissions={gapPermissions} />}

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
-import { Button, Feedback, Modal, Panel, ResourceState } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { LibraryTransfer } from '../../knowledge/library/api';
@@ -102,7 +103,7 @@ function ShareReport({ api, report, onClose, onShared }: {
     <Button onClick={onClose}>关闭</Button>
   </div>;
   const choices = options.value;
-  return <Modal title={risk ? '确认分享风险' : '指定分享对象'} onDismiss={busy ? undefined : onClose}
+  return <FormDrawer title={risk ? '确认分享风险' : '指定分享对象'} onDismiss={busy ? undefined : onClose}
     className="analysis-share">
     {risk ? <>
       <p className="analysis-risk" role="alert">{risk}</p>
@@ -126,5 +127,5 @@ function ShareReport({ api, report, onClose, onShared }: {
       <Button variant={risk ? 'danger' : 'primary'} onClick={() => void submit(Boolean(risk))}
         disabled={busy || !(users.length || departments.length)}>{risk ? '确认分享' : '分享'}</Button>
     </div>
-  </Modal>;
+  </FormDrawer>;
 }

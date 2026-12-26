@@ -26,10 +26,12 @@ export type Batch = {
 
 export type IngestionTransfer = (path: string, form?: FormData) => Promise<Response>;
 
-export function createIngestionTransfer(token: string, workspace: number, logout: () => void): IngestionTransfer {
+export function createIngestionTransfer(token: string, workspace: number, logout: () => void, signal?: AbortSignal): IngestionTransfer {
   return async (path, form) => {
+    signal?.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}`, 'X-Workspace-Id': String(workspace) });
-    const response = await fetch(`/api/v1${ingestionPath}${path}`, { headers, method: form ? 'POST' : 'GET', body: form });
+    const response = await fetch(`/api/v1${ingestionPath}${path}`, { headers, signal, method: form ? 'POST' : 'GET', body: form });
+    signal?.throwIfAborted();
     if (!response.ok) {
       if (response.status === 401) logout();
       const value: { detail?: unknown } = await response.json().catch(() => ({}));

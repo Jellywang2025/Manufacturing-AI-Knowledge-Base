@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { useEffect, useRef, useState } from 'react';
+import { Button, Feedback, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { controlledPreviewPage, documentPath, type LibraryTransfer } from '../library/api';
@@ -19,7 +20,6 @@ export function CitationDrawer({ api, citation, transfer, ready, onClose, onLoad
   api: Api; citation: Citation; transfer: LibraryTransfer; ready: boolean; onClose: () => void;
   onLoading: () => void; onLoaded: () => void; onAccessLost: (message: string) => void;
 }) {
-  const headingId = useId();
   const close = useRef<HTMLButtonElement>(null);
   const [showCurrent, setShowCurrent] = useState(false);
   const currentId = citation.replacement?.id;
@@ -32,10 +32,8 @@ export function CitationDrawer({ api, citation, transfer, ready, onClose, onLoad
     if (window.matchMedia?.('(width < 1180px)').matches) close.current?.scrollIntoView?.({ block: 'nearest' });
   }, []);
 
-  return <aside role="dialog" aria-labelledby={headingId} className="panel knowledge-drawer"
-    onKeyDown={(event) => { if (event.key === 'Escape') onClose(); }}>
+  return <WorkbenchDrawer title="引用证据" size="compare" onDismiss={onClose} hideClose>
     <header className="knowledge-drawer-heading">
-      <h2 id={headingId}>引用证据</h2>
       <Button ref={close} onClick={onClose} aria-label="关闭引用证据">关闭</Button>
     </header>
     {page !== undefined ? <>
@@ -57,7 +55,7 @@ export function CitationDrawer({ api, citation, transfer, ready, onClose, onLoad
         initialPage={page} transfer={transfer} evidence={ready ? evidence : []} context={[]}
         onLoading={onLoading} onLoaded={onLoaded} onAccessLost={onAccessLost} />}
     </> : <Feedback error="当前引用没有可打开的原页。" />}
-  </aside>;
+  </WorkbenchDrawer>;
 }
 
 function CurrentSource({ api, citation, evidenceId, transfer, ready, onLoading, onLoaded, onAccessLost }: {

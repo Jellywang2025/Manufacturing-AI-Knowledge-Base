@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { Button, Feedback, ResourceState } from '../../../components/Controls';
 import { paths } from '../../../layout/navigation';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';

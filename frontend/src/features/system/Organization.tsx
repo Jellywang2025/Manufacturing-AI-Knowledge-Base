@@ -1,6 +1,6 @@
 import { Building2, ChevronRight, Plus, UsersRound } from 'lucide-react';
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation, useResource } from '../../lib/use-resource';
 import { AuditPanel, TokensPanel } from './TokensAndAudit';

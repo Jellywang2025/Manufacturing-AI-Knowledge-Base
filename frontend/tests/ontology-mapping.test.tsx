@@ -57,7 +57,7 @@ async function openMapping() {
   const navigation = within(await screen.findByRole('navigation', { name: '工作台导航' }));
   await user.click(navigation.getByRole('link', { name: '对象与表映射' }));
   const main = within(screen.getByRole('main'));
-  expect(main.getByRole('heading', { name: '对象与表映射' })).toBeVisible();
+  expect(await main.findByRole('heading', { name: '对象与表映射' })).toBeVisible();
   return main;
 }
 

@@ -1,6 +1,6 @@
 import { FileText } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { spacesPath, type LibraryTransfer, type Space } from '../library/api';

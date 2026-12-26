@@ -1,6 +1,8 @@
+import { BusinessTable } from '../../../components/BusinessTable';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
+import { ConfirmDialog, FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { paths } from '../../../layout/navigation';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
@@ -98,18 +100,16 @@ function TokenPanel({ api }: { api: Api }) {
     {!issuing && !revoking && <Feedback error={mutation.result.error} />}
     <ResourceState state={tokens}>{(entries) => entries.length === 0
       ? <p className="muted">还没有签发治理令牌。</p>
-      : <div className="table-scroll"><table className="governance-table">
-        <thead><tr><th scope="col">名称</th><th scope="col">到期时间</th>
-          <th scope="col">状态</th><th scope="col">操作</th></tr></thead>
-        <tbody>{entries.map((token) => {
-          const expired = token.status === 'EXPIRED'
-            || (token.status === 'ACTIVE' && Date.parse(token.expires_at) <= now);
-          const label = token.revoked_at ? '已吊销' : expired ? '已过期' : '有效';
-          return <tr key={token.id}><td>{token.name}<small>{token.token_mask}</small></td>
-            <td><LocalTime value={token.expires_at} /></td><td>{label}</td>
-            <td>{label === '有效' && <Button onClick={() => setRevoking(token)}>吊销</Button>}</td></tr>;
-        })}</tbody>
-      </table></div>}</ResourceState>
+      : <div className="table-scroll"><BusinessTable id="fdeTokens" className="governance-table" rows={entries.map((token) => {
+        const expired = token.status === 'EXPIRED' || (token.status === 'ACTIVE' && Date.parse(token.expires_at) <= now);
+        return { ...token, label: token.revoked_at ? '已吊销' : expired ? '已过期' : '有效' };
+      })} rowKey="id" columns={[
+        { title: '名称', dataIndex: 'name', render: (_, token) => <>{token.name}<small>{token.token_mask}</small></> },
+        { title: '到期时间', dataIndex: 'expires_at', render: (_, token) => <LocalTime value={token.expires_at} /> },
+        { title: '状态', dataIndex: 'label' },
+        { title: '操作', key: 'actions', fixed: 'right', render: (_, token) =>
+          token.label === '有效' && <Button onClick={() => setRevoking(token)}>吊销</Button> },
+      ]} /></div>}</ResourceState>
     <details className="governance-connect">
       <summary>连接治理服务</summary>
       <dl>
@@ -119,7 +119,7 @@ function TokenPanel({ api }: { api: Api }) {
         <dt>本地凭据</dt><dd>在已配置应用运行环境的客户端进程中设置 <code>MAKB_FDE_MCP_TOKEN</code>。</dd>
       </dl>
     </details>
-    {issuing && <Modal title="签发治理令牌" onDismiss={() => { if (!mutation.pending) setIssuing(false); }}>
+    {issuing && <FormDrawer title="签发治理令牌" onDismiss={() => { if (!mutation.pending) setIssuing(false); }}>
       <form className="governance-form" onSubmit={(event) => { event.preventDefault(); issue(); }}>
         <Field label="令牌名称"><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} /></Field>
         <Field label="有效期"><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))}>
@@ -130,20 +130,20 @@ function TokenPanel({ api }: { api: Api }) {
         <div className="form-actions"><Button disabled={mutation.pending} onClick={() => setIssuing(false)}>取消</Button>
           <Button type="submit" variant="primary" disabled={!name.trim() || mutation.pending}>确认签发</Button></div>
       </form>
-    </Modal>}
-    {issued && <Modal title="保存治理令牌" onDismiss={() => setIssued(undefined)}>
+    </FormDrawer>}
+    {issued && <WorkbenchDrawer title="保存治理令牌" hideClose onDismiss={() => setIssued(undefined)}>
       <p>令牌只在签发时显示，请复制并妥善保存。</p>
       <code className="governance-secret">{issued.plain_token}</code>
       {copyStatus && <p role="status">{copyStatus}</p>}
       <div className="form-actions"><Button onClick={() => void copyToken(issued)}>复制令牌</Button>
         <Button variant="primary" onClick={() => setIssued(undefined)}>我已保存</Button></div>
-    </Modal>}
-    {revoking && <Modal title="吊销治理令牌" onDismiss={() => { if (!mutation.pending) setRevoking(undefined); }}>
+    </WorkbenchDrawer>}
+    {revoking && <ConfirmDialog title="吊销治理令牌" onDismiss={() => { if (!mutation.pending) setRevoking(undefined); }}>
       <p>吊销「{revoking.name}」后，客户端无法继续调用治理工具。</p>
       <Feedback error={mutation.result.error} />
       <div className="form-actions"><Button disabled={mutation.pending} onClick={() => setRevoking(undefined)}>取消</Button>
         <Button variant="danger" disabled={mutation.pending} onClick={() => revoke(revoking)}>确认吊销</Button></div>
-    </Modal>}
+    </ConfirmDialog>}
   </Panel>;
 }
 
@@ -222,7 +222,7 @@ function DraftReview({ api, id, workspaceId }: { api: Api; id: string; workspace
           <Button variant="primary" disabled={blocked} onClick={() => reviewDecision('confirm')}>确认生效</Button>
         </div>}
       </Panel>}</ResourceState>
-    {decision && <Modal title={decision.choice === 'confirm' ? '确认草案' : '驳回草案'}
+    {decision && <ConfirmDialog title={decision.choice === 'confirm' ? '确认草案' : '驳回草案'}
       onDismiss={() => { if (!mutation.pending) setDecision(undefined); }}>
       <p>{decision.choice === 'reject' ? '驳回后，此草案将结束审阅。' : '请核对上方变更内容，确认后系统将应用草案。'}</p>
       {decision.warnings && <ul className="governance-gate">{decision.warnings.map((warning) => (
@@ -233,7 +233,7 @@ function DraftReview({ api, id, workspaceId }: { api: Api; id: string; workspace
         <Button variant={decision.choice === 'confirm' ? 'primary' : 'danger'}
           disabled={mutation.pending || (decision.choice === 'confirm' && blocked)}
           onClick={() => submit(decision)}>{decisions[decision.choice]}</Button></div>
-    </Modal>}
+    </ConfirmDialog>}
   </>;
 }
 

@@ -1,6 +1,7 @@
 import { ChevronRight, MessageSquare, Paperclip, Plus } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
-import { Button, Feedback, Field, Modal } from '../../components/ui';
+import { FormDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../components/Controls';
 import { useMutation } from '../../lib/use-resource';
 import {
   fdePaths, type Checklist, type ChecklistItem, type ItemInput, type ItemStatus, type Stage, useFdeResource,
@@ -204,7 +205,7 @@ function EditItem({ editor, stages, onClose, onSave }: {
     stage_code: editor.stage, title: editor.item?.title ?? '', guide: editor.item?.guide ?? '',
     tool_path: editor.item?.tool_path ?? null, sort_order: editor.item?.sort_order ?? 100,
   }));
-  return <Modal title={editor.item ? '编辑核对项' : '新增核对项'} onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title={editor.item ? '编辑核对项' : '新增核对项'} onDismiss={pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
       if (!pending && form.title.trim()) void run(() => onSave({ ...form, title: form.title.trim() }), '');
@@ -224,9 +225,9 @@ function EditItem({ editor, stages, onClose, onSave }: {
       </select></Field>
       <Feedback error={result.error} />
       <div className="form-actions">
-        <Button onClick={onClose} disabled={pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={onClose} disabled={pending}>取消</Button>
         <Button type="submit" className="fde-primary" disabled={pending || !form.title.trim()}>保存核对项</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

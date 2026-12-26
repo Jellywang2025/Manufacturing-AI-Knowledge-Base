@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
-import { Button, Feedback } from '../../../components/ui';
+import { Button, Feedback } from '../../../components/Controls';
 import { ApiError, errorMessage } from '../../../lib/api';
 import type { LibraryTransfer } from '../library/api';
 import type { SourceLine } from './api';

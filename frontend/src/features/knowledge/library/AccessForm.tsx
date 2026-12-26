@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, ResourceState } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile } from '../../system/types';
@@ -140,7 +141,7 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
     }, '文件已上传');
   }
 
-  return <Modal title="上传文件" onDismiss={mutation.pending ? undefined : onClose}>
+  return <FormDrawer title="上传文件" onDismiss={mutation.pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={submit}>
       <Field label="选择文件" hint="支持 PDF、JPG、PNG、TIFF，单份不超过 25 MB。">
         <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" required />
@@ -161,11 +162,11 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
       </fieldset>}
       <Feedback {...mutation.result} />
       <div className="form-actions">
-        <Button onClick={onClose} disabled={mutation.pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={onClose} disabled={mutation.pending}>取消</Button>
         <Button type="submit" variant="primary" disabled={mutation.pending}>{mutation.pending ? '正在上传…' : '确认上传'}</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
 function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
@@ -198,7 +199,7 @@ export function EditAccessForm(props: {
   const resource = useResource<Acl>(props.api, `${documentPath(props.item.id)}/acl`);
   const spaceId = props.item.space_id;
   if (spaceId == null) return null;
-  return <Modal title="文件授权" onDismiss={props.onClose}>
+  return <FormDrawer title="文件授权" onDismiss={props.onClose}>
     <ResourceState state={resource}>{(value) => <EditAcl {...props} spaceId={spaceId} value={value} />}</ResourceState>
-  </Modal>;
+  </FormDrawer>;
 }

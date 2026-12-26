@@ -1,4 +1,4 @@
-import { ApiError } from '../../../lib/api';
+import { scopedSignal, ApiError } from '../../../lib/api';
 
 export type Space = { id: number; name: string };
 export type Scope = 'UNSET' | 'COMPANY' | 'DEPT' | 'USER' | 'COMBINED';
@@ -69,8 +69,10 @@ export function controlledPreviewPage(id: number, url?: string | null) {
   return Number.isSafeInteger(page) && page > 0 && url === `${path}?page=${page}` ? page : undefined;
 }
 
-export function createLibraryTransfer(token: string, workspaceId: number | null, expired: () => void) {
+export function createLibraryTransfer(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
   async function request(path: string, signal: AbortSignal, body?: FormData) {
+    signal = scopedSignal(scope, signal);
+    signal.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}` });
     if (workspaceId != null) headers.set('X-Workspace-Id', String(workspaceId));
     const response = await fetch(`/api/v1${path}`, {

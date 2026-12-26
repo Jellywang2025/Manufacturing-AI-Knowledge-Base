@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Feedback, Field, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { documentPath, spacesPath, type LibraryTransfer } from '../library/api';

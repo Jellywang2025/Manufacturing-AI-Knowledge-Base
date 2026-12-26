@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Button } from '../../../components/ui';
+import { useOptionalSearch } from '../../../lib/use-optional-search';
+import { Button } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import type { Profile, Workspace } from '../../system/types';
 import { createIngestionTransfer } from './api';
@@ -7,14 +8,15 @@ import { Catalog } from './Catalog';
 import { Sources } from './Sources';
 import { Upload } from './Upload';
 
-export function ExtractAndLoad({ api, profile, workspace, token, logout }: {
-  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void;
+export function ExtractAndLoad({ api, profile, workspace, token, logout, signal }: {
+  api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void; signal?: AbortSignal;
 }) {
-  const [section, setSection] = useState<string>();
+  const [search, update] = useOptionalSearch();
+  const section = search.get('section');
   const [batchRevision, setBatchRevision] = useState(0);
   const workspaceId = workspace?.id;
-  const transfer = useMemo(() => workspaceId === undefined ? undefined : createIngestionTransfer(token, workspaceId, logout),
-    [workspaceId, token, logout]);
+  const transfer = useMemo(() => workspaceId === undefined ? undefined : createIngestionTransfer(token, workspaceId, logout, signal),
+    [workspaceId, token, logout, signal]);
   const allows = (permission: string) => profile.is_fde_admin || profile.permissions.includes(permission);
   const read = allows('ingestion:read');
   const upload = allows('ingestion:upload');
@@ -35,7 +37,7 @@ export function ExtractAndLoad({ api, profile, workspace, token, logout }: {
     </section>
       : <>
         <nav className="section-nav" aria-label="数据源与落仓功能">
-          {sections.map((item) => <Button key={item.id} aria-pressed={current === item.id} onClick={() => setSection(item.id)}>{item.label}</Button>)}
+          {sections.map((item) => <Button key={item.id} aria-pressed={current === item.id} onClick={() => update('section', item.id)}>{item.label}</Button>)}
         </nav>
         {current === 'cde' && <Catalog api={api} transfer={transfer} />}
         {current === 'upload' && <Upload transfer={transfer} refreshBatches={refreshBatches} />}

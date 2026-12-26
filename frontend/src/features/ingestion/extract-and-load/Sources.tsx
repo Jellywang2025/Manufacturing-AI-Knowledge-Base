@@ -1,6 +1,10 @@
+import { Typography } from 'antd';
+import { BusinessTable } from '../../../components/BusinessTable';
 import { RefreshCw } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, Panel, ResourceState } from '../../../components/ui';
+import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
+import { useOptionalSearch } from '../../../lib/use-optional-search';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { dbNames, formText, ingestionPath, landedMessage, type Batch, type DbType, type Source } from './api';
@@ -102,7 +106,7 @@ function BatchStatus({ status }: { status: string }) {
 
 function BatchDetail({ api, id, onClose }: { api: Api; id: number; onClose: () => void }) {
   const batch = useResource<Batch>(api, `${ingestionPath}/batches/${id}`);
-  return <Modal title={`落仓批次 ${id}`} onDismiss={onClose}>
+  return <WorkbenchDrawer title={`落仓批次 ${id}`} onDismiss={onClose}>
     <ResourceState state={batch}>{(item) => <dl className="ingestion-facts ingestion-batch-detail">
       <div><dt>状态</dt><dd><BatchStatus status={item.status} /></dd></div>
       <div><dt>来源系统</dt><dd>{item.source_system}</dd></div>
@@ -115,11 +119,13 @@ function BatchDetail({ api, id, onClose }: { api: Api; id: number; onClose: () =
       {item.storage_key && <div><dt>归档位置</dt><dd><code>{item.storage_key}</code></dd></div>}
     </dl>}</ResourceState>
     <div className="form-actions"><Button onClick={onClose}>关闭详情</Button></div>
-  </Modal>;
+  </WorkbenchDrawer>;
 }
 
 function BatchLedger({ api, revision }: { api: Api; revision: number }) {
-  const [detail, setDetail] = useState<number>();
+  const [search, update] = useOptionalSearch();
+  const batchId = Number(search.get('batch'));
+  const detail = Number.isSafeInteger(batchId) && batchId > 0 ? batchId : undefined;
   const [refresh, setRefresh] = useState(0);
   const batches = useResource<Batch[]>(api, `${ingestionPath}/batches`, revision + refresh);
   return <Panel title="落仓批次台账">
@@ -127,16 +133,18 @@ function BatchLedger({ api, revision }: { api: Api; revision: number }) {
       <RefreshCw size={14} aria-hidden="true" />刷新台账
     </Button></div>
     <ResourceState state={batches}>{(items) => items.length ? <div className="table-scroll" tabIndex={0} aria-label="落仓批次记录">
-      <table><thead><tr><th>批次</th><th>来源系统</th><th>目标原始表</th><th>行数</th><th>状态</th><th>创建时间</th></tr></thead>
-        <tbody>{items.map((item) => <tr key={item.batch_id}>
-          <td><Button className="ingestion-detail-button tabular" aria-label={`查看批次 ${item.batch_id}`} onClick={() => setDetail(item.batch_id)}>{item.batch_id}</Button></td>
-          <td>{item.source_system}</td><td><code>{item.target_table}</code></td>
-          <td className="tabular">{item.row_count.toLocaleString('zh-CN')}</td><td><BatchStatus status={item.status} /></td>
-          <td className="tabular">{dateTime.format(new Date(item.created_at))}</td>
-        </tr>)}</tbody>
-      </table>
+      <BusinessTable id="batches" rows={items} rowKey="batch_id" onRefresh={() => setRefresh((value) => value + 1)} columns={[
+        { title: '批次', dataIndex: 'batch_id',
+          render: (_, item) => <Typography.Text copyable={{ text: String(item.batch_id) }}><Button className="ingestion-detail-button tabular" aria-label={`查看批次 ${item.batch_id}`}
+            onClick={() => update('batch', String(item.batch_id))}>{item.batch_id}</Button></Typography.Text> },
+        { title: '来源系统', dataIndex: 'source_system', ellipsis: true },
+        { title: '目标原始表', dataIndex: 'target_table', render: (_, item) => <code>{item.target_table}</code> },
+        { title: '行数', dataIndex: 'row_count', align: 'right', sorter: (a, b) => a.row_count - b.row_count },
+        { title: '状态', dataIndex: 'status', render: (_, item) => <BatchStatus status={item.status} /> },
+        { title: '创建时间', dataIndex: 'created_at', render: (_, item) => dateTime.format(new Date(item.created_at)) },
+      ]} />
     </div> : <p className="muted">当前工作空间还没有落仓批次。</p>}</ResourceState>
-    {detail !== undefined && <BatchDetail api={api} id={detail} onClose={() => setDetail(undefined)} />}
+    {detail !== undefined && <BatchDetail api={api} id={detail} onClose={() => update('batch')} />}
   </Panel>;
 }
 

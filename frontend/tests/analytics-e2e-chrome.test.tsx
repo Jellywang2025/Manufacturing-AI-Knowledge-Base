@@ -103,7 +103,7 @@ async function geometry(page: Page) {
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     const viewport = document.documentElement.clientWidth;
     const nodes = [...document.querySelectorAll<HTMLElement>(
-      'main, main *, header, header *, nav, nav *, dialog[open], dialog[open] *',
+      'main, main *, header, header *, nav, nav *, [role="dialog"], [role="dialog"] *',
     )];
     const visibleText = nodes.flatMap((node) => {
       const style = getComputedStyle(node);
@@ -303,7 +303,7 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           await link(page, '分析报告库').click();
           await button(page, report.title).click();
           await heading(page, report.title).waitFor();
-          const dialog = page.locator('dialog[open]');
+          const dialog = page.locator('[role="dialog"]');
           async function requestShare() {
             await button(page, '分享').click();
             await visible(page, '指定人员');
@@ -347,7 +347,7 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           await record(page, 'governance-review');
           const decision = width === 760 ? '确认生效' : '驳回';
           await button(page, decision).click();
-          const dialog = page.locator('dialog[open]');
+          const dialog = page.locator('[role="dialog"]');
           await dialog.getByRole('button', { name: decision, exact: true }).click();
           await visible(page, width === 760 ? '已确认' : '已驳回');
           checkpoints.push(`governance:${width === 760 ? 'confirmed' : 'rejected'}`);

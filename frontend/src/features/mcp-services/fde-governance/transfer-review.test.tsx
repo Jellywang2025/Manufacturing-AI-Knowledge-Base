@@ -40,9 +40,9 @@ test('从其他工作空间的转存草案打开原资料时继续使用目标�
 
   await user.click(await screen.findByRole('link', { name: '打开已转存的企业资料' }));
   expect(await screen.findByRole('heading', { name: '企业资料库' })).toBeVisible();
-  expect(screen.getByRole('combobox', { name: '企业工作空间' })).toHaveValue('2');
+  expect(screen.getByRole('combobox', { name: '企业工作空间' }).closest('.ant-select')).toHaveTextContent('合成乙厂');
   await waitFor(() => expect(consultedWorkspaces).toEqual(['2']));
   await user.click(await screen.findByRole('link', { name: /第二份合成资料.pdf/ }));
   await waitFor(() => expect(consultedWorkspaces).toEqual(['2', '2']));
-  expect(screen.getByRole('combobox', { name: '企业工作空间' })).toHaveValue('2');
+  expect(screen.getByRole('combobox', { name: '企业工作空间' }).closest('.ant-select')).toHaveTextContent('合成乙厂');
 });
