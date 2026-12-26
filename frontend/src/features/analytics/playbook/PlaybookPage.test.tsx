@@ -10,6 +10,9 @@ import type { LibraryTransfer } from '../../knowledge/library/api';
 import { PlaybookPage } from './PlaybookPage';
 import type { AnalysisRun } from './api';
 
+// 在本文件的交互开始前完成真实分析结果模块的首次转换。
+await import('./AnalysisResultView');
+
 const emptyChart = { title: '核对趋势', unit: '件', categories: [], series: [] };
 const result: AnalysisRun = {
   analysis_id: 17, scene: 'fulfillment', business_date: '2026-12-10',

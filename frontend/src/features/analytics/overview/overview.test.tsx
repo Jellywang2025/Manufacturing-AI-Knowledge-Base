@@ -5,6 +5,9 @@ import { expect, test, vi } from 'vitest';
 import { App } from '../../../app/App';
 import type { AnalysisRun } from '../playbook/api';
 
+// 在本文件的交互开始前完成真实分析结果模块的首次转换。
+await import('../playbook/AnalysisResultView');
+
 const page = '/analysis/overview';
 // 拟定 HTTP 路径、字段、权限编码和枚举值。交互通过真实 App，网络替身只提供回执。
 const api = `/api/v1${page}`;
@@ -242,8 +245,8 @@ test('FDE 刷新非默认空间的单号归因链接仍命中原企业，撤权�
     overview.unmount();
     const refreshed = render(<MemoryRouter initialEntries={[href]}><App /></MemoryRouter>);
     await user.click(await screen.findByRole('button', { name: '运行分析' }));
+    await waitFor(() => expect(requests).toEqual(['2']));
     expect(within(await screen.findByRole('region', { name: '所选订单 0007' })).getByText('701')).toBeVisible();
-    expect(requests).toEqual(['2']);
     refreshed.unmount();
 
     const old = render(<MemoryRouter initialEntries={['/analysis/otc?sales_order_no=0007']}><App /></MemoryRouter>);
