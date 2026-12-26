@@ -1,0 +1,188 @@
+import { Alert, Button, Descriptions, Space, Spin, Typography } from 'antd';
+import { lazy, Suspense, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
+import { reportRead } from '../analytics/reports/api';
+import { contractQuery } from '../knowledge/contracts/api';
+import { Correction, CitationDrawer } from '../knowledge/chat/CitationDrawer';
+import type { Answer, Citation } from '../knowledge/chat/api';
+import { activatePermission, endpoints, type Version } from '../ontology/mapping/types';
+import { useResource } from '../../lib/use-resource';
+import type { PageContext } from '../../routes/page';
+import { paths } from '../../routes/registry';
+import { detailPath, historyNumber, historyQuery, type Changes, type HistorySelection } from './api';
+import { historyDate, sources, statusLabel, type Kind } from './catalog';
+
+const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
+type RecordData = Record<string, unknown>;
+type Fields = Record<string, string>;
+
+const fields: Record<Kind, Fields> = {
+  quality_check: { overall_score: '综合质量得分', alignment_rate: '对齐率', created_at: '体检时间' },
+  batch: { batch_id: '批次编号', source_system: '来源系统', target_table: '落仓表',
+    filename: '文件', sheet_name: '工作表', row_count: '行数', status: '状态', created_at: '落仓时间' },
+  mapping_version: { id: '版本编号', created_by: '发布人编号', created_at: '发布时间' },
+  ruling_card: { id: '卡片编号', name: '裁决名称' },
+  ruling_version: { version: '修订版本', method: '口径', definition: '业务定义',
+    effective_on: '生效日', confirmed_by_name: '确认人', confirmed_at: '确认时间' },
+  governance_draft: { title: '事项', status: '状态', created_at: '发起时间',
+    decided_at: '审批时间', applied_document_id: '已归档资料编号' },
+  data_gap_supplement: { filename: '补录文件', status: '状态', row_count: '补录行数', created_at: '登记时间' },
+  settlement_revision: { version: '补录版本', due_date: '到期日', trigger_date: '触发日',
+    payment_node: '付款节点', confirmed_amount: '确认金额', explanation: '补录说明' },
+  ocr_calibration: { field: '校准字段', actor_name: '操作人', created_at: '校准时间' },
+  contract: { contract_no: '合同号', customer_name: '客户', signed_date: '签订日', contract_amount: '合同金额',
+    source_batch_id: '来源批次', source_record_no: '来源记录编号' },
+  report: { title: '报告标题', scene: '分析场景', saved_at: '保存时间', generated_at: '生成时间' },
+  report_share: { action: '动作', actor_id: '分享操作人编号', created_at: '操作时间' },
+  question: {},
+  audit: { action_label: '动作', actor_name: '操作人', ip: '来源 IP', created_at: '操作时间',
+    id: '审计编号', request_id: '请求追踪号', resource_id: '关联记录编号' },
+};
+
+function summary(kind: Kind, row: RecordData) {
+  return Object.entries(fields[kind]).map(([key, label]) => {
+    const value = formatted(key, row[key]);
+    const copyable = (kind === 'audit' && key === 'id') || (kind === 'contract' && key === 'contract_no');
+    return { key, label, children: copyable ? <Typography.Text copyable>{value}</Typography.Text> : value };
+  });
+}
+
+function formatted(key: string, value: unknown) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'string') {
+    if (key.endsWith('_at') && Number.isFinite(Date.parse(value))) return historyDate(value);
+    if (['status', 'action', 'scene', 'method'].includes(key)) return statusLabel(value);
+    return value;
+  }
+  if (typeof value === 'number') return key === 'alignment_rate' ? value + '%' : String(value);
+  return '—';
+}
+
+function asRecord(value: unknown): RecordData | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as RecordData : undefined;
+}
+
+function exactRecord(payload: unknown, { kind, id }: HistorySelection) {
+  const exact = (value: unknown) => {
+    const row = asRecord(value);
+    return row && String(kind === 'batch' ? row.batch_id : row.id) === id ? row : undefined;
+  };
+  if (!Array.isArray(payload)) return exact(payload);
+  return payload.map(exact).find(Boolean);
+}
+
+function diffText(snapshot: RecordData) {
+  return JSON.stringify(Object.fromEntries(Object.entries(snapshot).sort(([left], [right]) => left.localeCompare(right))), null, 2);
+}
+
+function FieldChanges({ changes }: { changes: unknown }) {
+  const diff = asRecord(changes) as Changes | undefined;
+  if (!diff || (!diff.before && !diff.after)) return <p>该记录没有字段变更。</p>;
+  return <Suspense fallback={<Spin aria-label="正在加载字段对比" />}>
+    <Diff before={diffText(diff.before ?? {})} after={diffText(diff.after ?? {})} />
+  </Suspense>;
+}
+
+function sourceLink(selection: HistorySelection, row: RecordData, context: PageContext) {
+  const { kind, id, parent } = selection;
+  const from = (path: string, values: Record<string, string>) => {
+    const params = new URLSearchParams(values);
+    if (context.profile.is_fde_admin && context.workspace) params.set('workspace', String(context.workspace.id));
+    return params.size ? path + '?' + params : path;
+  };
+  switch (kind) {
+    case 'batch': return from(paths.sources, { section: 'sources', batch: id });
+    case 'contract': return typeof row.contract_no === 'string'
+      ? paths.contracts + '?' + contractQuery(row.contract_no, id) : undefined;
+    case 'report': return context.allows(reportRead) ? paths.reports + '?report_id=' + id : undefined;
+    case 'report_share': return parent && context.allows(reportRead) ? paths.reports + '?report_id=' + parent : undefined;
+    case 'ocr_calibration': return parent ? from(paths.library + '/' + parent, {}) : undefined;
+    case 'governance_draft': return from(paths.fdeGovernance, { draft: id });
+    default: return undefined;
+  }
+}
+
+function restoreLink(id: string, context: PageContext) {
+  const params = new URLSearchParams({ [historyQuery('restore')]: id });
+  if (context.profile.is_fde_admin && context.workspace) params.set('workspace', String(context.workspace.id));
+  return paths.dataMapping + '?' + params;
+}
+
+export function MappingComparison({ context, before, after, close }: {
+  context: PageContext; before: number; after: number; close: () => void;
+}) {
+  const older = useResource<Version>(context.api, endpoints + '/versions/' + before);
+  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after);
+  const error = older.error ?? newer.error;
+  const versions = older.value?.id === before && newer.value?.id === after
+    ? [older.value, newer.value] as const : null;
+  return <WorkbenchDrawer title="映射版本对比" size="compare" onDismiss={close}>
+    {error ? <Alert showIcon type="error" message={error} /> : versions ? <>
+      <Suspense fallback={<Spin aria-label="正在加载版本对比" />}>
+        <Diff before={versions[0].yaml} after={versions[1].yaml}
+          beforeTitle={'基准版本 ' + before} afterTitle={'对比版本 ' + after} />
+      </Suspense>
+      {context.allows(activatePermission) && <Space wrap>
+        <Link to={restoreLink(String(before), context)}>恢复版本 {before} 为草稿</Link>
+        <Link to={restoreLink(String(after), context)}>恢复版本 {after} 为草稿</Link>
+      </Space>}
+    </> : <Spin aria-label="正在读取映射版本" />}
+  </WorkbenchDrawer>;
+}
+
+function AnswerDetails({ answer, request, context, reject }: {
+  answer: Answer; request: string; context: PageContext; reject: (message: string) => void;
+}) {
+  const [citationId, setCitationId] = useState<number>();
+  const [ready, setReady] = useState(false);
+  const evidence = useResource<Citation>(context.api, citationId ? request + '/citations/' + citationId : null);
+  const unavailable = evidence.error && [401, 403, 404].includes(evidence.errorStatus ?? 0);
+  if (unavailable) return <Alert showIcon type="error" message={evidence.error} />;
+  return <>
+    <Typography.Title level={4}>{answer.question}</Typography.Title>
+    <Typography.Paragraph className="history-answer">{answer.answer}</Typography.Paragraph>
+    {answer.citations?.length > 0 && <Space direction="vertical">
+      {answer.citations.map((item) => <div key={item.id}>
+        <Button type="link" onClick={() => { setReady(false); setCitationId(item.id); }}>
+          {item.filename} · 第 {item.page_no} 页
+        </Button>
+        <Correction citation={item} />
+      </div>)}
+    </Space>}
+    {evidence.error && <Alert showIcon type="error" message={evidence.error} />}
+    {citationId !== undefined && evidence.pending && <Spin aria-label="正在验证引用权限" />}
+    {evidence.value?.id === citationId && evidence.value && <CitationDrawer api={context.api} citation={evidence.value}
+      transfer={context.libraryTransfer} ready={ready} onClose={() => setCitationId(undefined)}
+      onLoading={() => setReady(false)} onLoaded={() => setReady(true)} onAccessLost={reject} />}
+  </>;
+}
+
+export function HistoryDetails({ context, selection, close }: {
+  context: PageContext; selection: HistorySelection; close: () => void;
+}) {
+  const [denied, setDenied] = useState<string>();
+  const kind = selection.kind;
+  const url = context.workspace ? detailPath(context.workspace.id, selection) : null;
+  const detail = useResource<unknown>(context.api, url);
+  const data = exactRecord(detail.value, selection);
+  const link = data && sourceLink(selection, data, context);
+  const error = denied ?? detail.error ?? (!url || (detail.value !== undefined && !data) ? '当前范围内没有这条历史记录' : undefined);
+  const calibration = kind === 'ocr_calibration' && data;
+  return <WorkbenchDrawer title={sources[kind].label + '详情'} size={kind === 'audit' || kind === 'mapping_version' ? 'compare' : 'detail'} onDismiss={close}>
+    {error ? <Alert type="error" showIcon message={error} /> : data ? <div className="history-record">
+      {kind !== 'question' && <Descriptions column={1} size="small" items={summary(kind, data)} />}
+      {kind === 'question' && url && <AnswerDetails answer={data as Answer} request={url} context={context} reject={setDenied} />}
+      {kind === 'quality_check' && Array.isArray(data.issues) && <p>发现 {data.issues.length} 项需核查的问题。</p>}
+      {kind === 'mapping_version' && typeof data.yaml === 'string' && <>
+        <pre tabIndex={0}>{data.yaml}</pre>
+        {context.allows(activatePermission) && historyNumber(selection.id) && <Link to={restoreLink(selection.id, context)}>恢复为草稿</Link>}
+      </>}
+      {(kind === 'audit' || kind === 'report_share') && <FieldChanges changes={data.diff} />}
+      {calibration && ('old_value' in calibration || 'new_value' in calibration) && <FieldChanges changes={{
+        before: { value: calibration.old_value }, after: { value: calibration.new_value },
+      }} />}
+      {link && <Link to={link}>前往业务页面</Link>}
+    </div> : <Spin aria-label="正在读取历史详情" />}
+  </WorkbenchDrawer>;
+}

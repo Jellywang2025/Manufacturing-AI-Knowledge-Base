@@ -1,11 +1,13 @@
-import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { WorkbenchDrawer, useDiscardChanges } from '../../../components/WorkbenchDrawer';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { CheckCircle2, FileCode2, History, Link2, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, Feedback, Field } from '../../../components/Controls';
 import { errorMessage, type Api } from '../../../lib/api';
+import { useOptionalSearch } from '../../../lib/use-optional-search';
 import { useMutation, useResource } from '../../../lib/use-resource';
+import { historyNumber, historyQuery } from '../../history/api';
 import { BindingEditor, ConfirmJoin, JoinEditor } from './MappingEditors';
 import {
   emptyDraft, endpoints, fileBatches, joinId, type Binding, type Draft, type Join, type JoinPath, type PathCode,
@@ -15,6 +17,7 @@ import { useSourceColumns } from './use-source-columns';
 import './mapping.css';
 
 const MappingCanvas = lazy(() => import('./MappingCanvas'));
+const ChangeDiff = lazy(async () => ({ default: (await import('../../../components/diff/ChangeDiff')).ChangeDiff }));
 
 export function MappingPage({ api, hasWorkspace, canEdit }: {
   api: Api; hasWorkspace: boolean; canEdit: boolean;
@@ -25,6 +28,9 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
   const history = useResource<VersionSummary[]>(api, hasWorkspace ? `${endpoints}/versions` : null, retry);
   const latest = history.value?.[0];
   const active = useResource<Version>(api, latest ? `${endpoints}/versions/${latest.id}` : null, retry);
+  const [search, updateSearch] = useOptionalSearch();
+  const restoreId = hasWorkspace && canEdit ? historyNumber(search.get(historyQuery('restore'))) : undefined;
+  const restore = useResource<Version>(api, restoreId ? `${endpoints}/versions/${restoreId}` : null, retry);
   const error = templates.error ?? sources.error ?? history.error ?? active.error;
 
   return <div className="page-stack mapping-page">
@@ -34,7 +40,9 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
         <Button onClick={() => setRetry(retry + 1)}>重新加载</Button></section>
         : templates.value && sources.value && history.value && (!latest || active.value)
           ? <MappingWorkbench api={api} template={templates.value} sources={sources.value}
-            initial={active.value} history={history.value} canEdit={canEdit} />
+            initial={active.value} history={history.value} canEdit={canEdit}
+            requestedRestore={restoreId ? restore : undefined}
+            cancelRestore={() => updateSearch(historyQuery('restore'))} />
           : <p className="muted" role="status">正在加载映射与落仓来源…</p>}
   </div>;
 }
@@ -68,8 +76,9 @@ function useValidation(api: Api, draft: Draft) {
 
 type Drawer = 'yaml' | 'history' | 'validation';
 
-function MappingWorkbench({ api, template, sources, initial, history, canEdit }: {
+function MappingWorkbench({ api, template, sources, initial, history, canEdit, requestedRestore, cancelRestore }: {
   api: Api; template: Template; sources: Source[]; initial?: Version; history: VersionSummary[]; canEdit: boolean;
+  requestedRestore?: ReturnType<typeof useResource<Version>>; cancelRestore: () => void;
 }) {
   const [draft, setDraft] = useState(initial?.draft ?? emptyDraft);
   const [published, setPublished] = useState(initial?.draft ?? emptyDraft);
@@ -81,11 +90,15 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   const [bindingIndex, setBindingIndex] = useState(-1);
   const [addingDetail, setAddingDetail] = useState(false);
   const [versionId, setVersionId] = useState<number>();
+  const [compareId, setCompareId] = useState<number>();
   const [confirmJoin, setConfirmJoin] = useState<{ join: Join; paths: JoinPath[] }>();
   const record = useResource<Version>(api, drawer === 'history' && versionId ? `${endpoints}/versions/${versionId}` : null);
+  const compare = useResource<Version>(api, drawer === 'history' && compareId && compareId !== versionId
+    ? `${endpoints}/versions/${compareId}` : null);
   const check = useValidation(api, draft);
   const sourceColumns = useSourceColumns(api, sources, draft.bindings);
   const save = useMutation();
+  const discard = useDiscardChanges();
   const editable = canEdit && !save.pending;
   const selected = template.objects.find((item) => item.code === object);
   const siblings = draft.bindings.filter((item) => item.object === object);
@@ -103,6 +116,18 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
     && currentPaths.length === 1 && !draft.path_values?.[currentPaths[0].code] ? currentPaths[0] : undefined;
   const status = check.pending ? '校验中' : check.error ? '校验暂不可用' : check.value?.valid ? '校验通过'
     : check.value ? '待修正' : '待校验';
+  const restoreCandidate = requestedRestore?.value;
+
+  function restoreDraft(version: Version) {
+    if (!editable) return;
+    discard(draft !== published, () => {
+      setDraft(version.draft);
+      setMode('binding');
+      chooseObject('');
+      setDrawer(undefined);
+      cancelRestore();
+    });
+  }
 
   function chooseObject(code: string) {
     const index = draft.bindings.findIndex((item) => item.object === code && item.kind !== 'detail');
@@ -208,6 +233,16 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
   }
 
   return <>
+    {requestedRestore && <section className="panel mapping-editor" aria-label="恢复历史映射">
+      <Feedback error={requestedRestore.error} />
+      {requestedRestore.pending && <p role="status">正在读取历史映射…</p>}
+      {restoreCandidate && <p>版本 {restoreCandidate.id} 将载入编辑草稿。</p>}
+      <div className="mapping-actions">
+        {restoreCandidate && <Button variant="primary" disabled={!editable}
+          onClick={() => restoreDraft(restoreCandidate)}>恢复为草稿</Button>}
+        <Button onClick={cancelRestore}>取消恢复</Button>
+      </div>
+    </section>}
     <div className="panel mapping-paths">
       <fieldset>
         <legend>业务路径</legend>
@@ -242,6 +277,7 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
         <div className="mapping-actions">
           <Button onClick={() => {
             setVersionId(versions[0]?.id);
+            setCompareId(undefined);
             setDrawer('history');
           }}><History size={15} aria-hidden="true" />生效记录</Button>
           <Button onClick={() => setDrawer('yaml')}><FileCode2 size={15} aria-hidden="true" />YAML 预览</Button>
@@ -319,13 +355,19 @@ function MappingWorkbench({ api, template, sources, initial, history, canEdit }:
       onDismiss={() => setConfirmJoin(undefined)} />}
     <Feedback {...save.result} />
     {drawer && <MappingDrawer mode={drawer} check={check} versions={versions} versionId={versionId}
-      onVersion={setVersionId} record={record} onClose={() => setDrawer(undefined)} />}
+      onVersion={(id) => {
+        setVersionId(id);
+        if (id === compareId) setCompareId(undefined);
+      }} record={record} compareId={compareId} compare={compare} onCompare={setCompareId}
+      onRestore={editable ? restoreDraft : undefined} onClose={() => setDrawer(undefined)} />}
   </>;
 }
 
-function MappingDrawer({ mode, check, versions, versionId, onVersion, record, onClose }: {
+function MappingDrawer({ mode, check, versions, versionId, onVersion, record, compareId, compare, onCompare, onRestore, onClose }: {
   mode: Drawer; check: ReturnType<typeof useValidation>; versions: VersionSummary[];
   versionId?: number; onVersion: (id: number) => void; record: { value?: Version; error?: string };
+  compareId?: number; compare: ReturnType<typeof useResource<Version>>;
+  onCompare: (id?: number) => void; onRestore?: (version: Version) => void;
   onClose: () => void;
 }) {
   const close = useRef<HTMLButtonElement>(null);
@@ -344,8 +386,20 @@ function MappingDrawer({ mode, check, versions, versionId, onVersion, record, on
           </option>)}
         </select></Field>
         <Feedback error={record.error} />
-        {record.value ? <pre tabIndex={0}>{record.value.yaml}</pre>
-          : !record.error && <p role="status" className="muted">正在读取生效记录…</p>}
+        <Field label="选择对比版本"><select value={compareId ?? ''} onChange={(event) => onCompare(historyNumber(event.target.value))}>
+          <option value="">查看单份记录</option>
+          {versions.filter((version) => version.id !== versionId).map((version) =>
+            <option key={version.id} value={version.id}>版本 {version.id}</option>)}
+        </select></Field>
+        <Feedback error={compare.error} />
+        {record.value && (!compareId || compareId === versionId) && <pre tabIndex={0}>{record.value.yaml}</pre>}
+        {record.value && compare.value && <Suspense fallback={<p role="status">正在加载版本对比…</p>}>
+          <ChangeDiff before={record.value.yaml} after={compare.value.yaml}
+            beforeTitle={`版本 ${record.value.id}`} afterTitle={`版本 ${compare.value.id}`} />
+        </Suspense>}
+        {((!record.value && !record.error) || (compareId !== undefined && compareId !== versionId && compare.pending)) &&
+          <p role="status" className="muted">正在读取生效记录…</p>}
+        {record.value && onRestore && <Button onClick={() => onRestore(record.value!)}>恢复为草稿</Button>}
       </> : <p className="muted">尚未保存生效记录。</p>)}
       {mode !== 'history' && <>
         <Feedback error={check.error} />
