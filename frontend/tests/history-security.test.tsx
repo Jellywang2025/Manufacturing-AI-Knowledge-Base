@@ -499,6 +499,7 @@ test('复审重新打开映射生效记录选最新版本，刷新后保留主�
   const user = userEvent.setup();
   const openArchive = () => user.click(screen.getByRole('button', { name: '生效记录' }));
   const drawer = () => within(screen.getByRole('dialog', { name: '生效记录' }));
+  expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
   await screen.findByRole('button', { name: '生效记录' });
   await openArchive();
   expect(await drawer().findByText('来源: 合成生效版本 8')).toBeVisible();
