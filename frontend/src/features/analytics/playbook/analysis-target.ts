@@ -13,6 +13,43 @@ export function scopedBusinessLink(path: string, query: URLSearchParams, workspa
 }
 
 const orderCategories = new Set(['销售订单', '已确认延期', '临期未发齐', '发收有差异', '缺签收凭据']);
+const microsPerSecond = 1_000_000;
+const chinaOffsetMicros = 8 * 60 * 60 * microsPerSecond;
+
+function clockMicros(clock: string) {
+  const time = /^(\d{2})(?:(:?)(\d{2})(?:\2(\d{2}))?)?(?:[.,](\d+))?$/.exec(clock);
+  if (!time) return undefined;
+  const [, hour, , minute = '0', second = '0', fraction = ''] = time;
+  const hours = Number(hour);
+  const minutes = Number(minute);
+  const seconds = Number(second);
+  if (hours >= 24 || minutes >= 60 || seconds >= 60) return undefined;
+  return ((hours * 60 + minutes) * 60 + seconds) * microsPerSecond + Number(fraction.slice(0, 6).padEnd(6, '0'));
+}
+
+function signingBusinessDay(value: string) {
+  const parsed = /^(\d{4})(-?)(\d{2})\2(\d{2})(?:[Tt ](.+))?$/.exec(value.trim());
+  if (!parsed) return undefined;
+  const [, year, , month, date, timestamp] = parsed;
+  const day = [year, month, date].join('-');
+  const midnight = new Date(day + 'T00:00:00Z');
+  if (year === '0000' || !Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return undefined;
+  if (!timestamp) return day;
+
+  const zoneStart = timestamp.search(/[Z+-]/);
+  const clock = clockMicros(zoneStart < 0 ? timestamp : timestamp.slice(0, zoneStart));
+  if (clock === undefined) return undefined;
+  if (zoneStart < 0) return day;
+
+  const zone = timestamp.slice(zoneStart);
+  const offset = zone === 'Z' ? 0 : /^[+-]/.test(zone) ? clockMicros(zone.slice(1)) : undefined;
+  if (offset === undefined) return undefined;
+  const signedOffset = zone.startsWith('-') ? -offset : offset;
+  // 与仓库的业务日采用同一固定偏移，独立于运行浏览器的本地时区。
+  const shifted = new Date(midnight.getTime() + Math.floor((clock + chinaOffsetMicros - signedOffset) / 1_000));
+  if (shifted.getUTCFullYear() < 1 || shifted.getUTCFullYear() > 9999) return undefined;
+  return shifted.toISOString().slice(0, 10);
+}
 
 export function matchingFacts(result: Snapshot, target: AnalysisTarget) {
   return result.rows.flatMap((row, index) => {
@@ -41,7 +78,12 @@ export async function verifyContractFact(
       signal, headers: (headers) => { total = headers.get('X-Total-Count'); },
     });
     const record = records.find((candidate) => candidate.id === target.recordId && candidate.contract_no === target.number);
-    if (!record || (record.signed_date && record.signed_date > result.business_date)) return undefined;
+    if (!record) return undefined;
+    // 台账可能缺少签约日。该情况下仍须用本次分析的原单关系或精确补录核实事实。
+    if (record.signed_date != null) {
+      const signedDay = signingBusinessDay(record.signed_date);
+      if (signedDay === undefined || signedDay > result.business_date) return undefined;
+    }
     const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
     if (mapping?.id !== result.mapping_version_id) return settlement;
     // 台账识别物理来源，分析依据把实际采用的原单绑定到事实行。

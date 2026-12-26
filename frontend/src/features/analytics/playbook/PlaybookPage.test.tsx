@@ -28,7 +28,7 @@ const result: AnalysisRun = {
   ],
 };
 
-function open(run: AnalysisRun | ApiError, target: string, contract = false, recordId?: string, records?: ContractRecord[]) {
+function open(run: AnalysisRun | ApiError, target: string, contract = false, recordId?: string, records?: ContractRecord[] | ApiError) {
   const api = vi.fn(async (path: string, options?: Parameters<Api>[1]) => {
     if (path === '/analysis/otc/runs') {
       if (run instanceof ApiError) throw run;
@@ -36,6 +36,7 @@ function open(run: AnalysisRun | ApiError, target: string, contract = false, rec
     }
     if (path === '/analysis/reports') return { id: 208 };
     if (path.startsWith('/knowledge/contracts?') && records) {
+      if (records instanceof ApiError) throw records;
       options?.headers?.(new Headers({ 'X-Total-Count': String(records.length) }));
       return records;
     }
@@ -153,6 +154,44 @@ test('多笔合同共享同一原单标识时列出候选并保留未核实提�
   await user.click(target.getByRole('button', { name: /第 1 条.*73.01/ }));
   expect(target.getByText('同号候选事实')).toBeVisible();
   expect(target.getByText('73.01')).toBeVisible();
+});
+
+test.each([
+  { label: '纯日期', signed: '2026-12-10', resolved: true },
+  { label: '无时区日期时间', signed: '2026-12-10 23:59:00', resolved: true },
+  { label: '东八区同日零点', signed: '2026-12-10T00:00:00+08:00', resolved: true },
+  { label: 'UTC 前一日跨午夜', signed: '2026-12-09T16:00:00Z', resolved: true },
+  { label: 'UTC 当日换算后仍同日', signed: '2026-12-10T15:59:59Z', resolved: true },
+  { label: 'UTC 当日换算为次日', signed: '2026-12-10T16:00:00Z', resolved: false },
+  { label: '带偏移的时间换算后仍为原业务日', signed: '2026-12-11T01:00:00+14:00', resolved: true },
+  { label: '无效日历日期', signed: '2026-02-30T10:00:00+08:00', resolved: false },
+  { label: '无效时间', signed: '2026-12-09T24:30:00+08:00', resolved: false },
+  { label: '无效偏移', signed: '2026-12-09T23:59:00+08:72', resolved: false },
+  { label: '空字符串不能作证', signed: '', resolved: false },
+  { label: '缺少签约日但有精确落仓事实', signed: null, resolved: true },
+])('签约日期按业务日核对 $label', async ({ signed, resolved }) => {
+  const records = [contractRows[0], { ...contractRows[1], signed_date: signed }];
+  open(sameNumberResult, '0005+&', true, 'newer-record', records);
+  fireEvent.change(screen.getByLabelText('业务日期'), { target: { value: sameNumberResult.business_date } });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  if (resolved) {
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByRole('button', { name: '合同台账 · SRC-5' })).toBeVisible();
+    expect(target.queryByText('73.01')).not.toBeInTheDocument();
+  } else {
+    expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+    expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  }
+});
+
+test('台账读取权限收回后不得用场景同号事实替代精确合同', async () => {
+  const api = open(sameNumberResult, '0005+&', true, 'newer-record', new ApiError(403, '合同台账权限已收回'));
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+  expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  expect(api).toHaveBeenCalledWith('/knowledge/contracts?contract_no=0005%2B%26&limit=200', expect.any(Object));
 });
 
 test('业务日没有已确认口径时提供对应配置页入口', async () => {
