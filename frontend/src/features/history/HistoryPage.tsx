@@ -1,6 +1,6 @@
 import type { ProColumns } from '@ant-design/pro-components';
 import { Alert, Button, Dropdown, Select, Space, Spin, Tag, Typography } from 'antd';
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
 import { errorMessage } from '../../lib/api';
 import { useOptionalSearch } from '../../lib/use-optional-search';
@@ -33,12 +33,28 @@ export function HistoryArea({ context, pool, auditCategory }: {
 }) {
   const [search, , write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision((prior) => prior + 1), []);
   const available = availableHistory(context.profile, pool);
   const permitted = categoryOrder.filter((category) => available.some((kind) => kindCategory(kind) === category));
   const requestedWorkspace = search.get('workspace');
   const workspace = context.workspace;
+  const wrongWorkspace = context.wrongWorkspace || (requestedWorkspace !== null && requestedWorkspace !== String(workspace?.id));
+  const canView = Boolean(workspace && !wrongWorkspace && available.length);
+  useEffect(() => {
+    if (!canView) return;
+    function recheck() {
+      // 用新查询键同时移除旧页和总数，过期请求只属于原查询键。
+      if (document.visibilityState !== 'hidden') refresh();
+    }
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [canView, refresh]);
   if (!workspace) return <Alert type="warning" showIcon message="请选择企业工作空间查看历史" />;
-  if (context.wrongWorkspace || (requestedWorkspace !== null && requestedWorkspace !== String(workspace.id))) {
+  if (wrongWorkspace) {
     return <Alert type="warning" showIcon message="403 · 无法访问链接指定的企业工作空间" />;
   }
   if (!available.length) return <Alert type="warning" showIcon message="403 · 当前账号没有历史查看权限" />;
@@ -91,7 +107,6 @@ export function HistoryArea({ context, pool, auditCategory }: {
   }
   const actor = kind ? sources[kind].actor : '各记录所示操作人';
 
-  const refresh = () => setRevision((prior) => prior + 1);
   const remote = {
     page, size: limit, onPage: (next: number, size: number) =>
       change({ page: next === 1 ? undefined : String(next), size: size === 20 ? undefined : String(size) }, 'record'),
@@ -133,7 +148,8 @@ export function HistoryArea({ context, pool, auditCategory }: {
     {comparing && <MappingComparison key={before + '-' + after} context={context} before={before} after={after}
       close={() => change({ compare: undefined })} />}
     {selection && !comparing && <HistoryDetails key={selection.kind + ':' + selection.id + ':' + selection.parent}
-      context={context} selection={selection} auditCategory={auditCategory} close={() => change({}, 'record')} />}
+      context={context} selection={selection} auditCategory={auditCategory}
+      onQuestionAccessLost={refresh} close={() => change({}, 'record')} />}
   </section>;
 }
 

@@ -150,6 +150,104 @@ test.each(['focus', 'visibilitychange'] as const)('切回历史问答时清除�
   }
 });
 
+test.each(['focus', 'visibilitychange'] as const)('切回含问答的历史列表时清理旧行、总数和晚到结果，事件 %s', async (event) => {
+  const path = '/api/v1/workspaces/9/history';
+  const question = { category: 'business', kind: 'question', title: '已撤权的历史问题', id: 7,
+    created_at: day, status: 'answered', parent_id: 4, actor_id: 17 };
+  const oldRecord = () => Response.json({ items: [question], total: 41, offset: 20, limit: 20 });
+  const pending: Array<{ resolve: (value: Response) => void; signal?: AbortSignal | null }> = [];
+  const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  let reads = 0;
+  const start = '/history?history.category=business&history.kind=question&history.page=2&history.q=历史';
+  open(start, ['knowledge:read'], (url, options) => {
+    if (url.pathname !== path) return notFound();
+    expect(url.searchParams.get('offset')).toBe('20');
+    expect(url.searchParams.get('q')).toBe('历史');
+    reads += 1;
+    if (reads === 1) return oldRecord();
+    return new Promise<Response>((resolve) => pending.push({ resolve, signal: options?.signal }));
+  });
+  const destination = event === 'focus' ? window : document;
+  const table = () => document.querySelector('[data-history-results="business"]');
+  try {
+    expect(await screen.findByText(question.title)).toBeVisible();
+    expect(table()).toHaveAttribute('data-total', '41');
+    await act(async () => { destination.dispatchEvent(new Event(event)); });
+    expect(reads).toBe(2);
+    expect(screen.queryByText(question.title)).not.toBeInTheDocument();
+    expect(table()).not.toHaveAttribute('data-total');
+    await act(async () => { destination.dispatchEvent(new Event(event)); });
+    expect(reads).toBe(3);
+    expect(pending[0].signal?.aborted).toBe(true);
+    await act(async () => { pending[1].resolve(itemPage([])); });
+    await waitFor(() => expect(table()).toHaveAttribute('data-total', '0'));
+    await act(async () => { pending[0].resolve(oldRecord()); });
+    expect(screen.queryByRole('button', { name: /查看 已撤权/ })).not.toBeInTheDocument();
+    expect(table()).toHaveAttribute('data-total', '0');
+  } finally {
+    pending.forEach(({ resolve }) => resolve(itemPage([])));
+    visible.mockRestore();
+  }
+});
+
+test('详情被撤权时重新读取同空间问答历史的列表和总数', async () => {
+  const topic = { category: 'business', kind: 'question', title: '未复权的历史问题', id: 7,
+    created_at: day, status: 'answered', parent_id: 4, actor_id: 17 };
+  let calls = 0;
+  open('/history?history.category=business&history.kind=question', ['knowledge:read'], (url) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage(++calls === 1 ? [topic] : []);
+    return notFound();
+  });
+  await userEvent.setup().click(await screen.findByRole('button', { name: '查看 未复权的历史问题' }));
+  expect(await screen.findByText('当前范围内没有这条记录')).toBeVisible();
+  await waitFor(() => expect(document.querySelector('[data-history-results="business"]')).toHaveAttribute('data-total', '0'));
+  expect(screen.queryByText(topic.title)).not.toBeInTheDocument();
+  expect(calls).toBe(2);
+});
+
+test('UTC 浏览器跨午夜的列表和详情采用筛选及 CSV 的东八区业务日', async () => {
+  const path = '/api/v1/system/audit-logs';
+  const row = { id: 91, action: 'role.update', action_label: '编辑角色', user_id: 17, actor_name: '合成经办人',
+    created_at: '2026-12-01T16:01:00Z', ip: null, request_id: null, resource_id: null, diff: null };
+  const requests: URL[] = [];
+  const original = Date.prototype.toLocaleString;
+  const local = vi.spyOn(Date.prototype, 'toLocaleString').mockImplementation(function (this: Date, locales, options) {
+    return original.call(this, locales, { timeZone: 'UTC', ...options });
+  });
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:synthetic-business-date'; }
+    static revokeObjectURL() {}
+  });
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  open('/history?history.category=audit&history.from=2026-12-02&history.to=2026-12-02', ['system:audit:read'], (url) => {
+    if (!url.pathname.startsWith(path)) return notFound();
+    requests.push(url);
+    if (url.pathname === path) return Response.json([row], { headers: { 'X-Total-Count': '1' } });
+    if (url.pathname === path + '/91') return Response.json(row);
+    return new Response('id\n91', { headers: { 'Content-Type': 'text/csv' } });
+  });
+  const user = userEvent.setup();
+  const expected = '2026/12/2 00:01:00';
+  try {
+    await user.click(await screen.findByRole('button', { name: '查看审计 91' }));
+    const drawer = await screen.findByRole('dialog', { name: '审计日志详情' });
+    expect(await within(drawer).findByText(expected)).toBeVisible();
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    expect(screen.getByText(expected)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '导出 CSV' }));
+    await waitFor(() => expect(click).toHaveBeenCalledOnce());
+    const filters = requests.filter(({ pathname }) => pathname === path || pathname === path + '/export');
+    expect(filters).toHaveLength(2);
+    for (const { searchParams } of filters) {
+      expect(searchParams.get('start_at')).toBe('2026-12-02T00:00:00+08:00');
+      expect(searchParams.get('end_at')).toBe('2026-12-02T23:59:59.999999+08:00');
+    }
+  } finally {
+    local.mockRestore();
+    click.mockRestore();
+  }
+});
+
 test.each([true, false])('MCP 模块与总览的列表、详情和 CSV 各自沿用审计范围，模块=%s', async (module) => {
   const audit = '/api/v1/system/audit-logs';
   const common = { user_id: 17, actor_name: '合成经办人', created_at: day, ip: null, request_id: null, resource_id: null, diff: null };

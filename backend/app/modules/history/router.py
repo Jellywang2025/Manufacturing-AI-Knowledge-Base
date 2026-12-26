@@ -44,6 +44,7 @@ from app.modules.knowledge.permissions import current_operation_condition, reada
 from app.modules.knowledge.qa_history import visible_questions
 from app.modules.knowledge.qa_models import Question
 from app.modules.knowledge.review_models import CalibrationLog
+from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Draft
@@ -260,11 +261,17 @@ def history(
             permission=RULING_READ, all_company=True,
         )
     if context.is_fde_admin and include("governance_drafts", "fde"):
+        proposal_title = case(
+            {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
+            value=GovernanceDraft.kind,
+            else_=GovernanceDraft.kind,
+        )
         add(
             "governance_drafts", "governance_draft",
             select(GovernanceDraft).where(GovernanceDraft.workspace_id == workspace_id),
             GovernanceDraft.id, GovernanceDraft.created_at, GovernanceDraft.kind,
             GovernanceDraft.status, actor=GovernanceDraft.decided_by, permission="fde",
+            extra_text=(proposal_title,),
         )
     if include("supplements", "ingestion:gap:read") and kind in (None, "data_gap_supplement"):
         actors = supplement_actors(workspace_id, postgres=db.get_bind().dialect.name == "postgresql")

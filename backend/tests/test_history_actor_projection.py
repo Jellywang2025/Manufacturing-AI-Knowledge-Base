@@ -1,6 +1,6 @@
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -36,8 +36,8 @@ class HistoryCase:
     client: TestClient
     workspace: int
     another_workspace: int
-    auth: dict[str, str]
-    fde: dict[str, str]
+    auth: dict[str, str] = field(repr=False)
+    fde: dict[str, str] = field(repr=False)
     first: int
     second: int
     batches: list[int]
@@ -223,3 +223,30 @@ def test_draft_history_filters_on_approver_only(history_case: HistoryCase) -> No
     assert approved["total"] == 1
     assert [row["status"] for row in approved["items"]] == ["CONFIRMED"]
     assert case.request(drafts)["total"] == 0
+
+
+def test_draft_history_searches_display_title_and_kind_before_paging(history_case: HistoryCase) -> None:
+    case = history_case
+    drafts = {"category": "governance_drafts", "kind": "governance_draft", "limit": 1}
+    expected = []
+    for offset in range(3):
+        code = case.request({**drafts, "q": "MaPpInG", "offset": offset}, as_fde=True)
+        assert code["total"] == 3
+        expected.append(code["items"][0]["id"])
+    for offset, identifier in enumerate(expected):
+        title = case.request({**drafts, "q": "对象与表映射", "offset": offset}, as_fde=True)
+        assert title["total"] == 3
+        assert [row["id"] for row in title["items"]] == [identifier]
+    assert case.request({**drafts, "q": "生效对象与表映射", "offset": 3}, as_fde=True) == {
+        "items": [], "total": 3, "limit": 1, "offset": 3,
+    }
+    for keyword in ("对象%映射", "对象_表映射"):
+        assert case.request({**drafts, "q": keyword}, as_fde=True)["total"] == 0
+    assert case.request({**drafts, "q": "对象与表映射"})["total"] == 0
+    other = case.client.get(
+        f"{API}/workspaces/{case.another_workspace}/history",
+        headers={**case.fde, "X-Workspace-Id": str(case.another_workspace)},
+        params={**drafts, "q": "对象与表映射"},
+    )
+    assert_status(other, 200)
+    assert other.json()["total"] == 0

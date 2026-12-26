@@ -85,4 +85,4 @@ const statuses: Record<string, string> = {
 };
 
 export const statusLabel = (value: string) => statuses[value] ?? value;
-export const historyDate = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false });
+export const historyDate = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
