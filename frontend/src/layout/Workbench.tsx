@@ -5,11 +5,11 @@ import { Suspense, useState, useSyncExternalStore } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { BrowserSearchProvider } from '../lib/use-optional-search';
 import { RefreshPageContext } from '../lib/page-refresh';
-import { refreshNotifications } from '../lib/use-resource';
 import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 import { PageBoundary } from '../components/PageResult';
 import { assistantIcon as AssistantIcon, assistantRoute, groupOf, menuAllows, routeAt, visibleNavigation } from '../routes/registry';
 import type { PageContext } from '../routes/page';
+import { refreshWorkbenchNotifications } from './Notifications';
 import { WorkbenchActions, WorkbenchBrand } from './WorkbenchActions';
 import { WorkspacePicker } from './WorkspaceTools';
 import { WorkbenchTabs } from './WorkbenchTabs';
@@ -58,7 +58,7 @@ export function Workbench({ context, home, onWorkspace }: {
   ] : [];
   const reload = () => {
     setRefresh((value) => value + 1);
-    void refreshNotifications(queries);
+    void refreshWorkbenchNotifications(queries, context);
   };
 
   function toggleNavigation() {

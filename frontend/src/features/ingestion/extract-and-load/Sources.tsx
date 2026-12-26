@@ -1,4 +1,5 @@
 import type { ColumnsState } from '@ant-design/pro-components';
+import { useQueryClient } from '@tanstack/react-query';
 import { App, Button as AntButton, Select, Typography } from 'antd';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { ArrowDown, ArrowDownUp, ArrowUp, RefreshCw } from 'lucide-react';
@@ -6,8 +7,8 @@ import { useEffect, useRef, useState, type FormEvent, type Key, type ThHTMLAttri
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
-import { errorMessage, type Api } from '../../../lib/api';
-import { useMutation, usePagedResource, useResource } from '../../../lib/use-resource';
+import { ApiError, errorMessage, type Api } from '../../../lib/api';
+import { refreshNotifications, useMutation, usePagedResource, useResource } from '../../../lib/use-resource';
 import { dbNames, formText, ingestionPath, landedMessage, type Batch, type DbType, type Source } from './api';
 import { TargetFields } from './Upload';
 
@@ -58,6 +59,7 @@ function ConfigureSource({ api, onSaved }: { api: Api; onSaved: () => void }) {
 }
 
 function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Source[]; refreshBatches: () => void }) {
+  const queries = useQueryClient();
   const sync = useMutation();
   const [result, setResult] = useState<Batch>();
   const [showFeedback, setShowFeedback] = useState(false);
@@ -75,6 +77,10 @@ function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Sourc
             ...(docNo ? { doc_no_column: docNo } : {}) },
         });
         setResult(batch);
+      } catch (error) {
+        // 503 返回前可能已登记失败批次，通知仅以当前权限下重新读取的结果为准。
+        if (error instanceof ApiError && error.status === 503) void refreshNotifications(queries, 'sync');
+        throw error;
       } finally {
         refreshBatches();
       }

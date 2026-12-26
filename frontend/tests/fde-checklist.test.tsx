@@ -18,11 +18,11 @@ function RouteProbe() {
   return <output aria-label="当前地址">{useLocation().pathname}</output>;
 }
 
-function openRoute(path: string, previous?: string) {
+function openRoute(path: string, previous?: string | string[]) {
   sessionStorage.setItem('makb.session', 'fixture-session');
   const router = createMemoryRouter([{
     path: '*', element: <WorkbenchNavigationProvider><App /><RouteProbe /></WorkbenchNavigationProvider>,
-  }], { initialEntries: previous ? [previous, path] : [path] });
+  }], { initialEntries: [...(typeof previous === 'string' ? [previous] : previous ?? []), path] });
   render(<RouterProvider router={router} />);
   return router;
 }
@@ -149,6 +149,43 @@ function fixture(admin: boolean, { populated = false, rejectCompletion = false, 
 }
 
 describe('FDE 核对表与过程档案', () => {
+  it.each([
+    { decision: '舍弃', nextBack: -1 }, { decision: '继续编辑', nextBack: -1 }, { decision: '舍弃', nextBack: -2 },
+  ])('R6 连续后退确认后选择$decision仍按原意处理（第二次 $nextBack）', async ({ decision, nextBack }) => {
+    fixture(true);
+    const router = openRoute('/fde/checklists', ['/system/settings', '/system/organization']);
+    const originalKey = router.state.location.key;
+    fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
+    const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
+    const note = drawer.getByLabelText('添加过程备注');
+    fireEvent.change(note, { target: { value: '连续后退的留痕草稿' } });
+    await act(async () => { await router.navigate(-1); });
+    const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    await act(async () => { await router.navigate(nextBack); });
+    expect(router.state.location.key).toBe(originalKey);
+    expect(screen.getAllByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: decision }));
+    if (decision === '继续编辑') {
+      await waitFor(() => {
+        if (title.isConnected) {
+          const dialog = title.closest('[role="dialog"]')!;
+          expect(dialog).toHaveClass('ant-zoom-leave-active');
+          fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+        }
+        expect(title).not.toBeInTheDocument();
+      });
+      expect(router.state.location.key).toBe(originalKey);
+      expect(note).toHaveValue('连续后退的留痕草稿');
+    } else {
+      expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
+      expect(router.state.historyAction).toBe('POP');
+      expect(router.state.location.pathname).toBe('/system/organization');
+      expect(screen.queryByRole('dialog', { name: '核对项留痕' })).not.toBeInTheDocument();
+      await act(async () => { await router.navigate(1); });
+      expect(router.state.location.key).toBe(originalKey);
+    }
+  });
+
   it('从留痕工具或工作台刷新离开前保护原备注', async () => {
     fixture(true);
     const user = userEvent.setup();

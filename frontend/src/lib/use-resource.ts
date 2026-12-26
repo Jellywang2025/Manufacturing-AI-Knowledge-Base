@@ -57,8 +57,9 @@ export function usePagedResource<T>(api: Api, path: string, revision = 0) {
   }, 'paged-resource');
 }
 
-export function refreshNotifications(client: QueryClient) {
-  const filters = { queryKey: ['notifications'], type: 'active' as const };
+export function refreshNotifications(client: QueryClient, source?: 'sync') {
+  const filters = { queryKey: ['notifications'], type: 'active' as const,
+    predicate: source ? ({ queryKey }: { queryKey: readonly unknown[] }) => queryKey[2] === source : undefined };
   void client.cancelQueries(filters);
   return client.invalidateQueries(filters);
 }

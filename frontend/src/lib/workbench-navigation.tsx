@@ -45,14 +45,30 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     !permitted.current && currentLocation.pathname !== nextLocation.pathname && Boolean(guard.current?.active()));
   const currentBlocker = useRef(blocker);
+  const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
   useLayoutEffect(() => { currentBlocker.current = blocker; }, [blocker]);
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
     const active = guard.current;
-    const proceed = () => { if (currentBlocker.current === blocker) blocker.proceed(); };
-    const stay = () => { if (currentBlocker.current === blocker) blocker.reset(); };
-    if (active) active.request(proceed, stay);
-    else blocker.reset();
+    if (!active?.active()) {
+      blocker.reset();
+      return;
+    }
+    if (confirmation.current?.guard === active) return;
+    const original = blocker;
+    const intent = { guard: active };
+    confirmation.current = intent;
+    // 重复后退会替换路由拦截对象，当前确认仍负责第一次离开动作。
+    function finish(leave: boolean) {
+      if (confirmation.current !== intent) return;
+      confirmation.current = null;
+      const current = currentBlocker.current;
+      if (current.state !== 'blocked') return;
+      if (!leave || guard.current !== active) current.reset();
+      else if (current.location.key === original.location.key) current.proceed();
+      else original.proceed();
+    }
+    active.request(() => finish(true), () => finish(false));
   }, [blocker]);
   useBeforeUnload((event) => {
     if (guard.current?.active()) {

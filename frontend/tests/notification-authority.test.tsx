@@ -4,7 +4,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
-import { Notifications } from '../src/layout/Notifications';
+import { Notifications, refreshWorkbenchNotifications } from '../src/layout/Notifications';
+import { WorkbenchTabs } from '../src/layout/WorkbenchTabs';
 import { ApiError, type Api } from '../src/lib/api';
 import { makeQueryClient } from '../src/lib/use-resource';
 import type { PageContext } from '../src/routes/page';
@@ -16,7 +17,7 @@ const notificationPaths = {
   sync: '/ingestion/batches',
 };
 
-function openNotifications(result: (path: string, options?: Parameters<Api>[1]) => Promise<unknown>) {
+function openNotifications(result: (path: string, options?: Parameters<Api>[1]) => Promise<unknown>, workbench = false) {
   const client = makeQueryClient();
   const fetcher = vi.fn(result);
   const workspace = { id: 2, name: '合成二厂', code: 'plant-two' };
@@ -31,9 +32,15 @@ function openNotifications(result: (path: string, options?: Parameters<Api>[1]) 
   };
   function Tray() {
     const [open, setOpen] = useState(false);
-    return <Notifications context={context} open={open} toggle={() => setOpen((value) => !value)} icon={null} />;
+    return <>
+      {workbench && <WorkbenchTabs profile={context.profile} home="/system/organization" wrongWorkspace={false}
+        reload={() => { void refreshWorkbenchNotifications(client, context); }} />}
+      <Notifications context={context} open={open} toggle={() => setOpen((value) => !value)} icon={null} />
+    </>;
   }
-  render(<MemoryRouter><QueryClientProvider client={client}><Tray /></QueryClientProvider></MemoryRouter>);
+  render(<MemoryRouter initialEntries={workbench ? ['/system/organization'] : undefined}>
+    <QueryClientProvider client={client}><Tray /></QueryClientProvider>
+  </MemoryRouter>);
   return { client, fetcher, bell: () => screen.getByRole('button', { name: '通知消息中心' }) };
 }
 
@@ -70,6 +77,60 @@ test.each([
   await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
   expect(reads()).toBe(deniedReads);
   expect(screen.queryByRole('link', { name })).not.toBeInTheDocument();
+});
+
+test.each([
+  ['drafts', /待审 FDE 治理草案/, /待审 FDE 治理草案（2）/],
+  ['ocr', /需核对资料室/, /新获权资料室/],
+  ['gaps', /未关闭 Data Gap/, /未关闭 Data Gap（4）/],
+  ['sync', /企业订单源/, /获权后同步源 · 同步失败 · 批次 78/],
+] as const)('R6 工作台明确刷新后重新读取恢复授权的 %s', async (source, name, restored) => {
+  let access = 'initial';
+  const target = notificationPaths[source];
+  const isTarget = (path: string) => path === target || path.startsWith(target + '?');
+  const { bell, client, fetcher } = openNotifications(async (path, options) => {
+    if (isTarget(path)) {
+      if (access === 'denied') throw new ApiError(403, '权限已收回');
+      if (access === 'restored') {
+        if (source === 'ocr') return [{ id: 7, name: '新获权资料室' }];
+        if (source === 'sync') return [{ batch_id: 78, source_system: '获权后同步源', status: 'failed', datasource_id: 3 }];
+        options?.headers?.(new Headers({ 'X-Total-Count': '2' }));
+        return [];
+      }
+    }
+    return readNotifications(path, options);
+  }, true);
+  fireEvent.click(bell());
+  const before = await screen.findByRole('link', { name });
+  access = 'denied';
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  await waitFor(() => expect(before).not.toBeInTheDocument());
+  const reads = () => fetcher.mock.calls.filter(([path]) => isTarget(path)).length;
+  const afterDenial = reads();
+  fireEvent.click(bell());
+  fireEvent.click(bell());
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  expect(reads()).toBe(afterDenial);
+  expect(await screen.findByRole('link', { name: source === 'gaps' ? /待审 FDE 治理草案/ : /未关闭 Data Gap/ })).toBeVisible();
+  fireEvent.click(bell());
+  async function refresh() {
+    fireEvent.click(screen.getByRole('button', { name: '页签操作' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '刷新当前页' }));
+  }
+  await refresh();
+  await waitFor(() => expect(reads()).toBe(afterDenial + 1));
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }); });
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: source === 'gaps' ? /待审 FDE 治理草案/ : /未关闭 Data Gap/ })).toBeVisible();
+  expect(screen.queryByRole('link', { name })).not.toBeInTheDocument();
+  expect(reads()).toBe(afterDenial + 1);
+  fireEvent.click(bell());
+  access = 'restored';
+  await refresh();
+  await waitFor(() => expect(reads()).toBeGreaterThan(afterDenial + 1));
+  fireEvent.click(bell());
+  expect(await screen.findByRole('link', { name: restored })).toBeVisible();
+  expect(before).not.toBeInTheDocument();
 });
 
 test('操作码未变时重开通知，按新资料访问权撤下名称和计数', async () => {

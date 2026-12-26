@@ -1,4 +1,4 @@
-import { focusManager, useQueries, useQueryClient } from '@tanstack/react-query';
+import { focusManager, useQueries, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { Alert, Badge, Button, Empty, List, Spin } from 'antd';
 import { useEffect, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
@@ -71,12 +71,8 @@ async function syncFailures(api: Api, signal: AbortSignal) {
   return notices;
 }
 
-export function Notifications({ context, open, toggle, icon }: {
-  context: PageContext; open: boolean; toggle: () => void; icon: ReactNode;
-}) {
-  const { api, workspace, allows, profile, wrongWorkspace } = context;
-  const client = useQueryClient();
-  const scope = !wrongWorkspace && workspace ? `${profile.user_id}:${workspace.id}` : undefined;
+function noticeQueries({ api, allows, profile }: PageContext, scope: string | undefined) {
+  if (!scope) return [];
   const definitions = [
     {
       name: 'drafts', allowed: profile.is_fde_admin,
@@ -103,28 +99,51 @@ export function Notifications({ context, open, toggle, icon }: {
       read: async (signal: AbortSignal): Promise<NoticeResult> => ({ notices: await syncFailures(api, signal) }),
     },
   ];
-  const active = scope ? definitions.filter(({ allowed }) => allowed) : [];
+  return definitions.filter(({ allowed }) => allowed).map(({ name, read }) => ({
+    name, queryKey: ['notifications', scope, name],
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<NoticeResult> => {
+      try {
+        const result = await read(signal);
+        signal.throwIfAborted();
+        return result;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (accessDenied(error)) return { notices: [], denied: true };
+        throw error;
+      }
+    },
+  }));
+}
+
+function notificationScope({ profile, workspace, wrongWorkspace }: PageContext) {
+  return !wrongWorkspace && workspace ? `${profile.user_id}:${workspace.id}` : undefined;
+}
+
+export function refreshWorkbenchNotifications(client: QueryClient, context: PageContext) {
+  const current = noticeQueries(context, notificationScope(context));
+  const denied = current.filter(({ queryKey }) => client.getQueryData<NoticeResult>(queryKey)?.denied);
+  const regular = refreshNotifications(client);
+  // 只有工作台明确刷新能重新校验已停用的来源。旧的拒绝结果在新读取结束前仍然有效。
+  return Promise.allSettled([regular, ...denied.map(({ queryKey, queryFn }) =>
+    client.fetchQuery({ queryKey, queryFn, retry: false, staleTime: 0 }))]);
+}
+
+export function Notifications({ context, open, toggle, icon }: {
+  context: PageContext; open: boolean; toggle: () => void; icon: ReactNode;
+}) {
+  const { workspace, profile } = context;
+  const client = useQueryClient();
+  const scope = notificationScope(context);
+  const active = noticeQueries(context, scope);
   const permittedSources = active.map(({ name }) => name).join(',');
-  const sources = useQueries({ queries: active.map(({ name, read }) => {
-    const queryKey = ['notifications', scope, name];
-    return {
-      queryKey,
-      enabled: !client.getQueryData<NoticeResult>(queryKey)?.denied,
-      queryFn: async ({ signal }: { signal: AbortSignal }): Promise<NoticeResult> => {
-        const previous = client.getQueryData<NoticeResult>(queryKey);
-        if (previous?.denied) return previous;
-        try {
-          const result = await read(signal);
-          signal.throwIfAborted();
-          return result;
-        } catch (error) {
-          signal.throwIfAborted();
-          if (accessDenied(error)) return { notices: [], denied: true };
-          throw error;
-        }
-      },
-    };
-  }) });
+  const sources = useQueries({ queries: active.map(({ queryKey, queryFn }) => ({
+    queryKey,
+    enabled: !client.getQueryData<NoticeResult>(queryKey)?.denied,
+    queryFn: (request: { signal: AbortSignal }) => {
+      const previous = client.getQueryData<NoticeResult>(queryKey);
+      return previous?.denied ? previous : queryFn(request);
+    },
+  })) });
 
   useEffect(() => {
     const permitted = new Set(permittedSources.split(','));

@@ -10,6 +10,7 @@ const batch = {
   filename: 'orders.csv', datasource_id: null, created_at: '2026-05-11T01:30:00Z',
   storage_key: 'raw-uploads/5/17/original.csv', sheet_name: null,
 };
+const failedBatch = { ...batch, batch_id: 19, status: 'failed', row_count: 0, datasource_id: 3 };
 
 function openPage(permissions: string[] = [], admin = true, ledger?: Batch[], path = '/data/sources') {
   sessionStorage.setItem('makb.session', 'session-for-test');
@@ -32,7 +33,7 @@ function openPage(permissions: string[] = [], admin = true, ledger?: Batch[], pa
     }
     if (path === '/ingestion/uploads') return Response.json(batch);
     if (path === '/ingestion/batches') {
-      const items = ledger ?? (failedSync ? [{ ...batch, batch_id: 19, status: 'failed', row_count: 0 }, batch] : [batch]);
+      const items = ledger ?? (failedSync ? [failedBatch, batch] : [batch]);
       const status = searchParams.get('status');
       const keyword = searchParams.get('q');
       const direction = searchParams.get('row_count_order');
@@ -47,6 +48,7 @@ function openPage(permissions: string[] = [], admin = true, ledger?: Batch[], pa
       return Response.json(ordered.slice(offset, offset + size), { headers: { 'X-Total-Count': String(filtered.length) } });
     }
     if (path === '/ingestion/batches/17') return Response.json(batch);
+    if (path === '/ingestion/batches/19' && failedSync) return Response.json(failedBatch);
     if (path.startsWith('/ingestion/batches/')) {
       const found = ledger?.find(({ batch_id }) => path.endsWith(`/${batch_id}`));
       return found ? Response.json(found) : new Response(null, { status: 404 });
@@ -57,6 +59,9 @@ function openPage(permissions: string[] = [], admin = true, ledger?: Batch[], pa
       { datasource_id: 4, source_system: '仓储', name: '仓储库', db_type: 'sqlite', password_masked: '' },
     ]);
     if (path === '/ingestion/datasources/3/sync') {
+      if (String(options?.body).includes('unrecorded_orders')) {
+        return Response.json({ detail: '落仓未完成，请查看批次台账后重试' }, { status: 503 });
+      }
       if (String(options?.body).includes('failed_orders')) {
         failedSync = true;
         return Response.json({ detail: '落仓未完成，请查看批次台账后重试' }, { status: 503 });
@@ -241,6 +246,39 @@ test('同步失败时刷新台账并显示已登记的失败批次', async () =>
   expect(await within(sync).findByRole('alert')).toHaveTextContent('落仓未完成');
   expect(await screen.findByRole('button', { name: '查看批次 19' })).toBeVisible();
   expect(screen.getByText('落仓失败')).toBeVisible();
+});
+
+test.each([
+  { description: '已落账', source: 'failed_orders', canRead: true, expectNotice: true },
+  { description: '未落账', source: 'unrecorded_orders', canRead: true, expectNotice: false },
+  { description: '无读取权', source: 'failed_orders', canRead: false, expectNotice: false },
+])('R6 503 后通知依据失败批次实际读取：$description', async ({ source, canRead, expectNotice }) => {
+  const { user, requests } = openPage(canRead ? [] : ['ingestion:datasource:sync'], canRead);
+  await user.click(await screen.findByRole('button', { name: '只读同步与批次' }));
+  const sync = within(screen.getByRole('region', { name: '执行只读同步' }));
+  await user.selectOptions(await sync.findByLabelText('只读数据源'), '3');
+  const bell = screen.getByRole('button', { name: '通知消息中心' });
+  const redDot = () => bell.closest('.ant-badge')?.querySelector('.ant-badge-dot');
+  expect(redDot()).toBeNull();
+  fireEvent.change(sync.getByLabelText('只读查询'), { target: { value: `SELECT order_no FROM ${source}` } });
+  fireEvent.change(sync.getByLabelText('目标原始表'), { target: { value: 'raw_orders' } });
+  await user.click(sync.getByRole('button', { name: '同步并落仓' }));
+  expect(await sync.findByRole('alert')).toHaveTextContent('落仓未完成');
+  expect(requests.mock.calls.filter(([url]) => url.endsWith('/datasources/3/sync'))).toHaveLength(1);
+  if (expectNotice) {
+    expect(await screen.findByRole('button', { name: '查看批次 19' })).toBeVisible();
+    await waitFor(() => expect(redDot()).toBeVisible());
+    await user.click(bell);
+    await user.click(await screen.findByRole('link', { name: /ERP · 同步失败 · 批次 19/ }));
+    expect(await screen.findByRole('dialog', { name: '落仓批次 19' })).toBeVisible();
+  } else {
+    if (canRead) expect(await screen.findByRole('button', { name: '查看批次 17' })).toBeVisible();
+    else expect(requests.mock.calls.some(([url]) => new URL(url, 'https://local.test').pathname.endsWith('/batches'))).toBe(false);
+    expect(redDot()).toBeNull();
+    await user.click(bell);
+    expect(await screen.findByText('没有待处理通知')).toBeVisible();
+    expect(screen.queryByRole('link', { name: /同步失败/ })).not.toBeInTheDocument();
+  }
 });
 
 test('企业角色仅呈现其获授权的落仓入口', async () => {
