@@ -1,0 +1,327 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { ReactNode } from 'react';
+import { Link, MemoryRouter, useLocation } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { createApi } from '../../../lib/api';
+import { WorkbenchTheme } from '../../../theme/WorkbenchTheme';
+import { createLibraryTransfer } from '../../knowledge/library/api';
+import { ReportsPage } from './ReportsPage';
+
+function ReportHarness({ token, path, children }: { token: string; path: string; children?: ReactNode }) {
+  return <WorkbenchTheme><MemoryRouter initialEntries={[path]}>
+    <ReportsPage api={createApi(token, 4)} transfer={createLibraryTransfer(token, 4, vi.fn())}
+      download={vi.fn()} available canRead />
+    {children}
+  </MemoryRouter></WorkbenchTheme>;
+}
+
+function CurrentAddress() {
+  const address = useLocation();
+  return <output aria-label="当前地址">{address.pathname}{address.search}</output>;
+}
+
+const previousReport = {
+  id: 57, title: '已分享履约周报', scene: 'fulfillment', generated_at: '2026-12-25T01:00:00Z',
+  saved_at: '2026-12-25T01:01:00Z', can_share: false,
+};
+
+test('持续可见的接收方自动复核，撤回后清除列表与已打开报告', async () => {
+  let revoked = false;
+  const check = vi.fn();
+  const browserWindow: Window = window;
+  const schedule = browserWindow.setTimeout.bind(browserWindow);
+  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    if (delay === 15_000 && typeof handler === 'function') check.mockImplementation(() => handler(...args));
+    return schedule(handler, delay, ...args);
+  });
+  try {
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path === '/api/v1/analysis/reports') {
+        return Response.json(revoked ? [] : [previousReport], { headers: { 'X-Total-Count': revoked ? '0' : '1' } });
+      }
+      if (path === '/api/v1/analysis/reports/57') return revoked
+        ? Response.json({ detail: '报告已撤回' }, { status: 403 })
+        : Response.json({ ...previousReport, snapshot: null, data_notice: '可读范围内的合成内容' });
+      throw new Error(`未预期的请求 ${path}`);
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
+    expect(await screen.findByText('可读范围内的合成内容')).toBeVisible();
+    expect(await screen.findByRole('button', { name: previousReport.title })).toBeVisible();
+    await waitFor(() => expect(check.getMockImplementation()).toBeDefined());
+    revoked = true;
+    const scheduled = check.getMockImplementation()!;
+    await act(async () => { scheduled(); scheduled(); });
+    expect(await screen.findByText('报告已撤回')).toBeVisible();
+    expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
+    expect(screen.queryByText('可读范围内的合成内容')).not.toBeInTheDocument();
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(2);
+  } finally {
+    timer.mockRestore();
+  }
+});
+
+test('同一报告聚焦复核成功后恢复已选分享对象和风险确认草稿', async () => {
+  let complete!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { complete = resolve; });
+  let recheck = false;
+  const report = { ...previousReport, can_share: true, snapshot: null, data_notice: '可授权的合成报告' };
+  const fetch = vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/v1/analysis/reports') return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    if (path === '/api/v1/analysis/reports/57') return recheck ? pending : Response.json(report);
+    if (path.endsWith('/share-options')) return Response.json({ users: [{ id: 6, name: '合成经办' }], departments: [] });
+    if (path.endsWith('/share') && request?.method === 'POST') return Response.json({ detail: '接收方权限范围较窄' }, { status: 409 });
+    throw new Error(`未预期的请求 ${path}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<ReportHarness token="synthetic-owner" path="/analysis/reports?report_id=57" />);
+  await user.click(await screen.findByRole('button', { name: '分享' }));
+  await user.click(await screen.findByRole('checkbox', { name: '合成经办' }));
+  await user.click(within(screen.getByRole('dialog', { name: '指定分享对象' })).getByRole('button', { name: '分享' }));
+  expect(await screen.findByText('接收方权限范围较窄')).toBeVisible();
+  recheck = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(2));
+  expect(screen.queryByText('可授权的合成报告')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '确认分享' })).not.toBeInTheDocument();
+  await act(async () => complete(Response.json(report)));
+  const risk = within(await screen.findByRole('dialog', { name: '确认分享风险' }));
+  expect(risk.getByText('接收方权限范围较窄')).toBeVisible();
+  await user.click(risk.getByRole('button', { name: '返回修改' }));
+  expect(await screen.findByRole('checkbox', { name: '合成经办' })).toBeChecked();
+});
+
+test('历史页签打开时停止报告复核，返回业务页先重新授权', async () => {
+  let finish!: (response: Response) => void;
+  const next = new Promise<Response>((resolve) => { finish = resolve; });
+  const refreshLater = vi.fn();
+  const browserWindow: Window = window;
+  const schedule = browserWindow.setTimeout.bind(browserWindow);
+  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    if (delay === 15_000 && typeof handler === 'function') refreshLater.mockImplementation(() => handler(...args));
+    return schedule(handler, delay, ...args);
+  });
+  try {
+    let returning = false;
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const request = new URL(String(input), 'http://localhost');
+      if (request.pathname === '/api/v1/analysis/reports') return Response.json([], { headers: { 'X-Total-Count': '0' } });
+      if (request.pathname.endsWith('/reports/57')) {
+        return returning ? next : Response.json({ ...previousReport, snapshot: null, data_notice: '同一报告合成段落' });
+      }
+      throw new Error(`未预期的请求 ${request.pathname}`);
+    });
+    vi.stubGlobal('fetch', fetch);
+    const address = '/analysis/reports?report_id=57';
+    render(<ReportHarness token="synthetic-history-recipient" path={address}>
+      <Link to={`${address}&history.panel=1`}>打开历史页签</Link>
+      <Link to={address}>返回当前报告</Link>
+    </ReportHarness>);
+    expect(await screen.findByText('同一报告合成段落')).toBeVisible();
+    await waitFor(() => expect(refreshLater.getMockImplementation()).toBeDefined());
+    fireEvent.click(screen.getByText('打开历史页签'));
+    expect(screen.queryByText('同一报告合成段落')).not.toBeInTheDocument();
+    await act(async () => { refreshLater.getMockImplementation()?.(); });
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(1);
+    returning = true;
+    fireEvent.click(screen.getByText('返回当前报告'));
+    await waitFor(() => expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(2));
+    expect(screen.queryByText('同一报告合成段落')).not.toBeInTheDocument();
+    await act(async () => finish(Response.json({ detail: '报告已不可访问' }, { status: 404 })));
+    expect(await screen.findByText('报告已不可访问')).toBeVisible();
+  } finally {
+    timer.mockRestore();
+  }
+});
+
+test('接收方已打开的报告在窗口重新聚焦时重核并隐藏撤回的内容', async () => {
+  let revoked = false;
+  let finish!: (response: Response) => void;
+  const recheck = new Promise<Response>((resolve) => { finish = resolve; });
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/v1/analysis/reports') {
+      return Response.json(revoked ? [] : [previousReport], { headers: { 'X-Total-Count': revoked ? '0' : '1' } });
+    }
+    if (path === '/api/v1/analysis/reports/57') {
+      return revoked ? recheck : Response.json({ ...previousReport, snapshot: null, data_notice: '接收方专属合成片段' });
+    }
+    throw new Error(`未预期的请求 ${path}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+  render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
+  expect(await screen.findByText('接收方专属合成片段')).toBeVisible();
+  revoked = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(2));
+  expect(screen.queryByText('接收方专属合成片段')).not.toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: previousReport.title })).not.toBeInTheDocument();
+  await act(async () => finish(Response.json({ detail: '该报告分享已撤回' }, { status: 403 })));
+  expect(await screen.findByText('该报告分享已撤回')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '导出报告' })).not.toBeInTheDocument();
+});
+
+test('报告删除晚到时保留后续报告和筛选地址', async () => {
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  const nextReport = { ...previousReport, id: 61, title: '后续交付报告', can_share: true };
+  const destination = '/analysis/reports?report_id=61&q=交付';
+  const fetch = vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname === '/api/v1/analysis/reports') {
+      return Response.json([nextReport], { headers: { 'X-Total-Count': '1' } });
+    }
+    if (url.pathname === '/api/v1/analysis/reports/57') {
+      if (request?.method === 'DELETE' && url.searchParams.get('confirm') === 'true') return pending;
+      return Response.json({ ...previousReport, can_share: true, snapshot: null });
+    }
+    if (url.pathname === '/api/v1/analysis/reports/61') return Response.json({ ...nextReport, snapshot: null });
+    throw new Error(`未预期的请求 ${url.pathname}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<ReportHarness token="synthetic-report-owner" path="/analysis/reports?report_id=57">
+    <Link to={destination}>打开后续报告</Link><CurrentAddress />
+  </ReportHarness>);
+  await user.click(await screen.findByRole('button', { name: '删除报告' }));
+  await user.click(within(await screen.findByRole('dialog', { name: '删除报告' })).getByRole('button', { name: '确认删除' }));
+  await waitFor(() => expect(fetch.mock.calls.some(([, request]) => request?.method === 'DELETE')).toBe(true));
+  fireEvent.click(screen.getByText('打开后续报告'));
+  expect(await screen.findByRole('heading', { name: nextReport.title })).toBeVisible();
+  await act(async () => finish(new Response(null, { status: 204 })));
+  expect(screen.getByLabelText('当前地址')).toHaveTextContent(destination);
+  expect(screen.getByRole('heading', { name: nextReport.title })).toBeVisible();
+});
+
+test('按直达链接打开报告，查看分享对象并撤回', async () => {
+  const report = {
+    id: 58, title: '履约周报', scene: 'fulfillment', generated_at: '2026-12-25T01:00:00Z',
+    saved_at: '2026-12-25T01:01:00Z', can_share: true,
+  };
+  let shared = true;
+  const fetch = vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname === '/api/v1/analysis/reports') {
+      return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    }
+    if (url.pathname === '/api/v1/analysis/reports/58') return Response.json({ ...report, snapshot: null });
+    if (url.pathname === '/api/v1/analysis/reports/58/shares') {
+      if (request?.method === 'DELETE' && url.searchParams.get('confirm') === 'true') {
+        shared = false;
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ users: shared ? [{ id: 7, name: '陈经办' }] : [], departments: [] });
+    }
+    throw new Error(`未预期的请求 ${url.pathname}`);
+  });
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<WorkbenchTheme><MemoryRouter initialEntries={['/analysis/reports?report_id=58']}>
+    <ReportsPage api={createApi('reports-session', 4)} transfer={createLibraryTransfer('reports-session', 4, vi.fn())}
+      download={vi.fn()} available canRead />
+  </MemoryRouter></WorkbenchTheme>);
+  await user.click(await screen.findByRole('button', { name: '已分享给谁' }));
+  const shares = await screen.findByRole('dialog', { name: '已分享给谁' });
+  expect(await within(shares).findByText('陈经办')).toBeVisible();
+  await user.click(within(shares).getByRole('button', { name: '撤回分享' }));
+  const confirm = await screen.findByRole('dialog', { name: '撤回分享' });
+  await user.click(within(confirm).getByRole('button', { name: '确认撤回' }));
+  expect(await screen.findByText('暂无分享对象')).toBeVisible();
+  expect(screen.queryByText('陈经办')).not.toBeInTheDocument();
+});
+
+test('受限分享返回后可继续编辑或舍弃，重新确认仅给接收方显示授权投影', async () => {
+  const report = { id: 59, title: '交付计划周报', scene: 'fulfillment', generated_at: '2026-12-25T01:00:00Z',
+    saved_at: '2026-12-25T01:01:00Z', can_share: true };
+  const posts: { user_ids: number[]; department_ids: number[]; acknowledge_restricted: boolean }[] = [];
+  let shared = false;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost');
+    const receiver = new Headers(request?.headers).get('Authorization') === 'Bearer test-recipient';
+    if (url.pathname === '/api/v1/analysis/reports') {
+      const visible = !receiver || shared;
+      return Response.json(visible ? [{ ...report, can_share: !receiver }] : [], { headers: { 'X-Total-Count': visible ? '1' : '0' } });
+    }
+    if (url.pathname === '/api/v1/analysis/reports/59') {
+      if (receiver && !shared) return Response.json({ detail: '当前无法查阅此报告' }, { status: 403 });
+      return Response.json({ ...report, can_share: !receiver, snapshot: null,
+        data_notice: receiver ? '报告包含超出当前可查范围的经营数据，本次仅显示报告信息。' : '范围内原始数据：合成编码 HW-924。' });
+    }
+    if (url.pathname.endsWith('/share-options')) return Response.json({ users: [{ id: 6, name: '接收经办' }], departments: [] });
+    if (url.pathname.endsWith('/share') && request?.method === 'POST') {
+      const value = JSON.parse(String(request.body));
+      posts.push(value);
+      if (!value.acknowledge_restricted) return Response.json({ detail: '所选人员的经营数据范围小于报告范围。' }, { status: 409 });
+      shared = true;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`未预期的请求 ${url.pathname}`);
+  }));
+  const user = userEvent.setup();
+  function show(token: string, path: string) {
+    return render(<WorkbenchTheme><MemoryRouter initialEntries={[path]}>
+      <ReportsPage api={createApi(token, 4)} transfer={createLibraryTransfer(token, 4, vi.fn())} download={vi.fn()} available canRead />
+    </MemoryRouter></WorkbenchTheme>);
+  }
+
+  const owner = show('test-owner', '/analysis/reports?report_id=59');
+  const detail = within(await screen.findByRole('dialog', { name: report.title }));
+  expect(detail.getByRole('heading', { name: report.title })).toBeVisible();
+  async function finishConfirmation(modal: HTMLElement) {
+    await waitFor(() => {
+      if (modal.isConnected) {
+        expect(modal).toHaveClass('ant-zoom-leave-active');
+        // jsdom 不执行 CSS 动画，补发 rc-motion 在该环境监听的结束事件。
+        fireEvent(modal, new Event('webkitAnimationEnd', { bubbles: true }));
+      }
+      expect(modal).not.toBeInTheDocument();
+    });
+  }
+  async function prepareShare() {
+    await user.click(detail.getByRole('button', { name: '分享' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '指定分享对象' }));
+    await user.click(await drawer.findByRole('checkbox', { name: '接收经办' }));
+    await user.click(drawer.getByRole('button', { name: '分享' }));
+    const risk = within(await screen.findByRole('dialog', { name: '确认分享风险' }));
+    expect(risk.getByRole('alert')).toHaveTextContent('所选人员的经营数据范围小于报告范围');
+    expect(shared).toBe(false);
+    return risk;
+  }
+
+  const risk = await prepareShare();
+  await user.click(risk.getByRole('button', { name: '返回修改' }));
+  const choices = within(screen.getByRole('dialog', { name: '指定分享对象' }));
+  await user.click(choices.getByRole('button', { name: '取消' }));
+  const keepEditing = await screen.findByRole('button', { name: '继续编辑' });
+  const beforeContinue = keepEditing.closest<HTMLElement>('[role="dialog"]')!;
+  expect(beforeContinue).toHaveTextContent('舍弃未保存的修改？');
+  await user.click(keepEditing);
+  await finishConfirmation(beforeContinue);
+  expect(choices.getByRole('checkbox', { name: '接收经办' })).toBeChecked();
+  await user.click(choices.getByRole('button', { name: '取消' }));
+  const discard = await screen.findByRole('button', { name: '舍弃' });
+  const beforeDiscard = discard.closest<HTMLElement>('[role="dialog"]')!;
+  await user.click(discard);
+  await finishConfirmation(beforeDiscard);
+  expect(screen.queryByRole('dialog', { name: '指定分享对象' })).not.toBeInTheDocument();
+  expect(detail.getByRole('heading', { name: report.title })).toBeVisible();
+  expect(posts.map((item) => item.acknowledge_restricted)).toEqual([false]);
+
+  const renewed = await prepareShare();
+  await user.click(renewed.getByRole('button', { name: '确认分享' }));
+  expect(await detail.findByText('报告已分享给所选对象。')).toBeVisible();
+  expect(posts).toEqual([false, false, true].map((acknowledge_restricted) => ({
+    user_ids: [6], department_ids: [], acknowledge_restricted,
+  })));
+  owner.unmount();
+
+  show('test-recipient', '/analysis/reports?report_id=59');
+  const projected = within(await screen.findByRole('dialog', { name: report.title }));
+  expect(projected.getByText('报告包含超出当前可查范围的经营数据，本次仅显示报告信息。')).toBeVisible();
+  expect(projected.queryByText(/HW-924/)).not.toBeInTheDocument();
+  expect(projected.queryByRole('button', { name: '已分享给谁' })).not.toBeInTheDocument();
+});

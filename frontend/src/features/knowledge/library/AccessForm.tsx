@@ -4,8 +4,9 @@ import { Button, Feedback, Field, ResourceState } from '../../../components/Cont
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile } from '../../system/types';
+import { documentOperation, useDocumentAccessLoss } from './access-loss';
 import {
-  accessNames, documentPath, scopeNames, spacesPath, statusNames,
+  accessNames, documentAccept, documentFileHint, documentPath, scopeNames, spacesPath, statusNames,
   type Access, type Acl, type FileStatus, type GrantOptions, type LibraryDocument,
   type LibraryTransfer, type Scope,
 } from './api';
@@ -143,8 +144,8 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
 
   return <FormDrawer title="上传文件" dirty={acl !== initialAcl || undefined} onDismiss={mutation.pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={submit}>
-      <Field label="选择文件" hint="支持 PDF、JPG、PNG、TIFF，单份不超过 25 MB。">
-        <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" required />
+      <Field label="选择文件" hint={documentFileHint}>
+        <input name="file" type="file" accept={documentAccept} required />
       </Field>
       <div className="library-file-fields">
         <Field label="文件版本"><input name="version" maxLength={120} placeholder="留空表示版本不明" /></Field>
@@ -169,8 +170,9 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
   </FormDrawer>;
 }
 
-function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
+function EditAcl({ api, item, spaceId, value, onClose, onSaved, onAccessLost }: {
   api: Api; item: LibraryDocument; spaceId: number; value: Acl; onClose: () => void; onSaved: () => void;
+  onAccessLost: (message: string) => void;
 }) {
   const [acl, setAcl] = useState(value);
   const mutation = useMutation();
@@ -178,7 +180,7 @@ function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void mutation.run(async () => {
-      await api(`${documentPath(item.id)}/acl`, { method: 'PUT', body: activeAcl(acl) });
+      await documentOperation(() => api(`${documentPath(item.id)}/acl`, { method: 'PUT', body: activeAcl(acl) }), onAccessLost);
       onSaved();
     }, '授权已保存');
   }
@@ -197,11 +199,13 @@ function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
 
 export function EditAccessForm(props: {
   api: Api; item: LibraryDocument; onClose: () => void; onSaved: () => void;
+  onAccessLost: (message: string) => void;
 }) {
   const resource = useResource<Acl>(props.api, `${documentPath(props.item.id)}/acl`);
+  useDocumentAccessLoss(resource, props.onAccessLost);
   const spaceId = props.item.space_id;
   if (spaceId == null) return null;
-  return resource.value ? <EditAcl {...props} spaceId={spaceId} value={resource.value} />
+  return resource.value && !resource.error ? <EditAcl {...props} spaceId={spaceId} value={resource.value} />
     : <FormDrawer title="文件授权" onDismiss={props.onClose}>
         {resource.error ? <Feedback error={resource.error} /> : <p role="status">正在读取文件授权…</p>}
       </FormDrawer>;

@@ -241,7 +241,17 @@ describe('FDE 核对表与过程档案', () => {
   });
 
   it('退出时清除未保存的留痕，不阻止安全卸载', async () => {
-    fixture(true);
+    const fdeFetch = fixture(true);
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/v1/auth/logout' && init?.method === 'POST') {
+        const headers = new Headers(init.headers);
+        expect(headers.get('Authorization')).toBe('Bearer fixture-session');
+        expect(headers.get('X-Workspace-Id')).toBe('27');
+        return new Response(null, { status: 204 });
+      }
+      return fdeFetch(input, init);
+    });
+    vi.stubGlobal('fetch', fetch);
     openRoute('/fde/checklists');
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     fireEvent.change(await screen.findByLabelText('添加过程备注'), { target: { value: '退出即清空' } });
@@ -250,7 +260,9 @@ describe('FDE 核对表与过程档案', () => {
     expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
     expect(screen.getByLabelText('当前地址')).toHaveTextContent(/^\/$/);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('退出即清空')).not.toBeInTheDocument();
     expect(sessionStorage.getItem('makb.session')).toBeNull();
+    expect(fetch.mock.calls.filter(([input]) => String(input) === '/api/v1/auth/logout')).toHaveLength(1);
   });
   it('筛选阶段、完成核对并支持新增、编辑、跳过及删除', async () => {
     fixture(true);

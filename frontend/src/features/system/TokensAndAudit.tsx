@@ -88,9 +88,13 @@ export function TokensPanel({ api }: { api: Api }) {
 }
 
 const actionLabels: Record<string, string> = {
-  'auth.login': '登录', 'auth.change_password': '修改密码', 'workspace.create': '建立工作空间',
-  'department.create': '创建部门', 'role.create': '创建角色', 'role.update': '更新角色权限',
-  'user.create': '开通企业用户', 'mcp.issue': '签发 MCP 令牌', 'mcp.revoke': '吊销 MCP 令牌',
+  'auth.login': '登录', 'auth.logout': '退出登录', 'auth.change_password': '修改密码', 'workspace.create': '建立工作空间',
+  'department.create': '创建部门', 'department.update': '编辑部门', 'department.disable': '停用部门',
+  'department.enable': '启用部门', 'department.delete': '删除部门',
+  'role.create': '创建角色', 'role.update': '更新角色权限', 'role.disable': '停用角色', 'role.enable': '启用角色', 'role.delete': '删除角色',
+  'user.create': '开通企业用户', 'user.update': '编辑企业用户', 'user.disable': '停用企业用户',
+  'user.enable': '启用企业用户', 'user.delete': '删除企业用户', 'user.reset_password': '重置企业用户密码', 'user.kick': '强制用户退出',
+  'mcp.issue': '签发 MCP 令牌', 'mcp.revoke': '吊销 MCP 令牌',
   'mcp.authenticate': 'MCP 令牌认证', 'model.update': '更新模型设置',
   'model.test.success': '模型连接测试通过', 'model.test.failure': '模型连接测试失败',
 };

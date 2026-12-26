@@ -1,17 +1,32 @@
-import { lazy, Suspense, useState } from 'react';
-import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Select } from 'antd';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
+import { BusinessTable } from '../../../components/BusinessTable';
+import { ConfirmDialog, FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
-import { useMutation, useResource } from '../../../lib/use-resource';
+import { useMutation, usePagedResource, useResource } from '../../../lib/use-resource';
+import { paths } from '../../../routes/registry';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { displayTime, scenes } from '../playbook/api';
 import { reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
+import { DocumentExport, type ExportFormat } from './DocumentExport';
 import '../playbook/analysis.css';
 
 const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
+const formats = ['pdf', 'docx', 'xlsx', 'md', 'json'] as const;
+const reportRecheckDelay = 15_000;
+type ReportDownload = (report: Report, format: ExportFormat) => Promise<void>;
+type ReportOperation = (task: () => Promise<void>) => Promise<void>;
+type ShareDraft = { users: number[]; departments: number[]; risk?: string };
+const emptyShareDraft: ShareDraft = { users: [], departments: [] };
+
+function denied(status?: number) {
+  return status === 401 || status === 403 || status === 404;
+}
 
 export function ReportsPage({ api, transfer, download, available, canRead }: {
-  api: Api; transfer: LibraryTransfer; download: (report: Report) => Promise<void>;
+  api: Api; transfer: LibraryTransfer; download: ReportDownload;
   available: boolean; canRead: boolean;
 }) {
   return <div className="page-stack analysis-page">
@@ -23,60 +38,254 @@ export function ReportsPage({ api, transfer, download, available, canRead }: {
 }
 
 function ReportLibrary({ api, transfer, download }: {
-  api: Api; transfer: LibraryTransfer; download: (report: Report) => Promise<void>;
+  api: Api; transfer: LibraryTransfer; download: ReportDownload;
 }) {
-  const [selected, setSelected] = useState<number>();
-  const [share, setShare] = useState(false);
-  const [notice, setNotice] = useState<string>();
-  const reports = useResource<Report[]>(api, reportsPath);
-  const detail = useResource<SavedReport>(api, selected ? `${reportsPath}/${selected}` : null);
-  const action = useMutation();
-  const selection = reports.value?.find((report) => report.id === selected);
+  const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const activeLocation = useRef<typeof location | undefined>(undefined);
+  const [authorityRevision, setAuthorityRevision] = useState(0);
+  const [listRevision, setListRevision] = useState(0);
+  const historyPanel = search.get('history.panel') === '1';
+  const [restored, setRestored] = useState(!historyPanel);
+  const [windowVisible, setWindowVisible] = useState(!document.hidden);
+  const currentPanel = !historyPanel && restored;
+  const busy = useRef(false);
+  const currentPanelRef = useRef(currentPanel);
+  const operations = useRef(0);
+  const selected = search.get('report_id');
+  const keyword = search.get('q')?.slice(0, 120) ?? '';
+  const pageSize = [20, 50, 100].find((size) => size === Number(search.get('size'))) ?? 20;
+  const pageNumber = Number(search.get('page'));
+  const page = Number.isInteger(pageNumber) && pageNumber > 0 && pageNumber <= 20_000_000 ? pageNumber : 1;
+  const scene = search.get('scene') ?? '';
+  const reportId = selected !== null && /^[1-9]\d{0,9}$/.test(selected) && Number(selected) <= 2_147_483_647
+    ? selected : null;
+  const query = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
+  if (keyword.trim()) query.set('q', keyword.trim());
+  if (Object.hasOwn(scenes, scene)) query.set('status', scene);
+  const reports = usePagedResource<Report>(api, `${reportsPath}?${query}`, authorityRevision + listRevision);
+  const detail = useResource<SavedReport>(api, reportId ? `${reportsPath}/${reportId}` : null, authorityRevision);
+  const checking = reports.pending || (reportId !== null && detail.pending);
+
+  function update(values: Record<string, string | null>) {
+    const params = new URLSearchParams(search);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    }
+    setSearch(params, { replace: true });
+  }
+
+  useLayoutEffect(() => {
+    activeLocation.current = location;
+    return () => { activeLocation.current = undefined; };
+  }, [location]);
+  useLayoutEffect(() => {
+    busy.current = checking;
+    currentPanelRef.current = currentPanel;
+  }, [checking, currentPanel, authorityRevision]);
+  useLayoutEffect(() => {
+    if (historyPanel) {
+      setRestored(false);
+    } else if (!restored && windowVisible && !checking) {
+      setAuthorityRevision((value) => value + 1);
+      setRestored(true);
+    }
+  }, [historyPanel, restored, windowVisible, checking]);
+
+  const operate = useCallback<ReportOperation>(async (task) => {
+    operations.current += 1;
+    try {
+      await task();
+    } finally {
+      operations.current -= 1;
+    }
+  }, []);
+  const recheck = useCallback(() => {
+    if (document.hidden || !currentPanelRef.current || busy.current || operations.current) return false;
+    busy.current = true;
+    setAuthorityRevision((value) => value + 1);
+    return true;
+  }, []);
+  useEffect(() => {
+    function onVisibility() {
+      setWindowVisible(!document.hidden);
+      recheck();
+    }
+    window.addEventListener('focus', onVisibility);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onVisibility);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [recheck]);
+  useEffect(() => {
+    if (!currentPanel || !windowVisible || checking) return;
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        if (!recheck() && !document.hidden && currentPanelRef.current) schedule();
+      }, reportRecheckDelay);
+    };
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, [currentPanel, windowVisible, checking, authorityRevision, recheck]);
 
   return <>
-    <Panel title="可查阅报告">
-      <ResourceState state={reports}>{(items) => items.length ? <div className="analysis-report-list">
-        {items.map((report) => <div key={report.id} className="analysis-report-row">
-          <Button aria-pressed={selected === report.id} onClick={() => {
-            setSelected(report.id); setShare(false); setNotice(undefined);
-          }}>{report.title}</Button>
-          <span>{scenes[report.scene]}</span><time dateTime={report.generated_at}>{displayTime(report.generated_at)}</time>
-        </div>)}
-      </div> : <p className="muted">暂无可查阅的报告。</p>}</ResourceState>
-    </Panel>
-    {selection && <>
-      <div className="analysis-result-heading">
-        <h2>{selection.title}</h2>
+    {currentPanel && <Panel title="可查阅报告">
+      <Feedback error={reports.error} />
+      <BusinessTable id="reports" rowKey="id" rows={reports.error ? [] : reports.value?.items ?? []}
+        loading={reports.pending} empty="暂无可查阅的报告" onRefresh={() => { recheck(); }}
+        toolbar={[<Select key="scene" aria-label="分析场景" value={scene || undefined} allowClear placeholder="分析场景"
+          options={Object.entries(scenes).map(([value, label]) => ({ value, label }))}
+          onChange={(value) => update({ scene: value ?? null, page: null })} />]}
+        remote={{ total: reports.value?.total ?? 0, page, size: pageSize, keyword,
+          onKeyword: (q) => update({ q, page: null }),
+          onPage: (next, size) => update({ page: String(next), size: String(size) }) }}
+        columns={[
+          { title: '报告名称', dataIndex: 'title', render: (_, item) =>
+            <Button aria-pressed={reportId === String(item.id)} onClick={() => update({ report_id: String(item.id) })}>{item.title}</Button> },
+          { title: '分析场景', dataIndex: 'scene', render: (_, item) => scenes[item.scene] },
+          { title: '生成时间', dataIndex: 'generated_at', render: (_, item) => displayTime(item.generated_at) },
+        ]} />
+      {reports.value?.total === 0 && !keyword && !scene && <Link to={paths.playbook}>前往场景分析</Link>}
+    </Panel>}
+    {currentPanel && selected !== null && !reportId && <Feedback error="当前无法查看此报告。" />}
+    {reportId && <ReportDetail key={reportId} api={api} reportId={reportId} transfer={transfer} download={download}
+      detail={detail} visible={currentPanel} operate={operate} listDenial={denied(reports.errorStatus) ? reports.error : undefined}
+      close={() => update({ report_id: null })} deleted={() => {
+        const current = activeLocation.current;
+        if (!current || new URLSearchParams(current.search).get('history.panel') === '1') return;
+        if (current === location) update({ report_id: null });
+        else if (new URLSearchParams(current.search).get('report_id') === reportId) {
+          setAuthorityRevision((value) => value + 1);
+        }
+        setListRevision((value) => value + 1);
+      }} />}
+  </>;
+}
+
+function ReportDetail({ api, reportId, transfer, download, detail, visible, operate, listDenial, close, deleted }: {
+  api: Api; reportId: string; transfer: LibraryTransfer; download: ReportDownload;
+  detail: ReturnType<typeof useResource<SavedReport>>; visible: boolean; operate: ReportOperation; listDenial?: string;
+  close: () => void; deleted: () => void;
+}) {
+  const [share, setShare] = useState<'choose' | 'view'>();
+  const [draft, setDraft] = useState(emptyShareDraft);
+  const [notice, setNotice] = useState<string>();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [denial, setDenial] = useState<string>();
+  const path = `${reportsPath}/${reportId}`;
+  const action = useMutation();
+  const wrongReport = Boolean(detail.value && String(detail.value.id) !== reportId);
+  const revoked = denial ?? listDenial ?? (denied(detail.errorStatus) ? detail.error : undefined)
+    ?? (wrongReport ? '当前无法查看此报告。' : undefined);
+  const selection = revoked || detail.error ? undefined : detail.value;
+  const detailError = revoked ?? detail.error;
+  const clearShare = useCallback(() => {
+    setShare(undefined);
+    setDraft(emptyShareDraft);
+  }, []);
+  useEffect(() => {
+    if (revoked || detail.value?.can_share === false) {
+      clearShare();
+      setConfirmDelete(false);
+      setNotice(undefined);
+    }
+  }, [revoked, detail.value?.can_share, clearShare]);
+
+  const protectedOperation: ReportOperation = (task) => operate(async () => {
+    try {
+      await task();
+    } catch (error) {
+      if (error instanceof ApiError && denied(error.status)) setDenial(error.message);
+      throw error;
+    }
+  });
+
+  if (!visible) return null;
+  return <WorkbenchDrawer title={<span role="heading" aria-level={2}>{selection?.title ?? '报告详情'}</span>}
+    size="compare" onDismiss={close}>
+    <ResourceState state={{ value: selection, error: detailError }}>{(report) => <>
         <div className="analysis-actions">
-          {selection.can_share && <Button onClick={() => setShare(true)}>分享</Button>}
-          <Button disabled={action.pending} onClick={() => void action.run(() => download(selection), '报告已导出。')}>
-            导出报告
-          </Button>
+          {report.can_share && <>
+            <Button onClick={() => setShare('choose')}>分享</Button>
+            <Button onClick={() => setShare('view')}>已分享给谁</Button>
+            <Button variant="danger" onClick={() => setConfirmDelete(true)}>删除报告</Button>
+          </>}
+          <DocumentExport formats={formats} label="导出报告" download={(format) => protectedOperation(() => download(report, format))} />
         </div>
-      </div>
-      <Feedback {...action.result} message={notice || action.result.message} />
-      <ResourceState state={detail}>{(report) => report.snapshot
+      <Feedback message={notice} />
+      {report.snapshot
         ? <Suspense fallback={<p role="status" className="muted">正在读取报告内容…</p>}>
           <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
         </Suspense>
         : <Panel title="报告内容"><p className="muted">{report.data_notice}</p></Panel>
-      }</ResourceState>
-      {share && <ShareReport key={selection.id} api={api} report={selection} onClose={() => setShare(false)}
-        onShared={() => { setShare(false); setNotice('报告已分享给所选对象。'); }} />}
-    </>}
-  </>;
+      }
+      {report.can_share && share === 'choose' && <ShareReport api={api} report={report} draft={draft}
+        setDraft={setDraft} operate={protectedOperation} onAccessLost={setDenial} onClose={clearShare}
+        onShared={() => { clearShare(); setNotice('报告已分享给所选对象。'); }} />}
+      {report.can_share && share === 'view' && <ReportRecipients api={api} path={path} operate={protectedOperation}
+        onAccessLost={setDenial} close={clearShare} />}
+      {report.can_share && confirmDelete && <ConfirmDialog title="删除报告" onDismiss={action.pending ? undefined : () => setConfirmDelete(false)}>
+        <p>删除后，你和已分享对象都无法再打开此报告。</p>
+        <Feedback error={action.result.error} />
+        <div className="form-actions">
+          <Button disabled={action.pending} onClick={() => setConfirmDelete(false)}>取消</Button>
+          <Button variant="danger" disabled={action.pending} onClick={() => void action.run(async () => {
+            await protectedOperation(async () => {
+              await api(`${path}?confirm=true`, { method: 'DELETE' });
+              deleted();
+            });
+          }, '')}>确认删除</Button>
+        </div>
+      </ConfirmDialog>}
+    </>}</ResourceState>
+  </WorkbenchDrawer>;
 }
 
-function ShareReport({ api, report, onClose, onShared }: {
-  api: Api; report: Report; onClose: () => void; onShared: () => void;
+function ReportRecipients({ api, path, operate, onAccessLost, close }: {
+  api: Api; path: string; operate: ReportOperation; onAccessLost: (message: string) => void; close: () => void;
+}) {
+  const action = useMutation();
+  const [confirm, setConfirm] = useState(false);
+  const recipients = useResource<ShareOptions>(api, `${path}/shares`, action.revision);
+  useEffect(() => {
+    if (recipients.error && denied(recipients.errorStatus)) onAccessLost(recipients.error);
+  }, [recipients.error, recipients.errorStatus, onAccessLost]);
+  return <WorkbenchDrawer title="已分享给谁" size="form" onDismiss={close}>
+    <Feedback message={action.result.message} />
+    <ResourceState state={recipients}>{(items) => items.users.length || items.departments.length ? <>
+      {items.users.length > 0 && <section><h3>人员</h3><ul>{items.users.map((user) => <li key={user.id}>{user.name}</li>)}</ul></section>}
+      {items.departments.length > 0 && <section><h3>部门</h3><ul>{items.departments.map((dept) => <li key={dept.id}>{dept.name}</li>)}</ul></section>}
+      <Button variant="danger" disabled={action.pending} onClick={() => setConfirm(true)}>撤回分享</Button>
+    </> : <p>暂无分享对象</p>}</ResourceState>
+    {confirm && <ConfirmDialog title="撤回分享" onDismiss={action.pending ? undefined : () => setConfirm(false)}>
+      <p>撤回后，所有已分享对象将失去此报告的查阅权限。</p>
+      <Feedback error={action.result.error} />
+      <div className="form-actions">
+        <Button disabled={action.pending} onClick={() => setConfirm(false)}>取消</Button>
+        <Button variant="danger" disabled={action.pending} onClick={() => void action.run(async () => {
+          await operate(async () => { await api(`${path}/shares?confirm=true`, { method: 'DELETE' }); });
+          setConfirm(false);
+        }, '分享已撤回。')}>确认撤回</Button>
+      </div>
+    </ConfirmDialog>}
+  </WorkbenchDrawer>;
+}
+
+function ShareReport({ api, report, draft, setDraft, operate, onAccessLost, onClose, onShared }: {
+  api: Api; report: Report; draft: ShareDraft; setDraft: (draft: ShareDraft) => void;
+  operate: ReportOperation; onAccessLost: (message: string) => void; onClose: () => void; onShared: () => void;
 }) {
   const path = `${reportsPath}/${report.id}`;
   const options = useResource<ShareOptions>(api, `${path}/share-options`);
-  const [users, setUsers] = useState<number[]>([]);
-  const [departments, setDepartments] = useState<number[]>([]);
-  const [risk, setRisk] = useState<string>();
+  const { users, departments, risk } = draft;
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (options.error && denied(options.errorStatus)) onAccessLost(options.error);
+  }, [options.error, options.errorStatus, onAccessLost]);
 
   function toggle(targets: number[], id: number) {
     return targets.includes(id) ? targets.filter((target) => target !== id) : [...targets, id];
@@ -86,47 +295,44 @@ function ShareReport({ api, report, onClose, onShared }: {
     setBusy(true);
     setError(undefined);
     try {
-      await api(`${path}/share`, { method: 'POST', body: {
+      await operate(async () => { await api(`${path}/share`, { method: 'POST', body: {
         user_ids: users, department_ids: departments, acknowledge_restricted: acknowledge,
-      } });
+      } }); });
       onShared();
     } catch (problem) {
-      if (problem instanceof ApiError && problem.status === 409 && !acknowledge) setRisk(problem.message);
+      if (problem instanceof ApiError && problem.status === 409 && !acknowledge) setDraft({ ...draft, risk: problem.message });
       else setError(errorMessage(problem));
     } finally {
       setBusy(false);
     }
   }
 
-  if (!options.value) return <div className="analysis-actions">
-    {options.error ? <Feedback error={options.error} /> : <p role="status">正在读取分享对象…</p>}
-    <Button onClick={onClose}>关闭</Button>
-  </div>;
-  const choices = options.value;
-  return <FormDrawer title={risk ? '确认分享风险' : '指定分享对象'} onDismiss={busy ? undefined : onClose}
-    className="analysis-share">
-    {risk ? <>
+  const title = risk ? '确认分享风险' : '指定分享对象';
+  return <FormDrawer title={<span role="heading" aria-level={2}>{title}</span>} onDismiss={busy ? undefined : onClose}
+    dirty={Boolean(users.length || departments.length)} className="analysis-share">
+    <ResourceState state={options}>{(choices) => <>{risk ? <>
       <p className="analysis-risk" role="alert">{risk}</p>
       <p>所选对象可进入报告库，经营数据和原文按当前权限显示。</p>
     </> : <div className="analysis-share-options">
       <fieldset><legend>指定人员</legend>
         {choices.users.length === 0 && <p className="muted">暂无可选人员。</p>}
         {choices.users.map((user) => <label key={user.id}><input type="checkbox" disabled={busy}
-          checked={users.includes(user.id)} onChange={() => setUsers(toggle(users, user.id))} />{user.name}</label>)}
+          checked={users.includes(user.id)} onChange={() => setDraft({ ...draft, users: toggle(users, user.id) })} />{user.name}</label>)}
       </fieldset>
       <fieldset><legend>指定部门</legend>
         {choices.departments.length === 0 && <p className="muted">暂无可选部门。</p>}
         {choices.departments.map((department) => <label key={department.id}><input type="checkbox" disabled={busy}
           checked={departments.includes(department.id)}
-          onChange={() => setDepartments(toggle(departments, department.id))} />{department.name}</label>)}
+          onChange={() => setDraft({ ...draft, departments: toggle(departments, department.id) })} />{department.name}</label>)}
       </fieldset>
     </div>}
     <Feedback error={error} />
     <div className="form-actions">
-      {risk ? <Button onClick={() => setRisk(undefined)} disabled={busy}>返回修改</Button>
+      {risk ? <Button onClick={() => setDraft({ ...draft, risk: undefined })} disabled={busy}>返回修改</Button>
         : <Button data-drawer-dismiss disabled={busy}>取消</Button>}
       <Button variant={risk ? 'danger' : 'primary'} onClick={() => void submit(Boolean(risk))}
         disabled={busy || !(users.length || departments.length)}>{risk ? '确认分享' : '分享'}</Button>
     </div>
+    </>}</ResourceState>
   </FormDrawer>;
 }

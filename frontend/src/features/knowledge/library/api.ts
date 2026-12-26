@@ -26,6 +26,8 @@ export type Acl = {
 };
 
 export type UploadMetadata = Acl & { version: string | null; status: FileStatus };
+export const documentAccept = '.pdf,.jpg,.jpeg,.png,.tif,.tiff,.docx,.xlsx,.pptx,.md,.txt';
+export const documentFileHint = '支持 PDF、图片、Word、Excel、PowerPoint、Markdown 和文本，单份不超过 25 MB。';
 export type LibraryDocument = {
   id: number;
   filename: string;
@@ -36,6 +38,7 @@ export type LibraryDocument = {
   version?: string | null;
   status?: FileStatus;
   allow_download?: boolean;
+  media_type?: string;
   excluded_from_formal_qa?: boolean;
 };
 
@@ -69,8 +72,8 @@ export function controlledPreviewPage(id: number, url?: string | null) {
   return Number.isSafeInteger(page) && page > 0 && url === `${path}?page=${page}` ? page : undefined;
 }
 
-export function createLibraryTransfer(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
-  async function request(path: string, signal: AbortSignal, body?: FormData) {
+function libraryRequest(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
+  return async (path: string, signal: AbortSignal, body?: FormData) => {
     signal = scopedSignal(scope, signal);
     signal.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}` });
@@ -84,14 +87,21 @@ export function createLibraryTransfer(token: string, workspaceId: number | null,
       throw new ApiError(response.status, typeof value.detail === 'string' ? value.detail : '资料操作失败，请重试');
     }
     return response;
-  }
+  };
+}
 
+function fileParts(file: File, metadata: Pick<UploadMetadata, 'version' | 'status'>) {
+  const form = new FormData();
+  form.set('file', file);
+  form.set('metadata', JSON.stringify(metadata));
+  return form;
+}
+
+export function createLibraryTransfer(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
+  const request = libraryRequest(token, workspaceId, expired, scope);
   return {
     async upload(spaceId: number, file: File, metadata: UploadMetadata, signal: AbortSignal) {
-      const form = new FormData();
-      form.set('file', file);
-      form.set('metadata', JSON.stringify(metadata));
-      await request(`${spacesPath}/${spaceId}/documents`, signal, form);
+      await request(`${spacesPath}/${spaceId}/documents`, signal, fileParts(file, metadata));
     },
     async preview(id: number, page: number, signal: AbortSignal) {
       const response = await request(`${documentPath(id)}/preview?page=${page}`, signal);
@@ -117,4 +127,16 @@ export function createLibraryTransfer(token: string, workspaceId: number | null,
   };
 }
 
+export function createVersionTransfer(token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
+  const request = libraryRequest(token, workspaceId, expired, scope);
+  return async (id: number, file: File, metadata: Pick<UploadMetadata, 'version' | 'status'>, signal: AbortSignal) => {
+    const response = await request(`${documentPath(id)}/versions`, signal, fileParts(file, metadata));
+    const result: { id: number } = await response.json();
+    scopedSignal(scope, signal).throwIfAborted();
+    if (!Number.isSafeInteger(result.id) || result.id < 1) throw new ApiError(502, '无法定位新版本，请刷新资料库。');
+    return result;
+  };
+}
+
 export type LibraryTransfer = ReturnType<typeof createLibraryTransfer>;
+export type VersionTransfer = ReturnType<typeof createVersionTransfer>;

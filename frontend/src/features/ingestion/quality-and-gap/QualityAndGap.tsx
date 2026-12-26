@@ -6,10 +6,11 @@ import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile, Workspace } from '../../system/types';
 import { createIngestionTransfer } from '../extract-and-load/api';
-import { countText, gaps, percent, quality, type DataGap, type QualityRun } from './api';
+import { countText, gaps, percent, quality, type DataGap, type QualityIssue, type QualityRun } from './api';
 import { GapLedger } from './GapLedger';
 import { Inspection } from './Inspection';
 import { ReconciliationPanel } from './ReconciliationPanel';
+import { RemediationPanel } from './RemediationPanel';
 
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
 
@@ -22,6 +23,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
   const [serverRun, setServerRun] = useState<{ value: QualityRun; revision: number }>();
   const [qualityRevision, setQualityRevision] = useState(0);
   const [gapRevision, setGapRevision] = useState(0);
+  const [issue, setIssue] = useState<QualityIssue>();
   const execute = useMutation();
   const workspaceId = workspace?.id;
   const transfer = useMemo(() => workspaceId == null ? undefined : createIngestionTransfer(token, workspaceId, logout, signal),
@@ -47,6 +49,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
   const tabs = [
     { key: 'details', label: '字段体检明细', visible: canViewQuality },
     { key: 'reconciliation', label: '白话核对单', visible: canReadQuality || canExport },
+    { key: 'remediation', label: '源头整改建议单', visible: canReadQuality && canExport && gapPermissions.canRead },
   ].filter((item) => item.visible);
   const current = tabs.find((item) => item.key === section) ?? tabs[0];
   const needsManualRefresh = !canReadQuality && qualityRevision > 0;
@@ -116,15 +119,18 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
         </div>
         <div className="quality-tab-panel" role="tabpanel" id={`${tabsId}-panel-${current.key}`} aria-labelledby={`${tabsId}-${current.key}`}>
           {current.key === 'details' && <ResourceState state={runState}>
-            {(value) => <Inspection key={value?.id} run={value} />}
+            {(value) => <Inspection key={value?.id} run={value} onRegister={gapPermissions.canWrite ? setIssue : undefined} />}
           </ResourceState>}
           {current.key === 'reconciliation' && <ReconciliationPanel api={api} transfer={transfer}
             runId={run?.id} canRead={canReadQuality} canConfirm={canConfirm} canExport={canExport} />}
+          {current.key === 'remediation' && <RemediationPanel key={run?.id} api={api} transfer={transfer}
+            runId={run?.id} signal={signal} canOpenSources={allows('read') || allows('upload') || allows('datasource:sync')} />}
         </div>
       </>}
       {canAccessGaps && <GapLedger api={api} transfer={transfer} ledger={{ ...gapList, value: search.get('gapStatus') === 'open'
         ? gapList.value?.filter((item) => item.status !== 'RESOLVED') : gapList.value }}
         refresh={() => setGapRevision((value) => value + 1)}
+        issue={issue} clearIssue={() => setIssue(undefined)}
         onSupplemented={() => setQualityRevision((value) => value + 1)}
         qualityCheckPending={execute.pending} permissions={gapPermissions} />}
     </>}

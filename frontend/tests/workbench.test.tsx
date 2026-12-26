@@ -39,6 +39,12 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
       changed = true;
       return new Response(null, { status: 204 });
     }
+    if (path === '/api/v1/auth/logout' && request?.method === 'POST') {
+      const headers = new Headers(request.headers);
+      expect(headers.get('Authorization')).toBe('Bearer current-token');
+      expect(headers.get('X-Workspace-Id')).toBe('1');
+      return new Response(null, { status: 204 });
+    }
     throw new Error(`Unexpected request: ${path}`);
   });
   const user = mount();
@@ -67,7 +73,8 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
   expect(screen.getByText('FDE 实施视角 · 仅超管可见')).toBeVisible();
   await user.click(screen.getByRole('button', { name: '个人中心' }));
   await user.click(screen.getByRole('menuitem', { name: '退出登录' }));
-  expect(screen.getByRole('heading', { name: '登录工作台' })).toBeVisible();
+  expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
+  expect(fetch.mock.calls.filter(([path]) => path === '/api/v1/auth/logout')).toHaveLength(1);
 });
 
 test('企业角色直接打开 FDE 地址也只渲染四组企业导航', async () => {

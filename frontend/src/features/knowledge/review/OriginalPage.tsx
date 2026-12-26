@@ -9,11 +9,12 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
   documentId: number; filename: string; initialPage: number; transfer: LibraryTransfer;
   evidence: SourceLine[]; context: SourceLine[]; onPage?: (page: number) => void;
   onAnchor?: (page: number, box: SourceLine['bbox']) => void;
-  onLoading?: () => void; onLoaded?: () => void; onAccessLost?: (message: string) => void;
+  onLoading?: () => void; onLoaded?: (page: number) => void; onAccessLost?: (message: string) => void;
 }) {
   const [page, setPage] = useState(initialPage);
   const [zoom, setZoom] = useState(100);
   const [retry, setRetry] = useState(0);
+  const [selection, setSelection] = useState<SourceLine['bbox']>();
   const start = useRef<[number, number] | null>(null);
   const [image, setImage] = useState<{
     page: number; retry: number; url?: string; pages?: number; error?: string;
@@ -26,7 +27,7 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(result.blob);
       setImage({ page, retry, url, pages: result.pages, bounds: result.bounds });
-      onLoaded?.();
+      onLoaded?.(page);
     }, (error: unknown) => {
       if (controller.signal.aborted) return;
       const message = errorMessage(error);
@@ -45,6 +46,7 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
   ];
   function changePage(value: number) {
     onLoading?.();
+    setSelection(undefined);
     setPage(value);
     onPage?.(value);
   }
@@ -55,6 +57,20 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
       Math.min(1, Math.max(0, ((event.clientX - rect.x) / rect.width - left) / width)),
       Math.min(1, Math.max(0, ((event.clientY - rect.y) / rect.height - top) / height)),
     ];
+  }
+
+  function region(event: PointerEvent<HTMLDivElement>): SourceLine['bbox'] | undefined {
+    if (!start.current) return undefined;
+    const [x1, y1] = start.current;
+    const [x2, y2] = point(event);
+    return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+  }
+
+  function position(bounds: SourceLine['bbox']) {
+    const [x1, y1, x2, y2] = bounds;
+    const [left, top, width, height] = visible?.bounds ?? [0, 0, 1, 1];
+    return { left: `${(left + x1 * width) * 100}%`, top: `${(top + y1 * height) * 100}%`,
+      width: `${(x2 - x1) * width * 100}%`, height: `${(y2 - y1) * height * 100}%` };
   }
 
   return <section className="review-original" aria-label="整页原件">
@@ -74,29 +90,24 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
       {visible?.url && <div className={onAnchor ? 'review-page-image selecting' : 'review-page-image'}
         style={{ width: `${zoom}%` }}
         onPointerDown={onAnchor ? (event) => {
+          if (event.button !== 0) return;
           start.current = point(event);
-          event.currentTarget.setPointerCapture(event.pointerId);
+          event.currentTarget.setPointerCapture?.(event.pointerId);
         } : undefined}
-        onPointerCancel={() => { start.current = null; }}
+        onPointerMove={onAnchor ? (event) => { if (start.current) setSelection(region(event)); } : undefined}
+        onPointerCancel={() => { start.current = null; setSelection(undefined); }}
         onPointerUp={onAnchor ? (event) => {
-          if (!start.current) return;
-          const [x1, y1] = start.current;
-          const [x2, y2] = point(event);
+          const box = region(event);
           start.current = null;
-          if (Math.abs(x2 - x1) > .005 && Math.abs(y2 - y1) > .005) {
-            onAnchor(page, [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]);
-          }
+          setSelection(undefined);
+          if (box && box[2] - box[0] > .005 && box[3] - box[1] > .005) onAnchor(page, box);
         } : undefined}>
         <img src={visible.url} alt={`${filename}，第 ${page} 页`} draggable={false} />
-        {boxes.map(({ line, context: nearby }, index) => {
-          const [x1, y1, x2, y2] = line.bbox;
-          const [left, top, width, height] = visible.bounds ?? [0, 0, 1, 1];
-          return <span aria-label={nearby && boxes.some((box) => !box.context) ? '上下文高亮'
+        {onAnchor && selection && <span className="review-box nearby" aria-label="正在框选" style={position(selection)} />}
+        {boxes.map(({ line, context: nearby }, index) => <span aria-label={nearby && boxes.some((box) => !box.context) ? '上下文高亮'
             : index === 0 ? '原文高亮' : '原文位置'} key={index}
           className={nearby ? 'review-box nearby' : 'review-box'}
-          style={{ left: `${(left + x1 * width) * 100}%`, top: `${(top + y1 * height) * 100}%`,
-            width: `${(x2 - x1) * width * 100}%`, height: `${(y2 - y1) * height * 100}%` }} />;
-        })}
+          style={position(line.bbox)} />)}
       </div>}
     </div>
   </section>;

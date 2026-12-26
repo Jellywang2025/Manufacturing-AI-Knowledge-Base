@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -49,7 +49,10 @@ const logs = [
     old_value: '156000', new_value: '54000', created_at: '2031-03-08T09:10:12+08:00' },
 ];
 
-async function openDocument({ titleOnly = false, canReview = true } = {}) {
+async function openDocument({ titleOnly = false, canReview = true, preview, recognition }: {
+  titleOnly?: boolean; canReview?: boolean; preview?: (page: number) => Promise<Response> | undefined;
+  recognition?: () => Response;
+} = {}) {
   const rows = reviewRows(titleOnly);
   const decisions: unknown[] = [];
   const item = {
@@ -62,7 +65,7 @@ async function openDocument({ titleOnly = false, canReview = true } = {}) {
     static revokeObjectURL() {}
   });
   const fetcher = vi.fn(async (path: string, request?: RequestInit) => {
-    switch (path) {
+    switch (path.startsWith(`${space}/documents?`) ? `${space}/documents` : path) {
       case `${api}/auth/login`:
         expect(request?.method).toBe('POST');
         return Response.json({ access_token: 'fixture-session', must_change_password: false });
@@ -77,21 +80,30 @@ async function openDocument({ titleOnly = false, canReview = true } = {}) {
       case `${api}/knowledge/spaces`:
         return Response.json([{ id: 11, name: '设备交付' }]);
       case `${space}/documents`:
-        return Response.json([item]);
+        return Response.json([item], { headers: { 'X-Total-Count': '1' } });
       case documentPath:
         return Response.json(item);
       case `${space}/review-items`:
         return Response.json(rows);
       case `${documentPath}/calibration-logs`:
         return Response.json(logs);
+      case `${documentPath}/recognition`:
+        if (recognition) return recognition();
+        return Response.json({ status: 'READY', current_page: 3, total_pages: 3, pages: [
+          { page_no: 2, lines: [source(2, '第二页识别原文', [.1, .2, .3, .4])],
+            tables: [{ rows: [['品名', '数量'], ['第二页设备', '2 件']], cells: [{ header: true, row_start: 0 }] }] },
+          { page_no: 3, lines: [source(3, '识别页原文', [.1, .2, .3, .4])],
+            tables: [{ rows: [['品名', '数量'], ['设备备件', '5 件']], cells: [{ header: true, row_start: 0 }] }] },
+        ] });
       case `${documentPath}/review-decisions`:
         expect(request?.method).toBe('POST');
         decisions.push(JSON.parse(String(request?.body)));
         rows[0].continuation_confirmed = true;
         return new Response(null, { status: 204 });
-      default:
-        if ([1, 2, 3].some((page) => path === `${documentPath}/preview?page=${page}`)) {
-          return new Response(Uint8Array.from(atob(png), (character) => character.charCodeAt(0)), {
+      default: {
+        const previewPage = [1, 2, 3].find((page) => path === `${documentPath}/preview?page=${page}`);
+        if (previewPage !== undefined) {
+          return preview?.(previewPage) ?? new Response(Uint8Array.from(atob(png), (character) => character.charCodeAt(0)), {
             headers: { 'Content-Type': 'image/png', 'X-Page-Count': '3' },
           });
         }
@@ -99,6 +111,7 @@ async function openDocument({ titleOnly = false, canReview = true } = {}) {
           if (path === `${documentPath}/review-items/${row.id}`) return Response.json(row);
         }
         throw new Error(`资料核对测试收到未预期的请求 ${path}`);
+      }
     }
   });
   vi.stubGlobal('fetch', fetcher);
@@ -126,6 +139,59 @@ async function pageImage(page: number, container: HTMLElement = document.body) {
   expect(image).toBeVisible();
   return image;
 }
+
+test('当前原页的识别轮询返回 404 后清除已授权的原件和核对内容', async () => {
+  let attempts = 0;
+  const { user, list } = await openReview({ recognition: () => {
+    if (attempts++ > 0) return Response.json({ detail: '当前资料正文已不可见' }, { status: 404 });
+    return Response.json({ status: 'PROCESSING', current_page: 1, total_pages: 3 });
+  } });
+  await user.click(within(list).getByText('产品参数续行'));
+  await pageImage(3);
+  expect(screen.getByRole('region', { name: '字段核对' })).toBeVisible();
+  expect(await screen.findByText('当前资料正文已不可见', {}, { timeout: 5000 })).toBeVisible();
+  expect(screen.queryByRole('region', { name: '整页原件' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: '字段核对' })).not.toBeInTheDocument();
+  expect(screen.queryByText(parameter12.text)).not.toBeInTheDocument();
+});
+
+test('翻页先核验受控原件，新页仍在等待或被撤权时均不显示缓存识别内容', async () => {
+  let complete!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { complete = resolve; });
+  const { user, list, fetcher } = await openReview({ preview: (page) => page === 2 ? pending : undefined });
+  await user.click(within(list).getByText('产品参数续行'));
+  await pageImage(3);
+  expect(await screen.findByText('识别页原文')).toBeVisible();
+  await user.click(screen.getByRole('tab', { name: '结构化表格' }));
+  expect(await screen.findByText('设备备件')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '上一页' }));
+  await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url === `${documentPath}/preview?page=2`)).toBe(true));
+  expect(screen.queryByText('第二页设备')).not.toBeInTheDocument();
+  expect(screen.queryByText('第二页识别原文')).not.toBeInTheDocument();
+  expect(screen.queryByText('设备备件')).not.toBeInTheDocument();
+  await act(async () => complete(Response.json({ detail: '原件阅读权限已撤回' }, { status: 403 })));
+  expect(await screen.findByText('原件阅读权限已撤回')).toBeVisible();
+  expect(screen.queryByRole('region', { name: '字段核对' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('tab', { name: '识别全文' })).not.toBeInTheDocument();
+  expect(screen.queryByText('第二页设备')).not.toBeInTheDocument();
+  expect(screen.queryByText('第二页识别原文')).not.toBeInTheDocument();
+});
+
+test('已离开的 OCR 页收到晚到回执时不覆盖新选中的核对项', async () => {
+  let complete!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { complete = resolve; });
+  const { user, list, fetcher } = await openReview({ preview: (page) => page === 2 ? pending : undefined });
+  await user.click(within(list).getByText('首批备件交货日'));
+  await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url === `${documentPath}/preview?page=2`)).toBe(true));
+  await user.click(within(list).getByText('全部供货截止时间'));
+  await pageImage(3);
+  const fields = within(screen.getByRole('region', { name: '字段核对' }));
+  expect(fields.getByRole('heading', { name: '全部供货截止时间' })).toBeVisible();
+  await act(async () => complete(Response.json({ detail: '旧页阅读权限已撤回' }, { status: 403 })));
+  expect(fields.getByRole('heading', { name: '全部供货截止时间' })).toBeVisible();
+  expect(screen.queryByText('旧页阅读权限已撤回')).not.toBeInTheDocument();
+  expect(screen.queryByText('第二页识别原文')).not.toBeInTheDocument();
+});
 
 test('AC-05 已发布资料详情能打开受控整页预览并翻到第 3 页', async () => {
   const { user, fetcher } = await openDocument();

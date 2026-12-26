@@ -4,7 +4,7 @@ import { App, Button as AntButton, Select, Typography } from 'antd';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { ArrowDown, ArrowDownUp, ArrowUp, RefreshCw } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent, type Key, type ThHTMLAttributes } from 'react';
-import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { ConfirmDialog, FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
@@ -13,49 +13,98 @@ import { dbNames, formText, ingestionPath, landedMessage, type Batch, type DbTyp
 import { TargetFields } from './Upload';
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-const emptyAddresses: Record<DbType, string> = { postgresql: '', sqlite: '' };
+const examples: Record<DbType, string> = {
+  postgresql: 'postgresql://reader@db:5432/erp', sqlite: 'sqlite:////data/sources/1/source.sqlite3',
+  mssql: 'mssql://reader@db:1433/erp', mysql: 'mysql://reader@db:3306/erp', oracle: 'oracle://reader@db:1521/erp',
+  feishu_bitable: 'feishu://应用ID/多维表格标识/数据表ID',
+};
 
-function ConfigureSource({ api, onSaved }: { api: Api; onSaved: () => void }) {
+function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: Source; onSaved: () => void; close: () => void }) {
   const save = useMutation();
-  const [kind, setKind] = useState<DbType>('postgresql');
-  const [addresses, setAddresses] = useState(emptyAddresses);
+  const probe = useMutation();
+  const [kind, setKind] = useState<DbType>(source?.db_type ?? 'postgresql');
+  const [addresses, setAddresses] = useState<Partial<Record<DbType, string>>>({});
+  const [showProbe, setShowProbe] = useState(false);
+  const [validation, setValidation] = useState<string>();
+  const feishu = kind === 'feishu_bitable';
+  const config = source?.connector_config;
+  const pending = save.pending || probe.pending;
+  const needsReplacementPassword = Boolean(source && source.db_type !== 'sqlite' && source.password_masked !== '');
+  const blocksCredentialRemoval = kind === 'sqlite' && needsReplacementPassword;
+  const requiresPassword = feishu || (kind !== 'sqlite' && needsReplacementPassword);
+
+  function payload(form: HTMLFormElement) {
+    const values = new FormData(form);
+    return {
+      name: formText(values, 'name'), source_system: formText(values, 'source_system'), db_type: kind,
+      connection_uri: formText(values, 'connection_uri'), password: String(values.get('password') ?? ''),
+      ...(feishu ? { connector_config: {
+        modified_field: formText(values, 'modified_field'), fingerprint_field: formText(values, 'fingerprint_field'),
+        source_fingerprint: formText(values, 'source_fingerprint'),
+      } } : {}),
+    };
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
-    const values = new FormData(form);
+    const body = payload(form);
+    if (blocksCredentialRemoval || (requiresPassword && !body.password)) {
+      setValidation(blocksCredentialRemoval ? '原连接可能使用密码，请新建 SQLite 数据源。' : '请填写当前连接的完整凭据。');
+      return;
+    }
     void save.run(async () => {
-      await api(`${ingestionPath}/datasources`, {
-        method: 'POST', body: {
-          name: formText(values, 'name'), source_system: formText(values, 'source_system'), db_type: kind,
-          connection_uri: formText(values, 'connection_uri'), password: String(values.get('password') ?? ''),
-        },
-      });
+      await api(`${ingestionPath}/datasources${source ? `/${source.datasource_id}` : ''}`, { method: source ? 'PUT' : 'POST', body });
       form.reset();
-      setAddresses(emptyAddresses);
       onSaved();
-    }, '已保存只读数据源');
+    }, '');
   }
 
-  return <Panel title="配置只读数据源">
-    <form className="form-stack" onSubmit={submit}>
-      <Field label="数据源名称"><input name="name" required maxLength={120} /></Field>
-      <Field label="来源系统"><input name="source_system" placeholder="例如 ERP" required maxLength={120} /></Field>
-      <Field label="数据库类型"><select value={kind} disabled={save.pending} onChange={(event) => setKind(event.target.value as DbType)}>
+  return <FormDrawer title={source ? '编辑只读数据源' : '配置只读数据源'} onDismiss={pending ? undefined : close}>
+    <form className="form-stack" onSubmit={submit} onChange={() => { setShowProbe(false); setValidation(undefined); }}>
+      <Field label="数据源名称"><input name="name" required maxLength={120} defaultValue={source?.name} disabled={pending} /></Field>
+      <Field label="来源系统"><input name="source_system" placeholder="例如 ERP" required maxLength={120}
+        defaultValue={source?.source_system} disabled={pending} /></Field>
+      <Field label="数据库类型"><select value={kind} disabled={pending} onChange={(event) => setKind(event.target.value as DbType)}>
         {Object.entries(dbNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
       </select></Field>
-      <Field label="连接地址" hint={kind === 'sqlite' ? '请使用当前工作空间源库目录中的文件绝对路径。' : '使用源库只读账号，并在下方单独填写密码。'}>
-        <input name="connection_uri" value={addresses[kind]} onChange={(event) => {
+      <Field label="连接地址" hint={source ? '保存会替换原连接配置。请重新填写完整连接地址及适用凭据。' : kind === 'sqlite' ? '请使用工作空间源库目录中的绝对路径。'
+        : feishu ? '填写应用 ID、多维表格标识和数据表 ID。' : '使用源库只读账号，密码单独填写。'}>
+        <input name="connection_uri" value={addresses[kind] ?? ''} onChange={(event) => {
           const address = event.target.value;
           setAddresses((current) => ({ ...current, [kind]: address }));
-        }} required maxLength={2048} autoComplete="off" spellCheck={false}
-          placeholder={kind === 'sqlite' ? 'sqlite:////data/sources/1/source.sqlite3' : 'postgresql://reader@db:5432/erp'} />
+        }} required maxLength={2048} autoComplete="off" spellCheck={false} disabled={pending} placeholder={examples[kind]} />
       </Field>
-      {kind === 'postgresql' && <Field label="只读密码"><input name="password" type="password" autoComplete="new-password" maxLength={256} /></Field>}
-      <div className="form-actions"><Button variant="primary" type="submit" disabled={save.pending}>{save.pending ? '正在保存…' : '保存数据源'}</Button></div>
+      {kind !== 'sqlite' && <Field label={feishu ? '应用密钥' : '只读密码'}>
+        <input key={kind} name="password" type="password" autoComplete="new-password" maxLength={256}
+          required={requiresPassword} disabled={pending} />
+      </Field>}
+      {feishu && <>
+        <Field label="修改时间列"><input name="modified_field" required maxLength={128} defaultValue={config?.modified_field} disabled={pending} /></Field>
+        <Field label="来源指纹列"><input name="fingerprint_field" required maxLength={128} defaultValue={config?.fingerprint_field} disabled={pending} /></Field>
+        <Field label="本系统来源指纹" hint="同步时跳过带此指纹的记录。"><input name="source_fingerprint" required maxLength={128}
+          defaultValue={config?.source_fingerprint} disabled={pending} /></Field>
+      </>}
+      {blocksCredentialRemoval && <p className="muted">原连接可能使用密码，请新建 SQLite 数据源。</p>}
+      <Feedback error={validation} />
+      <div className="form-actions">
+        <Button data-drawer-dismiss disabled={pending}>取消</Button>
+        <Button disabled={pending} onClick={(event) => {
+          const form = event.currentTarget.form;
+          if (blocksCredentialRemoval || !form?.reportValidity()) return;
+          const body = payload(form);
+          setShowProbe(true);
+          void probe.run(async () => {
+            const { reachable } = await api<{ reachable: boolean }>(`${ingestionPath}/datasources/test`, { method: 'POST', body });
+            if (!reachable) throw new ApiError(422, '无法连接数据源，请核对配置');
+          }, '只读连接测试通过');
+        }}>{probe.pending ? '正在测试…' : '测试连通'}</Button>
+        <Button variant="primary" type="submit" disabled={pending || blocksCredentialRemoval}>{save.pending ? '正在保存…' : '保存数据源'}</Button>
+      </div>
     </form>
-    <Feedback {...save.result} />
-  </Panel>;
+    {showProbe && <Feedback {...probe.result} />}
+    <Feedback error={save.result.error} />
+  </FormDrawer>;
 }
 
 function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Source[]; refreshBatches: () => void }) {
@@ -63,6 +112,8 @@ function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Sourc
   const sync = useMutation();
   const [result, setResult] = useState<Batch>();
   const [showFeedback, setShowFeedback] = useState(false);
+  const [selected, setSelected] = useState('');
+  const feishu = sources.some((source) => String(source.datasource_id) === selected && source.db_type === 'feishu_bitable');
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -73,7 +124,7 @@ function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Sourc
     void sync.run(async () => {
       try {
         const batch = await api<Batch>(`${ingestionPath}/datasources/${formText(form, 'source_id')}/sync`, {
-          method: 'POST', body: { query: formText(form, 'query'), target_table: formText(form, 'target_table'),
+          method: 'POST', body: { ...(!feishu ? { query: formText(form, 'query') } : {}), target_table: formText(form, 'target_table'),
             ...(docNo ? { doc_no_column: docNo } : {}) },
         });
         setResult(batch);
@@ -89,14 +140,17 @@ function SyncSource({ api, sources, refreshBatches }: { api: Api; sources: Sourc
 
   return <>
     <form className="form-stack" onSubmit={submit}>
-      <Field label="只读数据源"><select name="source_id" defaultValue="" required disabled={sync.pending} onChange={() => setShowFeedback(false)}>
+      <Field label="只读数据源"><select name="source_id" value={selected} required disabled={sync.pending} onChange={(event) => {
+        setSelected(event.target.value);
+        setShowFeedback(false);
+      }}>
         <option value="" disabled>请选择数据源</option>
         {sources.map((source) => <option key={source.datasource_id} value={source.datasource_id}>{source.name}</option>)}
       </select></Field>
-      <Field label="只读查询" hint="每次执行一条 SELECT 或 WITH … SELECT。请给计算列设置列名。">
+      {!feishu && <Field label="只读查询" hint="每次执行一条 SELECT 或 WITH … SELECT。请给计算列设置列名。">
         <textarea name="query" className="code-text" rows={4} required maxLength={24000} spellCheck={false}
           placeholder="SELECT sales_order_no, contract_no FROM sales_orders" />
-      </Field>
+      </Field>}
       <TargetFields />
       <div className="form-actions"><Button variant="primary" type="submit" disabled={sync.pending}>
         <RefreshCw size={14} aria-hidden="true" />{sync.pending ? '正在同步…' : '同步并落仓'}
@@ -267,21 +321,51 @@ export function Sources({ api, read, configure, sync, revision, refreshBatches }
   api: Api; read: boolean; configure: boolean; sync: boolean; revision: number; refreshBatches: () => void;
 }) {
   const [sourceRevision, setSourceRevision] = useState(0);
-  const sources = useResource<Source[]>(api, read || sync ? `${ingestionPath}/datasources` : null, sourceRevision);
+  const canListSources = read || sync || configure;
+  const sources = useResource<Source[]>(api, canListSources ? `${ingestionPath}/datasources` : null, sourceRevision);
+  const [editor, setEditor] = useState<Source | 'new'>();
+  const [removing, setRemoving] = useState<Source>();
+  const [notice, setNotice] = useState<string>();
+  const deletion = useMutation();
+  const reload = () => setSourceRevision((current) => current + 1);
 
   return <>
     <div className="ingestion-source-grid">
-      {configure && <ConfigureSource api={api} onSaved={() => setSourceRevision((current) => current + 1)} />}
-      {(read || sync) && <Panel title={sync ? '执行只读同步' : '已配置的只读数据源'}>
+      {configure && <div className="list-actions"><Button variant="primary" onClick={() => setEditor('new')}>配置只读数据源</Button></div>}
+      <Feedback message={notice} />
+      {canListSources && <Panel title={sync ? '执行只读同步' : '已配置的只读数据源'}>
         <ResourceState state={sources}>{(items) => items.length ? <>
-          <ul className="ingestion-source-list">{items.map((item) => <li key={item.datasource_id}>
-            <h3>{item.name}</h3><span>{dbNames[item.db_type]} · {item.source_system}</span>
-            {item.password_masked && <code aria-label="密码掩码">{item.password_masked}</code>}
-          </li>)}</ul>
+          <BusinessTable id="datasources" rows={items} rowKey="datasource_id" onRefresh={reload} columns={[
+            { title: '数据源名称', dataIndex: 'name', ellipsis: true },
+            { title: '来源系统', dataIndex: 'source_system' },
+            { title: '数据源类型', dataIndex: 'db_type', render: (_, item) => dbNames[item.db_type] },
+            { title: '凭据', key: 'credentials', render: (_, item) => item.password_masked && <code aria-label="密码掩码">{item.password_masked}</code> },
+            { title: '操作', key: 'actions', fixed: 'right', hideInTable: !configure, render: (_, item) => <div className="list-actions">
+              <Button aria-label={`编辑${item.name}`} onClick={() => setEditor(item)}>编辑</Button>
+              <Button aria-label={`删除${item.name}`} onClick={() => setRemoving(item)}>删除</Button>
+            </div> },
+          ]} />
           {sync && <SyncSource api={api} sources={items} refreshBatches={refreshBatches} />}
         </> : <p className="muted">当前工作空间还没有配置只读数据源。</p>}</ResourceState>
       </Panel>}
     </div>
+    {configure && editor && <ConfigureSource key={editor === 'new' ? 'new' : editor.datasource_id}
+      api={api} source={editor === 'new' ? undefined : editor} close={() => setEditor(undefined)} onSaved={() => {
+        setEditor(undefined);
+        setNotice('已保存只读数据源');
+        reload();
+      }} />}
+    {configure && removing && <ConfirmDialog title="删除数据源" onDismiss={deletion.pending ? undefined : () => setRemoving(undefined)}>
+      <p>删除「{removing.name}」后无法再同步，已落仓记录仍可查询。</p>
+      <Feedback error={deletion.result.error} />
+      <div className="form-actions"><Button disabled={deletion.pending} onClick={() => setRemoving(undefined)}>取消</Button>
+        <Button variant="danger" disabled={deletion.pending} onClick={() => void deletion.run(async () => {
+          await api(`${ingestionPath}/datasources/${removing.datasource_id}`, { method: 'DELETE' });
+          setRemoving(undefined);
+          setNotice('数据源已删除');
+          reload();
+        }, '')}>确认删除</Button></div>
+    </ConfirmDialog>}
     {read && <BatchLedger key={String(sync)} api={api} revision={revision} sync={sync} />}
   </>;
 }

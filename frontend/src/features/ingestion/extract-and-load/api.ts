@@ -1,4 +1,4 @@
-import { ApiError } from '../../../lib/api';
+import { ApiError, scopedSignal } from '../../../lib/api';
 
 export const ingestionPath = '/ingestion';
 
@@ -11,12 +11,18 @@ export type Cde = {
   sample_rows: Record<string, string | number | null>[];
 };
 
-export type DbType = 'postgresql' | 'sqlite';
-export const dbNames: Record<DbType, string> = { postgresql: 'PostgreSQL', sqlite: 'SQLite' };
+export type DbType = 'postgresql' | 'sqlite' | 'mssql' | 'mysql' | 'oracle' | 'feishu_bitable';
+export const dbNames: Record<DbType, string> = {
+  postgresql: 'PostgreSQL', sqlite: 'SQLite', mssql: 'SQL Server', mysql: 'MySQL', oracle: 'Oracle', feishu_bitable: '飞书多维表格',
+};
+
+export type BitableConfig = { modified_field: string; fingerprint_field: string; source_fingerprint: string };
 
 export type Source = {
-  datasource_id: number; source_system: string; name: string; db_type: DbType; password_masked: string;
+  datasource_id: number; source_system: string; name: string; db_type: DbType; password_masked?: string;
+  connector_config?: BitableConfig | null;
 };
+export type UploadPreview = { sheets: { sheet_name: string | null; columns: string[] }[] };
 
 export type Batch = {
   batch_id: number; source_system: string; target_table: string; row_count: number; status: string;
@@ -24,13 +30,15 @@ export type Batch = {
   created_at: string;
 };
 
-export type IngestionTransfer = (path: string, form?: FormData) => Promise<Response>;
+export type IngestionTransfer = (path: string, form?: FormData, request?: AbortSignal) => Promise<Response>;
 
-export function createIngestionTransfer(token: string, workspace: number, logout: () => void, signal?: AbortSignal): IngestionTransfer {
-  return async (path, form) => {
+export function createIngestionTransfer(token: string, workspace: number, logout: () => void, scope?: AbortSignal): IngestionTransfer {
+  return async (path, form, request) => {
+    const signal = scopedSignal(scope, request);
     signal?.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}`, 'X-Workspace-Id': String(workspace) });
-    const response = await fetch(`/api/v1${ingestionPath}${path}`, { headers, signal, method: form ? 'POST' : 'GET', body: form });
+    const response = await fetch(`/api/v1${ingestionPath}${path}`, { headers, signal, method: form ? 'POST' : 'GET', body: form,
+      cache: 'no-store', redirect: 'error' });
     signal?.throwIfAborted();
     if (!response.ok) {
       if (response.status === 401) logout();

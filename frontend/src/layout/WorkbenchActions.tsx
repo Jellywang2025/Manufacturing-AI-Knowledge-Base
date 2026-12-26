@@ -30,7 +30,7 @@ export function WorkbenchActions({ context }: { context: PageContext }) {
     <Notifications context={context} open={notifications} toggle={() => setNotifications((value) => !value)} icon={<Bell size={17} />} />
     {profile.is_fde_admin && <span className="fde-badge" title="FDE 实施视角 · 仅超管可见">
       <Shield size={14} aria-hidden="true" /><span>FDE 实施视角 · 仅超管可见</span></span>}
-    <PersonalMenu profile={profile} onLogout={context.logout} />
+    <PersonalMenu profile={profile} api={context.api} onLogout={context.logout} />
     {assistant && showAssistant && <WorkbenchDrawer title={assistantRoute.name} onDismiss={() => setAssistant(false)}>
       {location.pathname !== assistantRoute.path && <Link to={assistantRoute.path} onClick={() => setAssistant(false)}>打开对话工作台</Link>}
       <assistantRoute.Page context={context} />
