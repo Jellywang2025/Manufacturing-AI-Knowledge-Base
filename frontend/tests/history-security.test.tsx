@@ -1,12 +1,17 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
 
 type Reply = (url: URL, options?: RequestInit) => Response | Promise<Response>;
 
-function open(path: string, permissions: string[], reply: Reply, fde = false, currentPermissions = () => permissions) {
+function LocationProbe() {
+  return <output aria-label="工作台测试地址">{useLocation().search}</output>;
+}
+
+function open(path: string, permissions: string[], reply: Reply, fde = false, currentPermissions = () => permissions,
+  trackLocation = false) {
   const fetch = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     if (url.pathname === '/api/v1/auth/me') return Response.json({
@@ -20,13 +25,51 @@ function open(path: string, permissions: string[], reply: Reply, fde = false, cu
   });
   vi.stubGlobal('fetch', fetch);
   sessionStorage.setItem('makb.session', 'synthetic-history-security');
-  render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[path]}><App />{trackLocation && <LocationProbe />}</MemoryRouter>);
   return fetch;
 }
 
 const notFound = () => Response.json({ detail: '当前范围内没有这条记录' }, { status: 404 });
 const itemPage = (items: unknown[]) => Response.json({ items, total: items.length, offset: 0, limit: 20 });
 const day = '2026-12-01T00:00:00Z';
+
+test('复审隔离当前业务报告缓存，历史首次打开等待本次授权', async () => {
+  const path = '/api/v1/analysis/reports';
+  const report = { id: 7, title: '当前业务已缓存的共享报告', scene: 'fulfillment', generated_at: day,
+    saved_at: day, can_share: false };
+  let reads = 0;
+  let reject!: (response: Response) => void;
+  const renewed = new Promise<Response>((resolve) => { reject = resolve; });
+  open('/analysis/reports', ['analytics:report:read'], (url) => {
+    if (url.pathname === path) return Response.json([report]);
+    if (url.pathname === path + '/7') {
+      reads += 1;
+      return reads === 1 ? Response.json({ ...report, snapshot: null, data_notice: '已查阅报告内容' }) : renewed;
+    }
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([{
+      id: 7, kind: 'report', category: 'business', title: '共享历史记录', status: 'fulfillment',
+      created_at: day, actor_id: 17, parent_id: null,
+    }]);
+    return notFound();
+  });
+  const user = userEvent.setup();
+  try {
+    await user.click(await screen.findByRole('button', { name: report.title }));
+    expect(await screen.findByText('已查阅报告内容')).toBeVisible();
+    expect(reads).toBe(1);
+    await user.click(screen.getByRole('tab', { name: '历史记录' }));
+    await user.click(await screen.findByRole('button', { name: '查看 共享历史记录' }));
+    const detail = within(await screen.findByRole('dialog', { name: '已保存报告详情' }));
+    await waitFor(() => expect(reads).toBe(2));
+    expect(detail.queryByText(report.title)).not.toBeInTheDocument();
+    expect(detail.queryByRole('link', { name: '前往业务页面' })).not.toBeInTheDocument();
+    await act(async () => { reject(Response.json({ detail: '报告分享已撤回' }, { status: 403 })); });
+    expect(await detail.findByText('报告分享已撤回')).toBeVisible();
+    expect(detail.queryByText(report.title)).not.toBeInTheDocument();
+  } finally {
+    reject(notFound());
+  }
+});
 
 test.each(['allow', 'deny', 'late'] as const)('历史引用原页加载后复核整答与引用，处理 %s', async (outcome) => {
   const request = '/api/v1/knowledge/spaces/4/questions/7';
@@ -388,7 +431,7 @@ test.each(['version', 'activate', 'peer'] as const)('确认恢复草稿前重验
   const framework = screen.getByRole('checkbox', { name: '框架合同' });
   await user.click(framework);
   await user.click(await screen.findByRole('button', { name: '恢复为草稿' }));
-  const discard = await screen.findByRole('button', { name: '舍弃', exact: true });
+  const discard = await screen.findByRole('button', { name: /^舍弃$/ });
   const before = targetReads;
   revoked = true;
   await user.click(discard);
@@ -399,6 +442,74 @@ test.each(['version', 'activate', 'peer'] as const)('确认恢复草稿前重验
   const panel = screen.getByRole('region', { name: '恢复历史映射' });
   expect(await within(panel).findByRole('alert')).toBeVisible();
   expect(within(panel).queryByRole('button', { name: '恢复为草稿' })).not.toBeInTheDocument();
+});
+
+test('复审切至历史页签取消待授权恢复，晚到版本不覆盖草稿或地址', async () => {
+  let request: RequestInit | undefined;
+  let release!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  let hold = false;
+  open('/data/mapping?history.restore=7&history.q=保留查询', mappingGrants, (url, options) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+    if (url.pathname === mappingApi + '/versions/7') {
+      if (!hold) return Response.json(mappingVersion(7, 'framework'));
+      request = options;
+      return delayed;
+    }
+    if (url.pathname === mappingApi + '/versions/8') return Response.json(mappingVersion(8, 'direct'));
+    return mappingRequest(url);
+  }, false, () => mappingGrants, true);
+  const user = userEvent.setup();
+  try {
+    const restore = await screen.findByRole('button', { name: '恢复为草稿' });
+    hold = true;
+    await user.click(restore);
+    await waitFor(() => expect(request).toBeDefined());
+    const tab = screen.getByRole('tab', { name: '历史记录' });
+    await user.click(tab);
+    expect(tab).toHaveAttribute('aria-selected', 'true');
+    const address = screen.getByLabelText('工作台测试地址');
+    const selectedUrl = address.textContent;
+    await act(async () => { release(Response.json(mappingVersion(7, 'framework'))); });
+    expect(request?.signal?.aborted).toBe(true);
+    expect(tab).toHaveAttribute('aria-selected', 'true');
+    expect(address).toHaveTextContent(selectedUrl ?? '');
+    hold = false;
+    await user.click(screen.getByRole('tab', { name: '当前业务' }));
+    expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '框架合同' })).not.toBeChecked();
+  } finally {
+    release(notFound());
+  }
+});
+
+test('复审重新打开映射生效记录选最新版本，刷新后保留主动选中的精确版本', async () => {
+  let latest = 8;
+  open('/data/mapping', mappingGrants, (url) => {
+    if (url.pathname === mappingApi + '/versions') return Response.json(
+      [latest, 8, 7].filter((id, i, all) => all.indexOf(id) === i).map((id) => mappingVersion(id, 'direct')),
+    );
+    const id = Number(url.pathname.split('/').at(-1));
+    if ([7, 8, 9, 10].includes(id)) return Response.json(mappingVersion(id, 'direct'));
+    return mappingRequest(url);
+  });
+  const user = userEvent.setup();
+  const openArchive = () => user.click(screen.getByRole('button', { name: '生效记录' }));
+  const drawer = () => within(screen.getByRole('dialog', { name: '生效记录' }));
+  await screen.findByRole('button', { name: '生效记录' });
+  await openArchive();
+  expect(await drawer().findByText('来源: 合成生效版本 8')).toBeVisible();
+  await user.click(drawer().getByRole('button', { name: '关闭生效记录' }));
+  latest = 9;
+  await openArchive();
+  expect(await drawer().findByText('来源: 合成生效版本 9')).toBeVisible();
+  const select = drawer().getByLabelText('选择生效记录');
+  await user.selectOptions(select, '7');
+  expect(await drawer().findByText('来源: 合成生效版本 7')).toBeVisible();
+  latest = 10;
+  await user.click(drawer().getByRole('button', { name: '刷新记录' }));
+  expect(await drawer().findByText('来源: 合成生效版本 7')).toBeVisible();
+  expect(drawer().getByLabelText('选择生效记录')).toHaveValue('7');
 });
 
 test('UTC 浏览器跨午夜的列表和详情采用筛选及 CSV 的东八区业务日', async () => {

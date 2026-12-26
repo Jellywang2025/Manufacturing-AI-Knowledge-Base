@@ -137,9 +137,9 @@ export function HistoryArea({ context, pool, auditCategory }: {
         refresh={refresh} open={open} remote={remote}
         choose={mapping ? (slot, id) => change({ [slot]: String(id), compare: undefined }, 'record') : undefined}
         before={before} after={after} compare={() => change({ compare: '1' })} />}
-    {comparing && <MappingComparison key={before + '-' + after} context={context} before={before} after={after}
+    {comparing && <MappingComparison key={JSON.stringify([workspace.id, before, after])} context={context} before={before} after={after}
       revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({ compare: undefined })} />}
-    {selection && !comparing && <HistoryDetails key={selection.kind + ':' + selection.id + ':' + selection.parent}
+    {selection && !comparing && <HistoryDetails key={JSON.stringify([workspace.id, selection.kind, selection.id, selection.parent])}
       context={context} selection={selection} auditCategory={auditCategory}
       revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({}, 'record')} />}
   </section>;

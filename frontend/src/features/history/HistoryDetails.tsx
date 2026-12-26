@@ -1,5 +1,5 @@
 import { Alert, Button, Descriptions, Space, Spin, Typography } from 'antd';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { reportRead } from '../analytics/reports/api';
@@ -16,6 +16,7 @@ import type { PageContext } from '../../routes/page';
 import { paths } from '../../routes/registry';
 import { detailPath, historyNumber, historyQuery, type AuditCategory, type Changes, type HistorySelection } from './api';
 import { historyDate, sources, statusLabel, type Kind } from './catalog';
+import { useHistoryRequestApi } from './use-history-recheck';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
 type RecordData = Record<string, unknown>;
@@ -120,16 +121,17 @@ const accessRejected = (status: number | undefined) => status === 401 || status 
 export function MappingComparison({ context, before, after, revision, onAccessLost, close }: {
   context: PageContext; before: number; after: number; revision: number; onAccessLost: () => void; close: () => void;
 }) {
+  const api = useHistoryRequestApi(context.api);
   const versionRevision = mappingHistoryRevision(revision);
-  const older = useResource<Version>(context.api, endpoints + '/versions/' + before, versionRevision);
-  const newer = useResource<Version>(context.api, endpoints + '/versions/' + after, versionRevision);
-  const mayRestore = useMappingRestoreAccess(context.api, context.allows(activatePermission), revision);
-  const wrongVersion = (older.value !== undefined && older.value.id !== before)
-    || (newer.value !== undefined && newer.value.id !== after);
+  const older = useResource<Version>(api, endpoints + '/versions/' + before, versionRevision);
+  const newer = useResource<Version>(api, endpoints + '/versions/' + after, versionRevision);
+  const mayRestore = useMappingRestoreAccess(api, context.allows(activatePermission), revision);
+  const wrongVersion = (older.value !== undefined && older.value?.id !== before)
+    || (newer.value !== undefined && newer.value?.id !== after);
   const rejected = wrongVersion || accessRejected(older.errorStatus) || accessRejected(newer.errorStatus);
   useEffect(() => { if (rejected) onAccessLost(); }, [onAccessLost, rejected]);
   const error = older.error ?? newer.error ?? (wrongVersion ? '当前范围内没有指定的映射版本' : undefined);
-  const versions = older.value?.id === before && newer.value?.id === after
+  const versions = !older.pending && !newer.pending && older.value?.id === before && newer.value?.id === after
     ? [older.value, newer.value] as const : null;
   return <WorkbenchDrawer title="映射版本对比" size="compare" onDismiss={close}>
     {error ? <Alert showIcon type="error" message={error} /> : versions ? <>
@@ -161,31 +163,44 @@ function AnswerDetails({ answer, request, context, onAccessLost }: {
 }) {
   const [reading, setReading] = useState<Reading>({ phase: 'answer', answer });
   const active = useRef<AbortController>(null);
+  const generation = useRef(0);
+  const mounted = useRef(false);
   const api = context.api;
   const answerId = answer.id;
-  useEffect(() => () => active.current?.abort(), []);
-  const reject = useCallback((message: string) => {
+  const cancel = useCallback(() => {
+    generation.current += 1;
     active.current?.abort();
+  }, []);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; cancel(); };
+  }, [cancel]);
+  const reject = useCallback((message: string) => {
+    if (!mounted.current) return;
+    cancel();
     setReading({ phase: 'error', message });
     onAccessLost();
-  }, [onAccessLost]);
+  }, [cancel, onAccessLost]);
 
   const verify = useCallback(async (check?: CitationCheck) => {
-    active.current?.abort();
+    if (!mounted.current) return;
+    cancel();
     const controller = new AbortController();
     active.current = controller;
+    const attempt = generation.current;
     const signal = controller.signal;
+    const isCurrent = () => mounted.current && generation.current === attempt && !signal.aborted;
     if (!check?.anchor) setReading({ phase: 'loading' });
     try {
       const current = await api<Answer>(request, { signal });
-      signal.throwIfAborted();
+      if (!isCurrent()) return;
       if (current.id !== answerId) throw new ApiError(404, '当前回答不存在或无权访问');
       if (!check) {
         setReading({ phase: 'answer', answer: current });
         return;
       }
       const source = await api<Citation>(request + '/citations/' + check.id, { signal });
-      signal.throwIfAborted();
+      if (!isCurrent()) return;
       const anchor = check.anchor;
       if (source.id !== check.id || !current.citations.some((item) =>
         item.id === check.id && item.document_id === source.document_id)
@@ -197,11 +212,11 @@ function AnswerDetails({ answer, request, context, onAccessLost }: {
         ...current, citations: current.citations.map((item) => item.id === check.id ? source : item),
       } });
     } catch (error) {
-      if (signal.aborted) return;
+      if (!isCurrent()) return;
       if (error instanceof ApiError && accessRejected(error.status)) reject(error.message);
       else setReading({ phase: 'error', message: errorMessage(error) });
     }
-  }, [api, answerId, reject, request]);
+  }, [api, answerId, cancel, reject, request]);
 
   const source = reading.phase === 'preview' ? reading.source : undefined;
   const id = source?.id;
@@ -213,9 +228,10 @@ function AnswerDetails({ answer, request, context, onAccessLost }: {
     void verify({ id, anchor: { document_id: documentId, page_no: pageNo, preview_url: previewUrl } });
   }, [documentId, id, pageNo, previewUrl, verify]);
   const sourceLoading = useCallback(() => {
-    active.current?.abort();
+    if (!mounted.current) return;
+    cancel();
     setReading((current) => current.phase === 'preview' ? { ...current, ready: false } : current);
-  }, []);
+  }, [cancel]);
   const current = reading.phase === 'answer' || (reading.phase === 'preview' && reading.ready)
     ? reading.answer : undefined;
 
@@ -244,9 +260,10 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
 }) {
   const kind = selection.kind;
   const url = context.workspace ? detailPath(context.workspace.id, selection, auditCategory) : null;
-  const mayRestore = useMappingRestoreAccess(context.api, kind === 'mapping_version' && context.allows(activatePermission), revision);
-  const detail = useResource<unknown>(context.api, url, kind === 'mapping_version' ? mappingHistoryRevision(revision) : revision);
-  const data = exactRecord(detail.value, selection);
+  const api = useHistoryRequestApi(context.api);
+  const mayRestore = useMappingRestoreAccess(api, kind === 'mapping_version' && context.allows(activatePermission), revision);
+  const detail = useResource<unknown>(api, url, kind === 'mapping_version' ? mappingHistoryRevision(revision) : revision);
+  const data = detail.pending || detail.error ? undefined : exactRecord(detail.value, selection);
   const missing = detail.value !== undefined && !data;
   const rejected = missing || accessRejected(detail.errorStatus);
   useEffect(() => { if (rejected) onAccessLost(); }, [onAccessLost, rejected]);
