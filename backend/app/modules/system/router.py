@@ -785,11 +785,15 @@ def csv_cell(value: object) -> object:
 def export_audit_logs(request: Request, db: Database, query: AuditQuery) -> StreamingResponse:
     columns = tuple(AuditView.model_fields)
 
-    def stream() -> Iterator[str]:
+    def stream() -> Iterator[str | bytes]:
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer)
         writer.writerow(columns)
         yield "\ufeff" + buffer.getvalue()
+
+        max_rows, max_bytes = 256, 64 * 1024
+        chunk = bytearray()
+        chunk_rows = 0
         for row in db.scalars(query.order_by(*AUDIT_ORDER).execution_options(yield_per=500)):
             values = audit_view(request, row).model_dump(mode="json")
             values["diff"] = (
@@ -798,7 +802,18 @@ def export_audit_logs(request: Request, db: Database, query: AuditQuery) -> Stre
             buffer.seek(0)
             buffer.truncate()
             writer.writerow(csv_cell(values[column]) for column in columns)
-            yield buffer.getvalue()
+            line = buffer.getvalue().encode("utf-8")
+            if chunk and (chunk_rows == max_rows or len(chunk) + len(line) > max_bytes):
+                yield bytes(chunk)
+                chunk.clear()
+                chunk_rows = 0
+            if len(line) > max_bytes:
+                yield line
+            else:
+                chunk.extend(line)
+                chunk_rows += 1
+        if chunk:
+            yield bytes(chunk)
 
     return StreamingResponse(
         stream(),
