@@ -188,6 +188,18 @@ function AnswerDetails({ answer, request, context, reject }: {
     }
   }, [api, answerId, reject, request]);
 
+  useEffect(() => {
+    function recheck() {
+      if (document.visibilityState !== 'hidden') void verify();
+    }
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [verify]);
+
   const source = reading.phase === 'preview' ? reading.source : undefined;
   const id = source?.id;
   const documentId = source?.document_id;

@@ -96,6 +96,60 @@ test.each(['allow', 'deny', 'late'] as const)('历史引用原页加载后复核
   }
 });
 
+test.each(['focus', 'visibilitychange'] as const)('切回历史问答时清除已撤权的整答与原页，事件 %s', async (event) => {
+  const request = '/api/v1/knowledge/spaces/4/questions/7';
+  const preview = '/api/v1/knowledge/documents/8/preview';
+  const source = { id: 31, document_id: 8, filename: '当前合成依据.pdf', page_no: 1,
+    bbox: [0.1, 0.2, 0.3, 0.4], excerpt: '当前合成依据摘录', preview_url: preview + '?page=1' };
+  const other = { ...source, id: 32, document_id: 9, filename: '在另一会话撤权的依据.pdf' };
+  const answer = { id: 7, question: '该批签收多少件？', answer: '由两份资料核对的整答', citations: [source, other] };
+  let reads = 0;
+  let release!: (value: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { release = resolve; });
+  let visibility: DocumentVisibilityState = 'visible';
+  const getVisibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:synthetic-history-resume'; }
+    static revokeObjectURL() {}
+  });
+  open('/history?history.category=business&history.kind=question&history.record=question&history.id=7&history.parent=4',
+    ['knowledge:read'], (url) => {
+      if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+      if (url.pathname === request) {
+        reads += 1;
+        return reads <= 3 ? Response.json(answer) : delayed;
+      }
+      if (url.pathname === request + '/citations/31') return Response.json(source);
+      if (url.pathname === preview) return new Response(new Uint8Array([137, 80, 78, 71]), {
+        headers: { 'Content-Type': 'image/png', 'X-Page-Count': '1' },
+      });
+      return notFound();
+    });
+  const user = userEvent.setup();
+  try {
+    await user.click(await screen.findByRole('button', { name: /当前合成依据\.pdf/ }));
+    expect(await screen.findByText('当前合成依据摘录')).toBeVisible();
+    expect(reads).toBe(3);
+    if (event === 'visibilitychange') {
+      visibility = 'hidden';
+      await act(async () => { document.dispatchEvent(new Event(event)); });
+      expect(reads).toBe(3);
+    }
+    visibility = 'visible';
+    await act(async () => { (event === 'focus' ? window : document).dispatchEvent(new Event(event)); });
+    expect(reads).toBe(4);
+    expect(screen.queryByRole('dialog', { name: '引用证据' })).not.toBeInTheDocument();
+    expect(screen.queryByText(answer.answer)).not.toBeInTheDocument();
+    expect(screen.queryByText(source.excerpt)).not.toBeInTheDocument();
+    await act(async () => { release(Response.json({ detail: '另一份依据的权限已收回' }, { status: 404 })); });
+    expect(await screen.findByText('另一份依据的权限已收回')).toBeVisible();
+    expect(screen.queryByText(answer.answer)).not.toBeInTheDocument();
+  } finally {
+    release(notFound());
+    getVisibility.mockRestore();
+  }
+});
+
 test.each([true, false])('MCP 模块与总览的列表、详情和 CSV 各自沿用审计范围，模块=%s', async (module) => {
   const audit = '/api/v1/system/audit-logs';
   const common = { user_id: 17, actor_name: '合成经办人', created_at: day, ip: null, request_id: null, resource_id: null, diff: null };
