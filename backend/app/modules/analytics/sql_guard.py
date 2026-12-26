@@ -35,6 +35,19 @@ def column(name: str) -> exp.Column:
     return exp.column(name, quoted=True)
 
 
+def organization_filters(
+    context: PermissionContext, department_column: str | None, owner_column: str | None,
+) -> tuple[RawFilter, ...] | None:
+    if context.data_scope == DataScope.ALL:
+        return None
+    allowed: list[RawFilter] = []
+    if department_column and context.allowed_dept_ids:
+        allowed.append(RawFilter(department_column, frozenset(map(str, context.allowed_dept_ids))))
+    if owner_column and context.include_self and context.user_id is not None:
+        allowed.append(RawFilter(owner_column, (str(context.user_id),)))
+    return tuple(allowed)
+
+
 @dataclass(frozen=True)
 class ReadProjection:
     workspace_id: int
@@ -97,16 +110,10 @@ def checked_select(sql: str, access: QueryAccess, context: PermissionContext) ->
     elif not access.within_scope:
         raise ValueError("核对关联时必须限定已授权的对象编号")
 
-    organization = None
-    if context.data_scope != DataScope.ALL and access.within_scope:
-        allowed: list[RawFilter] = []
-        if access.department_column and context.allowed_dept_ids:
-            allowed.append(
-                RawFilter(access.department_column, frozenset(map(str, context.allowed_dept_ids)))
-            )
-        if access.owner_column and context.include_self and context.user_id is not None:
-            allowed.append(RawFilter(access.owner_column, (str(context.user_id),)))
-        organization = tuple(allowed)
+    organization = (
+        organization_filters(context, access.department_column, access.owner_column)
+        if access.within_scope else None
+    )
 
     fields: tuple[RawColumn, ...] = tuple(item.name for item in query.expressions)
     witnesses = ((ROW_NUMBER,) if access.include_identity else ()) + (

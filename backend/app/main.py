@@ -20,6 +20,7 @@ from app.infra.db import make_engine, make_session_factory, migrate
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
 from app.infra.worker_queue import Queue
+from app.modules.analytics.quick_search import router as quick_search_router
 from app.modules.analytics.router_overview import router as overview_router
 from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMISSIONS
 from app.modules.analytics.router_playbook import router as playbook_router
@@ -202,6 +203,7 @@ def create_app(
     app.include_router(system_router, prefix="/api/v1")
     app.include_router(history_router, prefix="/api/v1")
     app.include_router(sandbox_router, prefix="/api/v1")
+    app.include_router(quick_search_router, prefix="/api/v1")
     app.include_router(checklist_router, prefix="/api/v1")
     app.include_router(ingestion_router, prefix="/api/v1")
     app.include_router(quality_router, prefix="/api/v1")
