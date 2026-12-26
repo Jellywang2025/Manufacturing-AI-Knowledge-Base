@@ -43,39 +43,51 @@ test('KPI 表示服务端值，订单深链精确打开没有跟进标签的记�
 });
 
 test('金额按十进制尾数升降序排序并导出跨页匹配行', async () => {
-  let downloaded: Blob | undefined;
-  const capture = vi.fn((blob: Blob) => { downloaded = blob; return 'blob:test-precise'; });
+  const capture = vi.fn<(blob: Blob) => string>(() => 'blob:test-precise');
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: capture, revokeObjectURL: vi.fn() }));
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  const order = [2, 1, ...Array.from({ length: 22 }, (_, index) => index + 3)];
+  const ascending = Array.from({ length: 24 }, (_, index) => index + 1);
+  const descending = [...ascending].reverse();
+  const amount = (cents: number) => '10000000000000000.' + String(cents).padStart(2, '0');
+  const order = [2, 1, ...ascending.slice(2)];
   const records = order.map((cents) => ({
     id: `REC-${cents}`, contract_no: `REC-${cents}`, status: '已确认逾期' as const,
     due_date: null, payment_node: null, trigger_date: null, missing_items: [], paid_amount: null,
-    outstanding_amount: '10000000000000000.' + String(cents).padStart(2, '0'),
+    outstanding_amount: amount(cents),
     prepayment_status: null, can_supplement: false, source: null,
   }));
   render(setup({ ...available, receivables: records }));
   const user = userEvent.setup();
   const list = within(await screen.findByRole('region', { name: '回款催收' }));
   const header = list.getByRole('columnheader', { name: /未收/ });
+  const visibleNumbers = () => list.getAllByRole('row').flatMap((row) => {
+    const contract = within(row).queryByRole('button', { name: /^REC-\d+$/ });
+    return contract ? [contract.textContent] : [];
+  });
+  async function expectExport(call: number, expected: number[]) {
+    await user.click(list.getByRole('button', { name: '导出 CSV' }));
+    await waitFor(() => expect(capture).toHaveBeenCalledTimes(call));
+    const csv = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(capture.mock.calls[call - 1][0]);
+    });
+    expect(csv.split('\r\n').slice(1)).toEqual(expected.map((cents) =>
+      `"REC-${cents}","","${amount(cents)}","已确认逾期"`,
+    ));
+  }
   await user.click(header);
   expect(header).toHaveAttribute('aria-sort', 'ascending');
-  expect(within(list.getAllByRole('row')[1]).getByRole('button', { name: 'REC-1' })).toBeVisible();
+  expect(header).toHaveFocus();
+  expect(visibleNumbers()).toEqual(ascending.slice(0, 20).map((cents) => `REC-${cents}`));
   expect(list.queryByRole('button', { name: 'REC-24' })).not.toBeInTheDocument();
+  await expectExport(1, ascending);
   await user.click(header);
   expect(header).toHaveAttribute('aria-sort', 'descending');
-  expect(within(list.getAllByRole('row')[1]).getByRole('button', { name: 'REC-24' })).toBeVisible();
+  expect(header).toHaveFocus();
+  expect(visibleNumbers()).toEqual(descending.slice(0, 20).map((cents) => `REC-${cents}`));
   expect(list.queryByRole('button', { name: 'REC-1' })).not.toBeInTheDocument();
-  await user.click(list.getByRole('button', { name: '导出 CSV' }));
-  await waitFor(() => expect(capture).toHaveBeenCalledTimes(1));
-  const csv = await new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.readAsText(downloaded!);
-  });
-  expect(csv.split('\r\n').slice(1).map((row) => row.split(',')[0])).toEqual(
-    Array.from({ length: 24 }, (_, index) => `"REC-${24 - index}"`),
-  );
+  await expectExport(2, descending);
 });
 
 test('同页入口清除 URL 排序后表头、行序和导出同时恢复', async () => {

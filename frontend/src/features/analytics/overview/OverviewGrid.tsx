@@ -99,9 +99,14 @@ export function OverviewGrid<Row extends object>({
   const sort = columns.find(({ key }) => key === sortColumn);
   const order: Direction | null = direction === 'ascend' || direction === 'descend' ? direction : null;
   const urlSort = sort && order ? sort.key + ':' + order : '';
-  const [tableSort, setTableSort] = useState({ value: urlSort, revision: 0 });
-  // ProTable 只在挂载时读取默认排序。外部改写 URL 时重建表头，表内操作保留焦点。
-  if (tableSort.value !== urlSort) setTableSort({ value: urlSort, revision: tableSort.revision + 1 });
+  const [tableSort, setTableSort] = useState<{ urlValue: string; pendingSort?: string; revision: number }>({
+    urlValue: urlSort, revision: 0,
+  });
+  // ProTable 自己更新表内排序，路由稍后提交 URL。只有外部改写排序才需重建表头。
+  if (tableSort.urlValue !== urlSort) setTableSort({
+    urlValue: urlSort,
+    revision: tableSort.pendingSort === urlSort ? tableSort.revision : tableSort.revision + 1,
+  });
   function matchesKeyword(row: Row, query: string) {
     return columns.some(({ value }) => String(value(row) ?? '').toLocaleLowerCase().includes(query));
   }
@@ -137,7 +142,7 @@ export function OverviewGrid<Row extends object>({
     if (extra.action !== 'sort') return;
     const current = Array.isArray(sorter) ? sorter[0] : sorter;
     const value = current?.order ? String(current.columnKey) + ':' + current.order : '';
-    setTableSort({ value, revision: tableSort.revision });
+    setTableSort((currentSort) => ({ ...currentSort, pendingSort: value }));
     setField('sort', value ? [value] : []);
   };
 
