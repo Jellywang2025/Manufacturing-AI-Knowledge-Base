@@ -3,9 +3,9 @@ import type { ProColumns, ProTableProps } from '@ant-design/pro-components';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { Button, Feedback } from '../../../components/Controls';
-import { ApiError, errorMessage, scopedSignal, type Api } from '../../../lib/api';
+import { errorMessage, scopedSignal } from '../../../lib/api';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
-import { overviewPath, type Overview } from '../api';
+import type { Overview } from '../api';
 
 type Value = string | number | null | undefined;
 type Direction = 'ascend' | 'descend';
@@ -25,7 +25,7 @@ type Filters<Row> = {
 
 type Props<Row extends object> = {
   id: string;
-  api: Api;
+  loadForExport: () => Promise<Overview | undefined>;
   signal?: AbortSignal;
   data: Overview;
   selectRows: (overview: Overview) => Row[];
@@ -33,7 +33,6 @@ type Props<Row extends object> = {
   columns: Column<Row>[];
   filters?: Filters<Row>;
   empty: string;
-  onRevoked: (message: string) => void;
 };
 
 const collator = new Intl.Collator('zh-CN', { numeric: true });
@@ -84,13 +83,13 @@ function compare(a: Value, b: Value, numeric?: boolean) {
 }
 
 export function OverviewGrid<Row extends object>({
-  id, api, signal, data, selectRows, rowKey, columns, filters, empty, onRevoked,
+  id, loadForExport, signal, data, selectRows, rowKey, columns, filters, empty,
 }: Props<Row>) {
   const [params, , setParams] = useOptionalSearch();
   const [exportError, setExportError] = useState<string>();
   const [exporting, setExporting] = useState(false);
   const exportRequest = useRef<AbortController>(null);
-  useEffect(() => () => exportRequest.current?.abort(), [api]);
+  useEffect(() => () => exportRequest.current?.abort(), [signal]);
 
   const field = (name: string) => id + '.' + name;
   const term = (params.get(field('q')) ?? '').trim().toLocaleLowerCase();
@@ -154,16 +153,15 @@ export function OverviewGrid<Row extends object>({
     setExporting(true);
     setExportError(undefined);
     try {
-      const current = await api<Overview>(overviewPath, { signal: requestSignal });
+      const current = await loadForExport();
       requestSignal.throwIfAborted();
+      if (!current) return;
       const visible = filteredRows(current).filter((row) => matchesKeyword(row, term));
       if (visible.length) saveCsv(id, columns, visible);
       else setExportError('当前没有可导出的匹配记录。');
     } catch (error) {
       if (requestSignal.aborted) return;
-      const message = errorMessage(error);
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) onRevoked(message);
-      else setExportError(message);
+      setExportError(errorMessage(error));
     } finally {
       if (exportRequest.current === controller) exportRequest.current = null;
       if (!requestSignal.aborted) setExporting(false);

@@ -1,3 +1,4 @@
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import { Typography } from 'antd';
 import { EmptyJourney, NextStepLink, type NextStep } from '../../../components/empty/EmptyJourney';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
@@ -6,11 +7,11 @@ import { contractQuery } from '../../knowledge/contracts/api';
 import { scopedBusinessLink } from '../playbook/analysis-target';
 import { OverviewGrid } from './OverviewGrid';
 import { CalendarClock, ChevronRight, Package, Wallet } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
-import { type Api, errorMessage } from '../../../lib/api';
-import { useMutation, useResource } from '../../../lib/use-resource';
+import { ApiError, type Api, errorMessage, scopedSignal } from '../../../lib/api';
+import { makeQueryClient, useMutation, useResource } from '../../../lib/use-resource';
 import {
   type Amount, type AnalyticsApi, type Order, type Overview, type Priority, type Receivable,
   type SupplementAttachment, type SupplementInput, type SupplementRevision, type WorkOrder,
@@ -43,6 +44,7 @@ function StateLabel({ status }: { status: string }) {
 
 type Selection = { type: 'order' | 'receivable' | 'work'; key: string };
 type Risk = 'delayed' | 'overdue' | 'insufficient' | 'unallocated';
+const standaloneOverviewClient = makeQueryClient();
 const risks = new Set<string>(['delayed', 'overdue', 'insufficient', 'unallocated']);
 
 type Props = {
@@ -55,7 +57,8 @@ type Props = {
 export function OverviewPage(props: Props) {
   const { api, authorityKey } = props;
   const scope = useMemo(() => ({ key: authorityKey, api: ((path, options) => api(path, options)) as Api }), [api, authorityKey]);
-  return <OverviewSession key={scope.key} {...props} api={scope.api} />;
+  const sessionKey = JSON.stringify([scope.key, props.workspaceId, props.canRead]);
+  return <OverviewSession key={sessionKey} {...props} api={scope.api} />;
 }
 
 function OverviewSession({
@@ -76,8 +79,39 @@ function OverviewSession({
   const [settings, setSettings] = useState(false);
   const [pendingPriority, setPriority] = useState<Priority>();
   const [denied, setDenied] = useState<string>();
-  const state = useResource<Overview>(api, canRead && workspaceId !== null && !workspaceError && !denied ? overviewPath : null,
-    mutation.revision, true, true);
+  const [missingOrder, setMissingOrder] = useState(false);
+  const session = useId();
+  const client = useContext(QueryClientContext) ?? standaloneOverviewClient;
+  const queryKey = useMemo(() => ['analytics-overview', session, workspaceId], [session, workspaceId]);
+  const canLoad = canRead && workspaceId !== null && !workspaceError && !denied;
+  const latest = useQuery({
+    queryKey, enabled: canLoad, refetchOnWindowFocus: true,
+    queryFn: async ({ signal: request }) => {
+      const current = scopedSignal(signal, request);
+      const value = await api<Overview>(overviewPath, { signal: current });
+      current.throwIfAborted();
+      return value;
+    },
+  }, client);
+  const state = {
+    value: canLoad && !latest.isError ? latest.data : undefined,
+    error: latest.isError ? errorMessage(latest.error) : undefined,
+    pending: latest.isPending,
+  };
+  // 刷新和导出更新同一份授权概览，避免晚到的刷新恢复旧表格。
+  const { refetch } = latest;
+  const loadedRevision = useRef(mutation.revision);
+  useEffect(() => {
+    if (loadedRevision.current === mutation.revision || !canLoad) return;
+    loadedRevision.current = mutation.revision;
+    void refetch();
+  }, [canLoad, mutation.revision, refetch]);
+
+  async function loadForExport() {
+    if (!canLoad) return undefined;
+    const refreshed = await refetch({ cancelRefetch: true, throwOnError: true });
+    return refreshed.data;
+  }
   const transfer = useMemo(() => createAnalyticsApi(api, token, workspaceId, logout, signal), [api, token, workspaceId, logout, signal]);
   const detailRef = useRef<HTMLDivElement>(null);
   const data = workspaceError || state.error ? undefined : state.value;
@@ -98,6 +132,7 @@ function OverviewSession({
   }
 
   function select(next?: Selection) {
+    setMissingOrder(false);
     setSelection(next?.type === 'order' ? undefined : next);
     if (!orderNumber && next?.type !== 'order') return;
     const params = new URLSearchParams(search);
@@ -110,6 +145,7 @@ function OverviewSession({
   }
 
   function changeRisk(next: Risk) {
+    setMissingOrder(false);
     setSelection(undefined);
     const params = new URLSearchParams(search);
     for (const key of ['sales_order_no', 'orders.page', 'receivables.page', 'work.page']) params.delete(key);
@@ -118,11 +154,19 @@ function OverviewSession({
     setSearch(params);
   }
 
-  function revoke(message: string) {
-    setDenied(message);
+  const revoked = latest.error instanceof ApiError && (latest.error.status === 401 || latest.error.status === 403);
+  useEffect(() => {
+    if (!revoked || denied) return;
+    setDenied(errorMessage(latest.error));
     setSelection(undefined);
     setSettings(false);
-  }
+    client.removeQueries({ queryKey, exact: true });
+    if (orderNumber) {
+      const params = new URLSearchParams(search);
+      params.delete('sales_order_no');
+      setSearch(params);
+    }
+  }, [client, denied, latest.error, orderNumber, queryKey, revoked, search, setSearch]);
 
   const orders = selected?.type === 'order' ? data?.orders.filter((row) => row.sales_order_no === selected.key) : undefined;
   const order = orders?.length === 1 ? orders[0] : undefined;
@@ -133,6 +177,17 @@ function OverviewSession({
   useEffect(() => {
     if (order || work || receivable) detailRef.current?.focus({ preventScroll: true });
   }, [order, work, receivable]);
+  useEffect(() => {
+    if (!data || order || work || receivable) return;
+    if (orderNumber) {
+      setMissingOrder(true);
+      const params = new URLSearchParams(search);
+      params.delete('sales_order_no');
+      setSearch(params);
+    } else if (selection) {
+      setSelection(undefined);
+    }
+  }, [data, order, orderNumber, receivable, search, selection, setSearch, work]);
 
   return <div className="page-stack overview">
     <div className="page-heading overview-heading">
@@ -147,7 +202,7 @@ function OverviewSession({
       : !canRead ? <Feedback error="当前账号暂无经营预警查看权限。" />
         : denied ? <Feedback error={denied} />
           : <ResourceState state={state}>{(value) => {
-            const list = { data: value, api, signal, risk, onSelect: select, selected, onRevoked: revoke };
+            const list = { data: value, loadForExport, signal, risk, onSelect: select, selected };
             const orderList = <OrderList key="order" {...list} />;
             const paymentList = <ReceivableList key="receivable" {...list} />;
             const lists = priority === 'receivables_first' ? [paymentList, orderList] : [orderList, paymentList];
@@ -159,7 +214,7 @@ function OverviewSession({
                 {risk && <Button onClick={() => changeRisk(risk)}>清除风险筛选</Button>}
               </div>
               {!settings && <Feedback {...mutation.result} />}
-              {orderNumber && !order && <Feedback error="当前范围内无法唯一定位指定订单。" />}
+              {(missingOrder || (orderNumber && !order)) && <Feedback error="当前范围内无法唯一定位指定订单。" />}
               {value.mapping_version_id == null ? <EmptyJourney description="完成经营数据映射后即可查看预警。"
                 action={configureMapping} /> : <div className="overview-lists">
                 {risk === 'delayed' ? orderList : risk === 'overdue' || risk === 'insufficient' ? paymentList
@@ -181,7 +236,9 @@ function OverviewSession({
                       <OrderDetail item={order} />
                     </>}
                     {work && <WorkDetail item={work} />}
-                    {receivable && <ReceivableDetail key={receivable.id} item={receivable} api={api} transfer={transfer} workspaceId={workspaceId}
+                    {receivable && <ReceivableDetail
+                      key={[receivable.id, receivable.can_supplement, Boolean(receivable.source)].join(':')}
+                      item={receivable} api={api} transfer={transfer} workspaceId={workspaceId}
                       canPreviewContract={canPreviewContract} canAnalyze={canAnalyzeReceivables} canSupplement={canSupplement}
                       refresh={async () => { await mutation.run(async () => {}, '结算依据已保存'); }} />}
                   </div>
@@ -232,23 +289,22 @@ function orderStates(item: Order) {
 
 type ListProps = {
   data: Overview;
-  api: Api;
+  loadForExport: () => Promise<Overview | undefined>;
   signal?: AbortSignal;
   risk?: Risk;
   onSelect: (item: Selection) => void;
   selected?: Selection;
-  onRevoked: (message: string) => void;
 };
 
-function OrderList({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
+function OrderList({ data, loadForExport, signal, risk, onSelect, selected }: ListProps) {
   const selectRows = (overview: Overview) => overview.orders.filter((item) =>
     risk === 'delayed' ? item.labels.includes('已确认延期') : orderStates(item).length > 0);
   return <Panel title="订单跟进">
     <div className="overview-summary"><Package size={17} aria-hidden="true" /><span>需要跟进</span>
       <strong>{selectRows(data).length}</strong><span>单</span></div>
-    <OverviewGrid id="orders" data={data} api={api} signal={signal} selectRows={selectRows} rowKey="sales_order_no"
+    <OverviewGrid id="orders" data={data} loadForExport={loadForExport} signal={signal} selectRows={selectRows} rowKey="sales_order_no"
       filters={{ label: '订单标签', options: orderLabels, values: orderStates }}
-      empty="没有符合条件的订单。" onRevoked={onRevoked} columns={[
+      empty="没有符合条件的订单。" columns={[
         { title: '订单号', key: 'sales_order_no', value: (item) => item.sales_order_no,
           cell: (item) => <CopyableNumber value={item.sales_order_no}
             selected={selected?.type === 'order' && selected.key === item.sales_order_no}
@@ -262,16 +318,16 @@ function OrderList({ data, api, signal, risk, onSelect, selected, onRevoked }: L
       ]} />
     {!risk && data.work_orders.length > 0 && <div className="overview-work">
       <h3>合产工单</h3>
-      <WorkOrderGrid {...{ data, api, signal, onSelect, selected, onRevoked }} />
+      <WorkOrderGrid {...{ data, loadForExport, signal, onSelect, selected }} />
     </div>}
   </Panel>;
 }
 
-function WorkOrderGrid({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
-  return <OverviewGrid id="work" data={data} api={api} signal={signal}
+function WorkOrderGrid({ data, loadForExport, signal, risk, onSelect, selected }: ListProps) {
+  return <OverviewGrid id="work" data={data} loadForExport={loadForExport} signal={signal}
     selectRows={(overview) => risk === 'unallocated'
       ? overview.work_orders.filter((work) => Number(work.unallocated_quantity) > 0) : overview.work_orders}
-    rowKey="work_order_no" empty="没有符合条件的合产工单。" onRevoked={onRevoked} columns={[
+    rowKey="work_order_no" empty="没有符合条件的合产工单。" columns={[
       { title: '工单号', key: 'work_order_no', value: (work) => work.work_order_no,
         cell: (work) => <CopyableNumber value={work.work_order_no}
           selected={selected?.type === 'work' && selected.key === work.work_order_no}
@@ -285,7 +341,7 @@ function WorkOrderGrid({ data, api, signal, risk, onSelect, selected, onRevoked 
     ]} />;
 }
 
-function ReceivableList({ data, api, signal, risk, onSelect, selected, onRevoked }: ListProps) {
+function ReceivableList({ data, loadForExport, signal, risk, onSelect, selected }: ListProps) {
   const selectRows = (overview: Overview) => overview.receivables.filter(({ status }) => {
     if (risk === 'overdue') return status === '已确认逾期';
     if (risk === 'insufficient') return status === '资料不足·待补依据';
@@ -294,9 +350,9 @@ function ReceivableList({ data, api, signal, risk, onSelect, selected, onRevoked
   const count = selectRows(data).filter((row) => row.status !== '已结清').length;
   return <Panel title="回款催收">
     <div className="overview-summary"><Wallet size={17} aria-hidden="true" /><span>需要跟进</span><strong>{count}</strong><span>份合同</span></div>
-    <OverviewGrid id="receivables" data={data} api={api} signal={signal} selectRows={selectRows} rowKey="id"
+    <OverviewGrid id="receivables" data={data} loadForExport={loadForExport} signal={signal} selectRows={selectRows} rowKey="id"
       filters={{ label: '回款状态', options: receivableStatuses, values: (row) => row.status ? [row.status] : [] }}
-      empty="没有符合条件的回款记录。" onRevoked={onRevoked} columns={[
+      empty="没有符合条件的回款记录。" columns={[
         { title: '合同号', key: 'contract_no', value: (row) => row.contract_no,
           cell: (row) => <CopyableNumber value={row.contract_no}
             selected={selected?.type === 'receivable' && selected.key === row.id}

@@ -5,7 +5,7 @@ import type { Evidence, Snapshot } from './api';
 
 export type AnalysisTarget = { kind: 'order'; number: string }
   | { kind: 'contract'; number: string; recordId: string | null };
-export type ContractFact = { index: number; documents: number[] };
+export type ContractFact = { index: number; documents: number[]; signingDatePending?: boolean };
 
 export function scopedBusinessLink(path: string, query: URLSearchParams, workspace?: number | null) {
   if (workspace != null) query.set('workspace', String(workspace));
@@ -27,13 +27,38 @@ function clockMicros(clock: string) {
   return ((hours * 60 + minutes) * 60 + seconds) * microsPerSecond + Number(fraction.slice(0, 6).padEnd(6, '0'));
 }
 
+function isoWeekDate(year: string, week: number, weekday: number) {
+  if (week < 1 || week > 53 || weekday < 1 || weekday > 7) return undefined;
+  // ISO 第 1 周包含 1 月 4 日，周四所在年份决定第 53 周是否存在。
+  const fourth = new Date(year + '-01-04T00:00:00Z');
+  const monday = 4 - (fourth.getUTCDay() + 6) % 7 + (week - 1) * 7;
+  const thursday = new Date(fourth);
+  thursday.setUTCDate(monday + 3);
+  if (thursday.getUTCFullYear() !== Number(year)) return undefined;
+  fourth.setUTCDate(monday + weekday - 1);
+  return fourth.getUTCFullYear() >= 1 && fourth.getUTCFullYear() <= 9999 ? fourth : undefined;
+}
+
 function signingBusinessDay(value: string) {
-  const parsed = /^(\d{4})(-?)(\d{2})\2(\d{2})(?:[Tt ](.+))?$/.exec(value.trim());
-  if (!parsed) return undefined;
-  const [, year, , month, date, timestamp] = parsed;
-  const day = [year, month, date].join('-');
-  const midnight = new Date(day + 'T00:00:00Z');
-  if (year === '0000' || !Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return undefined;
+  const calendar = /^(\d{4})(-?)(\d{2})\2(\d{2})(?:[Tt ](.+))?$/u.exec(value.trim());
+  const isoWeek = /^(\d{4})(-?)W(\d{2})(?:\2([1-7]))?(?:[Tt ](.+))?$/u.exec(value.trim());
+  if (calendar?.[1] === '0000' || isoWeek?.[1] === '0000') return undefined;
+  let midnight: Date;
+  let timestamp: string | undefined;
+  if (calendar) {
+    const [, year, , month, date, time] = calendar;
+    const day = [year, month, date].join('-');
+    midnight = new Date(day + 'T00:00:00Z');
+    if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return undefined;
+    timestamp = time;
+  } else if (isoWeek) {
+    const [, year, , week, weekday = '1', time] = isoWeek;
+    const date = isoWeekDate(year, Number(week), Number(weekday));
+    if (!date) return undefined;
+    midnight = date;
+    timestamp = time;
+  } else return undefined;
+  const day = midnight.toISOString().slice(0, 10);
   if (!timestamp) return day;
 
   const zoneStart = timestamp.search(/[Z+-]/);
@@ -69,7 +94,7 @@ export async function verifyContractFact(
   const settlementIndex = matches.length === 1 && result.evidence.some((item) =>
     item.kind === 'settlement' && item.contract_no === target.number && item.record_id === target.recordId)
     ? matches[0].index : undefined;
-  const settlement = settlementIndex === undefined ? undefined : { index: settlementIndex, documents: [] };
+  let settlement: ContractFact | undefined = settlementIndex === undefined ? undefined : { index: settlementIndex, documents: [] };
   if (!mayReadLedger) return settlement;
 
   try {
@@ -79,11 +104,13 @@ export async function verifyContractFact(
     });
     const record = records.find((candidate) => candidate.id === target.recordId && candidate.contract_no === target.number);
     if (!record) return undefined;
-    // 台账可能缺少签约日。该情况下仍须用本次分析的原单关系或精确补录核实事实。
+    // 签约日未核实时，只有独立的原单关系或精确补录可确认记录身份。
+    const signingDatePending = record.signed_date == null;
     if (record.signed_date != null) {
       const signedDay = signingBusinessDay(record.signed_date);
       if (signedDay === undefined || signedDay > result.business_date) return undefined;
     }
+    if (settlement && signingDatePending) settlement = { ...settlement, signingDatePending };
     const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
     if (mapping?.id !== result.mapping_version_id) return settlement;
     // 台账识别物理来源，分析依据把实际采用的原单绑定到事实行。
@@ -100,7 +127,7 @@ export async function verifyContractFact(
     const sourceIndex = sourceUnique && facts.size === 1 ? [...facts][0] : undefined;
     if (settlementIndex !== undefined && sourceIndex !== undefined && settlementIndex !== sourceIndex) return undefined;
     const index = sourceIndex ?? settlementIndex;
-    if (index !== undefined) return { index, documents: record.documents.map(({ id }) => id) };
+    if (index !== undefined) return { index, documents: record.documents.map(({ id }) => id), signingDatePending };
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) throw error;

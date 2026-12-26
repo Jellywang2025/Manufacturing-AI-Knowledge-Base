@@ -161,6 +161,10 @@ test('多笔合同共享同一原单标识时列出候选并保留未核实提�
 
 test.each([
   { label: '纯日期', signed: '2026-12-10', resolved: true },
+  { label: 'ISO 周日期', signed: '2026-W50-4', resolved: true },
+  { label: '压缩 ISO 周日期带时区', signed: '2026W503T16:00:00Z', resolved: true },
+  { label: 'ISO 周日期跨入次日', signed: '2026-W50-4T16:00:00Z', resolved: false },
+  { label: '年份不存在的第 53 周', signed: '2025-W53-1', resolved: false },
   { label: '无时区日期时间', signed: '2026-12-10 23:59:00', resolved: true },
   { label: '东八区同日零点', signed: '2026-12-10T00:00:00+08:00', resolved: true },
   { label: 'UTC 前一日跨午夜', signed: '2026-12-09T16:00:00Z', resolved: true },
@@ -179,6 +183,8 @@ test.each([
   await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
   const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
   if (resolved) {
+    if (signed === null) expect(target.getByText('签约日待核')).toBeVisible();
+    else expect(target.queryByText('签约日待核')).not.toBeInTheDocument();
     expect(target.getByText('175.01')).toBeVisible();
     expect(target.getByRole('button', { name: '合同台账 · SRC-5' })).toBeVisible();
     expect(target.queryByText('73.01')).not.toBeInTheDocument();

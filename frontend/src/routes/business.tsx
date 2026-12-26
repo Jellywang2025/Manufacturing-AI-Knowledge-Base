@@ -4,7 +4,7 @@ import { configureOverview, readOverview, supplementOverview } from '../features
 import { playbookRead, receivablesRead } from '../features/analytics/playbook/api';
 import { scopedBusinessLink } from '../features/analytics/playbook/analysis-target';
 import { reportRead } from '../features/analytics/reports/api';
-import { publishPermission } from '../features/mcp-services/api';
+import { publishPermission, type RepairCode } from '../features/mcp-services/api';
 
 function canOpen(ctx: PageContext, pathname: string) {
   const route = routeAt(pathname);
@@ -23,10 +23,17 @@ function authorityKey(ctx: PageContext) {
 }
 
 function gapRepair(ctx: PageContext) {
-  if (!canOpen(ctx, paths.dataQuality) || !ctx.allows('ingestion:gap:read')) return undefined;
-  const query = new URLSearchParams({ section: 'gaps', gapStatus: 'open' });
-  if (ctx.profile.is_fde_admin && ctx.workspace) query.set('workspace', String(ctx.workspace.id));
-  return { to: paths.dataQuality + '?' + query, label: '去修复' };
+  const workspace = ctx.workspace?.id;
+  if (workspace == null || !canOpen(ctx, paths.dataQuality)) return undefined;
+  const canRead = ctx.allows('ingestion:gap:read');
+  const canReview = canRead || ctx.allows('ingestion:quality:read') || ctx.allows('ingestion:gap:write');
+  return (code: RepairCode, target: { gapId: number } | { repairRef: string }, name: string) => {
+    if ('gapId' in target ? !canRead : !canReview) return undefined;
+    const query = new URLSearchParams({ section: 'gaps', gapStatus: 'open', repairCode: code });
+    if ('gapId' in target) query.set('gapId', String(target.gapId));
+    else query.set('repairRef', target.repairRef);
+    return { to: scopedBusinessLink(paths.dataQuality, query, workspace), label: '去修复 · ' + name };
+  };
 }
 
 export const businessRoutes = {

@@ -79,6 +79,7 @@ function TargetFacts({ result, target, contract, onEvidence }: {
   const uncertainContract = target.kind === 'contract' && chosenIndex === undefined;
   const title = (target.kind === 'order' ? '所选订单 ' : '所选合同 ') + target.number;
   return <Panel title={title}>
+    {contract?.signingDatePending && <p className="analysis-warning">签约日待核</p>}
     {uncertainContract && <p className="analysis-warning">当前业务日及权限范围内无法核实所选合同的事实。</p>}
     {target.kind === 'order' && matches.length === 0 && <p className="muted">本次分析的可查范围内没有此单据的事实。</p>}
     {chosenIndex === undefined && matches.length > 0 && <>

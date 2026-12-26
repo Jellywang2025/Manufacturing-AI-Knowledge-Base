@@ -4,7 +4,7 @@ import { ConfirmDialog } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
-import { readinessPath, setPublication, type GapWarning, type Light, type Readiness } from '../api';
+import { readinessPath, setPublication, type GapWarning, type Light, type Readiness, type RepairCode } from '../api';
 import { CallAudit, EnterpriseAccess } from '../enterprise/EnterpriseAccess';
 import './publication.css';
 
@@ -16,18 +16,38 @@ const lightDescription: Record<Light, string> = {
   green: '数据映射和交付口径已就绪。',
 };
 
+type RepairLink = (code: RepairCode, target: { gapId: number } | { repairRef: string }, name: string) => NextStep | undefined;
+
+function warningLinks(state: Readiness, code: string, repair: RepairLink) {
+  const groups = state.repair_targets?.filter((item) => item.code === code);
+  if (groups?.length !== 1) return [];
+  const [group] = groups;
+  const links = group.gap_ids.flatMap((gapId) => {
+    const gap = state.gap_basis?.find((item) => item.id === gapId);
+    const link = gap && repair(group.code, { gapId }, gap.title + ' · 缺口编号 ' + gapId);
+    return link ? [link] : [];
+  });
+  for (const fact of group.facts) {
+    const label = 'shipment_no' in fact
+      ? '订单 ' + fact.sales_order_no + ' · 出库单 ' + fact.shipment_no : '合产工单 ' + fact.work_order_no;
+    const link = repair(group.code, { repairRef: fact.ref }, label);
+    if (link) links.push(link);
+  }
+  return links;
+}
+
 function Warnings({ warnings, showMessage = true, repair }: {
-  warnings: GapWarning[]; showMessage?: boolean; repair?: NextStep;
+  warnings: GapWarning[]; showMessage?: boolean; repair?: (code: string) => NextStep[];
 }) {
   return <ul className="mcp-findings">{warnings.map((warning) => <li key={warning.code}>
     {showMessage && <p>{warning.message}</p>}<p className="muted">{warning.limitation}</p>
-    {repair && <NextStepLink action={repair} />}
+    {repair?.(warning.code).map((action) => <p key={action.to}><NextStepLink action={action} /></p>)}
   </li>)}</ul>;
 }
 
 type Props = {
   api: Api; hasWorkspace: boolean; canPublish: boolean; canAudit: boolean; canManageTokens: boolean;
-  authorityKey?: string; repair?: { mapping?: NextStep; ruling?: NextStep; gap?: NextStep };
+  authorityKey?: string; repair?: { mapping?: NextStep; ruling?: NextStep; gap?: RepairLink };
 };
 
 export function McpPublication(props: Props) {
@@ -40,6 +60,7 @@ function PublicationSession({ api, hasWorkspace, canPublish, canAudit, canManage
   const [inspection, setInspection] = useState(0);
   const [confirm, setConfirm] = useState<Readiness>();
   const mutation = useMutation();
+  const repairGap = repair?.gap;
   const revision = inspection + mutation.revision;
   const readiness = useResource<Readiness>(api, hasWorkspace && canPublish ? readinessPath : null, revision, false, true);
 
@@ -74,7 +95,8 @@ function PublicationSession({ api, hasWorkspace, canPublish, canAudit, canManage
                 : ['missing_mapping', 'broken_primary_keys'].includes(blocker.code) ? repair?.mapping : undefined;
               return <li key={blocker.code}><p>{blocker.message}</p>{action && <NextStepLink action={action} />}</li>;
             })}</ul>}
-            {state.warnings.length > 0 && <Warnings warnings={state.warnings} repair={repair?.gap} />}
+            {state.warnings.length > 0 && <Warnings warnings={state.warnings}
+              repair={repairGap ? (code) => warningLinks(state, code, repairGap) : undefined} />}
             {!!state.gap_basis?.length && <details className="mcp-gap-basis">
               <summary>查看缺口台账详情</summary>
               <ul className="mcp-findings">{state.gap_basis.map((gap) => <li key={gap.id}>
