@@ -8,7 +8,7 @@ import { useOptionalSearch } from '../../lib/use-optional-search';
 import { usePagedResource, useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import {
-  auditPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, readHistoryFilters,
+  auditPath, detailPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, readHistoryFilters,
   kindCategory, readSelection, setSelection, type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
 } from './api';
 import {
@@ -22,6 +22,8 @@ import './history.css';
 
 const QualityTrend = lazy(async () => ({ default: (await import('./QualityTrend')).QualityTrend }));
 const field = historyQuery;
+const ledgerParameters = ['category', 'kind', 'page', 'size', 'record', 'id', 'parent', 'before', 'after', 'compare',
+  ...historyFilterFields];
 
 export function HistoryPage({ context }: { context: PageContext }) {
   return <div className="page-stack history-page">
@@ -41,12 +43,14 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const listRevision = revision + listInvalidations;
   const available = availableHistory(context.profile, pool);
   const permitted = categoryOrder.filter((category) => available.some((kind) => kindCategory(kind) === category));
-  const categoryParam = search.get(field('category'));
-  const requestedCategory = categoryOrder.find((category) => category === categoryParam);
-  const kindParam = search.get(field('kind'));
-  const recordParam = search.get(field('record'));
-  const deniedCategory = requestedCategory !== undefined && !permitted.includes(requestedCategory);
-  const deniedKind = kinds.some((kind) => (kind === kindParam || kind === recordParam) && !available.includes(kind));
+  const categoryValues = search.getAll(field('category'));
+  const kindValues = search.getAll(field('kind'));
+  const recordValues = search.getAll(field('record'));
+  const requestedCategory = categoryOrder.find((category) => category === categoryValues[0]);
+  const requestedKind = kinds.find((kind) => kind === kindValues[0]);
+  const requestedRecord = kinds.find((kind) => kind === recordValues[0]);
+  const deniedCategory = categoryOrder.some((category) => categoryValues.includes(category) && !permitted.includes(category));
+  const deniedKind = kinds.some((kind) => (kindValues.includes(kind) || recordValues.includes(kind)) && !available.includes(kind));
   const deniedTarget = deniedCategory || deniedKind;
   const requestedWorkspace = search.get('workspace');
   const workspace = context.workspace;
@@ -60,12 +64,27 @@ export function HistoryArea({ context, pool, auditCategory }: {
   if (deniedTarget) return <PageResult status={403} home="/" description="当前账号无权访问指定历史台账或记录" />;
   if (!available.length) return <Alert type="warning" showIcon message="403 · 当前账号没有历史查看权限" />;
 
-  const category = requestedCategory ?? permitted[0];
+  const targetKind = requestedKind ?? requestedRecord;
+  const category = requestedCategory ?? (targetKind ? kindCategory(targetKind) : permitted[0]);
   const candidates = available.filter((kind) => kindCategory(kind) === category);
-  const requested = candidates.find((kind) => kind === kindParam);
+  const requested = candidates.find((kind) => kind === requestedKind);
   const kind = requested ?? (pool || candidates.length === 1 ? candidates[0] : undefined);
   const selection = readSelection(search, kind ? [kind] : candidates);
-  const { page, limit, offset } = historyPaging(search);
+  const { page, limit, offset, invalid: invalidPaging } = historyPaging(search);
+
+  const hasDetailTarget = recordValues.length > 0 || search.has(field('id')) || search.has(field('parent'));
+  const invalidDetail = hasDetailTarget && (!selection || !detailPath(workspace.id, selection, auditCategory)
+    || (search.has(field('parent')) && selection.parent === undefined));
+  const repeated = ledgerParameters.some((name) => search.getAll(field(name)).length > 1);
+  const invalidCategory = categoryValues.length > 0 && !requestedCategory;
+  const invalidKind = kindValues.length > 0 && !requested;
+  const addressError = [
+    repeated && '链接含有重复的历史参数',
+    invalidCategory && '历史类别无效',
+    invalidKind && '记录类型与当前历史类别不匹配',
+    invalidPaging && '历史分页参数无效',
+    invalidDetail && '历史记录参数无效',
+  ].filter(Boolean).join('。') || undefined;
 
   function change(values: Record<string, string | undefined>, clear?: 'all' | 'record') {
     const next = new URLSearchParams(search);
@@ -98,8 +117,10 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const after = historyNumber(search.get(field('after')));
   const comparing = mapping && before !== undefined && after !== undefined && before !== after
     && search.get(field('compare')) === '1';
-  const filters = readHistoryFilters(search, audit);
-  const filter = historyFilter(filters, audit, auditCategory);
+  const statuses = historyStatuses(kind ? [kind] : candidates);
+  const filters = readHistoryFilters(search, audit, statuses);
+  const validFilters = !addressError && Object.keys(filters.errors).length === 0;
+  const filter = historyFilter(filters.values, audit, auditCategory);
   const list = new URLSearchParams(filter);
   list.set('limit', String(limit));
   list.set('offset', String(offset));
@@ -115,7 +136,16 @@ export function HistoryArea({ context, pool, auditCategory }: {
   };
   const auditFilter = filter.toString();
   const filterVersion = JSON.stringify([workspace.id, category, kind, auditCategory,
-    historyFilterFields.map((name) => search.getAll(field(name)))]);
+    (addressError ? ledgerParameters : historyFilterFields).map((name) => search.getAll(field(name)))]);
+
+  function resetFilters() {
+    if (addressError) {
+      change({ category: invalidCategory || categoryValues.length > 1 ? undefined : requestedCategory,
+        kind: invalidKind || kindValues.length > 1 ? undefined : requestedKind }, 'all');
+      return;
+    }
+    change({ ...Object.fromEntries(historyFilterFields.map((name) => [name, undefined])), page: undefined }, 'record');
+  }
 
   return <section className="history-area" aria-label="历史台账">
     {permitted.length > 1 && <div className="history-categories" role="group" aria-label="历史类别">
@@ -133,26 +163,29 @@ export function HistoryArea({ context, pool, auditCategory }: {
         onChange={(value) => change({ kind: value === 'all' ? undefined : value }, 'all')} />
     </div>}
     <HistoryFilters key={filterVersion} search={search} filters={filters} audit={audit} actor={actor}
-      statuses={historyStatuses(kind ? [kind] : candidates)} apply={(values) => change({ ...values, page: undefined }, 'record')} />
-    {category === 'quality' && <Suspense fallback={<Spin aria-label="正在加载体检趋势" />}>
-      <QualityTrend api={context.api} revision={revision} />
-    </Suspense>}
-    {audit ? <AuditTable key={workspace.id} context={context} url={auditPath + '?' + list}
-      revision={listRevision} refresh={refresh} open={(auditRow) => open({
-        category: 'audit', kind: 'audit', id: auditRow.id, title: auditRow.action_label, status: auditRow.action,
-        created_at: auditRow.created_at, actor_id: auditRow.user_id, parent_id: null,
-      })}
-      toolbar={[<AuditExport key={auditFilter} context={context} filter={auditFilter} />]} remote={remote} />
-      : <RecordsTable context={context} category={category}
-        url={'/workspaces/' + workspace.id + '/history?' + list} revision={listRevision}
-        refresh={refresh} open={open} remote={remote}
-        choose={mapping ? (slot, id) => change({ [slot]: String(id), compare: undefined }, 'record') : undefined}
-        before={before} after={after} compare={() => change({ compare: '1' })} />}
-    {comparing && <MappingComparison key={JSON.stringify([workspace.id, before, after])} context={context} before={before} after={after}
-      revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({ compare: undefined })} />}
-    {selection && !comparing && <HistoryDetails key={JSON.stringify([workspace.id, selection.kind, selection.id, selection.parent])}
-      context={context} selection={selection} auditCategory={auditCategory}
-      revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({}, 'record')} />}
+      statuses={statuses} addressError={addressError} reset={resetFilters}
+      apply={(values) => change({ ...values, page: undefined }, 'record')} />
+    {validFilters && <>
+      {category === 'quality' && <Suspense fallback={<Spin aria-label="正在加载体检趋势" />}>
+        <QualityTrend api={context.api} revision={revision} />
+      </Suspense>}
+      {audit ? <AuditTable key={workspace.id} context={context} url={auditPath + '?' + list}
+        revision={listRevision} refresh={refresh} open={(auditRow) => open({
+          category: 'audit', kind: 'audit', id: auditRow.id, title: auditRow.action_label, status: auditRow.action,
+          created_at: auditRow.created_at, actor_id: auditRow.user_id, parent_id: null,
+        })}
+        toolbar={[<AuditExport key={auditFilter} context={context} filter={auditFilter} />]} remote={remote} />
+        : <RecordsTable context={context} category={category}
+          url={'/workspaces/' + workspace.id + '/history?' + list} revision={listRevision}
+          refresh={refresh} open={open} remote={remote}
+          choose={mapping ? (slot, id) => change({ [slot]: String(id), compare: undefined }, 'record') : undefined}
+          before={before} after={after} compare={() => change({ compare: '1' })} />}
+      {comparing && <MappingComparison key={JSON.stringify([workspace.id, before, after])} context={context} before={before} after={after}
+        revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({ compare: undefined })} />}
+      {selection && !comparing && <HistoryDetails key={JSON.stringify([workspace.id, selection.kind, selection.id, selection.parent])}
+        context={context} selection={selection} auditCategory={auditCategory}
+        revision={revision} onAccessLost={refreshListAfterDenial} close={() => change({}, 'record')} />}
+    </>}
   </section>;
 }
 

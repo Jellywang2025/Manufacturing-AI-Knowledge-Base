@@ -21,41 +21,75 @@ const field = historyQuery;
 export function historyNumber(value: string | null, max = 2_147_483_647) {
   if (!value || !/^[1-9]\d*$/.test(value)) return;
   const number = Number(value);
-  if (number <= max) return number;
+  if (number <= max && String(number) === value) return number;
 }
 
 export const historySizes = [20, 50, 100];
 export function historyPaging(search: URLSearchParams) {
-  const requested = historyNumber(search.get(field('size')));
-  const limit = requested && historySizes.includes(requested) ? requested : 20;
-  const page = historyNumber(search.get(field('page')), Math.floor(2_147_483_647 / limit) + 1) ?? 1;
-  return { page, limit, offset: (page - 1) * limit };
+  const sizeValue = search.get(field('size'));
+  const pageValue = search.get(field('page'));
+  const requestedSize = historyNumber(sizeValue);
+  const supportedSize = requestedSize !== undefined && historySizes.includes(requestedSize);
+  const limit = supportedSize ? requestedSize : 20;
+  const requestedPage = historyNumber(pageValue, Math.floor(2_147_483_647 / limit) + 1);
+  const page = requestedPage ?? 1;
+  const invalid = (sizeValue !== null && !supportedSize) || (pageValue !== null && requestedPage === undefined);
+  return { page, limit, offset: (page - 1) * limit, invalid };
 }
 
 export const historyFilterFields = ['q', 'status', 'actor', 'from', 'to'] as const;
 type HistoryFilterField = (typeof historyFilterFields)[number];
 export type HistoryFilterValues = Partial<Record<HistoryFilterField, string>>;
 type HistoryFilterInput = Partial<Record<HistoryFilterField, string | null>>;
+type HistoryFilterErrors = Partial<Record<HistoryFilterField, string>>;
 
-function historyDay(value: string | null | undefined) {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return;
-  const day = new Date(value + 'T00:00:00Z');
-  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== value) return;
-  return value;
+const dayStart = 'T00:00:00+08:00';
+const dayEnd = 'T23:59:59.999999+08:00';
+const unsupportedText = /[\p{Cc}\u2028\u2029]/u;
+
+function historyDay(value: string | null | undefined, boundary: string) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) return;
+  const calendar = new Date(value + 'T00:00:00Z');
+  if (Number.isNaN(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== value) return;
+  const utcYear = new Date(value + boundary).getUTCFullYear();
+  if (utcYear >= 1 && utcYear <= 9999) return value;
 }
 
-export function normalizeHistoryFilters(values: HistoryFilterInput, audit: boolean): HistoryFilterValues {
-  return {
-    q: values.q?.trim().slice(0, 120) || undefined,
-    status: values.status?.trim().slice(0, audit ? 80 : 120) || undefined,
-    actor: historyNumber(values.actor ?? null)?.toString(),
-    from: historyDay(values.from),
-    to: historyDay(values.to),
+function singleLine(value: string | null | undefined, limit: number) {
+  if (!value || unsupportedText.test(value)) return;
+  const clipped = value.trim().slice(0, limit);
+  if (!clipped) return;
+  // 统一为请求编码的字符串，保留旧截断位置产生的替代字符及末尾空格。
+  return new URLSearchParams({ value: clipped }).get('value') ?? undefined;
+}
+
+export function normalizeHistoryFilters(input: HistoryFilterInput, audit: boolean, statuses: readonly string[]) {
+  const status = singleLine(input.status, audit ? 80 : 120);
+  const values: HistoryFilterValues = {
+    q: singleLine(input.q, 120),
+    status: audit || (status !== undefined && statuses.includes(status)) ? status : undefined,
+    actor: historyNumber(input.actor ?? null)?.toString(),
+    from: historyDay(input.from, dayStart),
+    to: historyDay(input.to, dayEnd),
   };
+  const messages: Record<HistoryFilterField, string> = {
+    q: '关键词须为非空单行文本，不能含换行或控制字符',
+    status: audit ? '动作代码须为非空单行文本，不能含换行或控制字符' : '请选择当前台账支持的状态',
+    actor: '请输入 1 至 2147483647 的规范整数编号',
+    from: '开始日期须为有效日历日期，且东八区起点转 UTC 后可表示',
+    to: '结束日期须为有效日历日期，且东八区终点转 UTC 后可表示',
+  };
+  const errors: HistoryFilterErrors = {};
+  for (const name of historyFilterFields) {
+    if (input[name] != null && values[name] === undefined) errors[name] = messages[name];
+  }
+  if (values.from && values.to && values.from > values.to) errors.to = '开始日期不得晚于结束日期';
+  return { values, errors };
 }
 
-export function readHistoryFilters(search: URLSearchParams, audit: boolean) {
-  return normalizeHistoryFilters(Object.fromEntries(historyFilterFields.map((name) => [name, search.get(field(name))])), audit);
+export function readHistoryFilters(search: URLSearchParams, audit: boolean, statuses: readonly string[]) {
+  const input = Object.fromEntries(historyFilterFields.map((name) => [name, search.get(field(name))]));
+  return normalizeHistoryFilters(input, audit, statuses);
 }
 
 export function historyFilter(values: HistoryFilterValues, audit: boolean, auditCategory?: AuditCategory) {
@@ -63,8 +97,8 @@ export function historyFilter(values: HistoryFilterValues, audit: boolean, audit
   if (audit && auditCategory) params.set('category', auditCategory);
   const { actor, from, to, status, q } = values;
   if (actor) params.set(audit ? 'user_id' : 'actor_id', actor);
-  if (from) params.set(audit ? 'start_at' : 'from', from + 'T00:00:00+08:00');
-  if (to) params.set(audit ? 'end_at' : 'to', to + 'T23:59:59.999999+08:00');
+  if (from) params.set(audit ? 'start_at' : 'from', from + dayStart);
+  if (to) params.set(audit ? 'end_at' : 'to', to + dayEnd);
   if (status) params.set(audit ? 'action' : 'status', status);
   if (q) params.set('q', q);
   return params;
