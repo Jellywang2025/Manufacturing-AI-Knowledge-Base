@@ -139,6 +139,7 @@ def raw_text(values: list[object], index: int | None) -> str | None:
 type ContractRowReader = Callable[
     [Binding, tuple[str, ...], str, str, set[int] | None], Iterable[tuple[object, ...]]
 ]
+type HistoricalDrafts = dict[int, tuple[Draft, frozenset[tuple[str, int]]]]
 
 
 def projected_contracts(
@@ -278,6 +279,8 @@ def conflicting_digests(
     current: list[ProjectedContract],
     read_rows: ContractRowReader | None = None,
     timeline: Sequence[MappingVersion] | None = None,
+    *,
+    historical_drafts: HistoricalDrafts | None = None,
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, len(row.columns)) for row in current}
@@ -293,13 +296,18 @@ def conflicting_digests(
         {successor.id for successor in timeline[1:] if successor.contract_history is None},
     )
     bare_owners: dict[str, int | str | None] = {}
+    drafts = historical_drafts if historical_drafts is not None else {}
     for prior, successor in pairwise(timeline):
-        draft = Draft.model_validate(prior.public_draft)
+        if prior.id not in drafts:
+            draft = Draft.model_validate(prior.public_draft)
+            prior_layouts = frozenset(
+                (binding.source.table_name, len(fields))
+                for binding, fields in contract_projections(draft)
+            )
+            drafts[prior.id] = (draft, prior_layouts)
+        draft, prior_layouts = drafts[prior.id]
         # 原始键含来源表及投影宽度，其他布局不会产生当前标识。
-        if not any(
-            (binding.source.table_name, len(fields)) in layouts
-            for binding, fields in contract_projections(draft)
-        ):
+        if layouts.isdisjoint(prior_layouts):
             continue
         visible = historical_batches(prior, successor, batches, audit_order)
         if not visible:
@@ -356,6 +364,8 @@ def contract_page_candidates(
     if not numbers:
         return {}
     timeline = contract_timeline(db, version)
+    # 版本链只在本页有效；每个编号仍单独核对历史批次、重复及冲突。
+    historical_drafts: HistoricalDrafts = {}
     row_cache: dict[tuple[str, int | None, str | None, tuple[str, ...], str],
                     dict[str, list[tuple[object, ...]]]] = {}
 
@@ -378,7 +388,10 @@ def contract_page_candidates(
         )
 
     selected = {
-        number: identified_contracts(db, warehouse, version, draft, number, read_rows=rows, timeline=timeline)
+        number: identified_contracts(
+            db, warehouse, version, draft, number, read_rows=rows, timeline=timeline,
+            historical_drafts=historical_drafts,
+        )
         for number in numbers
     }
     names = customers(warehouse, draft, {
@@ -406,11 +419,14 @@ def identified_contracts(
     *,
     read_rows: ContractRowReader | None = None,
     timeline: Sequence[MappingVersion] | None = None,
+    historical_drafts: HistoricalDrafts | None = None,
 ) -> list[tuple[ProjectedContract, str]]:
     rows = projected_contracts(warehouse, draft, number, read_rows=read_rows)
     if not rows:
         return []
-    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows, timeline)
+    conflicts = conflicting_digests(
+        db, warehouse, version, number, rows, read_rows, timeline, historical_drafts=historical_drafts,
+    )
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     records = []
     for row in rows:

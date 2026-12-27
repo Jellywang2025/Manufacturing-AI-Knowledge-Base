@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import lru_cache
 from hashlib import sha256
 from heapq import merge
 from itertools import batched
@@ -139,6 +140,30 @@ class RawFilter:
     values: Collection[str]
 
 
+def _raw_table_definition(schema: str | None, name: str, columns: tuple[str, ...]) -> sa.Table:
+    return sa.Table(
+        name,
+        sa.MetaData(),
+        sa.Column("source_system", sa.Text, nullable=False),
+        sa.Column("raw_doc_no", sa.Text, nullable=False),
+        sa.Column("ingest_batch_id", sa.BigInteger, primary_key=True),
+        sa.Column("ingested_at", sa.DateTime, nullable=False),
+        sa.Column(ROW_NUMBER.value, sa.BigInteger, primary_key=True),
+        sa.Column(FINGERPRINT.value, sa.String(64), nullable=False),
+        *(sa.Column(_physical_column(column), sa.Text, quote=True) for column in columns),
+        schema=schema,
+        quote=True,
+    )
+
+
+@lru_cache(maxsize=256)
+def _quality_table_definition(
+    _dialect: tuple[str, str], schema: str | None, name: str, columns: tuple[str, ...],
+) -> sa.Table:
+    # SQLAlchemy 的编译键包含 Table 对象本身。仅缓存无连接和数据的定型表定义。
+    return _raw_table_definition(schema, name, columns)
+
+
 class RawWorkspace:
     """SQLAlchemy 事务由调用者管理，读取和原始行与业务元数据一起可见。"""
 
@@ -242,19 +267,7 @@ class RawWorkspace:
             raise ValueError("原始层批次尚未迁移或落仓回执缺失")
 
     def _relation(self, layout: RawLayout) -> sa.Table:
-        return sa.Table(
-            self._table_name(layout.physical),
-            sa.MetaData(),
-            sa.Column("source_system", sa.Text, nullable=False),
-            sa.Column("raw_doc_no", sa.Text, nullable=False),
-            sa.Column("ingest_batch_id", sa.BigInteger, primary_key=True),
-            sa.Column("ingested_at", sa.DateTime, nullable=False),
-            sa.Column(ROW_NUMBER.value, sa.BigInteger, primary_key=True),
-            sa.Column(FINGERPRINT.value, sa.String(64), nullable=False),
-            *(sa.Column(_physical_column(name), sa.Text, quote=True) for name in layout.columns),
-            schema=self.schema,
-            quote=True,
-        )
+        return _raw_table_definition(self.schema, self._table_name(layout.physical), layout.columns)
 
     def lock_writes(self, key: int) -> None:
         if self.postgres:
@@ -560,8 +573,14 @@ class RawWorkspace:
         fields = ("ingest_batch_id", "raw_doc_no", *columns)
         branches = []
         witness = (FINGERPRINT.value,) if include_fingerprint else ()
+        dialect = self.connection.dialect
         for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
-            relation = self._relation(layout)
+            relation = _quality_table_definition(
+                (dialect.name, dialect.driver),
+                self.schema,
+                self._table_name(layout.physical),
+                layout.columns,
+            )
             actual = {
                 name.casefold(): relation.c[_physical_column(name)] for name in layout.columns
             }
