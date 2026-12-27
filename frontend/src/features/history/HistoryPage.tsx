@@ -8,7 +8,7 @@ import { useOptionalSearch } from '../../lib/use-optional-search';
 import { usePagedResource, useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import {
-  auditPath, downloadAudit, historyFilter, historyNumber, historyPaging, historyQuery,
+  auditPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, readHistoryFilters,
   kindCategory, readSelection, setSelection, type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
 } from './api';
 import {
@@ -98,7 +98,8 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const after = historyNumber(search.get(field('after')));
   const comparing = mapping && before !== undefined && after !== undefined && before !== after
     && search.get(field('compare')) === '1';
-  const filter = historyFilter(search, audit, auditCategory);
+  const filters = readHistoryFilters(search, audit);
+  const filter = historyFilter(filters, audit, auditCategory);
   const list = new URLSearchParams(filter);
   list.set('limit', String(limit));
   list.set('offset', String(offset));
@@ -113,7 +114,8 @@ export function HistoryArea({ context, pool, auditCategory }: {
       change({ page: next === 1 ? undefined : String(next), size: size === 20 ? undefined : String(size) }, 'record'),
   };
   const auditFilter = filter.toString();
-  const filterVersion = [category, kind, auditFilter].join('|');
+  const filterVersion = JSON.stringify([workspace.id, category, kind, auditCategory,
+    historyFilterFields.map((name) => search.getAll(field(name)))]);
 
   return <section className="history-area" aria-label="历史台账">
     {permitted.length > 1 && <div className="history-categories" role="group" aria-label="历史类别">
@@ -130,7 +132,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
         ]}
         onChange={(value) => change({ kind: value === 'all' ? undefined : value }, 'all')} />
     </div>}
-    <HistoryFilters key={filterVersion} search={search} audit={audit} actor={actor}
+    <HistoryFilters key={filterVersion} search={search} filters={filters} audit={audit} actor={actor}
       statuses={historyStatuses(kind ? [kind] : candidates)} apply={(values) => change({ ...values, page: undefined }, 'record')} />
     {category === 'quality' && <Suspense fallback={<Spin aria-label="正在加载体检趋势" />}>
       <QualityTrend api={context.api} revision={revision} />

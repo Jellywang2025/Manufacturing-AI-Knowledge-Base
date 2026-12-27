@@ -32,26 +32,41 @@ export function historyPaging(search: URLSearchParams) {
   return { page, limit, offset: (page - 1) * limit };
 }
 
-function dayBoundary(value: string, end: boolean) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return;
+export const historyFilterFields = ['q', 'status', 'actor', 'from', 'to'] as const;
+type HistoryFilterField = (typeof historyFilterFields)[number];
+export type HistoryFilterValues = Partial<Record<HistoryFilterField, string>>;
+type HistoryFilterInput = Partial<Record<HistoryFilterField, string | null>>;
+
+function historyDay(value: string | null | undefined) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return;
   const day = new Date(value + 'T00:00:00Z');
   if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== value) return;
-  return value + (end ? 'T23:59:59.999999' : 'T00:00:00') + '+08:00';
+  return value;
 }
 
-export function historyFilter(search: URLSearchParams, audit: boolean, auditCategory?: AuditCategory) {
+export function normalizeHistoryFilters(values: HistoryFilterInput, audit: boolean): HistoryFilterValues {
+  return {
+    q: values.q?.trim().slice(0, 120) || undefined,
+    status: values.status?.trim().slice(0, audit ? 80 : 120) || undefined,
+    actor: historyNumber(values.actor ?? null)?.toString(),
+    from: historyDay(values.from),
+    to: historyDay(values.to),
+  };
+}
+
+export function readHistoryFilters(search: URLSearchParams, audit: boolean) {
+  return normalizeHistoryFilters(Object.fromEntries(historyFilterFields.map((name) => [name, search.get(field(name))])), audit);
+}
+
+export function historyFilter(values: HistoryFilterValues, audit: boolean, auditCategory?: AuditCategory) {
   const params = new URLSearchParams();
   if (audit && auditCategory) params.set('category', auditCategory);
-  const actor = historyNumber(search.get(field('actor')));
-  const from = dayBoundary(search.get(field('from')) ?? '', false);
-  const to = dayBoundary(search.get(field('to')) ?? '', true);
-  const status = search.get(field('status'))?.trim().slice(0, audit ? 80 : 120);
-  const keyword = search.get(field('q'))?.trim().slice(0, 120);
-  if (actor) params.set(audit ? 'user_id' : 'actor_id', String(actor));
-  if (from) params.set(audit ? 'start_at' : 'from', from);
-  if (to) params.set(audit ? 'end_at' : 'to', to);
+  const { actor, from, to, status, q } = values;
+  if (actor) params.set(audit ? 'user_id' : 'actor_id', actor);
+  if (from) params.set(audit ? 'start_at' : 'from', from + 'T00:00:00+08:00');
+  if (to) params.set(audit ? 'end_at' : 'to', to + 'T23:59:59.999999+08:00');
   if (status) params.set(audit ? 'action' : 'status', status);
-  if (keyword) params.set('q', keyword);
+  if (q) params.set('q', q);
   return params;
 }
 
