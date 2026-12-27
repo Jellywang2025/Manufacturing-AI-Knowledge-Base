@@ -1,0 +1,267 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { ApiError, type Api } from '../../../lib/api';
+import { BrowserSearchProvider } from '../../../lib/use-optional-search';
+import { WorkbenchTheme } from '../../../theme/WorkbenchTheme';
+import type { ContractRecord } from '../../knowledge/contracts/api';
+import type { LibraryTransfer } from '../../knowledge/library/api';
+import { PlaybookPage } from './PlaybookPage';
+import type { AnalysisRun } from './api';
+
+// 在本文件的交互开始前完成真实分析结果模块的首次转换。
+await import('./AnalysisResultView');
+
+const emptyChart = { title: '核对趋势', unit: '件', categories: [], series: [] };
+const result: AnalysisRun = {
+  analysis_id: 17, scene: 'fulfillment', business_date: '2026-12-10',
+  generated_at: '2026-12-11T00:00:00Z', data_updated_at: null, mapping_version_id: 1,
+  ruling_version_id: 2, ruling_method: 'signed_quantity', batch_ids: [], source_systems: [],
+  metrics: {}, metric_definitions: {}, checks: [], chart: emptyChart, trend: emptyChart,
+  warnings: [], limitations: [], narrative: '本次场景包含两条订单。',
+  evidence_notice: null, attribution: { row_index: 0, reason: '服务端默认归因', evidence_indices: [0] },
+  rows: [
+    { number: '0007', category: '已确认延期', facts: { '待发量': '30' } },
+    { number: '0007+&', category: '缺签收凭据', facts: { '待发量': '9' } },
+  ],
+  evidence: [
+    { kind: 'raw', label: '销售订单', raw_doc_no: 'FIRST', business_no: '0007', batch_id: 1, source_system: 'ERP', fact_row_index: 0 },
+    { kind: 'raw', label: '销售订单', raw_doc_no: 'TARGET', business_no: '0007+&', batch_id: 1, source_system: 'ERP', fact_row_index: 1 },
+  ],
+};
+
+function open(run: AnalysisRun | ApiError, target: string, contract = false, recordId?: string, records?: ContractRecord[] | ApiError) {
+  const api = vi.fn(async (path: string, options?: Parameters<Api>[1]) => {
+    if (path === '/analysis/otc/runs') {
+      if (run instanceof ApiError) throw run;
+      return run;
+    }
+    if (path === '/analysis/reports') return { id: 208 };
+    if (path.startsWith('/knowledge/contracts?') && records) {
+      if (records instanceof ApiError) throw records;
+      options?.headers?.(new Headers({ 'X-Total-Count': String(records.length) }));
+      return records;
+    }
+    if (path === '/ontology/mappings/versions?limit=1') return [{ id: 1 }];
+    return [];
+  });
+  const query = new URLSearchParams({ [contract ? 'contract_no' : 'sales_order_no']: target });
+  if (recordId) query.set('record_id', recordId);
+  render(<MemoryRouter initialEntries={['/analysis/otc?' + query]}><BrowserSearchProvider><WorkbenchTheme>
+    <PlaybookPage api={api as Api} transfer={{} as LibraryTransfer} available canRead canReadReceivables canSave
+      workspaceId={9} canVerifyContracts={Boolean(records)}
+      configure={{ ruling: { to: '/data/metrics', label: '配置指标口径裁决' } }} />
+  </WorkbenchTheme></BrowserSearchProvider></MemoryRouter>);
+  return api;
+}
+
+test('精确定位订单事实与该行依据，保存后带真实报告 ID', async () => {
+  const api = open(result, '0007+&');
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选订单 0007+&' }));
+  expect(target.getByText('9')).toBeVisible();
+  expect(target.queryByText('服务端默认归因')).not.toBeInTheDocument();
+  await user.click(target.getByRole('button', { name: /TARGET/ }));
+  const evidence = within(await screen.findByRole('dialog', { name: '原始依据' }));
+  expect(evidence.getByText('TARGET')).toBeVisible();
+  expect(evidence.queryByText('FIRST')).not.toBeInTheDocument();
+  await user.click(evidence.getByRole('button', { name: '关闭依据' }));
+  await user.click(screen.getByRole('button', { name: '保存报告' }));
+  const form = within(await screen.findByRole('dialog', { name: '保存分析报告' }));
+  await user.type(form.getByRole('textbox', { name: '报告名称' }), '跟进 0007+&');
+  await user.click(form.getByRole('button', { name: '保存' }));
+  expect(await screen.findByRole('link', { name: '前往报告库查看/分享' })).toHaveAttribute('href', '/analysis/reports?report_id=208&workspace=9');
+  expect(api).toHaveBeenNthCalledWith(2, '/analysis/reports', expect.objectContaining({
+    body: { analysis_id: 17, title: '跟进 0007+&' },
+  }));
+});
+
+test('合同深链运行回款场景，按编号定位有权的合同事实和人工说明', async () => {
+  const receivables: AnalysisRun = {
+    ...result, scene: 'receivables', attribution: null,
+    rows: [{ number: '0005+&', category: '资料不足·待补依据', facts: { '未收金额': '175.01' } }],
+    evidence: [{ kind: 'settlement', revision_id: 58, record_id: 'opaque-record', contract_no: '0005+&',
+      version: 1, username: '财务专员', created_at: result.generated_at, explanation: '已按原始回单核对金额。' }],
+  };
+  const api = open(receivables, '0005+&', true, 'opaque-record');
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '运行分析' }));
+  expect(api).toHaveBeenCalledWith('/analysis/otc/runs', expect.objectContaining({
+    body: { scene: 'receivables', business_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) },
+  }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('175.01')).toBeVisible();
+  await user.click(target.getByRole('button', { name: '人工补录说明' }));
+  const evidence = within(await screen.findByRole('dialog', { name: '原始依据' }));
+  expect(evidence.getByText('已按原始回单核对金额。')).toBeVisible();
+});
+
+test('历史业务日只剩另一份同号合同时不把该事实认作指定台账记录', async () => {
+  const historic: AnalysisRun = {
+    ...result, scene: 'receivables', business_date: '2026-11-30', attribution: null,
+    rows: [{ number: '0005+&', category: '已确认逾期', facts: { '未收金额': '73.01' } }],
+    evidence: [{ kind: 'settlement', revision_id: 59, record_id: 'older-record', contract_no: '0005+&',
+      version: 1, username: '财务专员', created_at: '2026-11-20T00:00:00Z', explanation: '旧合同的依据。' }],
+  };
+  const api = open(historic, '0005+&', true, 'newer-record');
+  fireEvent.change(screen.getByLabelText('业务日期'), { target: { value: '2026-11-30' } });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+  expect(target.queryByRole('button', { name: '人工补录说明' })).not.toBeInTheDocument();
+  expect(screen.getByText('73.01')).toBeVisible();
+  expect(api).toHaveBeenCalledWith('/analysis/otc/runs', expect.objectContaining({
+    body: { scene: 'receivables', business_date: '2026-11-30' },
+  }));
+});
+
+const contractRows: ContractRecord[] = [
+  { id: 'older-record', contract_no: '0005+&', signed_date: '2026-10-14', customer_name: null,
+    source_batch_id: 10, source_record_no: 'SRC-5', documents: [] },
+  { id: 'newer-record', contract_no: '0005+&', signed_date: '2026-12-10', customer_name: null,
+    source_batch_id: 20, source_record_no: 'SRC-5', documents: [] },
+];
+
+const sameNumberResult: AnalysisRun = {
+  ...result, scene: 'receivables', attribution: null,
+  rows: [
+    { number: '0005+&', category: '资料不足·待补依据', facts: { '合同台账金额': '73.01' } },
+    { number: '0005+&', category: '资料不足·待补依据', facts: { '合同台账金额': '175.01' } },
+  ],
+  evidence: [
+    { kind: 'raw', label: '合同台账', raw_doc_no: 'SRC-5', business_no: '0005+&', batch_id: 10, source_system: 'ERP', fact_row_index: 0 },
+    { kind: 'raw', label: '合同台账', raw_doc_no: 'SRC-5', business_no: '0005+&', batch_id: 20, source_system: 'ERP', fact_row_index: 1 },
+  ],
+};
+
+test('同号不同台账记录用精确记录与原单批次核对目标行', async () => {
+  const api = open(sameNumberResult, '0005+&', true, 'newer-record', contractRows);
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('175.01')).toBeVisible();
+  expect(target.queryByText('73.01')).not.toBeInTheDocument();
+  expect(target.getByRole('button', { name: '合同台账 · SRC-5' })).toBeVisible();
+  expect(api).toHaveBeenCalledWith('/knowledge/contracts?contract_no=0005%2B%26&limit=200', expect.any(Object));
+});
+
+test('多笔合同共享同一原单标识时列出候选并保留未核实提示', async () => {
+  const records = [contractRows[0], { ...contractRows[1], source_batch_id: 10 }];
+  open(sameNumberResult, '0005+&', true, 'newer-record', records);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+  expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  await user.click(target.getByRole('button', { name: /第 1 条.*73.01/ }));
+  expect(target.getByText('同号候选事实')).toBeVisible();
+  expect(target.getByText('73.01')).toBeVisible();
+});
+
+test.each([
+  { label: '纯日期', signed: '2026-12-10', resolved: true },
+  { label: 'ISO 周日期', signed: '2026-W50-4', resolved: true },
+  { label: '压缩 ISO 周日期带时区', signed: '2026W503T16:00:00Z', resolved: true },
+  { label: 'ISO 周日期跨入次日', signed: '2026-W50-4T16:00:00Z', resolved: false },
+  { label: '年份不存在的第 53 周', signed: '2025-W53-1', resolved: false },
+  { label: '无时区日期时间', signed: '2026-12-10 23:59:00', resolved: true },
+  { label: '东八区同日零点', signed: '2026-12-10T00:00:00+08:00', resolved: true },
+  { label: 'UTC 前一日跨午夜', signed: '2026-12-09T16:00:00Z', resolved: true },
+  { label: 'UTC 当日换算后仍同日', signed: '2026-12-10T15:59:59Z', resolved: true },
+  { label: 'UTC 当日换算为次日', signed: '2026-12-10T16:00:00Z', resolved: false },
+  { label: '带偏移的时间换算后仍为原业务日', signed: '2026-12-11T01:00:00+14:00', resolved: true },
+  { label: '无效日历日期', signed: '2026-02-30T10:00:00+08:00', resolved: false },
+  { label: '无效时间', signed: '2026-12-09T24:30:00+08:00', resolved: false },
+  { label: '无效偏移', signed: '2026-12-09T23:59:00+08:72', resolved: false },
+  { label: '空字符串不能作证', signed: '', resolved: false },
+  { label: '缺少签约日但有精确落仓事实', signed: null, resolved: true },
+])('签约日期按业务日核对 $label', async ({ signed, resolved }) => {
+  const records = [contractRows[0], { ...contractRows[1], signed_date: signed }];
+  open(sameNumberResult, '0005+&', true, 'newer-record', records);
+  fireEvent.change(screen.getByLabelText('业务日期'), { target: { value: sameNumberResult.business_date } });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  if (resolved) {
+    if (signed === null) expect(target.getByText('签约日待核')).toBeVisible();
+    else expect(target.queryByText('签约日待核')).not.toBeInTheDocument();
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByRole('button', { name: '合同台账 · SRC-5' })).toBeVisible();
+    expect(target.queryByText('73.01')).not.toBeInTheDocument();
+  } else {
+    expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+    expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  }
+});
+
+test('台账读取权限收回后不得用场景同号事实替代精确合同', async () => {
+  const api = open(sameNumberResult, '0005+&', true, 'newer-record', new ApiError(403, '合同台账权限已收回'));
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+  expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  expect(api).toHaveBeenCalledWith('/knowledge/contracts?contract_no=0005%2B%26&limit=200', expect.any(Object));
+});
+
+test.each([
+  { label: '下划线原值', signed: '2026-12-10_10:00:00', day: '2026-12-10', expected: 'resolved' },
+  { label: 'ISO 周日期原值', signed: '2026-W50-4_10:00:00', day: '2026-12-10', expected: 'resolved' },
+  { label: '后端归一偏移', signed: '2026-12-09T23:59:00+08:72', day: '2026-12-09', expected: 'resolved' },
+  { label: '亚秒边界内', signed: '2026-12-10T15:59:59.999999Z', day: '2026-12-10', expected: 'resolved' },
+  { label: '亚秒偏移跨日', signed: '2026-12-10T16:00:00+00:00:00.500000', day: '2026-12-11', expected: 'rejected' },
+  { label: '权威日优先于可解析的原日期', signed: '2026-12-09', day: '2026-12-11', expected: 'rejected' },
+  { label: '历史日允许', signed: '2026-12-11', day: '2026-12-09', expected: 'resolved' },
+  { label: '原签约日缺失但权威日明确', signed: null, day: '2026-12-10', expected: 'resolved' },
+  { label: '显式空值不回退', signed: '2026-12-10', day: null, expected: 'pending' },
+  { label: '缺签约日但有独立精确原单', signed: null, day: null, expected: 'pending' },
+  { label: '权威日为空但有精确补录', signed: '2026-12-10', day: null, expected: 'pending', supplement: true },
+  { label: '缺签约日和独立原单', signed: null, day: null, expected: 'rejected', noSource: true },
+  { label: '权威日不存在', signed: '2026-12-10', day: '2026-02-30', expected: 'rejected' },
+  { label: '权威日为零年', signed: '2026-12-10', day: '0000-12-10', expected: 'rejected' },
+  { label: '权威日带时间', signed: '2026-12-10', day: '2026-12-10T00:00:00Z', expected: 'rejected' },
+  { label: '权威日含尾部空白', signed: '2026-12-10', day: '2026-12-10\n', expected: 'rejected' },
+])('优先核对合同台账的权威签约业务日 $label', async ({ signed, day, expected, noSource, supplement }) => {
+  const record = { ...contractRows[1], signed_date: signed, signed_business_date: day };
+  let run = sameNumberResult;
+  if (noSource) run = { ...run, evidence: run.evidence.slice(0, 1) };
+  if (supplement) run = { ...run, rows: [run.rows[1]], evidence: [{
+    kind: 'settlement', revision_id: 60, record_id: String(record.id), contract_no: record.contract_no,
+    version: 1, username: '财务专员', created_at: run.generated_at, explanation: '已按原始回单核实。',
+  }] };
+  open(run, '0005+&', true, 'newer-record', [contractRows[0], record]);
+  fireEvent.change(screen.getByLabelText('业务日期'), { target: { value: run.business_date } });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选合同 0005+&' }));
+  if (expected === 'rejected') {
+    expect(target.getByText('当前业务日及权限范围内无法核实所选合同的事实。')).toBeVisible();
+    expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  } else {
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByRole('button', { name: supplement ? '人工补录说明' : '合同台账 · SRC-5' })).toBeVisible();
+    expect(target.queryByText('73.01')).not.toBeInTheDocument();
+    if (expected === 'pending') expect(target.getByText('签约日待核')).toBeVisible();
+    else expect(target.queryByText('签约日待核')).not.toBeInTheDocument();
+  }
+});
+
+test('业务日没有已确认口径时提供对应配置页入口', async () => {
+  open(new ApiError(409, '所选业务日没有生效指标口径，请先确认口径'), '0007+&');
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(await screen.findByRole('link', { name: '配置指标口径裁决' })).toHaveAttribute('href', '/data/metrics');
+  expect(screen.queryByRole('region', { name: '所选订单 0007+&' })).not.toBeInTheDocument();
+});
+
+test('同号多行时提示并由用户明确选择，各条依据归属独立', async () => {
+  const repeated: AnalysisRun = { ...result, rows: [...result.rows, {
+    number: '0007+&', category: '发收有差异', facts: { '待发量': '111' },
+  }] };
+  open(repeated, '0007+&');
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', { name: '所选订单 0007+&' }));
+  expect(target.getByText(/同号.*多条/)).toBeVisible();
+  expect(target.queryByRole('button', { name: /TARGET/ })).not.toBeInTheDocument();
+  await user.click(target.getByRole('button', { name: /发收有差异/ }));
+  expect(target.getByText('111')).toBeVisible();
+  expect(target.getByText(/暂无可定位依据/)).toBeVisible();
+});

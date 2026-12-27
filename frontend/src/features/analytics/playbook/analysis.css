@@ -84,3 +84,11 @@
 @media (max-width: 480px) {
   .analysis-kpis, .analysis-share-options { grid-template-columns: minmax(0, 1fr); }
 }
+
+.analysis-focus { width: 100%; margin: 0; overflow-wrap: anywhere; color: var(--text-secondary); }
+.analysis-focus-options { display: grid; gap: 6px; margin: 8px 0; }
+.analysis-focus-options .ant-btn { height: auto; text-align: start; white-space: normal; }
+.analysis-focus-options .ant-btn[aria-pressed="true"] {
+  color: var(--accent-enterprise);
+  border-color: var(--accent-enterprise);
+}

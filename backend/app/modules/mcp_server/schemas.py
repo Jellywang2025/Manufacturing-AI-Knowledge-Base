@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.modules.ingestion.quality_schemas import GapType
 from app.modules.system.schemas import Id
 
 PUBLISH = "mcp:publish"
@@ -48,6 +49,23 @@ class ToolStatus(BaseModel):
     status: Status
 
 
+class ReceiptRepairFact(BaseModel):
+    ref: str
+    sales_order_no: str
+    shipment_no: str
+
+
+class AllocationRepairFact(BaseModel):
+    ref: str
+    work_order_no: str
+
+
+class RepairGroup(BaseModel):
+    code: GapType
+    gap_ids: list[int]
+    facts: list[ReceiptRepairFact | AllocationRepairFact]
+
+
 class Readiness(BaseModel):
     status: Status
     published: bool
@@ -57,6 +75,9 @@ class Readiness(BaseModel):
     tools: list[ToolStatus]
     warning_revision: str | None
     gap_basis: list[GapBasis]
+    repair_targets: list[RepairGroup] = Field(
+        default_factory=list, exclude_if=lambda targets: not targets
+    )
 
 
 class ToolInput(BaseModel):

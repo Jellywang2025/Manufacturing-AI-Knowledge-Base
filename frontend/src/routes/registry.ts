@@ -42,8 +42,8 @@ export const assistantIcon = MessageCircle;
 
 const groups: Group[] = [
   { path: 'business', name: '业务中心', icon: BarChart3, routes: [
-    { path: paths.overview, name: '经营预警概览', Page: businessRoutes.overview, permissions: [readOverview] },
-    { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead] },
+    { path: paths.overview, name: '经营预警概览', Page: businessRoutes.overview, permissions: [readOverview], workspaceLink: true },
+    { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
     { path: paths.reports, name: '分析报告库', Page: officeRoutes.reports, permissions: [reportRead] },
   ] },
   { path: 'knowledge', name: '知识中心', icon: BookOpen, routes: [

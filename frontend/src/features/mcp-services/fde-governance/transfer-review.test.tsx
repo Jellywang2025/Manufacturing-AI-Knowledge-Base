@@ -38,6 +38,7 @@ test('从其他工作空间的转存草案打开原资料时继续使用目标�
   render(<MemoryRouter initialEntries={['/services/mcp/fde?workspace=2&draft=72']}><App /></MemoryRouter>);
   const user = userEvent.setup();
 
+  expect(await screen.findByText('转存过程附件到企业空间', { selector: 'h2' })).toBeVisible();
   await user.click(await screen.findByRole('link', { name: '打开已转存的企业资料' }));
   expect(await screen.findByRole('heading', { name: '企业资料库' })).toBeVisible();
   expect(screen.getByRole('combobox', { name: '企业工作空间' }).closest('.ant-select')).toHaveTextContent('合成乙厂');
