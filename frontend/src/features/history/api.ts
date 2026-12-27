@@ -1,6 +1,6 @@
 import { ApiError, scopedSignal } from '../../lib/api';
 import type { PageContext } from '../../routes/page';
-import { sources, type Category, type Kind } from './catalog';
+import { categoryOrder, kinds, sources, type Category, type Kind } from './catalog';
 
 export type HistoryRow = {
   category: Category; kind: Kind; id: string | number; title: string; status: string;
@@ -22,6 +22,36 @@ export function historyNumber(value: string | null, max = 2_147_483_647) {
   if (!value || !/^[1-9]\d*$/.test(value)) return;
   const number = Number(value);
   if (number <= max && String(number) === value) return number;
+}
+
+export function historyWorkspaceAddress(search: URLSearchParams, context: PageContext) {
+  const values = search.getAll('workspace');
+  const selected = String(context.workspace?.id);
+  const denied = context.wrongWorkspace || values.some((value) => historyNumber(value) !== undefined && value !== selected
+    && (!context.profile.is_fde_admin || !context.workspaces.some(({ id }) => String(id) === value)));
+  return {
+    denied: denied || (values.length === 1 && historyNumber(values[0]) !== undefined && values[0] !== selected),
+    invalid: values.length > 1 || (values.length === 1 && historyNumber(values[0]) === undefined),
+  };
+}
+
+export function historyTargetDenied(search: URLSearchParams, available: Kind[]) {
+  const categories = search.getAll(field('category'));
+  const types = [...search.getAll(field('kind')), ...search.getAll(field('record'))];
+  return categoryOrder.some((category) => categories.includes(category) && !available.some((kind) => kindCategory(kind) === category))
+    || kinds.some((kind) => types.includes(kind) && !available.includes(kind));
+}
+
+export function readHistoryRestore(search: URLSearchParams) {
+  const restore = search.getAll(field('restore'));
+  const peer = search.getAll(field('restorePeer'));
+  const requested = Boolean(restore.length || peer.length);
+  if (!requested) return { requested, invalid: false };
+  const id = historyNumber(restore[0] ?? null);
+  const pairedId = historyNumber(peer[0] ?? null);
+  if (restore.length !== 1 || id === undefined || peer.length > 1
+    || (peer.length === 1 && (pairedId === undefined || pairedId === id))) return { requested, invalid: true };
+  return { requested, invalid: false, id, pairedId };
 }
 
 export const historySizes = [20, 50, 100];

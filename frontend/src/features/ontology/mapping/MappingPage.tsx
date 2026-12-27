@@ -1,13 +1,14 @@
 import { WorkbenchDrawer, useDiscardChanges } from '../../../components/WorkbenchDrawer';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { CheckCircle2, FileCode2, History, Link2, X } from 'lucide-react';
-import { lazy, Suspense, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState,
+  type Dispatch, type Ref, type SetStateAction } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, Feedback, Field } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
 import { useMutation, useResource } from '../../../lib/use-resource';
-import { historyNumber, historyQuery } from '../../history/api';
+import { historyNumber, historyQuery, readHistoryRestore } from '../../history/api';
 import { historyDate } from '../../history/catalog';
 import { HistoryBusinessActive, useHistoryRecheck, useHistoryRequestApi } from '../../history/use-history-recheck';
 import type { Profile } from '../../system/types';
@@ -29,17 +30,20 @@ function readRestoreIntent(search: URLSearchParams) {
   return JSON.stringify(keys.map((key) => search.getAll(key)));
 }
 
+type LocalMappingDraft = { scope: Api; baseVersion?: number; draft: Draft };
+
 export function MappingPage({ api, hasWorkspace, canEdit }: {
   api: Api; hasWorkspace: boolean; canEdit: boolean;
 }) {
   const [retry, setRetry] = useState(0);
+  const [localDraft, setLocalDraft] = useState<LocalMappingDraft>();
   const templates = useResource<Template>(api, hasWorkspace ? `${endpoints}/templates` : null, retry);
   const sources = useResource<Source[]>(api, hasWorkspace ? `${endpoints}/sources` : null, retry);
   const history = useResource<VersionSummary[]>(api, hasWorkspace ? `${endpoints}/versions` : null, retry);
   const latest = history.value?.[0];
   const published = useResource<Version>(api, latest ? `${endpoints}/versions/${latest.id}` : null, retry);
   const [search, , write] = useOptionalSearch();
-  const active = search.get(historyQuery('panel')) !== '1';
+  const active = !search.has(historyQuery('panel'));
   const restoreIntent = readRestoreIntent(search);
   const latestSearch = useRef({ search, write });
   useLayoutEffect(() => { latestSearch.current = { search, write }; }, [search, write]);
@@ -48,17 +52,23 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
     if (expected !== undefined && !matchesRestoreIntent(expected)) return;
     const current = latestSearch.current;
     const next = new URLSearchParams(current.search);
-    if (next.get(historyQuery('panel')) === '1' || !next.has(historyQuery('restore'))) return;
+    if (next.has(historyQuery('panel'))) return;
+    if (!next.has(historyQuery('restore')) && !next.has(historyQuery('restorePeer'))) return;
     next.delete(historyQuery('restore'));
     next.delete(historyQuery('restorePeer'));
     current.write(next);
   }, [matchesRestoreIntent]);
-  const restoreId = active && hasWorkspace && canEdit ? historyNumber(search.get(historyQuery('restore'))) : undefined;
-  const pairedParameter = search.get(historyQuery('restorePeer'));
-  const pairedRestoreId = restoreId === undefined ? undefined : historyNumber(pairedParameter);
-  const invalidPair = restoreId !== undefined && pairedParameter !== null
-    && (pairedRestoreId === undefined || pairedRestoreId === restoreId);
+  const restore = readHistoryRestore(search);
+  const restoreProblem = active && hasWorkspace && restore.requested
+    ? !canEdit ? '403 · 当前账号无权恢复映射草稿'
+      : restore.invalid ? '当前范围内没有指定的映射版本' : undefined
+    : undefined;
+  const restoreId = active && hasWorkspace && canEdit ? restore.id : undefined;
   const error = templates.error ?? sources.error ?? history.error ?? published.error;
+  const accessLost = [templates, sources, history, published].some(({ errorStatus }) => errorStatus === 401 || errorStatus === 403);
+  useLayoutEffect(() => {
+    setLocalDraft((current) => current && (current.scope !== api || !hasWorkspace || !canEdit || accessLost) ? undefined : current);
+  }, [api, hasWorkspace, canEdit, accessLost]);
 
   return <div className="page-stack mapping-page">
     <div className="page-heading"><h1>对象与表映射</h1></div>
@@ -68,7 +78,8 @@ export function MappingPage({ api, hasWorkspace, canEdit }: {
         : templates.value && sources.value && history.value && (!latest || published.value)
           ? <MappingWorkbench api={api} template={templates.value} sources={sources.value}
             initial={published.value} active={active} canEdit={canEdit}
-            restoreId={restoreId} pairedRestoreId={pairedRestoreId} invalidPair={invalidPair}
+            localDraft={canEdit && !accessLost ? localDraft : undefined} setLocalDraft={setLocalDraft}
+            restoreId={restoreId} pairedRestoreId={restoreId === undefined ? undefined : restore.pairedId} restoreProblem={restoreProblem}
             restoreIntent={restoreIntent} matchesRestoreIntent={matchesRestoreIntent} cancelRestore={cancelRestore} />
           : <p className="muted" role="status">正在加载映射与落仓来源…</p>}
   </div>;
@@ -118,15 +129,28 @@ function useHistoryVersion(api: Api, id: number | undefined, revision: number) {
   return result;
 }
 
-function MappingWorkbench({ api, template, sources, initial, active, canEdit,
-  restoreId, pairedRestoreId, invalidPair, restoreIntent, matchesRestoreIntent, cancelRestore }: {
+function MappingWorkbench({ api, template, sources, initial, active, canEdit, localDraft, setLocalDraft,
+  restoreId, pairedRestoreId, restoreProblem, restoreIntent, matchesRestoreIntent, cancelRestore }: {
   api: Api; template: Template; sources: Source[]; initial?: Version; active: boolean; canEdit: boolean;
-  restoreId?: number; pairedRestoreId?: number; invalidPair: boolean; restoreIntent: string;
+  localDraft?: LocalMappingDraft; setLocalDraft: Dispatch<SetStateAction<LocalMappingDraft | undefined>>;
+  restoreId?: number; pairedRestoreId?: number; restoreProblem?: string; restoreIntent: string;
   matchesRestoreIntent: (expected: string) => boolean; cancelRestore: (expected?: string) => void;
 }) {
   const isCurrentBusiness = useContext(HistoryBusinessActive);
-  const [draft, setDraft] = useState(initial?.draft ?? emptyDraft);
-  const [published, setPublished] = useState(initial?.draft ?? emptyDraft);
+  const [published, setPublished] = useState({ id: initial?.id, draft: initial?.draft ?? emptyDraft });
+  const draft = localDraft?.scope === api && localDraft.baseVersion === published.id ? localDraft.draft : published.draft;
+  // 合法地址恢复挂载时重新读服务器资源，只承接同一生效版本的本地未提交改动。
+  useLayoutEffect(() => {
+    setLocalDraft((current) => current && (current.scope !== api || current.baseVersion !== published.id) ? undefined : current);
+  }, [api, published.id, setLocalDraft]);
+
+  function setDraft(update: SetStateAction<Draft>) {
+    setLocalDraft((current) => {
+      const previous = current?.scope === api && current.baseVersion === published.id ? current.draft : published.draft;
+      const next = typeof update === 'function' ? update(previous) : update;
+      return next === published.draft ? undefined : { scope: api, baseVersion: published.id, draft: next };
+    });
+  }
   const [drawer, setDrawer] = useState<Drawer>();
   const [mode, setMode] = useState<'binding' | 'join'>('binding');
   const [object, setObject] = useState('');
@@ -140,10 +164,11 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string>();
   const restoreOperation = useRef<AbortController>(null);
+  const publishOperation = useRef<AbortController>(null);
   const restoreGeneration = useRef(0);
   const confirmationRef = useRef<ConfirmDiscard>(null);
   const archiveOpen = active && drawer === 'history';
-  const restoreOpen = active && restoreId !== undefined && !invalidPair;
+  const restoreOpen = active && restoreId !== undefined;
   const archiveApi = useHistoryRequestApi(api, archiveOpen ? 'archive' : false);
   const restoreApi = useHistoryRequestApi(api, restoreOpen ? restoreIntent : false);
   const revision = mappingHistoryRevision(historyRevision);
@@ -161,6 +186,7 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
   useHistoryRecheck(archiveOpen || restoreOpen, refreshHistory, cancelPendingRestore);
   useLayoutEffect(() => cancelPendingRestore, [active, api, canEdit, cancelPendingRestore, restoreIntent,
     versionId, compareId, object, table, bindingIndex, draft, mode, drawer]);
+  useLayoutEffect(() => () => { publishOperation.current?.abort(); }, [active, api, canEdit]);
   const archive = useResource<VersionSummary[]>(archiveApi, archiveOpen ? `${endpoints}/versions` : null, revision);
   const currentVersionId = versionId ?? archive.value?.[0]?.id;
   const record = useHistoryVersion(archiveApi, archiveOpen ? currentVersionId : undefined, revision);
@@ -189,8 +215,7 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
     && currentPaths.length === 1 && !draft.path_values?.[currentPaths[0].code] ? currentPaths[0] : undefined;
   const status = check.pending ? '校验中' : check.error ? '校验暂不可用' : check.value?.valid ? '校验通过'
     : check.value ? '待修正' : '待校验';
-  const requestError = restoreError ?? requestedRestore.error ?? pairedRestore.error
-    ?? (invalidPair ? '当前范围内没有指定的映射版本' : undefined);
+  const requestError = restoreProblem ?? restoreError ?? requestedRestore.error ?? pairedRestore.error;
   const restoreCandidate = mayRestore && !restoring && !requestError
     && (pairedRestoreId === undefined || pairedRestore.value) ? requestedRestore.value : undefined;
 
@@ -235,7 +260,7 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
     const controller = new AbortController();
     const generation = ++restoreGeneration.current;
     restoreOperation.current = controller;
-    confirm(draft !== published, () => {
+    confirm(draft !== published.draft, () => {
       void applyVerifiedRestore(id, pairedId, controller, generation);
     }, () => {
       if (restoreOperation.current === controller) cancelPendingRestore();
@@ -343,18 +368,26 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
   }
 
   function publish() {
+    if (!(isCurrentBusiness?.() ?? active) || !editable || publishOperation.current) return;
+    const controller = new AbortController();
+    publishOperation.current = controller;
     void save.run(async () => {
-      await api<Version>(`${endpoints}/versions`, { method: 'POST', body: draft });
-      setPublished(draft);
-    }, '映射已保存并生效');
+      const { signal } = controller;
+      const version = await api<Version>(`${endpoints}/versions`, { method: 'POST', body: draft, signal });
+      signal.throwIfAborted();
+      setPublished({ id: version.id, draft });
+      setLocalDraft((current) => current?.draft === draft ? undefined : current);
+    }, '映射已保存并生效').finally(() => {
+      if (publishOperation.current === controller) publishOperation.current = null;
+    });
   }
 
   return <>
     {active && mayRestore && <RestoreConfirmation confirmationRef={confirmationRef}
       key={JSON.stringify([historyRevision, restoreIntent, versionId, compareId, object, table, bindingIndex, mode, drawer])} />}
-    {restoreId !== undefined && <section className="panel mapping-editor" aria-label="恢复历史映射">
+    {(restoreOpen || restoreProblem) && <section className="panel mapping-editor" aria-label="恢复历史映射">
       <Feedback error={requestError} />
-      {(!invalidPair && (requestedRestore.pending || (pairedRestoreId !== undefined && pairedRestore.pending)) || restoring)
+      {(restoreOpen && (requestedRestore.pending || (pairedRestoreId !== undefined && pairedRestore.pending) || restoring))
         && <p role="status">正在读取历史映射…</p>}
       {restoreCandidate && <p>版本 {restoreCandidate.id} 将载入编辑草稿。</p>}
       <div className="mapping-actions">
@@ -458,7 +491,7 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
           <span className={`mapping-check ${check.value?.valid ? 'mapping-check-ok' : ''}`}>
             {check.value?.valid && <CheckCircle2 size={15} aria-hidden="true" />}{status}
           </span>
-          {draft !== published && <span className="muted">有未保存的改动</span>}
+          {draft !== published.draft && <span className="muted">有未保存的改动</span>}
         </div>
         <div className="mapping-actions">
           <Button onClick={() => {
@@ -466,7 +499,7 @@ function MappingWorkbench({ api, template, sources, initial, active, canEdit,
             setDrawer('validation');
             if (!check.value && !check.pending) check.check();
           }}>校验详情</Button>
-          {canEdit && <Button variant="primary" disabled={!editable || !check.value?.valid || draft === published}
+          {canEdit && <Button variant="primary" disabled={!editable || !check.value?.valid || draft === published.draft}
             onClick={publish}>{save.pending ? '正在保存…' : '保存并生效'}</Button>}
         </div>
       </footer>

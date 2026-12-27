@@ -8,8 +8,9 @@ import { useOptionalSearch } from '../../lib/use-optional-search';
 import { usePagedResource, useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import {
-  auditPath, detailPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, readHistoryFilters,
-  kindCategory, readSelection, setSelection, type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
+  auditPath, detailPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, historyTargetDenied,
+  historyWorkspaceAddress, kindCategory, readHistoryFilters, readHistoryRestore, readSelection, setSelection,
+  type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
 } from './api';
 import {
   availableHistory, categories, categoryOrder, historyDate, historyStatuses, kinds, sources, statusLabel,
@@ -22,6 +23,7 @@ import './history.css';
 
 const QualityTrend = lazy(async () => ({ default: (await import('./QualityTrend')).QualityTrend }));
 const field = historyQuery;
+const comparisonParameters = ['before', 'after', 'compare'] as const;
 const ledgerParameters = ['category', 'kind', 'page', 'size', 'record', 'id', 'parent', 'before', 'after', 'compare',
   ...historyFilterFields];
 
@@ -49,18 +51,12 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const requestedCategory = categoryOrder.find((category) => category === categoryValues[0]);
   const requestedKind = kinds.find((kind) => kind === kindValues[0]);
   const requestedRecord = kinds.find((kind) => kind === recordValues[0]);
-  const deniedCategory = categoryOrder.some((category) => categoryValues.includes(category) && !permitted.includes(category));
-  const deniedKind = kinds.some((kind) => (kindValues.includes(kind) || recordValues.includes(kind)) && !available.includes(kind));
-  const deniedTarget = deniedCategory || deniedKind;
-  const requestedWorkspace = search.get('workspace');
+  const deniedTarget = historyTargetDenied(search, available);
   const workspace = context.workspace;
-  const wrongWorkspace = context.wrongWorkspace || (requestedWorkspace !== null && requestedWorkspace !== String(workspace?.id));
-  const canView = Boolean(workspace && !wrongWorkspace && !deniedTarget && available.length);
-  useHistoryRecheck(canView, refresh);
+  const scope = historyWorkspaceAddress(search, context);
+  useHistoryRecheck(Boolean(workspace && !scope.denied && !scope.invalid && !deniedTarget && available.length), refresh);
+  if (scope.denied) return <Alert type="warning" showIcon message="403 · 无法访问链接指定的企业工作空间" />;
   if (!workspace) return <Alert type="warning" showIcon message="请选择企业工作空间查看历史" />;
-  if (wrongWorkspace) {
-    return <Alert type="warning" showIcon message="403 · 无法访问链接指定的企业工作空间" />;
-  }
   if (deniedTarget) return <PageResult status={403} home="/" description="当前账号无权访问指定历史台账或记录" />;
   if (!available.length) return <Alert type="warning" showIcon message="403 · 当前账号没有历史查看权限" />;
 
@@ -78,19 +74,44 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const repeated = ledgerParameters.some((name) => search.getAll(field(name)).length > 1);
   const invalidCategory = categoryValues.length > 0 && !requestedCategory;
   const invalidKind = kindValues.length > 0 && !requested;
+  const mapping = category === 'mappings';
+  const beforeValue = search.get(field('before'));
+  const afterValue = search.get(field('after'));
+  const compareValue = search.get(field('compare'));
+  const before = historyNumber(beforeValue);
+  const after = historyNumber(afterValue);
+  const invalidComparison = (beforeValue !== null || afterValue !== null || compareValue !== null) && (
+    !mapping || (beforeValue !== null && before === undefined) || (afterValue !== null && after === undefined)
+    || (before !== undefined && before === after)
+    || (compareValue !== null && (compareValue !== '1' || before === undefined || after === undefined || hasDetailTarget))
+  );
+  const panelValues = search.getAll(field('panel'));
+  const invalidPanel = panelValues.length > 1 || (panelValues.length === 1 && panelValues[0] !== '1');
+  const restore = readHistoryRestore(search);
+  const invalidRestore = restore.requested && (!pool?.includes('mapping_version') || restore.invalid);
   const addressError = [
+    scope.invalid && '工作空间参数无效',
     repeated && '链接含有重复的历史参数',
     invalidCategory && '历史类别无效',
     invalidKind && '记录类型与当前历史类别不匹配',
     invalidPaging && '历史分页参数无效',
     invalidDetail && '历史记录参数无效',
+    invalidComparison && '映射对比参数无效',
+    invalidPanel && '历史页签参数无效',
+    invalidRestore && '此历史地址的恢复参数无效',
   ].filter(Boolean).join('。') || undefined;
 
   function change(values: Record<string, string | undefined>, clear?: 'all' | 'record') {
     const next = new URLSearchParams(search);
     if (!pool && context.profile.is_fde_admin && workspace) next.set('workspace', String(workspace.id));
     if (clear === 'all') {
-      for (const name of ['page', 'size', 'q', 'from', 'to', 'actor', 'status', 'before', 'after']) next.delete(field(name));
+      for (const name of ['page', 'size', ...historyFilterFields, ...comparisonParameters]) next.delete(field(name));
+      if (scope.invalid && !context.profile.is_fde_admin) next.delete('workspace');
+      if (invalidPanel) next.delete(field('panel'));
+      if (invalidRestore) {
+        next.delete(field('restore'));
+        next.delete(field('restorePeer'));
+      }
     }
     if (clear) {
       setSelection(next);
@@ -112,11 +133,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   }
 
   const audit = category === 'audit';
-  const mapping = category === 'mappings';
-  const before = historyNumber(search.get(field('before')));
-  const after = historyNumber(search.get(field('after')));
-  const comparing = mapping && before !== undefined && after !== undefined && before !== after
-    && search.get(field('compare')) === '1';
+  const comparing = mapping && before !== undefined && after !== undefined && before !== after && compareValue === '1';
   const statuses = historyStatuses(kind ? [kind] : candidates);
   const filters = readHistoryFilters(search, audit, statuses);
   const validFilters = !addressError && Object.keys(filters.errors).length === 0;
@@ -136,7 +153,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   };
   const auditFilter = filter.toString();
   const filterVersion = JSON.stringify([workspace.id, category, kind, auditCategory,
-    (addressError ? ledgerParameters : historyFilterFields).map((name) => search.getAll(field(name)))]);
+    (addressError ? search.toString() : historyFilterFields.map((name) => search.getAll(field(name))))]);
 
   function resetFilters() {
     if (addressError) {
@@ -218,7 +235,10 @@ function RecordsTable({ context, category, url, revision, refresh, remote, open,
     { title: '操作', key: 'actions', fixed: 'right', width: choose ? 156 : 84, render: (_, record) => <Space size={2}>
       <Button type="link" aria-label={'查看 ' + recordName(record)} onClick={() => open(record)}>查看</Button>
       {choose && <Dropdown trigger={['click']} menu={{
-        items: [{ key: 'before', label: '设为基准版本' }, { key: 'after', label: '设为对比版本' }],
+        items: [
+          { key: 'before', label: '设为基准版本', disabled: String(after) === String(record.id) },
+          { key: 'after', label: '设为对比版本', disabled: String(before) === String(record.id) },
+        ],
         onClick: ({ key }) => choose(key === 'before' ? 'before' : 'after', record.id),
       }}><Button aria-label={'选择版本 ' + record.id}>选版本</Button></Dropdown>}
     </Space> },
