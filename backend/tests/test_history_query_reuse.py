@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 from pydantic import SecretStr
+from sqlalchemy import event
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.default import DefaultExecutionContext
 
@@ -62,7 +63,7 @@ def test_quality_projection_reuses_compilation_with_new_bound_batches(
     logical = "raw_reuse_layout"
     columns = ("备注列", "Quoted Field", "编号")
 
-    @sa.event.listens_for(engine, "before_cursor_execute")
+    @event.listens_for(engine, "before_cursor_execute")
     def observe_compilation(
         _connection: Connection, _cursor: object, _statement: str, _parameters: object,
         context: DefaultExecutionContext, _executemany: bool,
