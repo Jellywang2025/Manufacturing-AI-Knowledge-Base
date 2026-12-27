@@ -155,6 +155,7 @@ describe('FDE 核对表与过程档案', () => {
     fixture(true);
     const router = openRoute('/fde/checklists', ['/system/settings', '/system/organization']);
     const originalKey = router.state.location.key;
+    expect(await screen.findByRole('heading', { name: 'FDE 入企治理里程碑核对表', level: 1 })).toBeVisible();
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
     const note = drawer.getByLabelText('添加过程备注');
@@ -252,12 +253,14 @@ describe('FDE 核对表与过程档案', () => {
       return fdeFetch(input, init);
     });
     vi.stubGlobal('fetch', fetch);
-    openRoute('/fde/checklists');
+    const router = openRoute('/fde/checklists');
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     fireEvent.change(await screen.findByLabelText('添加过程备注'), { target: { value: '退出即清空' } });
     fireEvent.click(screen.getByRole('button', { name: '个人中心' }));
-    fireEvent.click(await screen.findByRole('menuitem', { name: '退出登录' }));
+    const logout = await screen.findByRole('menuitem', { name: '退出登录' });
+    await act(async () => { fireEvent.click(logout); });
     expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
+    expect(router.state.location.pathname).toBe('/');
     expect(screen.getByLabelText('当前地址')).toHaveTextContent(/^\/$/);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue('退出即清空')).not.toBeInTheDocument();
