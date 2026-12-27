@@ -1,5 +1,5 @@
 import { Select } from 'antd';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { ConfirmDialog, FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
@@ -19,8 +19,8 @@ const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
 const formats = ['pdf', 'docx', 'xlsx', 'md', 'json'] as const;
 const reportRecheckDelay = 15_000;
 type ReportDownload = (report: Report, format: ExportFormat, signal?: AbortSignal, publish?: PublishExport) => Promise<void>;
-type ReportOperation = (task: () => Promise<void>) => Promise<void>;
-type ReportRecheck = () => Promise<boolean> | undefined;
+type ReportOperation = (task: () => Promise<void>, completed: () => void, failed?: (error: unknown) => void) => Promise<void>;
+type ReportRecheck = (requireFresh?: boolean) => Promise<boolean> | undefined;
 type DetailCheck = { revision: number; result: Promise<boolean>; finish: (approved: boolean) => void };
 type ShareDraft = { users: number[]; departments: number[]; risk?: string };
 const emptyShareDraft: ShareDraft = { users: [], departments: [] };
@@ -56,7 +56,6 @@ function ReportLibrary({ api, transfer, download }: {
   const currentPanel = !historyPanel && restored;
   const listPending = useRef(false);
   const detailCheck = useRef<DetailCheck | null>(null);
-  const operations = useRef(0);
   const selected = search.get('report_id');
   const keyword = search.get('q')?.slice(0, 120) ?? '';
   const pageSize = [20, 50, 100].find((size) => size === Number(search.get('size'))) ?? 20;
@@ -65,6 +64,9 @@ function ReportLibrary({ api, transfer, download }: {
   const scene = search.get('scene') ?? '';
   const reportId = selected !== null && /^[1-9]\d{0,9}$/.test(selected) && Number(selected) <= 2_147_483_647
     ? selected : null;
+  // 每次进入报告作用域都创建新身份，返回同一报告不会接收旧写回执。
+  const operationScope = useMemo(() => ({ api, reportId, currentPanel, pending: false }), [api, reportId, currentPanel]);
+  const activeOperationScope = useRef<typeof operationScope | null>(null);
   const query = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
   if (keyword.trim()) query.set('q', keyword.trim());
   if (Object.hasOwn(scenes, scene)) query.set('status', scene);
@@ -102,6 +104,10 @@ function ReportLibrary({ api, transfer, download }: {
     return () => { activeLocation.current = undefined; };
   }, [location]);
   useLayoutEffect(() => { listPending.current = reports.pending; }, [reports.pending, listRevision]);
+  useLayoutEffect(() => {
+    activeOperationScope.current = operationScope;
+    return () => { activeOperationScope.current = null; };
+  }, [operationScope]);
   useLayoutEffect(() => () => {
     detailCheck.current?.finish(false);
     detailCheck.current = null;
@@ -122,34 +128,43 @@ function ReportLibrary({ api, transfer, download }: {
     }
   }, [historyPanel, restored, windowVisible]);
 
-  const operate = useCallback<ReportOperation>(async (task) => {
-    operations.current += 1;
+  const operate = useCallback<ReportOperation>(async (task, completed, failed) => {
+    if (activeOperationScope.current !== operationScope || !operationScope.currentPanel ||
+      !operationScope.reportId || operationScope.pending) return;
+    operationScope.pending = true;
     try {
       await task();
+    } catch (error) {
+      if (activeOperationScope.current !== operationScope) return;
+      if (error instanceof ApiError && denied(error.status)) updateDenial(operationScope.reportId, error.message);
+      if (!failed) throw error;
+      failed(error);
+      return;
     } finally {
-      operations.current -= 1;
+      operationScope.pending = false;
     }
-  }, []);
-  const recheckDetail = useCallback<ReportRecheck>(() => {
-    if (document.hidden || !currentPanel || !reportId) return;
-    if (detailCheck.current) return detailCheck.current.result;
-    if (detail.pending || operations.current) return;
+    if (activeOperationScope.current === operationScope) completed();
+  }, [operationScope, updateDenial]);
+  const recheckDetail = useCallback<ReportRecheck>((requireFresh = false) => {
+    if (document.hidden || !currentPanel || !reportId || activeOperationScope.current !== operationScope) return;
+    if (detailCheck.current) return requireFresh ? undefined : detailCheck.current.result;
+    if (detail.pending || operationScope.pending) return;
     let finish!: DetailCheck['finish'];
     const result = new Promise<boolean>((resolve) => { finish = resolve; });
     const revision = detailRevision + 1;
     detailCheck.current = { revision, result, finish };
     setDetailRevision(revision);
     return result;
-  }, [currentPanel, reportId, detail.pending, detailRevision]);
+  }, [currentPanel, reportId, detail.pending, detailRevision, operationScope]);
   const inFlightRecheck = useCallback<ReportRecheck>(() => detailCheck.current?.result, []);
   const recheck = useCallback(() => {
-    if (document.hidden || !currentPanel || operations.current) return;
+    if (document.hidden || !currentPanel || activeOperationScope.current !== operationScope || operationScope.pending) return;
     if (!listPending.current) {
       listPending.current = true;
       setListRevision((value) => value + 1);
     }
     void recheckDetail();
-  }, [currentPanel, recheckDetail]);
+  }, [currentPanel, operationScope, recheckDetail]);
   useEffect(() => {
     function onVisibility() {
       setWindowVisible(!document.hidden);
@@ -240,7 +255,16 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
   }, []);
   useLayoutEffect(() => {
     setExportFeedback({});
-    return invalidateExport;
+    function onVisibility() {
+      if (!document.hidden) return;
+      invalidateExport();
+      setExportFeedback({});
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      invalidateExport();
+    };
   }, [api, download, location, visible, invalidateExport]);
   useLayoutEffect(() => {
     latestRecheck.current = recheck;
@@ -276,32 +300,29 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
     }
   }, [denial, detail.value?.can_share, clearShare]);
 
-  const protectedOperation: ReportOperation = (task) => operate(async () => {
-    try {
-      await task();
-    } catch (error) {
-      if (error instanceof ApiError && denied(error.status)) onDenied(error.message);
-      throw error;
-    }
-  });
-
   async function exportReport(report: SavedReport, format: ExportFormat, success: string) {
     const { generation, projection } = exportAuthority.current;
-    if (exportRequest.current || projection === undefined || projection !== reportProjection(report)) return;
+    if (document.hidden || exportRequest.current || projection === undefined || projection !== reportProjection(report)) return;
     const controller = new AbortController();
     exportRequest.current = controller;
     setExportFeedback({ pending: true });
-    const current = () => !controller.signal.aborted && exportRequest.current === controller &&
+    const current = () => !document.hidden && !controller.signal.aborted && exportRequest.current === controller &&
       exportAuthority.current.generation === generation && exportAuthority.current.projection === projection;
+    let delivered = false;
     try {
       await download(report, format, controller.signal, async (deliver) => {
-        if (!current()) return;
-        // 既合并已在途的复核，也为正常下载补一次交付前的权限读取。
-        let review = latestRecheck.current();
-        while (review && await review && current()) {
-          review = inFlightRecheck();
-          if (!review) {
+        // 在途结果可提前拦截，只有文件完整之后发起的新读取可授权交付。
+        if (!current() || delivered) return;
+        let pending = inFlightRecheck();
+        while (current() && pending) {
+          if (!await pending) break;
+          pending = inFlightRecheck();
+        }
+        if (current() && !pending) {
+          const publication = latestRecheck.current(true);
+          if (publication && await publication && current() && !inFlightRecheck()) {
             deliver();
+            delivered = true;
             return;
           }
         }
@@ -310,7 +331,7 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
           setExportFeedback({});
         }
       });
-      if (current()) setExportFeedback({ message: success });
+      if (current()) setExportFeedback(delivered ? { message: success } : {});
     } catch (error) {
       if (!current()) return;
       if (error instanceof ApiError && denied(error.status)) {
@@ -345,9 +366,9 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
         : <Panel title="报告内容"><p className="muted">{report.data_notice}</p></Panel>
       }
       {report.can_share && share === 'choose' && <ShareReport api={api} report={report} draft={draft}
-        setDraft={setDraft} operate={protectedOperation} onAccessLost={onDenied} onClose={clearShare}
+        setDraft={setDraft} operate={operate} onAccessLost={onDenied} onClose={clearShare}
         onShared={() => { clearShare(); setNotice('报告已分享给所选对象。'); }} />}
-      {report.can_share && share === 'view' && <ReportRecipients api={api} path={path} operate={protectedOperation}
+      {report.can_share && share === 'view' && <ReportRecipients api={api} path={path} operate={operate}
         onAccessLost={onDenied} close={clearShare} />}
       {report.can_share && confirmDelete && <ConfirmDialog title="删除报告" onDismiss={action.pending ? undefined : () => setConfirmDelete(false)}>
         <p>删除后，你和已分享对象都无法再打开此报告。</p>
@@ -355,10 +376,9 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
         <div className="form-actions">
           <Button disabled={action.pending} onClick={() => setConfirmDelete(false)}>取消</Button>
           <Button variant="danger" disabled={action.pending} onClick={() => void action.run(async () => {
-            await protectedOperation(async () => {
+            await operate(async () => {
               await api(`${path}?confirm=true`, { method: 'DELETE' });
-              deleted();
-            });
+            }, deleted);
           }, '')}>确认删除</Button>
         </div>
       </ConfirmDialog>}
@@ -371,12 +391,14 @@ function ReportRecipients({ api, path, operate, onAccessLost, close }: {
 }) {
   const action = useMutation();
   const [confirm, setConfirm] = useState(false);
-  const recipients = useResource<ShareOptions>(api, `${path}/shares`, action.revision);
+  const [revision, setRevision] = useState(0);
+  const [notice, setNotice] = useState<string>();
+  const recipients = useResource<ShareOptions>(api, `${path}/shares`, revision);
   useEffect(() => {
     if (recipients.error && denied(recipients.errorStatus)) onAccessLost(recipients.error);
   }, [recipients.error, recipients.errorStatus, onAccessLost]);
   return <WorkbenchDrawer title="已分享给谁" size="form" onDismiss={close}>
-    <Feedback message={action.result.message} />
+    <Feedback message={notice} />
     <ResourceState state={recipients}>{(items) => items.users.length || items.departments.length ? <>
       {items.users.length > 0 && <section><h3>人员</h3><ul>{items.users.map((user) => <li key={user.id}>{user.name}</li>)}</ul></section>}
       {items.departments.length > 0 && <section><h3>部门</h3><ul>{items.departments.map((dept) => <li key={dept.id}>{dept.name}</li>)}</ul></section>}
@@ -388,9 +410,12 @@ function ReportRecipients({ api, path, operate, onAccessLost, close }: {
       <div className="form-actions">
         <Button disabled={action.pending} onClick={() => setConfirm(false)}>取消</Button>
         <Button variant="danger" disabled={action.pending} onClick={() => void action.run(async () => {
-          await operate(async () => { await api(`${path}/shares?confirm=true`, { method: 'DELETE' }); });
-          setConfirm(false);
-        }, '分享已撤回。')}>确认撤回</Button>
+          await operate(async () => { await api(`${path}/shares?confirm=true`, { method: 'DELETE' }); }, () => {
+            setConfirm(false);
+            setRevision((value) => value + 1);
+            setNotice('分享已撤回。');
+          });
+        }, '')}>确认撤回</Button>
       </div>
     </ConfirmDialog>}
   </WorkbenchDrawer>;
@@ -419,11 +444,10 @@ function ShareReport({ api, report, draft, setDraft, operate, onAccessLost, onCl
     try {
       await operate(async () => { await api(`${path}/share`, { method: 'POST', body: {
         user_ids: users, department_ids: departments, acknowledge_restricted: acknowledge,
-      } }); });
-      onShared();
-    } catch (problem) {
-      if (problem instanceof ApiError && problem.status === 409 && !acknowledge) setDraft({ ...draft, risk: problem.message });
-      else setError(errorMessage(problem));
+      } }); }, onShared, (problem) => {
+        if (problem instanceof ApiError && problem.status === 409 && !acknowledge) setDraft({ ...draft, risk: problem.message });
+        else setError(errorMessage(problem));
+      });
     } finally {
       setBusy(false);
     }

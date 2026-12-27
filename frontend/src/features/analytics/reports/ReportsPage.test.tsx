@@ -503,8 +503,10 @@ test('受限分享返回后可继续编辑或舍弃，重新确认仅给接收�
   expect(projected.queryByRole('button', { name: '已分享给谁' })).not.toBeInTheDocument();
 });
 
-test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导出503'])('1328 报告导出期间%s按最新回执交付或废弃', async (scenario) => {
+test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导出503', '旧200后收窄', '旧200后403', '隐藏回焦'])(
+  '1328 报告导出期间%s按最新回执交付或废弃', async (scenario) => {
   const detailRefresh = deferredReportResponse<Response>();
+  const publicationReview = deferredReportResponse<Response>();
   const firstExport = deferredReportResponse<Response>();
   const bytes = deferredReportResponse<Blob>();
   const file = new Response();
@@ -522,12 +524,24 @@ test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导�
   let detailReads = 0;
   let exportReads = 0;
   let exportSignal: AbortSignal | null | undefined;
+  let bytesReady = false;
+  const reviewOrder: boolean[] = [];
+  const checkPublication = ['同投影', '旧200后收窄', '旧200后403'].includes(scenario);
   const is503 = scenario === '旧导出503';
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
     const path = new URL(String(input), 'http://localhost').pathname;
     if (path === '/api/v1/analysis/reports') return reportList([previousReport]);
     if (path.endsWith('/reports/58')) return Response.json({ ...report, id: 58, title: '另一报告', snapshot: null });
-    if (path.endsWith('/reports/57')) return ++detailReads === 2 && scenario !== '往返切换' ? detailRefresh.pending : Response.json(report);
+    if (path.endsWith('/reports/57')) {
+      detailReads += 1;
+      reviewOrder.push(bytesReady);
+      expect(request?.method).toBe('GET');
+      expect(request?.cache).toBe('no-store');
+      expect(new Headers(request?.headers).get('X-Workspace-Id')).toBe('4');
+      if (detailReads === 2 && scenario !== '往返切换') return detailRefresh.pending;
+      if (detailReads === 3 && checkPublication) return publicationReview.pending;
+      return Response.json(report);
+    }
     if (path.endsWith('/57/export')) {
       exportSignal = request?.signal;
       if (++exportReads === 1) return is503 ? firstExport.pending : file;
@@ -559,12 +573,30 @@ test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导�
       expect(anchor).not.toHaveBeenCalled();
       return;
     }
+    if (scenario === '隐藏回焦') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try {
+        await act(async () => fireEvent(document, new Event('visibilitychange')));
+        hidden.mockReturnValue(false);
+        await act(async () => fireEvent(document, new Event('visibilitychange')));
+        await waitFor(() => expect(detailReads).toBe(2));
+        await act(async () => detailRefresh.resolve(Response.json(report)));
+        expect(await screen.findByText('投影核对内容')).toBeVisible();
+        await act(async () => bytes.resolve(new Blob(['pre-hide bytes'])));
+        expect(exportSignal?.aborted).toBe(true);
+        expect(anchor).not.toHaveBeenCalled();
+      } finally { hidden.mockRestore(); }
+      return;
+    }
     fireEvent.focus(window);
     await waitFor(() => expect(detailReads).toBe(2));
     await act(async () => fireEvent.focus(window));
     expect(detailReads).toBe(2);
     if (is503) await act(async () => firstExport.resolve(Response.json({ detail: '导出服务暂不可用' }, { status: 503 })));
-    else await act(async () => bytes.resolve(new Blob(['authorized before recheck'])));
+    else await act(async () => {
+      bytesReady = true;
+      bytes.resolve(new Blob(['authorized before recheck']));
+    });
     // 回执未到时不得用旧投影发布。
     expect(anchor).not.toHaveBeenCalled();
     if (scenario === '复核失败') {
@@ -578,6 +610,28 @@ test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导�
       ? { ...report, snapshot: { ...snapshot, evidence: [{ ...evidence, document_id: 10, evidence_id: 11, text: '仅剩有权原件' }] } }
       : report;
     await act(async () => detailRefresh.resolve(Response.json(next)));
+    if (checkPublication) {
+      expect(anchor).not.toHaveBeenCalled();
+      await waitFor(() => expect(reviewOrder).toEqual([false, false, true]));
+      await act(async () => fireEvent.focus(window));
+      expect(detailReads).toBe(3);
+      const refreshed = { ...report, snapshot: { ...snapshot, evidence: [] } };
+      await act(async () => publicationReview.resolve(scenario === '旧200后403'
+        ? Response.json({ detail: '交付前报告已撤权' }, { status: 403 })
+        : Response.json(scenario === '旧200后收窄' ? refreshed : report)));
+      if (scenario === '旧200后403') {
+        expect(await screen.findByText('交付前报告已撤权')).toBeVisible();
+        expect(exportSignal?.aborted).toBe(true);
+        expect(anchor).not.toHaveBeenCalled();
+        return;
+      }
+      if (scenario === '旧200后收窄') {
+        await waitFor(() => expect(exportSignal?.aborted).toBe(true));
+        expect(anchor).not.toHaveBeenCalled();
+        expect(detailReads).toBe(3);
+        return;
+      }
+    }
     expect(await screen.findByText('投影核对内容')).toBeVisible();
     if (scenario === '同量收窄') {
       expect(exportSignal?.aborted).toBe(true);
@@ -642,3 +696,73 @@ test.each(['聚焦', '定时'])('1328 报告列表在途时%s复核详情，晚�
     expect(receipts).toEqual([200, 403]);
   } finally { timer.restore(); }
 });
+
+test.each([{ trigger: '聚焦', deleteStatus: 204 }, { trigger: '定时', deleteStatus: 403 }])(
+  '报告 A 删除悬挂时 B 仍用$trigger发现撤回，A 的迟到 $deleteStatus 不能影响返航', async ({ trigger, deleteStatus }) => {
+    const remove = deferredReportResponse<Response>();
+    const denied = deferredReportResponse<Response>();
+    const timer = trackReportTimer();
+    const ownerReport = { ...previousReport, id: 58, title: '自己拥有的报告', can_share: true };
+    const owned = '/analysis/reports?report_id=58';
+    const shared = '/analysis/reports?report_id=57';
+    let ownerReads = 0;
+    let sharedReads = 0;
+    let deleteCalls = 0;
+    let deleteFinished = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+      const { pathname, search } = new URL(String(input), 'http://localhost');
+      if (pathname === '/api/v1/analysis/reports' && request?.method === 'GET') return reportList([ownerReport, previousReport]);
+      if (pathname === '/api/v1/analysis/reports/58') {
+        if (request?.method === 'DELETE' && search === '?confirm=true') {
+          deleteCalls += 1;
+          const response = await remove.pending;
+          deleteFinished = true;
+          return response;
+        }
+        if (request?.method === 'GET' && !search) {
+          ownerReads += 1;
+          return Response.json({ ...ownerReport, snapshot: null, data_notice: '当前自己的报告' });
+        }
+      }
+      if (pathname === '/api/v1/analysis/reports/57' && request?.method === 'GET' && !search) {
+        sharedReads += 1;
+        return sharedReads === 1 ? Response.json({ ...previousReport, snapshot: null, data_notice: '接收方当前报告' }) : denied.pending;
+      }
+      throw new Error('Unexpected scoped report request');
+    }));
+    try {
+      const user = userEvent.setup();
+      render(<ReportHarness token="synthetic-report-scope" path={owned}>
+        <Link to={shared}>打开接收报告</Link><Link to={owned}>回到自己的报告</Link><CurrentAddress />
+      </ReportHarness>);
+      await user.click(await screen.findByRole('button', { name: '删除报告' }));
+      const confirm = within(await screen.findByRole('dialog', { name: '删除报告' })).getByRole('button', { name: '确认删除' });
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+      await waitFor(() => expect(deleteCalls).toBe(1));
+      fireEvent.click(screen.getByText('打开接收报告'));
+      expect(await screen.findByText('接收方当前报告')).toBeVisible();
+      expect(sharedReads).toBe(1);
+      expect(deleteFinished).toBe(false);
+      await act(async () => { if (trigger === '聚焦') fireEvent.focus(window); else timer.expire(); });
+      await waitFor(() => expect(sharedReads).toBe(2));
+      expect(deleteFinished).toBe(false);
+      await act(async () => denied.resolve(Response.json({ detail: '接收报告已撤回' }, { status: 403 })));
+      expect(await screen.findByText('接收报告已撤回')).toBeVisible();
+      expect(screen.queryByText('接收方当前报告')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByText('回到自己的报告'));
+      expect(await screen.findByText('当前自己的报告')).toBeVisible();
+      const currentOwnerReads = ownerReads;
+      await act(async () => remove.resolve(deleteStatus === 204 ? new Response(null, { status: 204 })
+        : Response.json({ detail: '离开前的删除已被拒绝' }, { status: 403 })));
+      expect(deleteFinished).toBe(true);
+      expect(ownerReads).toBe(currentOwnerReads);
+      expect(sharedReads).toBe(2);
+      expect(deleteCalls).toBe(1);
+      expect(screen.getByLabelText('当前地址')).toHaveTextContent(owned);
+      expect(screen.getByText('当前自己的报告')).toBeVisible();
+      expect(screen.queryByText('离开前的删除已被拒绝')).not.toBeInTheDocument();
+    } finally { timer.restore(); }
+  });
