@@ -45,7 +45,7 @@ export function useResource<T>(api: Api, path: string | null, revision = 0, keep
   return useQueryResource(api, path, revision, keepPrevious, refreshOnFocus, (url, signal) => api<T>(url, { signal }));
 }
 
-export function usePagedResource<T>(api: Api, path: string, revision = 0) {
+export function usePagedResource<T>(api: Api, path: string | null, revision = 0) {
   return useQueryResource(api, path, revision, false, false, async (url, signal) => {
     let total: string | null = null;
     const items = await api<T[]>(url, { signal, headers: (headers) => { total = headers.get('X-Total-Count'); } });

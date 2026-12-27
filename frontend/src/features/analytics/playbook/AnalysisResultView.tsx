@@ -1,6 +1,6 @@
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { BusinessTable } from '../../../components/BusinessTable';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
@@ -37,14 +37,35 @@ const sourceDates: Record<string, string> = {
   框架合同约定数量待核: '原单签订日期',
 };
 
-function OriginalEvidence({ api, transfer, item }: {
-  api: Api; transfer: LibraryTransfer; item: DocumentEvidence;
+export type OriginalEvidenceLocation = {
+  documentId: number; evidenceId: number; version: string; evidencePage: number; openedPage: number | null;
+};
+type OriginalLocationControl = {
+  value?: OriginalEvidenceLocation; onChange: (location?: OriginalEvidenceLocation) => void;
+};
+
+function OriginalEvidence({ api, transfer, item, location }: {
+  api: Api; transfer: LibraryTransfer; item: DocumentEvidence; location?: OriginalLocationControl;
 }) {
   const [lost, setLost] = useState('');
-  const [showPage, setShowPage] = useState(false);
+  const [localPage, setLocalPage] = useState(false);
+  const saved = location?.value;
+  const updateLocation = location?.onChange;
+  const showPage = saved ? saved.openedPage !== null : localPage;
   const status = useResource<EvidenceReference>(
     api, `${documentPath(item.document_id)}/formal-evidence/${item.evidence_id}`,
   );
+  useEffect(() => {
+    if (status.errorStatus === 401 || status.errorStatus === 403 || status.errorStatus === 404) updateLocation?.();
+  }, [status.errorStatus, updateLocation]);
+  const accessLost = useCallback((message: string) => {
+    setLost(message);
+    updateLocation?.();
+  }, [updateLocation]);
+  function changePage(page: number | null) {
+    if (saved) updateLocation?.({ ...saved, openedPage: page });
+    else setLocalPage(page !== null);
+  }
   return lost ? <Feedback error={lost} /> : <ResourceState state={status}>{(reference) => <>
     <dl className="analysis-detail-list">
       <div><dt>关联合同</dt><dd>{item.contract_no}</dd></div>
@@ -56,20 +77,29 @@ function OriginalEvidence({ api, transfer, item }: {
     {reference.corrected && <p className="analysis-warning">此依据已更正，下面保留分析时的原文位置。</p>}
     <blockquote>{item.text}</blockquote>
     {typeof URL.createObjectURL === 'function' ? <>
-      <Button aria-expanded={showPage} onClick={() => setShowPage((visible) => !visible)}>
+      <Button aria-expanded={showPage} onClick={() => changePage(showPage ? null : item.page_no)}>
         {showPage ? '收起整页原件' : '查看整页原件定位'}
       </Button>
       {showPage && <OriginalPage documentId={item.document_id} filename={item.filename} transfer={transfer}
-        initialPage={item.page_no} evidence={[item]} context={[]} onAccessLost={setLost} />}
+        initialPage={saved?.openedPage ?? item.page_no} evidence={[item]} context={[]} onPage={changePage} onAccessLost={accessLost} />}
     </>
       : <p className="muted">当前环境暂无法打开整页原件。</p>}
   </>}</ResourceState>;
 }
 
-export default function AnalysisResultView({ result, api, transfer }: {
-  result: Snapshot; api: Api; transfer: LibraryTransfer;
+export default function AnalysisResultView({ result, api, transfer, originalLocation }: {
+  result: Snapshot; api: Api; transfer: LibraryTransfer; originalLocation?: OriginalLocationControl;
 }) {
-  const [selected, setSelected] = useState<Evidence>();
+  const [localSelection, setLocalSelection] = useState<Evidence>();
+  const saved = originalLocation?.value;
+  const updateLocation = originalLocation?.onChange;
+  const restored = saved && result.evidence.find((item) => item.kind === 'document' &&
+    item.document_id === saved.documentId && item.evidence_id === saved.evidenceId &&
+    item.document_version === saved.version && item.page_no === saved.evidencePage);
+  const selected = saved ? restored : localSelection;
+  useEffect(() => {
+    if (saved && !restored) updateLocation?.();
+  }, [saved, restored, updateLocation]);
   const drawer = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -79,8 +109,19 @@ export default function AnalysisResultView({ result, api, transfer }: {
       drawer.current?.scrollIntoView?.({ block: 'start' });
     }
   }, [selected]);
+  function selectEvidence(item: Evidence) {
+    if (updateLocation && item.kind === 'document') {
+      setLocalSelection(undefined);
+      updateLocation({ documentId: item.document_id, evidenceId: item.evidence_id, version: item.document_version,
+        evidencePage: item.page_no, openedPage: null });
+    } else {
+      updateLocation?.();
+      setLocalSelection(item);
+    }
+  }
   function closeEvidence() {
-    setSelected(undefined);
+    updateLocation?.();
+    setLocalSelection(undefined);
     trigger.current?.focus();
   }
   const attribution = result.attribution;
@@ -117,7 +158,7 @@ export default function AnalysisResultView({ result, api, transfer }: {
             const item = result.evidence[index];
             return item && <Button key={index} aria-expanded={selected === item} onClick={(event) => {
               trigger.current = event.currentTarget;
-              setSelected(item);
+              selectEvidence(item);
             }}>核对{item.kind === 'document' ? `合同依据 · ${item.label}`
               : item.kind === 'settlement' ? '人工补录' : item.label}</Button>;
           })}</div>
@@ -178,7 +219,7 @@ export default function AnalysisResultView({ result, api, transfer }: {
                 : `${item.label} · ${item.raw_doc_no}${related ? ` · ${related}` : ''}`;
             return <Button key={key} aria-expanded={selected === item} onClick={(event) => {
               trigger.current = event.currentTarget;
-              setSelected(item);
+              selectEvidence(item);
             }}>
               {label}
             </Button>;
@@ -194,7 +235,7 @@ export default function AnalysisResultView({ result, api, transfer }: {
         <Button onClick={closeEvidence}>关闭依据</Button>
       </div>
       <div className="panel-body">{selected.kind === 'document' ? <OriginalEvidence
-        key={selected.evidence_id} api={api} transfer={transfer} item={selected} />
+        key={selected.evidence_id} api={api} transfer={transfer} item={selected} location={restored ? originalLocation : undefined} />
         : selected.kind === 'settlement' ? <dl className="analysis-detail-list">
           <div><dt>关联合同</dt><dd>{selected.contract_no}</dd></div>
           <div><dt>补录记录</dt><dd>{selected.revision_id} · 第 {selected.version} 次</dd></div>

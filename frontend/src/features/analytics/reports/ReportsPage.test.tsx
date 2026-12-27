@@ -6,12 +6,16 @@ import { expect, test, vi } from 'vitest';
 import { createApi } from '../../../lib/api';
 import { WorkbenchTheme } from '../../../theme/WorkbenchTheme';
 import { createLibraryTransfer } from '../../knowledge/library/api';
+import type { DocumentEvidence, Snapshot } from '../playbook/api';
+import { createReportDownload } from './api';
 import { ReportsPage } from './ReportsPage';
 
-function ReportHarness({ token, path, children }: { token: string; path: string; children?: ReactNode }) {
+function ReportHarness({ token, path, children, download = vi.fn() }: {
+  token: string; path: string; children?: ReactNode; download?: ReturnType<typeof createReportDownload>;
+}) {
   return <WorkbenchTheme><MemoryRouter initialEntries={[path]}>
     <ReportsPage api={createApi(token, 4)} transfer={createLibraryTransfer(token, 4, vi.fn())}
-      download={vi.fn()} available canRead />
+      download={download} available canRead />
     {children}
   </MemoryRouter></WorkbenchTheme>;
 }
@@ -25,6 +29,147 @@ const previousReport = {
   id: 57, title: '已分享履约周报', scene: 'fulfillment', generated_at: '2026-12-25T01:00:00Z',
   saved_at: '2026-12-25T01:01:00Z', can_share: false,
 };
+
+function reportList(items: object[]) {
+  return Response.json(items, { headers: { 'X-Total-Count': String(items.length) } });
+}
+
+function deferredReportResponse<T>() {
+  let resolve!: (value: T) => void;
+  const pending = new Promise<T>((done) => { resolve = done; });
+  return { resolve, pending };
+}
+
+test.each(['聚焦', '定时'])('接收方在途导出期间%s复核撤权并拦住迟到文件', async (trigger) => {
+  const bytes = deferredReportResponse<Blob>();
+  const file = new Response(null, { status: 200 });
+  const blob = vi.spyOn(file, 'blob').mockReturnValue(bytes.pending);
+  const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  const createObjectURL = vi.fn(() => 'blob:report-test');
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL: vi.fn() }));
+  const timerAction = vi.fn();
+  const browserWindow: Window = window;
+  const schedule = browserWindow.setTimeout.bind(browserWindow);
+  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    if (delay === 15_000 && typeof handler === 'function') timerAction.mockImplementation(() => handler(...args));
+    return schedule(handler, delay, ...args);
+  });
+  let revoked = false;
+  let exportSignal: AbortSignal | null | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/v1/analysis/reports') return reportList(revoked ? [] : [previousReport]);
+    if (path.endsWith('/57/export')) { exportSignal = request?.signal; return file; }
+    if (path.endsWith('/reports/57')) return revoked ? Response.json({ detail: '在途期间报告已撤回' }, { status: 403 })
+      : Response.json({ ...previousReport, snapshot: null, data_notice: '在途导出可见片段' });
+    throw new Error(path);
+  }));
+  try {
+    render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57"
+      download={createReportDownload('synthetic-recipient', 4, vi.fn())} />);
+    await userEvent.setup().click(await screen.findByRole('button', { name: '导出报告' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'PDF' }));
+    await waitFor(() => expect(blob).toHaveBeenCalledOnce());
+    expect(timerAction.getMockImplementation()).toBeDefined();
+    revoked = true;
+    await act(async () => { if (trigger === '聚焦') fireEvent.focus(window); else timerAction(); });
+    expect(await screen.findByText('在途期间报告已撤回')).toBeVisible();
+    expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
+    expect(screen.queryByText('在途导出可见片段')).not.toBeInTheDocument();
+    expect(exportSignal?.aborted).toBe(true);
+    await act(async () => bytes.resolve(new Blob(['synthetic'])));
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(anchor).not.toHaveBeenCalled();
+  } finally { timer.mockRestore(); anchor.mockRestore(); }
+});
+
+test('从历史地址直接进入不读业务，回当前才开始鉴权', async () => {
+  const fetch = vi.fn(async () => reportList([]));
+  vi.stubGlobal('fetch', fetch);
+  const base = '/analysis/reports?report_id=57';
+  render(<ReportHarness token="synthetic-history-recipient" path={`${base}&history.panel=1`}>
+    <Link to={base}>返回业务列表</Link>
+  </ReportHarness>);
+  await act(async () => {});
+  expect(fetch).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('返回业务列表'));
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+});
+
+test('在途报告读取进入历史时取消，迟到旧响应在返回时不能复显', async () => {
+  const stale = deferredReportResponse<Response>();
+  const fresh = deferredReportResponse<Response>();
+  const signals: (AbortSignal | null | undefined)[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/reports/57')) {
+      signals.push(request?.signal);
+      return signals.length === 1 ? stale.pending : fresh.pending;
+    }
+    return reportList([]);
+  }));
+  const address = '/analysis/reports?report_id=57';
+  render(<ReportHarness token="synthetic-recipient" path={address}>
+    <Link to={`${address}&history.panel=1`}>切入历史</Link><Link to={address}>返回业务</Link>
+  </ReportHarness>);
+  await waitFor(() => expect(signals).toHaveLength(1));
+  fireEvent.click(screen.getByText('切入历史'));
+  await waitFor(() => expect(signals[0]?.aborted).toBe(true));
+  await act(async () => stale.resolve(Response.json({ ...previousReport, snapshot: null, data_notice: '旧回执' })));
+  fireEvent.click(screen.getByText('返回业务'));
+  await waitFor(() => expect(signals).toHaveLength(2));
+  expect(screen.queryByText('旧回执')).not.toBeInTheDocument();
+  await act(async () => fresh.resolve(Response.json({ ...previousReport, snapshot: null, data_notice: '新授权回执' })));
+  expect(await screen.findByText('新授权回执')).toBeVisible();
+});
+
+test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整页原件', async () => {
+  const evidence: DocumentEvidence = { kind: 'document', document_id: 8, evidence_id: 9, filename: '合成原件.pdf',
+    document_version: '1', contract_no: 'T-1', label: '合成依据', page_no: 1, bbox: [0, 0, 1, 1], text: '原依据正文' };
+  const chart = { title: '合成图', unit: '件', categories: [], series: [] };
+  const snapshot: Snapshot = { scene: 'fulfillment', business_date: '2026-12-25', generated_at: previousReport.generated_at,
+    data_updated_at: null, mapping_version_id: null, ruling_version_id: null, ruling_method: null, batch_ids: [],
+    source_systems: [], metrics: {}, metric_definitions: {}, rows: [], checks: [], chart, trend: chart,
+    warnings: [], limitations: [], narrative: '合成快照', evidence_notice: null, evidence: [evidence] };
+  let refresh: Promise<Response> | undefined;
+  let reads = 0;
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: vi.fn(() => 'blob:checked-page'), revokeObjectURL: vi.fn() }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/reports/57')) { reads += 1; return refresh ?? Response.json({ ...previousReport, snapshot }); }
+    if (path.endsWith('/formal-evidence/9')) return Response.json({ eligible_for_formal: true });
+    if (path.endsWith('/documents/8/preview')) return new Response('page', { headers: { 'Content-Type': 'image/png' } });
+    if (path.endsWith('/analysis/reports')) return reportList([previousReport]);
+    throw new Error(path);
+  }));
+  render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
+  fireEvent.click(await screen.findByRole('button', { name: evidence.filename }));
+  fireEvent.click(await screen.findByRole('button', { name: '查看整页原件定位' }));
+  expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
+  const next = deferredReportResponse<Response>();
+  refresh = next.pending;
+  fireEvent.focus(window);
+  await waitFor(() => expect(reads).toBe(2));
+  expect(screen.queryByText('原依据正文')).not.toBeInTheDocument();
+  expect(screen.queryByRole('img', { name: '合成原件.pdf，第 1 页' })).not.toBeInTheDocument();
+  await act(async () => next.resolve(Response.json({ ...previousReport, snapshot: {
+    ...snapshot, evidence: [{ ...evidence, text: '新授权依据正文' }],
+  } })));
+  expect(await screen.findByText('新授权依据正文')).toBeVisible();
+  expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
+  expect(screen.queryByText('原依据正文')).not.toBeInTheDocument();
+
+  const changed = deferredReportResponse<Response>();
+  refresh = changed.pending;
+  fireEvent.focus(window);
+  await waitFor(() => expect(reads).toBe(3));
+  await act(async () => changed.resolve(Response.json({ ...previousReport, snapshot: {
+    ...snapshot, evidence: [{ ...evidence, evidence_id: 10, filename: '后续原件.pdf', text: '变更后的其余依据' }],
+  } })));
+  expect(await screen.findByRole('button', { name: '后续原件.pdf' })).toBeVisible();
+  expect(screen.queryByRole('dialog', { name: '原始依据' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('img', { name: '合成原件.pdf，第 1 页' })).not.toBeInTheDocument();
+});
 
 test('持续可见的接收方自动复核，撤回后清除列表与已打开报告', async () => {
   let revoked = false;

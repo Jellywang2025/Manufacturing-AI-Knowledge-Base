@@ -9,6 +9,7 @@ import { useMutation, usePagedResource, useResource } from '../../../lib/use-res
 import { paths } from '../../../routes/registry';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { displayTime, scenes } from '../playbook/api';
+import type { OriginalEvidenceLocation } from '../playbook/AnalysisResultView';
 import { reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
 import { DocumentExport, type ExportFormat } from './DocumentExport';
 import '../playbook/analysis.css';
@@ -16,7 +17,7 @@ import '../playbook/analysis.css';
 const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
 const formats = ['pdf', 'docx', 'xlsx', 'md', 'json'] as const;
 const reportRecheckDelay = 15_000;
-type ReportDownload = (report: Report, format: ExportFormat) => Promise<void>;
+type ReportDownload = (report: Report, format: ExportFormat, signal?: AbortSignal) => Promise<void>;
 type ReportOperation = (task: () => Promise<void>) => Promise<void>;
 type ShareDraft = { users: number[]; departments: number[]; risk?: string };
 const emptyShareDraft: ShareDraft = { users: [], departments: [] };
@@ -45,6 +46,7 @@ function ReportLibrary({ api, transfer, download }: {
   const activeLocation = useRef<typeof location | undefined>(undefined);
   const [authorityRevision, setAuthorityRevision] = useState(0);
   const [listRevision, setListRevision] = useState(0);
+  const [reportDenials, setReportDenials] = useState(new Map<string, string>());
   const historyPanel = search.get('history.panel') === '1';
   const [restored, setRestored] = useState(!historyPanel);
   const [windowVisible, setWindowVisible] = useState(!document.hidden);
@@ -63,9 +65,26 @@ function ReportLibrary({ api, transfer, download }: {
   const query = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
   if (keyword.trim()) query.set('q', keyword.trim());
   if (Object.hasOwn(scenes, scene)) query.set('status', scene);
-  const reports = usePagedResource<Report>(api, `${reportsPath}?${query}`, authorityRevision + listRevision);
-  const detail = useResource<SavedReport>(api, reportId ? `${reportsPath}/${reportId}` : null, authorityRevision);
-  const checking = reports.pending || (reportId !== null && detail.pending);
+  const reports = usePagedResource<Report>(api, currentPanel ? `${reportsPath}?${query}` : null, authorityRevision + listRevision);
+  const detail = useResource<SavedReport>(api, currentPanel && reportId ? `${reportsPath}/${reportId}` : null, authorityRevision);
+  const checking = currentPanel && (reports.pending || (reportId !== null && detail.pending));
+  const detailDenial = (denied(detail.errorStatus) ? detail.error : undefined)
+    ?? (detail.value && String(detail.value.id) !== reportId ? '当前无法查看此报告。' : undefined);
+  const reportDenial = reportId ? detailDenial ?? reportDenials.get(reportId) : undefined;
+
+  const updateDenial = useCallback((id: string, message?: string) => {
+    setReportDenials((previous) => {
+      if (previous.get(id) === message) return previous;
+      const next = new Map(previous);
+      if (message === undefined) next.delete(id);
+      else next.set(id, message);
+      return next;
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (reportId && (detailDenial || (detail.value && !detail.error))) updateDenial(reportId, detailDenial);
+  }, [reportId, detail.value, detail.error, detailDenial, updateDenial]);
 
   function update(values: Record<string, string | null>) {
     const params = new URLSearchParams(search);
@@ -134,7 +153,8 @@ function ReportLibrary({ api, transfer, download }: {
   return <>
     {currentPanel && <Panel title="可查阅报告">
       <Feedback error={reports.error} />
-      <BusinessTable id="reports" rowKey="id" rows={reports.error ? [] : reports.value?.items ?? []}
+      <BusinessTable id="reports" rowKey="id" rows={reports.error ? [] : (reports.value?.items ?? []).filter(({ id }) =>
+        !reportDenials.has(String(id)) && !(String(id) === reportId && detailDenial))}
         loading={reports.pending} empty="暂无可查阅的报告" onRefresh={() => { recheck(); }}
         toolbar={[<Select key="scene" aria-label="分析场景" value={scene || undefined} allowClear placeholder="分析场景"
           options={Object.entries(scenes).map(([value, label]) => ({ value, label }))}
@@ -152,7 +172,8 @@ function ReportLibrary({ api, transfer, download }: {
     </Panel>}
     {currentPanel && selected !== null && !reportId && <Feedback error="当前无法查看此报告。" />}
     {reportId && <ReportDetail key={reportId} api={api} reportId={reportId} transfer={transfer} download={download}
-      detail={detail} visible={currentPanel} operate={operate} listDenial={denied(reports.errorStatus) ? reports.error : undefined}
+      detail={detail} visible={currentPanel} operate={operate} denial={denied(reports.errorStatus) ? reports.error : reportDenial}
+      onDenied={(message) => updateDenial(reportId, message)}
       close={() => update({ report_id: null })} deleted={() => {
         const current = activeLocation.current;
         if (!current || new URLSearchParams(current.search).get('history.panel') === '1') return;
@@ -165,43 +186,71 @@ function ReportLibrary({ api, transfer, download }: {
   </>;
 }
 
-function ReportDetail({ api, reportId, transfer, download, detail, visible, operate, listDenial, close, deleted }: {
+function ReportDetail({ api, reportId, transfer, download, detail, visible, operate, denial, onDenied, close, deleted }: {
   api: Api; reportId: string; transfer: LibraryTransfer; download: ReportDownload;
-  detail: ReturnType<typeof useResource<SavedReport>>; visible: boolean; operate: ReportOperation; listDenial?: string;
+  detail: ReturnType<typeof useResource<SavedReport>>; visible: boolean; operate: ReportOperation; denial?: string;
+  onDenied: (message: string) => void;
   close: () => void; deleted: () => void;
 }) {
   const [share, setShare] = useState<'choose' | 'view'>();
   const [draft, setDraft] = useState(emptyShareDraft);
   const [notice, setNotice] = useState<string>();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [denial, setDenial] = useState<string>();
+  const [originalLocation, setOriginalLocation] = useState<OriginalEvidenceLocation>();
+  const location = useLocation();
+  const exportRequest = useRef<AbortController | undefined>(undefined);
   const path = `${reportsPath}/${reportId}`;
   const action = useMutation();
-  const wrongReport = Boolean(detail.value && String(detail.value.id) !== reportId);
-  const revoked = denial ?? listDenial ?? (denied(detail.errorStatus) ? detail.error : undefined)
-    ?? (wrongReport ? '当前无法查看此报告。' : undefined);
-  const selection = revoked || detail.error ? undefined : detail.value;
-  const detailError = revoked ?? detail.error;
+  const selection = denial || detail.error ? undefined : detail.value;
+  const detailError = denial ?? detail.error;
+  const cancelExport = useCallback(() => {
+    exportRequest.current?.abort();
+    exportRequest.current = undefined;
+  }, []);
+  useLayoutEffect(() => cancelExport, [api, download, location, visible, cancelExport]);
+  useLayoutEffect(() => {
+    if (detailError) cancelExport();
+  }, [detailError, cancelExport]);
+  useLayoutEffect(() => {
+    setOriginalLocation(undefined);
+  }, [api, transfer]);
+  useLayoutEffect(() => {
+    if (denial || (detail.value && !detail.value.snapshot)) setOriginalLocation(undefined);
+  }, [denial, detail.value]);
   const clearShare = useCallback(() => {
     setShare(undefined);
     setDraft(emptyShareDraft);
   }, []);
   useEffect(() => {
-    if (revoked || detail.value?.can_share === false) {
+    if (denial || detail.value?.can_share === false) {
       clearShare();
       setConfirmDelete(false);
       setNotice(undefined);
     }
-  }, [revoked, detail.value?.can_share, clearShare]);
+  }, [denial, detail.value?.can_share, clearShare]);
 
   const protectedOperation: ReportOperation = (task) => operate(async () => {
     try {
       await task();
     } catch (error) {
-      if (error instanceof ApiError && denied(error.status)) setDenial(error.message);
+      if (error instanceof ApiError && denied(error.status)) onDenied(error.message);
       throw error;
     }
   });
+
+  async function exportReport(report: Report, format: ExportFormat) {
+    cancelExport();
+    const controller = new AbortController();
+    exportRequest.current = controller;
+    try {
+      await download(report, format, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted && error instanceof ApiError && denied(error.status)) onDenied(error.message);
+      throw error;
+    } finally {
+      if (exportRequest.current === controller) exportRequest.current = undefined;
+    }
+  }
 
   if (!visible) return null;
   return <WorkbenchDrawer title={<span role="heading" aria-level={2}>{selection?.title ?? '报告详情'}</span>}
@@ -213,20 +262,21 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
             <Button onClick={() => setShare('view')}>已分享给谁</Button>
             <Button variant="danger" onClick={() => setConfirmDelete(true)}>删除报告</Button>
           </>}
-          <DocumentExport formats={formats} label="导出报告" download={(format) => protectedOperation(() => download(report, format))} />
+          <DocumentExport formats={formats} label="导出报告" download={(format) => exportReport(report, format)} />
         </div>
       <Feedback message={notice} />
       {report.snapshot
         ? <Suspense fallback={<p role="status" className="muted">正在读取报告内容…</p>}>
-          <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer} />
+          <AnalysisResultView key={report.id} result={report.snapshot} api={api} transfer={transfer}
+            originalLocation={{ value: originalLocation, onChange: setOriginalLocation }} />
         </Suspense>
         : <Panel title="报告内容"><p className="muted">{report.data_notice}</p></Panel>
       }
       {report.can_share && share === 'choose' && <ShareReport api={api} report={report} draft={draft}
-        setDraft={setDraft} operate={protectedOperation} onAccessLost={setDenial} onClose={clearShare}
+        setDraft={setDraft} operate={protectedOperation} onAccessLost={onDenied} onClose={clearShare}
         onShared={() => { clearShare(); setNotice('报告已分享给所选对象。'); }} />}
       {report.can_share && share === 'view' && <ReportRecipients api={api} path={path} operate={protectedOperation}
-        onAccessLost={setDenial} close={clearShare} />}
+        onAccessLost={onDenied} close={clearShare} />}
       {report.can_share && confirmDelete && <ConfirmDialog title="删除报告" onDismiss={action.pending ? undefined : () => setConfirmDelete(false)}>
         <p>删除后，你和已分享对象都无法再打开此报告。</p>
         <Feedback error={action.result.error} />

@@ -31,7 +31,9 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
   const pending = save.pending || probe.pending;
   const needsReplacementPassword = Boolean(source && source.db_type !== 'sqlite' && source.password_masked !== '');
   const blocksCredentialRemoval = kind === 'sqlite' && needsReplacementPassword;
-  const requiresPassword = feishu || (kind !== 'sqlite' && needsReplacementPassword);
+  const canConfirmEmptyPassword = source?.password_masked === undefined && source?.db_type === kind && kind !== 'sqlite' && !feishu;
+  const requiresPassword = feishu || (kind !== 'sqlite' && needsReplacementPassword && !canConfirmEmptyPassword);
+  const [emptyPasswordConfirmation, setEmptyPasswordConfirmation] = useState<ReturnType<typeof payload>>();
 
   function payload(form: HTMLFormElement) {
     const values = new FormData(form);
@@ -45,6 +47,14 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
     };
   }
 
+  function saveSource(body: ReturnType<typeof payload>, form?: HTMLFormElement) {
+    void save.run(async () => {
+      await api(`${ingestionPath}/datasources${source ? `/${source.datasource_id}` : ''}`, { method: source ? 'PUT' : 'POST', body });
+      form?.reset();
+      onSaved();
+    }, '');
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -53,15 +63,19 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
       setValidation(blocksCredentialRemoval ? '原连接可能使用密码，请新建 SQLite 数据源。' : '请填写当前连接的完整凭据。');
       return;
     }
-    void save.run(async () => {
-      await api(`${ingestionPath}/datasources${source ? `/${source.datasource_id}` : ''}`, { method: source ? 'PUT' : 'POST', body });
-      form.reset();
-      onSaved();
-    }, '');
+    if (canConfirmEmptyPassword && !body.password) {
+      setEmptyPasswordConfirmation(body);
+      return;
+    }
+    saveSource(body, form);
   }
 
   return <FormDrawer title={source ? '编辑只读数据源' : '配置只读数据源'} onDismiss={pending ? undefined : close}>
-    <form className="form-stack" onSubmit={submit} onChange={() => { setShowProbe(false); setValidation(undefined); }}>
+    <form className="form-stack" onSubmit={submit} onChange={() => {
+      setShowProbe(false);
+      setValidation(undefined);
+      setEmptyPasswordConfirmation(undefined);
+    }}>
       <Field label="数据源名称"><input name="name" required maxLength={120} defaultValue={source?.name} disabled={pending} /></Field>
       <Field label="来源系统"><input name="source_system" placeholder="例如 ERP" required maxLength={120}
         defaultValue={source?.source_system} disabled={pending} /></Field>
@@ -93,6 +107,10 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
           const form = event.currentTarget.form;
           if (blocksCredentialRemoval || !form?.reportValidity()) return;
           const body = payload(form);
+          if (canConfirmEmptyPassword && !body.password) {
+            setValidation('测试连通前请填写当前连接的完整凭据。');
+            return;
+          }
           setShowProbe(true);
           void probe.run(async () => {
             const { reachable } = await api<{ reachable: boolean }>(`${ingestionPath}/datasources/test`, { method: 'POST', body });
@@ -104,6 +122,16 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
     </form>
     {showProbe && <Feedback {...probe.result} />}
     <Feedback error={save.result.error} />
+    {emptyPasswordConfirmation && <ConfirmDialog title="确认无密码保存" onDismiss={() => setEmptyPasswordConfirmation(undefined)}>
+      <p role="alert">无法确定原连接是否使用密码。无密码保存会清空或覆盖原有密码，请确认当前连接无需密码。</p>
+      <div className="form-actions">
+        <Button onClick={() => setEmptyPasswordConfirmation(undefined)}>取消</Button>
+        <Button variant="danger" onClick={() => {
+          setEmptyPasswordConfirmation(undefined);
+          saveSource(emptyPasswordConfirmation);
+        }}>确认保存</Button>
+      </div>
+    </ConfirmDialog>}
   </FormDrawer>;
 }
 

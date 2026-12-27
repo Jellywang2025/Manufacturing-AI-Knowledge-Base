@@ -112,6 +112,9 @@ test('脱敏编辑已有关系源须填写凭据，切换数据库类型也不�
   await user.type(editor.getByLabelText('连接地址'), 'postgresql://reader@synthetic.local/erp');
   await user.click(editor.getByRole('button', { name: '保存数据源' }));
   expect(editorSaves()).toHaveLength(0);
+  const confirmation = within(await screen.findByRole('dialog', { name: '确认无密码保存' }));
+  await user.click(confirmation.getByRole('button', { name: '取消' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认无密码保存' })).not.toBeInTheDocument());
   await user.type(editor.getByLabelText('只读密码'), 'fixture-previous-type');
   await user.selectOptions(editor.getByLabelText('数据库类型'), 'mysql');
   expect(editor.getByLabelText('只读密码')).toHaveValue('');
@@ -124,6 +127,32 @@ test('脱敏编辑已有关系源须填写凭据，切换数据库类型也不�
   expect(editorSaves()).toHaveLength(1);
   expect(JSON.parse(String(editorSaves()[0][1]?.body))).toMatchObject({
     db_type: 'mysql', connection_uri: 'mysql://reader@synthetic.local/erp', password: 'fixture-new-type',
+  });
+});
+
+test('仅有四字段的同类型关系源须明确二次确认才保存空密码', async () => {
+  const { requests, user } = openPage(['ingestion:datasource:create'], false, undefined, '/data/sources?section=sources');
+  const saves = () => requests.mock.calls.filter(([url, init]) => url.endsWith('/ingestion/datasources/3') && init?.method === 'PUT');
+  await user.click(await screen.findByRole('button', { name: '编辑订单库' }));
+  const editor = within(await screen.findByRole('dialog', { name: '编辑只读数据源' }));
+  await user.clear(editor.getByLabelText('数据源名称'));
+  await user.type(editor.getByLabelText('数据源名称'), '合成无密码订单库');
+  await user.type(editor.getByLabelText('连接地址'), 'postgresql://reader@synthetic.local/erp');
+  await user.click(editor.getByRole('button', { name: '保存数据源' }));
+  const confirmation = await screen.findByRole('dialog', { name: '确认无密码保存' });
+  expect(confirmation).toHaveTextContent(/清空或覆盖原有密码/);
+  expect(saves()).toHaveLength(0);
+  await user.click(within(confirmation).getByRole('button', { name: '取消' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '确认无密码保存' })).not.toBeInTheDocument());
+  expect(saves()).toHaveLength(0);
+  await user.click(editor.getByRole('button', { name: '保存数据源' }));
+  const confirmed = within(await screen.findByRole('dialog', { name: '确认无密码保存' }));
+  await user.click(confirmed.getByRole('button', { name: '确认保存' }));
+  expect(await screen.findByText('已保存只读数据源')).toBeVisible();
+  expect(saves()).toHaveLength(1);
+  expect(JSON.parse(String(saves()[0][1]?.body))).toEqual({
+    name: '合成无密码订单库', source_system: 'ERP', db_type: 'postgresql',
+    connection_uri: 'postgresql://reader@synthetic.local/erp', password: '',
   });
 });
 

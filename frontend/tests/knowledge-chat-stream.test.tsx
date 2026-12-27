@@ -27,7 +27,7 @@ test('助手在最终回复前显示流式增量，并依照当前记录追问�
       requests.push(JSON.parse(String(options.body)));
       return new Response(new ReadableStream({ start(controller) {
         if (requests.length === 1) {
-          const delta = encoder.encode('event: delta\r\ndata: {"text":"首段正文"}\r\n\r\n');
+          const delta = encoder.encode('event: delta\r\ndata: {"text":"首段正文。"}\r\n\r\n');
           controller.enqueue(delta.slice(0, 25));
           controller.enqueue(delta.slice(25));
         }
@@ -167,14 +167,35 @@ test('正常分片继续追加，已可见增量的终帧无需再次等动画�
   const frames = displayFrames();
   try {
     await sendQuestion();
-    await act(async () => stream.send(sseEvent('delta', { text: '首段' })));
+    await act(async () => stream.send(sseEvent('delta', { text: '首段次' })));
     await frames.next();
     expect(screen.getByText('首段')).toBeVisible();
-    await act(async () => stream.send(sseEvent('delta', { text: '次段' })));
+    await act(async () => stream.send(sseEvent('delta', { text: '段。' })));
     expect(screen.getByText('首段次段')).toBeVisible();
     await act(async () => stream.send(done('权威终态')));
     expect(screen.getByText('权威终态')).toBeVisible();
     expect(screen.queryByText('首段次段')).not.toBeInTheDocument();
+  } finally { frames.restore(); }
+});
+
+test.each([
+  ['组合重音', 'e', '\u0301', 'e\u0301'],
+  ['连接表情', '👩🏽‍', '🔧', '👩🏽‍🔧'],
+])('真实 %s 跨 delta 且中间绘制时只展示完整前缀', async (_, head, tail, complete) => {
+  const stream = pendingStream();
+  await openStream((path) => { expect(path).toBe(streamPath); return stream.response; });
+  const frames = displayFrames();
+  try {
+    await sendQuestion();
+    await act(async () => stream.send(sseEvent('delta', { text: `巡检${head}` })));
+    await frames.next();
+    expect(screen.getByText('巡检')).toBeVisible();
+    expect(screen.queryByText(`巡检${head}`)).not.toBeInTheDocument();
+    await act(async () => stream.send(sseEvent('delta', { text: `${tail}已` })));
+    await frames.next();
+    expect(screen.getByText(`巡检${complete}`)).toBeVisible();
+    await act(async () => stream.send(done('权威终态')));
+    expect(screen.getByText('权威终态')).toBeVisible();
   } finally { frames.restore(); }
 });
 
@@ -221,7 +242,7 @@ test.each([
   const frames = displayFrames();
   try {
     await sendQuestion();
-    await act(async () => stream.send(sseEvent('delta', { text: '作废的增量' })));
+    await act(async () => stream.send(sseEvent('delta', { text: '作废的增量。' })));
     await frames.next();
     expect(screen.getByText('作废的增量')).toBeVisible();
     await act(async () => {
@@ -284,7 +305,7 @@ test('旧流的迟到终帧不能覆盖新历史答复', async () => {
   const frames = displayFrames();
   try {
     await sendQuestion();
-    await act(async () => stream.send(sseEvent('delta', { text: '晚到的增量' })));
+    await act(async () => stream.send(sseEvent('delta', { text: '晚到的增量。' })));
     await frames.next();
     expect(screen.getByText('晚到的增量')).toBeVisible();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '旧问答' })); });
