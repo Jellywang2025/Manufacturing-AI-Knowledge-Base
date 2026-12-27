@@ -2,6 +2,7 @@ import type { ProColumns } from '@ant-design/pro-components';
 import { Alert, Button, Dropdown, Select, Space, Spin, Tag, Typography } from 'antd';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
+import { PageResult } from '../../components/PageResult';
 import { errorMessage } from '../../lib/api';
 import { useOptionalSearch } from '../../lib/use-optional-search';
 import { usePagedResource, useResource } from '../../lib/use-resource';
@@ -11,7 +12,7 @@ import {
   kindCategory, readSelection, setSelection, type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
 } from './api';
 import {
-  availableHistory, categories, categoryOrder, historyDate, historyStatuses, sources, statusLabel,
+  availableHistory, categories, categoryOrder, historyDate, historyStatuses, kinds, sources, statusLabel,
   type Category, type Kind,
 } from './catalog';
 import { HistoryDetails, MappingComparison } from './HistoryDetails';
@@ -40,20 +41,28 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const listRevision = revision + listInvalidations;
   const available = availableHistory(context.profile, pool);
   const permitted = categoryOrder.filter((category) => available.some((kind) => kindCategory(kind) === category));
+  const categoryParam = search.get(field('category'));
+  const requestedCategory = categoryOrder.find((category) => category === categoryParam);
+  const kindParam = search.get(field('kind'));
+  const recordParam = search.get(field('record'));
+  const deniedCategory = requestedCategory !== undefined && !permitted.includes(requestedCategory);
+  const deniedKind = kinds.some((kind) => (kind === kindParam || kind === recordParam) && !available.includes(kind));
+  const deniedTarget = deniedCategory || deniedKind;
   const requestedWorkspace = search.get('workspace');
   const workspace = context.workspace;
   const wrongWorkspace = context.wrongWorkspace || (requestedWorkspace !== null && requestedWorkspace !== String(workspace?.id));
-  const canView = Boolean(workspace && !wrongWorkspace && available.length);
+  const canView = Boolean(workspace && !wrongWorkspace && !deniedTarget && available.length);
   useHistoryRecheck(canView, refresh);
   if (!workspace) return <Alert type="warning" showIcon message="请选择企业工作空间查看历史" />;
   if (wrongWorkspace) {
     return <Alert type="warning" showIcon message="403 · 无法访问链接指定的企业工作空间" />;
   }
+  if (deniedTarget) return <PageResult status={403} home="/" description="当前账号无权访问指定历史台账或记录" />;
   if (!available.length) return <Alert type="warning" showIcon message="403 · 当前账号没有历史查看权限" />;
 
-  const category = permitted.find((item) => item === search.get(field('category'))) ?? permitted[0];
+  const category = requestedCategory ?? permitted[0];
   const candidates = available.filter((kind) => kindCategory(kind) === category);
-  const requested = candidates.find((kind) => kind === search.get(field('kind')));
+  const requested = candidates.find((kind) => kind === kindParam);
   const kind = requested ?? (pool || candidates.length === 1 ? candidates[0] : undefined);
   const selection = readSelection(search, kind ? [kind] : candidates);
   const { page, limit, offset } = historyPaging(search);

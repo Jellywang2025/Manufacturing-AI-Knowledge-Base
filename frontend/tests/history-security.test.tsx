@@ -34,6 +34,68 @@ const notFound = () => Response.json({ detail: '当前范围内没有这条记�
 const itemPage = (items: unknown[]) => Response.json({ items, total: items.length, offset: 0, limit: 20 });
 const day = '2026-12-01T00:00:00Z';
 
+test.each([
+  ['分类', '/history?history.category=audit&history.q=retained', 'knowledge:read'],
+  ['子类', '/history?history.category=business&history.kind=report', 'knowledge:read'],
+  ['记录', '/history?history.category=business&history.record=report&history.id=7', 'knowledge:read'],
+  ['模块记录', '/analysis/reports?history.panel=1&history.record=audit&history.id=51', 'analytics:report:read'],
+])('显式无权历史目标保留地址且拒绝替代查询：%s', async (_label, path, permission) => {
+  const requests: string[] = [];
+  open(path, [permission], (url) => {
+    if (url.pathname.includes('/history') || url.pathname.includes('/audit-logs')
+      || /^\/api\/v1\/analysis\/reports\/\d+$/.test(url.pathname)) requests.push(url.pathname);
+    return notFound();
+  }, false, undefined, true);
+
+  expect(await screen.findByText('403', { exact: true })).toBeVisible();
+  expect(screen.getByLabelText('工作台测试地址')).toHaveTextContent(path.slice(path.indexOf('?')));
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: '历史台账' })).not.toBeInTheDocument();
+  expect(requests).toEqual([]);
+});
+
+test('显式无权历史目标取消上一条详情，晚到响应不重开抽屉', async () => {
+  const audit = '/api/v1/system/audit-logs';
+  const target = '/history?history.category=business&history.record=report&history.id=7';
+  const requests: string[] = [];
+  let resolveDetail!: (response: Response) => void;
+  let requestSignal: AbortSignal | null | undefined;
+  const pendingDetail = new Promise<Response>((resolve) => { resolveDetail = resolve; });
+  open('/history?history.category=audit&history.record=audit&history.id=51', ['system:audit:read', 'knowledge:read'],
+    (url, options) => {
+      if (url.pathname === audit) {
+        requests.push(url.pathname);
+        return Response.json([], { headers: { 'X-Total-Count': '0' } });
+      }
+      if (url.pathname === audit + '/51') {
+        requests.push(url.pathname);
+        requestSignal = options?.signal;
+        return pendingDetail;
+      }
+      if (url.pathname.includes('/history') || /^\/api\/v1\/analysis\/reports\/\d+$/.test(url.pathname)) {
+        requests.push(url.pathname);
+      }
+      return notFound();
+    }, false, undefined, true, target);
+
+  try {
+    await screen.findByRole('dialog', { name: '审计日志详情' });
+    await waitFor(() => expect([...requests].sort()).toEqual([audit, audit + '/51']));
+    await userEvent.setup().click(screen.getByRole('link', { name: '替换恢复地址' }));
+    expect(await screen.findByText('403', { exact: true })).toBeVisible();
+    expect(requestSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolveDetail(Response.json({ id: 51, action_label: '晚到的审计旧值', diff: null }));
+    });
+    expect(screen.getByLabelText('工作台测试地址')).toHaveTextContent(target.slice(target.indexOf('?')));
+    expect(screen.queryByText('晚到的审计旧值')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect([...requests].sort()).toEqual([audit, audit + '/51']);
+  } finally {
+    resolveDetail(notFound());
+  }
+});
+
 test('复审隔离当前业务报告缓存，历史首次打开等待本次授权', async () => {
   const path = '/api/v1/analysis/reports';
   const report = { id: 7, title: '当前业务已缓存的共享报告', scene: 'fulfillment', generated_at: day,
