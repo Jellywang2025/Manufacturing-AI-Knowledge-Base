@@ -1,5 +1,5 @@
 import { FileText } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
@@ -7,6 +7,7 @@ import { spacesPath, type LibraryTransfer, type Space } from '../library/api';
 import { questionsPath, type Answer, type Citation, type QuestionSummary } from './api';
 import { CitationDrawer, Correction } from './CitationDrawer';
 import type { QuestionStream } from './question-stream';
+import { streamPresentation } from './stream-presentation';
 import './knowledge-chat.css';
 import '../review/review.css';
 
@@ -65,16 +66,17 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory }
   const citation = view?.kind === 'answer' ? view.citation : undefined;
   const currentId = answer?.id ?? (view?.kind === 'loading' ? view.id : undefined);
 
-  useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => () => request.current?.abort(), []);
 
   const accessLost = useCallback((message: string) => {
+    request.current?.abort();
     setView({ kind: 'error', message });
     setParent(undefined);
     refreshHistory();
     historyHeading.current?.focus();
   }, [refreshHistory]);
 
-  const run = useCallback(async (load: (signal: AbortSignal) => Promise<{
+  const run = useCallback(async (load: (signal: AbortSignal, onDelta: (delta: string) => void) => Promise<{
     value: Answer; citation?: Citation;
   }>, id?: number, retainDrawer = false) => {
     request.current?.abort();
@@ -82,13 +84,20 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory }
     request.current = controller;
     setOriginalReady(false);
     if (!retainDrawer) setView({ kind: 'loading', id });
+    const presentation = streamPresentation(controller.signal, (partial) => {
+      setView((current) => !controller.signal.aborted && current?.kind === 'loading'
+        ? { ...current, partial } : current);
+    });
     try {
-      const result = await load(controller.signal);
+      const result = await load(controller.signal, presentation.append);
       if (controller.signal.aborted) return;
-      setView({ kind: 'answer', ...result });
-      setParent(result.value.id);
-      if (retainDrawer) setOriginalReady(true);
+      presentation.settle(() => {
+        setView({ kind: 'answer', ...result });
+        setParent(result.value.id);
+        if (retainDrawer) setOriginalReady(true);
+      });
     } catch (error) {
+      presentation.dispose();
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) accessLost(error.message);
       else {
@@ -123,12 +132,9 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory }
     event.preventDefault();
     const text = question.trim();
     if (!text || view?.kind === 'loading') return;
-    void run(async (signal) => {
+    void run(async (signal, onDelta) => {
       const value = await stream(path, { question: text, ...(parent !== undefined ? { parent_question_id: parent } : {}) },
-        (delta) => {
-          if (!signal.aborted) setView((current) => current?.kind === 'loading'
-            ? { ...current, partial: (current.partial ?? '') + delta } : current);
-        }, signal);
+        onDelta, signal);
       if (!signal.aborted) {
         setQuestion((previous) => previous.trim() === text ? '' : previous);
         refreshHistory();
