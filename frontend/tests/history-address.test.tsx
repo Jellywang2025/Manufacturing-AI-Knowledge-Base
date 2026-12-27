@@ -208,10 +208,38 @@ test('已有映射草稿经历非法页签、前进后退及重置保持，非�
     { code: 'direct', name: '直接合同' }, { code: 'framework', name: '框架合同' },
   ] });
   type ReturnStage = 'back' | 'reset';
+  type HeldValidation = { signal: AbortSignal; response: Response; release: () => void };
   let stage: 'initial' | 'blocked' | ReturnStage = 'initial';
   const templateReads = { initial: 0, blocked: 0, back: 0, reset: 0 };
   const held: Partial<Record<ReturnStage, { response: Response; release: () => void }>> = {};
+  const validatedDraft = { ...draft, enabled_paths: ['direct', 'framework'] };
+  const completedValidations: Response[] = [];
+  const heldValidations: HeldValidation[] = [];
   const requests = open('/data/mapping?keep=1', mappingGrants, invalid, (url, options) => {
+    if (url.pathname === mapping + '/validate' && !url.search && options?.method === 'POST'
+      && (stage === 'initial' || stage === 'back')
+      && screen.queryByLabelText('当前地址路径')?.textContent === '/data/mapping'
+      && screen.queryByLabelText('当前地址参数')?.textContent === '?keep=1') {
+      const submitted = JSON.parse(String(options.body));
+      if (JSON.stringify(submitted.enabled_paths) === JSON.stringify(validatedDraft.enabled_paths)) {
+        expect(submitted).toEqual(validatedDraft);
+        if (stage === 'initial') {
+          const response = Response.json({
+            valid: true, coverage: { mapped: 2, required: 2 }, issues: [], allocation_count: 0,
+          });
+          completedValidations.push(response);
+          return Promise.resolve(response);
+        }
+        const { signal } = options;
+        if (!signal) throw new Error('旧页校验未携带取消信号');
+        const response = Response.json({
+          valid: false, coverage: { mapped: 91, required: 97 }, issues: [], allocation_count: 0,
+        });
+        return new Promise<Response>((resolve) => {
+          heldValidations.push({ signal, response, release: () => resolve(response) });
+        });
+      }
+    }
     if (url.pathname !== mapping + '/templates') return;
     expect(options?.method ?? 'GET').toBe('GET');
     const count = ++templateReads[stage];
@@ -230,7 +258,7 @@ test('已有映射草稿经历非法页签、前进后退及重置保持，非�
   await user.click(framework);
   expect(framework).toBeChecked();
 
-  async function checkRejected(navigation: '打开测试地址' | '前进测试地址') {
+  async function checkRejected(navigation: '打开测试地址' | '前进测试地址', late?: HeldValidation) {
     const start = requests.length;
     stage = 'blocked';
     await user.click(screen.getByRole('button', { name: navigation }));
@@ -244,6 +272,18 @@ test('已有映射草稿经历非法页签、前进后退及重置保持，非�
     expect(requests.slice(start).filter((request) => request.includes(mapping) || request.includes(regularList)
       || request.includes(auditList))).toEqual([]);
     expect(templateReads.blocked).toBe(0);
+    if (late) {
+      expect(late.signal.aborted).toBe(true);
+      await act(async () => { late.release(); });
+      expect(late.response.bodyUsed).toBe(false);
+      expect(screen.getByText('历史页签参数无效')).toBeVisible();
+      expect(screen.getByLabelText('当前地址参数').textContent).toBe(invalidSearch);
+      expect(screen.queryByRole('region', { name: '映射配置' })).not.toBeInTheDocument();
+      expect(screen.queryByText('91 / 97')).not.toBeInTheDocument();
+      expect(requests.slice(start).filter((request) => request.includes(mapping) || request.includes(regularList)
+        || request.includes(auditList))).toEqual([]);
+      expect(templateReads.blocked).toBe(0);
+    }
   }
 
   async function checkReturn(phase: ReturnStage, button: '返回测试地址' | '重置历史页签') {
@@ -270,15 +310,26 @@ test('已有映射草稿经历非法页签、前进后退及重置保持，非�
   }
 
   try {
+    expect(await screen.findByText('2 / 2')).toBeVisible();
+    expect(screen.getByText('校验通过')).toBeVisible();
+    expect(completedValidations).toHaveLength(1);
+    expect(completedValidations[0].bodyUsed).toBe(true);
     await checkRejected('打开测试地址');
     await checkReturn('back', '返回测试地址');
-    await checkRejected('前进测试地址');
+    await waitFor(() => expect(heldValidations).toHaveLength(1));
+    const late = heldValidations[0];
+    expect(late.signal.aborted).toBe(false);
+    expect(late.response.bodyUsed).toBe(false);
+    await checkRejected('前进测试地址', late);
     await checkReturn('reset', '重置历史页签');
+    expect(screen.queryByText('91 / 97')).not.toBeInTheDocument();
+    expect(heldValidations).toHaveLength(1);
     expect(templateReads).toEqual({ initial: 1, blocked: 0, back: 1, reset: 1 });
     expect(held.back?.response).not.toBe(held.reset?.response);
     expect(requests.filter((request) => request.startsWith('POST ' + mapping + '/versions'))).toEqual([]);
     console.info('DRAFT_RETURN_TOTALS', JSON.stringify(templateReads));
   } finally {
+    heldValidations.forEach(({ release }) => release());
     held.back?.release();
     held.reset?.release();
   }

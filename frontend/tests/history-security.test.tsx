@@ -429,6 +429,10 @@ function mappingRequest(url: URL) {
   }
 }
 
+async function expectMappingPageOpened() {
+  expect(await screen.findByText('对象与表映射', { selector: 'h1' })).toBeVisible();
+}
+
 test('当前业务生效记录的单版、两版和恢复权限跟随最新读取', async () => {
   const waiting: Array<{ id: number; resolve: (response: Response) => void }> = [];
   let pause = false;
@@ -445,6 +449,7 @@ test('当前业务生效记录的单版、两版和恢复权限跟随最新读�
   const user = userEvent.setup();
   const drawer = () => within(screen.getByRole('dialog', { name: '生效记录' }));
   try {
+    await expectMappingPageOpened();
     await user.click(await screen.findByRole('button', { name: '生效记录' }));
     expect(await drawer().findByText('来源: 合成生效版本 8')).toBeVisible();
     expect(await drawer().findByRole('button', { name: '恢复为草稿' })).toBeVisible();
@@ -490,6 +495,7 @@ test.each(['version', 'activate', 'peer'] as const)('确认恢复草稿前重验
     return mappingRequest(url);
   }, false, () => revoked && withdrawn === 'activate' ? ['ontology:mapping:read'] : mappingGrants);
   const user = userEvent.setup();
+  await expectMappingPageOpened();
   const direct = await screen.findByRole('checkbox', { name: '直接合同' });
   const framework = screen.getByRole('checkbox', { name: '框架合同' });
   await user.click(framework);
@@ -524,6 +530,7 @@ test('复审切至历史页签取消待授权恢复，晚到版本不覆盖草�
   }, false, () => mappingGrants, true);
   const user = userEvent.setup();
   try {
+    await expectMappingPageOpened();
     expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
     const recovery = within(screen.getByRole('region', { name: '恢复历史映射' }));
     const restore = await recovery.findByRole('button', { name: /^恢复为草稿$/ });
@@ -561,6 +568,7 @@ test('复审重新打开映射生效记录选最新版本，刷新后保留主�
   const user = userEvent.setup();
   const openArchive = () => user.click(screen.getByRole('button', { name: '生效记录' }));
   const drawer = () => within(screen.getByRole('dialog', { name: '生效记录' }));
+  await expectMappingPageOpened();
   expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
   await screen.findByRole('button', { name: '生效记录' });
   await openArchive();
@@ -595,6 +603,7 @@ test('同版恢复地址变为无效对比参数时，拒绝迟到版本并保�
   }, false, () => mappingGrants, true, replacement);
   const user = userEvent.setup();
   try {
+    await expectMappingPageOpened();
     expect(await screen.findByRole('checkbox', { name: '直接合同' })).toBeChecked();
     await user.click(screen.getByRole('checkbox', { name: '框架合同' }));
     const initial = within(screen.getByRole('region', { name: '恢复历史映射' }));
