@@ -1,8 +1,8 @@
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { FileText } from 'lucide-react';
 import { Select } from 'antd';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ContextType } from 'react';
+import { Link, UNSAFE_DataRouterContext, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
@@ -21,17 +21,60 @@ import {
 import './library.css';
 import '../review/review.css';
 
+const documentChangeMessages = { deleted: '资料已删除', replaced: '新版本已上传' } as const;
+type DocumentChangeKind = keyof typeof documentChangeMessages;
+type DocumentChange = { workspaceId: number; targetPathname: string; kind: DocumentChangeKind; scope: AbortSignal };
+type LibraryRouter = NonNullable<ContextType<typeof UNSAFE_DataRouterContext>>['router'];
+type DocumentHandoff = DocumentChange & {
+  router: LibraryRouter; locationKey?: string; sync: () => void; clear: () => void;
+};
+let pendingDocumentHandoff: DocumentHandoff | undefined;
+
+function navigateWithDocumentNotice(router: LibraryRouter, change: DocumentChange, search: string) {
+  const sourceKey = router.state.location.key;
+  pendingDocumentHandoff?.clear();
+  const handoff: DocumentHandoff = { ...change, router, sync, clear };
+  const stop = router.subscribe(sync);
+  pendingDocumentHandoff = handoff;
+  change.scope.addEventListener('abort', clear, { once: true });
+  void router.navigate({ pathname: change.targetPathname, search }, { replace: true }).catch(clear);
+
+  function clear() {
+    if (pendingDocumentHandoff === handoff) pendingDocumentHandoff = undefined;
+    stop();
+    change.scope.removeEventListener('abort', clear);
+  }
+
+  function sync(state = router.state) {
+    if (state !== router.state) { clear(); return; }
+    const { location, navigation, historyAction, blockers } = state;
+    const next = navigation.location ?? location;
+    if ([...blockers.values()].some((blocker) => blocker.state === 'blocked')) { clear(); return; }
+    if (next.key === sourceKey) {
+      if (handoff.locationKey) clear();
+      return;
+    }
+    // 路由确认本次目标条目后才可领取，等待组件挂载期间若又导航则擦除。
+    if (next.pathname !== change.targetPathname || next.search !== search || next.hash ||
+      (handoff.locationKey && handoff.locationKey !== next.key) || (!navigation.location && historyAction !== 'REPLACE')) {
+      clear();
+    } else {
+      handoff.locationKey = next.key;
+    }
+  }
+}
+
 export function Library({ api, profile, workspace, token, logout, signal }: {
   api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void; signal?: AbortSignal;
 }) {
   const { documentId } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const router = useContext(UNSAFE_DataRouterContext)?.router;
   const [search, setSearch] = useSearchParams();
   const [revision, setRevision] = useState(0);
-  const [listRevision, setListRevision] = useState(0);
-  const activeLocation = useRef<typeof location | undefined>(undefined);
-  const [notice, setNotice] = useState<string>();
+  const activeLocation = useRef<{ location: typeof location; api: Api; workspaceId?: number } | undefined>(undefined);
+  const [notice, setNotice] = useState<string | { locationKey: string; workspaceId: number; kind: DocumentChangeKind; scope: AbortSignal }>();
   const [dialog, setDialog] = useState<'upload' | 'create' | 'edit'>();
   const [manualReview, setReviewScope] = useState<{ spaceId: number; documentId?: number }>();
   const canRead = profile.is_fde_admin || profile.permissions.includes('knowledge:read');
@@ -39,6 +82,7 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
   const canUpload = profile.is_fde_admin || profile.permissions.includes('knowledge:upload');
   const target = search.get('workspace');
   const usable = workspace && (target === null || target === String(workspace.id));
+  const workspaceId = usable ? workspace.id : undefined;
   const spaces = useResource<Space[]>(api, usable && (canRead || canManage || canUpload) ? spacesPath : null, revision);
   const detail = useResource<LibraryDocument>(api, usable && documentId && (canRead || canManage)
     ? documentPath(documentId) : null, revision, false, true);
@@ -74,9 +118,21 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
   const replace = useMemo(() => createVersionTransfer(token, workspace?.id ?? null, logout, signal), [token, workspace?.id, logout, signal]);
 
   useLayoutEffect(() => {
-    activeLocation.current = location;
+    activeLocation.current = { location, api, workspaceId };
+    if (pendingDocumentHandoff?.router === router) pendingDocumentHandoff?.sync();
+    const handoff = pendingDocumentHandoff;
+    if (handoff && handoff.router === router && handoff.locationKey === location.key &&
+      handoff.targetPathname === location.pathname) {
+      handoff.clear();
+      if (handoff.scope === signal && !signal.aborted && handoff.workspaceId === workspaceId) {
+        setNotice({ locationKey: location.key, workspaceId, kind: handoff.kind, scope: signal });
+      }
+    } else {
+      setNotice((current) => typeof current === 'object' &&
+        (current.locationKey !== location.key || current.workspaceId !== workspaceId || current.scope !== signal) ? undefined : current);
+    }
     return () => { activeLocation.current = undefined; };
-  }, [location]);
+  }, [api, location, router, signal, workspaceId]);
   useEffect(() => {
     if (directDocumentUnavailable) setReviewScope((previous) => previous?.documentId !== undefined ? undefined : previous);
   }, [directDocumentUnavailable]);
@@ -87,18 +143,21 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
     setRevision((value) => value + 1);
   }, []);
 
-  function finishDocumentChange(destination: string, message: string) {
+  function finishDocumentChange(targetPathname: string, kind: DocumentChangeKind) {
     const current = activeLocation.current;
-    if (!current) return;
-    if (current === location) {
-      navigate(destination, { replace: true });
-      refresh(message);
-    } else if (current.pathname === location.pathname) {
-      setRevision((value) => value + 1);
-    } else {
-      setListRevision((value) => value + 1);
+    if (!current || current.location !== location || current.api !== api || current.workspaceId !== workspaceId ||
+      workspaceId === undefined || signal?.aborted) return;
+    if (!router || !signal) {
+      void navigate(`${targetPathname}${spaceQuery}`, { replace: true });
+      return;
     }
+    if (router.state.location.key !== location.key || router.state.navigation.state !== 'idle') return;
+    navigateWithDocumentNotice(router, { workspaceId, targetPathname, kind, scope: signal }, spaceQuery);
   }
+  const noticeText = typeof notice === 'object'
+    ? notice.locationKey === location.key && notice.workspaceId === workspaceId && notice.scope === signal && !signal.aborted
+      ? documentChangeMessages[notice.kind] : undefined
+    : notice;
 
   return <div className="page-stack library-page">
     <div className="page-heading"><h1>企业资料库</h1></div>
@@ -128,7 +187,7 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
           {canUpload && active && <Button variant="primary" onClick={() => setDialog('upload')}>上传文件</Button>}
         </div>
       </section>
-      <Feedback message={notice} />
+      <Feedback message={noticeText} />
       {requestedReview && spaces.value && !active && <Feedback error="指定的资料空间已不可用或您无权访问。" />}
       {reviewScope && canRead && <ReviewWorkspace key={`${reviewScope.spaceId}-${reviewScope.documentId}-${revision}`}
         api={api} transfer={transfer} spaceId={reviewScope.spaceId} documentId={reviewScope.documentId}
@@ -140,7 +199,7 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
         }} />}
       {!reviewScope && <div className="library-content">
         {active && (canRead || canManage) && <DocumentList api={api} spaceId={active.id} current={documentId}
-          spaceQuery={spaceQuery} revision={revision + listRevision} search={search} setSearch={(next) => setSearch(next, { replace: true })}
+          spaceQuery={spaceQuery} revision={revision} search={search} setSearch={(next) => setSearch(next, { replace: true })}
           refresh={refresh} />}
         {documentId && (canRead || canManage) && <WorkbenchDrawer title="资料详情" inline onDismiss={() => navigate(`${libraryPath}${spaceQuery}`)}>
           {detail.error && <div className="library-detail-heading">
@@ -149,8 +208,8 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
           {!detail.error && <ResourceState state={detail}>{(item) =>
             <DocumentDetail key={`${workspace.id}:${item.id}`} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
               canOpenContracts={canReadMapping(profile)} replace={canUpload ? replace : undefined}
-              onChanged={refresh} onReplaced={(id) => finishDocumentChange(`${libraryPath}/${id}${spaceQuery}`, '新版本已上传')}
-              onDeleted={() => finishDocumentChange(`${libraryPath}${spaceQuery}`, '资料已删除')}
+              onChanged={refresh} onReplaced={(id) => finishDocumentChange(`${libraryPath}/${id}`, 'replaced')}
+              onDeleted={() => finishDocumentChange(libraryPath, 'deleted')}
               onReview={() => { if (active) setReviewScope({ spaceId: active.id, documentId: item.id }); }} />
           }</ResourceState>}
         </WorkbenchDrawer>}

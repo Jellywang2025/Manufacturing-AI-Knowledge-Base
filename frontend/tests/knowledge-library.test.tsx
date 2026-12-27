@@ -5,9 +5,11 @@ import { makeQueryClient } from '../src/lib/use-resource';
 import { WorkbenchTheme } from '../src/theme/WorkbenchTheme';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { createMemoryRouter, Link, MemoryRouter, Route, RouterProvider, Routes, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
+import { useEffect } from 'react';
 import { App } from '../src/app/App';
+import { useWorkbenchNavigation, WorkbenchNavigationProvider } from '../src/lib/workbench-navigation';
 
 const spaceName = '生产设备交付';
 const filename = '设备验收交接.pdf';
@@ -110,6 +112,256 @@ test('删除资料回执晚于导航时保留后续资料和筛选条件', async
   await act(async () => finish(new Response(null, { status: 204 })));
   expect(screen.getByLabelText('资料地址')).toHaveTextContent(nextDocument);
   expect(screen.getByRole('heading', { name: '交付清单.docx' })).toBeVisible();
+  expect(screen.queryByText('资料已删除', { exact: true })).not.toBeInTheDocument();
+});
+
+const mutationCases = [
+  { kind: '删除', action: '删除资料', confirm: '确认删除', notice: '资料已删除', target: '/knowledge/library' },
+  { kind: '换版', action: '上传新版本', confirm: '确认换版', notice: '新版本已上传', target: '/knowledge/library/22' },
+] as const;
+const filteredLibrary = '?space=11&q=%E4%BA%A4%E4%BB%98&status=ACTIVE&p=1&size=20';
+const oldDetailPath = '/api/v1/knowledge/documents/21';
+const newDetailPath = '/api/v1/knowledge/documents/22';
+const newFilename = '新版交付.pdf';
+
+function libraryReply<T>() {
+  let finish!: (value: T) => void;
+  const pending = new Promise<T>((resolve) => { finish = resolve; });
+  return { finish, pending };
+}
+
+type TestNavigationGuard = { active: boolean; stopped: number };
+type LibraryReadStage = 'target' | 'back' | 'forward' | 'reopen';
+
+function LibraryTestGuard({ guard }: { guard?: TestNavigationGuard }) {
+  const { register } = useWorkbenchNavigation();
+  useEffect(() => {
+    if (!guard) return;
+    return register({ active: () => guard.active, request: (_proceed, stay) => { guard.stopped += 1; stay?.(); } });
+  }, [guard, register]);
+  return null;
+}
+
+function openLibraryMutation(operation: typeof mutationCases[number], {
+  initialEntries = ['/knowledge/library/21' + filteredLibrary], guard, switchWorkspace = false,
+}: { initialEntries?: string[]; guard?: TestNavigationGuard; switchWorkspace?: boolean } = {}) {
+  const mutation = libraryReply<Response>();
+  const listReady = libraryReply<void>();
+  const detailReady = libraryReply<void>();
+  const fixture = { status: 'ACTIVE', can_read: true, can_manage: true, space_id: 11 };
+  const original = { ...fixture, id: 21, version: '1', filename };
+  const replacement = { ...fixture, id: 22, version: '2', filename: newFilename };
+  const survivor = { ...fixture, id: 23, version: '1', filename: '最新交付清单.pdf' };
+  const list = (rows: object[]) => Response.json(rows, { headers: { 'X-Total-Count': String(rows.length) } });
+  const currentRows = operation.kind === '删除' ? [survivor] : [replacement, survivor];
+  const events: string[] = [];
+  const reads: { stage: LibraryReadStage; kind: 'list' | 'detail'; response: Response; bodyUsedAtReturn: boolean }[] = [];
+  let readStage: LibraryReadStage = 'target';
+  let published = false;
+  async function targetRead(kind: 'list' | 'detail') {
+    const stage = readStage;
+    await (kind === 'list' ? listReady.pending : detailReady.pending);
+    // 就绪信号可以复用，每次 HTTP 读取都需要独立的响应正文。
+    const response = kind === 'list' ? list(currentRows) : Response.json(replacement);
+    reads.push({ stage, kind, response, bodyUsedAtReturn: response.bodyUsed });
+    return response;
+  }
+  const fetcher = vi.fn(async (path: string, request?: RequestInit) => {
+    if (path === '/api/v1/auth/me') return Response.json({
+      user_id: 17, workspace_id: 1, is_fde_admin: switchWorkspace, username: '合成经办人',
+      permissions: ['knowledge:read', 'knowledge:upload', 'knowledge:manage'], role_ids: [1],
+      role_names: ['设备经办人'], dept_id: 2, dept_descendants: [],
+    });
+    if (path === '/api/v1/workspaces') return Response.json([{ id: 1, code: 'factory-a', name: '资料验收厂' },
+      ...(switchWorkspace ? [{ id: 2, code: 'factory-b', name: '第二资料验收厂' }] : [])]);
+    if (path === '/api/v1/knowledge/spaces') return Response.json([{ id: 11, name: spaceName }]);
+    if (path === '/api/v1/system/depts') return Response.json([]);
+    if (path === '/api/v1/system/users') return Response.json([]);
+    if ((path === oldDetailPath && request?.method === 'DELETE') || (path === `${oldDetailPath}/versions` && request?.method === 'POST')) {
+      events.push('写入发出');
+      return mutation.pending;
+    }
+    if (path === oldDetailPath && request?.method === 'GET') {
+      if (new Headers(request.headers).get('X-Workspace-Id') === '2') return Response.json({ ...original, filename: '另一空间资料.pdf' });
+      events.push(published ? '旧详情回执后重读' : '原详情');
+      return published && operation.kind === '删除' ? Response.json({ detail: '资料不存在' }, { status: 404 }) : Response.json(original);
+    }
+    if (path === newDetailPath && request?.method === 'GET' && published) {
+      events.push('新详情刷新');
+      return targetRead('detail');
+    }
+    if (path.startsWith(`${documentsPath}?`)) {
+      events.push(published ? '目标列表刷新' : '原列表');
+      return published ? targetRead('list') : list([original]);
+    }
+    throw new Error(`资料路由验收收到未预期的请求 ${path}`);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  sessionStorage.setItem('makb.session', 'library-navigation-fixture');
+  const mountRouter = (entries: string[]) => createMemoryRouter([{
+    path: '*', element: <WorkbenchNavigationProvider><App /><LibraryAddress /><LibraryTestGuard guard={guard} /></WorkbenchNavigationProvider>,
+  }], { initialEntries: entries });
+  const router = mountRouter(initialEntries);
+  const ui = render(<RouterProvider router={router} />);
+  return {
+    router, events, user: userEvent.setup(),
+    setReadStage(stage: LibraryReadStage) { readStage = stage; },
+    readEvidence() {
+      return {
+        writeCount: events.filter((event) => event === '写入发出').length,
+        distinctResponses: new Set(reads.map(({ response }) => response)).size,
+        reads: reads.map(({ stage, kind, response, bodyUsedAtReturn }) => ({
+          stage, kind, bodyUsedAtReturn, bodyUsedAfterRead: response.bodyUsed,
+        })),
+      };
+    },
+    reopen(path: string) {
+      ui.unmount();
+      router.dispose();
+      render(<RouterProvider router={mountRouter([path])} />);
+    },
+    confirmSuccess() {
+      published = true;
+      events.push('写入成功回执');
+      mutation.finish(operation.kind === '删除' ? new Response(null, { status: 204 }) : Response.json({ id: 22 }, { status: 201 }));
+    },
+    confirmFailure() { mutation.finish(Response.json({ detail: '修改未执行' }, { status: 503 })); },
+    refreshDestination() {
+      listReady.finish();
+      detailReady.finish();
+    },
+  };
+}
+
+async function submitLibraryMutation(user: ReturnType<typeof userEvent.setup>, operation: typeof mutationCases[number]) {
+  await user.click(await screen.findByRole('button', { name: '资料管理' }));
+  await user.click(await screen.findByRole('menuitem', { name: operation.action }));
+  const form = within(await screen.findByRole('dialog', { name: operation.action }));
+  const submit = form.getByRole('button', { name: operation.confirm });
+  if (operation.kind === '换版') {
+    const input = form.getByLabelText<HTMLInputElement>('选择新文件');
+    const file = new File(['synthetic version'], newFilename, { type: 'application/pdf' });
+    await user.upload(input, file);
+    expect(input.files?.[0]).toBe(file);
+    await user.type(form.getByLabelText('新版本号'), '2');
+    // jsdom 的表单序列化不读取 user-event 放进文件控件的选择，实际上传由 Chrome 覆盖。
+    const NativeFormData = FormData;
+    vi.stubGlobal('FormData', class extends NativeFormData {
+      constructor(form?: HTMLFormElement) {
+        super(form);
+        const selected = input.files?.[0];
+        if (form && form === input.form && selected) this.set(input.name, selected);
+      }
+    });
+    try { fireEvent.submit(submit.closest('form')!); }
+    finally { vi.stubGlobal('FormData', NativeFormData); }
+  } else {
+    await user.click(submit);
+  }
+}
+
+test.for(mutationCases)('资料$kind跨路由重挂后保留提示，目标刷新时不重新读取旧详情', async (operation, { annotate }) => {
+  const historyTarget = operation.target + '?space=11&q=历史';
+  const destination = operation.target + filteredLibrary;
+  const fixture = openLibraryMutation(operation, { initialEntries: [historyTarget, '/knowledge/library/21' + filteredLibrary] });
+  const commits: { stage: LibraryReadStage; exactDestination: boolean; successNotice: boolean }[] = [];
+  function recordCommit(stage: LibraryReadStage, path: string) {
+    const exactDestination = screen.getByLabelText('资料地址').textContent === path;
+    const successNotice = screen.queryByText(operation.notice, { exact: true }) !== null;
+    commits.push({ stage, exactDestination, successNotice });
+    expect(exactDestination).toBe(true);
+  }
+
+  try {
+    await submitLibraryMutation(fixture.user, operation);
+    await waitFor(() => expect(fixture.events).toContain('写入发出'));
+    await act(async () => fixture.confirmSuccess());
+    await waitFor(() => expect(screen.getByLabelText('资料地址')).toHaveTextContent(destination));
+    await waitFor(() => expect(fixture.events).toContain('目标列表刷新'));
+    if (operation.kind === '换版') await waitFor(() => expect(fixture.events).toContain('新详情刷新'));
+    await act(async () => fixture.refreshDestination());
+    expect(await screen.findByRole('link', { name: '最新交付清单.pdf' })).toBeVisible();
+    if (operation.kind === '换版') expect(await screen.findByRole('heading', { name: newFilename })).toBeVisible();
+    else expect(screen.queryByRole('dialog', { name: '资料详情' })).not.toBeInTheDocument();
+    expect({ events: fixture.events, notice: screen.queryByText(operation.notice, { exact: true }) !== null }).toMatchObject({
+      events: expect.not.arrayContaining(['旧详情回执后重读']), notice: true,
+    });
+    expect(screen.getByText(operation.notice, { exact: true })).toBeVisible();
+    recordCommit('target', destination);
+
+    fixture.setReadStage('back');
+    await act(async () => fixture.router.navigate(-1));
+    recordCommit('back', historyTarget);
+    expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+
+    fixture.setReadStage('forward');
+    await act(async () => fixture.router.navigate(1));
+    expect(screen.getByLabelText('资料地址')).toHaveTextContent(destination);
+    recordCommit('forward', destination);
+    expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+
+    fixture.setReadStage('reopen');
+    fixture.reopen(destination);
+    expect(await screen.findByRole('link', { name: '最新交付清单.pdf' })).toBeVisible();
+    recordCommit('reopen', destination);
+    expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+
+    const evidence = fixture.readEvidence();
+    expect(evidence.writeCount).toBe(1);
+    expect(evidence.distinctResponses).toBe(evidence.reads.length);
+    expect(evidence.reads.filter(({ kind }) => kind === 'list').map(({ stage }) => stage)).toEqual(
+      expect.arrayContaining(['target', 'back', 'forward', 'reopen']),
+    );
+    if (operation.kind === '换版') expect(evidence.reads.filter(({ kind }) => kind === 'detail').map(({ stage }) => stage))
+      .toEqual(expect.arrayContaining(['target', 'reopen']));
+    expect(evidence.reads.every(({ bodyUsedAtReturn, bodyUsedAfterRead }) => !bodyUsedAtReturn && bodyUsedAfterRead)).toBe(true);
+  } finally {
+    await annotate(JSON.stringify({ commits, ...fixture.readEvidence() }), '资料路由与独立响应');
+  }
+});
+
+test('资料删除失败保留原详情，之后进入列表也无成功提示', async () => {
+  const operation = mutationCases[0];
+  const fixture = openLibraryMutation(operation);
+  await submitLibraryMutation(fixture.user, operation);
+  await waitFor(() => expect(fixture.events).toContain('写入发出'));
+  await act(async () => fixture.confirmFailure());
+  expect(await screen.findByText('修改未执行')).toBeVisible();
+  expect(screen.getByLabelText('资料地址')).toHaveTextContent('/knowledge/library/21' + filteredLibrary);
+  await act(async () => fixture.router.navigate('/knowledge/library' + filteredLibrary));
+  expect(await screen.findByRole('link', { name: filename })).toBeVisible();
+  expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+});
+
+test('删除后的目标导航被取消，随后主动到达不显示旧提示', async () => {
+  const operation = mutationCases[0];
+  const guard = { active: true, stopped: 0 };
+  const fixture = openLibraryMutation(operation, { guard });
+  await submitLibraryMutation(fixture.user, operation);
+  await waitFor(() => expect(fixture.events).toContain('写入发出'));
+  await act(async () => fixture.confirmSuccess());
+  await waitFor(() => expect(guard.stopped).toBe(1));
+  expect(screen.getByLabelText('资料地址')).toHaveTextContent('/knowledge/library/21' + filteredLibrary);
+  guard.active = false;
+  await act(async () => fixture.router.navigate('/knowledge/library' + filteredLibrary, { replace: true }));
+  await act(async () => fixture.refreshDestination());
+  expect(await screen.findByRole('link', { name: '最新交付清单.pdf' })).toBeVisible();
+  expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+});
+
+test('换空间后旧资料删除回执不改地址、不显示提示', async () => {
+  const operation = mutationCases[0];
+  const original = '/knowledge/library/21' + filteredLibrary + '&workspace=1';
+  const current = '/knowledge/library/21' + filteredLibrary + '&workspace=2';
+  const fixture = openLibraryMutation(operation, { initialEntries: [original], switchWorkspace: true });
+  await submitLibraryMutation(fixture.user, operation);
+  await waitFor(() => expect(fixture.events).toContain('写入发出'));
+  await act(async () => fixture.router.navigate(current));
+  expect(await screen.findByRole('heading', { name: '另一空间资料.pdf' })).toBeVisible();
+  await act(async () => fixture.confirmSuccess());
+  expect(screen.getByLabelText('资料地址')).toHaveTextContent(current);
+  expect(screen.getByRole('heading', { name: '另一空间资料.pdf' })).toBeVisible();
+  expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
 });
 
 test.each(['已展示旧图', '迟到旧预览'])('1328 资料详情 200 降权清除%s并以当前页重取受控图，未交付旧下载', async (scenario) => {
