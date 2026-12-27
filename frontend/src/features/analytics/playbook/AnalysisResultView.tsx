@@ -1,14 +1,15 @@
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { BusinessTable } from '../../../components/BusinessTable';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { documentPath, type LibraryTransfer } from '../../knowledge/library/api';
 import type { EvidenceReference } from '../../knowledge/review/api';
 import { OriginalPage } from '../../knowledge/review/OriginalPage';
-import Chart from './Charts';
 import { displayTime, type DocumentEvidence, type Evidence, type Snapshot } from './api';
+
+const Chart = lazy(() => import('./Charts'));
 
 const metrics: Record<string, [string, string]> = {
   unshipped_quantity: ['待发量', '件'],
@@ -178,10 +179,12 @@ export default function AnalysisResultView({ result, api, transfer, originalLoca
               : <dd className="muted">已交付 {result.framework_execution.delivered_quantity} 件 ÷ 合同约定 {result.framework_execution.agreed_quantity} 件</dd>}
           </div>
         </dl>}
-        <div className="analysis-charts" role="img" aria-label={`${result.chart.title}与${result.trend.title}`}>
-          <Chart data={result.chart} />
-          <Chart data={result.trend} trend />
-        </div>
+        <Suspense fallback={<p role="status" className="muted">正在加载图表…</p>}>
+          <div className="analysis-charts" role="img" aria-label={`${result.chart.title}与${result.trend.title}`}>
+            <Chart data={result.chart} />
+            <Chart data={result.trend} trend />
+          </div>
+        </Suspense>
         {result.rows.length ? <BusinessTable id="analysisFacts" className="analysis-facts" rows={result.rows.map((row, index) => ({ ...row, tableId: index }))}
           rowKey="tableId" columns={[
             { title: '业务单号', dataIndex: 'number', copyable: true, ellipsis: true },

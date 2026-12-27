@@ -145,7 +145,7 @@ test('在途报告读取进入历史时取消，迟到旧响应在返回时不�
   expect(await screen.findByText('新授权回执')).toBeVisible();
 });
 
-test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整页原件', async () => {
+test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整页原件', async ({ annotate, onTestFinished }) => {
   const evidence: DocumentEvidence = { kind: 'document', document_id: 8, evidence_id: 9, filename: '合成原件.pdf',
     document_version: '1', contract_no: 'T-1', label: '合成依据', page_no: 1, bbox: [0, 0, 1, 1], text: '原依据正文' };
   const chart = { title: '合成图', unit: '件', categories: [], series: [] };
@@ -170,6 +170,19 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
     if (path.endsWith('/analysis/reports')) return reportList([previousReport]);
     throw new Error(path);
   }));
+  let firstContent: { evidenceReady: boolean; chartsPending: boolean; figures: number } | undefined;
+  const observed = new MutationObserver(() => {
+    const dialog = screen.queryByText(snapshot.narrative, { exact: true })?.closest<HTMLElement>('[role="dialog"]');
+    if (!dialog) return;
+    firstContent = {
+      evidenceReady: within(dialog).queryByRole('button', { name: evidence.filename }) !== null,
+      chartsPending: within(dialog).queryByText('正在加载图表…', { exact: true }) !== null,
+      figures: dialog.querySelectorAll('figure').length,
+    };
+    observed.disconnect();
+  });
+  observed.observe(document.body, { childList: true, subtree: true, characterData: true });
+  onTestFinished(() => observed.disconnect());
   render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
   await waitFor(() => {
     expect(reads).toBe(1);
@@ -180,10 +193,12 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   expect(await detail.findByText(snapshot.narrative, { exact: true })).toBeVisible();
   const original = await detail.findByRole('button', { name: evidence.filename });
   expect(original).toBeVisible();
+  expect(firstContent).toEqual({ evidenceReady: true, chartsPending: true, figures: 0 });
   expect(reads).toBe(1);
   await userEvent.setup().click(original);
   fireEvent.click(await screen.findByRole('button', { name: '查看整页原件定位' }));
   expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
+  expect(await detail.findAllByText('所选范围暂无可绘制的记录。', { exact: true })).toHaveLength(2);
   const next = deferredReportResponse<Response>();
   refresh = next.pending;
   fireEvent.focus(window);
@@ -207,6 +222,34 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   expect(await screen.findByRole('button', { name: '后续原件.pdf' })).toBeVisible();
   expect(screen.queryByRole('dialog', { name: '原始依据' })).not.toBeInTheDocument();
   expect(screen.queryByRole('img', { name: '合成原件.pdf，第 1 页' })).not.toBeInTheDocument();
+  await annotate(JSON.stringify({ firstContent: firstContent ?? null }), '报告正文首次提交');
+});
+
+test('报告快照有数据时保留分类图与趋势图', async () => {
+  const chart = {
+    title: '合成分类', unit: '件', categories: ['甲', '乙'], series: [{ name: '数量', data: ['3', '5'] }],
+  };
+  const trend = {
+    title: '合成趋势', unit: '件', categories: ['一月', '二月'], series: [{ name: '数量', data: ['1', '2'] }],
+  };
+  const snapshot: Snapshot = {
+    scene: 'fulfillment', business_date: '2026-12-25', generated_at: previousReport.generated_at,
+    data_updated_at: null, mapping_version_id: null, ruling_version_id: null, ruling_method: null,
+    batch_ids: [], source_systems: [], metrics: {}, metric_definitions: {}, rows: [], checks: [],
+    chart, trend, warnings: [], limitations: [], narrative: '有数据的合成快照', evidence_notice: null, evidence: [],
+  };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const { pathname: path } = new URL(String(input), 'http://localhost');
+    if (path === `/api/v1/analysis/reports/${previousReport.id}`) return Response.json({ ...previousReport, snapshot });
+    if (path.endsWith('/analysis/reports')) return reportList([previousReport]);
+    throw new Error(path);
+  }));
+  render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
+  expect(await screen.findByText(snapshot.narrative, { exact: true })).toBeVisible();
+  const charts = await screen.findByRole('img', { name: `${chart.title}与${trend.title}` });
+  expect(within(charts).getByText(chart.title, { exact: true })).toBeVisible();
+  expect(within(charts).getByText(trend.title, { exact: true })).toBeVisible();
+  expect(charts.querySelectorAll('figure svg')).toHaveLength(2);
 });
 
 test('持续可见的接收方自动复核，撤回后清除列表与已打开报告', async () => {
