@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Dropdown } from 'antd';
 import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import { ConfirmDialog, FormDrawer } from '../../../components/WorkbenchDrawer';
-import type { Api } from '../../../lib/api';
+import { errorMessage, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { ContractLinkPanel } from '../contracts/ContractLinkPanel';
 import { Calibration, CurrentEvidence, RecognitionStatus } from '../review/Calibration';
@@ -77,7 +77,7 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
   const [accessError, setAccessError] = useState<string>();
   const currentDownload = useRef<AbortController | null>(null);
   const active = useRef(false);
-  const mutation = useMutation();
+  const [downloadFeedback, setDownloadFeedback] = useState<{ pending?: boolean; error?: string; message?: string }>({});
   useLayoutEffect(() => {
     active.current = true;
     return () => {
@@ -85,6 +85,13 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
       currentDownload.current?.abort();
     };
   }, []);
+  useLayoutEffect(() => {
+    setDownloadFeedback({});
+    return () => {
+      currentDownload.current?.abort();
+      currentDownload.current = null;
+    };
+  }, [api, item.id, item.can_download, transfer]);
   const accessLost = useCallback((message: string) => {
     if (!active.current) return;
     active.current = false;
@@ -93,10 +100,19 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
     onChanged();
   }, [onChanged]);
 
-  function download() {
+  async function download() {
+    if (!active.current || !item.can_download || currentDownload.current) return;
     const controller = new AbortController();
     currentDownload.current = controller;
-    void mutation.run(() => documentOperation(() => transfer.download(item, controller.signal), accessLost), '原件已保存');
+    setDownloadFeedback({ pending: true });
+    try {
+      await documentOperation(() => transfer.download(item, controller.signal), accessLost);
+      if (!controller.signal.aborted && currentDownload.current === controller) setDownloadFeedback({ message: '原件已保存' });
+    } catch (error) {
+      if (!controller.signal.aborted && currentDownload.current === controller) setDownloadFeedback({ error: errorMessage(error) });
+    } finally {
+      if (currentDownload.current === controller) currentDownload.current = null;
+    }
   }
 
   if (accessError) return <Feedback error={accessError} />;
@@ -116,7 +132,7 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
       {item.can_read && <Button variant="primary" onClick={() => setShowPreview(!showPreview)}>
         {showPreview ? '关闭预览' : '在线预览'}
       </Button>}
-      {item.can_download && <Button onClick={download} disabled={mutation.pending}>下载原件</Button>}
+      {item.can_download && <Button onClick={() => void download()} disabled={downloadFeedback.pending}>下载原件</Button>}
       {item.can_manage && item.space_id != null && <Button onClick={() => setEditing(true)}>编辑授权</Button>}
       {item.can_manage && <Dropdown trigger={['click']} menu={{ items: [
         ...(replace ? [{ key: 'replace', label: '上传新版本', onClick: () => setLifecycle('replace') }] : []),
@@ -132,7 +148,7 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
         <Button onClick={() => setShowCalibration(!showCalibration)} aria-expanded={showCalibration}>校准日志</Button>
       </>}
     </div>}
-    <Feedback {...mutation.result} />
+    <Feedback message={downloadFeedback.message} error={downloadFeedback.error} />
     {item.can_read && showPreview && <div className="library-preview"><OriginalPage documentId={item.id} filename={item.filename}
       initialPage={1} transfer={transfer} context={[]} evidence={[]} onAccessLost={accessLost} /></div>}
     {(item.can_read || item.can_manage) && showLogs && <Logs api={api} id={item.id} revision={revision} onAccessLost={accessLost} />}

@@ -40,6 +40,34 @@ function deferredReportResponse<T>() {
   return { resolve, pending };
 }
 
+function trackReportTimer() {
+  const timers = new Map<number, () => void>();
+  const browser: Window = window;
+  const start = browser.setTimeout.bind(browser);
+  const clear = browser.clearTimeout.bind(browser);
+  let latest = 0;
+  const register = vi.spyOn(browser, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+    if (delay !== 15_000 || typeof handler !== 'function') return start(handler, delay, ...args);
+    const handle = --latest;
+    timers.set(handle, () => handler(...args));
+    return handle;
+  });
+  const cancel = vi.spyOn(browser, 'clearTimeout').mockImplementation((handle) => {
+    if (handle !== undefined && handle < 0) timers.delete(handle);
+    else clear(handle);
+  });
+  return {
+    count: () => timers.size,
+    expire() {
+      expect(timers.size).toBe(1);
+      const [[handle, run]] = timers;
+      timers.delete(handle);
+      run();
+    },
+    restore() { register.mockRestore(); cancel.mockRestore(); },
+  };
+}
+
 test.each(['聚焦', '定时'])('接收方在途导出期间%s复核撤权并拦住迟到文件', async (trigger) => {
   const bytes = deferredReportResponse<Blob>();
   const file = new Response(null, { status: 200 });
@@ -47,13 +75,7 @@ test.each(['聚焦', '定时'])('接收方在途导出期间%s复核撤权并拦
   const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
   const createObjectURL = vi.fn(() => 'blob:report-test');
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL: vi.fn() }));
-  const timerAction = vi.fn();
-  const browserWindow: Window = window;
-  const schedule = browserWindow.setTimeout.bind(browserWindow);
-  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-    if (delay === 15_000 && typeof handler === 'function') timerAction.mockImplementation(() => handler(...args));
-    return schedule(handler, delay, ...args);
-  });
+  const timer = trackReportTimer();
   let revoked = false;
   let exportSignal: AbortSignal | null | undefined;
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
@@ -70,9 +92,9 @@ test.each(['聚焦', '定时'])('接收方在途导出期间%s复核撤权并拦
     await userEvent.setup().click(await screen.findByRole('button', { name: '导出报告' }));
     fireEvent.click(await screen.findByRole('menuitem', { name: 'PDF' }));
     await waitFor(() => expect(blob).toHaveBeenCalledOnce());
-    expect(timerAction.getMockImplementation()).toBeDefined();
+    expect(timer.count()).toBe(1);
     revoked = true;
-    await act(async () => { if (trigger === '聚焦') fireEvent.focus(window); else timerAction(); });
+    await act(async () => { if (trigger === '聚焦') fireEvent.focus(window); else timer.expire(); });
     expect(await screen.findByText('在途期间报告已撤回')).toBeVisible();
     expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
     expect(screen.queryByText('在途导出可见片段')).not.toBeInTheDocument();
@@ -80,7 +102,7 @@ test.each(['聚焦', '定时'])('接收方在途导出期间%s复核撤权并拦
     await act(async () => bytes.resolve(new Blob(['synthetic'])));
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(anchor).not.toHaveBeenCalled();
-  } finally { timer.mockRestore(); anchor.mockRestore(); }
+  } finally { timer.restore(); anchor.mockRestore(); }
 });
 
 test('从历史地址直接进入不读业务，回当前才开始鉴权', async () => {
@@ -133,17 +155,33 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
     warnings: [], limitations: [], narrative: '合成快照', evidence_notice: null, evidence: [evidence] };
   let refresh: Promise<Response> | undefined;
   let reads = 0;
+  const detailStatuses: number[] = [];
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: vi.fn(() => 'blob:checked-page'), revokeObjectURL: vi.fn() }));
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-    const path = new URL(String(input), 'http://localhost').pathname;
-    if (path.endsWith('/reports/57')) { reads += 1; return refresh ?? Response.json({ ...previousReport, snapshot }); }
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const { pathname: path, search } = new URL(String(input), 'http://localhost');
+    if (path === `/api/v1/analysis/reports/${previousReport.id}` && search === '' && request?.method === 'GET') {
+      reads += 1;
+      const response = refresh ? await refresh : Response.json({ ...previousReport, snapshot });
+      detailStatuses.push(response.status);
+      return response;
+    }
     if (path.endsWith('/formal-evidence/9')) return Response.json({ eligible_for_formal: true });
     if (path.endsWith('/documents/8/preview')) return new Response('page', { headers: { 'Content-Type': 'image/png' } });
     if (path.endsWith('/analysis/reports')) return reportList([previousReport]);
     throw new Error(path);
   }));
   render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
-  fireEvent.click(await screen.findByRole('button', { name: evidence.filename }));
+  await waitFor(() => {
+    expect(reads).toBe(1);
+    expect(detailStatuses).toEqual([200]);
+  });
+  const detail = within(await screen.findByRole('dialog', { name: previousReport.title, exact: true }));
+  expect(detail.getByRole('heading', { name: previousReport.title, exact: true })).toBeVisible();
+  expect(await detail.findByText(snapshot.narrative, { exact: true })).toBeVisible();
+  const original = await detail.findByRole('button', { name: evidence.filename, exact: true });
+  expect(original).toBeVisible();
+  expect(reads).toBe(1);
+  await userEvent.setup().click(original);
   fireEvent.click(await screen.findByRole('button', { name: '查看整页原件定位' }));
   expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
   const next = deferredReportResponse<Response>();
@@ -173,13 +211,8 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
 
 test('持续可见的接收方自动复核，撤回后清除列表与已打开报告', async () => {
   let revoked = false;
-  const check = vi.fn();
-  const browserWindow: Window = window;
-  const schedule = browserWindow.setTimeout.bind(browserWindow);
-  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-    if (delay === 15_000 && typeof handler === 'function') check.mockImplementation(() => handler(...args));
-    return schedule(handler, delay, ...args);
-  });
+  const pending = deferredReportResponse<Response>();
+  const timer = trackReportTimer();
   try {
     const fetch = vi.fn(async (input: RequestInfo | URL) => {
       const path = new URL(String(input), 'http://localhost').pathname;
@@ -187,7 +220,7 @@ test('持续可见的接收方自动复核，撤回后清除列表与已打开�
         return Response.json(revoked ? [] : [previousReport], { headers: { 'X-Total-Count': revoked ? '0' : '1' } });
       }
       if (path === '/api/v1/analysis/reports/57') return revoked
-        ? Response.json({ detail: '报告已撤回' }, { status: 403 })
+        ? pending.pending
         : Response.json({ ...previousReport, snapshot: null, data_notice: '可读范围内的合成内容' });
       throw new Error(`未预期的请求 ${path}`);
     });
@@ -195,16 +228,20 @@ test('持续可见的接收方自动复核，撤回后清除列表与已打开�
     render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
     expect(await screen.findByText('可读范围内的合成内容')).toBeVisible();
     expect(await screen.findByRole('button', { name: previousReport.title })).toBeVisible();
-    await waitFor(() => expect(check.getMockImplementation()).toBeDefined());
+    await act(async () => {});
     revoked = true;
-    const scheduled = check.getMockImplementation()!;
-    await act(async () => { scheduled(); scheduled(); });
+    const detailReads = () => fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'));
+    await act(async () => timer.expire());
+    await waitFor(() => expect(detailReads()).toHaveLength(2));
+    await act(async () => fireEvent.focus(window));
+    expect(detailReads()).toHaveLength(2);
+    await act(async () => pending.resolve(Response.json({ detail: '报告已撤回' }, { status: 403 })));
     expect(await screen.findByText('报告已撤回')).toBeVisible();
     expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
     expect(screen.queryByText('可读范围内的合成内容')).not.toBeInTheDocument();
-    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(2);
+    expect(detailReads()).toHaveLength(2);
   } finally {
-    timer.mockRestore();
+    timer.restore();
   }
 });
 
@@ -243,13 +280,7 @@ test('同一报告聚焦复核成功后恢复已选分享对象和风险确认�
 test('历史页签打开时停止报告复核，返回业务页先重新授权', async () => {
   let finish!: (response: Response) => void;
   const next = new Promise<Response>((resolve) => { finish = resolve; });
-  const refreshLater = vi.fn();
-  const browserWindow: Window = window;
-  const schedule = browserWindow.setTimeout.bind(browserWindow);
-  const timer = vi.spyOn(browserWindow, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-    if (delay === 15_000 && typeof handler === 'function') refreshLater.mockImplementation(() => handler(...args));
-    return schedule(handler, delay, ...args);
-  });
+  const timer = trackReportTimer();
   try {
     let returning = false;
     const fetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -267,10 +298,11 @@ test('历史页签打开时停止报告复核，返回业务页先重新授权',
       <Link to={address}>返回当前报告</Link>
     </ReportHarness>);
     expect(await screen.findByText('同一报告合成段落')).toBeVisible();
-    await waitFor(() => expect(refreshLater.getMockImplementation()).toBeDefined());
-    fireEvent.click(screen.getByText('打开历史页签'));
+    await waitFor(() => expect(timer.count()).toBe(1));
+    await act(async () => fireEvent.click(screen.getByText('打开历史页签')));
     expect(screen.queryByText('同一报告合成段落')).not.toBeInTheDocument();
-    await act(async () => { refreshLater.getMockImplementation()?.(); });
+    expect(timer.count()).toBe(0);
+    await act(async () => fireEvent.focus(window));
     expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/reports/57'))).toHaveLength(1);
     returning = true;
     fireEvent.click(screen.getByText('返回当前报告'));
@@ -279,7 +311,7 @@ test('历史页签打开时停止报告复核，返回业务页先重新授权',
     await act(async () => finish(Response.json({ detail: '报告已不可访问' }, { status: 404 })));
     expect(await screen.findByText('报告已不可访问')).toBeVisible();
   } finally {
-    timer.mockRestore();
+    timer.restore();
   }
 });
 
@@ -469,4 +501,144 @@ test('受限分享返回后可继续编辑或舍弃，重新确认仅给接收�
   expect(projected.getByText('报告包含超出当前可查范围的经营数据，本次仅显示报告信息。')).toBeVisible();
   expect(projected.queryByText(/HW-924/)).not.toBeInTheDocument();
   expect(projected.queryByRole('button', { name: '已分享给谁' })).not.toBeInTheDocument();
+});
+
+test.each(['同投影', '同量收窄', '复核失败', '往返切换', '旧导出503'])('1328 报告导出期间%s按最新回执交付或废弃', async (scenario) => {
+  const detailRefresh = deferredReportResponse<Response>();
+  const firstExport = deferredReportResponse<Response>();
+  const bytes = deferredReportResponse<Blob>();
+  const file = new Response();
+  const readBlob = vi.spyOn(file, 'blob').mockReturnValue(bytes.pending);
+  const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: vi.fn(() => 'blob:authorized-report'), revokeObjectURL: vi.fn() }));
+  const chart = { title: '合成图', unit: '件', categories: [], series: [] };
+  const evidence: DocumentEvidence = { kind: 'document', document_id: 8, evidence_id: 9, filename: '合成原件.pdf',
+    document_version: '1', contract_no: 'T-1', label: '合成依据', page_no: 1, bbox: [0, 0, 1, 1], text: '初次授权的原件片段' };
+  const snapshot: Snapshot = { scene: 'fulfillment', business_date: '2026-12-25', generated_at: previousReport.generated_at,
+    data_updated_at: null, mapping_version_id: null, ruling_version_id: null, ruling_method: null, batch_ids: [],
+    source_systems: [], metrics: {}, metric_definitions: {}, rows: [], checks: [], chart, trend: chart,
+    warnings: [], limitations: [], narrative: '投影核对内容', evidence_notice: null, evidence: [evidence] };
+  const report = { ...previousReport, snapshot };
+  let detailReads = 0;
+  let exportReads = 0;
+  let exportSignal: AbortSignal | null | undefined;
+  const is503 = scenario === '旧导出503';
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/v1/analysis/reports') return reportList([previousReport]);
+    if (path.endsWith('/reports/58')) return Response.json({ ...report, id: 58, title: '另一报告', snapshot: null });
+    if (path.endsWith('/reports/57')) return ++detailReads === 2 && scenario !== '往返切换' ? detailRefresh.pending : Response.json(report);
+    if (path.endsWith('/57/export')) {
+      exportSignal = request?.signal;
+      if (++exportReads === 1) return is503 ? firstExport.pending : file;
+      return new Response('synthetic');
+    }
+    throw new Error(path);
+  }));
+  const address = '/analysis/reports?report_id=57';
+  const user = userEvent.setup();
+  const pickPdf = async () => {
+    await user.click(await screen.findByRole('button', { name: '导出报告' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'PDF' }));
+  };
+  try {
+    render(<ReportHarness token="synthetic-projection-recipient" path={address}
+      download={createReportDownload('synthetic-projection-recipient', 4, vi.fn())}>
+      <Link to="/analysis/reports?report_id=58">打开另一个报告</Link><Link to={address}>返回原报告</Link>
+    </ReportHarness>);
+    await pickPdf();
+    await waitFor(() => expect(exportReads).toBe(1));
+    if (!is503) await waitFor(() => expect(readBlob).toHaveBeenCalledOnce());
+    if (scenario === '往返切换') {
+      fireEvent.click(screen.getByText('打开另一个报告'));
+      expect(await screen.findByRole('heading', { name: '另一报告' })).toBeVisible();
+      fireEvent.click(screen.getByText('返回原报告'));
+      await screen.findByText('投影核对内容');
+      await act(async () => bytes.resolve(new Blob(['old bytes'])));
+      expect(exportSignal?.aborted).toBe(true);
+      expect(anchor).not.toHaveBeenCalled();
+      return;
+    }
+    fireEvent.focus(window);
+    await waitFor(() => expect(detailReads).toBe(2));
+    await act(async () => fireEvent.focus(window));
+    expect(detailReads).toBe(2);
+    if (is503) await act(async () => firstExport.resolve(Response.json({ detail: '导出服务暂不可用' }, { status: 503 })));
+    else await act(async () => bytes.resolve(new Blob(['authorized before recheck'])));
+    // 回执未到时不得用旧投影发布。
+    expect(anchor).not.toHaveBeenCalled();
+    if (scenario === '复核失败') {
+      await act(async () => detailRefresh.resolve(Response.json({ detail: '无法复核当前报告' }, { status: 503 })));
+      expect(await screen.findByText('无法复核当前报告')).toBeVisible();
+      expect(exportSignal?.aborted).toBe(true);
+      expect(anchor).not.toHaveBeenCalled();
+      return;
+    }
+    const next = scenario === '同量收窄'
+      ? { ...report, snapshot: { ...snapshot, evidence: [{ ...evidence, document_id: 10, evidence_id: 11, text: '仅剩有权原件' }] } }
+      : report;
+    await act(async () => detailRefresh.resolve(Response.json(next)));
+    expect(await screen.findByText('投影核对内容')).toBeVisible();
+    if (scenario === '同量收窄') {
+      expect(exportSignal?.aborted).toBe(true);
+      expect(anchor).not.toHaveBeenCalled();
+    } else if (is503) {
+      expect(await screen.findByText('导出服务暂不可用')).toBeVisible();
+      await pickPdf();
+      await waitFor(() => expect(anchor).toHaveBeenCalledOnce());
+      expect(exportReads).toBe(2);
+    } else {
+      await waitFor(() => expect(anchor).toHaveBeenCalledOnce());
+      expect(exportReads).toBe(1);
+    }
+  } finally { anchor.mockRestore(); }
+});
+
+test.each(['聚焦', '定时'])('1328 报告列表在途时%s复核详情，晚到列表不恢复失权行', async (trigger) => {
+  const lateList = deferredReportResponse<Response>();
+  const review = deferredReportResponse<Response>();
+  const timer = trackReportTimer();
+  const receipts: number[] = [];
+  let listReads = 0;
+  let detailReads = 0;
+  let listFinished = false;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
+    const { pathname, search } = new URL(String(input), 'http://localhost');
+    if (pathname === '/api/v1/analysis/reports' && search === '?limit=20&offset=0' && request?.method === 'GET') {
+      listReads += 1;
+      const response = await lateList.pending;
+      listFinished = true;
+      return response;
+    }
+    if (pathname === '/api/v1/analysis/reports/57' && search === '' && request?.method === 'GET') {
+      detailReads += 1;
+      const response = detailReads === 1
+        ? Response.json({ ...previousReport, snapshot: null, data_notice: '列表未返回时的详情' })
+        : await review.pending;
+      receipts.push(response.status);
+      return response;
+    }
+    throw new Error('Unexpected report request');
+  }));
+  try {
+    render(<ReportHarness token="synthetic-slow-report-list" path="/analysis/reports?report_id=57" />);
+    expect(await screen.findByText('列表未返回时的详情')).toBeVisible();
+    await act(async () => {});
+    expect(receipts).toEqual([200]);
+    expect(detailReads).toBe(1);
+    expect(listReads).toBe(1);
+    expect(listFinished).toBe(false);
+    expect(timer.count()).toBe(1);
+    await act(async () => { if (trigger === '聚焦') fireEvent.focus(window); else timer.expire(); });
+    await waitFor(() => expect(detailReads).toBe(2));
+    expect(listReads).toBe(1);
+    expect(listFinished).toBe(false);
+    await act(async () => review.resolve(Response.json({ detail: '详情独立复核已撤权' }, { status: 403 })));
+    expect(await screen.findByText('详情独立复核已撤权')).toBeVisible();
+    await act(async () => lateList.resolve(reportList([previousReport])));
+    expect(screen.queryByText('列表未返回时的详情')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: previousReport.title })).not.toBeInTheDocument();
+    expect(detailReads).toBe(2);
+    expect(receipts).toEqual([200, 403]);
+  } finally { timer.restore(); }
 });

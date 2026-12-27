@@ -93,7 +93,10 @@ function Departments({ api, admin, profile }: SectionProps) {
   const [editor, setEditor] = useState<Department | 'new'>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
-  const departments = useResource<Department[]>(api, canRead ? '/system/depts' : null, revision);
+  const [status, setStatus] = useState<RecordStatus>('');
+  const departments = useResource<Department[]>(api, canRead ? lifecyclePath('/system/depts', status) : null, revision);
+  const directory = useResource<Department[]>(api, canRead && status ? '/system/depts' : null, revision);
+  const parentOptions = status ? directory : departments;
   const current = departments.value?.find((item) => item.id === selected?.id);
   const children = useResource<Department[]>(api, current ? `/system/depts/${current.id}/descendants` : null, revision);
   const editing = typeof editor === 'object' ? editor : undefined;
@@ -114,10 +117,11 @@ function Departments({ api, admin, profile }: SectionProps) {
   return <div className="page-stack">
     {canCreate && <div className="form-actions"><Button variant="primary" onClick={() => setEditor('new')}>新建部门</Button></div>}
     {canRead && <Panel title="部门树">
+      <LifecycleFilter label="部门状态" value={status} onChange={setStatus} />
       <ResourceState state={departments}>{(items) => <BusinessTable id="departments" rows={items} rowKey="id" onRefresh={reload} columns={[
         { title: '部门名称', dataIndex: 'name', render: (_, item) => <Button aria-pressed={item.id === selected?.id}
           onClick={() => setSelected(item)}>{item.name}</Button> },
-        { title: '上级部门', dataIndex: 'parent_id', render: (_, item) => items.find(({ id }) => id === item.parent_id)?.name ?? '—' },
+        { title: '上级部门', dataIndex: 'parent_id', render: (_, item) => parentOptions.value?.find(({ id }) => id === item.parent_id)?.name ?? '—' },
         { title: '状态', key: 'status', render: (_, item) => lifecycleLabel(item) },
         { title: '操作', key: 'actions', hideInTable: !admin, fixed: 'right', render: (_, item) =>
           <RecordActions name={item.name} item={item} path={`/system/depts/${item.id}`} edit={() => setEditor(item)} change={setChange} /> },
@@ -129,13 +133,13 @@ function Departments({ api, admin, profile }: SectionProps) {
     {editor && <FormDrawer title={editing ? '编辑部门' : '新建部门'} onDismiss={mutation.pending ? undefined : () => setEditor(undefined)}>
       <form className="form-stack" onSubmit={create}>
       <Field label="部门名称"><input name="name" required maxLength={120} defaultValue={editing?.name} /></Field>
-      {canRead ? <Field label="上级部门"><select name="parent_id" defaultValue={editing?.parent_id ?? ''}>
-        <option value="">无上级部门</option>{departments.value?.filter((item) => item.id !== editing?.id &&
+      {canRead ? <ResourceState state={parentOptions}>{(parents) => <Field label="上级部门"><select name="parent_id" defaultValue={editing?.parent_id ?? ''}>
+        <option value="">无上级部门</option>{parents.filter((item) => item.id !== editing?.id &&
           !item.ancestors.split(',').includes(String(editing?.id)) && (item.is_active !== false || item.id === editing?.parent_id))
-          .map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
+          .map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>}</ResourceState>
         : <p className="muted">当前权限可创建一级部门。</p>}
       <Feedback error={mutation.result.error} /><div className="form-actions"><Button data-drawer-dismiss>取消</Button>
-        <Button variant="primary" type="submit" disabled={mutation.pending}>{editing ? '保存部门' : '创建部门'}</Button></div>
+        <Button variant="primary" type="submit" disabled={mutation.pending || (canRead && !parentOptions.value)}>{editing ? '保存部门' : '创建部门'}</Button></div>
     </form></FormDrawer>}
     {change && <RecordLifecycle api={api} change={change} close={() => setChange(undefined)} changed={reload} />}
     {!editor && <Feedback message={mutation.result.message} />}
@@ -144,6 +148,20 @@ function Departments({ api, admin, profile }: SectionProps) {
 
 const lifecycleNames = { enable: '启用', disable: '停用', delete: '删除', kick: '强制退出' };
 type LifecycleChange = { operation: keyof typeof lifecycleNames; path: string; name: string };
+type RecordStatus = '' | 'active' | 'disabled' | 'deleted';
+
+function lifecyclePath(path: string, status: RecordStatus) {
+  return status ? `${path}?status=${status}` : path;
+}
+
+function LifecycleFilter({ label, value, onChange }: {
+  label: string; value: RecordStatus; onChange: (value: RecordStatus) => void;
+}) {
+  return <Field label={label}><select value={value} onChange={(event) => onChange(event.currentTarget.value as RecordStatus)}>
+    <option value="">未删除</option><option value="active">已启用</option>
+    <option value="disabled">已停用</option><option value="deleted">已删除</option>
+  </select></Field>;
+}
 
 function lifecycleLabel(item: { is_active?: boolean; deleted_at?: string | null }) {
   return item.deleted_at ? '已删除' : item.is_active === false ? '已停用' : '已启用';
@@ -192,15 +210,17 @@ function Roles({ api, admin }: SectionProps) {
   const [editor, setEditor] = useState<Role | 'new'>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
+  const [status, setStatus] = useState<RecordStatus>('');
   const reload = () => setRevision((value) => value + 1);
   const edit = typeof editor === 'object' ? editor : undefined;
-  const roles = useResource<Role[]>(api, '/system/roles', revision);
+  const roles = useResource<Role[]>(api, lifecyclePath('/system/roles', status), revision);
   const departments = useResource<Department[]>(api, admin ? '/system/depts' : null);
   const permissions = useResource<Permission[]>(api, admin ? '/system/permissions' : null);
 
   return <div className="page-stack">
     {admin && <div className="form-actions"><Button variant="primary" onClick={() => setEditor('new')}>新建角色</Button></div>}
-    <Panel title="企业角色"><ResourceState state={roles}>{(items) => <BusinessTable id="roles" rows={items} rowKey="id"
+    <Panel title="企业角色"><LifecycleFilter label="角色状态" value={status} onChange={setStatus} />
+      <ResourceState state={roles}>{(items) => <BusinessTable id="roles" rows={items} rowKey="id"
       onRefresh={reload} columns={[
         { title: '角色名称', dataIndex: 'name', ellipsis: true },
         { title: '经营数据范围', dataIndex: 'data_scope', render: (_, role) => dataScopes[role.data_scope] },
@@ -259,9 +279,10 @@ function Users({ api, admin, profile }: SectionProps) {
   const [password, setPassword] = useState<Employee>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
+  const [status, setStatus] = useState<RecordStatus>('');
   const reload = () => setRevision((value) => value + 1);
   const edit = typeof editor === 'object' ? editor : undefined;
-  const employees = useResource<Employee[]>(api, '/system/users', revision);
+  const employees = useResource<Employee[]>(api, lifecyclePath('/system/users', status), revision);
   const departments = useResource<Department[]>(api, admin ? '/system/depts' : null);
   const roles = useResource<Role[]>(api, admin ? '/system/roles' : null);
 
@@ -286,7 +307,8 @@ function Users({ api, admin, profile }: SectionProps) {
       setRoleRequired(false);
       setEditor('new');
     }}>开通企业用户</Button></div>}
-    <Panel title="企业用户"><ResourceState state={employees}>{(items) => <BusinessTable id="employees" rows={items} rowKey="id"
+    <Panel title="企业用户"><LifecycleFilter label="用户状态" value={status} onChange={setStatus} />
+      <ResourceState state={employees}>{(items) => <BusinessTable id="employees" rows={items} rowKey="id"
       onRefresh={reload} columns={[
         { title: '用户名', dataIndex: 'username', ellipsis: true },
         { title: '姓名', dataIndex: 'display_name', ellipsis: true },

@@ -1,6 +1,11 @@
+import { focusManager, QueryClientProvider } from '@tanstack/react-query';
+import { Library } from '../src/features/knowledge/library/Library';
+import { createApi } from '../src/lib/api';
+import { makeQueryClient } from '../src/lib/use-resource';
+import { WorkbenchTheme } from '../src/theme/WorkbenchTheme';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Link, MemoryRouter, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
 
@@ -105,4 +110,85 @@ test('删除资料回执晚于导航时保留后续资料和筛选条件', async
   await act(async () => finish(new Response(null, { status: 204 })));
   expect(screen.getByLabelText('资料地址')).toHaveTextContent(nextDocument);
   expect(screen.getByRole('heading', { name: '交付清单.docx' })).toBeVisible();
+});
+
+test.each(['已展示旧图', '迟到旧预览'])('1328 资料详情 200 降权清除%s并以当前页重取受控图，未交付旧下载', async (scenario) => {
+  const detailPath = '/api/v1/knowledge/documents/21';
+  const pending = <T,>() => {
+    let finish!: (value: T) => void;
+    const promise = new Promise<T>((resolve) => { finish = resolve; });
+    return { promise, finish };
+  };
+  const oldPage = pending<Blob>();
+  const oldFile = pending<Blob>();
+  const restricted = pending<Blob>();
+  const answer = (body: Promise<Blob>) => {
+    const response = new Response(null, { headers: { 'X-Page-Count': '2' } });
+    vi.spyOn(response, 'blob').mockReturnValue(body);
+    return response;
+  };
+  const createURL = vi.fn().mockReturnValueOnce('blob:old-one').mockReturnValueOnce(
+    scenario === '已展示旧图' ? 'blob:old-two' : 'blob:restricted-two',
+  ).mockReturnValue('blob:restricted-two');
+  const revokeURL = vi.fn();
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: createURL, revokeObjectURL: revokeURL }));
+  const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+  let allowed = true;
+  const previews: { page: number; allowed: boolean; signal?: AbortSignal | null }[] = [];
+  let downloadSignal: AbortSignal | null | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, request?: RequestInit) => {
+    const record = { id: 21, filename, version: '1', status: 'ACTIVE', can_read: true,
+      can_download: allowed, allow_download: allowed, space_id: 11 };
+    if (path === '/api/v1/knowledge/spaces') return Response.json([{ id: 11, name: spaceName }]);
+    if (path.startsWith(documentsPath + '?')) return Response.json([record], { headers: { 'X-Total-Count': '1' } });
+    if (path === detailPath) return Response.json(record);
+    if (path === detailPath + '/download') { downloadSignal = request?.signal; return answer(oldFile.promise); }
+    if (path.startsWith(detailPath + '/preview?')) {
+      const page = Number(new URL(path, 'http://localhost').searchParams.get('page'));
+      previews.push({ page, allowed, signal: request?.signal });
+      return answer(!allowed ? restricted.promise : page === 2 ? oldPage.promise : Promise.resolve(new Blob(['page one'])));
+    }
+    throw new Error(path);
+  }));
+  const user = userEvent.setup();
+  const logout = vi.fn();
+  try {
+    focusManager.setFocused(false);
+    render(<WorkbenchTheme><QueryClientProvider client={makeQueryClient()}><MemoryRouter initialEntries={['/knowledge/library/21?space=11']}>
+      <Routes><Route path="/knowledge/library/:documentId" element={<Library api={createApi('synthetic-credential', 1)} token="synthetic-credential" logout={logout}
+        workspace={{ id: 1, code: 'synthetic', name: '合成验收空间' }}
+        profile={{ workspace_id: 1, user_id: 17, username: '合成读者', is_fde_admin: false,
+          role_ids: [], dept_id: 2, dept_descendants: [], permissions: ['knowledge:read', 'knowledge:download'] }} />} /></Routes>
+    </MemoryRouter></QueryClientProvider></WorkbenchTheme>);
+    await user.click(await screen.findByRole('button', { name: '在线预览' }));
+    expect(await screen.findByRole('img', { name: /第 1 页/ })).toHaveAttribute('src', 'blob:old-one');
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    await waitFor(() => expect(previews).toHaveLength(2));
+    if (scenario === '已展示旧图') {
+      await act(async () => oldPage.finish(new Blob(['previous page two'])));
+      expect(await screen.findByRole('img', { name: /第 2 页/ })).toHaveAttribute('src', 'blob:old-two');
+    }
+    await user.click(screen.getByRole('button', { name: '下载原件' }));
+    await waitFor(() => expect(downloadSignal).toBeDefined());
+    allowed = false;
+    await act(async () => focusManager.setFocused(true));
+    expect(await screen.findByText('仅在线带水印预览')).toBeVisible();
+    expect(screen.queryByRole('img', { name: /第 2 页/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(previews).toHaveLength(3));
+    expect(previews[2]).toMatchObject({ page: 2, allowed: false });
+    expect(previews[1].signal?.aborted).toBe(true);
+    expect(downloadSignal?.aborted).toBe(true);
+    if (scenario === '已展示旧图') expect(revokeURL).toHaveBeenCalledWith('blob:old-two');
+    await act(async () => {
+      oldPage.finish(new Blob(['late stale page']));
+      oldFile.finish(new Blob(['late stale download']));
+      restricted.finish(new Blob(['new watermark']));
+    });
+    expect(await screen.findByRole('img', { name: /第 2 页/ })).toHaveAttribute('src', 'blob:restricted-two');
+    expect(anchor).not.toHaveBeenCalled();
+    expect(screen.queryByText('原件已保存')).not.toBeInTheDocument();
+  } finally {
+    focusManager.setFocused(undefined);
+    anchor.mockRestore();
+  }
 });

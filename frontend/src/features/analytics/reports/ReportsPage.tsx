@@ -10,15 +10,18 @@ import { paths } from '../../../routes/registry';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { displayTime, scenes } from '../playbook/api';
 import type { OriginalEvidenceLocation } from '../playbook/AnalysisResultView';
-import { reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
-import { DocumentExport, type ExportFormat } from './DocumentExport';
+import { reportProjection, reportsPath, type Report, type SavedReport, type ShareOptions } from './api';
+import { DocumentExport, type ExportFeedback, type ExportFormat } from './DocumentExport';
+import type { PublishExport } from './saveExport';
 import '../playbook/analysis.css';
 
 const AnalysisResultView = lazy(() => import('../playbook/AnalysisResultView'));
 const formats = ['pdf', 'docx', 'xlsx', 'md', 'json'] as const;
 const reportRecheckDelay = 15_000;
-type ReportDownload = (report: Report, format: ExportFormat, signal?: AbortSignal) => Promise<void>;
+type ReportDownload = (report: Report, format: ExportFormat, signal?: AbortSignal, publish?: PublishExport) => Promise<void>;
 type ReportOperation = (task: () => Promise<void>) => Promise<void>;
+type ReportRecheck = () => Promise<boolean> | undefined;
+type DetailCheck = { revision: number; result: Promise<boolean>; finish: (approved: boolean) => void };
 type ShareDraft = { users: number[]; departments: number[]; risk?: string };
 const emptyShareDraft: ShareDraft = { users: [], departments: [] };
 
@@ -44,15 +47,15 @@ function ReportLibrary({ api, transfer, download }: {
   const [search, setSearch] = useSearchParams();
   const location = useLocation();
   const activeLocation = useRef<typeof location | undefined>(undefined);
-  const [authorityRevision, setAuthorityRevision] = useState(0);
+  const [detailRevision, setDetailRevision] = useState(0);
   const [listRevision, setListRevision] = useState(0);
   const [reportDenials, setReportDenials] = useState(new Map<string, string>());
   const historyPanel = search.get('history.panel') === '1';
   const [restored, setRestored] = useState(!historyPanel);
   const [windowVisible, setWindowVisible] = useState(!document.hidden);
   const currentPanel = !historyPanel && restored;
-  const busy = useRef(false);
-  const currentPanelRef = useRef(currentPanel);
+  const listPending = useRef(false);
+  const detailCheck = useRef<DetailCheck | null>(null);
   const operations = useRef(0);
   const selected = search.get('report_id');
   const keyword = search.get('q')?.slice(0, 120) ?? '';
@@ -65,9 +68,8 @@ function ReportLibrary({ api, transfer, download }: {
   const query = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize) });
   if (keyword.trim()) query.set('q', keyword.trim());
   if (Object.hasOwn(scenes, scene)) query.set('status', scene);
-  const reports = usePagedResource<Report>(api, currentPanel ? `${reportsPath}?${query}` : null, authorityRevision + listRevision);
-  const detail = useResource<SavedReport>(api, currentPanel && reportId ? `${reportsPath}/${reportId}` : null, authorityRevision);
-  const checking = currentPanel && (reports.pending || (reportId !== null && detail.pending));
+  const reports = usePagedResource<Report>(api, currentPanel ? `${reportsPath}?${query}` : null, listRevision);
+  const detail = useResource<SavedReport>(api, currentPanel && reportId ? `${reportsPath}/${reportId}` : null, detailRevision);
   const detailDenial = (denied(detail.errorStatus) ? detail.error : undefined)
     ?? (detail.value && String(detail.value.id) !== reportId ? '当前无法查看此报告。' : undefined);
   const reportDenial = reportId ? detailDenial ?? reportDenials.get(reportId) : undefined;
@@ -99,18 +101,26 @@ function ReportLibrary({ api, transfer, download }: {
     activeLocation.current = location;
     return () => { activeLocation.current = undefined; };
   }, [location]);
+  useLayoutEffect(() => { listPending.current = reports.pending; }, [reports.pending, listRevision]);
+  useLayoutEffect(() => () => {
+    detailCheck.current?.finish(false);
+    detailCheck.current = null;
+  }, [api, reportId, currentPanel]);
   useLayoutEffect(() => {
-    busy.current = checking;
-    currentPanelRef.current = currentPanel;
-  }, [checking, currentPanel, authorityRevision]);
+    const check = detailCheck.current;
+    if (!check || check.revision !== detailRevision || detail.pending) return;
+    detailCheck.current = null;
+    check.finish(Boolean(detail.value && !detail.error && !detailDenial && !denied(reports.errorStatus)));
+  }, [detailRevision, detail.pending, detail.value, detail.error, detailDenial, reports.errorStatus]);
   useLayoutEffect(() => {
     if (historyPanel) {
       setRestored(false);
-    } else if (!restored && windowVisible && !checking) {
-      setAuthorityRevision((value) => value + 1);
+    } else if (!restored && windowVisible) {
+      setDetailRevision((value) => value + 1);
+      setListRevision((value) => value + 1);
       setRestored(true);
     }
-  }, [historyPanel, restored, windowVisible, checking]);
+  }, [historyPanel, restored, windowVisible]);
 
   const operate = useCallback<ReportOperation>(async (task) => {
     operations.current += 1;
@@ -120,12 +130,26 @@ function ReportLibrary({ api, transfer, download }: {
       operations.current -= 1;
     }
   }, []);
+  const recheckDetail = useCallback<ReportRecheck>(() => {
+    if (document.hidden || !currentPanel || !reportId) return;
+    if (detailCheck.current) return detailCheck.current.result;
+    if (detail.pending || operations.current) return;
+    let finish!: DetailCheck['finish'];
+    const result = new Promise<boolean>((resolve) => { finish = resolve; });
+    const revision = detailRevision + 1;
+    detailCheck.current = { revision, result, finish };
+    setDetailRevision(revision);
+    return result;
+  }, [currentPanel, reportId, detail.pending, detailRevision]);
+  const inFlightRecheck = useCallback<ReportRecheck>(() => detailCheck.current?.result, []);
   const recheck = useCallback(() => {
-    if (document.hidden || !currentPanelRef.current || busy.current || operations.current) return false;
-    busy.current = true;
-    setAuthorityRevision((value) => value + 1);
-    return true;
-  }, []);
+    if (document.hidden || !currentPanel || operations.current) return;
+    if (!listPending.current) {
+      listPending.current = true;
+      setListRevision((value) => value + 1);
+    }
+    void recheckDetail();
+  }, [currentPanel, recheckDetail]);
   useEffect(() => {
     function onVisibility() {
       setWindowVisible(!document.hidden);
@@ -139,16 +163,17 @@ function ReportLibrary({ api, transfer, download }: {
     };
   }, [recheck]);
   useEffect(() => {
-    if (!currentPanel || !windowVisible || checking) return;
+    if (!currentPanel || !windowVisible) return;
     let timer: number;
     const schedule = () => {
       timer = window.setTimeout(() => {
-        if (!recheck() && !document.hidden && currentPanelRef.current) schedule();
+        recheck();
+        if (!document.hidden) schedule();
       }, reportRecheckDelay);
     };
     schedule();
     return () => window.clearTimeout(timer);
-  }, [currentPanel, windowVisible, checking, authorityRevision, recheck]);
+  }, [currentPanel, windowVisible, recheck]);
 
   return <>
     {currentPanel && <Panel title="可查阅报告">
@@ -172,6 +197,7 @@ function ReportLibrary({ api, transfer, download }: {
     </Panel>}
     {currentPanel && selected !== null && !reportId && <Feedback error="当前无法查看此报告。" />}
     {reportId && <ReportDetail key={reportId} api={api} reportId={reportId} transfer={transfer} download={download}
+      recheck={recheckDetail} inFlightRecheck={inFlightRecheck}
       detail={detail} visible={currentPanel} operate={operate} denial={denied(reports.errorStatus) ? reports.error : reportDenial}
       onDenied={(message) => updateDenial(reportId, message)}
       close={() => update({ report_id: null })} deleted={() => {
@@ -179,16 +205,17 @@ function ReportLibrary({ api, transfer, download }: {
         if (!current || new URLSearchParams(current.search).get('history.panel') === '1') return;
         if (current === location) update({ report_id: null });
         else if (new URLSearchParams(current.search).get('report_id') === reportId) {
-          setAuthorityRevision((value) => value + 1);
+          setDetailRevision((value) => value + 1);
         }
         setListRevision((value) => value + 1);
       }} />}
   </>;
 }
 
-function ReportDetail({ api, reportId, transfer, download, detail, visible, operate, denial, onDenied, close, deleted }: {
+function ReportDetail({ api, reportId, transfer, download, detail, visible, operate, recheck, inFlightRecheck, denial, onDenied, close, deleted }: {
   api: Api; reportId: string; transfer: LibraryTransfer; download: ReportDownload;
-  detail: ReturnType<typeof useResource<SavedReport>>; visible: boolean; operate: ReportOperation; denial?: string;
+  detail: ReturnType<typeof useResource<SavedReport>>; visible: boolean; operate: ReportOperation;
+  recheck: ReportRecheck; inFlightRecheck: ReportRecheck; denial?: string;
   onDenied: (message: string) => void;
   close: () => void; deleted: () => void;
 }) {
@@ -199,18 +226,38 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
   const [originalLocation, setOriginalLocation] = useState<OriginalEvidenceLocation>();
   const location = useLocation();
   const exportRequest = useRef<AbortController | undefined>(undefined);
+  const exportAuthority = useRef<{ generation: number; projection?: string }>({ generation: 0 });
+  const latestRecheck = useRef(recheck);
+  const [exportFeedback, setExportFeedback] = useState<ExportFeedback>({});
   const path = `${reportsPath}/${reportId}`;
   const action = useMutation();
   const selection = denial || detail.error ? undefined : detail.value;
   const detailError = denial ?? detail.error;
-  const cancelExport = useCallback(() => {
+  const invalidateExport = useCallback(() => {
+    exportAuthority.current = { generation: exportAuthority.current.generation + 1 };
     exportRequest.current?.abort();
     exportRequest.current = undefined;
   }, []);
-  useLayoutEffect(() => cancelExport, [api, download, location, visible, cancelExport]);
   useLayoutEffect(() => {
-    if (detailError) cancelExport();
-  }, [detailError, cancelExport]);
+    setExportFeedback({});
+    return invalidateExport;
+  }, [api, download, location, visible, invalidateExport]);
+  useLayoutEffect(() => {
+    latestRecheck.current = recheck;
+  }, [recheck]);
+  useLayoutEffect(() => {
+    if (detailError || !visible) {
+      invalidateExport();
+      setExportFeedback({});
+    } else if (selection) {
+      const projection = reportProjection(selection);
+      if (exportAuthority.current.projection !== undefined && exportAuthority.current.projection !== projection) {
+        invalidateExport();
+        setExportFeedback({});
+      }
+      exportAuthority.current.projection = projection;
+    }
+  }, [detailError, visible, selection, api, download, location, invalidateExport]);
   useLayoutEffect(() => {
     setOriginalLocation(undefined);
   }, [api, transfer]);
@@ -238,15 +285,39 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
     }
   });
 
-  async function exportReport(report: Report, format: ExportFormat) {
-    cancelExport();
+  async function exportReport(report: SavedReport, format: ExportFormat, success: string) {
+    const { generation, projection } = exportAuthority.current;
+    if (exportRequest.current || projection === undefined || projection !== reportProjection(report)) return;
     const controller = new AbortController();
     exportRequest.current = controller;
+    setExportFeedback({ pending: true });
+    const current = () => !controller.signal.aborted && exportRequest.current === controller &&
+      exportAuthority.current.generation === generation && exportAuthority.current.projection === projection;
     try {
-      await download(report, format, controller.signal);
+      await download(report, format, controller.signal, async (deliver) => {
+        if (!current()) return;
+        // 既合并已在途的复核，也为正常下载补一次交付前的权限读取。
+        let review = latestRecheck.current();
+        while (review && await review && current()) {
+          review = inFlightRecheck();
+          if (!review) {
+            deliver();
+            return;
+          }
+        }
+        if (current()) {
+          invalidateExport();
+          setExportFeedback({});
+        }
+      });
+      if (current()) setExportFeedback({ message: success });
     } catch (error) {
-      if (!controller.signal.aborted && error instanceof ApiError && denied(error.status)) onDenied(error.message);
-      throw error;
+      if (!current()) return;
+      if (error instanceof ApiError && denied(error.status)) {
+        invalidateExport();
+        setExportFeedback({});
+        onDenied(error.message);
+      } else setExportFeedback({ error: errorMessage(error) });
     } finally {
       if (exportRequest.current === controller) exportRequest.current = undefined;
     }
@@ -262,7 +333,8 @@ function ReportDetail({ api, reportId, transfer, download, detail, visible, oper
             <Button onClick={() => setShare('view')}>已分享给谁</Button>
             <Button variant="danger" onClick={() => setConfirmDelete(true)}>删除报告</Button>
           </>}
-          <DocumentExport formats={formats} label="导出报告" download={(format) => exportReport(report, format)} />
+          <DocumentExport formats={formats} label="导出报告" controlled={{ ...exportFeedback,
+            run: (format, message) => exportReport(report, format, message) }} />
         </div>
       <Feedback message={notice} />
       {report.snapshot

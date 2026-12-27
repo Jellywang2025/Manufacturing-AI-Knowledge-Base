@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { Button, Feedback } from '../../../components/Controls';
 import { ApiError, errorMessage } from '../../../lib/api';
 import type { LibraryTransfer } from '../library/api';
@@ -16,30 +16,33 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
   const [retry, setRetry] = useState(0);
   const [selection, setSelection] = useState<SourceLine['bbox']>();
   const start = useRef<[number, number] | null>(null);
+  const request = useMemo(() => ({ documentId, page, retry, transfer }), [documentId, page, retry, transfer]);
+  const callbacks = useRef({ onLoaded, onAccessLost });
   const [image, setImage] = useState<{
-    page: number; retry: number; url?: string; pages?: number; error?: string;
+    request: typeof request; url?: string; pages?: number; error?: string;
     bounds?: [number, number, number, number];
   }>();
-  useEffect(() => {
+  useLayoutEffect(() => { callbacks.current = { onLoaded, onAccessLost }; }, [onLoaded, onAccessLost]);
+  useLayoutEffect(() => {
     const controller = new AbortController();
     let url: string | undefined;
-    transfer.preview(documentId, page, controller.signal).then((result) => {
+    request.transfer.preview(request.documentId, request.page, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(result.blob);
-      setImage({ page, retry, url, pages: result.pages, bounds: result.bounds });
-      onLoaded?.(page);
+      setImage({ request, url, pages: result.pages, bounds: result.bounds });
+      callbacks.current.onLoaded?.(request.page);
     }, (error: unknown) => {
       if (controller.signal.aborted) return;
       const message = errorMessage(error);
-      setImage({ page, retry, error: message });
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) onAccessLost?.(message);
+      setImage({ request, error: message });
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) callbacks.current.onAccessLost?.(message);
     });
     return () => {
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [documentId, page, retry, transfer, onLoaded, onAccessLost]);
-  const visible = image?.page === page && image.retry === retry ? image : undefined;
+  }, [request]);
+  const visible = image?.request === request ? image : undefined;
   const boxes = [
     ...evidence.filter((line) => line.page_no === page).map((line) => ({ line, context: false })),
     ...context.filter((line) => line.page_no === page).map((line) => ({ line, context: true })),
@@ -76,8 +79,8 @@ export function OriginalPage({ documentId, filename, initialPage, transfer, evid
   return <section className="review-original" aria-label="整页原件">
     <div className="review-page-tools">
       <Button disabled={page <= 1 || !visible?.url} onClick={() => changePage(page - 1)}>上一页</Button>
-      <span>第 {page}{image?.pages ? ` / ${image.pages}` : ''} 页</span>
-      <Button disabled={!visible?.url || page >= (image?.pages ?? page)} onClick={() => changePage(page + 1)}>下一页</Button>
+      <span>第 {page}{visible?.pages ? ` / ${visible.pages}` : ''} 页</span>
+      <Button disabled={!visible?.url || page >= (visible?.pages ?? page)} onClick={() => changePage(page + 1)}>下一页</Button>
       <span className="review-spacer" />
       <Button aria-label="缩小" disabled={zoom <= 70} onClick={() => setZoom((value) => value - 30)}>−</Button>
       <span aria-label="缩放比例">{zoom}%</span>

@@ -65,7 +65,12 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
   const reviewScope = requestedReview
     ? (active ? { spaceId: active.id, documentId: undefined } : undefined)
     : localReview ?? (active && search.get('review') === '1' ? { spaceId: active.id, documentId: undefined } : undefined);
-  const transfer = useMemo(() => createLibraryTransfer(token, workspace?.id ?? null, logout, signal), [token, workspace?.id, logout, signal]);
+  // 同一文件的 200 回执也可能改变原件授权，预览与下载均须进入新的请求世代。
+  const documentAuthority = JSON.stringify([documentId, requestedSpace, detail.value?.id, detail.value?.space_id,
+    detail.value?.version, detail.value?.can_read, detail.value?.can_download, detail.value?.allow_download]);
+  const transfer = useMemo(() => ({ authority: documentAuthority,
+    value: createLibraryTransfer(token, workspace?.id ?? null, logout, signal),
+  }), [token, workspace?.id, logout, signal, documentAuthority]).value;
   const replace = useMemo(() => createVersionTransfer(token, workspace?.id ?? null, logout, signal), [token, workspace?.id, logout, signal]);
 
   useLayoutEffect(() => {
@@ -142,7 +147,7 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
             <Feedback error={detail.error} /><Link to={`${libraryPath}${spaceQuery}`} className="text-button">返回资料库</Link>
           </div>}
           {!detail.error && <ResourceState state={detail}>{(item) =>
-            <DocumentDetail key={item.id} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
+            <DocumentDetail key={`${workspace.id}:${item.id}`} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
               canOpenContracts={canReadMapping(profile)} replace={canUpload ? replace : undefined}
               onChanged={refresh} onReplaced={(id) => finishDocumentChange(`${libraryPath}/${id}${spaceQuery}`, '新版本已上传')}
               onDeleted={() => finishDocumentChange(`${libraryPath}${spaceQuery}`, '资料已删除')}

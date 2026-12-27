@@ -81,9 +81,11 @@ function libraryRequest(token: string, workspaceId: number | null, expired: () =
     const response = await fetch(`/api/v1${path}`, {
       method: body ? 'POST' : 'GET', headers, body, signal, cache: 'no-store', redirect: 'error',
     });
+    signal.throwIfAborted();
     if (!response.ok) {
       if (response.status === 401 && !signal.aborted) expired();
       const value: { detail?: unknown } = await response.json().catch(() => ({}));
+      signal.throwIfAborted();
       throw new ApiError(response.status, typeof value.detail === 'string' ? value.detail : '资料操作失败，请重试');
     }
     return response;
@@ -109,20 +111,26 @@ export function createLibraryTransfer(token: string, workspaceId: number | null,
       const bounds: [number, number, number, number] | undefined = parts?.length === 4
         && parts.every((coordinate) => Number.isFinite(coordinate) && coordinate >= 0 && coordinate <= 1)
         ? [parts[0], parts[1], parts[2], parts[3]] : undefined;
-      return { blob: await response.blob(), pages: Number(response.headers.get('X-Page-Count') ?? 1), bounds };
+      const blob = await response.blob();
+      scopedSignal(scope, signal).throwIfAborted();
+      return { blob, pages: Number(response.headers.get('X-Page-Count') ?? 1), bounds };
     },
     async download(item: LibraryDocument, signal: AbortSignal) {
       const response = await request(`${documentPath(item.id)}/download`, signal);
       const contents = await response.blob();
-      if (signal.aborted) return;
+      scopedSignal(scope, signal).throwIfAborted();
       const url = URL.createObjectURL(contents);
       const link = document.createElement('a');
       link.href = url;
       link.download = item.filename;
       document.body.append(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      try {
+        scopedSignal(scope, signal).throwIfAborted();
+        link.click();
+      } finally {
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
     },
   };
 }
