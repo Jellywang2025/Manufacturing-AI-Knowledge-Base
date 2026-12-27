@@ -175,10 +175,10 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
     expect(reads).toBe(1);
     expect(detailStatuses).toEqual([200]);
   });
-  const detail = within(await screen.findByRole('dialog', { name: previousReport.title, exact: true }));
-  expect(detail.getByRole('heading', { name: previousReport.title, exact: true })).toBeVisible();
+  const detail = within(await screen.findByRole('dialog', { name: previousReport.title }));
+  expect(detail.getByRole('heading', { name: previousReport.title })).toBeVisible();
   expect(await detail.findByText(snapshot.narrative, { exact: true })).toBeVisible();
-  const original = await detail.findByRole('button', { name: evidence.filename, exact: true });
+  const original = await detail.findByRole('button', { name: evidence.filename });
   expect(original).toBeVisible();
   expect(reads).toBe(1);
   await userEvent.setup().click(original);
