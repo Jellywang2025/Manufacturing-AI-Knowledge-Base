@@ -18,6 +18,7 @@ from sqlalchemy.engine.default import DefaultExecutionContext
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawWorkspace
+from app.modules.knowledge import contract_projection_service
 from app.modules.ontology.mapping_schemas import Draft
 from app.modules.system.models import DataScope, Role
 from tests.knowledge_qa_support import qa_database
@@ -157,6 +158,8 @@ def test_history_page_reuses_each_historical_draft_and_keeps_single_contract_ids
 
         counts: Counter[str] = Counter()
         actual_validate = Draft.model_validate
+        actual_projections = contract_projection_service.contract_projections
+        actual_classifications = contract_projection_service.classifications
 
         def count_draft(value: object, **options):
             if value == original["draft"]:
@@ -165,7 +168,18 @@ def test_history_page_reuses_each_historical_draft_and_keeps_single_contract_ids
                 counts["changed"] += 1
             return actual_validate(value, **options)
 
+        def count_projections(draft: Draft):
+            counts["layouts"] += 1
+            return actual_projections(draft)
+
+        def count_classifications(paths, overrides):
+            counts["classifications"] += 1
+            return actual_classifications(paths, overrides)
+
         monkeypatch.setattr(Draft, "model_validate", staticmethod(count_draft))
+        monkeypatch.setattr(contract_projection_service, "contract_projections", count_projections)
+        monkeypatch.setattr(contract_projection_service, "classifications", count_classifications)
+        pages = []
         for _ in range(2):
             counts.clear()
             response = client.get(
@@ -180,7 +194,12 @@ def test_history_page_reuses_each_historical_draft_and_keeps_single_contract_ids
                 for number in per_number
             } == {number: {row["id"] for row in items} for number, items in per_number.items()}
             # changed 同时对应当前映射和它之前的一期，两者各解析一次。
-            assert counts == {"original": 1, "changed": 2}
+            assert counts["original"] == 1
+            assert counts["changed"] == 2
+            # 每次请求为三期各准备一次布局与分类，与页内合同编号数量无关。
+            assert (counts["layouts"], counts["classifications"]) == (3, 3)
+            pages.append(data)
+        assert pages[0] == pages[1]
 
 
 def test_warm_history_projection_preserves_empty_total_and_live_workspace_access(
