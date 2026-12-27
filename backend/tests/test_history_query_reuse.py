@@ -11,7 +11,8 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 from pydantic import SecretStr
-from sqlalchemy.engine import Connection, ExecutionContext
+from sqlalchemy.engine import Connection
+from sqlalchemy.engine.default import DefaultExecutionContext
 
 from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
@@ -64,10 +65,10 @@ def test_quality_projection_reuses_compilation_with_new_bound_batches(
     @sa.event.listens_for(engine, "before_cursor_execute")
     def observe_compilation(
         _connection: Connection, _cursor: object, _statement: str, _parameters: object,
-        context: ExecutionContext, _executemany: bool,
+        context: DefaultExecutionContext, _executemany: bool,
     ) -> None:
         if context.execution_options.get("observe_projection_compilation"):
-            events.append(getattr(context, "cache_hit").name)
+            events.append(context.cache_hit.name)
 
     def projection(workspace: int, *batches: int) -> list[tuple[object, ...]]:
         with engine.connect() as connection:
