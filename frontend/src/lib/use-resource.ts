@@ -64,7 +64,7 @@ export function refreshNotifications(client: QueryClient, source?: 'sync') {
   return client.invalidateQueries(filters);
 }
 
-export function useMutation() {
+export function useMutation({ refreshNotificationsOnSuccess = true }: { refreshNotificationsOnSuccess?: boolean } = {}) {
   const client = useContext(QueryClientContext) ?? standaloneClient;
   const [pending, setPending] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -81,7 +81,7 @@ export function useMutation() {
       await mutation.mutateAsync(operation);
       setResult({ message });
       setRevision((value) => value + 1);
-      void refreshNotifications(client);
+      if (refreshNotificationsOnSuccess) void refreshNotifications(client);
     } catch (error) {
       setResult({ error: errorMessage(error) });
     } finally {

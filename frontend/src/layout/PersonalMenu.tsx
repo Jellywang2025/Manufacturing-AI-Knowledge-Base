@@ -9,7 +9,7 @@ import { useMutation } from '../lib/use-resource';
 
 export function PersonalMenu({ profile, api, onLogout }: { profile: Profile; api: Api; onLogout: () => void }) {
   const [drawer, setDrawer] = useState<'profile' | 'password'>();
-  const logout = useMutation();
+  const logout = useMutation({ refreshNotificationsOnSuccess: false });
   const role = profile.is_fde_admin ? 'FDE 超管' : profile.role_names?.join('、') || '企业成员';
 
   return <>
@@ -39,7 +39,7 @@ export function PersonalMenu({ profile, api, onLogout }: { profile: Profile; api
 }
 
 function ChangePassword({ api, onClose, onChanged }: { api: Api; onClose: () => void; onChanged: () => void }) {
-  const action = useMutation();
+  const action = useMutation({ refreshNotificationsOnSuccess: false });
   const [validation, setValidation] = useState<string>();
 
   function submit(event: FormEvent<HTMLFormElement>) {
