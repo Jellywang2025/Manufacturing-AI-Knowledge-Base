@@ -1,7 +1,7 @@
-import { ApiError, scopedSignal } from '../../../lib/api';
+import { ApiError, scopedSignal, type Api } from '../../../lib/api';
 import type { Scene, Snapshot } from '../playbook/api';
 import type { ExportFormat } from './DocumentExport';
-import { saveExport, type PublishExport } from './saveExport';
+import { saveExport } from './saveExport';
 
 export const reportRead = 'analytics:report:read';
 export const reportsPath = '/analysis/reports';
@@ -9,6 +9,32 @@ export type Report = {
   id: number; title: string; scene: Scene; generated_at: string; saved_at: string; can_share: boolean;
 };
 export type SavedReport = Report & { snapshot: Snapshot | null; data_notice?: string | null };
+const projectionHeader = 'X-Report-Projection';
+export const projectionUnavailable = '无法确认报告导出范围，请刷新后重试。';
+export type ReportReceipt = { report: SavedReport; marker: string | null };
+export type PublishReport = (deliver: () => void, marker: string | null) => Promise<void>;
+
+function readMarker(headers: Headers) {
+  const value = headers.get(projectionHeader);
+  return value !== null && /^[0-9a-f]{64}$/.test(value) ? value : null;
+}
+
+export function createReportDetailApi(api: Api): Api {
+  return async <T,>(path: string, options?: Parameters<Api>[1]) => {
+    let marker: string | null = null;
+    const report = await api<SavedReport>(path, {
+      ...options,
+      headers: (headers) => {
+        marker = readMarker(headers);
+        options?.headers?.(headers);
+      },
+    });
+    options?.signal?.throwIfAborted();
+    const receipt: ReportReceipt = { report, marker };
+    return receipt as T;
+  };
+}
+
 export type ShareOptions = {
   users: { id: number; name: string }[];
   departments: { id: number; name: string }[];
@@ -23,7 +49,8 @@ export function reportProjection(report: SavedReport): string {
 }
 
 export function createReportDownload(token: string, workspaceId: number | null, logout: () => void, scope?: AbortSignal) {
-  return async (report: Report, format: ExportFormat = 'json', requestSignal?: AbortSignal, publish?: PublishExport) => {
+  return async (report: Report, format: ExportFormat = 'json', requestSignal?: AbortSignal, publish?: PublishReport) => {
+    if (!publish) throw new ApiError(409, projectionUnavailable);
     const signal = scopedSignal(scope, requestSignal);
     signal?.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}` });
@@ -38,6 +65,7 @@ export function createReportDownload(token: string, workspaceId: number | null, 
       signal?.throwIfAborted();
       throw new ApiError(response.status, typeof body.detail === 'string' ? body.detail : '报告导出失败，请重试');
     }
-    await saveExport(response, `${report.title}.${format}`, signal, publish);
+    const marker = readMarker(response.headers);
+    await saveExport(response, `${report.title}.${format}`, signal, (deliver) => publish(deliver, marker));
   };
 }

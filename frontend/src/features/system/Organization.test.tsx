@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { createApi } from '../../lib/api';
 import { BrowserSearchProvider } from '../../lib/use-optional-search';
@@ -18,6 +18,77 @@ const examples = [
   { section: 'users', path: 'users', title: '用户状态', label: '合成用户',
     record: { id: 2, username: '合成用户', dept_id: 30, role_ids: [31] } },
 ] as const;
+
+function Address() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  return <>
+    <output aria-label="组织地址">{location.search}</output>
+    <button onClick={() => navigate(-1)}>浏览器后退</button>
+    <button onClick={() => navigate(1)}>浏览器前进</button>
+  </>;
+}
+
+function renderOrganization(path: string, canAdmin = true) {
+  return render(<WorkbenchTheme><MemoryRouter initialEntries={[path]}><BrowserSearchProvider>
+    <Address />
+    <Organization api={createApi('synthetic-org', workspace.id)}
+      profile={{ workspace_id: 1, user_id: 100, username: '合成管理员', is_fde_admin: canAdmin, dept_id: 30,
+        dept_descendants: [], role_ids: [], permissions: [] }}
+      workspace={workspace} workspaces={[workspace]} onWorkspaceCreated={() => {}} />
+  </BrowserSearchProvider></MemoryRouter></WorkbenchTheme>);
+}
+
+test.each(examples)('组织 $label 状态由本空间地址恢复，在栏目切换和浏览器历史中保留', async ({ section, path, title }) => {
+  const requests: string[] = [];
+  const route = '/api/v1/system/' + path;
+  const filterKey = 'org.1.' + section + '.status';
+  const address = '/system/organization?workspace=1&section=' + section + '&' + filterKey + '=deleted&org.2.' + section + '.status=active';
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    requests.push(url);
+    return Response.json([]);
+  }));
+  renderOrganization(address);
+  const getFilter = () => screen.getByRole('combobox', { name: title });
+  expect(getFilter()).toHaveValue('deleted');
+  await waitFor(() => expect(requests).toContain(route + '?status=deleted'));
+  const user = userEvent.setup();
+  await user.selectOptions(getFilter(), 'disabled');
+  const search = new URLSearchParams(screen.getByLabelText('组织地址').textContent ?? '');
+  expect(search.get(filterKey)).toBe('disabled');
+  expect(search.get('workspace')).toBe('1');
+  expect(search.get('org.2.' + section + '.status')).toBe('active');
+  await user.click(screen.getByRole('button', { name: '浏览器后退' }));
+  expect(getFilter()).toHaveValue('deleted');
+  await user.click(screen.getByRole('button', { name: '浏览器前进' }));
+  expect(getFilter()).toHaveValue('disabled');
+  const nav = within(screen.getByRole('navigation', { name: '组织与权限栏目' }));
+  await user.click(nav.getByRole('button', { name: '工作空间' }));
+  const sectionTitle = section === 'departments' ? '部门' : section === 'roles' ? '角色与权限' : '企业用户';
+  await user.click(nav.getByRole('button', { name: sectionTitle }));
+  expect(getFilter()).toHaveValue('disabled');
+});
+
+test.each(['org.1.departments.status=', 'org.1.departments.status=broken',
+  'org.1.departments.status=active&org.1.departments.status=deleted'])('异常组织筛选不发放宽列表 %s', async (query) => {
+  const fetchOrg = vi.fn(async () => Response.json([]));
+  vi.stubGlobal('fetch', fetchOrg);
+  renderOrganization('/system/organization?section=departments&' + query);
+  expect(await screen.findByText('部门状态筛选无效，请重新选择。')).toBeVisible();
+  expect(fetchOrg).not.toHaveBeenCalled();
+});
+
+test('组织 URL 筛选不授予栏目权限，也不应用其他工作空间的状态', async () => {
+  const fetchOrg = vi.fn(async () => Response.json([]));
+  vi.stubGlobal('fetch', fetchOrg);
+  const denied = renderOrganization('/system/organization?section=departments&org.1.departments.status=deleted', false);
+  expect(screen.queryByRole('combobox', { name: '部门状态' })).not.toBeInTheDocument();
+  expect(fetchOrg).not.toHaveBeenCalled();
+  denied.unmount();
+  renderOrganization('/system/organization?section=departments&org.2.departments.status=deleted');
+  expect(screen.getByRole('combobox', { name: '部门状态' })).toHaveValue('');
+  await waitFor(() => expect(fetchOrg).toHaveBeenCalledWith('/api/v1/system/depts', expect.anything()));
+});
 
 test.each(examples)('1328 组织删除 $label 后可按状态查回且不污染表单选项', async ({ section, path, title, label, record }) => {
   const route = '/api/v1/system/' + path;

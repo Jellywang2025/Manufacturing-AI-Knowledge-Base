@@ -1,6 +1,7 @@
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
+from re import fullmatch
 from zipfile import ZipFile
 
 import pypdfium2 as pdfium
@@ -20,6 +21,7 @@ from test_analytics_playbook_contract import model_traffic as model_traffic  # n
 from test_analytics_playbook_contract import playbook_case as playbook_case  # noqa: PLC0414
 from test_analytics_reports_contract import REPORTS, save_run
 
+from app.modules.analytics import router_playbook
 from tests.test_analytics_overview_contract import checked, read, read_list
 from tests.test_system_contract import API, AUDIT_LOGS
 
@@ -116,16 +118,26 @@ def docx_text(content: bytes) -> str:
 @pytest.mark.case_account_logins("chair", "employee")
 def test_report_formats_use_two_authorized_snapshots(playbook_case: PlaybookCase) -> None:
     case = playbook_case
+    markers: set[str] = set()
     for scene, label in ((FULFILLMENT, "履约分析"), (COLLECTION, "回款归因")):
         url = save_scene(case, scene) + "/export"
+        detail = case.client.get(url.removesuffix("/export"), headers=case.chair.auth)
+        checked(detail, 200)
+        assert "no-store" in {directive.strip() for directive in detail.headers["cache-control"].split(",")}
+        marker = detail.headers.get("x-report-projection", "")
+        if not fullmatch(r"[0-9a-f]{64}", marker) or marker in markers:
+            pytest.fail("报告详情须提供各自的不透明投影标记")
+        markers.add(marker)
         assert read(case.client, case.chair.auth, url)["snapshot"]["scene"] == scene
         responses = {
             kind: case.client.get(url, headers=case.chair.auth, params={"format": kind})
-            for kind in ("docx", "xlsx", "md")
+            for kind in ("docx", "xlsx", "md", "json")
         }
         for response in responses.values():
             checked(response, 200)
             assert response.headers["cache-control"] == "no-store"
+            if response.headers.get("x-report-projection") != marker:
+                pytest.fail("正式导出须携带生成该文件所用的投影标记")
 
         text = docx_text(responses["docx"].content)
         assert label in text and "=1+1 <强调>" in text
@@ -159,6 +171,15 @@ def test_report_formats_use_two_authorized_snapshots(playbook_case: PlaybookCase
             exported = case.client.get(url + "?format=docx", headers=case.employee.auth)
             checked(exported, 200)
             assert PRIVATE_FILE not in docx_text(exported.content)
+            projected = case.client.get(url.removesuffix("/export"), headers=case.employee.auth)
+            checked(projected, 200)
+            projected_marker = projected.headers.get("x-report-projection", "")
+            if (
+                not fullmatch(r"[0-9a-f]{64}", projected_marker)
+                or projected_marker == marker
+                or projected_marker != exported.headers.get("x-report-projection")
+            ):
+                pytest.fail("文件只可复用同一接收方的授权投影标记")
             # 同经营范围的独立账号仍须经合同自身权限过滤。
             (role,) = read(case.client, case.chair.auth, f"{API}/auth/me")["role_ids"]
             reader = account(case.client, case.admin, "report_reader", case.sales, [role])
@@ -178,6 +199,36 @@ def test_report_formats_use_two_authorized_snapshots(playbook_case: PlaybookCase
 @pytest.mark.slow
 @pytest.mark.sqlite_slow
 @pytest.mark.case_account_logins("chair")
+def test_projection_headers_cover_pdf_responses(
+    playbook_case: PlaybookCase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = playbook_case
+    path = save_scene(case, FULFILLMENT)
+    response = case.client.get(path, headers=case.chair.auth)
+    checked(response, 200)
+    expected = response.headers.get("x-report-projection", "")
+    if not fullmatch(r"[0-9a-f]{64}", expected):
+        pytest.fail("PDF 模型须绑定报告详情投影")
+    # 文件内容在真实 PDF 测试中验证，此处仅隔离本机渲染依赖，仍调用完整授权路由。
+    monkeypatch.setattr(router_playbook, "render", lambda _report, _kind: b"synthetic-pdf")
+    image = BytesIO()
+    Image.new("RGB", (8, 8), "#ec2380").save(image, "PNG")
+    url = path + "/export?format=pdf"
+    result = case.client.get(url, headers=case.chair.auth)
+    with_chart = case.client.post(
+        url, headers=case.chair.auth,
+        json={"chart_data_url": "data:image/png;base64," + b64encode(image.getvalue()).decode("ascii")},
+    )
+    for export in (result, with_chart):
+        checked(export, 200)
+        assert export.headers["cache-control"] == "no-store"
+        if export.headers.get("x-report-projection") != expected:
+            pytest.fail("两种 PDF 均须绑定生成用的投影标记")
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+@pytest.mark.case_account_logins("chair")
 @pytest.mark.parametrize(("scene", "label"), [(FULFILLMENT, "履约分析"), (COLLECTION, "回款归因")])
 def test_pdf_supports_both_chart_paths_and_chinese(
     playbook_case: PlaybookCase,
@@ -187,6 +238,11 @@ def test_pdf_supports_both_chart_paths_and_chinese(
 ) -> None:
     case = playbook_case
     url = save_scene(case, scene) + "/export?format=pdf"
+    detail = case.client.get(url.removesuffix("/export?format=pdf"), headers=case.chair.auth)
+    checked(detail, 200)
+    marker = detail.headers.get("x-report-projection", "")
+    if not fullmatch(r"[0-9a-f]{64}", marker):
+        pytest.fail("PDF 对应详情缺少有效投影标记")
     image = BytesIO()
     Image.new("RGB", (160, 60), "#ec2380").save(image, "PNG")
     chart = "data:image/png;base64," + b64encode(image.getvalue()).decode("ascii")
@@ -195,6 +251,9 @@ def test_pdf_supports_both_chart_paths_and_chinese(
         (case.client.post(url, headers=case.chair.auth, json={"chart_data_url": chart}), True),
     ):
         checked(result, 200)
+        assert result.headers["cache-control"] == "no-store"
+        if result.headers.get("x-report-projection") != marker:
+            pytest.fail("两种 PDF 均须携带生成文件的投影标记")
         (tmp_path / ("frontend.png.pdf" if frontend else "backend.svg.pdf")).write_bytes(
             result.content
         )

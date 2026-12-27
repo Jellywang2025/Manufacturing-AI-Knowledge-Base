@@ -3,7 +3,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
 from functools import partial
-from typing import Annotated, Literal
+from hmac import digest
+from json import dumps
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -12,6 +14,7 @@ from pydantic import Field, ValidationError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core.config import Settings
 from app.core.pagination import Filters, ListPage
 from app.core.policy import (
     PermissionContext,
@@ -189,9 +192,32 @@ def save(form: SaveInput, db: Database, context: ReportRead) -> ReportSummary:
     return result
 
 
+REPORT_PROJECTION_HEADER = "X-Report-Projection"
+
+
+def report_projection_marker(report: ReportDetail, context: PermissionContext, secret: str) -> str:
+    payload = dumps(
+        [context.workspace_id, report.id, context.user_id, report.model_dump(mode="json")],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    return digest(secret.encode(), b"makb:report-projection:v1:" + payload, "sha256").hex()
+
+
+def projection_header(request: Request, report: ReportDetail, context: PermissionContext) -> dict[str, str]:
+    settings = cast(Settings, request.app.state.settings)
+    secret = settings.app_secret_encryption_key.get_secret_value()
+    return {REPORT_PROJECTION_HEADER: report_projection_marker(report, context, secret)}
+
+
 @router.get("/reports/{report_id}")
-def view(report_id: Id, db: Database, context: ReportRead) -> ReportDetail:
-    return report_service.read_report(db, context, report_id)
+def view(
+    report_id: Id, request: Request, response: Response, db: Database, context: ReportRead,
+) -> ReportDetail:
+    report = report_service.read_report(db, context, report_id)
+    response.headers.update(projection_header(request, report, context))
+    return report
 
 
 class ChartInput(Input):
@@ -236,7 +262,8 @@ async def document_response(
     latest = await read_export_report(request, context, credentials, report.id)
     if latest != report:
         raise HTTPException(409, "报告查阅范围已变化，请重新导出")
-    return Response(content, media_type=MEDIA_TYPES[kind], headers=export_headers(report.id, kind))
+    headers = export_headers(report.id, kind) | projection_header(request, report, context)
+    return Response(content, media_type=MEDIA_TYPES[kind], headers=headers)
 
 
 @router.get("/reports/{report_id}/export", response_class=Response)
@@ -250,7 +277,8 @@ async def export(
     report = await read_export_report(request, context, credentials, report_id)
     if format == "json":
         return JSONResponse(
-            report.model_dump(mode="json"), headers=export_headers(report_id, format)
+            report.model_dump(mode="json"),
+            headers=export_headers(report_id, format) | projection_header(request, report, context),
         )
     return await document_response(request, context, credentials, report, format)
 

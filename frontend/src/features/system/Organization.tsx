@@ -19,12 +19,15 @@ const sections = [
   { id: 'audit', label: '审计日志' },
 ] as const;
 
-type SectionProps = { api: Api; admin: boolean; profile: Profile };
+type SectionProps = {
+  api: Api; admin: boolean; profile: Profile;
+  status: RecordStatus | null; setStatus: (status: RecordStatus) => void;
+};
 
 export function Organization({ api, profile, workspace, workspaces, onWorkspaceCreated }: {
   api: Api; profile: Profile; workspace?: Workspace; workspaces: Workspace[]; onWorkspaceCreated: (workspace: Workspace) => void;
 }) {
-  const [search, update] = useOptionalSearch();
+  const [search, update, setParams] = useOptionalSearch();
   const admin = profile.is_fde_admin;
   const permissions = new Set(profile.permissions);
   const visible = sections.filter(({ id }) => id === 'workspaces' || admin
@@ -33,13 +36,26 @@ export function Organization({ api, profile, workspace, workspaces, onWorkspaceC
     || (id === 'users' && permissions.has('system:user:read'))
     || (id === 'audit' && permissions.has('system:audit:read')));
   const section = visible.find(({ id }) => id === search.get('section'))?.id ?? 'workspaces';
+  function recordStatus(id: 'departments' | 'roles' | 'users', workspaceId: number): Pick<SectionProps, 'status' | 'setStatus'> {
+    const key = `org.${workspaceId}.${id}.status`;
+    const values = search.getAll(key);
+    const status = values.length === 0 ? '' : values.length === 1 && isRecordStatus(values[0]) ? values[0] : null;
+    return {
+      status,
+      setStatus(value) {
+        const next = new URLSearchParams(search);
+        if (value) next.set(key, value); else next.delete(key);
+        setParams(next, { replace: false });
+      },
+    };
+  }
   const props = { api, admin, profile };
   let content: ReactNode;
   if (section === 'workspaces') content = <Workspaces api={api} admin={admin} workspaces={workspaces} selected={workspace?.id} onCreated={onWorkspaceCreated} />;
   else if (!workspace) content = <section className="panel empty-panel"><p>请先建立企业工作空间，再配置组织和权限。</p></section>;
-  else if (section === 'departments') content = <Departments key={workspace.id} {...props} />;
-  else if (section === 'roles') content = <Roles key={workspace.id} {...props} />;
-  else if (section === 'users') content = <Users key={workspace.id} {...props} />;
+  else if (section === 'departments') content = <Departments key={workspace.id} {...props} {...recordStatus(section, workspace.id)} />;
+  else if (section === 'roles') content = <Roles key={workspace.id} {...props} {...recordStatus(section, workspace.id)} />;
+  else if (section === 'users') content = <Users key={workspace.id} {...props} {...recordStatus(section, workspace.id)} />;
   else if (section === 'tokens') content = <TokensPanel key={workspace.id} api={api} />;
   else content = <AuditPanel key={workspace.id} api={api} />;
 
@@ -85,7 +101,7 @@ function Workspaces({ api, admin, workspaces, selected, onCreated }: {
   </div>;
 }
 
-function Departments({ api, admin, profile }: SectionProps) {
+function Departments({ api, admin, profile, status, setStatus }: SectionProps) {
   const canRead = admin || profile.permissions.includes('system:dept:read');
   const canCreate = admin || profile.permissions.includes('system:dept:create');
   const mutation = useMutation();
@@ -93,8 +109,7 @@ function Departments({ api, admin, profile }: SectionProps) {
   const [editor, setEditor] = useState<Department | 'new'>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
-  const [status, setStatus] = useState<RecordStatus>('');
-  const departments = useResource<Department[]>(api, canRead ? lifecyclePath('/system/depts', status) : null, revision);
+  const departments = useResource<Department[]>(api, canRead && status !== null ? lifecyclePath('/system/depts', status) : null, revision);
   const directory = useResource<Department[]>(api, canRead && status ? '/system/depts' : null, revision);
   const parentOptions = status ? directory : departments;
   const current = departments.value?.find((item) => item.id === selected?.id);
@@ -150,17 +165,26 @@ const lifecycleNames = { enable: '启用', disable: '停用', delete: '删除', 
 type LifecycleChange = { operation: keyof typeof lifecycleNames; path: string; name: string };
 type RecordStatus = '' | 'active' | 'disabled' | 'deleted';
 
+function isRecordStatus(value: string): value is Exclude<RecordStatus, ''> {
+  return value === 'active' || value === 'disabled' || value === 'deleted';
+}
+
 function lifecyclePath(path: string, status: RecordStatus) {
   return status ? `${path}?status=${status}` : path;
 }
 
 function LifecycleFilter({ label, value, onChange }: {
-  label: string; value: RecordStatus; onChange: (value: RecordStatus) => void;
+  label: string; value: RecordStatus | null; onChange: (value: RecordStatus) => void;
 }) {
-  return <Field label={label}><select value={value} onChange={(event) => onChange(event.currentTarget.value as RecordStatus)}>
+  return <><Field label={label}><select value={value ?? 'invalid'} aria-invalid={value === null || undefined}
+    onChange={(event) => {
+      const next = event.currentTarget.value;
+      if (next === '' || isRecordStatus(next)) onChange(next);
+    }}>
+    {value === null && <option value="invalid" disabled>请选择有效状态</option>}
     <option value="">未删除</option><option value="active">已启用</option>
     <option value="disabled">已停用</option><option value="deleted">已删除</option>
-  </select></Field>;
+  </select></Field>{value === null && <Feedback error={`${label}筛选无效，请重新选择。`} />}</>;
 }
 
 function lifecycleLabel(item: { is_active?: boolean; deleted_at?: string | null }) {
@@ -205,15 +229,14 @@ function RecordLifecycle({ api, change, close, changed }: {
   </ConfirmDialog>;
 }
 
-function Roles({ api, admin }: SectionProps) {
+function Roles({ api, admin, status, setStatus }: SectionProps) {
   const mutation = useMutation();
   const [editor, setEditor] = useState<Role | 'new'>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
-  const [status, setStatus] = useState<RecordStatus>('');
   const reload = () => setRevision((value) => value + 1);
   const edit = typeof editor === 'object' ? editor : undefined;
-  const roles = useResource<Role[]>(api, lifecyclePath('/system/roles', status), revision);
+  const roles = useResource<Role[]>(api, status !== null ? lifecyclePath('/system/roles', status) : null, revision);
   const departments = useResource<Department[]>(api, admin ? '/system/depts' : null);
   const permissions = useResource<Permission[]>(api, admin ? '/system/permissions' : null);
 
@@ -272,17 +295,16 @@ function RoleForm({ role, departments, permissions, pending, onSave }: {
   </form>;
 }
 
-function Users({ api, admin, profile }: SectionProps) {
+function Users({ api, admin, profile, status, setStatus }: SectionProps) {
   const mutation = useMutation();
   const [roleRequired, setRoleRequired] = useState(false);
   const [editor, setEditor] = useState<Employee | 'new'>();
   const [password, setPassword] = useState<Employee>();
   const [change, setChange] = useState<LifecycleChange>();
   const [revision, setRevision] = useState(0);
-  const [status, setStatus] = useState<RecordStatus>('');
   const reload = () => setRevision((value) => value + 1);
   const edit = typeof editor === 'object' ? editor : undefined;
-  const employees = useResource<Employee[]>(api, lifecyclePath('/system/users', status), revision);
+  const employees = useResource<Employee[]>(api, status !== null ? lifecyclePath('/system/users', status) : null, revision);
   const departments = useResource<Department[]>(api, admin ? '/system/depts' : null);
   const roles = useResource<Role[]>(api, admin ? '/system/roles' : null);
 
