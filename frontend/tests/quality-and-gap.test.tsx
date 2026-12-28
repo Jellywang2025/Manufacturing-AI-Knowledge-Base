@@ -46,10 +46,11 @@ function repairs(gapIds = [251], facts = receiptFacts) {
 
 function openRepair(path: string, {
   permissions = ['mcp:publish', 'ingestion:gap:read'], readiness = () => Response.json(repairs()),
-  readGap = () => Response.json(gapDetail), writeGap,
+  readGap = () => Response.json(gapDetail), writeGap, uploadGap,
 }: {
   permissions?: string[]; readiness?: () => Response | Promise<Response>; readGap?: () => Response | Promise<Response>;
   writeGap?: (method: string, body: string) => Promise<Response>;
+  uploadGap?: (form: FormData) => Promise<Response>;
 } = {}) {
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === '/api/v1/auth/me') return Response.json({
@@ -57,6 +58,9 @@ function openRepair(path: string, {
     });
     if (url === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (url === readinessPath) return readiness();
+    if (url === `${gapsPath}/251/supplements` && options?.method === 'POST' && options.body instanceof FormData) {
+      return uploadGap?.(options.body) ?? new Response(null, { status: 405 });
+    }
     if (url === `${gapsPath}/251`) {
       if (options?.method === 'PATCH' || options?.method === 'DELETE') {
         return writeGap?.(options.method, String(options.body)) ?? new Response(null, { status: 405 });
@@ -370,6 +374,178 @@ describe('MCP 黄灯目标', () => {
     expect(screen.queryByText('数据缺口已删除')).not.toBeInTheDocument();
     expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
     expect(writes()).toHaveLength(1);
+  });
+
+  it.each([
+    { method: 'PATCH', action: '编辑及流转', submit: '保存缺口', message: '数据缺口已结案' },
+    { method: 'DELETE', action: '删除', submit: '确认删除', message: '数据缺口已删除' },
+  ])('精确目标 $method 回执与回焦交错时，先读到终态仍能收取成功回执', async ({ method, action, submit, message }) => {
+    let release!: () => void;
+    const responseGate = new Promise<void>((resolve) => { release = resolve; });
+    const terminal = { ...gapDetail, status: 'RESOLVED' };
+    let committed = false;
+    const readiness = vi.fn(() => Response.json(repairs(committed ? [] : [251])));
+    const readGap = vi.fn(() => !committed ? Response.json(gapDetail) : method === 'DELETE'
+      ? new Response(null, { status: 404 }) : Response.json(terminal));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      readiness, readGap,
+      writeGap: async (actualMethod, body) => {
+        expect(actualMethod).toBe(method);
+        if (method === 'PATCH') expect(JSON.parse(body)).toMatchObject({ status: 'RESOLVED' });
+        committed = true;
+        await responseGate;
+        return method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json(terminal);
+      },
+    });
+    await user.click(await screen.findByRole('button', { name: action }));
+    const dialog = within(await screen.findByRole('dialog'));
+    if (method === 'PATCH') await user.selectOptions(dialog.getByLabelText('处理状态'), 'RESOLVED');
+    await user.click(dialog.getByRole('button', { name: submit }));
+    await waitFor(() => expect(committed).toBe(true));
+
+    for (const count of [2, 3]) {
+      act(() => window.dispatchEvent(new Event('focus')));
+      await waitFor(() => expect(readiness).toHaveBeenCalledTimes(count));
+      await screen.findByText(/正在等待数据缺口操作回执|无法查看指定的数据缺口修复目标/);
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    await act(async () => release());
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(readGap).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('无法查看指定的数据缺口修复目标。')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: action })).not.toBeInTheDocument();
+    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251`, method]]);
+  });
+
+  it('删除失败与回焦交错且登记仍有效时，保留确认和错误，允许人工重试', async () => {
+    let respond!: (response: Response) => void;
+    let deleted = false;
+    const readiness = vi.fn(() => Response.json(repairs(deleted ? [] : [251])));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      readiness,
+      readGap: () => deleted ? new Response(null, { status: 404 }) : Response.json(gapDetail),
+      writeGap: () => new Promise<Response>((resolve) => { respond = resolve; }),
+    });
+    await user.click(await screen.findByRole('button', { name: '删除' }));
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readiness).toHaveBeenCalledTimes(2));
+    await act(async () => respond(Response.json({ detail: '暂时无法删除' }, { status: 409 })));
+    const retry = within(await screen.findByRole('dialog', { name: '删除数据缺口' }));
+    expect(await retry.findByText('暂时无法删除')).toBeVisible();
+    expect(retry.getByRole('button', { name: '确认删除' })).toBeEnabled();
+    expect(screen.queryByText('数据缺口已删除')).not.toBeInTheDocument();
+    await user.click(retry.getByRole('button', { name: '确认删除' }));
+    expect(writes()).toHaveLength(2);
+    deleted = true;
+    await act(async () => respond(new Response(null, { status: 204 })));
+    expect(await screen.findByText('数据缺口已删除')).toBeVisible();
+  });
+
+  it('回焦与选中文件交错时，隐藏表单并保持零写入，授权后手动提交同一文件且失败可重试', async () => {
+    let respond!: (response: Response) => void;
+    const readGap = vi.fn<() => Response | Promise<Response>>(() => Response.json(gapDetail))
+      .mockReturnValueOnce(Response.json(gapDetail))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { respond = resolve; }));
+    const file = new File(['shipment_no,signed_date\nSH-02,2026-05-17'], '本次回单.csv', { type: 'text/csv' });
+    const uploadGap = vi.fn<(form: FormData) => Promise<Response>>(async () => Response.json({ row_count: 1 }))
+      .mockResolvedValueOnce(Response.json({ detail: '补录暂未完成' }, { status: 409 }));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:upload'],
+      readGap, uploadGap,
+    });
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    await user.upload(drawer.getByLabelText('补录文件'), file);
+    const oldForm = drawer.getByRole('button', { name: '上传并落仓' }).closest('form')!;
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      fireEvent.submit(oldForm);
+    });
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByText(file.name, { exact: false })).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+    await act(async () => respond(Response.json(gapDetail)));
+    const restored = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(restored.getByText(file.name, { exact: false })).toBeVisible();
+    expect(writes()).toHaveLength(0);
+    await user.click(restored.getByRole('button', { name: '上传并落仓' }));
+    expect(await restored.findByText('补录暂未完成')).toBeVisible();
+    expect(restored.getByText(file.name, { exact: false })).toBeVisible();
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(3));
+    const retry = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(retry.getByText('补录暂未完成')).toBeVisible();
+    expect(retry.getByText(file.name, { exact: false })).toBeVisible();
+    expect(writes()).toHaveLength(1);
+    await user.click(retry.getByRole('button', { name: '上传并落仓' }));
+    expect(await screen.findByText('补录已落仓，体检结果自动刷新')).toBeVisible();
+    expect(uploadGap).toHaveBeenCalledTimes(2);
+    for (const [form] of uploadGap.mock.calls) expect(form.get('file')).toBe(file);
+    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([
+      [`${gapsPath}/251/supplements`, 'POST'], [`${gapsPath}/251/supplements`, 'POST'],
+    ]);
+  });
+
+  it.each(['拒绝', '切换目标', '取消'] as const)('选中文件后%s会清空补录草稿', async (reason) => {
+    const readiness = vi.fn(() => Response.json(repairs()));
+    const path = `${receiptRepair}&gapId=251`;
+    const file = new File(['shipment_no,signed_date\nSH-02,2026-05-17'], '旧回单.csv');
+    const { router, user, writes } = openRepair(path, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:upload'], readiness,
+    });
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    await user.upload(drawer.getByLabelText('补录文件'), file);
+    if (reason === '拒绝') {
+      readiness.mockReturnValueOnce(new Response(null, { status: 403 }));
+      act(() => window.dispatchEvent(new Event('focus')));
+      expect(await screen.findByText('当前权限无法查看该数据缺口修复目标。')).toBeVisible();
+      act(() => window.dispatchEvent(new Event('focus')));
+    } else if (reason === '切换目标') {
+      await act(async () => router.navigate(`${receiptRepair}&repairRef=${receiptFacts[0].ref}`));
+      expect(await screen.findByText('订单甲')).toBeVisible();
+      await act(async () => router.navigate(-1));
+    } else {
+      await user.click(drawer.getByRole('button', { name: '取消' }));
+      await user.click(await screen.findByRole('button', { name: '舍弃' }));
+    }
+    expect(await screen.findByRole('button', { name: '上传补录' })).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: '上传补录文件' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '上传补录' }));
+    const fresh = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(fresh.queryByText(file.name, { exact: false })).not.toBeInTheDocument();
+    expect(fresh.getByLabelText('补录文件')).toHaveValue('');
+    await user.click(fresh.getByRole('button', { name: '上传并落仓' }));
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('自定义缺口改绑字段后，选中文件不能继续用于新的补录目标', async () => {
+    const original = { ...gapDetail, gap_type: 'custom', target_table: 'raw_shipments', target_field: 'signed_quantity' };
+    const changed = { ...original, title: '补录目标已变更', target_field: 'shipped_quantity' };
+    const readGap = vi.fn(() => Response.json(changed)).mockReturnValueOnce(Response.json(original));
+    const { user, writes } = openRepair(`${repairRoot}&repairCode=custom&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:upload'], readGap,
+      readiness: () => Response.json({ repair_targets: [{ code: 'custom', gap_ids: [251], facts: [] }] }),
+    });
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    const file = new File(['document_no,supplement_value\nSH-02,3'], '补录旧字段.csv');
+    await user.upload(drawer.getByLabelText('补录文件'), file);
+    act(() => window.dispatchEvent(new Event('focus')));
+    expect(await screen.findByRole('heading', { name: changed.title })).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: '上传补录文件' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '上传补录' }));
+    const fresh = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(fresh.queryByText(file.name, { exact: false })).not.toBeInTheDocument();
+    expect(fresh.getByLabelText('补录文件')).toHaveValue('');
+    expect(writes()).toHaveLength(0);
   });
 });
 
