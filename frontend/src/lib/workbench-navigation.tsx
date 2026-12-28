@@ -10,20 +10,22 @@ type Navigation = {
   register: (guard: LeaveGuard) => () => void;
   run: (action: () => void) => void;
   bypass: (action: () => void) => void;
+  isConfirmingLeave: () => boolean;
 };
 
 const direct = (action: () => void) => action();
 const NavigationContext = createContext<Navigation>({
-  register: () => () => undefined, run: direct, bypass: direct,
+  register: () => () => undefined, run: direct, bypass: direct, isConfirmingLeave: () => false,
 });
 
 export function WorkbenchNavigationProvider({ children }: { children: ReactNode }) {
   const guard = useRef<LeaveGuard | null>(null);
   const permitted = useRef(false);
   const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
+  const isConfirmingLeave = useCallback(() => confirmation.current?.guard === guard.current, []);
   const blocker = useBlocker(({ currentLocation, nextLocation, historyAction }) => {
     // 确认未决时，同页后退也必须留在原历史条目。
-    const pendingHistoryMove = historyAction === 'POP' && confirmation.current?.guard === guard.current
+    const pendingHistoryMove = historyAction === 'POP' && isConfirmingLeave()
       && currentLocation.key !== nextLocation.key;
     return !permitted.current && (currentLocation.pathname !== nextLocation.pathname || pendingHistoryMove)
       && Boolean(guard.current?.active());
@@ -75,8 +77,9 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
         });
       },
       bypass,
+      isConfirmingLeave,
     };
-  }, [confirm]);
+  }, [confirm, isConfirmingLeave]);
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
     const active = guard.current;
