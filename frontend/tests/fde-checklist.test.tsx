@@ -71,6 +71,7 @@ function fixture(admin: boolean, { populated = false, rejectCompletion = false, 
     expect(headers.get('Authorization')).toBe('Bearer fixture-session');
     expect(headers.get('X-Workspace-Id')).toBe('27');
 
+    if (url === '/workspaces/27/quick-search?q=%E7%BB%84%E7%BB%87%E4%B8%8E%E6%9D%83%E9%99%90') return json({ items: [] });
     if (url === '/fde/checklists') {
       item.note_count = notes.length;
       item.attachment_count = attachments.length;
@@ -196,6 +197,63 @@ describe('FDE 核对表与过程档案', () => {
       expect(router.state.location.key).toBe(originalKey);
       expect(router.state.location.search).toBe('?tab=latest');
     }
+  });
+
+  it.each(['继续编辑', '舍弃'])('快搜先确认时，同路径多次后退后选择%s仍保护首次意图', async (decision) => {
+    const requests = fixture(true);
+    const route = '/fde/checklists';
+    const router = openRoute(`${route}?tab=latest`, [`${route}?tab=oldest`, `${route}?tab=previous`]);
+    const original = router.state.location;
+    const assertOriginalLocation = () => expect(router.state.location).toMatchObject({
+      pathname: original.pathname, search: original.search, key: original.key,
+    });
+    fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
+    const draft = await screen.findByLabelText('添加过程备注');
+    const draftText = '快搜确认期间仍在原历史键的草稿';
+    fireEvent.change(draft, { target: { value: draftText } });
+
+    draft.focus();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const search = await screen.findByRole('combobox', { name: '搜索订单、合同、资料或页面' });
+    fireEvent.change(search, { target: { value: '组织与权限' } });
+    await screen.findByRole('option', { name: /^组织与权限\s*页面$/ });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+    assertOriginalLocation();
+    for (const back of [-1, -2]) {
+      await act(async () => { await router.navigate(back); });
+      assertOriginalLocation();
+      expect(draft).toHaveValue(draftText);
+      expect(screen.getAllByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' })).toHaveLength(1);
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: decision }));
+    if (decision === '继续编辑') {
+      await waitFor(() => {
+        if (title.isConnected) {
+          const dialog = title.closest('[role="dialog"]')!;
+          expect(dialog).toHaveClass('ant-zoom-leave-active');
+          fireEvent(dialog, new Event('webkitAnimationEnd', { bubbles: true }));
+        }
+        expect(title).not.toBeInTheDocument();
+      });
+      assertOriginalLocation();
+      expect(draft).toBeVisible();
+      expect(draft).toHaveValue(draftText);
+    } else {
+      expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
+      expect(router.state.historyAction).toBe('PUSH');
+      expect(router.state.location).toMatchObject({ pathname: '/system/organization', search: '' });
+      const targetKey = router.state.location.key;
+      expect(targetKey).not.toBe(original.key);
+      expect(draft).not.toBeInTheDocument();
+      await act(async () => { await router.navigate(-1); });
+      assertOriginalLocation();
+      fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
+      expect(await screen.findByLabelText('添加过程备注')).toHaveValue('');
+    }
+    expect(requests.mock.calls.some(([url, init]) =>
+      String(url).endsWith('/items/11/notes') && init?.method === 'POST')).toBe(false);
   });
 
   it('从留痕工具或工作台刷新离开前保护原备注', async () => {
