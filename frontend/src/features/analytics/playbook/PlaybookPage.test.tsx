@@ -166,8 +166,9 @@ function contractPage(records: ContractRecord[], options: RequestOptions, total:
 
 function pagedLedger(rows: ContractRecord[]): ContractPage {
   return (path, options) => {
-    if (path === exactContractPath) {
-      const selected = rows.filter((record) => record.id === 'newer-record');
+    const id = new URLSearchParams(path.split('?')[1]).get('record_id');
+    if (id !== null) {
+      const selected = rows.filter((record) => record.id === id);
       return contractPage(selected, options, selected.length);
     }
     expect([firstContractPage, nextContractPage]).toContain(path);
@@ -227,14 +228,15 @@ function ledgerWithEvidence(record: ContractRecord) {
 test.each([false, true])('第 2 页仍有权时按精确回执交付首页合同依据（撤销一份资料读权：%s）', async (revoke) => {
   const record = { ...contractRows[1], documents: contractDocuments };
   const ledger = ledgerWithEvidence(record);
+  const pages = pagedLedger(ledger);
+  const siblingPath = '/knowledge/contracts?contract_no=0005%2B%26&record_id=filler-198';
   let readable = contractDocuments;
   let release: () => void = () => { throw new Error('第二页未开始'); };
   const api = open(runWithDocuments, '0005+&', true, 'newer-record', (path, options) => {
-    if (path === firstContractPage) return contractPage(ledger.slice(0, 200), options, 201);
     if (path === exactContractPath) return contractPage([{ ...record, documents: readable }], options, 1);
-    expect(path).toBe(nextContractPage);
+    if (path !== nextContractPage) return pages(path, options);
     return new Promise((resolve) => {
-      release = () => resolve(contractPage(ledger.slice(200), options, 201));
+      release = () => resolve(pages(path, options));
     });
   });
   await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
@@ -259,10 +261,46 @@ test.each([false, true])('第 2 页仍有权时按精确回执交付首页合同
     expect(target.getByRole('button', { name: contractDocuments[0].filename })).toBeVisible();
     expect(screen.getByRole('button', { name: '核对合同依据 · 合同第 1 份凭据' })).toBeVisible();
   }
-  expect(api.mock.calls.slice(-3).map(([path]) => path)).toEqual([nextContractPage, latestMappingPath, exactContractPath]);
+  expect(api.mock.calls.map(([path]) => path)).toEqual([
+    '/analysis/otc/runs', firstContractPage, nextContractPage, latestMappingPath, siblingPath, exactContractPath,
+  ]);
   const signal = api.mock.calls[0][1]?.signal;
   expect(signal).toBeInstanceOf(AbortSignal);
-  expect(api.mock.calls.slice(0, 5).every(([, options]) => options?.signal === signal)).toBe(true);
+  expect(api.mock.calls.every(([, options]) => options?.signal === signal)).toBe(true);
+});
+
+test('选第二页合同时同样撤下首页另一合同的旧依据，保留目标有权依据', async () => {
+  const sibling = { ...contractRows[0], documents: [siblingDocument] };
+  const ledger = sameNumberLedger(201, 200, { ...contractRows[1], documents: contractDocuments });
+  ledger[0] = sibling;
+  const pages = pagedLedger(ledger);
+  const siblingPath = '/knowledge/contracts?contract_no=0005%2B%26&record_id=older-record';
+  const run = { ...runWithDocuments, attribution: { row_index: 0, reason: '首页合同依据', evidence_indices: [4, 0] } };
+  let revoked = false;
+  let release: () => void = () => { throw new Error('第二页未开始'); };
+  const api = open(run, '0005+&', true, 'newer-record', (path, options) => {
+    if (path === siblingPath && revoked) return contractPage([{ ...sibling, documents: [] }], options, 1);
+    if (path !== nextContractPage) return pages(path, options);
+    return new Promise((resolve) => {
+      release = () => resolve(pages(path, options));
+    });
+  });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(api).toHaveBeenCalledWith(nextContractPage, expect.any(Object));
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+  await act(async () => {
+    revoked = true;
+    release();
+  });
+  const target = within(await screen.findByRole('region', contractTarget));
+  expect(target.getByText('175.01')).toBeVisible();
+  expect(target.getByRole('button', { name: contractDocuments[0].filename })).toBeVisible();
+  expect(target.getByRole('button', { name: contractDocuments[1].filename })).toBeVisible();
+  expect(screen.queryAllByText(siblingDocument.filename)).toHaveLength(0);
+  expect(screen.queryByRole('button', { name: '核对合同依据 · 合同第 3 份凭据' })).not.toBeInTheDocument();
+  expect(api.mock.calls.map(([path]) => path)).toEqual([
+    '/analysis/otc/runs', firstContractPage, nextContractPage, latestMappingPath, siblingPath, exactContractPath,
+  ]);
 });
 
 test.each(['失权', '不再有记录', '记录身份改变', '记录来源改变', '签约日改变', '精读总数异常'])(
