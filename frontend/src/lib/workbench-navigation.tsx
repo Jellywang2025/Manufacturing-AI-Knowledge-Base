@@ -3,26 +3,30 @@ import { useBeforeUnload, useBlocker } from 'react-router-dom';
 
 type LeaveGuard = {
   active: () => boolean;
-  request: (proceed: () => void, stay?: () => void) => void;
+  request: (proceed: () => void, stay?: (dialogClosed?: Promise<void>) => void) => void;
 };
 
 type Navigation = {
   register: (guard: LeaveGuard) => () => void;
-  run: (action: () => void) => void;
+  run: (action: (discarded: boolean) => void, onStay?: () => void) => void;
   bypass: (action: () => void) => void;
   isConfirmingLeave: () => boolean;
+  isManagingLeaveFocus: () => boolean;
 };
 
 const direct = (action: () => void) => action();
 const NavigationContext = createContext<Navigation>({
-  register: () => () => undefined, run: direct, bypass: direct, isConfirmingLeave: () => false,
+  register: () => () => undefined, run: (action) => action(false), bypass: direct, isConfirmingLeave: () => false,
+  isManagingLeaveFocus: () => false,
 });
 
 export function WorkbenchNavigationProvider({ children }: { children: ReactNode }) {
   const guard = useRef<LeaveGuard | null>(null);
   const permitted = useRef(false);
-  const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
+  const confirmation = useRef<{ guard: LeaveGuard; managesFocus: boolean } | null>(null);
   const isConfirmingLeave = useCallback(() => confirmation.current?.guard === guard.current, []);
+  const isManagingLeaveFocus = useCallback(() => isConfirmingLeave() && Boolean(confirmation.current?.managesFocus),
+    [isConfirmingLeave]);
   const blocker = useBlocker(({ currentLocation, nextLocation, historyAction }) => {
     // 确认未决时，同页后退也必须留在原历史条目。
     const pendingHistoryMove = historyAction === 'POP' && isConfirmingLeave()
@@ -33,9 +37,9 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
   const currentBlocker = useRef(blocker);
   useLayoutEffect(() => { currentBlocker.current = blocker; }, [blocker]);
 
-  const confirm = useCallback((active: LeaveGuard, proceed: () => void) => {
+  const confirm = useCallback((active: LeaveGuard, proceed: () => void, onStay?: () => void) => {
     if (confirmation.current?.guard === active) return;
-    const intent = { guard: active };
+    const intent = { guard: active, managesFocus: Boolean(onStay) };
     confirmation.current = intent;
     function finish(leave: boolean) {
       if (confirmation.current !== intent) return;
@@ -44,9 +48,13 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
       else {
         const current = currentBlocker.current;
         if (current.state === 'blocked') current.reset();
+        if (!leave && guard.current === active) onStay?.();
       }
     }
-    active.request(() => finish(true), () => finish(false));
+    active.request(() => finish(true), (dialogClosed) => {
+      if (onStay && dialogClosed) void dialogClosed.then(() => finish(false));
+      else finish(false);
+    });
   }, []);
 
   const navigation = useMemo<Navigation>(() => {
@@ -64,22 +72,23 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
         guard.current = next;
         return () => { if (guard.current === next) guard.current = null; };
       },
-      run(action) {
+      run(action, onStay) {
         const active = guard.current;
         if (!active?.active()) {
-          bypass(action);
+          bypass(() => action(false));
           return;
         }
         confirm(active, () => {
           const current = currentBlocker.current;
           if (current.state === 'blocked') current.reset();
-          bypass(action);
-        });
+          bypass(() => action(true));
+        }, onStay);
       },
       bypass,
       isConfirmingLeave,
+      isManagingLeaveFocus,
     };
-  }, [confirm, isConfirmingLeave]);
+  }, [confirm, isConfirmingLeave, isManagingLeaveFocus]);
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
     const active = guard.current;

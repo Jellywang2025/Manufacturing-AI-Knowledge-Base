@@ -221,12 +221,15 @@ describe('FDE 核对表与过程档案', () => {
   });
 
   it.each([
-    { decision: '继续编辑', retry: '选B' },
-    { decision: '舍弃', retry: 'Escape' },
-    { decision: '舍弃', retry: '选B' },
-    { decision: 'Escape', retry: '选B' },
-  ])('快搜先确认时，多次后退和快搜重试「$retry」后选择「$decision」仍保护首次意图', async ({ decision, retry }) => {
+    { decision: '继续编辑', retry: '选B', mouse: false, confirmFirst: false, moveFocus: false },
+    { decision: '舍弃', retry: 'Escape', mouse: false, confirmFirst: false, moveFocus: false },
+    { decision: '舍弃', retry: '选B', mouse: true, confirmFirst: false, moveFocus: false },
+    { decision: 'Escape', retry: '选B', mouse: false, confirmFirst: false, moveFocus: false },
+    { decision: 'Escape', retry: '选B', mouse: true, confirmFirst: true, moveFocus: false },
+    { decision: '继续编辑', retry: '选B', mouse: false, confirmFirst: true, moveFocus: true },
+  ])('快搜先确认时，多次后退和快搜重试「$retry」后选择「$decision」仍保护首次意图（鼠标 $mouse，确认先关闭 $confirmFirst，移焦 $moveFocus）', async ({ decision, retry, mouse, confirmFirst, moveFocus }) => {
     const requests = fixture(true);
+    const user = userEvent.setup();
     const route = '/fde/checklists';
     const router = openRoute(`${route}?tab=latest`, [`${route}?tab=oldest`, `${route}?tab=previous`]);
     const original = router.state.location;
@@ -235,19 +238,28 @@ describe('FDE 核对表与过程档案', () => {
     });
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     const draft = await screen.findByLabelText('添加过程备注');
+    const drawer = draft.closest<HTMLElement>('[role="dialog"]')!;
     const draftText = '快搜确认期间仍在原历史键的草稿';
     fireEvent.change(draft, { target: { value: draftText } });
     const trigger = screen.getByRole('button', { name: '工作台快搜' });
 
-    draft.focus();
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    await user.click(draft);
+    fireEvent.keyDown(draft, { key: 'k', ctrlKey: true });
     const search = await screen.findByRole('combobox', { name: quickSearchInput });
     const searchDialog = search.closest<HTMLElement>('[role="dialog"]')!;
     fireEvent.change(search, { target: { value: '组织与权限' } });
-    await screen.findByRole('option', { name: /^组织与权限\s*页面$/ });
-    fireEvent.keyDown(search, { key: 'Enter' });
+    const option = await screen.findByRole('option', { name: /^组织与权限\s*页面$/ });
+    if (mouse) await user.click(option);
+    else fireEvent.keyDown(search, { key: 'Enter' });
     const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
-    await finishDialogClose(searchDialog);
+    const dialog = title.closest<HTMLElement>('[role="dialog"]')!;
+    await waitFor(() => {
+      if (!dialog.contains(document.activeElement)) finishDialogMotion(dialog);
+      expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    });
+    if (!confirmFirst) await finishDialogClose(searchDialog);
+    finishDialogMotion(drawer);
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
     assertOriginalLocation();
     for (const back of [-1, -2]) {
       await act(async () => { await router.navigate(back); });
@@ -256,14 +268,15 @@ describe('FDE 核对表与过程档案', () => {
       expect(screen.getAllByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' })).toHaveLength(1);
     }
 
-    const dialog = title.closest<HTMLElement>('[role="dialog"]')!;
-    const keepEditing = within(dialog).getByRole('button', { name: '继续编辑' });
-    keepEditing.focus();
-    fireEvent.keyDown(keepEditing, { key: 'k', ctrlKey: true });
-    fireEvent.keyDown(keepEditing, { key: 'k', ctrlKey: true, repeat: true });
-    fireEvent.keyDown(keepEditing, { key: 'k', metaKey: true });
+    const focusBeforeRetry = document.activeElement as HTMLElement;
+    expect(dialog).toContainElement(focusBeforeRetry);
+    fireEvent.keyDown(document.activeElement!, { key: 'k', ctrlKey: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'k', ctrlKey: true, repeat: true });
+    fireEvent.keyDown(document.activeElement!, { key: 'k', metaKey: true });
     fireEvent.click(trigger);
-    const reopened = screen.queryByRole('combobox', { name: quickSearchInput });
+    const candidate = screen.queryByRole('combobox', { name: quickSearchInput });
+    // Ant Design 保留正在退场的旧输入框，新开的搜索应有新的输入框。
+    const reopened = candidate === search ? null : candidate;
     // 若旧版错误重开，完成第二个动作以重现第一次舍弃未导航。
     if (reopened && retry === 'Escape') fireEvent.keyDown(reopened, { key: 'Escape' });
     if (reopened && retry === '选B') {
@@ -274,14 +287,26 @@ describe('FDE 核对表与过程档案', () => {
     assertOriginalLocation();
     expect(screen.getAllByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' })).toHaveLength(1);
 
-    if (decision === 'Escape') fireEvent.keyDown(keepEditing, { key: 'Escape', keyCode: 27 });
+    if (decision === 'Escape') fireEvent.keyDown(document.activeElement!, { key: 'Escape', keyCode: 27 });
     else fireEvent.click(within(dialog).getByRole('button', { name: decision }));
     if (decision !== '舍弃') {
       await finishDialogClose(dialog);
+      const submit = screen.getByRole('button', { name: '添加备注' });
+      if (confirmFirst) {
+        expect(searchDialog).toBeInTheDocument();
+        expect(draft).not.toHaveFocus();
+        if (moveFocus) {
+          await user.click(draft);
+          await user.tab();
+          expect(submit).toHaveFocus();
+        }
+        await finishDialogClose(searchDialog);
+      }
       assertOriginalLocation();
       expect(draft).toBeVisible();
       expect(draft).toHaveValue(draftText);
-      draft.focus();
+      await waitFor(() => expect(moveFocus ? submit : draft).toHaveFocus());
+      if (moveFocus) await user.click(draft);
       fireEvent.keyDown(draft, { key: 'k', ctrlKey: true });
       const nextSearch = await screen.findByRole('combobox', { name: quickSearchInput });
       const nextDialog = nextSearch.closest<HTMLElement>('[role="dialog"]')!;
@@ -291,7 +316,7 @@ describe('FDE 核对表与过程档案', () => {
       });
       fireEvent.keyDown(nextSearch, { key: 'Escape' });
       await finishDialogClose(nextDialog);
-      expect(draft).toHaveFocus();
+      await waitFor(() => expect(draft).toHaveFocus());
     } else {
       expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
       expect(router.state.historyAction).toBe('PUSH');
@@ -305,7 +330,7 @@ describe('FDE 核对表与过程档案', () => {
       expect(await screen.findByLabelText('添加过程备注')).toHaveValue('');
     }
     expect(reopened).toBeNull();
-    expect(focusAfterRetry).toBe(keepEditing);
+    expect(focusAfterRetry).toBe(focusBeforeRetry);
     expect(requests.mock.calls.some(([url, init]) =>
       String(url).endsWith('/items/11/notes') && init?.method === 'POST')).toBe(false);
   });
@@ -365,13 +390,18 @@ describe('FDE 核对表与过程档案', () => {
   });
 
   async function openPendingSearch() {
+    const user = userEvent.setup();
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
-    fireEvent.change(await screen.findByLabelText('添加过程备注'), { target: { value: '离开作用域即清空' } });
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const draft = await screen.findByLabelText('添加过程备注');
+    fireEvent.change(draft, { target: { value: '离开作用域即清空' } });
+    await user.click(draft);
+    fireEvent.keyDown(draft, { key: 'k', ctrlKey: true });
     const search = await screen.findByRole('combobox', { name: quickSearchInput });
+    const searchDialog = search.closest<HTMLElement>('[role="dialog"]')!;
     fireEvent.change(search, { target: { value: '系统设置' } });
     fireEvent.click(await screen.findByRole('option', { name: /^系统设置\s*页面$/ }));
-    return screen.findByRole('button', { name: '舍弃' });
+    const staleDiscard = await screen.findByRole('button', { name: '舍弃' });
+    return { draft, searchDialog, staleDiscard };
   }
 
   it('退出时清除未保存的留痕和待确认的快搜目标，不阻止安全卸载', async () => {
@@ -387,7 +417,7 @@ describe('FDE 核对表与过程档案', () => {
     });
     vi.stubGlobal('fetch', fetch);
     const router = openRoute('/fde/checklists');
-    const staleDiscard = await openPendingSearch();
+    const { draft, searchDialog, staleDiscard } = await openPendingSearch();
     const staleDialog = staleDiscard.closest<HTMLElement>('[role="dialog"]')!;
     fireEvent.click(screen.getByRole('button', { name: '个人中心' }));
     const logout = await screen.findByRole('menuitem', { name: '退出登录' });
@@ -395,6 +425,8 @@ describe('FDE 核对表与过程档案', () => {
     expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
     fireEvent.click(staleDiscard);
     await finishDialogClose(staleDialog);
+    await finishDialogClose(searchDialog);
+    expect(draft).not.toHaveFocus();
     expect(router.state.location.pathname).toBe('/');
     expect(screen.getByLabelText('当前地址')).toHaveTextContent(/^\/$/);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -407,7 +439,7 @@ describe('FDE 核对表与过程档案', () => {
     const next = { id: 28, code: 'factory-b', name: '二号工厂' };
     const requests = fixture(true, { secondWorkspace: next });
     const router = openRoute('/fde/checklists');
-    const staleDiscard = await openPendingSearch();
+    const { draft, searchDialog, staleDiscard } = await openPendingSearch();
     const staleDialog = staleDiscard.closest<HTMLElement>('[role="dialog"]')!;
     const picker = screen.getByRole('combobox', { name: '企业工作空间' });
     fireEvent.mouseDown(picker);
@@ -415,6 +447,8 @@ describe('FDE 核对表与过程档案', () => {
     expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
     fireEvent.click(staleDiscard);
     await finishDialogClose(staleDialog);
+    await finishDialogClose(searchDialog);
+    expect(draft).not.toHaveFocus();
     expect(router.state.location).toMatchObject({ pathname: '/system/organization', search: '' });
     expect(screen.queryByDisplayValue('离开作用域即清空')).not.toBeInTheDocument();
     const sections = screen.getByRole('navigation', { name: '组织与权限栏目' });

@@ -11,12 +11,18 @@ import './quick-search.css';
 
 const title = '工作台快搜';
 type SearchSession = { id: number; controller: AbortController };
+type FocusReturn = {
+  element: HTMLElement;
+  dialog: HTMLElement | null;
+  motionDone: boolean;
+  waitingForDecision: boolean;
+};
 
 export function QuickSearch({ context, shortcutDisabled }: { context: PageContext; shortcutDisabled?: boolean }) {
   const [session, setSession] = useState<SearchSession | null>(null);
   const activeSession = useRef<SearchSession | null>(null);
   const input = useRef<InputRef>(null);
-  const returnFocus = useRef<HTMLElement | null>(null);
+  const returnFocus = useRef<FocusReturn | null>(null);
   const mounted = useRef(false);
   const intent = useRef(0);
   const navigate = useNavigate();
@@ -27,12 +33,32 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
     mounted.current = true;
     return () => {
       mounted.current = false;
+      returnFocus.current = null;
       activeSession.current?.controller.abort();
       activeSession.current = null;
     };
   }, []);
 
+  useLayoutEffect(() => {
+    if (shortcutDisabled) returnFocus.current = null;
+  }, [shortcutDisabled]);
+
+  const restoreFocus = useCallback((focus: FocusReturn) => {
+    if (!focus.motionDone || focus.waitingForDecision) return;
+    // 退场回调里弹窗仍可能留在 DOM，等它卸载后再检查焦点归属。
+    window.requestAnimationFrame(() => {
+      if (returnFocus.current !== focus) return;
+      returnFocus.current = null;
+      const active = document.activeElement;
+      if (mounted.current && !signal.aborted && !isConfirmingLeave() && focus.element.isConnected
+        && (active === document.body || focus.dialog?.contains(active))) focus.element.focus();
+    });
+  }, [isConfirmingLeave, signal]);
+
   const clearSearch = useCallback(() => {
+    if (returnFocus.current) {
+      returnFocus.current.dialog = input.current?.nativeElement?.closest<HTMLElement>('[role="dialog"]') ?? null;
+    }
     activeSession.current?.controller.abort();
     activeSession.current = null;
     setSession(null);
@@ -49,7 +75,11 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
     if (activeSession.current) { input.current?.focus(); return; }
     const next = { id: ++intent.current, controller: new AbortController() };
     activeSession.current = next;
-    if (!returnFocus.current && document.activeElement instanceof HTMLElement) returnFocus.current = document.activeElement;
+    const previous = returnFocus.current;
+    const active = document.activeElement;
+    const origin = active instanceof HTMLElement && active !== document.body && !previous?.dialog?.contains(active)
+      ? active : previous?.element;
+    returnFocus.current = origin ? { element: origin, dialog: null, motionDone: false, waitingForDecision: false } : null;
     setSession(next);
   }, [isConfirmingLeave, shortcutDisabled, signal]);
 
@@ -60,21 +90,35 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
       event.preventDefault();
       openSearch();
     }
+    function abort() {
+      returnFocus.current = null;
+      close();
+    }
     window.addEventListener('keydown', shortcut);
-    signal.addEventListener('abort', close);
+    signal.addEventListener('abort', abort);
     return () => {
       window.removeEventListener('keydown', shortcut);
-      signal.removeEventListener('abort', close);
+      signal.removeEventListener('abort', abort);
     };
   }, [close, openSearch, shortcutDisabled, signal]);
 
   function select(result: SearchResult) {
     if (!session || activeSession.current !== session || signal.aborted) return;
     const selection = ++intent.current;
+    const focus = returnFocus.current;
+    if (focus) focus.waitingForDecision = true;
     clearSearch();
-    run(() => {
+    function resumeFocus() {
+      if (!focus || returnFocus.current !== focus) return;
+      focus.waitingForDecision = false;
+      restoreFocus(focus);
+    }
+    run((discarded) => {
+      if (discarded) {
+        if (returnFocus.current === focus) returnFocus.current = null;
+      } else resumeFocus();
       if (mounted.current && !signal.aborted && intent.current === selection) void navigate(result.to);
-    });
+    }, resumeFocus);
   }
 
   return <>
@@ -86,9 +130,10 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
     <Modal title={title} open={Boolean(session) && !signal.aborted} footer={null} onCancel={close} destroyOnHidden
       width={560} focusTriggerAfterClose={false} afterOpenChange={(visible) => {
         if (visible && activeSession.current) input.current?.focus();
-        if (!visible && !activeSession.current) {
-          if (mounted.current && !signal.aborted && returnFocus.current?.isConnected) returnFocus.current.focus();
-          returnFocus.current = null;
+        const focus = returnFocus.current;
+        if (!visible && !activeSession.current && focus) {
+          focus.motionDone = true;
+          restoreFocus(focus);
         }
       }}>
       {session && !signal.aborted && <SearchPanel key={session.id} context={context} input={input}
