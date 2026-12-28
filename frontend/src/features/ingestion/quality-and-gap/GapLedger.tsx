@@ -1,8 +1,8 @@
 import { Download, FileUp, Plus } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { ConfirmDialog, FormDrawer } from '../../../components/WorkbenchDrawer';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
-import type { Api } from '../../../lib/api';
+import { ApiError, type Api } from '../../../lib/api';
 import { useMutation } from '../../../lib/use-resource';
 import type { IngestionTransfer } from '../extract-and-load/api';
 import {
@@ -12,6 +12,8 @@ import {
 export type GapPermissions = { canRead: boolean; canWrite: boolean; canUpload: boolean };
 export type GapRepairFact = { code: 'missing_receipt_date'; orderNo: string; shipmentNo: string } |
   { code: 'missing_production_allocation'; workOrderNo: string };
+export type GapCompletion = 'resolved' | 'deleted';
+type GapDraft = Partial<Record<string, string>>;
 
 const supplementInstructions = {
   missing_receipt_date: '填写发货单号、客户签收日期，备注选填。',
@@ -31,12 +33,13 @@ function repairDescription(fact: GapRepairFact) {
   return fact.code === 'missing_receipt_date' ? `订单 ${fact.orderNo} · 出库单 ${fact.shipmentNo}` : `工单 ${fact.workOrderNo}`;
 }
 
-function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error }: {
+function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error, draft, onDraftChange }: {
   current?: DataGap; seed?: QualityIssue; repairFact?: GapRepairFact;
   onClose: () => void; onSave: (values: GapInput & { status?: GapStatus }) => void;
-  pending: boolean; error?: string;
+  pending: boolean; error?: string; draft?: GapDraft; onDraftChange?: (name: string, value: string) => void;
 }) {
-  const [kind, setKind] = useState<GapInput['gap_type']>(current?.gap_type ?? repairFact?.code ?? (seed ? 'custom' : 'missing_receipt_date'));
+  const [kind, setKind] = useState<GapInput['gap_type']>((draft?.gap_type as GapInput['gap_type'] | undefined) ??
+    current?.gap_type ?? repairFact?.code ?? (seed ? 'custom' : 'missing_receipt_date'));
   const target = seed?.field_name && seed.issue_type !== 'duplicate_document'
     && seed.field_name !== documentKeys[seed.table_name] && !traceFields.has(seed.field_name) ? seed : undefined;
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -54,13 +57,19 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error 
     });
   }
 
-  return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}>
-    <form className="form-stack quality-gap-form" onSubmit={submit}>
-      <Field label="缺口标题"><input name="title" defaultValue={current?.title ?? seed?.plain_summary.slice(0, 160) ??
+  return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}
+    dirty={draft && Object.keys(draft).length > 0 ? true : undefined}>
+    <form className="form-stack quality-gap-form" onSubmit={submit} onChange={onDraftChange && ((event) => {
+      const field = event.target;
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
+        onDraftChange(field.name, field.value);
+      }
+    })}>
+      <Field label="缺口标题"><input name="title" defaultValue={draft?.title ?? current?.title ?? seed?.plain_summary.slice(0, 160) ??
         (repairFact ? gapTypes[repairFact.code] : undefined)} maxLength={160} required /></Field>
       <div className="quality-form-grid">
         {current ? <Field label="处理状态">
-          <select name="status" defaultValue={current.status}>
+          <select name="status" defaultValue={draft?.status ?? current.status}>
             {Object.entries(gapStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </Field> : <Field label="缺口类型">
@@ -68,17 +77,17 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error 
             {Object.entries(gapTypes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </Field>}
-        <Field label="责任人"><input name="owner_name" defaultValue={current?.owner_name} maxLength={120} required /></Field>
+        <Field label="责任人"><input name="owner_name" defaultValue={draft?.owner_name ?? current?.owner_name} maxLength={120} required /></Field>
       </div>
       {kind === 'custom' && <div className="quality-form-grid">
-        <Field label="目标原始表"><input name="target_table" defaultValue={current?.target_table ?? target?.table_name ?? ''} maxLength={128} /></Field>
-        <Field label="目标字段"><input name="target_field" defaultValue={current?.target_field ?? target?.field_name ?? ''} maxLength={128} /></Field>
+        <Field label="目标原始表"><input name="target_table" defaultValue={draft?.target_table ?? current?.target_table ?? target?.table_name ?? ''} maxLength={128} /></Field>
+        <Field label="目标字段"><input name="target_field" defaultValue={draft?.target_field ?? current?.target_field ?? target?.field_name ?? ''} maxLength={128} /></Field>
       </div>}
-      <Field label="影响范围"><textarea name="affected_scope" defaultValue={current?.affected_scope ??
+      <Field label="影响范围"><textarea name="affected_scope" defaultValue={draft?.affected_scope ?? current?.affected_scope ??
         (seed ? `${tableName(seed.table_name)} · ${seed.raw_doc_no}\n${seed.plain_summary}`.slice(0, 2000) :
           repairFact ? repairDescription(repairFact).slice(0, 2000) : '')}
         maxLength={2000} rows={2} required /></Field>
-      <Field label="降级策略"><textarea name="degradation_strategy" defaultValue={current?.degradation_strategy}
+      <Field label="降级策略"><textarea name="degradation_strategy" defaultValue={draft?.degradation_strategy ?? current?.degradation_strategy}
         maxLength={2000} rows={3} required /></Field>
       <Feedback error={error} />
       <div className="form-actions">
@@ -114,35 +123,62 @@ function SupplementUpload({ item, pending, onClose, onUpload, error }: {
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
 
 export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qualityCheckPending, permissions, issue, clearIssue,
-  targeted, repairFact }: {
+  targeted, repairFact, suspended, canInteract }: {
   api: Api; transfer: IngestionTransfer; ledger: { value?: DataGap[]; error?: string };
-  refresh: () => void; onSupplemented?: () => void; qualityCheckPending?: boolean; permissions: GapPermissions;
+  refresh: (receipt?: GapCompletion) => void; onSupplemented?: () => void; qualityCheckPending?: boolean; permissions: GapPermissions;
   issue?: QualityIssue; clearIssue?: () => void;
-  targeted?: boolean; repairFact?: GapRepairFact;
+  targeted?: boolean; repairFact?: GapRepairFact; suspended?: boolean; canInteract?: () => boolean;
 }) {
   const { canRead, canWrite, canUpload } = permissions;
   const action = useMutation();
   const template = useMutation();
   const [dialog, setDialog] = useState<Dialog>();
   const [showActionError, setShowActionError] = useState(false);
-  const close = () => { setShowActionError(false); setDialog(undefined); clearIssue?.(); };
+  const [draft, setDraft] = useState<GapDraft>({});
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const close = () => { setShowActionError(false); setDraft({}); setDialog(undefined); clearIssue?.(); };
 
-  function mutate(operation: () => Promise<unknown>, message: string, onSaved?: () => void) {
+  function mutate<T>(operation: () => Promise<T>, message: string, options?: {
+    onSaved?: () => void; receipt?: (result: T) => GapCompletion | undefined;
+  }) {
+    if (canInteract && !canInteract()) return;
     setShowActionError(true);
     void action.run(async () => {
-      await operation();
+      let result: T;
+      try {
+        result = await operation();
+      } catch (error) {
+        if (targeted && mounted.current && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          close();
+          refresh();
+        }
+        throw error;
+      }
+      if (targeted && !mounted.current) return;
       close();
-      refresh();
-      onSaved?.();
+      refresh(targeted ? options?.receipt?.(result) : undefined);
+      options?.onSaved?.();
     }, message);
   }
 
   function openDialog(next: Dialog) {
+    if (canInteract && !canInteract()) return;
     setShowActionError(false);
+    setDraft({});
     setDialog(next);
   }
 
+  // 回焦核验只保留同一落点的草稿状态，表单、门户抽屉和操作均撤下。
+  if (suspended) return null;
   const error = showActionError ? action.result.error : undefined;
+  const draftProps = targeted ? { draft, onDraftChange: (name: string, value: string) => {
+    setDraft((values) => ({ ...values, [name]: value }));
+  } } : undefined;
+  const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
 
   return <Panel title={targeted ? 'MCP 黄灯修复目标' : 'Data Gap 与极简补录'}>
     {repairFact && <>
@@ -176,6 +212,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
         </dl>
         <div className="quality-actions">
           <Button disabled={template.pending} onClick={() => {
+            if (canInteract && !canInteract()) return;
             void template.run(() => download(transfer, `/data-gaps/${item.id}/template?format=xlsx`, `极简补录模板-${item.id}.xlsx`), '补录模板已导出');
           }}><Download size={15} aria-hidden="true" />下载 Excel 补录模板</Button>
           {canUpload && <Button disabled={qualityCheckPending} onClick={() => openDialog({ kind: 'upload', item })}>
@@ -188,29 +225,32 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
         </div>
       </li>)}
     </ul> : <p className="muted">当前工作空间暂无已登记的数据缺口。</p>}</ResourceState>}
-    {canWrite && (dialog?.kind === 'new' || issue) && <GapEditor key={issue?.id ?? 'new'} seed={issue} repairFact={repairFact}
+    {canWrite && (dialog?.kind === 'new' || issue) && <GapEditor key={issue?.id ?? 'new'} seed={issue} repairFact={repairFact} {...draftProps}
       onClose={close} pending={action.pending}
       error={error} onSave={(values) => mutate(
         () => api(gaps, { method: 'POST', body: values }), '已登记数据缺口',
       )} />}
-    {canWrite && dialog?.kind === 'edit' && <GapEditor current={dialog.item} onClose={close}
+    {canWrite && dialog?.kind === 'edit' && dialogItem && <GapEditor current={dialogItem} onClose={close} {...draftProps}
       pending={action.pending} error={error} onSave={({ title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field }) => {
-        mutate(() => api(`${gaps}/${dialog.item.id}`, {
+        mutate(() => api<DataGap>(`${gaps}/${dialogItem.id}`, {
           method: 'PATCH', body: { title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field },
-        }), '数据缺口已更新');
+        }), '数据缺口已更新', {
+          receipt: (result) => status === 'RESOLVED' && result?.id === dialogItem.id && result.status === 'RESOLVED'
+            ? 'resolved' : undefined,
+        });
       }} />}
-    {dialog?.kind === 'upload' && <SupplementUpload item={dialog.item} pending={action.pending}
+    {dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem} pending={action.pending}
       onClose={() => setDialog(undefined)} error={error} onUpload={(form) => mutate(
-        () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，体检结果自动刷新', onSupplemented,
+        () => transfer(`/data-gaps/${dialogItem.id}/supplements`, form), '补录已落仓，体检结果自动刷新', { onSaved: onSupplemented },
       )} />}
-    {dialog?.kind === 'delete' && <ConfirmDialog title="删除数据缺口"
+    {dialog?.kind === 'delete' && dialogItem && <ConfirmDialog title="删除数据缺口"
       onDismiss={action.pending ? undefined : () => setDialog(undefined)}>
-      <p className="quality-break">确定从台账删除「{dialog.item.title}」？已落仓的补录会继续用于体检。</p>
+      <p className="quality-break">确定从台账删除「{dialogItem.title}」？已落仓的补录会继续用于体检。</p>
       <Feedback error={error} />
       <div className="form-actions">
         <Button disabled={action.pending} onClick={() => setDialog(undefined)}>取消</Button>
         <Button variant="danger" disabled={action.pending} onClick={() => mutate(
-          () => api(`${gaps}/${dialog.item.id}`, { method: 'DELETE' }), '数据缺口已删除',
+          () => api<void>(`${gaps}/${dialogItem.id}`, { method: 'DELETE' }), '数据缺口已删除', { receipt: () => 'deleted' },
         )}>确认删除</Button>
       </div>
     </ConfirmDialog>}
