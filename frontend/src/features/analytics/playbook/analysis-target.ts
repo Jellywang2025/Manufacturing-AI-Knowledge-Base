@@ -119,18 +119,54 @@ async function readContractRecords(number: string, api: Api, signal: AbortSignal
 }
 
 async function readExactContract(record: ContractRecord, api: Api, signal: AbortSignal) {
-  let count = '';
-  const records = await api<ContractRecord[]>('/knowledge/contracts?' + contractQuery(record.contract_no, record.id), {
-    signal, headers: (headers) => { count = headers.get('X-Total-Count') ?? ''; },
-  });
-  signal.throwIfAborted();
-  if (count !== '1' || records.length !== 1) return undefined;
-  const [current] = records;
-  if (current.id === record.id && current.contract_no === record.contract_no
-    && String(current.source_batch_id) === String(record.source_batch_id)
-    && current.source_record_no === record.source_record_no
-    && contractSigningBusinessDay(current) === contractSigningBusinessDay(record)) return current;
+  try {
+    signal.throwIfAborted();
+    let count = '';
+    const records = await api<ContractRecord[]>('/knowledge/contracts?' + contractQuery(record.contract_no, record.id), {
+      signal, headers: (headers) => { count = headers.get('X-Total-Count') ?? ''; },
+    });
+    signal.throwIfAborted();
+    if (count !== '1' || records.length !== 1) return undefined;
+    const [current] = records;
+    if (current.id === record.id && current.contract_no === record.contract_no
+      && String(current.source_batch_id) === String(record.source_batch_id)
+      && current.source_record_no === record.source_record_no
+      && contractSigningBusinessDay(current) === contractSigningBusinessDay(record)) return current;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ApiError && error.status === 401) throw error;
+  }
   return undefined;
+}
+
+async function verifyContractSource(
+  result: AnalysisRun, record: ContractRecord, records: Iterable<ContractRecord>, settlementIndex: number | undefined,
+  api: Api, signal: AbortSignal,
+) {
+  // 签约日未核实时，只有独立的原单关系或精确补录可确认记录身份。
+  const signedDay = contractSigningBusinessDay(record);
+  if (signedDay === undefined || (signedDay !== null && signedDay > result.business_date)) return undefined;
+  const sameSource = (batch: number | string, number: string | null) =>
+    Boolean(number && number === record.source_record_no && String(batch) === String(record.source_batch_id));
+  if ([...records].filter((candidate) => sameSource(candidate.source_batch_id, candidate.source_record_no)).length > 1) {
+    return undefined;
+  }
+  const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
+  signal.throwIfAborted();
+  const sameMapping = mapping?.id === result.mapping_version_id;
+  let index = settlementIndex;
+  if (sameMapping) {
+    // 台账识别物理来源，分析依据把实际采用的原单绑定到事实行。
+    const facts = new Set(result.evidence.flatMap((item) =>
+      item.kind === 'raw' && item.label === '合同台账' && item.business_no === record.contract_no
+        && item.fact_row_index != null && sameSource(item.batch_id, item.raw_doc_no)
+        && result.rows[item.fact_row_index]?.number === record.contract_no ? [item.fact_row_index] : []));
+    if (facts.size > 1) return undefined;
+    const [sourceIndex] = facts;
+    if (settlementIndex !== undefined && sourceIndex !== undefined && settlementIndex !== sourceIndex) return undefined;
+    index = sourceIndex ?? settlementIndex;
+  }
+  return index === undefined ? undefined : { index, signingDatePending: signedDay === null, sameMapping };
 }
 
 function projectContractEvidence(result: AnalysisRun, number: string, documents: ReadonlySet<number>): AnalysisRun {
@@ -170,42 +206,22 @@ export async function verifyContractAnalysis(
     signal.throwIfAborted();
     if (!records) return deliver();
     const record = records.get(target.recordId);
+    const source = record?.id === target.recordId
+      ? await verifyContractSource(result, record, records.values(), settlementIndex, api, signal) : undefined;
+    const citedDocuments = new Set(result.evidence.flatMap((item) =>
+      item.kind === 'document' && item.contract_no === target.number ? [item.document_id] : []));
     for (const candidate of records.values()) {
-      if (candidate === record) continue;
-      for (const { id } of candidate.documents) readableDocuments.add(id);
+      // 只重读快照实际引用的同号记录，最后再复核所选合同。
+      if (candidate === record || !candidate.documents.some(({ id }) => citedDocuments.has(id))) continue;
+      const current = await readExactContract(candidate, api, signal);
+      for (const { id } of current?.documents ?? []) readableDocuments.add(id);
     }
-    if (record?.id !== target.recordId) return deliver();
-    // 同号其他记录仍可提供依据，所选记录的旧回执须等精读通过后更新。
-    for (const { id } of record.documents) readableDocuments.delete(id);
-    // 签约日未核实时，只有独立的原单关系或精确补录可确认记录身份。
-    const signedDay = contractSigningBusinessDay(record);
-    if (signedDay === undefined || (signedDay !== null && signedDay > result.business_date)) return deliver();
-    // 台账识别物理来源，分析依据把实际采用的原单绑定到事实行。
-    const sameSource = (batch: number | string, number: string | null) =>
-      Boolean(number && number === record.source_record_no && String(batch) === String(record.source_batch_id));
-    if ([...records.values()].filter((candidate) => sameSource(candidate.source_batch_id, candidate.source_record_no)).length > 1) {
-      return deliver();
-    }
-    const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
-    signal.throwIfAborted();
-    const sameMapping = mapping?.id === result.mapping_version_id;
-    let index = settlementIndex;
-    if (sameMapping) {
-      const facts = new Set(result.evidence.flatMap((item) =>
-        item.kind === 'raw' && item.label === '合同台账' && item.business_no === target.number
-          && item.fact_row_index != null && sameSource(item.batch_id, item.raw_doc_no)
-          && matches.some(({ index }) => index === item.fact_row_index) ? [item.fact_row_index] : []));
-      if (facts.size > 1) return deliver();
-      const [sourceIndex] = facts;
-      if (settlementIndex !== undefined && sourceIndex !== undefined && settlementIndex !== sourceIndex) return deliver();
-      index = sourceIndex ?? settlementIndex;
-    }
-    if (index === undefined) return deliver();
+    if (!record || !source) return deliver();
     const current = await readExactContract(record, api, signal);
     if (!current) return deliver();
-    const documents = sameMapping ? current.documents.map(({ id }) => id) : [];
+    const documents = source.sameMapping ? current.documents.map(({ id }) => id) : [];
     for (const id of documents) readableDocuments.add(id);
-    return deliver({ index, documents, signingDatePending: signedDay === null });
+    return deliver({ index: source.index, documents, signingDatePending: source.signingDatePending });
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) throw error;
