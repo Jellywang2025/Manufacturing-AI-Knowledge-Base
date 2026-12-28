@@ -3,6 +3,7 @@ import { Button, Feedback } from '../../../components/Controls';
 import { ApiError, errorMessage } from '../../../lib/api';
 import type { LibraryTransfer } from '../library/api';
 import type { SourceLine } from './api';
+import './review.css';
 
 export function OriginalPage({ documentId, filename, initialPage, transfer, evidence, context, onPage, onAnchor,
   onLoading, onLoaded, onAccessLost }: {

@@ -87,7 +87,7 @@ export function Workbench({ context, home, onWorkspace }: {
         {dom}
       </Drawer> : dom}
       menuContentRender={(_, dom) => <nav aria-label="工作台导航">{dom}</nav>}
-      menuItemRender={(item, defaultDom) => <Link to={item.path!} aria-current={current?.path === item.path ? 'page' : undefined}
+      menuItemRender={(item, defaultDom) => <Link to={item.path!} className="workbench-menu-link" aria-current={current?.path === item.path ? 'page' : undefined}
         onClick={() => setMobileOpen(false)}>{defaultDom}</Link>}
       contentStyle={{ padding: 0 }}
       headerTitleRender={() => <WorkbenchBrand narrow={narrow} compact={compact} collapsed={narrow ? !mobileOpen : collapsed} toggle={toggleNavigation} />}
