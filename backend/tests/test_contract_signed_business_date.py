@@ -3,7 +3,14 @@
 from fastapi.testclient import TestClient
 from test_contract_link_transfer_contract import CONTRACTS
 from test_contract_record_identity import CONTRACT_COLUMNS, contract_clerk
-from test_system_contract import ObjectId, OpenClient, admin_token, assert_status, create_workspace, headers
+from test_system_contract import (
+    ObjectId,
+    OpenClient,
+    admin_token,
+    assert_status,
+    create_workspace,
+    headers,
+)
 
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
 

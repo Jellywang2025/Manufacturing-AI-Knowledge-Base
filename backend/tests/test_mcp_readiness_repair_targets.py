@@ -9,8 +9,8 @@ from tests.test_mcp_enterprise_contract import (
     ORD,
     PUBLISH_PERMISSION,
     READINESS,
-    Landed,
     Case,
+    Landed,
     confirm_ruling,
     land_warehouse,
     readiness,
@@ -18,7 +18,12 @@ from tests.test_mcp_enterprise_contract import (
     warning_revision,
 )
 from tests.test_metric_ruling_contract import RULINGS, SHIP, SIGN
-from tests.test_ontology_mapping_contract import activate, land_mapping_sources, land_sheet, mapping_draft
+from tests.test_ontology_mapping_contract import (
+    activate,
+    land_mapping_sources,
+    land_sheet,
+    mapping_draft,
+)
 from tests.test_system_contract import ROLES, assert_status, create_role, role_payload
 
 case = contract.case

@@ -199,7 +199,9 @@ test('业务直达的原件重新校验后被拒绝，不继续显示原件', as
 test('合同直达指定其他工作空间时不以当前空间查询同号记录', async () => {
   const fetch = installContracts((path) => { throw new Error(`未预期的请求 ${path}`); });
   openApp('/knowledge/contracts?workspace=10&contract_no=HT-0009&record_id=record-9&preview=1');
-  expect(await screen.findByText('当前无法查看已关联的合同记录。')).toBeVisible();
+  expect(await screen.findByText('403 · 无法访问链接指定的企业工作空间')).toBeVisible();
+  expect(screen.queryByText('当前无法查看已关联的合同记录。')).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('合同号')).not.toBeInTheDocument();
   expect(fetch.mock.calls.some(([input]) => String(input).includes('/knowledge/contracts?'))).toBe(false);
   expect(fetch.mock.calls.some(([input]) => String(input).includes('/preview?page=1'))).toBe(false);
 });
