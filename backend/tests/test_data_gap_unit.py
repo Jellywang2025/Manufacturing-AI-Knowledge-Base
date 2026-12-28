@@ -72,6 +72,83 @@ workspace_client = ingestion_workspace_client
 
 
 @pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("route", [
+    "check", "items", "export", "preview", "document", "latest_order",
+    "confirm", "edit", "delete", "upload",
+])
+def test_missing_quality_target_rechecks_authority(
+    workspace_client: tuple[TestClient, ObjectId, Auth], monkeypatch: pytest.MonkeyPatch,
+    route: str, status: int,
+) -> None:
+    client, workspace, admin = workspace_client
+    dept = create_department(client, admin, "体检复核")["id"]
+    permissions = [
+        "ingestion:quality:read", "ingestion:gap:read", "ingestion:quality:export",
+        "ingestion:quality:confirm", "ingestion:gap:write", "ingestion:gap:upload",
+    ]
+    role = create_role(client, admin, role_payload("ALL", permissions=permissions))["id"]
+    actor = create_employee(client, admin, employee_payload("quality_reader", dept, role))["id"]
+    auth = headers(login(client, "quality_reader", EMPLOYEE_PASSWORD)["access_token"], workspace)
+    factory = client.app.state.session_factory  # type: ignore[union-attr]
+    order = "/api/v1/ingestion/quality/remediation"
+    path = "/2147483647"
+    requests = {
+        "check": lambda: client.get(CHECKS + path, headers=auth),
+        "items": lambda: client.get(RECONCILIATION + "?run_id=2147483647", headers=auth),
+        "export": lambda: client.get(RECONCILIATION + "/export?run_id=2147483647", headers=auth),
+        "preview": lambda: client.get(order + "?check_id=2147483647", headers=auth),
+        "document": lambda: client.get(order + "/export?check_id=2147483647", headers=auth),
+        "latest_order": lambda: client.get(order, headers=auth),
+        "confirm": lambda: client.patch(RECONCILIATION + path, headers=auth, json={"selected_option": "确认"}),
+        "edit": lambda: client.patch(GAPS + path, headers=auth, json={"owner_name": "经办人"}),
+        "delete": lambda: client.delete(GAPS + path, headers=auth),
+        "upload": lambda: client.post(GAPS + path + "/supplements", headers=auth,
+                                      files={"file": ("gap.csv", b"header", CSV_MIME)}),
+    }
+    send = requests[route]
+    assert_status(send(), 404)
+    module, name = router_quality, "get_run"
+    if route in {"preview", "document", "latest_order"}:
+        name = "build_remediation_order_payload"
+    elif route == "confirm":
+        module, name = reconciliation_service, "confirm"
+    elif route in {"edit", "delete", "upload"}:
+        module, name = data_gap_service, "get_gap"
+    original = getattr(module, name)
+
+    def revoke(db: Session) -> None:
+        if status == 401:
+            user = db.get(User, actor)
+            assert user is not None
+            user.auth_version += 1
+        else:
+            permission = {
+                "preview": "ingestion:gap:read", "document": "ingestion:quality:read",
+                "latest_order": "ingestion:quality:export", "export": "ingestion:quality:export",
+                "confirm": "ingestion:quality:confirm", "upload": "ingestion:gap:upload",
+                "edit": "ingestion:gap:write", "delete": "ingestion:gap:write",
+            }.get(route, "ingestion:quality:read")
+            db.execute(delete(RolePermission).where(
+                RolePermission.role_id == role, RolePermission.permission_code == permission,
+            ))
+        db.flush()
+
+    def after_entry(db, *args, **kwargs):
+        if db.connection().dialect.name == "postgresql":
+            with factory.begin() as other:
+                revoke(other)
+        else:
+            revoke(db)
+        return original(db, *args, **kwargs)
+
+    monkeypatch.setattr(module, name, after_entry)
+    denied = send()
+    assert_status(denied, status)
+    assert "X-Total-Count" not in denied.headers and "Content-Disposition" not in denied.headers
+
+
+@pytest.mark.usefixtures("warehouse_database")
 @pytest.mark.parametrize("stage", [
     "detail", "count", "delivery", "history", "list", "template",
     "checks", "latest", "check", "reconciliation", "export", "remediation",

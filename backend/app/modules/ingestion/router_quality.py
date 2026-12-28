@@ -1,3 +1,5 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from typing import Annotated, Literal
@@ -96,6 +98,17 @@ def _gap_read_condition(context: PermissionContext) -> ColumnElement[bool]:
     return current_web_operation_condition(context, "ingestion:gap:read")
 
 
+@contextmanager
+def _recheck_missing(authorize: Callable[[], object]) -> Iterator[None]:
+    # 只有仍有权的调用方才能通过 404 区分记录是否存在，包括等待行锁后才发现的删除。
+    try:
+        yield
+    except HTTPException as error:
+        if error.status_code == 404:
+            authorize()
+        raise
+
+
 def _check_read(
     db: Session, context: PermissionContext, request: Request,
     credentials: HTTPAuthorizationCredentials | None, permission: str,
@@ -191,11 +204,13 @@ def latest_check(
 def read_check(
     check_id: ResourceId, db: Database, context: QualityRead, request: Request, credentials: Bearer,
 ) -> QualityView:
-    run = get_run(db, context.selected_workspace(), check_id)
-    if run is None:
-        raise HTTPException(404, "本工作空间没有这次体检")
+    check = partial(_check_read, db, context, request, credentials, "ingestion:quality:read")
+    with _recheck_missing(check):
+        run = get_run(db, context.selected_workspace(), check_id)
+        if run is None:
+            raise HTTPException(404, "本工作空间没有这次体检")
     result = check_details(db, run)
-    _check_read(db, context, request, credentials, "ingestion:quality:read")
+    check()
     return result
 
 
@@ -229,11 +244,13 @@ def preview_remediation(
     credentials: Bearer,
     check_id: RunFilter = None,
 ) -> RemediationOrderPayload:
-    current = _remediation_authority(request, db, context, credentials)
+    check = partial(_remediation_authority, request, db, context, credentials)
+    current = check()
     response.headers["Cache-Control"] = "no-store"
-    result = build_remediation_order_payload(db, current.selected_workspace(), check_id)
+    with _recheck_missing(check):
+        result = build_remediation_order_payload(db, current.selected_workspace(), check_id)
     require_fresh_web_authority(db, context, "ingestion:quality:export")
-    _remediation_authority(request, db, context, credentials)
+    check()
     return result
 
 
@@ -255,8 +272,10 @@ async def export_remediation(
     check_id: RunFilter = None,
 ) -> Response:
     def snapshot(db: Session) -> RemediationOrderPayload:
-        current = _remediation_authority(request, db, context, credentials)
-        return build_remediation_order_payload(db, current.selected_workspace(), check_id)
+        check = partial(_remediation_authority, request, db, context, credentials)
+        current = check()
+        with _recheck_missing(check):
+            return build_remediation_order_payload(db, current.selected_workspace(), check_id)
 
     async with db_session(request) as db:
         payload = await run_in_threadpool(snapshot, db)
@@ -295,9 +314,11 @@ def list_items(
     db: Database, context: QualityRead, request: Request, credentials: Bearer, run_id: RunFilter = None,
 ) -> list[ReconciliationView]:
     workspace_id = context.selected_workspace()
-    run = get_run(db, workspace_id, run_id)
+    check = partial(_check_read, db, context, request, credentials, "ingestion:quality:read")
+    with _recheck_missing(check):
+        run = get_run(db, workspace_id, run_id)
     result = reconciliation.list_items(db, workspace_id, run.id) if run else []
-    _check_read(db, context, request, credentials, "ingestion:quality:read")
+    check()
     return result
 
 
@@ -311,7 +332,9 @@ def export_reconciliation(
     run_id: RunFilter = None,
 ) -> Response:
     workspace_id = context.selected_workspace()
-    run = get_run(db, workspace_id, run_id)
+    check = partial(_check_read, db, context, request, credentials, "ingestion:quality:export")
+    with _recheck_missing(check):
+        run = get_run(db, workspace_id, run_id)
     items = reconciliation.list_items(db, workspace_id, run.id) if run else []
     response = download_table(
         "reconciliation",
@@ -319,7 +342,7 @@ def export_reconciliation(
         reconciliation.export_rows(items),
         format,
     )
-    _check_read(db, context, request, credentials, "ingestion:quality:export")
+    check()
     audit(
         db,
         context.user_id,
@@ -343,7 +366,8 @@ def confirm_item(
     authorize = partial(
         _authorize_write, db, context, request, credentials, "ingestion:quality:confirm"
     )
-    return reconciliation.confirm(db, context, item_id, payload, authorize)
+    with _recheck_missing(authorize):
+        return reconciliation.confirm(db, context, item_id, payload, authorize)
 
 
 @router.get("/data-gaps")
@@ -381,14 +405,10 @@ def _readable_gap(
     db: Session, context: PermissionContext, gap_id: int, request: Request,
     credentials: HTTPAuthorizationCredentials | None,
 ) -> DataGap:
-    try:
+    with _recheck_missing(partial(_check_gap_read, db, context, request, credentials)):
         return gaps.get_gap(
             db, context.selected_workspace(), gap_id, read_condition=_gap_read_condition(context),
         )
-    except HTTPException as error:
-        if error.status_code == 404:
-            _check_gap_read(db, context, request, credentials)
-        raise
 
 
 @router.get("/data-gaps/{gap_id}")
@@ -438,10 +458,11 @@ def update_gap(
     request: Request, credentials: Bearer, require_unresolved: bool = False,
 ) -> GapView:
     authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:gap:write")
-    return gaps.update_gap(
-        db, context, _gap(db, context, gap_id), payload, authorize,
-        require_unresolved=require_unresolved,
-    )
+    with _recheck_missing(authorize):
+        return gaps.update_gap(
+            db, context, _gap(db, context, gap_id), payload, authorize,
+            require_unresolved=require_unresolved,
+        )
 
 
 @router.delete("/data-gaps/{gap_id}", status_code=204)
@@ -450,9 +471,10 @@ def delete_gap(
     require_unresolved: bool = False,
 ) -> None:
     authorize = partial(_authorize_write, db, context, request, credentials, "ingestion:gap:write")
-    gaps.delete_gap(
-        db, context, _gap(db, context, gap_id), authorize, require_unresolved=require_unresolved,
-    )
+    with _recheck_missing(authorize):
+        gaps.delete_gap(
+            db, context, _gap(db, context, gap_id), authorize, require_unresolved=require_unresolved,
+        )
 
 
 @router.get("/data-gaps/{gap_id}/template")
@@ -498,14 +520,9 @@ def upload_supplements(
         if evidence.raw_batches or get_run(db, workspace_id) is not None:
             record_check(db, context, findings, evidence)
 
-    return gaps.upload_supplements(
-        db,
-        context,
-        _gap(db, context, gap_id),
-        request.app.state.storage_provider,
-        file,
-        refresh_quality,
-        authorize_write,
-        supplement_target_revision,
-        require_unresolved=require_unresolved,
-    )
+    with _recheck_missing(partial(authorize_write, True)):
+        return gaps.upload_supplements(
+            db, context, _gap(db, context, gap_id), request.app.state.storage_provider, file,
+            refresh_quality, authorize_write, supplement_target_revision,
+            require_unresolved=require_unresolved,
+        )

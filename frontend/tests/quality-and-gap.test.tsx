@@ -84,11 +84,12 @@ function openRepair(path: string, {
 }
 
 describe('MCP 黄灯目标', () => {
-  it.each(['编辑', '补录', '删除'])('另一人已结案时，精确%s拒绝过期写入并重新核验', async (operation) => {
+  const conflicts = [404, 409].flatMap((status) => ['编辑', '补录', '删除'].map((operation) => ({ operation, status })));
+  it.each(conflicts)('另一人已删除或结案时，精确$operation 收到 $status 后撤下旧表单并重新核验', async ({ operation, status }) => {
     let resolved = false;
     const conflict = async () => {
       resolved = true;
-      return Response.json({ detail: '数据缺口已结案，请重新核验' }, { status: 409 });
+      return Response.json({ detail: status === 404 ? '数据缺口不存在' : '数据缺口已结案，请重新核验' }, { status });
     };
     const readiness = vi.fn(() => Response.json(repairs(resolved ? [] : [251])));
     const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
@@ -254,6 +255,28 @@ describe('MCP 黄灯目标', () => {
     expect(restored.getByLabelText('降级策略')).toHaveValue('待收到回单');
     expect(restored.getByRole('button', { name: '保存缺口' })).toBeEnabled();
     expect(writes()).toHaveLength(0);
+  });
+
+  it('精确登记编辑改回初始状态后，回焦采用他人新状态并只提交责任人', async () => {
+    const readGap = vi.fn().mockResolvedValueOnce(Response.json(gapDetail))
+      .mockImplementation(() => Response.json({ ...gapDetail, status: 'IN_PROGRESS' }));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      readGap, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      writeGap: async () => Response.json({ ...gapDetail, status: 'IN_PROGRESS', owner_name: '接班人' }),
+    });
+    await user.click(await screen.findByRole('button', { name: '编辑及流转' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.selectOptions(dialog.getByLabelText('处理状态'), 'IN_PROGRESS');
+    await user.selectOptions(dialog.getByLabelText('处理状态'), 'OPEN');
+    await user.clear(dialog.getByLabelText('责任人'));
+    await user.type(dialog.getByLabelText('责任人'), '接班人');
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    const restored = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    expect(restored.getByLabelText('处理状态')).toHaveValue('IN_PROGRESS');
+    await user.click(restored.getByRole('button', { name: '保存缺口' }));
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({ owner_name: '接班人' });
   });
 
   it('精确登记编辑等待详情回执，恢复修改过的字段并采用最新的未修改字段', async () => {

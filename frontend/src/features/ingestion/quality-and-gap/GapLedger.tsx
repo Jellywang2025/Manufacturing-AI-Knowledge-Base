@@ -58,7 +58,7 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error,
   }
 
   return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}
-    dirty={draft && Object.keys(draft).length > 0 ? true : undefined}>
+    dirty={draft && Object.keys(draft).length > 0}>
     <form className="form-stack quality-gap-form" onSubmit={submit} onChange={onDraftChange && ((event) => {
       const field = event.target;
       if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
@@ -149,7 +149,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   const template = useMutation();
   const [dialog, setDialog] = useState<Dialog>();
   const [showActionError, setShowActionError] = useState(false);
-  const [draft, setDraft] = useState<GapDraft>({});
+  const [draft, setDraft] = useState<Record<string, { initial?: string; value: string }>>({});
   const [selectedFile, setSelectedFile] = useState<File>();
   const [uploadConflict, setUploadConflict] = useState<string>();
   const lastTemplate = useRef<AbortSignal>(undefined);
@@ -181,7 +181,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
           close();
           setUploadConflict(error.message);
           refresh();
-        } else if (targeted && mounted.current && error instanceof ApiError && [401, 403, 409].includes(error.status)) {
+        } else if (targeted && mounted.current && error instanceof ApiError && [401, 403, 404, 409].includes(error.status)) {
           // 冲突后先撤下旧表单。只有复核仍可操作同一目标时才恢复草稿。
           if (error.status !== 409) close();
           refresh();
@@ -209,10 +209,18 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   // 回焦核验只保留同一落点的草稿状态，表单、门户抽屉和操作均撤下。
   if (suspended) return null;
   const error = showActionError ? action.result.error : undefined;
-  const draftProps = targeted ? { draft, onDraftChange: (name: string, value: string) => {
-    setDraft((values) => ({ ...values, [name]: value }));
-  } } : undefined;
   const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
+  const draftProps = targeted ? {
+    draft: Object.fromEntries(Object.entries(draft).map(([key, field]) => [key, field.value])),
+    onDraftChange: (name: string, value: string) => setDraft((values) => {
+      // 以首次修改时看到的值为准。撤销修改后，回焦采用最新回执中的值。
+      const initial = values[name]?.initial ?? (dialogItem && String(dialogItem[name as keyof DataGap] ?? ''));
+      if (value.trim() !== initial) return { ...values, [name]: { initial, value } };
+      const next = { ...values };
+      delete next[name];
+      return next;
+    }),
+  } : undefined;
   const writeGuard = targeted ? '?require_unresolved=true' : '';
   if (targeted && dialog?.kind === 'upload' && dialogItem &&
     ((dialog.item.supplement_target_revision ?? null) !== (dialogItem.supplement_target_revision ?? null) ||
