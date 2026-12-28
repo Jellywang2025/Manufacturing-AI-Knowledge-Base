@@ -9,9 +9,10 @@ from hashlib import sha256
 from itertools import pairwise
 from json import dumps
 from types import MappingProxyType
+from typing import TypedDict
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
@@ -19,6 +20,7 @@ from app.modules.ingestion.quality_values import date_value, text_value
 from app.modules.knowledge import service
 from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.knowledge.review_extraction import normalized, page_lines, quality_issue
+from app.modules.knowledge.review_models import FormalEvidence
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_models import MappingVersion
@@ -75,6 +77,25 @@ class ProjectedContract:
 
 def settlement_key(table: str, batch: int, source_no: str, witness: str, number: str) -> str:
     return sha256(dumps([table, batch, source_no, witness, number]).encode()).hexdigest()
+
+
+class ContractEvidenceBinding(TypedDict):
+    evidence_id: int
+    binding: str
+
+
+def contract_evidence_binding(
+    evidence_id: int, record_id: str, document_version: str,
+) -> ContractEvidenceBinding:
+    fields = ["contract-analysis-evidence", evidence_id, record_id, document_version]
+    return {"evidence_id": evidence_id, "binding": sha256(dumps(fields).encode()).hexdigest()}
+
+
+def receivables_evidence_condition() -> ColumnElement[bool]:
+    return or_(
+        FormalEvidence.field.in_(("contract_total", "advance_payment", "advance_rate")),
+        FormalEvidence.field.startswith("payment_"),
+    )
 
 
 def require_contract_access(

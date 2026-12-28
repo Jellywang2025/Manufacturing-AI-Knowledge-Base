@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.infra.minio_client import StorageProvider
 from app.infra.model_gateway import AuthorizeBody, ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics import playbook_evidence
@@ -43,9 +43,14 @@ from app.modules.analytics.playbook_traces import (
 from app.modules.analytics.schemas import Receivable
 from app.modules.analytics.warehouse import OWNERSHIP, AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import BUSINESS_TZ, text_value
-from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.knowledge.contract_projection_service import (
+    ContractEvidenceBinding,
+    contract_evidence_binding,
+    lock_mapping,
+)
 from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.ontology.mapping_allocations import quantity
+from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.mapping_sources import open_warehouse
 from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
@@ -176,6 +181,23 @@ class AnalysisResult(BaseModel):
     @property
     def guidance_config(self) -> ModelConfig | None:
         return self._guidance_config
+
+
+def contract_evidence_basis(
+    db: Session, context: PermissionContext, result: AnalysisResult,
+) -> list[ContractEvidenceBinding]:
+    if result.scene != "receivables":
+        return []
+    bindings = [
+        contract_evidence_binding(item.evidence_id, item.contract_record_id, item.document_version)
+        for item in result.evidence
+        if isinstance(item, DocumentEvidence) and item.contract_record_id
+    ]
+    if bindings and db.scalar(select(1).where(
+        current_web_operation_condition(context, MAPPING_READ, all_company=True)
+    )):
+        return bindings
+    return []
 
 
 type AuthorizeOtcModelBody = Callable[

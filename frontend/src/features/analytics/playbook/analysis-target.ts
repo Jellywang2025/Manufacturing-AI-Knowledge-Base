@@ -1,5 +1,5 @@
 import { ApiError, type Api } from '../../../lib/api';
-import { contractAnalysisReceiptPath, contractRecordsPath, type ContractRecord } from '../../knowledge/contracts/api';
+import { contractAnalysisReceiptPath, contractRecordsPath, type ContractEvidenceBinding, type ContractRecord } from '../../knowledge/contracts/api';
 import type { AnalysisRun, Evidence, Snapshot } from './api';
 
 export type AnalysisTarget = { kind: 'order'; number: string }
@@ -134,14 +134,44 @@ async function readAnalysisReceipt(record: ContractRecord, api: Api, signal: Abo
   if (!receipt || !Number.isSafeInteger(receipt.mapping_version_id) || receipt.mapping_version_id <= 0
     || !Array.isArray(receipt.references)) return undefined;
   const ids = new Set<number>();
+  const evidenceIds = new Set<number>();
   for (const reference of receipt.references) {
     if (!reference || !Number.isSafeInteger(reference.document_id) || reference.document_id <= 0
       || typeof reference.record_id !== 'string' || !reference.record_id
       || typeof reference.document_version !== 'string' || !reference.document_version
       || ids.has(reference.document_id)) return undefined;
     ids.add(reference.document_id);
+    const bindings = reference.evidence_bindings;
+    if (bindings === undefined) continue;
+    if (!Array.isArray(bindings)) return undefined;
+    for (const binding of bindings) {
+      if (!isEvidenceBinding(binding) || evidenceIds.has(binding.evidence_id)) return undefined;
+      evidenceIds.add(binding.evidence_id);
+    }
   }
   return receipt;
+}
+
+function isEvidenceBinding(item: ContractEvidenceBinding | null | undefined): item is ContractEvidenceBinding {
+  return Boolean(item && Number.isSafeInteger(item.evidence_id) && item.evidence_id > 0
+    && typeof item.binding === 'string' && /^[0-9a-f]{64}$/u.test(item.binding));
+}
+
+function originalEvidenceBindings(result: AnalysisRun) {
+  const bindings = new Map<number, string | null>();
+  if (!Array.isArray(result.contract_evidence_basis)) return bindings;
+  for (const item of result.contract_evidence_basis) {
+    if (!item || !Number.isSafeInteger(item.evidence_id)) continue;
+    const unique = !bindings.has(item.evidence_id) && isEvidenceBinding(item);
+    bindings.set(item.evidence_id, unique ? item.binding : null);
+  }
+  const seen = new Set<number>();
+  for (const item of result.evidence) {
+    if (item.kind !== 'document') continue;
+    if (seen.has(item.evidence_id)) bindings.set(item.evidence_id, null);
+    seen.add(item.evidence_id);
+  }
+  return bindings;
 }
 
 function verifyContractSource(
@@ -167,11 +197,11 @@ function verifyContractSource(
   return index === undefined ? undefined : { index, signingDatePending: signedDay === null };
 }
 
-function projectContractEvidence(result: AnalysisRun, number: string, documents: ReadonlyMap<number, string>): AnalysisRun {
+function projectContractEvidence(result: AnalysisRun, number: string, readableEvidence: ReadonlySet<number>): AnalysisRun {
   const indices = new Map<number, number>();
   const evidence = result.evidence.filter((item, index) => {
     if (item.kind === 'document' && item.contract_no === number
-      && documents.get(item.document_id) !== item.document_version) return false;
+      && !readableEvidence.has(item.evidence_id)) return false;
     indices.set(index, indices.size);
     return true;
   });
@@ -197,8 +227,8 @@ export async function verifyContractAnalysis(
     ? matches[0].index : undefined;
   if (!mayReadLedger) return { result, contract: settlementIndex === undefined ? undefined : { index: settlementIndex, documents: [] } };
 
-  const readableDocuments = new Map<number, string>();
-  const deliver = (contract?: ContractFact) => ({ result: projectContractEvidence(result, target.number, readableDocuments), contract });
+  const readableEvidence = new Set<number>();
+  const deliver = (contract?: ContractFact) => ({ result: projectContractEvidence(result, target.number, readableEvidence), contract });
 
   try {
     const records = await readContractRecords(target.number, api, signal);
@@ -209,16 +239,29 @@ export async function verifyContractAnalysis(
     const receipt = await readAnalysisReceipt(record, api, signal);
     if (!receipt || receipt.mapping_version_id !== result.mapping_version_id) return deliver();
     const source = verifyContractSource(result, record, records.values(), settlementIndex);
-    const documents: number[] = [];
+    const references = new Map<number, { documentId: number; version: string; selected: boolean; binding: string }>();
     for (const reference of receipt.references) {
       const owner = records.get(reference.record_id);
       const selected = owner === record;
       // 只保留本次台账确认过且当前仍归属相同记录的原件。
       if (!owner || (selected && !source) || !owner.documents.some(({ id }) => id === reference.document_id)) continue;
-      readableDocuments.set(reference.document_id, reference.document_version);
-      if (selected) documents.push(reference.document_id);
+      for (const item of reference.evidence_bindings ?? []) {
+        references.set(item.evidence_id, {
+          documentId: reference.document_id, version: reference.document_version, selected, binding: item.binding,
+        });
+      }
     }
-    return deliver(source && { ...source, documents });
+    const originalBindings = originalEvidenceBindings(result);
+    const documents = new Set<number>();
+    for (const item of result.evidence) {
+      if (item.kind !== 'document' || item.contract_no !== target.number) continue;
+      const current = references.get(item.evidence_id);
+      if (!current || current.documentId !== item.document_id || current.version !== item.document_version
+        || current.binding !== originalBindings.get(item.evidence_id)) continue;
+      readableEvidence.add(item.evidence_id);
+      if (current.selected) documents.add(item.document_id);
+    }
+    return deliver(source && { ...source, documents: [...documents] });
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) throw error;

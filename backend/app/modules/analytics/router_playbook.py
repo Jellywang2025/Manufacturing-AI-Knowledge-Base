@@ -50,7 +50,7 @@ from app.modules.analytics.report_service import (
     ShareOptions,
 )
 from app.modules.analytics.schemas import Input
-from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.knowledge.contract_projection_service import ContractEvidenceBinding, lock_mapping
 from app.modules.knowledge.router import no_store
 from app.modules.system.schemas import Id
 from app.web_authority import Bearer, current_web_authority
@@ -91,6 +91,7 @@ class RunInput(Input):
 
 class RunView(AnalysisResult):
     analysis_id: int
+    contract_evidence_basis: list[ContractEvidenceBinding] = Field(default_factory=list)
 
 
 class SaveInput(Input):
@@ -170,9 +171,10 @@ async def run(
             )
         playbook_service.apply_model_advice(result, guidance, advice)
         current_web_authority(request, db, context, credentials)
+        basis = playbook_service.contract_evidence_basis(db, context, result)
         analysis_id = report_service.record_run(db, context, result)
         db.commit()
-        return RunView(analysis_id=analysis_id, **result.model_dump())
+        return RunView(analysis_id=analysis_id, contract_evidence_basis=basis, **result.model_dump())
 
     async with db_session(request) as db:
         return await run_in_threadpool(save_run, db)

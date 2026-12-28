@@ -1,3 +1,5 @@
+import type { ContractEvidenceBinding } from '../../knowledge/contracts/api';
+
 export const playbookRead = 'analytics:playbook:read';
 export const receivablesRead = 'analytics:metric:receivables';
 export const scenes = {
@@ -39,7 +41,7 @@ export type Snapshot = {
   narrative: string; evidence_notice: string | null; evidence: Evidence[];
   attribution?: { row_index: number; reason: string; evidence_indices: number[] } | null;
 };
-export type AnalysisRun = Snapshot & { analysis_id: number };
+export type AnalysisRun = Snapshot & { analysis_id: number; contract_evidence_basis?: ContractEvidenceBinding[] };
 
 export function todayInChina() {
   const parts = new Intl.DateTimeFormat('en', {
