@@ -1,6 +1,7 @@
 import { DrawerForm } from '@ant-design/pro-components';
 import { App, Drawer, Modal } from 'antd';
-import { useCallback, useEffect, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 
 const widths = { form: 520, detail: 720, compare: 960 } as const;
 type Width = keyof typeof widths;
@@ -15,8 +16,19 @@ export function WorkbenchDrawer({ title, children, onDismiss, className, size = 
   size?: Width; inline?: boolean; hideClose?: boolean; autoFocus?: boolean; afterOpenChange?: (open: boolean) => void;
 }) {
   const titleId = useId();
+  const { isManagingLeaveFocus } = useWorkbenchNavigation();
+  const openingFocus = useRef<Element | null>(null);
+  useLayoutEffect(() => { openingFocus.current = document.activeElement; }, []);
+
+  function afterMotion(open: boolean) {
+    const active = document.activeElement;
+    // 自行回焦的抽屉只在开场焦点仍有效时移动焦点。
+    if (open && !autoFocus && (isManagingLeaveFocus() || (active !== openingFocus.current && active !== document.body))) return;
+    afterOpenChange?.(open);
+  }
+
   return <Drawer open autoFocus={autoFocus} title={<span id={titleId}>{title}</span>} aria-labelledby={titleId}
-    placement="right" width={maxWidth(size)} onClose={onDismiss} afterOpenChange={afterOpenChange}
+    placement="right" width={maxWidth(size)} onClose={onDismiss} afterOpenChange={afterOpenChange && afterMotion}
     closable={!hideClose && Boolean(onDismiss)} keyboard={Boolean(onDismiss)} mask={!inline}
     maskClosable={!inline && Boolean(onDismiss)} push={false} className={className}>
     {children}
@@ -25,15 +37,17 @@ export function WorkbenchDrawer({ title, children, onDismiss, className, size = 
 
 export function useDiscardChanges() {
   const { modal } = App.useApp();
-  const confirming = useRef<{ destroy: () => void; stay?: () => void } | null>(null);
+  const { isManagingLeaveFocus } = useWorkbenchNavigation();
+  const confirming = useRef<{ destroy: () => void; stay?: () => void; finishCancel?: () => void } | null>(null);
   useEffect(() => () => {
     const previous = confirming.current;
     confirming.current = null;
     previous?.destroy();
     previous?.stay?.();
+    previous?.finishCancel?.();
   }, []);
 
-  return (dirty: boolean, onDismiss: () => void, onStay?: () => void) => {
+  return (dirty: boolean, onDismiss: () => void, onStay?: (dialogClosed?: Promise<void>) => void) => {
     if (confirming.current) {
       onStay?.();
       return;
@@ -42,20 +56,26 @@ export function useDiscardChanges() {
       onDismiss();
       return;
     }
+    const managedFocus = isManagingLeaveFocus();
     const { destroy } = modal.confirm({
-      title: '舍弃未保存的修改？', okText: '舍弃', cancelText: '继续编辑',
+      title: '舍弃未保存的修改？', okText: '舍弃', cancelText: '继续编辑', focusTriggerAfterClose: !managedFocus,
       onOk: () => {
         if (confirming.current?.destroy !== destroy) return;
         confirming.current.stay = undefined;
         onDismiss();
       },
       onCancel: () => {
-        if (confirming.current?.destroy !== destroy) return;
-        confirming.current.stay = undefined;
-        onStay?.();
+        const current = confirming.current;
+        if (current?.destroy !== destroy) return;
+        current.stay = undefined;
+        if (onStay && managedFocus) onStay(new Promise<void>((resolve) => { current.finishCancel = resolve; }));
+        else onStay?.();
       },
       afterClose: () => {
-        if (confirming.current?.destroy === destroy) confirming.current = null;
+        const current = confirming.current;
+        if (current?.destroy !== destroy) return;
+        confirming.current = null;
+        current.finishCancel?.();
       },
     });
     confirming.current = { destroy, stay: onStay };
