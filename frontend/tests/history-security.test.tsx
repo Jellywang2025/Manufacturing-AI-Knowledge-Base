@@ -36,6 +36,7 @@ const day = '2026-12-01T00:00:00Z';
 
 test.each([
   ['分类', '/history?history.category=audit&history.q=retained', 'knowledge:read'],
+  ['有排序的分类', '/history?history.category=audit&history.sort=created_at%3Aasc', 'knowledge:read'],
   ['子类', '/history?history.category=business&history.kind=report', 'knowledge:read'],
   ['记录', '/history?history.category=business&history.record=report&history.id=7', 'knowledge:read'],
   ['模块记录', '/analysis/reports?history.panel=1&history.record=audit&history.id=51', 'analytics:report:read'],
@@ -104,7 +105,7 @@ test('复审隔离当前业务报告缓存，历史首次打开等待本次授�
   let reject!: (response: Response) => void;
   const renewed = new Promise<Response>((resolve) => { reject = resolve; });
   open('/analysis/reports', ['analytics:report:read'], (url) => {
-    if (url.pathname === path) return Response.json([report]);
+    if (url.pathname === path) return Response.json([report], { headers: { 'X-Total-Count': '1' } });
     if (url.pathname === path + '/7') {
       reads += 1;
       return reads === 1 ? Response.json({ ...report, snapshot: null, data_notice: '已查阅报告内容' }) : renewed;
@@ -723,8 +724,8 @@ test.each([true, false])('MCP 模块与总览的列表、详情和 CSV 各自沿
 
 test.each(['contract', 'report_share'] as const)('FDE 从 %s 发出的深链保持原空间与精确目标', async (kind) => {
   const contract = kind === 'contract';
-  const id = contract ? 'record+%/ 0007' : '81';
   const number = '合同+%& 0007';
+  const id = contract ? Buffer.from(number).toString('base64url') + '.' + '0'.repeat(64) : '81';
   const parent = contract ? null : 34;
   const params = new URLSearchParams({ workspace: '9', 'history.category': 'business', 'history.kind': kind,
     'history.record': kind, 'history.id': id });

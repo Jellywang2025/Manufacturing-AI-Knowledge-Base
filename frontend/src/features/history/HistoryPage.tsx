@@ -1,5 +1,5 @@
 import type { ProColumns } from '@ant-design/pro-components';
-import { Alert, Button, Dropdown, Select, Space, Spin, Tag, Typography } from 'antd';
+import { Alert, Button, Dropdown, Select, Space, Spin, Tag, Typography, type TableProps as AntTableProps } from 'antd';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
 import { PageResult } from '../../components/PageResult';
@@ -9,8 +9,8 @@ import { usePagedResource, useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import {
   auditPath, detailPath, downloadAudit, historyFilter, historyFilterFields, historyNumber, historyPaging, historyQuery, historyTargetDenied,
-  historyWorkspaceAddress, kindCategory, readHistoryFilters, readHistoryRestore, readSelection, setSelection,
-  type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow,
+  historyWorkspaceAddress, kindCategory, readHistoryFilters, readHistoryRestore, readHistorySort, readSelection, setSelection,
+  type AuditCategory, type AuditRow, type HistoryPageData, type HistoryRow, type HistorySort,
 } from './api';
 import {
   availableHistory, categories, categoryOrder, historyDate, historyStatuses, kinds, sources, statusLabel,
@@ -24,7 +24,7 @@ import './history.css';
 const QualityTrend = lazy(async () => ({ default: (await import('./QualityTrend')).QualityTrend }));
 const field = historyQuery;
 const comparisonParameters = ['before', 'after', 'compare'] as const;
-const ledgerParameters = ['category', 'kind', 'page', 'size', 'record', 'id', 'parent', 'before', 'after', 'compare',
+const ledgerParameters = ['category', 'kind', 'page', 'size', 'sort', 'record', 'id', 'parent', 'before', 'after', 'compare',
   ...historyFilterFields];
 
 export function HistoryPage({ context }: { context: PageContext }) {
@@ -67,6 +67,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const kind = requested ?? (pool || candidates.length === 1 ? candidates[0] : undefined);
   const selection = readSelection(search, kind ? [kind] : candidates);
   const { page, limit, offset, invalid: invalidPaging } = historyPaging(search);
+  const { sort, invalid: invalidSort } = readHistorySort(search);
 
   const hasDetailTarget = recordValues.length > 0 || search.has(field('id')) || search.has(field('parent'));
   const invalidDetail = hasDetailTarget && (!selection || !detailPath(workspace.id, selection, auditCategory)
@@ -95,6 +96,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
     invalidCategory && '历史类别无效',
     invalidKind && '记录类型与当前历史类别不匹配',
     invalidPaging && '历史分页参数无效',
+    invalidSort && '历史排序参数无效',
     invalidDetail && '历史记录参数无效',
     invalidComparison && '映射对比参数无效',
     invalidPanel && '历史页签参数无效',
@@ -105,7 +107,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
     const next = new URLSearchParams(search);
     if (!pool && context.profile.is_fde_admin && workspace) next.set('workspace', String(workspace.id));
     if (clear === 'all') {
-      for (const name of ['page', 'size', ...historyFilterFields, ...comparisonParameters]) next.delete(field(name));
+      for (const name of ['page', 'size', 'sort', ...historyFilterFields, ...comparisonParameters]) next.delete(field(name));
       if (scope.invalid && !context.profile.is_fde_admin) next.delete('workspace');
       if (invalidPanel) next.delete(field('panel'));
       if (invalidRestore) {
@@ -141,6 +143,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const list = new URLSearchParams(filter);
   list.set('limit', String(limit));
   list.set('offset', String(offset));
+  if (sort) list.set('sort', sort);
   if (!audit) {
     list.set('category', category);
     if (kind) list.set('kind', kind);
@@ -148,6 +151,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const actor = kind ? sources[kind].actor : '各记录所示操作人';
 
   const remote = {
+    sort, onSort: (value: HistorySort | undefined) => change({ sort: value, page: undefined }, 'record'),
     page, size: limit, onPage: (next: number, size: number) =>
       change({ page: next === 1 ? undefined : String(next), size: size === 20 ? undefined : String(size) }, 'record'),
   };
@@ -206,10 +210,29 @@ export function HistoryArea({ context, pool, auditCategory }: {
   </section>;
 }
 
-type PageControls = { page: number; size: number; onPage: (page: number, size: number) => void };
+type PageControls = {
+  page: number; size: number; onPage: (page: number, size: number) => void;
+  sort?: HistorySort; onSort: (sort: HistorySort | undefined) => void;
+};
 type TableProps = {
   context: PageContext; url: string; revision: number; refresh: () => void; remote: PageControls;
 };
+
+function timeColumn<Row extends { created_at: string }>(sort?: HistorySort): ProColumns<Row> {
+  return {
+    title: '时间', dataIndex: 'created_at', width: 166, sorter: true,
+    sortOrder: sort === 'created_at:asc' ? 'ascend' : sort === 'created_at:desc' ? 'descend' : null,
+    render: (_, row) => historyDate(row.created_at),
+  };
+}
+
+function timeSortChange<Row extends object>(onSort: PageControls['onSort']): AntTableProps<Row>['onChange'] {
+  return (_, __, sorter, { action }) => {
+    if (action !== 'sort' || Array.isArray(sorter)) return;
+    const order = sorter.order;
+    onSort(order === 'ascend' ? 'created_at:asc' : order === 'descend' ? 'created_at:desc' : undefined);
+  };
+}
 
 function RecordsTable({ context, category, url, revision, refresh, remote, open, choose, before, after, compare }: TableProps & {
   category: Category; open: (row: HistoryRow) => void; choose?: (slot: 'before' | 'after', id: string | number) => void;
@@ -228,7 +251,7 @@ function RecordsTable({ context, category, url, revision, refresh, remote, open,
     { title: '状态 / 类型', dataIndex: 'status', width: 135,
       render: (_, row) => <Space size={4} wrap><Tag bordered={false}>{statusLabel(row.status)}</Tag>
         <span>{sources[row.kind].label}</span></Space> },
-    { title: '时间', dataIndex: 'created_at', width: 166, render: (_, row) => historyDate(row.created_at) },
+    timeColumn<HistoryRow>(remote.sort),
     { title: '操作人', dataIndex: 'actor_id', width: 160, render: (_, row) => (
       <span>{sources[row.kind].actor} {row.actor_id ?? (row.kind === 'governance_draft' && row.status === 'PENDING' ? '待审批' : '未知')}</span>
     ) },
@@ -247,7 +270,8 @@ function RecordsTable({ context, category, url, revision, refresh, remote, open,
     {query.error && <Alert type="error" showIcon message={query.error} />}
     <BusinessTable id={'history-' + category} rows={records?.items ?? []} columns={columns}
       rowKey={(row) => row.kind + ':' + row.id} remote={{ ...remote, total: records?.total ?? 0 }}
-      loading={query.pending} onRefresh={refresh} empty="没有符合条件的历史记录"
+      loading={query.pending} onRefresh={refresh} onChange={timeSortChange<HistoryRow>(remote.onSort)}
+      empty="没有符合条件的历史记录"
       toolbar={choose ? [
         before !== undefined && <Tag key="before">基准版本 {before}</Tag>,
         after !== undefined && <Tag key="after">对比版本 {after}</Tag>,
@@ -277,11 +301,12 @@ function AuditTable({ context, url, revision, refresh, remote, open, toolbar }: 
   return <div className="history-results" aria-busy={query.pending} data-history-results="audit" data-total={records?.total}>
     {query.error && <Alert type="error" showIcon message={query.error} />}
     <BusinessTable id="history-audit" rows={records?.items ?? []} rowKey="id" remote={{ ...remote, total: records?.total ?? 0 }}
-      loading={query.pending} onRefresh={refresh} toolbar={toolbar} empty="没有符合条件的审计记录" columns={[
+      loading={query.pending} onRefresh={refresh} onChange={timeSortChange<AuditRow>(remote.onSort)}
+      toolbar={toolbar} empty="没有符合条件的审计记录" columns={[
         { title: '操作动作', dataIndex: 'action_label', width: 195, ellipsis: true },
         { title: '操作人', dataIndex: 'actor_name', width: 132, ellipsis: true },
         { title: '来源 IP', dataIndex: 'ip', width: 128, ellipsis: true },
-        { title: '时间', dataIndex: 'created_at', width: 166, render: (_, row) => historyDate(row.created_at) },
+        timeColumn<AuditRow>(remote.sort),
         { title: '操作', width: 90, key: 'detail', fixed: 'right', render: (_, row) =>
           <Button type="link" aria-label={'查看审计 ' + row.id} onClick={() => open(row)}>查看</Button> },
       ]} />

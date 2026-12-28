@@ -11,6 +11,7 @@ from app.core.policy import (
 from app.modules.system.models import AuditLog, Role, RolePermission, User, UserRole
 
 AUDIT_ORDER = (AuditLog.created_at.desc(), AuditLog.id.desc())
+type HistoryTimeSort = Literal["created_at:asc", "created_at:desc"]
 
 
 def visible_audit(

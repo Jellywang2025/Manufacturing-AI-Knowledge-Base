@@ -1,4 +1,3 @@
-import { ApiError, scopedSignal } from '../../lib/api';
 import type { PageContext } from '../../routes/page';
 import { categoryOrder, kinds, sources, type Category, type Kind } from './catalog';
 
@@ -55,6 +54,15 @@ export function readHistoryRestore(search: URLSearchParams) {
 }
 
 export const historySizes = [20, 50, 100];
+const historySorts = ['created_at:asc', 'created_at:desc'] as const;
+export type HistorySort = (typeof historySorts)[number];
+
+export function readHistorySort(search: URLSearchParams) {
+  const raw = search.get(field('sort'));
+  const sort = historySorts.find((value) => value === raw);
+  return { sort, invalid: raw !== null && sort === undefined };
+}
+
 export function historyPaging(search: URLSearchParams) {
   const sizeValue = search.get(field('size'));
   const pageValue = search.get(field('page'));
@@ -135,10 +143,26 @@ export function historyFilter(values: HistoryFilterValues, audit: boolean, audit
 }
 
 export type HistorySelection = { kind: Kind; id: string; parent: number | undefined };
+
+function validContractRecordId(id: string) {
+  // 合同详情契约要求 Base64URL 编码的合同号及小写十六进制指纹。
+  if (id.length > 705) return false;
+  const match = /^([A-Za-z0-9_-]{1,640})\.[0-9a-f]{64}$/.exec(id);
+  if (!match || match[0] !== id) return false;
+  try {
+    const bytes = Uint8Array.from(atob(match[1].replaceAll('-', '+').replaceAll('_', '/')), (byte) => byte.charCodeAt(0));
+    const number = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    const length = [...number].length;
+    return length >= 1 && length <= 120;
+  } catch {
+    return false;
+  }
+}
+
 export function readSelection(search: URLSearchParams, allowed: Kind[]): HistorySelection | undefined {
   const kind = allowed.find((item) => item === search.get(field('record')));
   const id = search.get(field('id'));
-  if (!kind || !id || (kind === 'contract' ? id.length > 2048 : !historyNumber(id))) return;
+  if (!kind || !id || (kind === 'contract' ? !validContractRecordId(id) : !historyNumber(id))) return;
   return { kind, id, parent: historyNumber(search.get(field('parent'))) };
 }
 
@@ -176,21 +200,12 @@ export const kindCategory = (kind: Kind) => sources[kind].category;
 
 export async function downloadAudit(context: PageContext, filter: URLSearchParams, request: AbortSignal) {
   if (!context.workspace || !context.allows('system:audit:read')) return;
-  const headers = new Headers({
-    Accept: 'text/csv', Authorization: 'Bearer ' + context.token, 'X-Workspace-Id': String(context.workspace.id),
+  const csv = await context.api<Blob>(auditPath + '/export?' + filter, {
+    signal: request,
+    blob: { mediaType: 'text/csv', errorMessage: '无法导出当前筛选范围的审计记录' },
   });
-  const signal = scopedSignal(context.signal, request);
-  signal.throwIfAborted();
-  const response = await fetch('/api/v1' + auditPath + '/export?' + filter, {
-    headers, signal, cache: 'no-store', redirect: 'error',
-  });
-  signal.throwIfAborted();
-  if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/csv')) {
-    if (response.status === 401) context.logout();
-    throw new ApiError(response.status, '无法导出当前筛选范围的审计记录');
-  }
-  const csv = await response.blob();
-  signal.throwIfAborted();
+  context.signal.throwIfAborted();
+  request.throwIfAborted();
   const url = URL.createObjectURL(csv);
   const file = document.createElement('a');
   file.href = url;

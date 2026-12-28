@@ -34,7 +34,7 @@ from app.core.security import LoginGuard, SessionTokens, hash_password, verify_p
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, validate_visual_url
 from app.modules.system import service
-from app.modules.system.audit_history import AUDIT_ORDER, visible_audit
+from app.modules.system.audit_history import AUDIT_ORDER, HistoryTimeSort, visible_audit
 from app.modules.system.models import (
     AuditLog,
     DataScope,
@@ -767,9 +767,11 @@ def list_audit_logs(
     response: Response,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: PageOffset = 0,
+    sort: Annotated[list[HistoryTimeSort] | None, Query(max_length=1)] = None,
 ) -> list[AuditView]:
     page = Page(limit=limit, offset=offset)
-    return [audit_view(request, row) for row in page.scalars(db, query, response, *AUDIT_ORDER)]
+    order = (AuditLog.created_at.asc(), AUDIT_ORDER[1]) if sort == ["created_at:asc"] else AUDIT_ORDER
+    return [audit_view(request, row) for row in page.scalars(db, query, response, *order)]
 
 
 def csv_cell(value: object) -> object:

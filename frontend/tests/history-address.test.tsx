@@ -69,6 +69,75 @@ const isForbidden = () => screen.queryByText(/403.*无权|403.*无法进入|^403
 const requestsFor = (requests: string[], prefix: string) => requests.filter((line) => line.startsWith('GET ' + prefix));
 
 test.each([
+  ['/history?', 'invalid'],
+  ['/history?', 'QQ.' + '0'.repeat(64) + '\n'],
+  ['/history?', 'A.' + '0'.repeat(64)],
+  ['/history?', '_w.' + '0'.repeat(64)],
+  ['/history?', 'A'.repeat(641) + '.' + '0'.repeat(64)],
+  ['/history?', 'QUFB'.repeat(41) + '.' + '0'.repeat(64)],
+  ['/knowledge/contracts?history.panel=1&', 'invalid'],
+])('非法合同历史地址拒绝挂载台账和详情 %#', async (path, id) => {
+  const search = new URLSearchParams({ 'history.record': 'contract', 'history.id': id });
+  const requests = open(path + search, mappingGrants);
+  const attempts = () => [
+    ...requestsFor(requests, regularList),
+    ...requestsFor(requests, '/api/v1/knowledge/contracts'),
+  ];
+  await waitFor(() => expect(hasInvalidMessage() || attempts().length > 0).toBe(true));
+  expect(attempts()).toEqual([]);
+  expect(screen.getByText(/历史记录参数无效/)).toBeVisible();
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+test.each(['history.sort=id%3Aasc', 'history.sort=created_at%3AASC',
+  'history.sort=created_at%3Aasc&history.sort=created_at%3Adesc'])('非法历史排序地址拒绝挂载 %s', async (sort) => {
+  const requests = open('/history?history.category=audit&' + sort, mcpAuditGrants);
+  await waitFor(() => expect(hasInvalidMessage() || requestsFor(requests, auditList).length > 0).toBe(true));
+  expect(requestsFor(requests, auditList)).toEqual([]);
+  expect(screen.getByText(/历史排序参数无效|重复的历史参数/)).toBeVisible();
+});
+
+test.each([
+  ['/history?history.category=batches', regularList, ['ingestion:read']],
+  ['/history?history.category=audit', auditList, mcpAuditGrants],
+  [service + '?history.panel=1', auditList, mcpAuditGrants],
+])('历史时间排序由服务端执行并保留筛选，%s', async (path, endpoint, permissions) => {
+  const requests = open(path + '&history.page=2&history.q=合成', permissions, undefined, (url) => {
+    if (url.pathname !== endpoint) return;
+    const limit = Number(url.searchParams.get('limit'));
+    const offset = Number(url.searchParams.get('offset'));
+    const start = url.searchParams.get('sort') === 'created_at:asc' ? 1 : 41;
+    const id = start === 1 ? start + offset : start - offset;
+    const row = { id, created_at: '2026-12-01T00:00:00Z' };
+    return Promise.resolve(endpoint === auditList
+      ? Response.json([{ ...row, action_label: '合成操作 ' + id }], { headers: { 'X-Total-Count': '41' } })
+      : Response.json({ items: [{ ...row, kind: 'batch', title: '合成操作 ' + id, status: 'COMPLETED' }], total: 41, offset, limit }));
+  });
+  expect(await screen.findByText('合成操作 21')).toBeVisible();
+  const time = screen.getByRole('columnheader', { name: '时间' });
+  const user = userEvent.setup();
+  await user.click(time);
+  expect(await screen.findByText('合成操作 1')).toBeVisible();
+  expect(time).toHaveAttribute('aria-sort', 'ascending');
+  let address = new URLSearchParams(screen.getByLabelText('当前地址参数').textContent ?? '');
+  expect(address.get('history.page')).toBeNull();
+  expect(address.get('history.sort')).toBe('created_at:asc');
+  await user.click(screen.getByTitle('2'));
+  expect(await screen.findByText('合成操作 21')).toBeVisible();
+  const latest = new URL(requestsFor(requests, endpoint).at(-1)!.slice(4), 'http://localhost');
+  expect(latest.searchParams.get('sort')).toBe('created_at:asc');
+  expect(latest.searchParams.get('offset')).toBe('20');
+  expect(latest.searchParams.get('q')).toBe('合成');
+  if (path.startsWith(service)) expect(latest.searchParams.get('category')).toBe('enterprise_mcp_calls');
+  await user.click(time);
+  await waitFor(() => expect(time).toHaveAttribute('aria-sort', 'descending'));
+  await user.click(time);
+  await waitFor(() => expect(time).not.toHaveAttribute('aria-sort'));
+  address = new URLSearchParams(screen.getByLabelText('当前地址参数').textContent ?? '');
+  expect(address.get('history.sort')).toBeNull();
+});
+
+test.each([
   ['', false], ['?history.panel=1', true],
 ])('合法的模块页签地址选择相应入口 %#', async (query, history) => {
   const requests = open(service + query, mcpAuditGrants);

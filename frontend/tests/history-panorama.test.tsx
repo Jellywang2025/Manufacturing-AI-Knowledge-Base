@@ -3,8 +3,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
+import { downloadAudit } from '../src/features/history/api';
+import { createApi } from '../src/lib/api';
+import type { PageContext } from '../src/routes/page';
 
-test('追溯总览以精确合同记录打开详情，责任人按来源批次落仓人解释', async () => {
+test.each(['合同 0008', '😀'.repeat(120)])('追溯总览以精确合同记录打开详情，责任人按来源批次落仓人解释 %#', async (number) => {
+  const id = Buffer.from(number).toString('base64url') + '.' + '0'.repeat(64);
   const requests = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     if (url.pathname === '/api/v1/auth/me') return Response.json({
@@ -17,14 +21,14 @@ test('追溯总览以精确合同记录打开详情，责任人按来源批次�
       expect(url.searchParams.get('category')).toBe('business');
       expect(url.searchParams.get('kind')).toBe('contract');
       return Response.json({ total: 1, offset: 0, limit: 20, items: [{
-        category: 'business', kind: 'contract', id: 'record+exact', parent_id: 811,
-        title: '合同 0008', status: 'registered', created_at: '2026-12-01T00:00:00Z', actor_id: 17,
-        detail_url: '/api/v1/knowledge/contracts?record_id=record%2Bexact',
+        category: 'business', kind: 'contract', id, parent_id: 811,
+        title: number, status: 'registered', created_at: '2026-12-01T00:00:00Z', actor_id: 17,
+        detail_url: '/api/v1/knowledge/contracts?record_id=' + id,
       }] });
     }
     if (url.pathname === '/api/v1/knowledge/contracts') {
-      expect(url.searchParams.get('record_id')).toBe('record+exact');
-      return Response.json([{ id: 'record+exact', contract_no: '合同 0008', customer_name: '华东机件' }]);
+      expect(url.searchParams.get('record_id')).toBe(id);
+      return Response.json([{ id, contract_no: number, customer_name: '华东机件' }]);
     }
     return Response.json({ detail: '资源不存在' }, { status: 404 });
   });
@@ -35,9 +39,65 @@ test('追溯总览以精确合同记录打开详情，责任人按来源批次�
   expect(screen.getByLabelText('来源批次落仓人编号')).toBeVisible();
   expect(screen.queryByRole('button', { name: '合规审计' })).not.toBeInTheDocument();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole('button', { name: '查看 合同 0008' }));
+  await user.click(await screen.findByRole('button', { name: '查看 ' + number }));
   expect(await screen.findByText('华东机件')).toBeVisible();
 });
+
+test.each(['401', '403', 'unexpected-content', 'cancel', 'revoke', 'no-permission'] as const)(
+  'CSV 走工作空间统一传输并且拒绝无效下载 %s', async (mode) => {
+    const scope = new AbortController();
+    const request = new AbortController();
+    const expired = vi.fn();
+    const contextLogout = vi.fn();
+    const scopedToken = crypto.randomUUID();
+    const context = {
+      api: createApi(scopedToken, 9, expired, scope.signal), signal: scope.signal,
+      logout: contextLogout,
+      workspace: { id: 9 }, allows: () => mode !== 'no-permission',
+    } as unknown as PageContext;
+    const csv = new Response('id\n9', { headers: { 'Content-Type': 'text/csv;charset=utf-8' } });
+    if (mode === 'cancel' || mode === 'revoke') vi.spyOn(csv, 'blob').mockImplementation(async () => {
+      (mode === 'cancel' ? request : scope).abort();
+      return new Blob(['id\n9']);
+    });
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      if (mode === '401' || mode === '403') return Response.json({ detail: '拒绝' }, { status: Number(mode) });
+      if (mode === 'unexpected-content') return Response.json({ detail: '错误格式' });
+      return csv;
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const publish = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      const result = downloadAudit(context, new URLSearchParams({ q: '合成' }), request.signal);
+      if (mode === 'no-permission') {
+        await expect(result).resolves.toBeUndefined();
+        expect(fetcher).not.toHaveBeenCalled();
+      } else if (mode === 'cancel' || mode === 'revoke') {
+        await expect(result).rejects.toHaveProperty('name', 'AbortError');
+      } else {
+        await expect(result).rejects.toMatchObject({
+          status: mode === 'unexpected-content' ? 200 : Number(mode),
+          message: '无法导出当前筛选范围的审计记录',
+        });
+      }
+      if (mode !== 'no-permission') {
+        expect(fetcher).toHaveBeenCalledOnce();
+        const [path, options] = fetcher.mock.calls[0];
+        expect(path).toBe('/api/v1/system/audit-logs/export?q=%E5%90%88%E6%88%90');
+        const headers = new Headers(options?.headers);
+        expect(headers.get('Authorization') === 'Bearer ' + scopedToken).toBe(true);
+        expect(headers.get('X-Workspace-Id')).toBe('9');
+        expect(headers.get('Accept')).toBe('text/csv');
+        expect(options).toMatchObject({ cache: 'no-store', redirect: 'error' });
+      }
+      expect(expired).toHaveBeenCalledTimes(mode === '401' ? 1 : 0);
+      expect(contextLogout).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      publish.mockRestore();
+    }
+  },
+);
 
 test('仅有窄域本体权限时直达历史不发映射和合同请求', async () => {
   const requests = vi.fn(async (input: RequestInfo | URL) => {
