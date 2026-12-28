@@ -306,8 +306,12 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
             with pytest.raises(HTTPException, match="体检记录不存在"):
                 build_remediation_order_payload(db, int(b), check_id=payload.check_id)
 
+        custom_id = custom.json()["id"]
+        reviewed = client.get(f"{GAPS}/{custom_id}", headers=auth)
+        assert reviewed.status_code == 200
+        custom_form = {"supplement_target_revision": reviewed.json()["supplement_target_revision"]}
         for gap_id, data in (
-            (custom.json()["id"], b"document_no,supplement_value\nA,Sales\n"),
+            (custom_id, b"document_no,supplement_value\nA,Sales\n"),
             (
                 standard.json()["id"],
                 (b"shipment_no,signed_date\nS-A,2026-05-23\nS-B,2026-05-23\nS-M,2026-05-23\n"),
@@ -319,6 +323,7 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
                 response = client.post(
                     f"{GAPS}/{gap_id}/supplements",
                     headers=auth,
+                    data=custom_form if gap_id == custom_id else None,
                     files={"file": ("supplement.csv", data)},
                 )
                 assert response.status_code == 201
