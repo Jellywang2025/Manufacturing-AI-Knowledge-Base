@@ -12,9 +12,11 @@ type Locator = {
   fill(value: string): Promise<void>;
   getAttribute(name: string): Promise<string | null>;
   getByRole(role: string, options: { name: string; exact?: boolean }): Locator;
+  getByText(text: string, options?: { exact: boolean }): Locator;
   locator(selector: string): Locator;
   filter(options: { has: Locator }): Locator;
   evaluate<R>(callback: (element: Element) => R): Promise<R>;
+  isChecked(): Promise<boolean>;
   selectOption(value: string): Promise<void>;
   count(): Promise<number>;
   first(): Locator;
@@ -33,9 +35,15 @@ type Page = {
   locator(selector: string): Locator;
   screenshot(options: { path: string; fullPage: boolean }): Promise<unknown>;
   evaluate<R>(callback: () => R | Promise<R>): Promise<R>;
+  waitForResponse(predicate: (response: BrowserResponse) => boolean): Promise<BrowserResponse>;
   request: { get(url: string): Promise<BrowserResponse> };
 };
-type BrowserResponse = { status(): number; body(): Promise<Buffer> };
+type BrowserResponse = {
+  status(): number;
+  body(): Promise<Buffer>;
+  url(): string;
+  request(): { method(): string; postDataJSON(): unknown };
+};
 type Browser = {
   newPage(options: { viewport: { width: number; height: number } }): Promise<Page>;
   close(): Promise<void>;
@@ -46,7 +54,7 @@ type Playwright = {
     launch(options: { executablePath: string; headless: true }): Promise<Browser>;
   };
 };
-type Geometry = Awaited<ReturnType<typeof geometry>>;
+type Geometry = Awaited<ReturnType<typeof geometry>> & { detailPlacement: Awaited<ReturnType<typeof drawerPlacement>> | null };
 type Reading = { step: string; geometry: Geometry };
 type Build = { index: string; entry: string; script: string };
 type ReportCase = { id: number; title: string };
@@ -68,7 +76,9 @@ const restricted = '另有受限关联文件，您当前无查阅权限，本次
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const heading = (page: Page, name: string) => page.getByRole('heading', { name, exact: true });
 const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
+const dialog = (page: Page, name: string) => page.getByRole('dialog', { name, exact: true });
 const visible = (page: Page, copy: string) => page.getByText(copy, { exact: true }).waitFor();
+const deniedMaterial = /KJ827|827[,.]?461|核价专线/;
 
 async function compactMenuLink(page: Page, width: number, group: string, name: string) {
   if (width < 860) await button(page, '打开导航').click();
@@ -85,8 +95,14 @@ async function compactMenuLink(page: Page, width: number, group: string, name: s
   return { destination, menu };
 }
 
-async function publicationNavigationWeight(page: Page, width: number) {
-  const { destination, menu } = await compactMenuLink(page, width, '开放与权限', 'MCP 服务发布');
+async function navigate(page: Page, width: number, group: string, name: string) {
+  const destination = width < 1180 ? (await compactMenuLink(page, width, group, name)).destination : link(page, name);
+  await destination.click();
+}
+
+async function activeNavigationWeight(page: Page, width: number, group: string, name: string) {
+  if (width >= 1180) return undefined;
+  const { destination, menu } = await compactMenuLink(page, width, group, name);
   expect(await destination.getAttribute('aria-current')).toBe('page');
   const weight = await destination.evaluate((entry) => getComputedStyle(entry).fontWeight);
   if (width < 860) {
@@ -97,6 +113,16 @@ async function publicationNavigationWeight(page: Page, width: number) {
     await menu.waitFor({ state: 'hidden' });
   }
   return weight;
+}
+
+async function reportResponse(page: Page, id: number, suffix: string, method: string, action: () => Promise<void>) {
+  const observed = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === `/api/v1/analysis/reports/${id}${suffix}`
+      && response.request().method() === method;
+  });
+  const [response] = await Promise.all([observed, action()]);
+  return response;
 }
 
 function digest(body: Buffer) { return createHash('sha256').update(body).digest('hex'); }
@@ -170,16 +196,6 @@ async function geometry(page: Page) {
     const devCopy = visibleText.flatMap(({ copy }) => copy.match(
       /\b(?:mock|placeholder|fixture|TODO)\b|原型占位|开发中|(?:版本|Spec)[\s-]*0\.0\.3|\bv0\.0\.3\b/giu,
     ) ?? []);
-    const list = document.querySelector('.overview-lists')?.getBoundingClientRect();
-    const detail = document.querySelector('[aria-label=经营单据明细]')?.getBoundingClientRect();
-    const detailPlacement = list && detail ? {
-      right: Math.round(detail.left - list.right),
-      below: Math.round(detail.top - list.bottom),
-      width: Math.round(detail.width),
-      columns: document.querySelector('.overview-detail .overview-detail-stack') instanceof HTMLElement
-        ? getComputedStyle(document.querySelector('.overview-detail .overview-detail-stack') as HTMLElement)
-          .gridTemplateColumns.split(' ').length : null,
-    } : null;
     function font(selector: string) {
       const node = [...document.querySelectorAll(selector)].find((element) => element.getClientRects().length);
       return node ? getComputedStyle(node).fontWeight : null;
@@ -192,12 +208,22 @@ async function geometry(page: Page) {
       invalidWeightExamples: visibleText.filter(({ weight }) => !['400', '500', '600'].includes(weight))
         .slice(0, 8).map(({ weight, copy }) => ({ weight, copy: copy.slice(0, 55) })),
       devCopy,
-      detailPlacement,
       roleWeights: {
         title: font('main h1'),
         body: font('main p.muted, main table td, main blockquote, main .governance-fields dd, main .governance-state'),
         activeNavigation: font('nav a[aria-current=page]'),
       },
+    };
+  });
+}
+
+function drawerPlacement(drawer: Locator) {
+  return drawer.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const stack = node.querySelector('.overview-detail-stack');
+    return {
+      left: Math.round(rect.left), rightGap: Math.round(window.innerWidth - rect.right), width: Math.round(rect.width),
+      columns: stack ? getComputedStyle(stack).gridTemplateColumns.split(' ').length : null,
     };
   });
 }
@@ -245,6 +271,7 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
     const readings: Reading[] = [];
     const failures: { step: string; error: string }[] = [];
     const checkpoints: string[] = [];
+    const shareDecisions: string[] = [];
     const pages: Page[] = [];
 
     async function login(role: 'CHAIR' | 'EMPLOYEE' | 'ADMIN') {
@@ -257,8 +284,14 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
       return page;
     }
 
-    async function record(page: Page, step: string, activeNavigation?: string) {
-      const observation = await geometry(page);
+    async function record(page: Page, step: string, activeNavigation?: string, detail?: Locator) {
+      if (detail) {
+        await expect.poll(async () => {
+          const placement = await drawerPlacement(detail);
+          return placement.rightGap === 0 && placement.width === 720;
+        }, { timeout: 12_000 }).toBe(true);
+      }
+      const observation = { ...await geometry(page), detailPlacement: detail ? await drawerPlacement(detail) : null };
       if (activeNavigation !== undefined) observation.roleWeights.activeNavigation = activeNavigation;
       readings.push({ step, geometry: observation });
       await page.screenshot({ path: join(output, `${current}-${width}-${step}.png`), fullPage: true });
@@ -275,15 +308,12 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
     try {
       await step('publication', async () => {
         const page = await login(current === 'red' ? 'ADMIN' : 'CHAIR');
-        if (width < 1180) {
-          const { destination } = await compactMenuLink(page, width, '开放与权限', 'MCP 服务发布');
-          await destination.click();
-        } else await link(page, 'MCP 服务发布').click();
+        await navigate(page, width, '开放与权限', 'MCP 服务发布');
         await heading(page, 'MCP 服务发布').waitFor();
         await visible(page, phase[current]);
         await visible(page, current === 'red' ? '未发布' : '已发布');
         checkpoints.push(`publication:${current}`);
-        const weight = width < 1180 ? await publicationNavigationWeight(page, width) : undefined;
+        const weight = await activeNavigationWeight(page, width, '开放与权限', 'MCP 服务发布');
         await record(page, 'publication', weight);
       });
 
@@ -302,20 +332,23 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           expect(await button(page, '回款催收优先').getAttribute('aria-pressed')).toBe('true');
           await overviewFirst(page, '回款催收');
           checkpoints.push('overview:order-then-receivable-and-reload');
+          const weight = await activeNavigationWeight(page, width, '业务中心', '经营预警概览');
+          const detail = dialog(page, '经营单据明细');
           await button(page, '0019').click();
           await visible(page, '缺签收凭据本身不判延期。');
-          await record(page, 'order-detail');
+          await record(page, 'order-detail', weight, detail);
           await button(page, 'HT-77').click();
           await page.getByText(/人工补录说明 ·/).waitFor();
           await button(page, '补录历史').click();
           await visible(page, '客户确认了修订后的回款日期。');
-          await record(page, 'receipt-history');
+          await record(page, 'receipt-history', weight, detail);
         });
 
         await step('analysis', async () => {
           const page = await login('EMPLOYEE');
-          await link(page, 'OTC 场景分析').click();
+          await navigate(page, width, '业务中心', 'OTC 场景分析');
           await heading(page, 'OTC 场景分析').waitFor();
+          const weight = await activeNavigationWeight(page, width, '业务中心', 'OTC 场景分析');
           await page.getByLabel('分析场景').selectOption('receivables');
           await button(page, '运行分析').click();
           await visible(page, restricted);
@@ -325,27 +358,32 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           expect(await page.locator('main details[open]').count()).toBe(0);
           await page.getByText('假设与限制', { exact: true }).click();
           await button(page, '海川合同.pdf').click();
-          await heading(page, '合同原文定位').waitFor();
-          await button(page, '查看整页原件定位').click();
-          await page.getByRole('img', { name: '海川合同.pdf，第 1 页', exact: true }).waitFor();
-          await page.locator('[aria-label="原文高亮"]').waitFor();
-          await expect.poll(() => page.evaluate(() => {
-            const image = document.querySelector<HTMLImageElement>('[aria-label="整页原件"] img');
-            const anchor = document.querySelector('[aria-label="原文高亮"]')?.getBoundingClientRect();
+          const evidence = dialog(page, '原始依据');
+          await evidence.getByRole('heading', { name: '合同原文定位', exact: true }).waitFor();
+          await evidence.getByRole('button', { name: '查看整页原件定位', exact: true }).click();
+          const original = evidence.getByRole('region', { name: '整页原件', exact: true });
+          await original.getByRole('img', { name: '海川合同.pdf，第 1 页', exact: true }).waitFor();
+          await original.locator('[aria-label="原文高亮"]').waitFor();
+          await expect.poll(() => original.evaluate((node) => {
+            const image = node.querySelector<HTMLImageElement>('img');
+            const anchor = node.querySelector('[aria-label="原文高亮"]')?.getBoundingClientRect();
             const pageBox = image?.getBoundingClientRect();
             return Boolean(image?.complete && image.naturalWidth > 0 && anchor && pageBox
               && anchor.width > 0 && anchor.height > 0 && anchor.left >= pageBox.left
               && anchor.right <= pageBox.right && anchor.top >= pageBox.top && anchor.bottom <= pageBox.bottom);
           }), { timeout: 10_000 }).toBe(true);
           checkpoints.push('analysis:official-page-and-anchor');
-          expect(await page.locator('main').innerText()).not.toMatch(/KJ827|827[,.]?461|核价专线/);
-          await record(page, 'analysis-evidence');
+          expect(deniedMaterial.test(await page.locator('main').innerText())).toBe(false);
+          expect(deniedMaterial.test(await evidence.innerText())).toBe(false);
+          await record(page, 'analysis-evidence', weight);
         });
 
         await step('report', async () => {
           const report = reports[widths.indexOf(width)];
           const recipient = await login('EMPLOYEE');
-          await link(recipient, '分析报告库').click();
+          await navigate(recipient, width, '业务中心', '分析报告库');
+          await heading(recipient, '分析报告库').waitFor();
+          const recipientWeight = await activeNavigationWeight(recipient, width, '业务中心', '分析报告库');
           async function recipientCannotSee() {
             // 共用的接口分享报告仅作为已加载列表的正对照。
             await button(recipient, required('MAKB_E2E_REFERENCE_REPORT')).waitFor();
@@ -354,63 +392,105 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           await recipientCannotSee();
           checkpoints.push('share:before-denied');
           const page = await login('CHAIR');
-          await link(page, '分析报告库').click();
+          await navigate(page, width, '业务中心', '分析报告库');
+          await heading(page, '分析报告库').waitFor();
+          const weight = await activeNavigationWeight(page, width, '业务中心', '分析报告库');
           await button(page, report.title).click();
-          await heading(page, report.title).waitFor();
-          const dialog = page.locator('[role="dialog"]');
+          const detail = dialog(page, report.title);
+          await detail.getByRole('heading', { name: report.title, exact: true }).waitFor();
+          const choices = dialog(page, '指定分享对象');
+          const person = choices.getByRole('checkbox', { name: required('MAKB_E2E_EMPLOYEE'), exact: true });
+          const risk = dialog(page, '确认分享风险');
           async function requestShare() {
-            await button(page, '分享').click();
-            await visible(page, '指定人员');
-            await dialog.getByRole('checkbox', { name: required('MAKB_E2E_EMPLOYEE'), exact: true }).click();
-            await dialog.getByRole('button', { name: '分享', exact: true }).click();
-            await heading(page, '确认分享风险').waitFor();
+            await detail.getByRole('button', { name: '分享', exact: true }).click();
+            await choices.getByText('指定人员', { exact: true }).waitFor();
+            expect(await person.isChecked()).toBe(false);
+            await person.click();
+            const response = await reportResponse(page, report.id, '/share', 'POST',
+              () => choices.getByRole('button', { name: '分享', exact: true }).click());
+            expect(response.status()).toBe(409);
+            expect(response.request().postDataJSON()).toMatchObject({ acknowledge_restricted: false, department_ids: [] });
+            await risk.getByRole('heading', { name: '确认分享风险', exact: true }).waitFor();
+            const { detail: warning } = JSON.parse((await response.body()).toString('utf8')) as { detail: string };
+            expect(typeof warning === 'string' && warning.length > 0).toBe(true);
+            expect((await risk.locator('[role="alert"]').innerText()).trim() === warning).toBe(true);
           }
           await requestShare();
-          await record(page, 'report-share-warning');
+          await record(page, 'report-share-warning', weight);
           await recipient.reload();
           await recipientCannotSee();
           checkpoints.push('share:without-confirmation-denied');
-          await dialog.getByRole('button', { name: '返回修改', exact: true }).click();
-          await dialog.getByRole('button', { name: '取消', exact: true }).click();
-          await dialog.waitFor({ state: 'hidden' });
+          await risk.getByRole('button', { name: '返回修改', exact: true }).click();
+          const discardPrompt = page.locator('[role="dialog"]').filter({
+            has: page.getByText('舍弃未保存的修改？', { exact: true }),
+          });
+          const cancel = choices.getByRole('button', { name: '取消', exact: true });
+          await cancel.click();
+          await discardPrompt.getByRole('button', { name: '继续编辑', exact: true }).click();
+          await discardPrompt.waitFor({ state: 'hidden' });
+          expect(await person.isChecked()).toBe(true);
+          shareDecisions.push('continue-retains-recipient');
+          await cancel.click();
+          await discardPrompt.getByRole('button', { name: '舍弃', exact: true }).click();
+          await discardPrompt.waitFor({ state: 'hidden' });
+          await choices.waitFor({ state: 'hidden' });
+          await detail.getByRole('heading', { name: report.title, exact: true }).waitFor();
+          shareDecisions.push('discard-closes-only-share');
           await recipient.reload();
           await recipientCannotSee();
           checkpoints.push('share:after-cancel-denied');
           await requestShare();
-          await dialog.getByRole('button', { name: '确认分享', exact: true }).click();
-          await visible(page, '报告已分享给所选对象。');
+          const accepted = await reportResponse(page, report.id, '/share', 'POST',
+            () => risk.getByRole('button', { name: '确认分享', exact: true }).click());
+          expect(accepted.status()).toBe(204);
+          expect(accepted.request().postDataJSON()).toMatchObject({ acknowledge_restricted: true, department_ids: [] });
+          await detail.getByText('报告已分享给所选对象。', { exact: true }).waitFor();
+          shareDecisions.push('new-risk-confirmed');
           await recipient.reload();
-          await button(recipient, report.title).click();
-          await heading(recipient, report.title).waitFor();
-          await visible(recipient, '报告包含超出当前可查范围的经营数据，本次仅显示报告信息。');
-          expect(await recipient.locator('main').innerText()).not.toMatch(/KJ827|827[,.]?461|核价专线/);
+          const projected = await reportResponse(recipient, report.id, '', 'GET', () => button(recipient, report.title).click());
+          expect(projected.status()).toBe(200);
+          const projection = JSON.parse((await projected.body()).toString('utf8')) as { id: number; title: string; snapshot: unknown };
+          expect(projection.id).toBe(report.id);
+          expect(projection.title).toBe(report.title);
+          expect(projection.snapshot === null).toBe(true);
+          const recipientDetail = dialog(recipient, report.title);
+          await recipientDetail.getByRole('heading', { name: report.title, exact: true }).waitFor();
+          await recipientDetail.getByText('报告包含超出当前可查范围的经营数据，本次仅显示报告信息。', { exact: true }).waitFor();
+          expect(deniedMaterial.test(await recipient.locator('main').innerText())).toBe(false);
+          expect(deniedMaterial.test(await recipientDetail.innerText())).toBe(false);
+          expect(await recipientDetail.getByRole('button', { name: '分享', exact: true }).count()).toBe(0);
           checkpoints.push(`share:confirmed-and-projected:${report.id}`);
-          await record(recipient, 'report-recipient');
+          await record(recipient, 'report-recipient', recipientWeight);
         });
 
         await step('governance', async () => {
           const page = await login('ADMIN');
-          await link(page, governance).click();
+          await navigate(page, width, 'FDE 入企治理', governance);
           await heading(page, governance).waitFor();
           await heading(page, '待确认草案').waitFor();
+          const tokenWeight = await activeNavigationWeight(page, width, 'FDE 入企治理', governance);
           await button(page, '签发治理令牌').click();
           await page.getByLabel('令牌名称').waitFor();
-          await record(page, 'governance-token-form');
+          await record(page, 'governance-token-form', tokenWeight);
           await page.goto(`${origin}${drafts[widths.indexOf(width)]}`);
           await heading(page, '调整企业 MCP 发布状态').waitFor();
-          await record(page, 'governance-review');
+          const reviewWeight = await activeNavigationWeight(page, width, 'FDE 入企治理', governance);
+          await record(page, 'governance-review', reviewWeight);
           const decision = width === 760 ? '确认生效' : '驳回';
           await button(page, decision).click();
           const dialog = page.locator('[role="dialog"]');
           await dialog.getByRole('button', { name: decision, exact: true }).click();
           await visible(page, width === 760 ? '已确认' : '已驳回');
           checkpoints.push(`governance:${width === 760 ? 'confirmed' : 'rejected'}`);
-          await record(page, 'governance-decided');
+          await record(page, 'governance-decided', reviewWeight);
         });
 
         await step('governance-denied', async () => {
           const page = await login('EMPLOYEE');
           await page.goto(`${origin}/services/mcp/fde`);
+          await visible(page, '当前账号无权访问此页面');
+          expect(await heading(page, '待确认草案').count()).toBe(0);
+          await link(page, '返回首页').click();
           await heading(page, '经营预警概览').waitFor();
           expect(await link(page, governance).count()).toBe(0);
           checkpoints.push('governance:employee-denied');
@@ -419,7 +499,7 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
     } finally {
       await Promise.all(pages.map((page) => page.close()));
       writeFileSync(join(output, `${current}-${width}.json`), JSON.stringify({
-        chrome: browser.version(), phase: current, width, runId, build, readings, failures, checkpoints,
+        chrome: browser.version(), phase: current, width, runId, build, readings, failures, checkpoints, shareDecisions,
       }, null, 2));
     }
 
@@ -434,12 +514,10 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
       expect.soft(current.roleWeights, step).toEqual({ title: '600', body: '400', activeNavigation: '500' });
       if (step === 'order-detail' || step === 'receipt-history') {
         expect.soft(current.detailPlacement, step).not.toBeNull();
-        if (width === 1440) {
-          expect.soft(current.detailPlacement?.right, step).toBeGreaterThanOrEqual(0);
-          expect.soft(current.detailPlacement?.width, step).toBeGreaterThanOrEqual(360);
-          expect.soft(current.detailPlacement?.width, step).toBeLessThanOrEqual(406);
-        } else {
-          expect.soft(current.detailPlacement?.below, step).toBeGreaterThanOrEqual(0);
+        expect.soft(current.detailPlacement?.rightGap, step).toBe(0);
+        expect.soft(current.detailPlacement?.left, step).toBeGreaterThanOrEqual(0);
+        expect.soft(current.detailPlacement?.width, step).toBe(720);
+        if (width !== 1440) {
           expect.soft(current.detailPlacement?.columns, step).toBe(width === 960 ? 2 : 1);
         }
       }
