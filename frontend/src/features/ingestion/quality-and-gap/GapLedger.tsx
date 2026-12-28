@@ -98,29 +98,36 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error,
   </FormDrawer>;
 }
 
-function SupplementUpload({ item, pending, file, onSelectFile, onClose, onUpload, error }: {
+function SupplementUpload({ item, reviewedRevision, pending, file, onSelectFile, onClose, onUpload, error }: {
+  reviewedRevision?: string | null;
   item: DataGap; pending: boolean; file?: File; onSelectFile: (file?: File) => void;
   onClose: () => void; onUpload: (form: FormData) => void; error?: string;
 }) {
+  const needsReview = item.gap_type === 'custom' && !reviewedRevision;
   return <FormDrawer title="上传补录文件" onDismiss={pending ? undefined : onClose} dirty={Boolean(file)}>
     <form className="form-stack quality-gap-form" onSubmit={(event) => {
       event.preventDefault();
-      if (!file) return;
+      if (!file || needsReview) return;
       const form = new FormData();
       form.append('file', file);
+      if (reviewedRevision) {
+        form.append('supplement_target_revision', reviewedRevision);
+      }
       onUpload(form);
     }}>
       <p className="quality-break">{item.title}</p>
+      {item.gap_type === 'custom' && <p className="quality-break">{item.target_table && item.target_field
+        ? `补录目标 ${item.target_table} · ${item.target_field}` : '本次补录暂未绑定目标字段'}</p>}
       <p className="muted">{supplementInstructions[item.gap_type]} 请保留模板表头，单号按文本填写。</p>
       <Field label="补录文件" hint="支持 XLSX 或 UTF-8 CSV，单个文件最多 25 MB。">
         <input type="file" name="file" accept=".xlsx,.csv" required={!file} disabled={pending}
           onChange={(event) => onSelectFile(event.currentTarget.files?.[0])} />
       </Field>
       {file && <p className="quality-break">已选文件 {file.name}</p>}
-      <Feedback error={error} />
+      <Feedback error={needsReview ? '暂时无法核对补录目标，请刷新后重试。' : error} />
       <div className="form-actions">
         <Button data-drawer-dismiss disabled={pending} onClick={onClose}>取消</Button>
-        <Button variant="primary" type="submit" disabled={pending}>{pending ? '正在回传…' : '上传并落仓'}</Button>
+        <Button variant="primary" type="submit" disabled={pending || needsReview}>{pending ? '正在回传…' : '上传并落仓'}</Button>
       </div>
     </form>
   </FormDrawer>;
@@ -129,12 +136,13 @@ function SupplementUpload({ item, pending, file, onSelectFile, onClose, onUpload
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
 
 export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qualityCheckPending, permissions, issue, clearIssue,
-  targeted, repairFact, suspended, canInteract, setCompletionPending }: {
+  targeted, repairFact, suspended, canInteract, setCompletionPending, beginTemplate }: {
   api: Api; transfer: IngestionTransfer; ledger: { value?: DataGap[]; error?: string };
   refresh: (receipt?: GapCompletion) => void; onSupplemented?: () => void; qualityCheckPending?: boolean; permissions: GapPermissions;
   issue?: QualityIssue; clearIssue?: () => void;
   targeted?: boolean; repairFact?: GapRepairFact; suspended?: boolean; canInteract?: () => boolean;
   setCompletionPending?: (pending: boolean) => void;
+  beginTemplate?: () => AbortSignal;
 }) {
   const { canRead, canWrite, canUpload } = permissions;
   const action = useMutation();
@@ -143,6 +151,8 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   const [showActionError, setShowActionError] = useState(false);
   const [draft, setDraft] = useState<GapDraft>({});
   const [selectedFile, setSelectedFile] = useState<File>();
+  const [uploadConflict, setUploadConflict] = useState<string>();
+  const lastTemplate = useRef<AbortSignal>(undefined);
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -157,7 +167,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   };
 
   function mutate<T>(operation: () => Promise<T>, message: string, options?: {
-    onSaved?: () => void; receipt?: (result: T) => GapCompletion | undefined;
+    onSaved?: () => void; receipt?: (result: T) => GapCompletion | undefined; reviewUpload?: boolean;
   }) {
     if (canInteract && !canInteract()) return;
     setShowActionError(true);
@@ -167,6 +177,11 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       try {
         result = await operation();
       } catch (error) {
+        if (options?.reviewUpload && mounted.current && error instanceof ApiError && error.status === 409) {
+          close();
+          setUploadConflict(error.message);
+          refresh();
+        }
         if (targeted && mounted.current && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           close();
           refresh();
@@ -185,6 +200,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   function openDialog(next: Dialog) {
     if (action.pending || (canInteract && !canInteract())) return;
     setShowActionError(false);
+    setUploadConflict(undefined);
     setDraft({});
     setSelectedFile(undefined);
     setDialog(next);
@@ -198,7 +214,8 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   } } : undefined;
   const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
   if (targeted && dialog?.kind === 'upload' && dialogItem &&
-    ((dialog.item.target_table ?? null) !== (dialogItem.target_table ?? null) ||
+    ((dialog.item.supplement_target_revision ?? null) !== (dialogItem.supplement_target_revision ?? null) ||
+      (dialog.item.target_table ?? null) !== (dialogItem.target_table ?? null) ||
       (dialog.item.target_field ?? null) !== (dialogItem.target_field ?? null))) close();
 
   return <Panel title={targeted ? 'MCP 黄灯修复目标' : 'Data Gap 与极简补录'}>
@@ -215,7 +232,8 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       <Button variant="primary" onClick={() => openDialog({ kind: 'new' })}><Plus size={15} aria-hidden="true" />登记 Data Gap</Button>
     </div>}
     <Feedback message={action.result.message} />
-    <Feedback {...template.result} />
+    <Feedback error={uploadConflict} />
+    {!lastTemplate.current?.aborted && <Feedback {...template.result} />}
     {canRead && !repairFact && <ResourceState state={ledger}>{(items) => items.length ? <ul className="quality-gap-list">
       {items.map((item) => <li className="quality-gap-item" key={item.id}>
         <div className="quality-gap-heading">
@@ -234,7 +252,9 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
         <div className="quality-actions">
           <Button disabled={template.pending} onClick={() => {
             if (canInteract && !canInteract()) return;
-            void template.run(() => download(transfer, `/data-gaps/${item.id}/template?format=xlsx`, `极简补录模板-${item.id}.xlsx`), '补录模板已导出');
+            const signal = beginTemplate?.();
+            lastTemplate.current = signal;
+            void template.run(() => download(transfer, `/data-gaps/${item.id}/template?format=xlsx`, `极简补录模板-${item.id}.xlsx`, signal), '补录模板已导出');
           }}><Download size={15} aria-hidden="true" />下载 Excel 补录模板</Button>
           {canUpload && <Button disabled={qualityCheckPending} onClick={() => openDialog({ kind: 'upload', item })}>
             <FileUp size={15} aria-hidden="true" />上传补录
@@ -261,9 +281,11 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
             : undefined,
         });
       }} />}
-    {canUpload && dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem} pending={action.pending}
+    {canUpload && dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem}
+      reviewedRevision={dialog.item.supplement_target_revision} pending={action.pending}
       file={selectedFile} onSelectFile={setSelectedFile} onClose={close} error={error} onUpload={(form) => mutate(
-        () => transfer(`/data-gaps/${dialogItem.id}/supplements`, form), '补录已落仓，体检结果自动刷新', { onSaved: onSupplemented },
+        () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，体检结果自动刷新',
+        { onSaved: onSupplemented, reviewUpload: dialog.item.gap_type === 'custom' },
       )} />}
     {canWrite && dialog?.kind === 'delete' && dialogItem && <ConfirmDialog title="删除数据缺口"
       onDismiss={action.pending ? undefined : close}>

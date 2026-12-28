@@ -2,11 +2,11 @@ from datetime import datetime
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, Request, UploadFile
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
-from sqlalchemy import String, cast, literal, select
+from sqlalchemy import ColumnElement, String, cast, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -18,6 +18,7 @@ from app.core.policy import (
     current_web_operation_condition,
     get_permission_context,
     get_web_context,
+    get_web_user,
     require_current_web_session,
     require_web_permission,
 )
@@ -26,6 +27,7 @@ from app.infra.document_export import MEDIA_TYPES, PdfUnavailable, render
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion import data_gap_service as gaps
 from app.modules.ingestion import reconciliation_service as reconciliation
+from app.modules.ingestion.data_gap_service import GapView
 from app.modules.ingestion.quality_check_service import evaluate, record_check
 from app.modules.ingestion.quality_exports import download_table
 from app.modules.ingestion.quality_models import (
@@ -40,7 +42,6 @@ from app.modules.ingestion.quality_schemas import (
     FileFormat,
     GapInput,
     GapPatch,
-    GapView,
     QualitySummary,
     QualityView,
     ReconciliationView,
@@ -89,6 +90,21 @@ class GapSupplementSummary(BaseModel):
     status: str
     row_count: int
     created_at: datetime
+
+
+def _gap_read_condition(context: PermissionContext) -> ColumnElement[bool]:
+    return current_web_operation_condition(context, "ingestion:gap:read")
+
+
+def _check_gap_read(
+    db: Session, context: PermissionContext, request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> None:
+    get_web_user(request, db, credentials)
+    if not db.scalar(select(_gap_read_condition(context))):
+        # 当前会话已失效时返回 401。会话仍有效的读权撤销返回 403。
+        current_web_authority(request, db, context, credentials)
+        raise HTTPException(403, "当前账号缺少操作权限")
 
 
 def _authorize_write(
@@ -313,12 +329,12 @@ def list_gaps(
     query = filters.apply(
         select(DataGap).where(
             DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None),
-            current_web_operation_condition(context, "ingestion:gap:read"),
+            _gap_read_condition(context),
         ),
         at=DataGap.created_at, status=DataGap.status, text=(DataGap.title, DataGap.owner_name),
     )
     rows = page.scalars(db, query, response, DataGap.id.desc())
-    return gaps.gap_views(db, workspace_id, rows)
+    return gaps.gap_views(db, workspace_id, rows, read_condition=_gap_read_condition(context))
 
 
 @router.post("/data-gaps", status_code=201)
@@ -333,21 +349,42 @@ def _gap(db: Session, context: PermissionContext, gap_id: int) -> DataGap:
     return gaps.get_gap(db, context.selected_workspace(), gap_id)
 
 
+def _readable_gap(
+    db: Session, context: PermissionContext, gap_id: int, request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> DataGap:
+    try:
+        return gaps.get_gap(
+            db, context.selected_workspace(), gap_id, read_condition=_gap_read_condition(context),
+        )
+    except HTTPException as error:
+        if error.status_code == 404:
+            _check_gap_read(db, context, request, credentials)
+        raise
+
+
 @router.get("/data-gaps/{gap_id}")
-def read_gap(gap_id: ResourceId, db: Database, context: GapRead) -> GapView:
-    gap = _gap(db, context, gap_id)
-    return gaps.gap_views(db, gap.workspace_id, [gap])[0]
+def read_gap(
+    gap_id: ResourceId, db: Database, context: GapRead, request: Request, credentials: Bearer,
+) -> GapView:
+    gap = _readable_gap(db, context, gap_id, request, credentials)
+    views = gaps.gap_views(db, gap.workspace_id, [gap], read_condition=_gap_read_condition(context))
+    _check_gap_read(db, context, request, credentials)
+    if not views:
+        raise HTTPException(404, "数据缺口不存在")
+    return views[0]
 
 
 @router.get("/data-gaps/{gap_id}/supplements")
 def list_gap_supplements(
     gap_id: ResourceId, db: Database, context: GapRead, response: Response,
-    filters: Filters, page: ListPage, supplement_id: RunFilter = None,
+    filters: Filters, page: ListPage, request: Request, credentials: Bearer,
+    supplement_id: RunFilter = None,
 ) -> list[GapSupplementSummary]:
-    gap = _gap(db, context, gap_id)
+    gap = _readable_gap(db, context, gap_id, request, credentials)
     query = select(DataGapSupplement).join(DataGap).where(
         DataGap.deleted_at.is_(None),
-        current_web_operation_condition(context, "ingestion:gap:read"),
+        _gap_read_condition(context),
         DataGapSupplement.workspace_id == gap.workspace_id, DataGapSupplement.gap_id == gap.id,
     )
     if supplement_id is not None:
@@ -356,13 +393,15 @@ def list_gap_supplements(
         query, at=DataGapSupplement.created_at, status=DataGapSupplement.status,
         text=(DataGapSupplement.filename,),
     )
-    return [
+    result = [
         GapSupplementSummary(
             id=row.id, filename=row.filename, status=row.status,
             row_count=row.row_count, created_at=as_utc(row.created_at),
         )
         for row in page.scalars(db, query, response, DataGapSupplement.id.desc())
     ]
+    _check_gap_read(db, context, request, credentials)
+    return result
 
 
 @router.patch("/data-gaps/{gap_id}")
@@ -407,6 +446,7 @@ def upload_supplements(
     context: GapUpload,
     file: UploadFile,
     credentials: Bearer,
+    supplement_target_revision: Annotated[str | None, Form()] = None,
 ) -> GapView:
     workspace_id = context.selected_workspace()
 
@@ -428,4 +468,5 @@ def upload_supplements(
         file,
         refresh_quality,
         authorize_write,
+        supplement_target_revision,
     )

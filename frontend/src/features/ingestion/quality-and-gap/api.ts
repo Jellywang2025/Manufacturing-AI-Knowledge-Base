@@ -36,6 +36,7 @@ export type GapInput = {
 };
 export type DataGap = GapInput & {
   id: number; status: GapStatus; supplement_row_count: number; supplement_table: string | null;
+  supplement_target_revision?: string | null;
 };
 
 const tables: Record<string, string> = {
@@ -50,6 +51,6 @@ export const countText = (value: number) => number.format(value);
 export const percent = (value: number) => `${number.format(value)}%`;
 
 export async function download(transfer: IngestionTransfer, path: string, name: string, signal?: AbortSignal) {
-  const response = await transfer(path);
+  const response = await transfer(path, undefined, signal);
   await saveExport(response, name, signal);
 }
