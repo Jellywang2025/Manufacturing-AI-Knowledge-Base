@@ -7,10 +7,16 @@ from hashlib import sha256
 from json import dumps
 
 from fastapi import HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import DataScope, PermissionContext
+from app.core.policy import (
+    DataScope,
+    PermissionContext,
+    require_fresh_web_authority,
+    require_web_permission,
+)
 from app.modules.analytics.overview_service import (
     apply_receipt_supplements,
     business_date,
@@ -28,6 +34,7 @@ from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.schemas import (
+    PUBLISH,
     TOOL_LABELS,
     AllocationRepairFact,
     Finding,
@@ -46,6 +53,7 @@ from app.modules.ontology.mapping_validation import validate_mapping
 from app.modules.ontology.ruling_models import RulingCard
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import Workspace
+from app.web_authority import current_web_authority
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
 ALLOCATION_GAP: GapType = "missing_production_allocation"
@@ -361,23 +369,42 @@ def repair_targets(gate: Gate, context: PermissionContext, orders: Sequence[Orde
     return groups
 
 
-def describe(request: Request, db: Session, context: PermissionContext) -> Readiness:
-    with evaluated_source(request, db, context) as (gate, facts, today):
-        orders = warning_orders(db, context, gate, facts, today)
-        return Readiness(
-            status=gate.status,
-            published=gate.published,
-            enabled=gate.enabled,
-            blockers=list(gate.blockers),
-            warnings=visible_warnings(gate, context, orders),
-            tools=[
-                ToolStatus(name=name, label=label, status=gate.status)
-                for name, label in TOOL_LABELS.items()
-            ],
-            warning_revision=gate.warning_revision,
-            gap_basis=list(gate.gap_basis) if context.allows(GAP_READ) else [],
-            repair_targets=repair_targets(gate, context, orders),
-        )
+def _project(gate: Gate, context: PermissionContext, orders: Sequence[Order]) -> Readiness:
+    return Readiness(
+        status=gate.status,
+        published=gate.published,
+        enabled=gate.enabled,
+        blockers=list(gate.blockers),
+        warnings=visible_warnings(gate, context, orders),
+        tools=[
+            ToolStatus(name=name, label=label, status=gate.status)
+            for name, label in TOOL_LABELS.items()
+        ],
+        warning_revision=gate.warning_revision,
+        gap_basis=list(gate.gap_basis) if context.allows(GAP_READ) else [],
+        repair_targets=repair_targets(gate, context, orders),
+    )
+
+
+def describe(
+    request: Request, db: Session, context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> Readiness:
+    def publisher() -> PermissionContext:
+        return require_web_permission(PUBLISH)(current_web_authority(request, db, context, credentials))
+
+    # 就绪状态和确认版本属于工作空间，单号和修复引用只属于当前可读范围。
+    with evaluated_source(request, db, publisher()) as (gate, facts, today):
+        current = publisher()
+        if facts is not None and current != facts.context:
+            facts = AnalyticsWarehouse(facts.warehouse, current, facts.mapping)
+        orders = warning_orders(db, current, gate, facts, today)
+        result = _project(gate, current, orders)
+
+    # 关闭数据源后才锁会话。若取数期间读域变化，旧范围的订单不得参与交付。
+    require_fresh_web_authority(db, context, PUBLISH)
+    latest = publisher()
+    return result if latest == current else _project(gate, latest, [])
 
 
 def require_published(gate: Gate) -> None:

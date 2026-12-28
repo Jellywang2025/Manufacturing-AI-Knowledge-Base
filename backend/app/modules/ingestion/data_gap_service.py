@@ -196,9 +196,14 @@ def register_gaps(
     ]
 
 
+def _check_repair_target(gap: DataGap, require_unresolved: bool) -> None:
+    if require_unresolved and gap.status not in {"OPEN", "IN_PROGRESS"}:
+        raise HTTPException(409, "数据缺口已结案，请重新核验")
+
+
 def update_gap(
     db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch,
-    authorize_write: Callable[[], PermissionContext],
+    authorize_write: Callable[[], PermissionContext], *, require_unresolved: bool = False,
 ) -> GapView:
     changes = patch.model_dump(exclude_unset=True)
     if any(value is None for key, value in changes.items() if key not in ("target_table", "target_field")):
@@ -207,6 +212,7 @@ def update_gap(
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     context = authorize_write()
+    _check_repair_target(gap, require_unresolved)
     if {"target_table", "target_field"} & changes.keys():
         table, field = _target(
             db, workspace_id, gap.gap_type, changes.get("target_table", gap.target_table),
@@ -240,12 +246,13 @@ def update_gap(
 
 def delete_gap(
     db: Session, context: PermissionContext, gap: DataGap,
-    authorize_write: Callable[[], PermissionContext],
+    authorize_write: Callable[[], PermissionContext], *, require_unresolved: bool = False,
 ) -> None:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     context = authorize_write()
+    _check_repair_target(gap, require_unresolved)
     # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
     gap.deleted_at = utc_now()
     audit(
@@ -302,11 +309,13 @@ def _land_supplement(
     refresh_quality: Callable[[RawWorkspace], None],
     authorize_write: Callable[[bool], PermissionContext],
     target_revision: str | None,
+    *, require_unresolved: bool,
 ) -> None:
     workspace_id, gap_id = gap.workspace_id, gap.id
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap_id, for_update=True)
     authorize_write(True)
+    _check_repair_target(gap, require_unresolved)
     if gap.gap_type == "custom":
         revision = db.scalar(select(_target_update_revision(workspace_id, gap_id)))
         if target_revision != f"{gap_id}:{revision}":
@@ -332,6 +341,11 @@ def _land_supplement(
         raw = RawWorkspace(db.connection(), workspace_id)
         raw.lock_writes(QUALITY_WRITE_KEY)
         authorize_write(False)
+        # 外部归档期间不持有行锁。补录落仓前重新按工作空间、缺口顺序取锁，持有至提交。
+        if require_unresolved:
+            lock_gap_workspace(db, workspace_id)
+            gap = get_gap(db, workspace_id, gap_id, for_update=True)
+            _check_repair_target(gap, require_unresolved)
         raw.land(
             spec.table(gap_id), columns, batch_id, "人工补录", utc_now().replace(tzinfo=None),
             ((row, row[0] or "") for row in rows),
@@ -349,13 +363,14 @@ def _land_supplement(
         failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
         refresh_quality(raw)
         failure_message = landing_error
-        db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
-        get_gap(db, workspace_id, gap_id, for_update=True)
+        if not require_unresolved:
+            lock_gap_workspace(db, workspace_id)
+            get_gap(db, workspace_id, gap_id, for_update=True)
         authorize_write(True)
         db.commit()
     except Exception as error:
         db.rollback()
-        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404, 409}:
             discard_revoked_archive(
                 db, storage, workspace_id, relative_key if key is not None else None,
                 delete(DataGapSupplement).where(
@@ -410,6 +425,7 @@ def upload_supplements(
     refresh_quality: Callable[[RawWorkspace], None],
     authorize_write: Callable[[bool], PermissionContext],
     target_revision: str | None,
+    *, require_unresolved: bool = False,
 ) -> GapView:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255 or "\x00" in filename:
@@ -423,7 +439,7 @@ def upload_supplements(
         raise HTTPException(422, str(exc)) from None
     _land_supplement(
         db, context, gap, storage, Archive(filename, content), rows, refresh_quality,
-        authorize_write, target_revision,
+        authorize_write, target_revision, require_unresolved=require_unresolved,
     )
     return gap_views(db, gap.workspace_id, [gap])[0]
 

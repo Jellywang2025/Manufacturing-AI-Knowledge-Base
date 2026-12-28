@@ -181,9 +181,9 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
           close();
           setUploadConflict(error.message);
           refresh();
-        }
-        if (targeted && mounted.current && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          close();
+        } else if (targeted && mounted.current && error instanceof ApiError && [401, 403, 409].includes(error.status)) {
+          // 冲突后先撤下旧表单。只有复核仍可操作同一目标时才恢复草稿。
+          if (error.status !== 409) close();
           refresh();
         }
         throw error;
@@ -213,6 +213,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
     setDraft((values) => ({ ...values, [name]: value }));
   } } : undefined;
   const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
+  const writeGuard = targeted ? '?require_unresolved=true' : '';
   if (targeted && dialog?.kind === 'upload' && dialogItem &&
     ((dialog.item.supplement_target_revision ?? null) !== (dialogItem.supplement_target_revision ?? null) ||
       (dialog.item.target_table ?? null) !== (dialogItem.target_table ?? null) ||
@@ -273,10 +274,13 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       )} />}
     {canWrite && dialog?.kind === 'edit' && dialogItem && <GapEditor current={dialogItem} onClose={close} {...draftProps}
       pending={action.pending} error={error} onSave={({ title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field }) => {
-        mutate(() => api<DataGap>(`${gaps}/${dialogItem.id}`, {
-          method: 'PATCH', body: { title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field },
+        const fields = { title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field };
+        const body = targeted ? Object.fromEntries(Object.entries(fields).filter(([key, value]) =>
+          Object.hasOwn(draft, key) && value !== dialogItem[key as keyof DataGap])) : fields;
+        mutate(() => api<DataGap>(`${gaps}/${dialogItem.id}${writeGuard}`, {
+          method: 'PATCH', body,
         }), '数据缺口已更新', {
-          receipt: status === 'RESOLVED'
+          receipt: body.status === 'RESOLVED'
             ? (result) => result?.id === dialogItem.id && result.status === 'RESOLVED' ? 'resolved' : undefined
             : undefined,
         });
@@ -284,7 +288,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
     {canUpload && dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem}
       reviewedRevision={dialog.item.supplement_target_revision} pending={action.pending}
       file={selectedFile} onSelectFile={setSelectedFile} onClose={close} error={error} onUpload={(form) => mutate(
-        () => transfer(`/data-gaps/${dialog.item.id}/supplements`, form), '补录已落仓，体检结果自动刷新',
+        () => transfer(`/data-gaps/${dialog.item.id}/supplements${writeGuard}`, form), '补录已落仓，体检结果自动刷新',
         { onSaved: onSupplemented, reviewUpload: dialog.item.gap_type === 'custom' },
       )} />}
     {canWrite && dialog?.kind === 'delete' && dialogItem && <ConfirmDialog title="删除数据缺口"
@@ -294,7 +298,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       <div className="form-actions">
         <Button disabled={action.pending} onClick={close}>取消</Button>
         <Button variant="danger" disabled={action.pending} onClick={() => mutate(
-          () => api<void>(`${gaps}/${dialogItem.id}`, { method: 'DELETE' }), '数据缺口已删除', { receipt: () => 'deleted' },
+          () => api<void>(`${gaps}/${dialogItem.id}${writeGuard}`, { method: 'DELETE' }), '数据缺口已删除', { receipt: () => 'deleted' },
         )}>确认删除</Button>
       </div>
     </ConfirmDialog>}

@@ -59,18 +59,16 @@ function openRepair(path: string, {
     });
     if (url === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (url === readinessPath) return readiness();
-    if (url === `${gapsPath}/251/supplements` && options?.method === 'POST' && options.body instanceof FormData) {
+    if (url === `${gapsPath}/251/supplements?require_unresolved=true` && options?.method === 'POST' && options.body instanceof FormData) {
       return uploadGap?.(options.body) ?? new Response(null, { status: 405 });
     }
     if (url === `${gapsPath}/251/template?format=xlsx`) {
       return downloadTemplate?.(options?.signal) ?? new Response(null, { status: 405 });
     }
-    if (url === `${gapsPath}/251`) {
-      if (options?.method === 'PATCH' || options?.method === 'DELETE') {
-        return writeGap?.(options.method, String(options.body)) ?? new Response(null, { status: 405 });
-      }
-      return readGap();
+    if (url === `${gapsPath}/251?require_unresolved=true` && (options?.method === 'PATCH' || options?.method === 'DELETE')) {
+      return writeGap?.(options.method, String(options.body)) ?? new Response(null, { status: 405 });
     }
+    if (url === `${gapsPath}/251` && options?.method === 'GET') return readGap();
     if (url === `${prefix}/data-gaps` && options?.method === 'GET') return Response.json([receiptGap]);
     if (url === `${gapsPath}?status=OPEN&limit=1` || url === `${gapsPath}?status=IN_PROGRESS&limit=1`) {
       return Response.json([], { headers: { 'X-Total-Count': '0' } });
@@ -86,6 +84,39 @@ function openRepair(path: string, {
 }
 
 describe('MCP 黄灯目标', () => {
+  it.each(['编辑', '补录', '删除'])('另一人已结案时，精确%s拒绝过期写入并重新核验', async (operation) => {
+    let resolved = false;
+    const conflict = async () => {
+      resolved = true;
+      return Response.json({ detail: '数据缺口已结案，请重新核验' }, { status: 409 });
+    };
+    const readiness = vi.fn(() => Response.json(repairs(resolved ? [] : [251])));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write', 'ingestion:gap:upload'],
+      readiness, writeGap: conflict, uploadGap: conflict,
+    });
+    const upload = operation === '补录';
+    const edit = operation === '编辑';
+    await user.click(await screen.findByRole('button', { name: edit ? '编辑及流转' : upload ? '上传补录' : '删除' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    if (edit) {
+      await user.clear(dialog.getByLabelText('责任人'));
+      await user.type(dialog.getByLabelText('责任人'), '接班人');
+    } else if (upload) {
+      await user.upload(dialog.getByLabelText('补录文件'), new File(['1'], '回单.csv', { type: 'text/csv' }));
+    }
+    await user.click(dialog.getByRole('button', { name: edit ? '保存缺口' : upload ? '上传并落仓' : '确认删除' }));
+    expect(writes()).toHaveLength(1);
+    const [url, init] = writes()[0];
+    if (edit) expect(JSON.parse(String(init?.body))).toEqual({ owner_name: '接班人' });
+    expect(url).toBe(`${gapsPath}/251${upload ? '/supplements' : ''}?require_unresolved=true`);
+    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(readiness).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByText('数据缺口已结案')).not.toBeInTheDocument();
+    expect(screen.queryByText('数据缺口已删除')).not.toBeInTheDocument();
+  });
+
   it('登记与事实共存时，精确读取深页缺口，不读首页替代，也不写入', async () => {
     const { fetch, writes } = openRepair(`${receiptRepair}&gapId=251`);
     expect(await screen.findByRole('heading', { name: gapDetail.title })).toBeVisible();
@@ -358,7 +389,7 @@ describe('MCP 黄灯目标', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: action })).not.toBeInTheDocument();
     expect(screen.queryByText('无法查看指定的数据缺口修复目标。')).not.toBeInTheDocument();
-    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251`, method]]);
+    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251?require_unresolved=true`, method]]);
   });
 
   it('切换目标后忽略旧缺口迟到的删除回执', async () => {
@@ -421,7 +452,7 @@ describe('MCP 黄灯目标', () => {
     expect(readGap).toHaveBeenCalledTimes(2);
     expect(screen.queryByText('无法查看指定的数据缺口修复目标。')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: action })).not.toBeInTheDocument();
-    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251`, method]]);
+    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251?require_unresolved=true`, method]]);
   });
 
   it('删除失败与回焦交错且登记仍有效时，保留确认和错误，允许人工重试', async () => {
@@ -480,10 +511,12 @@ describe('MCP 黄灯目标', () => {
     expect(restored.getByText(file.name, { exact: false })).toBeVisible();
     expect(writes()).toHaveLength(0);
     await user.click(restored.getByRole('button', { name: '上传并落仓' }));
-    expect(await restored.findByText('补录暂未完成')).toBeVisible();
-    expect(restored.getByText(file.name, { exact: false })).toBeVisible();
-    act(() => window.dispatchEvent(new Event('focus')));
     await waitFor(() => expect(readGap).toHaveBeenCalledTimes(3));
+    const rechecked = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(await rechecked.findByText('补录暂未完成')).toBeVisible();
+    expect(rechecked.getByText(file.name, { exact: false })).toBeVisible();
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(4));
     const retry = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
     expect(retry.getByText('补录暂未完成')).toBeVisible();
     expect(retry.getByText(file.name, { exact: false })).toBeVisible();
@@ -493,7 +526,7 @@ describe('MCP 黄灯目标', () => {
     expect(uploadGap).toHaveBeenCalledTimes(2);
     for (const [form] of uploadGap.mock.calls) expect(form.get('file')).toBe(file);
     expect(writes().map(([url, init]) => [url, init?.method])).toEqual([
-      [`${gapsPath}/251/supplements`, 'POST'], [`${gapsPath}/251/supplements`, 'POST'],
+      [`${gapsPath}/251/supplements?require_unresolved=true`, 'POST'], [`${gapsPath}/251/supplements?require_unresolved=true`, 'POST'],
     ]);
   });
 

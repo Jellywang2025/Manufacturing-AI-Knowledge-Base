@@ -19,6 +19,7 @@ from app.modules.ingestion import (
     quality_pg,
     reconciliation_service,
     router_load,
+    router_quality,
 )
 from app.modules.ingestion.data_gap_service import QUALITY_WRITE_KEY
 from app.modules.ingestion.models import IngestionBatch
@@ -71,7 +72,10 @@ workspace_client = ingestion_workspace_client
 
 
 @pytest.mark.usefixtures("warehouse_database")
-@pytest.mark.parametrize("stage", ["detail", "count", "delivery", "history"])
+@pytest.mark.parametrize("stage", [
+    "detail", "count", "delivery", "history", "list", "template",
+    "checks", "latest", "check", "reconciliation", "export", "remediation",
+])
 @pytest.mark.parametrize("status", [401, 403])
 def test_precise_gap_rechecks_read_authority_in_the_real_request(
     workspace_client: tuple[TestClient, ObjectId, Auth],
@@ -87,7 +91,9 @@ def test_precise_gap_rechecks_read_authority_in_the_real_request(
         files={"file": ("receipt.csv", b"shipment_no,signed_date\nSH-1,2026-12-18\n", CSV_MIME)},
     ), 201)
     dept = create_department(client, admin, "缺口核对")["id"]
-    role = create_role(client, admin, role_payload("ALL", permissions=["ingestion:gap:read"]))["id"]
+    role = create_role(client, admin, role_payload("ALL", permissions=[
+        "ingestion:gap:read", "ingestion:quality:read", "ingestion:quality:export",
+    ]))["id"]
     actor = create_employee(client, admin, employee_payload("gap_exact_reader", dept, role))["id"]
     reader = headers(login(client, "gap_exact_reader", EMPLOYEE_PASSWORD)["access_token"], workspace)
     assert read_gap(client, reader, gap["id"])["supplement_row_count"] == 1
@@ -130,19 +136,51 @@ def test_precise_gap_rechecks_read_authority_in_the_real_request(
             revoke(db)
         return result
 
-    if stage == "detail":
+    if stage == "remediation":
+        run_quality_check(client, admin)
+        build = router_quality.build_remediation_order_payload
+
+        def build_then_revoke(db, *args, **kwargs):
+            result = build(db, *args, **kwargs)
+            revoke(db)
+            return result
+
+        monkeypatch.setattr(router_quality, "build_remediation_order_payload", build_then_revoke)
+        path = "/api/v1/ingestion/quality/remediation"
+    elif stage in {"latest", "check", "reconciliation", "export"}:
+        get_run = router_quality.get_run
+
+        def read_run(db, *args, **kwargs):
+            result = get_run(db, *args, **kwargs)
+            revoke(db)
+            return result
+
+        run_id = run_quality_check(client, admin)["id"]
+        monkeypatch.setattr(router_quality, "get_run", read_run)
+        path = {
+            "latest": LATEST, "check": f"{CHECKS}/{run_id}",
+            "reconciliation": RECONCILIATION, "export": f"{RECONCILIATION}/export",
+        }[stage]
+    elif stage == "template":
+        path += "/template"
         monkeypatch.setattr(data_gap_service, "get_gap", get_after_entry)
-    elif stage == "history":
+    elif stage == "detail":
+        monkeypatch.setattr(data_gap_service, "get_gap", get_after_entry)
+    elif stage in {"history", "list", "checks"}:
         scalar_page = Page.scalars
 
         def history_delivery(page, db, *args, **kwargs):
             rows = scalar_page(page, db, *args, **kwargs)
-            assert len(rows) == 1
+            if stage != "checks":
+                assert len(rows) == 1
             revoke(db)
             return rows
 
         monkeypatch.setattr(Page, "scalars", history_delivery)
-        path += "/supplements"
+        path = {
+            "history": path + "/supplements", "list": f"{GAPS}?status=OPEN&limit=1",
+            "checks": f"{CHECKS}?limit=1",
+        }[stage]
     else:
         monkeypatch.setattr(data_gap_service, "gap_views", count_or_deliver)
     response = client.get(path, headers=reader)
@@ -150,6 +188,78 @@ def test_precise_gap_rechecks_read_authority_in_the_real_request(
     assert_status(response, status)
     assert "supplement_row_count" not in response.json()
     assert "X-Total-Count" not in response.headers
+
+
+@pytest.mark.usefixtures("warehouse_database")
+@pytest.mark.parametrize("operation", ["edit", "resolve", "delete", "upload", "after_archive"])
+def test_repair_write_rechecks_unresolved_gap_inside_lock(
+    workspace_client: tuple[TestClient, ObjectId, Auth], isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    client, workspace, auth = workspace_client
+    gap = create_gap(client, auth, workspace, RECEIPT)
+    path = f"{GAPS}/{gap['id']}"
+    state = client.app.state  # type: ignore[union-attr]
+    factory = state.session_factory
+    before = raw_objects(isolated_env, workspace)
+    get_gap = data_gap_service.get_gap
+    locked = False
+
+    def resolve(db: Session) -> None:
+        row = db.get(DataGap, gap["id"])
+        assert row is not None
+        row.status = "RESOLVED"
+        db.flush()
+
+    def before_lock(db, *args, **kwargs):
+        nonlocal locked
+        if kwargs.get("for_update") and not locked:
+            locked = True
+            if db.connection().dialect.name == "postgresql":
+                with factory.begin() as other:
+                    resolve(other)
+            else:
+                resolve(db)
+                db.commit()
+        return get_gap(db, *args, **kwargs)
+
+    if operation == "after_archive":
+        put = state.storage_provider.put
+
+        def resolve_during_archive(*args, **kwargs):
+            nonlocal locked
+            result = put(*args, **kwargs)
+            with factory.begin() as other:
+                resolve(other)
+            locked = True
+            return result
+
+        monkeypatch.setattr(state.storage_provider, "put", resolve_during_archive)
+    else:
+        monkeypatch.setattr(data_gap_service, "get_gap", before_lock)
+    guard = "?require_unresolved=true"
+    if operation in {"upload", "after_archive"}:
+        response = client.post(
+            path + "/supplements" + guard, headers=auth,
+            files={"file": ("receipt.csv", b"shipment_no,signed_date\nSH-1,2026-12-18\n", CSV_MIME)},
+        )
+    elif operation == "delete":
+        response = client.delete(path + guard, headers=auth)
+    else:
+        patch = {"owner_name": "新经办人"} if operation == "edit" else {"status": "RESOLVED"}
+        response = client.patch(path + guard, headers=auth, json=patch)
+    assert locked
+    assert_status(response, 409)
+    current = read_gap(client, auth, gap["id"])
+    assert current["status"] == "RESOLVED" and current["owner_name"] == gap["owner_name"]
+    assert raw_objects(isolated_env, workspace) == before
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(DataGapSupplement)) == 0
+        assert db.scalar(select(AuditLog.id).where(
+            AuditLog.action.in_(("ingestion.gap.update", "ingestion.gap.delete", "ingestion.gap.supplement"))
+        )) is None
+    assert_status(client.patch(path, headers=auth, json={"status": "OPEN"}), 200)
+    assert read_gap(client, auth, gap["id"])["status"] == "OPEN"
 
 
 def custom_gap_for_upload(client: TestClient, auth: Auth) -> ObjectId:

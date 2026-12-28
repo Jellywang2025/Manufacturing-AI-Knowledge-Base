@@ -110,13 +110,15 @@ def audit_entry(token: FdeToken | None, operation: str, result: str | None = Non
 
 
 @router.get("/tokens")
-def tokens(db: Database, context: Admin) -> list[TokenView]:
+def tokens(request: Request, db: Database, context: Admin, credentials: Bearer) -> list[TokenView]:
     rows = db.scalars(
         select(FdeToken)
         .where(FdeToken.workspace_id == context.selected_workspace())
         .order_by(FdeToken.id.desc())
     )
-    return [token_view(row) for row in rows]
+    result = [token_view(row) for row in rows]
+    draft_service.require_draft_authority(request, db, context, credentials)
+    return result
 
 
 @router.post("/tokens", status_code=201)
