@@ -20,7 +20,7 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
   const mounted = useRef(false);
   const intent = useRef(0);
   const navigate = useNavigate();
-  const { run } = useWorkbenchNavigation();
+  const { run, isConfirmingLeave } = useWorkbenchNavigation();
   const { signal } = context;
 
   useLayoutEffect(() => {
@@ -39,18 +39,19 @@ export function QuickSearch({ context, shortcutDisabled }: { context: PageContex
   }, []);
 
   const close = useCallback(() => {
+    if (!activeSession.current) return;
     intent.current += 1;
     clearSearch();
   }, [clearSearch]);
 
   const openSearch = useCallback(() => {
-    if (signal.aborted || shortcutDisabled) return;
+    if (signal.aborted || shortcutDisabled || isConfirmingLeave()) return;
     if (activeSession.current) { input.current?.focus(); return; }
     const next = { id: ++intent.current, controller: new AbortController() };
     activeSession.current = next;
     if (!returnFocus.current && document.activeElement instanceof HTMLElement) returnFocus.current = document.activeElement;
     setSession(next);
-  }, [shortcutDisabled, signal]);
+  }, [isConfirmingLeave, shortcutDisabled, signal]);
 
   useEffect(() => {
     function shortcut(event: globalThis.KeyboardEvent) {
