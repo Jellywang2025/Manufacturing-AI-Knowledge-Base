@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useBeforeUnload, useBlocker } from 'react-router-dom';
 
 type LeaveGuard = {
@@ -20,6 +20,33 @@ const NavigationContext = createContext<Navigation>({
 export function WorkbenchNavigationProvider({ children }: { children: ReactNode }) {
   const guard = useRef<LeaveGuard | null>(null);
   const permitted = useRef(false);
+  const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
+  const blocker = useBlocker(({ currentLocation, nextLocation, historyAction }) => {
+    // 确认未决时，同页后退也必须留在原历史条目。
+    const pendingHistoryMove = historyAction === 'POP' && confirmation.current?.guard === guard.current
+      && currentLocation.key !== nextLocation.key;
+    return !permitted.current && (currentLocation.pathname !== nextLocation.pathname || pendingHistoryMove)
+      && Boolean(guard.current?.active());
+  });
+  const currentBlocker = useRef(blocker);
+  useLayoutEffect(() => { currentBlocker.current = blocker; }, [blocker]);
+
+  const confirm = useCallback((active: LeaveGuard, proceed: () => void) => {
+    if (confirmation.current?.guard === active) return;
+    const intent = { guard: active };
+    confirmation.current = intent;
+    function finish(leave: boolean) {
+      if (confirmation.current !== intent) return;
+      confirmation.current = null;
+      if (leave && guard.current === active) proceed();
+      else {
+        const current = currentBlocker.current;
+        if (current.state === 'blocked') current.reset();
+      }
+    }
+    active.request(() => finish(true), () => finish(false));
+  }, []);
+
   const navigation = useMemo<Navigation>(() => {
     function bypass(action: () => void) {
       const previous = permitted.current;
@@ -36,22 +63,20 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
         return () => { if (guard.current === next) guard.current = null; };
       },
       run(action) {
-        if (guard.current?.active()) guard.current.request(() => bypass(action));
-        else bypass(action);
+        const active = guard.current;
+        if (!active?.active()) {
+          bypass(action);
+          return;
+        }
+        confirm(active, () => {
+          const current = currentBlocker.current;
+          if (current.state === 'blocked') current.reset();
+          bypass(action);
+        });
       },
       bypass,
     };
-  }, []);
-  const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
-  const blocker = useBlocker(({ currentLocation, nextLocation, historyAction }) => {
-    // 确认未决时，同页历史条目也必须留在原位置，才能执行第一次后退。
-    const pendingHistoryMove = historyAction === 'POP' && confirmation.current?.guard === guard.current
-      && currentLocation.key !== nextLocation.key;
-    return !permitted.current && (currentLocation.pathname !== nextLocation.pathname || pendingHistoryMove)
-      && Boolean(guard.current?.active());
-  });
-  const currentBlocker = useRef(blocker);
-  useLayoutEffect(() => { currentBlocker.current = blocker; }, [blocker]);
+  }, [confirm]);
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
     const active = guard.current;
@@ -59,22 +84,15 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
       blocker.reset();
       return;
     }
-    if (confirmation.current?.guard === active) return;
     const original = blocker;
-    const intent = { guard: active };
-    confirmation.current = intent;
     // 重复后退会替换路由拦截对象，当前确认仍负责第一次离开动作。
-    function finish(leave: boolean) {
-      if (confirmation.current !== intent) return;
-      confirmation.current = null;
+    confirm(active, () => {
       const current = currentBlocker.current;
       if (current.state !== 'blocked') return;
-      if (!leave || guard.current !== active) current.reset();
-      else if (current.location.key === original.location.key) current.proceed();
+      if (current.location.key === original.location.key) current.proceed();
       else original.proceed();
-    }
-    active.request(() => finish(true), () => finish(false));
-  }, [blocker]);
+    });
+  }, [blocker, confirm]);
   useBeforeUnload((event) => {
     if (guard.current?.active()) {
       event.preventDefault();

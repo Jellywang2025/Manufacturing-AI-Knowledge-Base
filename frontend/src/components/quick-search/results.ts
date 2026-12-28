@@ -10,7 +10,7 @@ export type SearchReply = { items: { kind: BusinessKind; id: string; label: stri
 export type SearchResult = { key: string; label: string; group: string; to: string };
 
 export function scopeLink(path: string, context: PageContext, query = new URLSearchParams()) {
-  return scopedBusinessLink(path, query, context.profile.is_fde_admin ? context.workspace?.id : undefined);
+  return scopedBusinessLink(path, query, context.workspace?.id);
 }
 
 export function canSearchBusiness({ allows, profile }: PageContext) {
@@ -39,7 +39,8 @@ export function searchResults(context: PageContext, keyword: string, reply?: Sea
   }
   for (const page of findMenu(context.profile, keyword)) {
     const key = `menu:${page.path}`;
-    results.set(key, { key, label: page.name, group: '页面', to: page.workspaceLink ? scopeLink(page.path, context) : page.path });
+    const to = page.workspaceLink && context.profile.is_fde_admin ? scopeLink(page.path, context) : page.path;
+    results.set(key, { key, label: page.name, group: '页面', to });
   }
   return [...results.values()];
 }
