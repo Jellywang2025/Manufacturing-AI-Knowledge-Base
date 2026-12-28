@@ -1,27 +1,28 @@
 import { Activity } from 'lucide-react';
-import { useCallback, useId, useMemo, useState, type KeyboardEvent } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useLocation } from 'react-router-dom';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
-import { useHistoryRecheck } from '../../history/use-history-recheck';
+import { useHistoryRecheck, useHistoryRequestApi } from '../../history/use-history-recheck';
 import { publishPermission, readinessPath, type Readiness, type RepairCode } from '../../mcp-services/api';
 import type { Profile, Workspace } from '../../system/types';
 import { createIngestionTransfer, type IngestionTransfer } from '../extract-and-load/api';
 import { countText, gaps, gapTypes, percent, quality, type DataGap, type QualityIssue, type QualityRun } from './api';
-import { GapLedger, type GapPermissions, type GapRepairFact } from './GapLedger';
+import { GapLedger, type GapCompletion, type GapPermissions, type GapRepairFact } from './GapLedger';
 import { Inspection } from './Inspection';
 import { ReconciliationPanel } from './ReconciliationPanel';
 import { RemediationPanel } from './RemediationPanel';
 
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' });
 const unavailable = '无法查看指定的数据缺口修复目标。';
+const forbidden = '当前权限无法查看该数据缺口修复目标。';
 const repairKeys = ['repairCode', 'gapId', 'repairRef'];
 
 type RepairAddress = { code: RepairCode; workspaceId: number } & ({ id: number } | { ref: string });
 
-function repairAddress(search: URLSearchParams, workspaceId: number, canRead: boolean, canReview: boolean): RepairAddress | undefined {
+function repairAddress(search: URLSearchParams, workspaceId: number): RepairAddress | undefined {
   const keys = ['section', 'gapStatus', 'workspace', ...repairKeys];
   if (keys.some((key) => search.getAll(key).length > 1) || search.get('section') !== 'gaps' ||
     search.get('gapStatus') !== 'open' || search.get('workspace') !== String(workspaceId)) return;
@@ -29,11 +30,11 @@ function repairAddress(search: URLSearchParams, workspaceId: number, canRead: bo
   if (!code || !Object.hasOwn(gapTypes, code) || search.has('gapId') === search.has('repairRef')) return;
   const id = search.get('gapId');
   if (id !== null) {
-    if (!canRead || !/^[1-9]\d*$/.test(id) || Number(id) > 2_147_483_647) return;
+    if (!/^[1-9]\d*$/.test(id) || Number(id) > 2_147_483_647) return;
     return { code: code as RepairCode, workspaceId, id: Number(id) };
   }
   const ref = search.get('repairRef');
-  if (!canReview || code === 'custom' || !ref || !/^[A-Za-z0-9_-]{1,128}$/.test(ref)) return;
+  if (code === 'custom' || !ref || !/^[A-Za-z0-9_-]{1,128}$/.test(ref)) return;
   return { code: code as RepairCode, workspaceId, ref };
 }
 
@@ -55,34 +56,62 @@ function RepairView({ api, address, transfer, permissions }: {
   api: Api; address: RepairAddress; transfer: IngestionTransfer; permissions: GapPermissions;
 }) {
   // 每次精确落点都独立回读，不能借用发起页或另一个落点的查询结果。
-  const read = useMemo<Api>(() => (path, options) => api(path, options), [api]);
+  const read = useHistoryRequestApi(api);
   const [revision, setRevision] = useState(0);
   const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
-  const refresh = useCallback(() => {
-    setVisible(true);
+  const [completion, setCompletion] = useState<GapCompletion>();
+  const writable = useRef(false);
+  const canInteract = useCallback(() => writable.current, []);
+  const refresh = useCallback((receipt?: GapCompletion) => {
+    writable.current = false;
+    if (receipt) setCompletion(receipt);
+    setVisible(document.visibilityState !== 'hidden');
     setRevision((current) => current + 1);
   }, []);
-  const hide = useCallback(() => setVisible(false), []);
+  const hide = useCallback(() => {
+    writable.current = false;
+    setVisible(false);
+  }, []);
   useHistoryRecheck(true, refresh, hide);
 
   const readiness = useResource<Readiness>(read, visible ? readinessPath : null, revision);
-  const groups = visible && !readiness.error ? readiness.value?.repair_targets?.filter((group) => group.code === address.code) : undefined;
+  const ready = visible && !readiness.error ? readiness.value : undefined;
+  const groups = ready?.repair_targets?.filter((group) => group.code === address.code);
   const group = groups?.length === 1 ? groups[0] : undefined;
-  const id = group && 'id' in address && group.gap_ids?.filter((value) => value === address.id).length === 1 ? address.id : undefined;
-  const detail = useResource<DataGap & { workspace_id: number }>(read, id === undefined ? null : `${gaps}/${id}`, revision);
-  const item = detail.error ? undefined : detail.value;
-  const selected = item && item.id === id && item.workspace_id === address.workspaceId && item.gap_type === address.code &&
-    (item.status === 'OPEN' || item.status === 'IN_PROGRESS') ? item : undefined;
+  const id = 'id' in address ? address.id : undefined;
+  const listed = id !== undefined && group?.gap_ids?.filter((value) => value === id).length === 1;
+  // 自己刚提交的结案或删除会从黄灯列表移除，仍须核对精确目标的终态和读权。
+  const detailId = ready && (listed || completion) ? id : undefined;
+  const detail = useResource<DataGap & { workspace_id: number }>(read, detailId === undefined ? null : `${gaps}/${detailId}`, revision);
+  const item = !detail.error && detail.value && detail.value.id === id && detail.value.workspace_id === address.workspaceId &&
+    detail.value.gap_type === address.code ? detail.value : undefined;
+  const selected = listed && item && (item.status === 'OPEN' || item.status === 'IN_PROGRESS') ? item : undefined;
   const fact = group && 'ref' in address ? findRepairFact(group, address.ref) : undefined;
-  if (!visible || (!selected && !fact)) {
-    const waiting = !visible || (!readiness.error && readiness.value === undefined) ||
-      (id !== undefined && !detail.error && detail.value === undefined);
-    return <Panel title="MCP 黄灯修复目标">
-      <ResourceState state={{ error: waiting ? undefined : unavailable }}>{() => null}</ResourceState>
-    </Panel>;
-  }
-  return <GapLedger api={api} transfer={transfer} ledger={{ value: selected ? [selected] : [] }}
-    permissions={permissions} refresh={refresh} targeted repairFact={fact} />;
+  const waiting = !visible || (!readiness.error && !ready) ||
+    (detailId !== undefined && !detail.error && detail.value === undefined);
+  const denied = [readiness.errorStatus, detail.errorStatus].some((status) => status === 401 || status === 403);
+  const retryable = !denied && [readiness, detail].some((result) => result.error && result.errorStatus !== 404);
+  const confirmed = detailId !== undefined && !denied && (
+    (completion === 'resolved' && item?.status === 'RESOLVED') ||
+    (completion === 'deleted' && detail.errorStatus === 404)
+  );
+  const interactive = !waiting && !confirmed && Boolean(selected || fact);
+  useLayoutEffect(() => {
+    writable.current = interactive;
+    return () => { writable.current = false; };
+  }, [interactive, revision]);
+  if (completion && !waiting && !retryable && !confirmed) setCompletion(undefined);
+
+  const error = denied ? forbidden : retryable ? '暂时无法核验数据缺口修复目标，请重试。' : unavailable;
+  return <>
+    {!interactive && <Panel title="MCP 黄灯修复目标">
+      {confirmed ? <Feedback message={completion === 'resolved' ? '数据缺口已结案' : '数据缺口已删除'} />
+        : <ResourceState state={{ error: waiting ? undefined : error }}>{() => null}</ResourceState>}
+      {!waiting && retryable && <Button onClick={() => refresh()}>重新核验</Button>}
+    </Panel>}
+    {(interactive || waiting || retryable) && <GapLedger api={api} transfer={transfer} ledger={{ value: selected ? [selected] : [] }}
+      permissions={permissions} refresh={refresh} targeted repairFact={fact} suspended={!interactive} canInteract={canInteract} />}
+  </>;
 }
 
 export function QualityAndGap({ api, profile, workspace, token, logout, signal }: {
@@ -113,21 +142,21 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
   const targeted = repairKeys.some((key) => search.has(key));
   const canReviewRepair = canReadGaps || canWriteGaps || canReadQuality;
   const address = useMemo(() => targeted && workspaceId !== undefined
-    ? repairAddress(search, workspaceId, canReadGaps, canReviewRepair) : undefined,
-  [search, targeted, workspaceId, canReadGaps, canReviewRepair]);
+    ? repairAddress(search, workspaceId) : undefined, [search, targeted, workspaceId]);
   const latest = useResource<QualityRun | null>(api, !targeted && transfer && canReadQuality ? `${quality}/checks/latest` : null, qualityRevision);
   const gapList = useResource<DataGap[]>(api, !targeted && transfer && gapPermissions.canRead ? gaps : null, gapRevision);
 
   if (targeted) {
     if (search.get('history.panel') === '1') return null;
     const canPublish = profile.is_fde_admin || profile.permissions.includes(publishPermission);
-    const authority = JSON.stringify([location.key, workspaceId, profile.user_id, profile.is_fde_admin,
+    const allowed = address && canPublish && ('id' in address ? canReadGaps : canReviewRepair);
+    const authority = JSON.stringify([location.key, address, profile.workspace_id, profile.user_id, profile.is_fde_admin,
       profile.role_ids, profile.permissions, profile.data_scope, profile.dept_id, profile.dept_descendants]);
     return <div className="page-stack quality-page">
       <header className="quality-page-header"><h1>体检与 Data Gap</h1></header>
-      {transfer && address && canPublish
+      {transfer && address && allowed
         ? <RepairView key={authority} api={api} address={address} transfer={transfer} permissions={gapPermissions} />
-        : <Feedback error={unavailable} />}
+        : <Feedback error={address && !allowed ? forbidden : unavailable} />}
     </div>;
   }
   // 等待补录后的最新体检时，避免回退到上一轮手动体检。

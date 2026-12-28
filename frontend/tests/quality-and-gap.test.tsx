@@ -46,15 +46,23 @@ function repairs(gapIds = [251], facts = receiptFacts) {
 
 function openRepair(path: string, {
   permissions = ['mcp:publish', 'ingestion:gap:read'], readiness = () => Response.json(repairs()),
-  readGap = () => Response.json(gapDetail),
-}: { permissions?: string[]; readiness?: () => Response | Promise<Response>; readGap?: () => Response } = {}) {
+  readGap = () => Response.json(gapDetail), writeGap,
+}: {
+  permissions?: string[]; readiness?: () => Response | Promise<Response>; readGap?: () => Response | Promise<Response>;
+  writeGap?: (method: string, body: string) => Promise<Response>;
+} = {}) {
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === '/api/v1/auth/me') return Response.json({
       username: '合成核对员', workspace_id: 1, user_id: 2, is_fde_admin: false, permissions,
     });
     if (url === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
     if (url === readinessPath) return readiness();
-    if (url === `${prefix}/data-gaps/251`) return readGap();
+    if (url === `${gapsPath}/251`) {
+      if (options?.method === 'PATCH' || options?.method === 'DELETE') {
+        return writeGap?.(options.method, String(options.body)) ?? new Response(null, { status: 405 });
+      }
+      return readGap();
+    }
     if (url === `${prefix}/data-gaps` && options?.method === 'GET') return Response.json([receiptGap]);
     if (url === `${gapsPath}?status=OPEN&limit=1` || url === `${gapsPath}?status=IN_PROGRESS&limit=1`) {
       return Response.json([], { headers: { 'X-Total-Count': '0' } });
@@ -138,7 +146,7 @@ describe('MCP 黄灯目标', () => {
 
   it('没有发布权限时拒绝精确修复，普通入口仍保留原读权', async () => {
     const { fetch, router, writes } = openRepair(`${receiptRepair}&gapId=251`, { permissions: ['ingestion:gap:read'] });
-    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(await screen.findByText('当前权限无法查看该数据缺口修复目标。')).toBeVisible();
     expect(screen.queryByText(receiptGap.title)).not.toBeInTheDocument();
     await act(async () => router.navigate(repairRoot));
     expect(await screen.findByRole('heading', { name: receiptGap.title })).toBeVisible();
@@ -151,10 +159,10 @@ describe('MCP 黄灯目标', () => {
     { name: '工作空间不符', readGap: () => Response.json({ ...gapDetail, workspace_id: 2 }) },
     { name: '类型不符', readGap: () => Response.json({ ...gapDetail, gap_type: 'custom' }) },
     { name: '编号不符', readGap: () => Response.json({ ...gapDetail, id: 1 }) },
-    { name: '权威详情拒绝', readGap: () => new Response(null, { status: 403 }) },
-  ])('就绪仍列出但详情回执 $name 时拒绝', async ({ readGap }) => {
+    { name: '权威详情拒绝', readGap: () => new Response(null, { status: 403 }), denied: true },
+  ])('就绪仍列出但详情回执 $name 时拒绝', async ({ readGap, denied }) => {
     const { fetch, writes } = openRepair(`${receiptRepair}&gapId=251`, { readGap });
-    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(await screen.findByText(denied ? '当前权限无法查看该数据缺口修复目标。' : '无法查看指定的数据缺口修复目标。')).toBeVisible();
     expect(fetch.mock.calls.some(([url]) => url === `${prefix}/data-gaps/251`)).toBe(true);
     expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
     expect(writes()).toHaveLength(0);
@@ -181,6 +189,187 @@ describe('MCP 黄灯目标', () => {
     await act(async () => answer(Response.json(repairs())));
     expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
     expect(writes()).toHaveLength(0);
+  });
+
+  it('同目标回焦重验时撤下表单和操作，等有效回执后恢复草稿', async () => {
+    let answer!: (response: Response) => void;
+    const recheck = new Promise<Response>((resolve) => { answer = resolve; });
+    const readiness = vi.fn().mockResolvedValueOnce(Response.json(repairs())).mockReturnValueOnce(recheck);
+    const { user, writes } = openRepair(`${receiptRepair}&repairRef=${receiptFacts[1].ref}`, {
+      readiness, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '登记 Data Gap' }));
+    await user.type(drawer.getByLabelText('责任人'), '核对草稿');
+    await user.type(drawer.getByLabelText('降级策略'), '待收到回单');
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readiness).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登记 Data Gap' })).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+
+    await act(async () => answer(Response.json(repairs())));
+    const restored = within(await screen.findByRole('dialog', { name: '登记 Data Gap' }));
+    expect(restored.getByLabelText('责任人')).toHaveValue('核对草稿');
+    expect(restored.getByLabelText('降级策略')).toHaveValue('待收到回单');
+    expect(restored.getByRole('button', { name: '保存缺口' })).toBeEnabled();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('精确登记编辑等待详情回执，恢复修改过的字段并采用最新的未修改字段', async () => {
+    let answer!: (response: Response) => void;
+    const recheck = new Promise<Response>((resolve) => { answer = resolve; });
+    const readGap = vi.fn().mockResolvedValueOnce(Response.json(gapDetail)).mockReturnValueOnce(recheck);
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      readGap, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '编辑及流转' }));
+    const owner = within(await screen.findByRole('dialog')).getByLabelText('责任人');
+    await user.clear(owner);
+    await user.type(owner, '接班人');
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await act(async () => answer(Response.json({ ...gapDetail, title: '当前缺口标题' })));
+    const restored = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    expect(restored.getByLabelText('责任人')).toHaveValue('接班人');
+    expect(restored.getByLabelText('缺口标题')).toHaveValue('当前缺口标题');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('回焦开始即拒绝等待回执期间旧表单的提交', async () => {
+    const readiness = vi.fn().mockResolvedValueOnce(Response.json(repairs()))
+      .mockReturnValueOnce(new Promise<Response>(() => {}));
+    const { user, writes } = openRepair(`${receiptRepair}&repairRef=${receiptFacts[1].ref}`, {
+      readiness, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
+    const drawer = within(await screen.findByRole('dialog'));
+    await user.type(drawer.getByLabelText('责任人'), '经办人');
+    await user.type(drawer.getByLabelText('降级策略'), '暂缓结案');
+    const form = drawer.getByRole('button', { name: '保存缺口' }).closest('form')!;
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      fireEvent.submit(form);
+    });
+    await waitFor(() => expect(readiness).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('回焦无法读取时区分连接失败、失权和失效地址，授权恢复后不复活旧草稿', async () => {
+    const readiness = vi.fn()
+      .mockResolvedValueOnce(Response.json(repairs()))
+      .mockRejectedValueOnce(new TypeError('fixture offline'))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(Response.json(repairs([], [])))
+      .mockImplementation(async () => Response.json(repairs()));
+    const { user, writes } = openRepair(`${receiptRepair}&repairRef=${receiptFacts[1].ref}`, {
+      readiness, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
+    await user.type(within(await screen.findByRole('dialog')).getByLabelText('责任人'), '失权前草稿');
+    for (const message of [
+      '暂时无法核验数据缺口修复目标，请重试。',
+      '当前权限无法查看该数据缺口修复目标。',
+      '无法查看指定的数据缺口修复目标。',
+    ]) {
+      act(() => window.dispatchEvent(new Event('focus')));
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '登记 Data Gap' })).not.toBeInTheDocument();
+    }
+    act(() => window.dispatchEvent(new Event('focus')));
+    const register = await screen.findByRole('button', { name: '登记 Data Gap' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.click(register);
+    expect(within(await screen.findByRole('dialog')).getByLabelText('责任人')).toHaveValue('');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('切换同号事实后，晚到的旧目标重验不复活原草稿', async () => {
+    let answer!: (response: Response) => void;
+    const late = new Promise<Response>((resolve) => { answer = resolve; });
+    const readiness = vi.fn().mockResolvedValueOnce(Response.json(repairs())).mockReturnValueOnce(late)
+      .mockImplementation(async () => Response.json(repairs()));
+    const path = `${receiptRepair}&repairRef=`;
+    const { router, user, writes } = openRepair(path + receiptFacts[1].ref, {
+      readiness, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '登记 Data Gap' }));
+    await user.type(within(await screen.findByRole('dialog')).getByLabelText('责任人'), '旧目标草稿');
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readiness).toHaveBeenCalledTimes(2));
+    await act(async () => router.navigate(path + receiptFacts[0].ref));
+    expect(await screen.findByText('订单甲')).toBeVisible();
+    await act(async () => answer(Response.json(repairs())));
+    expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await act(async () => router.navigate(-1));
+    expect(await screen.findByText('订单乙')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    expect(within(await screen.findByRole('dialog')).getByLabelText('责任人')).toHaveValue('');
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each([
+    { method: 'PATCH', action: '编辑及流转', submit: '保存缺口', message: '数据缺口已结案' },
+    { method: 'DELETE', action: '删除', submit: '确认删除', message: '数据缺口已删除' },
+  ])('精确目标 $method 成功后展示回执且最多写入一次', async ({ method, action, submit, message }) => {
+    let answer!: () => void;
+    const commit = new Promise<void>((resolve) => { answer = resolve; });
+    let completed = false;
+    const writeGap = vi.fn(async (actualMethod: string, body: string) => {
+      expect(actualMethod).toBe(method);
+      if (method === 'PATCH') expect(JSON.parse(body)).toMatchObject({ status: 'RESOLVED' });
+      await commit;
+      completed = true;
+      return method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json({ ...gapDetail, status: 'RESOLVED' });
+    });
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      readiness: () => Response.json(repairs(completed ? [] : [251])),
+      readGap: () => !completed ? Response.json(gapDetail) : method === 'DELETE'
+        ? new Response(null, { status: 404 }) : Response.json({ ...gapDetail, status: 'RESOLVED' }),
+      writeGap,
+    });
+    await user.click(await screen.findByRole('button', { name: action }));
+    const dialog = within(await screen.findByRole('dialog'));
+    if (method === 'PATCH') await user.selectOptions(dialog.getByLabelText('处理状态'), 'RESOLVED');
+    const button = dialog.getByRole('button', { name: submit });
+    await user.dblClick(button);
+    expect(writeGap).toHaveBeenCalledTimes(1);
+    await act(async () => answer());
+
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: action })).not.toBeInTheDocument();
+    expect(screen.queryByText('无法查看指定的数据缺口修复目标。')).not.toBeInTheDocument();
+    expect(writes().map(([url, init]) => [url, init?.method])).toEqual([[`${gapsPath}/251`, method]]);
+  });
+
+  it('切换目标后忽略旧缺口迟到的删除回执', async () => {
+    let answer!: (response: Response) => void;
+    const late = new Promise<Response>((resolve) => { answer = resolve; });
+    const { router, user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      writeGap: () => late,
+    });
+    await user.click(await screen.findByRole('button', { name: '删除' }));
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await act(async () => router.navigate(`${receiptRepair}&repairRef=${receiptFacts[0].ref}`));
+    expect(await screen.findByText('订单甲')).toBeVisible();
+    await act(async () => answer(new Response(null, { status: 204 })));
+    expect(screen.getByText('订单甲')).toBeVisible();
+    expect(screen.queryByText('数据缺口已删除')).not.toBeInTheDocument();
+    expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(1);
   });
 });
 
