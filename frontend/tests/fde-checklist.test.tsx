@@ -150,11 +150,19 @@ function fixture(admin: boolean, { populated = false, rejectCompletion = false, 
 
 describe('FDE 核对表与过程档案', () => {
   it.each([
-    { decision: '舍弃', nextBack: -1 }, { decision: '继续编辑', nextBack: -1 }, { decision: '舍弃', nextBack: -2 },
-  ])('R6 连续后退确认后选择$decision仍按原意处理（第二次 $nextBack）', async ({ decision, nextBack }) => {
+    { decision: '舍弃', nextBack: -1, oldest: '/system/settings' },
+    { decision: '继续编辑', nextBack: -1, oldest: '/system/settings' },
+    { decision: '舍弃', nextBack: -2, oldest: '/system/settings' },
+    { decision: '舍弃', nextBack: -2, oldest: '/fde/checklists?tab=older' },
+    { decision: '继续编辑', nextBack: -2, oldest: '/fde/checklists?tab=older' },
+  ])('连续后退确认后选择$decision仍按原意处理（第二次 $nextBack，最早 $oldest）', async ({ decision, nextBack, oldest }) => {
     fixture(true);
-    const router = openRoute('/fde/checklists', ['/system/settings', '/system/organization']);
+    const router = openRoute('/fde/checklists?tab=latest', [oldest, '/system/organization']);
     const originalKey = router.state.location.key;
+    await act(async () => { await router.navigate(-1); });
+    const firstTargetKey = router.state.location.key;
+    expect(firstTargetKey).not.toBe(originalKey);
+    await act(async () => { await router.navigate(1); });
     expect(await screen.findByRole('heading', { name: 'FDE 入企治理里程碑核对表', level: 1 })).toBeVisible();
     fireEvent.click(await screen.findByRole('button', { name: originalTitle }));
     const drawer = within(await screen.findByRole('dialog', { name: '核对项留痕' }));
@@ -176,14 +184,17 @@ describe('FDE 核对表与过程档案', () => {
         expect(title).not.toBeInTheDocument();
       });
       expect(router.state.location.key).toBe(originalKey);
+      expect(router.state.location.search).toBe('?tab=latest');
       expect(note).toHaveValue('连续后退的留痕草稿');
     } else {
       expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
       expect(router.state.historyAction).toBe('POP');
       expect(router.state.location.pathname).toBe('/system/organization');
+      expect(router.state.location.key).toBe(firstTargetKey);
       expect(screen.queryByRole('dialog', { name: '核对项留痕' })).not.toBeInTheDocument();
       await act(async () => { await router.navigate(1); });
       expect(router.state.location.key).toBe(originalKey);
+      expect(router.state.location.search).toBe('?tab=latest');
     }
   });
 

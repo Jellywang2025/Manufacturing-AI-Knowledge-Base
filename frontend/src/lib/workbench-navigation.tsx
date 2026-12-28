@@ -42,10 +42,15 @@ export function WorkbenchNavigationProvider({ children }: { children: ReactNode 
       bypass,
     };
   }, []);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) =>
-    !permitted.current && currentLocation.pathname !== nextLocation.pathname && Boolean(guard.current?.active()));
-  const currentBlocker = useRef(blocker);
   const confirmation = useRef<{ guard: LeaveGuard } | null>(null);
+  const blocker = useBlocker(({ currentLocation, nextLocation, historyAction }) => {
+    // 确认未决时，同页历史条目也必须留在原位置，才能执行第一次后退。
+    const pendingHistoryMove = historyAction === 'POP' && confirmation.current?.guard === guard.current
+      && currentLocation.key !== nextLocation.key;
+    return !permitted.current && (currentLocation.pathname !== nextLocation.pathname || pendingHistoryMove)
+      && Boolean(guard.current?.active());
+  });
+  const currentBlocker = useRef(blocker);
   useLayoutEffect(() => { currentBlocker.current = blocker; }, [blocker]);
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
