@@ -54,7 +54,7 @@ from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.ontology.ruling_service import READ as RULING_READ
 from app.modules.ontology.ruling_service import ruling_history_fields
 from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.audit_history import visible_audit
+from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
 
@@ -143,6 +143,7 @@ def history(
     kind: Annotated[str | None, Query(min_length=1, max_length=40)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    sort: Annotated[list[HistoryTimeSort] | None, Query(max_length=1)] = None,
 ) -> HistoryPage:
     response.headers["Cache-Control"] = "no-store"
     branches = []
@@ -394,8 +395,9 @@ def history(
     data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
     # 一个分支的 kind 为常量，跳过它可缩短深页排序键。
     kind_order = (("kind", False),) if len(branches) > 1 else ()
+    newest_first = sort != ["created_at:asc"]
     rows, total = counted_page(
-        db, data, (("created_at", True), *kind_order, ("id", True),
+        db, data, (("created_at", newest_first), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
         limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind == "contract",
     )

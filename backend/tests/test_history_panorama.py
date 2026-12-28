@@ -66,6 +66,78 @@ def test_audit_history_has_a_filtered_total_even_on_an_empty_page(
         assert response.headers["X-Total-Count"] == "2"
 
 
+@pytest.mark.parametrize("postgres", [False, pytest.param(True, marks=pytest.mark.slow)])
+def test_history_time_sort_is_global_stable_and_authorized(
+    postgres: bool, open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (qa_database() if postgres else nullcontext()) as url:
+        if url:
+            monkeypatch.setenv("DATABASE_URL", url)
+            monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
+        with open_client() as client:
+            root = admin_token(client, isolated_env)
+            workspace = create_workspace(client, root, "sort-history", "排序历史厂")
+            other = create_workspace(client, root, "sort-other", "排序隔离厂")
+            fde = headers(root, workspace["id"])
+            department = create_department(client, fde, "审计")
+            role = create_role(client, fde, role_payload("ALL", permissions=["system:audit:read"]))
+            create_employee(client, fde, employee_payload("history-sorter", department["id"], role["id"]))
+            auth = headers(login(client, "history-sorter", EMPLOYEE_PASSWORD)["access_token"], workspace["id"])
+            oldest = datetime(2026, 12, 1, tzinfo=UTC)
+            newest = oldest + timedelta(days=1)
+            action = "ingestion.batch.completed"
+            app = client.app
+            assert isinstance(app, FastAPI)
+            with app.state.session_factory() as db:
+                rows = [
+                    AuditLog(workspace_id=workspace["id"], action=action, created_at=at)
+                    for at in (newest, oldest, oldest)
+                ]
+                db.add_all([*rows, AuditLog(workspace_id=other["id"], action=action, created_at=oldest),
+                            AuditLog(workspace_id=workspace["id"], action="role.update", created_at=oldest)])
+                db.flush()
+                latest, first, second = [row.id for row in rows]
+                db.commit()
+
+            endpoints = [
+                (f"{API}/workspaces/{workspace['id']}/history", {"category": "audit", "status": action}),
+                (f"{API}/system/audit-logs", {"action": action}),
+            ]
+            for path, filters in endpoints:
+                for sort, expected in [
+                    ({}, [latest, second, first]),
+                    ({"sort": "created_at:asc"}, [second, first, latest]),
+                    ({"sort": "created_at:desc"}, [latest, second, first]),
+                ]:
+                    found = []
+                    for offset in range(4):
+                        response = client.get(path, headers=auth, params={**filters, **sort, "limit": 1, "offset": offset})
+                        assert_status(response, 200)
+                        payload = response.json()
+                        if isinstance(payload, list):
+                            assert response.headers["X-Total-Count"] == "3"
+                        else:
+                            assert payload["total"] == 3
+                            payload = payload["items"]
+                        found.extend(row["id"] for row in payload)
+                    assert found == expected
+                for invalid in ("id:asc", "created_at:ASC", "created_at", ""):
+                    assert_status(client.get(path, headers=auth, params={**filters, "sort": invalid}), 422)
+                repeated = [*filters.items(), ("sort", "created_at:asc"), ("sort", "created_at:desc")]
+                assert_status(client.get(path, headers=auth, params=repeated), 422)
+
+            with app.state.session_factory() as db:
+                db.execute(delete(RolePermission).where(RolePermission.role_id == role["id"]))
+                db.commit()
+            for path, filters in endpoints:
+                response = client.get(path, headers=auth, params={**filters, "sort": "created_at:asc"})
+                if path.endswith("/audit-logs"):
+                    assert_status(response, 403)
+                else:
+                    assert_status(response, 200)
+                    assert response.json()["items"] == []
+
+
 
 @pytest.mark.parametrize("all_company", [False, True])
 def test_local_history_count_rechecks_permission_at_query_time(
