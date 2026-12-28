@@ -164,11 +164,15 @@ function contractPage(records: ContractRecord[], options: RequestOptions, total:
   return records;
 }
 
+const fixtureBinding = (id: number) => ({ evidence_id: id, binding: id.toString(16).padStart(64, '0') });
+
 function receiptRow(record: ContractRecord, group: ContractRecord[], mappingVersion = 1): ContractRecord {
   return {
     ...record, documents: [],
     analysis_receipt: { mapping_version_id: mappingVersion, references: group.flatMap((owner) =>
-      owner.documents.map(({ id }) => ({ document_id: id, record_id: String(owner.id), document_version: '1' }))) },
+      owner.documents.map(({ id }) => ({
+        document_id: id, record_id: String(owner.id), document_version: '1', evidence_bindings: [fixtureBinding(id)],
+      }))) },
   };
 }
 
@@ -219,6 +223,7 @@ const contractDocuments = [{ id: 51, filename: '读取权限会变化.pdf' }, { 
 const siblingDocument = { id: 53, filename: '同号另一份合同的依据.pdf' };
 const runWithDocuments: AnalysisRun = {
   ...sameNumberResult,
+  contract_evidence_basis: [...contractDocuments, siblingDocument].map(({ id }) => fixtureBinding(id)),
   attribution: { row_index: 1, reason: '合同台账与依据', evidence_indices: [2, 1, 3] },
   evidence: [...sameNumberResult.evidence, ...[...contractDocuments, siblingDocument].map(({ id, filename }, index) => ({
     kind: 'document' as const, document_id: id, evidence_id: id, filename, document_version: '1',
@@ -250,7 +255,10 @@ test.each([0, 201])('末次核准前撤回另一合同原件时无需重复精�
     return contractPage([{
       ...record, analysis_receipt: {
         mapping_version_id: 1,
-        references: contractDocuments.map(({ id }) => ({ document_id: id, record_id: String(record.id), document_version: '1' })),
+        references: contractDocuments.map(({ id }) => ({
+          document_id: id, record_id: String(record.id), document_version: '1',
+          evidence_bindings: [fixtureBinding(id)],
+        })),
       },
     }], options, 1);
   });
@@ -292,9 +300,12 @@ test('回执只保留同记录且与快照版次一致的原件标识', async ()
       ...record, documents: [], analysis_receipt: {
         mapping_version_id: 1,
         references: [
-          { document_id: contractDocuments[0].id, record_id: String(record.id), document_version: '2' },
-          { document_id: contractDocuments[1].id, record_id: String(record.id), document_version: '1' },
-          { document_id: siblingDocument.id, record_id: String(record.id), document_version: '1' },
+          { document_id: contractDocuments[0].id, record_id: String(record.id), document_version: '2',
+            evidence_bindings: [fixtureBinding(contractDocuments[0].id)] },
+          { document_id: contractDocuments[1].id, record_id: String(record.id), document_version: '1',
+            evidence_bindings: [fixtureBinding(contractDocuments[1].id)] },
+          { document_id: siblingDocument.id, record_id: String(record.id), document_version: '1',
+            evidence_bindings: [fixtureBinding(siblingDocument.id)] },
         ],
       },
     }], options, 1);
@@ -427,7 +438,49 @@ test('合同精读遇到登录失效时终止交付', async () => {
   await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
   expect(await screen.findByText('当前登录已失效')).toBeVisible();
   expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: '合同执行与逾期回款归因' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /核对合同依据/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '保存报告' })).not.toBeInTheDocument();
 });
+
+test.each(['改绑', '换正式依据', '旧快照', '重复依据身份'])(
+  '分析生成后、台账首页前%s时，不交付原依据且保留同号有权事实', async (change) => {
+    const [moved, unchanged] = contractDocuments;
+    const record = { ...contractRows[1], documents: change === '改绑' ? [moved, unchanged, siblingDocument] : contractDocuments };
+    const sibling = { ...contractRows[0], documents: change === '改绑' ? [] : [siblingDocument] };
+    const run = {
+      ...runWithDocuments,
+      attribution: { row_index: 0, reason: '同号第一份合同的归因', evidence_indices: [4, 0] },
+      contract_evidence_basis: [
+        { evidence_id: moved.id, binding: 'a'.repeat(64) },
+        { evidence_id: unchanged.id, binding: 'b'.repeat(64) },
+        ...(change === '旧快照' ? [] : [{ evidence_id: siblingDocument.id, binding: 'c'.repeat(64) }]),
+      ],
+    };
+    if (change === '重复依据身份') run.contract_evidence_basis.push({
+      evidence_id: siblingDocument.id, binding: 'd'.repeat(64),
+    });
+    open(run, record.contract_no, true, String(record.id), (path, options) => {
+      if (path !== exactContractPath) return contractPage([record, sibling], options, 2);
+      const current = receiptRow(record, [record, sibling]);
+      if (!current.analysis_receipt) throw new Error('应有回执');
+      current.analysis_receipt.references = current.analysis_receipt.references.map((entry) => ({
+        ...entry, evidence_bindings: entry.document_id === siblingDocument.id
+          ? [{ evidence_id: change === '换正式依据' ? 99 : siblingDocument.id,
+            binding: (change === '改绑' ? 'd' : 'c').repeat(64) }]
+          : run.contract_evidence_basis.filter(({ evidence_id }) => evidence_id === entry.document_id),
+      }));
+      return contractPage([current], options, 1);
+    });
+    await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+    const target = within(await screen.findByRole('region', contractTarget));
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByRole('button', { name: unchanged.filename })).toBeVisible();
+    expect(target.queryByRole('button', { name: siblingDocument.filename })).not.toBeInTheDocument();
+    expect(screen.queryAllByText(siblingDocument.filename)).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: '核对合同依据 · 合同第 3 份凭据' })).not.toBeInTheDocument();
+  },
+);
 
 test('无台账查询权限时沿用场景服务返回的有权依据', async () => {
   const api = open(runWithDocuments, '0005+&', true, 'newer-record');

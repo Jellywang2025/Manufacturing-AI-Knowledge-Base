@@ -621,6 +621,39 @@ def test_ac03_receivables_validate_book_values_and_prune_confidential_model_inpu
     assert MODEL_ADVICE in restricted["narrative"]
 
 
+@pytest.mark.case_account_logins("chair", "employee")
+def test_ac03_live_receivables_binds_only_authorized_contract_evidence(playbook_case: PlaybookCase) -> None:
+    case = playbook_case
+    run = run_analysis(case, case.chair, COLLECTION)
+    anchor = formal_anchor(run, case.documents["public"])
+    (basis,) = [
+        item for item in run["contract_evidence_basis"] if item["evidence_id"] == anchor["evidence_id"]
+    ]
+    assert set(basis) == {"evidence_id", "binding"}
+    assert re.fullmatch(r"[0-9a-f]{64}", basis["binding"])
+    exposes_record = case.contract_record in serialized(run)
+    assert not exposes_record
+    receipt = case.client.get(f"{API}/knowledge/contracts", headers=case.chair.auth, params={
+        "contract_no": "HT-88", "record_id": case.contract_record, "analysis_receipt": "true",
+    })
+    checked(receipt, 200)
+    (record,) = receipt.json()
+    (reference,) = [
+        item for item in record["analysis_receipt"]["references"] if item["document_id"] == anchor["document_id"]
+    ]
+    assert reference["record_id"] == case.contract_record
+    assert reference["document_version"] == anchor["document_version"]
+    matches = basis in reference["evidence_bindings"]
+    assert matches
+    assert "contract_record_id" not in anchor
+
+    limited = run_analysis(case, case.employee, COLLECTION)
+    formal_anchor(limited, case.documents["public"])
+    assert not limited.get("contract_evidence_basis")
+    exposes_record = case.contract_record in serialized(limited)
+    assert not exposes_record
+
+
 @pytest.mark.case_account_logins("chair", "employee", "outsider", "domain_denied")
 def test_ac03_rejects_unapproved_query_input_and_sensitive_domain_without_side_effects(
     playbook_case: PlaybookCase,
