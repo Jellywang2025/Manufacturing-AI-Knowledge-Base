@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/app/App';
 import type { DataGap, QualityRun, Reconciliation } from '../src/features/ingestion/quality-and-gap/api';
@@ -25,6 +25,164 @@ const receiptGap: DataGap = {
   owner_name: '仓库经办人', gap_type: 'missing_receipt_date', status: 'OPEN',
   supplement_row_count: 0, supplement_table: null,
 };
+
+const repairRoot = '/data/quality?section=gaps&gapStatus=open&workspace=1';
+const receiptRepair = `${repairRoot}&repairCode=missing_receipt_date`;
+const gapDetail = { ...receiptGap, id: 251, workspace_id: 1, title: '深页签收缺口' };
+const receiptFacts = [
+  { ref: 'a'.repeat(64), sales_order_no: '订单甲', shipment_no: '同号出库' },
+  { ref: 'b'.repeat(64), sales_order_no: '订单乙', shipment_no: '同号出库' },
+];
+const allocationFact = { ref: 'c'.repeat(64), work_order_no: '待分配工单' };
+const readinessPath = '/api/v1/services/mcp/readiness';
+const gapsPath = `${prefix}/data-gaps`;
+const isGapPageRead = (url: string) => url === gapsPath || url.startsWith(`${gapsPath}/`);
+function repairs(gapIds = [251], facts = receiptFacts) {
+  return { repair_targets: [
+    { code: 'missing_receipt_date', gap_ids: gapIds, facts },
+    { code: 'missing_production_allocation', gap_ids: [], facts: [allocationFact] },
+  ] };
+}
+
+function openRepair(path: string, {
+  permissions = ['mcp:publish', 'ingestion:gap:read'], readiness = () => Response.json(repairs()),
+  readGap = () => Response.json(gapDetail),
+}: { permissions?: string[]; readiness?: () => Response | Promise<Response>; readGap?: () => Response } = {}) {
+  const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === '/api/v1/auth/me') return Response.json({
+      username: '合成核对员', workspace_id: 1, user_id: 2, is_fde_admin: false, permissions,
+    });
+    if (url === '/api/v1/workspaces') return Response.json([{ id: 1, name: '一厂', code: 'factory-a' }]);
+    if (url === readinessPath) return readiness();
+    if (url === `${prefix}/data-gaps/251`) return readGap();
+    if (url === `${prefix}/data-gaps` && options?.method === 'GET') return Response.json([receiptGap]);
+    if (url === `${gapsPath}?status=OPEN&limit=1` || url === `${gapsPath}?status=IN_PROGRESS&limit=1`) {
+      return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    }
+    if (url === `${prefix}/quality/checks/latest`) return Response.json(null);
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetch);
+  sessionStorage.setItem('makb.session', 'repair-fixture');
+  const router = createMemoryRouter([{ path: '*', element: <App /> }], { initialEntries: [path] });
+  render(<RouterProvider router={router} />);
+  return { fetch, router, user: userEvent.setup(), writes: () => fetch.mock.calls.filter(([, init]) => init?.method !== 'GET') };
+}
+
+describe('MCP 黄灯目标', () => {
+  it('登记与事实共存时，精确读取深页缺口，不读首页替代，也不写入', async () => {
+    const { fetch, writes } = openRepair(`${receiptRepair}&gapId=251`);
+    expect(await screen.findByRole('heading', { name: gapDetail.title })).toBeVisible();
+    expect(screen.queryByText(receiptGap.title)).not.toBeInTheDocument();
+    expect(screen.queryByText('订单甲')).not.toBeInTheDocument();
+    const checks = fetch.mock.calls.filter(([url]) => url === readinessPath || isGapPageRead(url));
+    expect(checks.map(([url]) => url)).toEqual([readinessPath, `${prefix}/data-gaps/251`]);
+    expect(checks.every(([, init]) => init?.cache === 'no-store' && new Headers(init.headers).get('X-Workspace-Id') === '1')).toBe(true);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each([
+    { code: 'missing_receipt_date', ref: receiptFacts[1].ref, label: '订单乙', number: '同号出库' },
+    { code: 'missing_production_allocation', ref: allocationFact.ref, label: '待分配工单', number: '待分配工单' },
+  ])('只读业务核对所选实时事实 $code', async ({ code, ref, label, number }) => {
+    const { fetch, writes } = openRepair(`${repairRoot}&repairCode=${code}&repairRef=${ref}`, {
+      permissions: ['mcp:publish', 'ingestion:quality:read'], readiness: () => Response.json(repairs([])),
+    });
+    expect(await screen.findByText(label)).toBeVisible();
+    expect(screen.getByText(number)).toBeVisible();
+    expect(screen.queryByText('订单甲')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登记 Data Gap' })).not.toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => isGapPageRead(url))).toBe(false);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('写权者须主动打开登记并人工确认，事实只预填可读的业务信息', async () => {
+    const { user, writes } = openRepair(`${receiptRepair}&repairRef=${receiptFacts[1].ref}`, {
+      permissions: ['mcp:publish', 'ingestion:gap:write'],
+    });
+    expect(await screen.findByText('订单乙')).toBeVisible();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '登记 Data Gap' }));
+    expect(drawer.getByLabelText('缺口类型')).toHaveValue('missing_receipt_date');
+    expect(drawer.getByLabelText<HTMLTextAreaElement>('影响范围').value).toContain('订单乙');
+    expect(drawer.queryByLabelText('目标原始表')).not.toBeInTheDocument();
+    expect(drawer.queryByLabelText('目标字段')).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each([
+    { name: '缺少目标', path: receiptRepair, checked: false },
+    { name: '缺少代码', path: `${repairRoot}&gapId=251`, checked: false },
+    { name: '登记与事实冲突', path: `${receiptRepair}&gapId=251&repairRef=${receiptFacts[0].ref}`, checked: false },
+    { name: '重复参数', path: `${receiptRepair}&gapId=251&gapId=251`, checked: false },
+    { name: '非法值', path: `${receiptRepair}&gapId=-251`, checked: false },
+    { name: '伪造编号', path: `${receiptRepair}&gapId=252`, checked: true },
+    { name: '类型不匹配', path: `${repairRoot}&repairCode=missing_production_allocation&gapId=251`, checked: true },
+  ])('拒绝 $name，不回退普通台账', async ({ path, checked }) => {
+    const { fetch, writes } = openRepair(path);
+    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(fetch.mock.calls.some(([url]) => url === readinessPath)).toBe(checked);
+    expect(fetch.mock.calls.some(([url]) => isGapPageRead(url))).toBe(false);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('工作台拒绝错空间并保持零目标请求', async () => {
+    const { fetch, writes } = openRepair(`${receiptRepair.replace('workspace=1', 'workspace=2')}&gapId=251`);
+    expect(await screen.findByText('403 · 无法访问链接指定的企业工作空间')).toBeVisible();
+    expect(fetch.mock.calls.some(([url]) => url === readinessPath || isGapPageRead(url))).toBe(false);
+    expect(fetch.mock.calls.filter(([url]) => url.startsWith(`${gapsPath}?`)).every(([, init]) =>
+      new Headers(init?.headers).get('X-Workspace-Id') === '1')).toBe(true);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('没有发布权限时拒绝精确修复，普通入口仍保留原读权', async () => {
+    const { fetch, router, writes } = openRepair(`${receiptRepair}&gapId=251`, { permissions: ['ingestion:gap:read'] });
+    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(screen.queryByText(receiptGap.title)).not.toBeInTheDocument();
+    await act(async () => router.navigate(repairRoot));
+    expect(await screen.findByRole('heading', { name: receiptGap.title })).toBeVisible();
+    expect(fetch.mock.calls.some(([url]) => url === readinessPath || url === `${prefix}/data-gaps/251`)).toBe(false);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each([
+    { name: '已解决', readGap: () => Response.json({ ...gapDetail, status: 'RESOLVED' }) },
+    { name: '工作空间不符', readGap: () => Response.json({ ...gapDetail, workspace_id: 2 }) },
+    { name: '类型不符', readGap: () => Response.json({ ...gapDetail, gap_type: 'custom' }) },
+    { name: '编号不符', readGap: () => Response.json({ ...gapDetail, id: 1 }) },
+    { name: '权威详情拒绝', readGap: () => new Response(null, { status: 403 }) },
+  ])('就绪仍列出但详情回执 $name 时拒绝', async ({ readGap }) => {
+    const { fetch, writes } = openRepair(`${receiptRepair}&gapId=251`, { readGap });
+    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    expect(fetch.mock.calls.some(([url]) => url === `${prefix}/data-gaps/251`)).toBe(true);
+    expect(screen.queryByText(gapDetail.title)).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('回焦、历史页签与晚到响应不保留旧事实或未保存的登记', async () => {
+    let answer!: (response: Response) => void;
+    const late = new Promise<Response>((resolve) => { answer = resolve; });
+    const readiness = vi.fn().mockResolvedValueOnce(Response.json(repairs())).mockReturnValueOnce(late)
+      .mockResolvedValue(Response.json({ repair_targets: [] }));
+    const path = `${receiptRepair}&repairRef=${receiptFacts[1].ref}`;
+    const { router, user, writes } = openRepair(path, {
+      readiness, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    expect(await screen.findByText('订单乙')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '登记 Data Gap' }));
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readiness).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await act(async () => router.navigate(`${path}&history.panel=1`));
+    await act(async () => router.navigate(-1));
+    expect(await screen.findByText('无法查看指定的数据缺口修复目标。')).toBeVisible();
+    await act(async () => answer(Response.json(repairs())));
+    expect(screen.queryByText('订单乙')).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+  });
+});
 
 function summary(id: number, supplemented: boolean, issueCount: number): QualityRun {
   const pass_rate = supplemented ? 100 : 75;

@@ -138,6 +138,13 @@ test('仅有四字段的同类型关系源须明确二次确认才保存空密�
   await user.clear(editor.getByLabelText('数据源名称'));
   await user.type(editor.getByLabelText('数据源名称'), '合成无密码订单库');
   await user.type(editor.getByLabelText('连接地址'), 'postgresql://reader@synthetic.local/erp');
+  await user.click(editor.getByRole('button', { name: '测试连通' }));
+  expect(await screen.findByText('只读连接测试通过')).toBeVisible();
+  const probes = requests.mock.calls.filter(([url, init]) => url.endsWith('/ingestion/datasources/test') && init?.method === 'POST');
+  expect(probes).toHaveLength(1);
+  expect(JSON.parse(String(probes[0][1]?.body))).toMatchObject({ db_type: 'postgresql', password: '' });
+  expect(saves()).toHaveLength(0);
+  expect(screen.queryByRole('dialog', { name: '确认无密码保存' })).not.toBeInTheDocument();
   await user.click(editor.getByRole('button', { name: '保存数据源' }));
   const confirmation = await screen.findByRole('dialog', { name: '确认无密码保存' });
   expect(confirmation).toHaveTextContent(/清空或覆盖原有密码/);

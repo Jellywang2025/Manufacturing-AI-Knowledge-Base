@@ -333,6 +333,27 @@ test('资料删除失败保留原详情，之后进入列表也无成功提示',
   expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
 });
 
+test('后退留在同一资料空间的过滤列表，已删除资料在晚到的 204 后重新读取', async () => {
+  const operation = mutationCases[0];
+  const destination = '/knowledge/library' + filteredLibrary;
+  const fixture = openLibraryMutation(operation, { initialEntries: [destination, '/knowledge/library/21?space=11'] });
+  await submitLibraryMutation(fixture.user, operation);
+  await waitFor(() => expect(fixture.events).toContain('写入发出'));
+  const readsBeforeBack = fixture.events.filter((event) => event === '原列表').length;
+  await act(async () => fixture.router.navigate(-1));
+  expect(screen.getByLabelText('资料地址').textContent).toBe(destination);
+  expect(await screen.findByRole('link', { name: filename })).toBeVisible();
+  expect(fixture.events.filter((event) => event === '原列表')).toHaveLength(readsBeforeBack + 1);
+
+  await act(async () => fixture.confirmSuccess());
+  await act(async () => fixture.refreshDestination());
+  expect(await screen.findByRole('link', { name: '最新交付清单.pdf' })).toBeVisible();
+  expect(fixture.events.slice(fixture.events.indexOf('写入成功回执') + 1)).toContain('目标列表刷新');
+  expect(screen.queryByRole('link', { name: filename })).not.toBeInTheDocument();
+  expect(screen.getByLabelText('资料地址').textContent).toBe(destination);
+  expect(screen.queryByText(operation.notice, { exact: true })).not.toBeInTheDocument();
+});
+
 test('删除后的目标导航被取消，随后主动到达不显示旧提示', async () => {
   const operation = mutationCases[0];
   const guard = { active: true, stopped: 0 };

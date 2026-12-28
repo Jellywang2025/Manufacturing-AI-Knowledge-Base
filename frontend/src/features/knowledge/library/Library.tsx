@@ -1,7 +1,7 @@
 import { WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { FileText } from 'lucide-react';
 import { Select } from 'antd';
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ContextType } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ContextType } from 'react';
 import { Link, UNSAFE_DataRouterContext, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
@@ -30,6 +30,36 @@ type DocumentHandoff = DocumentChange & {
 };
 let pendingDocumentHandoff: DocumentHandoff | undefined;
 
+type DocumentListRevision = { getSnapshot: () => number; subscribe: (listener: () => void) => () => void; refresh: () => void };
+const listRevisions = new WeakMap<Api, Map<number, DocumentListRevision>>();
+
+function listRevision(api: Api, spaceId: number) {
+  // Api 的身份已绑定当前登录会话及企业工作空间。删除回执只更新原资料空间。
+  let spaces = listRevisions.get(api);
+  if (!spaces) {
+    spaces = new Map();
+    listRevisions.set(api, spaces);
+  }
+  let state = spaces.get(spaceId);
+  if (!state) {
+    let revision = 0;
+    const listeners = new Set<() => void>();
+    state = {
+      getSnapshot: () => revision,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      refresh() {
+        revision += 1;
+        for (const listener of listeners) listener();
+      },
+    };
+    spaces.set(spaceId, state);
+  }
+  return state;
+}
+
 function navigateWithDocumentNotice(router: LibraryRouter, change: DocumentChange, search: string) {
   const sourceKey = router.state.location.key;
   pendingDocumentHandoff?.clear();
@@ -38,6 +68,8 @@ function navigateWithDocumentNotice(router: LibraryRouter, change: DocumentChang
   pendingDocumentHandoff = handoff;
   change.scope.addEventListener('abort', clear, { once: true });
   void router.navigate({ pathname: change.targetPathname, search }, { replace: true }).catch(clear);
+  const destination = router.state.navigation.location ?? router.state.location;
+  return destination.key !== sourceKey && destination.pathname === change.targetPathname && destination.search === search;
 
   function clear() {
     if (pendingDocumentHandoff === handoff) pendingDocumentHandoff = undefined;
@@ -146,13 +178,13 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
   function finishDocumentChange(targetPathname: string, kind: DocumentChangeKind) {
     const current = activeLocation.current;
     if (!current || current.location !== location || current.api !== api || current.workspaceId !== workspaceId ||
-      workspaceId === undefined || signal?.aborted) return;
+      workspaceId === undefined || signal?.aborted) return false;
     if (!router || !signal) {
       void navigate(`${targetPathname}${spaceQuery}`, { replace: true });
-      return;
+      return true;
     }
-    if (router.state.location.key !== location.key || router.state.navigation.state !== 'idle') return;
-    navigateWithDocumentNotice(router, { workspaceId, targetPathname, kind, scope: signal }, spaceQuery);
+    if (router.state.location.key !== location.key || router.state.navigation.state !== 'idle') return false;
+    return navigateWithDocumentNotice(router, { workspaceId, targetPathname, kind, scope: signal }, spaceQuery);
   }
   const noticeText = typeof notice === 'object'
     ? notice.locationKey === location.key && notice.workspaceId === workspaceId && notice.scope === signal && !signal.aborted
@@ -208,8 +240,13 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
           {!detail.error && <ResourceState state={detail}>{(item) =>
             <DocumentDetail key={`${workspace.id}:${item.id}`} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
               canOpenContracts={canReadMapping(profile)} replace={canUpload ? replace : undefined}
-              onChanged={refresh} onReplaced={(id) => finishDocumentChange(`${libraryPath}/${id}`, 'replaced')}
-              onDeleted={() => finishDocumentChange(libraryPath, 'deleted')}
+              onChanged={refresh} onReplaced={(id) => { finishDocumentChange(`${libraryPath}/${id}`, 'replaced'); }}
+              onDeleted={() => {
+                if (signal?.aborted) return;
+                // 正常返回的列表会自行读取，只有当前页面未切往目标时才失效原资料空间的列表。
+                const navigated = finishDocumentChange(libraryPath, 'deleted');
+                if (!navigated && item.space_id !== undefined) listRevision(api, item.space_id).refresh();
+              }}
               onReview={() => { if (active) setReviewScope({ spaceId: active.id, documentId: item.id }); }} />
           }</ResourceState>}
         </WorkbenchDrawer>}
@@ -237,7 +274,9 @@ function DocumentList({ api, spaceId, current, spaceQuery, revision, search, set
   const query = new URLSearchParams({ limit: String(size), offset: String((page - 1) * size) });
   if (keyword.trim()) query.set('q', keyword.trim());
   if (Object.hasOwn(statusNames, status)) query.set('status', status);
-  const state = usePagedResource<LibraryDocument>(api, `${spacesPath}/${spaceId}/documents?${query}`, revision);
+  const deletion = listRevision(api, spaceId);
+  const deletionRevision = useSyncExternalStore(deletion.subscribe, deletion.getSnapshot);
+  const state = usePagedResource<LibraryDocument>(api, `${spacesPath}/${spaceId}/documents?${query}`, revision + deletionRevision);
 
   function update(values: Record<string, string | undefined>) {
     const next = new URLSearchParams(search);
