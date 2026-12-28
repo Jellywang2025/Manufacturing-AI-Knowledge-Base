@@ -7,10 +7,10 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 // 由后端同一业务用例提供本机 Chrome、Playwright 及真实回环地址。
 // 默认前端单测环境没有该浏览器，单独登记跳过。
 type Locator = {
-  click(): Promise<void>;
-  hover(): Promise<void>;
+  click(options?: { timeout?: number; position?: { x: number; y: number } }): Promise<void>;
+  hover(options?: { timeout?: number }): Promise<void>;
   fill(value: string): Promise<void>;
-  getAttribute(name: string): Promise<string | null>;
+  getAttribute(name: string, options?: { timeout?: number }): Promise<string | null>;
   getByRole(role: string, options: { name: string; exact?: boolean }): Locator;
   getByText(text: string, options?: { exact: boolean }): Locator;
   locator(selector: string): Locator;
@@ -22,7 +22,7 @@ type Locator = {
   first(): Locator;
   innerText(): Promise<string>;
   press(key: string): Promise<void>;
-  waitFor(options?: { state: 'visible' | 'hidden' }): Promise<void>;
+  waitFor(options?: { state?: 'visible' | 'hidden'; timeout?: number }): Promise<void>;
 };
 type Page = {
   goto(url: string): Promise<BrowserResponse | null>;
@@ -35,7 +35,10 @@ type Page = {
   locator(selector: string): Locator;
   screenshot(options: { path: string; fullPage: boolean }): Promise<unknown>;
   evaluate<R>(callback: () => R | Promise<R>): Promise<R>;
+  waitForFunction<A, R>(callback: (argument: A) => R, argument: A, options: { timeout: number }):
+    Promise<{ jsonValue(): Promise<Exclude<R, null>> }>;
   waitForResponse(predicate: (response: BrowserResponse) => boolean): Promise<BrowserResponse>;
+  waitForURL(predicate: (url: URL) => boolean, options: { timeout: number }): Promise<void>;
   request: { get(url: string): Promise<BrowserResponse> };
 };
 type BrowserResponse = {
@@ -69,7 +72,9 @@ const origin = process.env.MAKB_E2E_ORIGIN;
 const phase = { red: '红灯', yellow: '黄灯', green: '绿灯' } as const;
 type Phase = keyof typeof phase;
 const widths = [1440, 960, 760];
+const actionTimeout = 12_000;
 const overview = '/analysis/overview';
+const reportsPath = '/analysis/reports';
 const governance = '治理令牌与待确认草案';
 const restricted = '另有受限关联文件，您当前无查阅权限，本次分析未纳入其条款';
 
@@ -80,22 +85,65 @@ const dialog = (page: Page, name: string) => page.getByRole('dialog', { name, ex
 const visible = (page: Page, copy: string) => page.getByText(copy, { exact: true }).waitFor();
 const deniedMaterial = /KJ827|827[,.]?461|核价专线/;
 
-async function compactMenuLink(page: Page, width: number, group: string, name: string) {
+async function compactMenuLink(page: Page, width: number, group: string, name: string, remaining?: () => number) {
   if (width < 860) await button(page, '打开导航').click();
   const navigation = page.getByRole('navigation', { name: '工作台导航', exact: true });
   const parent = navigation.locator('.ant-menu-submenu-title').filter({ has: page.getByText(group, { exact: true }) });
-  await parent.waitFor();
-  const menuId = await parent.getAttribute('aria-controls');
+  await parent.waitFor({ timeout: remaining?.() });
+  const menuId = await parent.getAttribute('aria-controls', { timeout: remaining?.() });
   expect(menuId).toMatch(/^\S+$/u);
-  if (width >= 860) await parent.hover();
+  if (width >= 860) await parent.hover({ timeout: remaining?.() });
   else if (await parent.getAttribute('aria-expanded') !== 'true') await parent.click();
   const menu = page.locator(`[id=${JSON.stringify(menuId)}]`);
   const destination = menu.getByRole('link', { name, exact: true });
-  await destination.waitFor();
-  return { destination, menu };
+  await destination.waitFor({ timeout: remaining?.() });
+  return { destination, menu, menuId };
+}
+
+async function navigateMediumReports(page: Page, width: number, group: string, name: string) {
+  const deadline = performance.now() + actionTimeout;
+  const remaining = () => {
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) throw new Error('中屏报告导航已用尽原点击时限');
+    return timeout;
+  };
+  await page.getByRole('group', { name: '首页置顶视角', exact: true }).waitFor({ timeout: remaining() });
+  const { destination, menuId } = await compactMenuLink(page, width, group, name, remaining);
+  const target = await page.waitForFunction(({ id, label, pathname }) => {
+    const menu = id === null ? null : document.getElementById(id);
+    const popup = menu?.closest('.ant-menu-submenu-popup');
+    if (!menu || !popup || popup.getAnimations({ subtree: true })
+      .some((motion) => motion.pending || motion.playState === 'running')) {
+      return null;
+    }
+    const matches = [...menu.querySelectorAll<HTMLAnchorElement>('a[href]')].filter((entry) =>
+      entry.textContent?.trim() === label && entry.origin === location.origin && entry.pathname === pathname);
+    if (matches.length !== 1) return null;
+    const [entry] = matches;
+    const rect = entry.getBoundingClientRect();
+    const border = getComputedStyle(entry);
+    const startX = rect.left + Number.parseFloat(border.borderLeftWidth);
+    const startY = rect.top + Number.parseFloat(border.borderTopWidth);
+    const left = Math.max(0, startX);
+    const top = Math.max(0, startY);
+    const right = Math.min(innerWidth, rect.right - Number.parseFloat(border.borderRightWidth));
+    const bottom = Math.min(innerHeight, rect.bottom - Number.parseFloat(border.borderBottomWidth));
+    if (right <= left || bottom <= top) return null;
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
+    return entry.contains(document.elementFromPoint(x, y)) ? { x: x - startX, y: y - startY } : null;
+  }, { id: menuId, label: name, pathname: reportsPath }, { timeout: remaining() });
+  const position = await target.jsonValue();
+  await destination.click({ position, timeout: remaining() });
+  await page.waitForURL((url) => url.origin === origin && url.pathname === reportsPath, { timeout: remaining() });
+  await heading(page, name).waitFor({ timeout: remaining() });
 }
 
 async function navigate(page: Page, width: number, group: string, name: string) {
+  if (width === 960 && group === '业务中心' && name === '分析报告库') {
+    await navigateMediumReports(page, width, group, name);
+    return;
+  }
   const destination = width < 1180 ? (await compactMenuLink(page, width, group, name)).destination : link(page, name);
   await destination.click();
 }
@@ -277,7 +325,7 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
     async function login(role: 'CHAIR' | 'EMPLOYEE' | 'ADMIN') {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       pages.push(page);
-      page.setDefaultTimeout(12_000);
+      page.setDefaultTimeout(actionTimeout);
       const agent = await page.evaluate(() => navigator.userAgent);
       expect(agent).toContain(`HeadlessChrome/${browser.version().split('.')[0]}.`);
       await signIn(page, role, build);
