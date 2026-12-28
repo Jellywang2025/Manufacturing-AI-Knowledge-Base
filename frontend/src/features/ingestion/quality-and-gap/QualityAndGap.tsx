@@ -59,9 +59,12 @@ function RepairView({ api, address, transfer, permissions }: {
   const read = useHistoryRequestApi(api);
   const [revision, setRevision] = useState(0);
   const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
-  const [completion, setCompletion] = useState<GapCompletion>();
+  const [completion, setCompletion] = useState<GapCompletion | 'pending'>();
   const writable = useRef(false);
   const canInteract = useCallback(() => writable.current, []);
+  const setCompletionPending = useCallback((pending: boolean) => {
+    setCompletion((current) => pending ? 'pending' : current === 'pending' ? undefined : current);
+  }, []);
   const refresh = useCallback((receipt?: GapCompletion) => {
     writable.current = false;
     if (receipt) setCompletion(receipt);
@@ -80,8 +83,9 @@ function RepairView({ api, address, transfer, permissions }: {
   const group = groups?.length === 1 ? groups[0] : undefined;
   const id = 'id' in address ? address.id : undefined;
   const listed = id !== undefined && group?.gap_ids?.filter((value) => value === id).length === 1;
-  // 自己刚提交的结案或删除会从黄灯列表移除，仍须核对精确目标的终态和读权。
-  const detailId = ready && (listed || completion) ? id : undefined;
+  const receipt = completion === 'pending' ? undefined : completion;
+  // 自己刚提交的结案或删除会从黄灯列表移除，仍须凭写入回执核对精确目标的终态和读权。
+  const detailId = ready && (listed || receipt) ? id : undefined;
   const detail = useResource<DataGap & { workspace_id: number }>(read, detailId === undefined ? null : `${gaps}/${detailId}`, revision);
   const item = !detail.error && detail.value && detail.value.id === id && detail.value.workspace_id === address.workspaceId &&
     detail.value.gap_type === address.code ? detail.value : undefined;
@@ -91,26 +95,29 @@ function RepairView({ api, address, transfer, permissions }: {
     (detailId !== undefined && !detail.error && detail.value === undefined);
   const denied = [readiness.errorStatus, detail.errorStatus].some((status) => status === 401 || status === 403);
   const retryable = !denied && [readiness, detail].some((result) => result.error && result.errorStatus !== 404);
+  const awaitingReceipt = completion === 'pending' && !denied;
   const confirmed = detailId !== undefined && !denied && (
-    (completion === 'resolved' && item?.status === 'RESOLVED') ||
-    (completion === 'deleted' && detail.errorStatus === 404)
+    (receipt === 'resolved' && item?.status === 'RESOLVED') ||
+    (receipt === 'deleted' && detail.errorStatus === 404)
   );
   const interactive = !waiting && !confirmed && Boolean(selected || fact);
   useLayoutEffect(() => {
     writable.current = interactive;
     return () => { writable.current = false; };
   }, [interactive, revision]);
-  if (completion && !waiting && !retryable && !confirmed) setCompletion(undefined);
+  if (completion && (denied || (receipt && !waiting && !retryable && !confirmed))) setCompletion(undefined);
 
   const error = denied ? forbidden : retryable ? '暂时无法核验数据缺口修复目标，请重试。' : unavailable;
   return <>
     {!interactive && <Panel title="MCP 黄灯修复目标">
-      {confirmed ? <Feedback message={completion === 'resolved' ? '数据缺口已结案' : '数据缺口已删除'} />
+      {confirmed ? <Feedback message={receipt === 'resolved' ? '数据缺口已结案' : '数据缺口已删除'} />
+        : awaitingReceipt && !waiting && !retryable ? <p role="status">正在等待数据缺口操作回执…</p>
         : <ResourceState state={{ error: waiting ? undefined : error }}>{() => null}</ResourceState>}
       {!waiting && retryable && <Button onClick={() => refresh()}>重新核验</Button>}
     </Panel>}
-    {(interactive || waiting || retryable) && <GapLedger api={api} transfer={transfer} ledger={{ value: selected ? [selected] : [] }}
-      permissions={permissions} refresh={refresh} targeted repairFact={fact} suspended={!interactive} canInteract={canInteract} />}
+    {(interactive || waiting || retryable || awaitingReceipt) && <GapLedger api={api} transfer={transfer}
+      ledger={{ value: selected ? [selected] : [] }} permissions={permissions} refresh={refresh}
+      targeted repairFact={fact} suspended={!interactive} canInteract={canInteract} setCompletionPending={setCompletionPending} />}
   </>;
 }
 

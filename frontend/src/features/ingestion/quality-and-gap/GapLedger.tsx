@@ -98,19 +98,25 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error,
   </FormDrawer>;
 }
 
-function SupplementUpload({ item, pending, onClose, onUpload, error }: {
-  item: DataGap; pending: boolean; onClose: () => void; onUpload: (form: FormData) => void; error?: string;
+function SupplementUpload({ item, pending, file, onSelectFile, onClose, onUpload, error }: {
+  item: DataGap; pending: boolean; file?: File; onSelectFile: (file?: File) => void;
+  onClose: () => void; onUpload: (form: FormData) => void; error?: string;
 }) {
-  return <FormDrawer title="上传补录文件" onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title="上传补录文件" onDismiss={pending ? undefined : onClose} dirty={Boolean(file)}>
     <form className="form-stack quality-gap-form" onSubmit={(event) => {
       event.preventDefault();
-      onUpload(new FormData(event.currentTarget));
+      if (!file) return;
+      const form = new FormData();
+      form.append('file', file);
+      onUpload(form);
     }}>
       <p className="quality-break">{item.title}</p>
       <p className="muted">{supplementInstructions[item.gap_type]} 请保留模板表头，单号按文本填写。</p>
       <Field label="补录文件" hint="支持 XLSX 或 UTF-8 CSV，单个文件最多 25 MB。">
-        <input type="file" name="file" accept=".xlsx,.csv" required />
+        <input type="file" name="file" accept=".xlsx,.csv" required={!file} disabled={pending}
+          onChange={(event) => onSelectFile(event.currentTarget.files?.[0])} />
       </Field>
+      {file && <p className="quality-break">已选文件 {file.name}</p>}
       <Feedback error={error} />
       <div className="form-actions">
         <Button data-drawer-dismiss disabled={pending} onClick={onClose}>取消</Button>
@@ -123,11 +129,12 @@ function SupplementUpload({ item, pending, onClose, onUpload, error }: {
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
 
 export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qualityCheckPending, permissions, issue, clearIssue,
-  targeted, repairFact, suspended, canInteract }: {
+  targeted, repairFact, suspended, canInteract, setCompletionPending }: {
   api: Api; transfer: IngestionTransfer; ledger: { value?: DataGap[]; error?: string };
   refresh: (receipt?: GapCompletion) => void; onSupplemented?: () => void; qualityCheckPending?: boolean; permissions: GapPermissions;
   issue?: QualityIssue; clearIssue?: () => void;
   targeted?: boolean; repairFact?: GapRepairFact; suspended?: boolean; canInteract?: () => boolean;
+  setCompletionPending?: (pending: boolean) => void;
 }) {
   const { canRead, canWrite, canUpload } = permissions;
   const action = useMutation();
@@ -135,12 +142,19 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   const [dialog, setDialog] = useState<Dialog>();
   const [showActionError, setShowActionError] = useState(false);
   const [draft, setDraft] = useState<GapDraft>({});
+  const [selectedFile, setSelectedFile] = useState<File>();
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const close = () => { setShowActionError(false); setDraft({}); setDialog(undefined); clearIssue?.(); };
+  const close = () => {
+    setShowActionError(false);
+    setDraft({});
+    setSelectedFile(undefined);
+    setDialog(undefined);
+    clearIssue?.();
+  };
 
   function mutate<T>(operation: () => Promise<T>, message: string, options?: {
     onSaved?: () => void; receipt?: (result: T) => GapCompletion | undefined;
@@ -148,6 +162,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
     if (canInteract && !canInteract()) return;
     setShowActionError(true);
     void action.run(async () => {
+      if (options?.receipt) setCompletionPending?.(true);
       let result: T;
       try {
         result = await operation();
@@ -157,6 +172,8 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
           refresh();
         }
         throw error;
+      } finally {
+        if (options?.receipt && mounted.current) setCompletionPending?.(false);
       }
       if (targeted && !mounted.current) return;
       close();
@@ -166,9 +183,10 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   }
 
   function openDialog(next: Dialog) {
-    if (canInteract && !canInteract()) return;
+    if (action.pending || (canInteract && !canInteract())) return;
     setShowActionError(false);
     setDraft({});
+    setSelectedFile(undefined);
     setDialog(next);
   }
 
@@ -179,6 +197,9 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
     setDraft((values) => ({ ...values, [name]: value }));
   } } : undefined;
   const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
+  if (targeted && dialog?.kind === 'upload' && dialogItem &&
+    ((dialog.item.target_table ?? null) !== (dialogItem.target_table ?? null) ||
+      (dialog.item.target_field ?? null) !== (dialogItem.target_field ?? null))) close();
 
   return <Panel title={targeted ? 'MCP 黄灯修复目标' : 'Data Gap 与极简补录'}>
     {repairFact && <>
@@ -235,20 +256,21 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
         mutate(() => api<DataGap>(`${gaps}/${dialogItem.id}`, {
           method: 'PATCH', body: { title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field },
         }), '数据缺口已更新', {
-          receipt: (result) => status === 'RESOLVED' && result?.id === dialogItem.id && result.status === 'RESOLVED'
-            ? 'resolved' : undefined,
+          receipt: status === 'RESOLVED'
+            ? (result) => result?.id === dialogItem.id && result.status === 'RESOLVED' ? 'resolved' : undefined
+            : undefined,
         });
       }} />}
-    {dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem} pending={action.pending}
-      onClose={() => setDialog(undefined)} error={error} onUpload={(form) => mutate(
+    {canUpload && dialog?.kind === 'upload' && dialogItem && <SupplementUpload item={dialogItem} pending={action.pending}
+      file={selectedFile} onSelectFile={setSelectedFile} onClose={close} error={error} onUpload={(form) => mutate(
         () => transfer(`/data-gaps/${dialogItem.id}/supplements`, form), '补录已落仓，体检结果自动刷新', { onSaved: onSupplemented },
       )} />}
-    {dialog?.kind === 'delete' && dialogItem && <ConfirmDialog title="删除数据缺口"
-      onDismiss={action.pending ? undefined : () => setDialog(undefined)}>
+    {canWrite && dialog?.kind === 'delete' && dialogItem && <ConfirmDialog title="删除数据缺口"
+      onDismiss={action.pending ? undefined : close}>
       <p className="quality-break">确定从台账删除「{dialogItem.title}」？已落仓的补录会继续用于体检。</p>
       <Feedback error={error} />
       <div className="form-actions">
-        <Button disabled={action.pending} onClick={() => setDialog(undefined)}>取消</Button>
+        <Button disabled={action.pending} onClick={close}>取消</Button>
         <Button variant="danger" disabled={action.pending} onClick={() => mutate(
           () => api<void>(`${gaps}/${dialogItem.id}`, { method: 'DELETE' }), '数据缺口已删除', { receipt: () => 'deleted' },
         )}>确认删除</Button>
