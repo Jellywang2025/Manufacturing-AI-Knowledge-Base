@@ -143,13 +143,22 @@ test('旧查询晚到、拒绝与无效空间不能还原旧结果', async () =>
   expect(fetch).toHaveBeenCalledTimes(requestCount);
 });
 
-test('FDE 资料深链绑定有效空间，合同时保留逻辑号和台账 ID，回车只选当前项', async () => {
-  const fetch = vi.fn(async () => Response.json({ items: [
-    { kind: 'contract', id: 'ref+ /_00', label: '合同 +/_ 合成编号' },
-    { kind: 'document', id: '62', label: '授权资料.pdf' },
-  ] }));
+test('FDE 在两个有权空间搜索同号合同与资料，选择结果绑定所在空间及精确标识', async () => {
+  const fetch = vi.fn(async (url: string) => {
+    const space = new URL(url, 'http://localhost').pathname.split('/')[4];
+    return Response.json({ items: [
+      { kind: 'contract', id: space === '2' ? 'ref+ /_00' : 'ref-old', label: '合同 +/_ 合成编号' },
+      { kind: 'document', id: '62', label: '授权资料.pdf' },
+    ] });
+  });
   vi.stubGlobal('fetch', fetch);
-  const { onNavigate } = mount(pageContext({ admin: true, space: workspaces[1] }));
+  const { onNavigate, change } = mount(pageContext({ admin: true }));
+  fireEvent.click(screen.getByRole('button', { name: searchName }));
+  fireEvent.change(await input(), { target: { value: '合成' } });
+  await waitFor(() => expect(screen.getByRole('option', { name: /合同 \+\// })).toBeVisible());
+  fireEvent.keyDown(await input(), { key: 'Escape' });
+  await finishClose();
+  change(pageContext({ admin: true, space: workspaces[1] }));
   fireEvent.keyDown(window, { key: 'k', metaKey: true });
   let search = await input();
   fireEvent.change(search, { target: { value: '合成' } });
@@ -173,12 +182,36 @@ test('FDE 资料深链绑定有效空间，合同时保留逻辑号和台账 ID�
     expect(contract).toHaveAttribute('aria-selected', 'true');
   });
   fireEvent.keyDown(search, { key: 'Enter' });
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    '/api/v1/workspaces/1/quick-search?q=%E5%90%88%E6%88%90',
+    '/api/v1/workspaces/2/quick-search?q=%E5%90%88%E6%88%90',
+    '/api/v1/workspaces/2/quick-search?q=%E5%90%88%E6%88%90',
+  ]);
   await waitFor(() => {
     const current = new URL(screen.getByLabelText('当前地址').textContent!, 'http://localhost');
     expect(current.pathname).toBe('/knowledge/contracts');
-    expect([...current.searchParams]).toEqual([['contract_no', '合同 +/_ 合成编号'], ['record_id', 'ref+ /_00']]);
+    expect([...current.searchParams]).toEqual([['contract_no', '合同 +/_ 合成编号'], ['record_id', 'ref+ /_00'], ['workspace', '2']]);
   });
   expect(onNavigate).toHaveBeenCalledTimes(3);
+});
+
+test('FDE 在两个有权空间点击同号订单，各自绑定深链空间及订单号', async () => {
+  const orderNo = '0007 /+_%';
+  const fetch = vi.fn(async () => Response.json({ items: [{ kind: 'order', id: orderNo, label: orderNo }] }));
+  vi.stubGlobal('fetch', fetch);
+  const { change } = mount(pageContext({ admin: true }));
+  for (const workspace of [workspaces[1], workspaces[0]]) {
+    change(pageContext({ admin: true, space: workspace }));
+    fireEvent.click(screen.getByRole('button', { name: searchName }));
+    fireEvent.change(await input(), { target: { value: orderNo } });
+    const order = await screen.findByRole('option', { name: /0007/ });
+    fireEvent.click(order);
+    const current = new URL(screen.getByLabelText('当前地址').textContent!, 'http://localhost');
+    expect(current.pathname).toBe('/analysis/overview');
+    expect([...current.searchParams]).toEqual([['sales_order_no', orderNo], ['workspace', String(workspace.id)]]);
+    await finishClose();
+  }
+  expect(fetch.mock.calls).toHaveLength(2);
 });
 
 test('关闭、切换空间与会话取消都隔离仍在进行的查询', async () => {
