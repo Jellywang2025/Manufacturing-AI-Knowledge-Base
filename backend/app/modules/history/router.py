@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, JsonValue
-from sqlalchemy import Integer, String, cast, func, literal, null, select, union_all
+from sqlalchemy import Integer, String, case, cast, func, literal, null, select, union_all
 from sqlalchemy.orm import aliased
 
 from app.core.pagination import Filters, ListPage, counted_page
@@ -31,6 +31,7 @@ from app.modules.knowledge.contract_list_queries import (
     logical_contract_number,
 )
 from app.modules.knowledge.contract_projection_service import (
+    BATCH_COMPLETED,
     contract_page_candidates,
     contract_projections,
     lock_mapping,
@@ -43,6 +44,7 @@ from app.modules.knowledge.permissions import current_operation_condition, reada
 from app.modules.knowledge.qa_history import visible_questions
 from app.modules.knowledge.qa_models import Question
 from app.modules.knowledge.review_models import CalibrationLog
+from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_schemas import Draft
@@ -99,6 +101,34 @@ DETAILS = {
     "question": "/knowledge/spaces/{parent_id}/questions/{id}",
     "audit": "/system/audit-logs/{id}",
 }
+
+
+def supplement_actors(workspace_id: int, *, postgres: bool):
+    """每条终态补录最多联出一个可信操作人。"""
+    record = AuditLog.diff["after"]["record_id"]
+    numeric = (
+        func.json_typeof(record) == "number"
+        if postgres else func.json_type(AuditLog.diff, "$.after.record_id") == "integer"
+    )
+    # 转文本比较，旧审计中的缺失值或异常值不会触发整数转换错误。
+    record_id = cast(record.as_string(), String).label("record_id")
+    actor = func.min(AuditLog.user_id)
+    return (
+        select(
+            AuditLog.resource_id.label("gap_id"),
+            AuditLog.action,
+            record_id,
+            case((actor == func.max(AuditLog.user_id), actor)).label("actor_id"),
+        )
+        .where(
+            AuditLog.workspace_id == workspace_id,
+            AuditLog.action.in_(("ingestion.gap.supplement", "ingestion.gap.supplement_failed")),
+            AuditLog.user_id.is_not(None),
+            numeric,
+        )
+        .group_by(AuditLog.resource_id, AuditLog.action, record_id)
+        .subquery()
+    )
 
 
 @router.get("/workspaces/{workspace_id}/history")
@@ -164,14 +194,19 @@ def history(
             criterion.apply(row, at=at, status=status, actor=actor, text=(title, *extra_text))
         )
 
-    def with_recorded_actor(statement: Any, action: str, resource: Any):
-        # 同一工作空间和动作下按资源一次计算末条审计，再保留没有审计的历史行。
-        latest = (
+    def last_recorded_actions(action: str, resources: set[int] | None = None):
+        query = (
             select(AuditLog.resource_id, func.max(AuditLog.id).label("audit_id"))
             .where(AuditLog.workspace_id == workspace_id, AuditLog.action == action)
             .group_by(AuditLog.resource_id)
-            .subquery()
         )
+        if resources is not None:
+            query = query.where(AuditLog.resource_id.in_(resources))
+        return query.subquery()
+
+    def with_recorded_actor(statement: Any, action: str, resource: Any):
+        # 同一工作空间和动作下按资源一次计算末条审计，再保留没有审计的历史行。
+        latest = last_recorded_actions(action)
         entry = aliased(AuditLog)
         return (
             statement.outerjoin(latest, latest.c.resource_id == resource)
@@ -192,7 +227,7 @@ def history(
     if include("batches", "ingestion:read") and kind in (None, "batch"):
         batches, actor = with_recorded_actor(
             select(IngestionBatch).where(IngestionBatch.workspace_id == workspace_id),
-            "ingestion.batch.completed", IngestionBatch.id,
+            BATCH_COMPLETED, IngestionBatch.id,
         )
         add(
             "batches", "batch", batches,
@@ -226,20 +261,39 @@ def history(
             permission=RULING_READ, all_company=True,
         )
     if context.is_fde_admin and include("governance_drafts", "fde"):
+        proposal_title = case(
+            {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
+            value=GovernanceDraft.kind,
+            else_=GovernanceDraft.kind,
+        )
         add(
             "governance_drafts", "governance_draft",
             select(GovernanceDraft).where(GovernanceDraft.workspace_id == workspace_id),
             GovernanceDraft.id, GovernanceDraft.created_at, GovernanceDraft.kind,
             GovernanceDraft.status, actor=GovernanceDraft.decided_by, permission="fde",
+            extra_text=(proposal_title,),
         )
-    if include("supplements", "ingestion:gap:read"):
+    if include("supplements", "ingestion:gap:read") and kind in (None, "data_gap_supplement"):
+        actors = supplement_actors(workspace_id, postgres=db.get_bind().dialect.name == "postgresql")
+        operation = case(
+            (DataGapSupplement.status == "completed", "ingestion.gap.supplement"),
+            (DataGapSupplement.status == "failed", "ingestion.gap.supplement_failed"),
+        )
+        supplements = (
+            select(DataGapSupplement).join(DataGap)
+            .outerjoin(
+                actors,
+                (actors.c.gap_id == DataGapSupplement.gap_id)
+                & (actors.c.record_id == cast(DataGapSupplement.id, String))
+                & (actors.c.action == operation),
+            )
+            .where(DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None))
+        )
         add(
-            "supplements", "data_gap_supplement",
-            select(DataGapSupplement).join(DataGap).where(
-                DataGap.workspace_id == workspace_id, DataGap.deleted_at.is_(None),
-            ),
+            "supplements", "data_gap_supplement", supplements,
             DataGapSupplement.id, DataGapSupplement.created_at, DataGapSupplement.filename,
-            DataGapSupplement.status, parent=DataGap.id, permission="ingestion:gap:read",
+            DataGapSupplement.status, parent=DataGap.id, actor=actors.c.actor_id,
+            permission="ingestion:gap:read",
             extra_text=(DataGap.title,),
         )
     if include("supplements", KNOWLEDGE_READ):
@@ -318,11 +372,20 @@ def history(
                 if contracts_enabled:
                     projected = contract_rows(warehouse, draft, number_search=filters.q)
                     if projected is not None:
+                        contracts = select(projected).join(IngestionBatch, IngestionBatch.id == projected.c.batch)
+                        actor = None
+                        if filters.actor_id is not None:
+                            latest = last_recorded_actions(BATCH_COMPLETED)
+                            batches_by_actor = (
+                                select(latest.c.resource_id).join(AuditLog, AuditLog.id == latest.c.audit_id)
+                                .where(AuditLog.user_id == filters.actor_id)
+                            )
+                            contracts = contracts.where(IngestionBatch.id.in_(batches_by_actor))
+                            actor = literal(filters.actor_id)
                         add(
-                            "business", "contract",
-                            select(projected).join(IngestionBatch, IngestionBatch.id == projected.c.batch),
+                            "business", "contract", contracts,
                             projected.c.position, IngestionBatch.created_at, projected.c.number,
-                            literal("registered"), parent=projected.c.batch, permission=MAPPING_READ,
+                            literal("registered"), actor=actor, parent=projected.c.batch, permission=MAPPING_READ,
                             page_binding=projected.c.binding, search_already_applied=True, all_company=True,
                         )
 
@@ -337,6 +400,7 @@ def history(
         limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind == "contract",
     )
     records = {}
+    contract_actors = {}
     if contracts_enabled and mapping is not None and draft is not None:
         numbers = {logical_contract_number(row["title"]) for row in rows if row["kind"] == "contract"}
         if numbers:
@@ -346,18 +410,27 @@ def history(
                 (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
                 for number, entries in candidates.items() for raw, record in entries
             }
+            if filters.actor_id is None:
+                # 只补当前页可见批次的操作者，保留合同计数与分页查询的原有范围。
+                batch_ids = {row["parent_id"] for row in rows if row["kind"] == "contract"}
+                latest = last_recorded_actions(BATCH_COMPLETED, batch_ids)
+                contract_actors = dict(db.execute(
+                    select(latest.c.resource_id, AuditLog.user_id).join(AuditLog, AuditLog.id == latest.c.audit_id)
+                ).tuples().all())
         require_contract_access(db, context)
         verify_mapping(db, workspace_id, mapping.id)
     projections = contract_projections(draft) if draft is not None else []
     items = []
     for row in rows:
         title = row["title"]
+        actor_id = row["actor_id"]
         if row["kind"] == "contract":
             title = logical_contract_number(title)
             binding, columns = projections[row["binding"]]
             record = records[(title, binding.source.table_name, columns, row["parent_id"], row["id"])]
             identifier = record.id
             detail = "/knowledge/contracts?" + urlencode({"record_id": identifier})
+            actor_id = contract_actors.get(row["parent_id"], actor_id)
         else:
             identifier = row["id"]
             detail = DETAILS[row["kind"]].format(
@@ -366,7 +439,7 @@ def history(
         items.append(HistoryItem(
             category=row["category"], kind=row["kind"], id=identifier, title=title,
             status=row["status"], created_at=as_utc(row["created_at"]),
-            actor_id=row["actor_id"], parent_id=row["parent_id"],
+            actor_id=actor_id, parent_id=row["parent_id"],
             detail_url=BASE + detail,
         ))
     return HistoryPage(items=items, total=total, limit=limit, offset=offset)

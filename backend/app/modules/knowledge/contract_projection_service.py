@@ -2,12 +2,13 @@ import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from itertools import pairwise
 from json import dumps
+from types import MappingProxyType
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -21,7 +22,7 @@ from app.modules.knowledge.review_extraction import normalized, page_lines, qual
 from app.modules.knowledge.review_types import RecognitionPage
 from app.modules.ontology.mapping_allocations import classifications
 from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding, Draft
+from app.modules.ontology.mapping_schemas import Binding, Draft, PathCode
 from app.modules.ontology.mapping_service import READ as MAPPING_READ
 from app.modules.ontology.mapping_sources import Warehouse
 from app.modules.ontology.mapping_validation import CONTRACT_PATHS
@@ -141,6 +142,52 @@ type ContractRowReader = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class ContractFields:
+    binding_index: int
+    columns: tuple[str, ...]
+    number_column: str
+    customer_index: int
+    type_index: int | None
+    date_index: int | None
+    amount_index: int | None
+
+
+@dataclass(frozen=True)
+class ContractProjection:
+    fields: tuple[ContractFields, ...]
+    enabled_paths: frozenset[PathCode]
+    contract_types: Mapping[str, PathCode]
+    only_path: PathCode | None
+    layouts: frozenset[tuple[str, int]]
+
+
+type HistoricalDrafts = dict[int, tuple[Draft, ContractProjection]]
+
+
+def prepare_contract_projection(draft: Draft) -> ContractProjection:
+    enabled = frozenset(CONTRACT_PATHS.intersection(draft.enabled_paths))
+    binding_indices = {id(binding): index for index, binding in enumerate(draft.bindings)}
+    fields: list[ContractFields] = []
+    layouts: set[tuple[str, int]] = set()
+    for binding, columns in contract_projections(draft):
+        type_column = binding.fields.get("contract_type")
+        date_column = binding.fields.get("signed_date")
+        amount_column = binding.fields.get("contract_amount")
+        fields.append(ContractFields(
+            binding_indices[id(binding)], columns, binding.fields["contract_no"],
+            columns.index(binding.fields["customer_no"]),
+            columns.index(type_column) if type_column else None,
+            columns.index(date_column) if date_column else None,
+            columns.index(amount_column) if amount_column else None,
+        ))
+        layouts.add((binding.source.table_name, len(columns)))
+    return ContractProjection(
+        tuple(fields), enabled, MappingProxyType(classifications(CONTRACT_PATHS, draft.path_values)),
+        next(iter(enabled)) if len(enabled) == 1 else None, frozenset(layouts),
+    )
+
+
 def projected_contracts(
     warehouse: Warehouse,
     draft: Draft,
@@ -148,30 +195,23 @@ def projected_contracts(
     *,
     visible_batches: set[int] | None = None,
     read_rows: ContractRowReader | None = None,
+    projection: ContractProjection | None = None,
 ) -> list[ProjectedContract]:
     records: list[ProjectedContract] = []
     counts: dict[tuple[object, ...], int] = defaultdict(int)
-    enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
-    contract_types = classifications(CONTRACT_PATHS, draft.path_values)
-    for binding, fields in contract_projections(draft):
-        number_column = binding.fields["contract_no"]
-        customer_index = fields.index(binding.fields["customer_no"])
-        type_column = binding.fields.get("contract_type")
-        type_index = fields.index(type_column) if type_column else None
-        date_column = binding.fields.get("signed_date")
-        amount_column = binding.fields.get("contract_amount")
-        date_index = fields.index(date_column) if date_column else None
-        amount_index = fields.index(amount_column) if amount_column else None
-        default = binding.declared_path or (next(iter(enabled)) if len(enabled) == 1 else None)
+    projection = projection if projection is not None else prepare_contract_projection(draft)
+    for fields in projection.fields:
+        binding = draft.bindings[fields.binding_index]
+        default = binding.declared_path or projection.only_path
         # 排除同一物理行被多份绑定重复计算，保留同批相同业务键的独立记录。
         seen_in_binding: dict[tuple[object, ...], int] = defaultdict(int)
         rows = (
-            read_rows(binding, fields, number_column, number, visible_batches)
+            read_rows(binding, fields.columns, fields.number_column, number, visible_batches)
             if read_rows is not None
             else warehouse.matching_rows(
                 binding.source,
-                fields,
-                number_column,
+                fields.columns,
+                fields.number_column,
                 [number],
                 include_row_witness=True,
                 visible_batches=visible_batches,
@@ -181,11 +221,13 @@ def projected_contracts(
             assert isinstance(batch, int) and isinstance(source_no, str)
             assert isinstance(row_witness, (int, str))
             path = (
-                contract_types.get(text_value(values[type_index]))
-                if type_index is not None
+                projection.contract_types.get(text_value(values[fields.type_index]))
+                if fields.type_index is not None
                 else default
             )
-            if path not in enabled or (binding.declared_path and path != binding.declared_path):
+            if path not in projection.enabled_paths or (
+                binding.declared_path and path != binding.declared_path
+            ):
                 continue
             key = (binding.source.table_name, batch, source_no, *values)
             seen_in_binding[key] += 1
@@ -194,7 +236,7 @@ def projected_contracts(
                 continue
             counts[key] = occurrence
             digest = sha256(dumps([warehouse.workspace_id, key, occurrence]).encode()).hexdigest()
-            code = str(values[customer_index] or "").strip()
+            code = str(values[fields.customer_index] or "").strip()
             records.append(
                 ProjectedContract(
                     digest=digest,
@@ -203,10 +245,10 @@ def projected_contracts(
                     batch=batch,
                     source_no=source_no,
                     row_witness=row_witness,
-                    columns=fields,
+                    columns=fields.columns,
                     customer_code=code,
-                    signed_date=raw_text(values, date_index),
-                    amount=raw_text(values, amount_index),
+                    signed_date=raw_text(values, fields.date_index),
+                    amount=raw_text(values, fields.amount_index),
                 )
             )
     return records
@@ -278,6 +320,8 @@ def conflicting_digests(
     current: list[ProjectedContract],
     read_rows: ContractRowReader | None = None,
     timeline: Sequence[MappingVersion] | None = None,
+    *,
+    historical_drafts: HistoricalDrafts | None = None,
 ) -> set[str]:
     by_digest = {row.digest: row for row in current}
     layouts = {(row.table, len(row.columns)) for row in current}
@@ -293,19 +337,21 @@ def conflicting_digests(
         {successor.id for successor in timeline[1:] if successor.contract_history is None},
     )
     bare_owners: dict[str, int | str | None] = {}
+    drafts = historical_drafts if historical_drafts is not None else {}
     for prior, successor in pairwise(timeline):
-        draft = Draft.model_validate(prior.public_draft)
+        if prior.id not in drafts:
+            draft = Draft.model_validate(prior.public_draft)
+            drafts[prior.id] = (draft, prepare_contract_projection(draft))
+        draft, projection = drafts[prior.id]
         # 原始键含来源表及投影宽度，其他布局不会产生当前标识。
-        if not any(
-            (binding.source.table_name, len(fields)) in layouts
-            for binding, fields in contract_projections(draft)
-        ):
+        if layouts.isdisjoint(projection.layouts):
             continue
         visible = historical_batches(prior, successor, batches, audit_order)
         if not visible:
             continue
         previous = projected_contracts(
-            warehouse, draft, number, visible_batches=visible, read_rows=read_rows
+            warehouse, draft, number, visible_batches=visible, read_rows=read_rows,
+            projection=projection,
         )
         repetitions = Counter(row.key for row in previous)
         uses_qualified_ids = prior.contract_history is not None
@@ -356,6 +402,9 @@ def contract_page_candidates(
     if not numbers:
         return {}
     timeline = contract_timeline(db, version)
+    # 版本链只在本页有效；每个编号仍单独核对历史批次、重复及冲突。
+    historical_drafts: HistoricalDrafts = {}
+    projection = prepare_contract_projection(draft)
     row_cache: dict[tuple[str, int | None, str | None, tuple[str, ...], str],
                     dict[str, list[tuple[object, ...]]]] = {}
 
@@ -378,7 +427,10 @@ def contract_page_candidates(
         )
 
     selected = {
-        number: identified_contracts(db, warehouse, version, draft, number, read_rows=rows, timeline=timeline)
+        number: identified_contracts(
+            db, warehouse, version, draft, number, read_rows=rows, timeline=timeline,
+            historical_drafts=historical_drafts, projection=projection,
+        )
         for number in numbers
     }
     names = customers(warehouse, draft, {
@@ -406,11 +458,15 @@ def identified_contracts(
     *,
     read_rows: ContractRowReader | None = None,
     timeline: Sequence[MappingVersion] | None = None,
+    historical_drafts: HistoricalDrafts | None = None,
+    projection: ContractProjection | None = None,
 ) -> list[tuple[ProjectedContract, str]]:
-    rows = projected_contracts(warehouse, draft, number, read_rows=read_rows)
+    rows = projected_contracts(warehouse, draft, number, read_rows=read_rows, projection=projection)
     if not rows:
         return []
-    conflicts = conflicting_digests(db, warehouse, version, number, rows, read_rows, timeline)
+    conflicts = conflicting_digests(
+        db, warehouse, version, number, rows, read_rows, timeline, historical_drafts=historical_drafts,
+    )
     encoded = urlsafe_b64encode(number.encode()).decode().rstrip("=")
     records = []
     for row in rows:

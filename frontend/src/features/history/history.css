@@ -1,0 +1,63 @@
+.history-page, .history-area, .history-results, .history-record {
+  min-width: 0;
+  max-width: 100%;
+}
+.history-area {
+  display: grid;
+  gap: 16px;
+}
+.history-categories {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.history-categories .ant-btn {
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+}
+.history-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 8px 12px;
+}
+.history-filters .ant-form-item {
+  margin-bottom: 0;
+}
+.history-filters .ant-input-number {
+  width: 100%;
+}
+.history-filter-actions {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.history-trend {
+  min-width: 0;
+  padding: 14px;
+  background: var(--surface, #fff);
+  border-radius: 8px;
+}
+.history-trend-plot {
+  height: 220px;
+  width: 100%;
+}
+.history-record {
+  overflow-wrap: anywhere;
+}
+.history-record pre {
+  white-space: pre-wrap;
+}
+.history-module-tabs {
+  margin-block: 4px 12px;
+}
+@media (max-width: 760px) {
+  .history-categories {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.history-answer {
+  white-space: pre-wrap;
+}
