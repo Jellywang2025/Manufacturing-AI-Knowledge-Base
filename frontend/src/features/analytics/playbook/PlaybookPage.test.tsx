@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -31,8 +31,14 @@ const result: AnalysisRun = {
   ],
 };
 
-function open(run: AnalysisRun | ApiError, target: string, contract = false, recordId?: string, records?: ContractRecord[] | ApiError) {
-  const api = vi.fn(async (path: string, options?: Parameters<Api>[1]) => {
+type RequestOptions = Parameters<Api>[1];
+type ContractPage = (path: string, options: RequestOptions) => ContractRecord[] | Promise<ContractRecord[]>;
+
+function open(
+  run: AnalysisRun | ApiError, target: string, contract = false, recordId?: string,
+  records?: ContractRecord[] | ApiError | ContractPage, { signal, mappingId = 1 }: { signal?: AbortSignal; mappingId?: number } = {},
+) {
+  const api = vi.fn(async (path: string, options?: RequestOptions) => {
     if (path === '/analysis/otc/runs') {
       if (run instanceof ApiError) throw run;
       return run;
@@ -40,16 +46,17 @@ function open(run: AnalysisRun | ApiError, target: string, contract = false, rec
     if (path === '/analysis/reports') return { id: 208 };
     if (path.startsWith('/knowledge/contracts?') && records) {
       if (records instanceof ApiError) throw records;
+      if (typeof records === 'function') return records(path, options);
       options?.headers?.(new Headers({ 'X-Total-Count': String(records.length) }));
       return records;
     }
-    if (path === '/ontology/mappings/versions?limit=1') return [{ id: 1 }];
+    if (path === '/ontology/mappings/versions?limit=1') return [{ id: mappingId }];
     return [];
   });
   const query = new URLSearchParams({ [contract ? 'contract_no' : 'sales_order_no']: target });
   if (recordId) query.set('record_id', recordId);
   render(<MemoryRouter initialEntries={['/analysis/otc?' + query]}><BrowserSearchProvider><WorkbenchTheme>
-    <PlaybookPage api={api as Api} transfer={{} as LibraryTransfer} available canRead canReadReceivables canSave
+    <PlaybookPage api={api as Api} signal={signal} transfer={{} as LibraryTransfer} available canRead canReadReceivables canSave
       workspaceId={9} canVerifyContracts={Boolean(records)}
       configure={{ ruling: { to: '/data/metrics', label: '配置指标口径裁决' } }} />
   </WorkbenchTheme></BrowserSearchProvider></MemoryRouter>);
@@ -135,6 +142,143 @@ const sameNumberResult: AnalysisRun = {
     { kind: 'raw', label: '合同台账', raw_doc_no: 'SRC-5', business_no: '0005+&', batch_id: 20, source_system: 'ERP', fact_row_index: 1 },
   ],
 };
+
+const firstContractPage = '/knowledge/contracts?contract_no=0005%2B%26&limit=200';
+const nextContractPage = firstContractPage + '&offset=200';
+const contractTarget = { name: '所选合同 0005+&' };
+const cannotVerifyContract = '当前业务日及权限范围内无法核实所选合同的事实。';
+
+function sameNumberLedger(total: number, targetOffset: number, target = contractRows[1]) {
+  const records = [contractRows[0], ...Array.from({ length: total - 2 }, (_, index) => ({
+    ...contractRows[0], id: `filler-${index}`, source_record_no: `FILLER-${index}`,
+  }))];
+  records.splice(targetOffset, 0, target);
+  return records;
+}
+
+function contractPage(records: ContractRecord[], options: RequestOptions, total: number) {
+  options?.headers?.(new Headers({ 'X-Total-Count': String(total) }));
+  return records;
+}
+
+function pagedLedger(rows: ContractRecord[]): ContractPage {
+  return (path, options) => {
+    expect([firstContractPage, nextContractPage]).toContain(path);
+    const offset = path === nextContractPage ? 200 : 0;
+    return contractPage(rows.slice(offset, offset + 200), options, rows.length);
+  };
+}
+
+function withExactSupplement(): AnalysisRun {
+  return { ...sameNumberResult, rows: [sameNumberResult.rows[1]], evidence: [{
+    kind: 'settlement', revision_id: 61, record_id: 'newer-record', contract_no: '0005+&', version: 1,
+    username: '财务专员', created_at: result.generated_at, explanation: '本记录已核对回单。',
+  }] };
+}
+
+test.each([
+  { total: 200, targetOffset: 0 }, { total: 200, targetOffset: 199 },
+  { total: 201, targetOffset: 0 }, { total: 201, targetOffset: 200 },
+])('同号台账 $total 条，位置 $targetOffset 的记录须查清全部有权页后精确归因', async ({ total, targetOffset }) => {
+  const api = open(sameNumberResult, '0005+&', true, 'newer-record', pagedLedger(sameNumberLedger(total, targetOffset)));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', contractTarget));
+  expect(target.getByText('175.01')).toBeVisible();
+  expect(target.queryByText('73.01')).not.toBeInTheDocument();
+  await user.click(target.getByRole('button', { name: '合同台账 · SRC-5' }));
+  const evidence = within(await screen.findByRole('dialog', { name: '原始依据' }));
+  expect(evidence.getByText('SRC-5')).toBeVisible();
+  const contractRequests = api.mock.calls.filter(([path]) => path.startsWith('/knowledge/contracts?'));
+  expect(contractRequests.map(([path]) => path)).toEqual(total === 200 ? [firstContractPage] : [firstContractPage, nextContractPage]);
+  const signal = contractRequests[0][1]?.signal;
+  expect(signal).toBeInstanceOf(AbortSignal);
+  expect(contractRequests.every(([, options]) => options?.signal === signal)).toBe(true);
+  expect(api).toHaveBeenLastCalledWith('/ontology/mappings/versions?limit=1', { signal });
+});
+
+test.each(['重复来源', '断页', '重复页', '总数变化', '撤回台账权限'])('后页出现%s时保守拒绝精确归因', async (problem) => {
+  const ledger = sameNumberLedger(201, 0);
+  const pages: ContractPage = (path, options) => {
+    if (path === firstContractPage) return contractPage(ledger.slice(0, 200), options, 201);
+    expect(path).toBe(nextContractPage);
+    if (problem === '重复来源') return contractPage([{ ...contractRows[1], id: 'same-source-other-id' }], options, 201);
+    if (problem === '断页') return contractPage([], options, 201);
+    if (problem === '重复页') return contractPage(ledger.slice(0, 1), options, 201);
+    if (problem === '总数变化') {
+      return contractPage([...ledger.slice(200), { ...contractRows[0], id: 'newly-visible' }], options, 202);
+    }
+    throw new ApiError(403, '合同台账权限已收回');
+  };
+  const api = open(withExactSupplement(), '0005+&', true, 'newer-record', pages);
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', contractTarget));
+  expect(target.getByText(cannotVerifyContract)).toBeVisible();
+  expect(target.queryByRole('button', { name: '人工补录说明' })).not.toBeInTheDocument();
+  expect(api).toHaveBeenCalledWith(nextContractPage, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+});
+
+test('后页登录失效时不回退到已经读到的合同或人工依据', async () => {
+  const ledger = sameNumberLedger(201, 0);
+  const api = open(withExactSupplement(), '0005+&', true, 'newer-record', (path, options) => {
+    if (path === firstContractPage) return contractPage(ledger.slice(0, 200), options, 201);
+    expect(path).toBe(nextContractPage);
+    throw new ApiError(401, '当前登录已失效');
+  });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(await screen.findByText('当前登录已失效')).toBeVisible();
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+  expect(api).not.toHaveBeenCalledWith('/ontology/mappings/versions?limit=1', expect.anything());
+});
+
+test.each(['映射已变化', '同来源指向两条事实', '权威签约日超过业务日', '权威日缺失但独立补录精确'])('后页所选记录核对%s', async (scenario) => {
+  const supplement = scenario === '权威日缺失但独立补录精确';
+  let run = supplement ? withExactSupplement() : sameNumberResult;
+  if (scenario === '同来源指向两条事实') {
+    const item = sameNumberResult.evidence[1];
+    if (item.kind !== 'raw') throw new Error('夹具缺少合同台账来源');
+    run = { ...run, evidence: [...run.evidence, { ...item, fact_row_index: 0 }] };
+  }
+  const record = { ...contractRows[1], signed_date: '2026-W50-4_16:00:00Z', signed_business_date:
+    supplement ? null : scenario === '权威签约日超过业务日' ? '2026-12-11' : '2026-12-10' };
+  open(run, '0005+&', true, 'newer-record', pagedLedger(sameNumberLedger(201, 200, record)), {
+    mappingId: scenario === '映射已变化' ? 2 : 1,
+  });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const target = within(await screen.findByRole('region', contractTarget));
+  expect(target.queryByRole('button', { name: '合同台账 · SRC-5' })).not.toBeInTheDocument();
+  if (supplement) {
+    expect(target.getByText('175.01')).toBeVisible();
+    expect(target.getByText('签约日待核')).toBeVisible();
+    expect(target.getByRole('button', { name: '人工补录说明' })).toBeVisible();
+  } else {
+    expect(target.getByText(cannotVerifyContract)).toBeVisible();
+  }
+});
+
+test('核验后页时取消，迟到响应不触发映射查询或回填旧详情', async () => {
+  const controller = new AbortController();
+  const records = sameNumberLedger(201, 0);
+  let release: () => void = () => { throw new Error('第二页未开始'); };
+  const pages: ContractPage = (path, options) => {
+    if (path === firstContractPage) return contractPage(records.slice(0, 200), options, 201);
+    expect(path).toBe(nextContractPage);
+    return new Promise((resolve) => {
+      release = () => resolve(contractPage(records.slice(200), options, 201));
+    });
+  };
+  const api = open(sameNumberResult, '0005+&', true, 'newer-record', pages, { signal: controller.signal });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const nextRequest = api.mock.calls.find(([path]) => path === nextContractPage);
+  expect(nextRequest?.[1]?.signal?.aborted).toBe(false);
+  await act(async () => {
+    controller.abort();
+    release();
+  });
+  expect(nextRequest?.[1]?.signal?.aborted).toBe(true);
+  expect(api).not.toHaveBeenCalledWith('/ontology/mappings/versions?limit=1', expect.anything());
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+});
 
 test('同号不同台账记录用精确记录与原单批次核对目标行', async () => {
   const api = open(sameNumberResult, '0005+&', true, 'newer-record', contractRows);

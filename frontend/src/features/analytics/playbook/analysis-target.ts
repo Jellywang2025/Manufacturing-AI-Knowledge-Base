@@ -93,6 +93,31 @@ export function matchingFacts(result: Snapshot, target: AnalysisTarget) {
   });
 }
 
+async function readContractRecords(number: string, api: Api, signal: AbortSignal) {
+  const pageSize = 200;
+  const path = `${contractRecordsPath(number)}&limit=${pageSize}`;
+  const records = new Map<string, ContractRecord>();
+  let total: number | undefined;
+  for (let offset = 0; total === undefined || offset < total; offset += pageSize) {
+    signal.throwIfAborted();
+    let countHeader = '';
+    const page = await api<ContractRecord[]>(offset ? `${path}&offset=${offset}` : path, {
+      signal, headers: (headers) => { countHeader = headers.get('X-Total-Count') ?? ''; },
+    });
+    signal.throwIfAborted();
+    const count = Number(countHeader);
+    if (!/^\d+$/u.test(countHeader) || !Number.isSafeInteger(count) || (total !== undefined && count !== total)
+      || page.length !== Math.min(pageSize, count - offset)) return undefined;
+    for (const record of page) {
+      const id = String(record.id);
+      if (record.contract_no !== number || records.has(id)) return undefined;
+      records.set(id, record);
+    }
+    total = count;
+  }
+  return records;
+}
+
 export async function verifyContractFact(
   result: Snapshot, target: Extract<AnalysisTarget, { kind: 'contract' }>,
   api: Api, mayReadLedger: boolean, signal: AbortSignal,
@@ -107,38 +132,38 @@ export async function verifyContractFact(
   if (!mayReadLedger) return settlement;
 
   try {
-    let total: string | null = null;
-    const records = await api<ContractRecord[]>(contractRecordsPath(target.number) + '&limit=200', {
-      signal, headers: (headers) => { total = headers.get('X-Total-Count'); },
-    });
-    const record = records.find((candidate) => candidate.id === target.recordId && candidate.contract_no === target.number);
-    if (!record) return undefined;
+    const records = await readContractRecords(target.number, api, signal);
+    signal.throwIfAborted();
+    if (!records) return undefined;
+    const record = records.get(target.recordId);
+    if (record?.id !== target.recordId) return undefined;
     // 签约日未核实时，只有独立的原单关系或精确补录可确认记录身份。
     const signedDay = contractSigningBusinessDay(record);
     if (signedDay === undefined || (signedDay !== null && signedDay > result.business_date)) return undefined;
     const signingDatePending = signedDay === null;
     if (settlement && signingDatePending) settlement = { ...settlement, signingDatePending };
-    const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
-    if (mapping?.id !== result.mapping_version_id) return settlement;
     // 台账识别物理来源，分析依据把实际采用的原单绑定到事实行。
-    // 同号台账超出已核对范围或共享来源时，不使用这一来源消歧。
     const sameSource = (batch: number | string, number: string | null) =>
       Boolean(number && number === record.source_record_no && String(batch) === String(record.source_batch_id));
-    const sourceUnique = total === String(records.length)
-      && records.filter((candidate) => sameSource(candidate.source_batch_id, candidate.source_record_no)).length === 1;
+    if ([...records.values()].filter((candidate) => sameSource(candidate.source_batch_id, candidate.source_record_no)).length > 1) {
+      return undefined;
+    }
+    const [mapping] = await api<VersionSummary[]>(mappings + '/versions?limit=1', { signal });
+    signal.throwIfAborted();
+    if (mapping?.id !== result.mapping_version_id) return settlement;
     const facts = new Set(result.evidence.flatMap((item) =>
       item.kind === 'raw' && item.label === '合同台账' && item.business_no === target.number
         && item.fact_row_index != null && sameSource(item.batch_id, item.raw_doc_no)
         && matches.some(({ index }) => index === item.fact_row_index) ? [item.fact_row_index] : []));
-    if (sourceUnique && facts.size > 1) return undefined;
-    const sourceIndex = sourceUnique && facts.size === 1 ? [...facts][0] : undefined;
+    if (facts.size > 1) return undefined;
+    const [sourceIndex] = facts;
     if (settlementIndex !== undefined && sourceIndex !== undefined && settlementIndex !== sourceIndex) return undefined;
     const index = sourceIndex ?? settlementIndex;
     if (index !== undefined) return { index, documents: record.documents.map(({ id }) => id), signingDatePending };
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) throw error;
-    return settlement;
+    return undefined;
   }
   return undefined;
 }
