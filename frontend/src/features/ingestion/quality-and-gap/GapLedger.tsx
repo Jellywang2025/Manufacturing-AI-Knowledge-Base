@@ -15,6 +15,11 @@ export type GapRepairFact = { code: 'missing_receipt_date'; orderNo: string; shi
 export type GapCompletion = 'resolved' | 'deleted';
 type GapDraft = Partial<Record<string, string>>;
 
+function netChanges(draft: GapDraft, current: DataGap): GapDraft {
+  return Object.fromEntries(Object.entries(draft).filter(([name, value]) =>
+    value?.trim() !== String(current[name as keyof DataGap] ?? '').trim()));
+}
+
 const supplementInstructions = {
   missing_receipt_date: '填写发货单号、客户签收日期，备注选填。',
   missing_production_allocation: '填写工单号、销售订单号与该订单从该工单获得的累计实际分货数量，备注选填。',
@@ -57,8 +62,8 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error,
     });
   }
 
-  return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose}
-    dirty={draft && Object.keys(draft).length > 0}>
+  const dirty = draft && Object.keys(draft).length > 0;
+  return <FormDrawer title={current ? '编辑数据缺口' : '登记 Data Gap'} onDismiss={pending ? undefined : onClose} dirty={dirty}>
     <form className="form-stack quality-gap-form" onSubmit={submit} onChange={onDraftChange && ((event) => {
       const field = event.target;
       if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) {
@@ -92,7 +97,9 @@ function GapEditor({ current, seed, repairFact, onClose, onSave, pending, error,
       <Feedback error={error} />
       <div className="form-actions">
         <Button data-drawer-dismiss disabled={pending} onClick={onClose}>取消</Button>
-        <Button variant="primary" type="submit" disabled={pending}>{pending ? '正在保存…' : '保存缺口'}</Button>
+        <Button variant="primary" type="submit" disabled={pending || (current !== undefined && dirty === false)}>
+          {pending ? '正在保存…' : '保存缺口'}
+        </Button>
       </div>
     </form>
   </FormDrawer>;
@@ -149,7 +156,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   const template = useMutation();
   const [dialog, setDialog] = useState<Dialog>();
   const [showActionError, setShowActionError] = useState(false);
-  const [draft, setDraft] = useState<Record<string, { initial?: string; value: string }>>({});
+  const [draft, setDraft] = useState<GapDraft>({});
   const [selectedFile, setSelectedFile] = useState<File>();
   const [uploadConflict, setUploadConflict] = useState<string>();
   const lastTemplate = useRef<AbortSignal>(undefined);
@@ -210,15 +217,16 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
   if (suspended) return null;
   const error = showActionError ? action.result.error : undefined;
   const dialogItem = dialog && 'item' in dialog ? (targeted ? ledger.value?.[0] : dialog.item) : undefined;
+  if (targeted && dialog?.kind === 'edit' && dialogItem && dialog.item !== dialogItem) {
+    // 同一目标重验后，全部字段以新回执为准，已被他人保存的草稿不能在下次回焦时复活。
+    setDialog({ kind: 'edit', item: dialogItem });
+    setDraft(netChanges(draft, dialogItem));
+  }
   const draftProps = targeted ? {
-    draft: Object.fromEntries(Object.entries(draft).map(([key, field]) => [key, field.value])),
+    draft,
     onDraftChange: (name: string, value: string) => setDraft((values) => {
-      // 以首次修改时看到的值为准。撤销修改后，回焦采用最新回执中的值。
-      const initial = values[name]?.initial ?? (dialogItem && String(dialogItem[name as keyof DataGap] ?? ''));
-      if (value.trim() !== initial) return { ...values, [name]: { initial, value } };
-      const next = { ...values };
-      delete next[name];
-      return next;
+      const next = { ...values, [name]: value };
+      return dialogItem ? netChanges(next, dialogItem) : next;
     }),
   } : undefined;
   const writeGuard = targeted ? '?require_unresolved=true' : '';
@@ -285,6 +293,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
         const fields = { title, affected_scope, degradation_strategy, owner_name, status, target_table, target_field };
         const body = targeted ? Object.fromEntries(Object.entries(fields).filter(([key, value]) =>
           Object.hasOwn(draft, key) && value !== dialogItem[key as keyof DataGap])) : fields;
+        if (targeted && Object.keys(body).length === 0) return;
         mutate(() => api<DataGap>(`${gaps}/${dialogItem.id}${writeGuard}`, {
           method: 'PATCH', body,
         }), '数据缺口已更新', {

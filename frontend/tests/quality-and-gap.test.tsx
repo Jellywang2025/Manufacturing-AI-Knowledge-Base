@@ -279,6 +279,81 @@ describe('MCP 黄灯目标', () => {
     expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({ owner_name: '接班人' });
   });
 
+  it('回焦后他人已保存草稿状态，再选回原状态须明确提交', async () => {
+    let current = { ...gapDetail };
+    const readGap = vi.fn(() => Response.json(current));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      readGap, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+      writeGap: async (_method, body) => {
+        current = { ...current, ...JSON.parse(body) };
+        return Response.json(current);
+      },
+    });
+    await user.click(await screen.findByRole('button', { name: '编辑及流转' }));
+    const dialog = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    await user.selectOptions(dialog.getByLabelText('处理状态'), 'IN_PROGRESS');
+    current = { ...current, status: 'IN_PROGRESS' };
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    const restored = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    expect(restored.getByLabelText('处理状态')).toHaveValue('IN_PROGRESS');
+    await user.selectOptions(restored.getByLabelText('处理状态'), 'OPEN');
+    expect(restored.getByLabelText('处理状态')).toHaveValue('OPEN');
+    await user.click(restored.getByRole('button', { name: '保存缺口' }));
+    expect(await screen.findByText('数据缺口已更新')).toBeVisible();
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({ status: 'OPEN' });
+  });
+
+  it('回焦后清除与新回执相同的责任人和影响范围，再次回焦不恢复旧值', async () => {
+    let current = { ...gapDetail };
+    const readGap = vi.fn(() => Response.json(current));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      readGap, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '编辑及流转' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.clear(dialog.getByLabelText('责任人'));
+    await user.type(dialog.getByLabelText('责任人'), '接班人');
+    await user.clear(dialog.getByLabelText('影响范围'));
+    await user.type(dialog.getByLabelText('影响范围'), '本周发货');
+    current = { ...current, owner_name: '接班人', affected_scope: '本周发货' };
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    await screen.findByRole('dialog', { name: '编辑数据缺口' });
+    current = { ...current, owner_name: '经理', affected_scope: '当日发货' };
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(3));
+    const restored = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    expect(restored.getByLabelText('责任人')).toHaveValue('经理');
+    expect(restored.getByLabelText('影响范围')).toHaveValue('当日发货');
+    expect(restored.getByRole('button', { name: '保存缺口' })).toBeDisabled();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('回焦后保留未兑现草稿，改回最新回执的责任人时不发送空补丁', async () => {
+    const readGap = vi.fn().mockResolvedValueOnce(Response.json(gapDetail))
+      .mockImplementation(() => Response.json({ ...gapDetail, owner_name: '经理' }));
+    const { user, writes } = openRepair(`${receiptRepair}&gapId=251`, {
+      readGap, permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:write'],
+    });
+    await user.click(await screen.findByRole('button', { name: '编辑及流转' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.clear(dialog.getByLabelText('责任人'));
+    await user.type(dialog.getByLabelText('责任人'), '接班人');
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(readGap).toHaveBeenCalledTimes(2));
+    const restored = within(await screen.findByRole('dialog', { name: '编辑数据缺口' }));
+    expect(restored.getByLabelText('责任人')).toHaveValue('接班人');
+    await user.clear(restored.getByLabelText('责任人'));
+    await user.type(restored.getByLabelText('责任人'), '经理');
+    const save = restored.getByRole('button', { name: '保存缺口' });
+    expect(save).toBeDisabled();
+    await act(async () => { fireEvent.submit(save.closest('form')!); });
+    expect(writes()).toHaveLength(0);
+    expect(screen.queryByText('数据缺口已更新')).not.toBeInTheDocument();
+  });
+
   it('精确登记编辑等待详情回执，恢复修改过的字段并采用最新的未修改字段', async () => {
     let answer!: (response: Response) => void;
     const recheck = new Promise<Response>((resolve) => { answer = resolve; });
