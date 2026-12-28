@@ -47,8 +47,9 @@ function open(
     if (path.startsWith('/knowledge/contracts?') && records) {
       if (records instanceof ApiError) throw records;
       if (typeof records === 'function') return records(path, options);
-      options?.headers?.(new Headers({ 'X-Total-Count': String(records.length) }));
-      return records;
+      const id = new URLSearchParams(path.split('?')[1]).get('record_id');
+      const selected = id === null ? records : records.filter((record) => record.id === id);
+      return contractPage(selected, options, selected.length);
     }
     if (path === '/ontology/mappings/versions?limit=1') return [{ id: mappingId }];
     return [];
@@ -145,6 +146,8 @@ const sameNumberResult: AnalysisRun = {
 
 const firstContractPage = '/knowledge/contracts?contract_no=0005%2B%26&limit=200';
 const nextContractPage = firstContractPage + '&offset=200';
+const exactContractPath = '/knowledge/contracts?contract_no=0005%2B%26&record_id=newer-record';
+const latestMappingPath = '/ontology/mappings/versions?limit=1';
 const contractTarget = { name: '所选合同 0005+&' };
 const cannotVerifyContract = '当前业务日及权限范围内无法核实所选合同的事实。';
 
@@ -163,6 +166,10 @@ function contractPage(records: ContractRecord[], options: RequestOptions, total:
 
 function pagedLedger(rows: ContractRecord[]): ContractPage {
   return (path, options) => {
+    if (path === exactContractPath) {
+      const selected = rows.filter((record) => record.id === 'newer-record');
+      return contractPage(selected, options, selected.length);
+    }
     expect([firstContractPage, nextContractPage]).toContain(path);
     const offset = path === nextContractPage ? 200 : 0;
     return contractPage(rows.slice(offset, offset + 200), options, rows.length);
@@ -190,11 +197,137 @@ test.each([
   const evidence = within(await screen.findByRole('dialog', { name: '原始依据' }));
   expect(evidence.getByText('SRC-5')).toBeVisible();
   const contractRequests = api.mock.calls.filter(([path]) => path.startsWith('/knowledge/contracts?'));
-  expect(contractRequests.map(([path]) => path)).toEqual(total === 200 ? [firstContractPage] : [firstContractPage, nextContractPage]);
+  expect(contractRequests.map(([path]) => path)).toEqual(total === 200
+    ? [firstContractPage, exactContractPath] : [firstContractPage, nextContractPage, exactContractPath]);
   const signal = contractRequests[0][1]?.signal;
   expect(signal).toBeInstanceOf(AbortSignal);
   expect(contractRequests.every(([, options]) => options?.signal === signal)).toBe(true);
-  expect(api).toHaveBeenLastCalledWith('/ontology/mappings/versions?limit=1', { signal });
+  expect(api.mock.calls.slice(-2).map(([path]) => path)).toEqual([latestMappingPath, exactContractPath]);
+  expect(api).toHaveBeenCalledWith(latestMappingPath, { signal });
+});
+
+const contractDocuments = [{ id: 51, filename: '读取权限会变化.pdf' }, { id: 52, filename: '仍可读取的合同依据.pdf' }];
+const siblingDocument = { id: 53, filename: '同号另一份合同的依据.pdf' };
+const runWithDocuments: AnalysisRun = {
+  ...sameNumberResult,
+  attribution: { row_index: 1, reason: '合同台账与依据', evidence_indices: [2, 1, 3] },
+  evidence: [...sameNumberResult.evidence, ...[...contractDocuments, siblingDocument].map(({ id, filename }, index) => ({
+    kind: 'document' as const, document_id: id, evidence_id: id, filename, document_version: '1',
+    contract_no: '0005+&', label: `合同第 ${index + 1} 份凭据`, page_no: 1,
+    bbox: [0, 0, 1, 1] as [number, number, number, number], text: '合同依据内容',
+  }))],
+};
+
+function ledgerWithEvidence(record: ContractRecord) {
+  const ledger = sameNumberLedger(201, 0, record);
+  ledger[200] = { ...ledger[200], documents: [siblingDocument] };
+  return ledger;
+}
+
+test.each([false, true])('第 2 页仍有权时按精确回执交付首页合同依据（撤销一份资料读权：%s）', async (revoke) => {
+  const record = { ...contractRows[1], documents: contractDocuments };
+  const ledger = ledgerWithEvidence(record);
+  let readable = contractDocuments;
+  let release: () => void = () => { throw new Error('第二页未开始'); };
+  const api = open(runWithDocuments, '0005+&', true, 'newer-record', (path, options) => {
+    if (path === firstContractPage) return contractPage(ledger.slice(0, 200), options, 201);
+    if (path === exactContractPath) return contractPage([{ ...record, documents: readable }], options, 1);
+    expect(path).toBe(nextContractPage);
+    return new Promise((resolve) => {
+      release = () => resolve(contractPage(ledger.slice(200), options, 201));
+    });
+  });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(api).toHaveBeenCalledWith(nextContractPage, expect.any(Object));
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+  await act(async () => {
+    if (revoke) readable = contractDocuments.slice(1);
+    release();
+  });
+  const target = within(await screen.findByRole('region', contractTarget));
+  expect(target.getByText('175.01')).toBeVisible();
+  expect(target.getByRole('button', { name: '合同台账 · SRC-5' })).toBeVisible();
+  expect(target.getByRole('button', { name: contractDocuments[1].filename })).toBeVisible();
+  expect(screen.getByRole('button', { name: siblingDocument.filename })).toBeVisible();
+  expect(target.queryByRole('button', { name: siblingDocument.filename })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '核对合同依据 · 合同第 2 份凭据' })).toBeVisible();
+  expect(screen.queryByRole('button', { name: '核对合同依据 · 合同第 3 份凭据' })).not.toBeInTheDocument();
+  if (revoke) {
+    expect(screen.queryAllByText(contractDocuments[0].filename)).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: '核对合同依据 · 合同第 1 份凭据' })).not.toBeInTheDocument();
+  } else {
+    expect(target.getByRole('button', { name: contractDocuments[0].filename })).toBeVisible();
+    expect(screen.getByRole('button', { name: '核对合同依据 · 合同第 1 份凭据' })).toBeVisible();
+  }
+  expect(api.mock.calls.slice(-3).map(([path]) => path)).toEqual([nextContractPage, latestMappingPath, exactContractPath]);
+  const signal = api.mock.calls[0][1]?.signal;
+  expect(signal).toBeInstanceOf(AbortSignal);
+  expect(api.mock.calls.slice(0, 5).every(([, options]) => options?.signal === signal)).toBe(true);
+});
+
+test.each(['失权', '不再有记录', '记录身份改变', '记录来源改变', '签约日改变', '精读总数异常'])(
+  '合同精读%s时拒绝旧目标依据，保留后页其他合同的依据', async (problem) => {
+    const record = { ...contractRows[1], documents: contractDocuments };
+    const pages = pagedLedger(ledgerWithEvidence(record));
+    open(runWithDocuments, '0005+&', true, 'newer-record', (path, options) => {
+      if (path !== exactContractPath) return pages(path, options);
+      if (problem === '失权') throw new ApiError(403, '合同台账权限已收回');
+      if (problem === '不再有记录') return contractPage([], options, 0);
+      if (problem === '记录身份改变') return contractPage([{ ...record, id: 'another-record' }], options, 1);
+      if (problem === '记录来源改变') return contractPage([{ ...record, source_batch_id: 10 }], options, 1);
+      if (problem === '签约日改变') return contractPage([{ ...record, signed_business_date: '2026-12-11' }], options, 1);
+      return contractPage([record], options, 2);
+    });
+    await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+    const target = within(await screen.findByRole('region', contractTarget));
+    expect(target.getByText(cannotVerifyContract)).toBeVisible();
+    expect(screen.queryAllByText(contractDocuments[0].filename)).toHaveLength(0);
+    expect(screen.queryAllByText(contractDocuments[1].filename)).toHaveLength(0);
+    expect(screen.getByRole('button', { name: siblingDocument.filename })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '核对合同依据 · 合同第 3 份凭据' })).not.toBeInTheDocument();
+  },
+);
+
+test('合同精读遇到登录失效时终止交付', async () => {
+  const record = { ...contractRows[1], documents: contractDocuments };
+  const pages = pagedLedger(ledgerWithEvidence(record));
+  open(runWithDocuments, '0005+&', true, 'newer-record', (path, options) => {
+    if (path === exactContractPath) throw new ApiError(401, '当前登录已失效');
+    return pages(path, options);
+  });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(await screen.findByText('当前登录已失效')).toBeVisible();
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+});
+
+test('无台账查询权限时沿用场景服务返回的有权依据', async () => {
+  const api = open(runWithDocuments, '0005+&', true, 'newer-record');
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  expect(await screen.findByRole('button', { name: contractDocuments[1].filename })).toBeVisible();
+  expect(api.mock.calls.some(([path]) => path.startsWith('/knowledge/contracts?'))).toBe(false);
+});
+
+test('精读在途取消后迟到回执不能交付分析及依据', async () => {
+  const controller = new AbortController();
+  const record = { ...contractRows[1], documents: contractDocuments };
+  const pages = pagedLedger(ledgerWithEvidence(record));
+  let release: (() => void) | undefined;
+  const api = open(runWithDocuments, '0005+&', true, 'newer-record', (path, options) => {
+    if (path !== exactContractPath) return pages(path, options);
+    return new Promise((resolve) => {
+      release = () => resolve(contractPage([record], options, 1));
+    });
+  }, { signal: controller.signal });
+  await userEvent.setup().click(screen.getByRole('button', { name: '运行分析' }));
+  const exact = api.mock.calls.find(([path]) => path === exactContractPath);
+  expect(exact?.[1]?.signal?.aborted).toBe(false);
+  await act(async () => {
+    controller.abort();
+    release?.();
+  });
+  expect(exact?.[1]?.signal?.aborted).toBe(true);
+  expect(screen.queryByRole('region', contractTarget)).not.toBeInTheDocument();
+  expect(screen.queryAllByText(contractDocuments[0].filename)).toHaveLength(0);
 });
 
 test.each(['重复来源', '断页', '重复页', '总数变化', '撤回台账权限'])('后页出现%s时保守拒绝精确归因', async (problem) => {

@@ -8,7 +8,7 @@ import { paths } from '../../../routes/registry';
 import type { LibraryTransfer } from '../../knowledge/library/api';
 import { reportsPath, type Report } from '../reports/api';
 import { scenes, todayInChina, type AnalysisRun, type Scene } from './api';
-import { scopedBusinessLink, verifyContractFact, type AnalysisTarget, type ContractFact } from './analysis-target';
+import { scopedBusinessLink, verifyContractAnalysis, type AnalysisTarget, type ContractFact } from './analysis-target';
 import './analysis.css';
 
 const AnalysisResultView = lazy(() => import('./AnalysisResultView'));
@@ -82,10 +82,10 @@ function AnalysisSession({ api, signal, transfer, canReadReceivables, canSave, w
       const run = await api<AnalysisRun>('/analysis/otc/runs', {
         method: 'POST', body: { scene, business_date: date }, signal: currentSignal,
       });
-      const contract = scopedTarget?.kind === 'contract'
-        ? await verifyContractFact(run, scopedTarget, api, Boolean(canVerifyContracts), currentSignal) : undefined;
+      const nextAnalysis = scopedTarget?.kind === 'contract'
+        ? await verifyContractAnalysis(run, scopedTarget, api, Boolean(canVerifyContracts), currentSignal) : { result: run };
       currentSignal.throwIfAborted();
-      setAnalysis({ result: run, contract });
+      setAnalysis(nextAnalysis);
     } catch (problem) {
       if (!currentSignal.aborted) setError({ message: errorMessage(problem), action: nextStep(problem, configure) });
     } finally {
