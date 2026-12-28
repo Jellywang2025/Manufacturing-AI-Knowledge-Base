@@ -68,6 +68,9 @@ function setup({ admin = true, issueCount = 1, permissions = [], loadLatest, ini
     }
     if (path === `${prefix}/data-gaps`) {
       if (method === 'POST' && !body.title) return Response.json({ detail: '请填写缺口标题' }, { status: 422 });
+      if (method === 'POST' && body.target_table === 'raw_shipments' && body.target_field === 'shipment_no') {
+        return Response.json({ detail: '自定义缺口须绑定当前工作空间的原始表和有效目标字段' }, { status: 422 });
+      }
       if (method === 'POST') ledger = [{ ...body, id: 1, status: 'OPEN', supplement_row_count: 0, supplement_table: null }];
       return Response.json(method === 'POST' ? ledger[0] : ledger);
     }
@@ -94,6 +97,28 @@ function setup({ admin = true, issueCount = 1, permissions = [], loadLatest, ini
 }
 
 describe('体检与 Data Gap', () => {
+  it.each([
+    { label: '重复单号登记不绑定业务主键', row: { ...issue, dimension: 'uniqueness', issue_type: 'duplicate_document',
+      field_name: 'shipment_no', plain_summary: '发货单号在本台账重复，请核对源单。' }, target: [null, null] },
+    { label: '可补录异常保留原始表及字段绑定', row: issue, target: [issue.table_name, issue.field_name] },
+  ])('$label', async ({ row, target }) => {
+    const initial = { ...summary(1, false, 1), issues: [row] };
+    const { user, fetch } = setup({ initial: { run: initial, gap: receiptGap } });
+    await user.click(await screen.findByRole('tab', { name: '字段体检明细' }));
+    await user.click(await screen.findByRole('button', { name: '登记缺口' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '登记 Data Gap' }));
+    expect(drawer.getByLabelText('缺口标题')).toHaveValue(row.plain_summary);
+    expect(drawer.getByLabelText<HTMLTextAreaElement>('影响范围').value).toContain(row.raw_doc_no);
+    await user.type(drawer.getByLabelText('责任人'), '合成经办');
+    await user.type(drawer.getByLabelText('降级策略'), '核对源单后整理');
+    await user.click(drawer.getByRole('button', { name: '保存缺口' }));
+    await waitFor(() => expect(fetch.mock.calls.some(([url, options]) =>
+      url === `${prefix}/data-gaps` && options?.method === 'POST')).toBe(true));
+    const post = fetch.mock.calls.find(([url, options]) => url === `${prefix}/data-gaps` && options?.method === 'POST')![1];
+    expect(JSON.parse(String(post?.body))).toMatchObject({ target_table: target[0], target_field: target[1] });
+    expect(await screen.findByText('已登记数据缺口')).toBeVisible();
+  });
+
   it('在字段明细内呈现体检结果的加载状态和请求错误', async () => {
     let respond!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { respond = resolve; });
@@ -145,7 +170,7 @@ describe('体检与 Data Gap', () => {
   it('登记缺口、流转状态、回传补录并重新体检', async () => {
     const { user } = setup();
     const tabs = await screen.findByRole('tablist', { name: '体检与核对' });
-    expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['字段体检明细', '白话核对单']);
+    expect(within(tabs).getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['字段体检明细', '白话核对单', '源头整改建议单']);
     await user.click(screen.getByRole('button', { name: '执行六维质量体检' }));
     await screen.findByRole('region', { name: '六维合格率' });
     await user.click(within(tabs).getByRole('tab', { name: '白话核对单' }));

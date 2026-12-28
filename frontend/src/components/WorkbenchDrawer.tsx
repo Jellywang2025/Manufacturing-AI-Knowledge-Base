@@ -84,9 +84,13 @@ export function FormDrawer({ title, children, onDismiss, className, dirty, size 
         }
       }}
       onInvalidCapture={(event) => {
-        if (event.target instanceof HTMLElement && event.target === event.target.closest('form')?.querySelector(':invalid')) {
-          event.target.scrollIntoView?.({ block: 'nearest' });
-        }
+        if (!(event.target instanceof HTMLElement)) return;
+        const form = event.target.closest('form');
+        // 只读取校验状态，避免查找控件时再次触发 invalid。
+        const firstInvalid = form && Array.from(form.elements).find((control) =>
+          'willValidate' in control && control.willValidate === true
+          && 'validity' in control && control.validity instanceof ValidityState && !control.validity.valid);
+        if (event.target === firstInvalid) event.target.scrollIntoView?.({ block: 'nearest' });
       }}>
       {children}
     </div>

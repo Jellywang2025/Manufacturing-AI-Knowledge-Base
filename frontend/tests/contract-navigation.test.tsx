@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
+import type { ContractRecord } from '../src/features/knowledge/contracts/api';
 
 test('合同经办人核对到已生效台账，从业务记录重新鉴权查看原件', async () => {
   const contractNo = 'CH-306';
@@ -23,7 +24,7 @@ test('合同经办人核对到已生效台账，从业务记录重新鉴权查�
     expect(headers.get('X-Workspace-Id')).toBe('9');
     const item = { id: 41, filename, can_read: true, can_manage: true, can_download: false, space_id: 3 };
     if (path === '/knowledge/spaces') return Response.json([{ id: 3, name: '采购资料' }]);
-    if (path === '/knowledge/spaces/3/documents') return Response.json([item]);
+    if (path.startsWith('/knowledge/spaces/3/documents?')) return Response.json([item], { headers: { 'X-Total-Count': '1' } });
     if (path === '/knowledge/documents/41') return Response.json(item);
     if (path === '/knowledge/documents/41/contract-link') {
       if (method === 'PUT') {
@@ -33,7 +34,7 @@ test('合同经办人核对到已生效台账，从业务记录重新鉴权查�
       }
       return Response.json({ status: linked ? 'LINKED' : 'NEEDS_REVIEW', record_id: linked ? 'record-selected' : null });
     }
-    if (path === `/knowledge/contracts?contract_no=${contractNo}`) return Response.json([
+    if (path.startsWith('/knowledge/contracts?')) return contractList([
       { id: 'record-other', contract_no: contractNo, customer_name: '长江配件', source_batch_id: 11,
         source_record_no: '181', documents: [] },
       { id: 'record-duplicate', contract_no: contractNo, customer_name: '长江配件', source_batch_id: 11,
@@ -92,7 +93,7 @@ function installContracts(handle: ContractResponse) {
     if (path === '/workspaces') return Response.json([{ id: 9, code: 'factory', name: '金工厂' }]);
     expect(new Headers(options?.headers).get('X-Workspace-Id')).toBe('9');
     if (path === '/knowledge/spaces') return Response.json([{ id: 3, name: '合同原件' }]);
-    if (path === '/knowledge/spaces/3/documents') return Response.json([contractFile(41), contractFile(42)]);
+    if (path.startsWith('/knowledge/spaces/3/documents?')) return Response.json([contractFile(41), contractFile(42)], { headers: { 'X-Total-Count': '2' } });
     if (path === '/knowledge/documents/41') return Response.json(contractFile(41));
     if (path === '/knowledge/documents/42') return Response.json(contractFile(42));
     return handle(path, options);
@@ -127,6 +128,121 @@ function contractRow(id: string, number: string, batch: number, date: string | n
   return { id, contract_no: number, customer_name: '设备客户甲', source_batch_id: batch,
     source_record_no: number, signed_date: date, contract_amount: amount, documents: [] };
 }
+
+function contractList(rows: ContractRecord[]) {
+  return Response.json(rows, { headers: { 'X-Total-Count': String(rows.length) } });
+}
+
+test.each(['唯一原件', '多份原件', '缺关联', '同名但记录不匹配', '文件不可预览', '非来向快搜'])('业务直达 %s 仅在唯一授权时自动预览', async (scenario) => {
+  const no = 'HT-0008 / 甲';
+  const id = 'link.0008/alpha';
+  const first = { id: 41, filename: '关联原件.pdf', preview_url: '/api/v1/knowledge/documents/41/preview?page=1' };
+  const second = { id: 42, filename: '另一个授权原件.pdf', preview_url: '/api/v1/knowledge/documents/42/preview?page=1' };
+  const record = { ...contractRow(scenario === '同名但记录不匹配' ? 'another' : id, no, 51, null, null), documents:
+    scenario === '缺关联' ? [] : scenario === '多份原件' ? [first, second] :
+      scenario === '文件不可预览' ? [{ ...first, preview_url: null }] : [first] };
+  const fetch = installContracts((path) => {
+    const url = new URL(path, 'http://localhost');
+    if (url.pathname === '/knowledge/contracts') {
+      return contractList([record]);
+    }
+    if (url.pathname === '/knowledge/documents/41/preview') return new Response(new Uint8Array([137, 80, 78, 71]), {
+      headers: { 'Content-Type': 'image/png', 'X-Page-Count': '1' },
+    });
+    throw new Error(`未预期的请求 ${path}`);
+  });
+  const query = new URLSearchParams({ contract_no: no, record_id: id });
+  if (scenario !== '非来向快搜') query.set('preview', '1');
+  openApp(`/knowledge/contracts?${query}`);
+  const user = userEvent.setup();
+  if (scenario === '唯一原件') {
+    expect(await screen.findByRole('img', { name: /关联原件.pdf/ })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '关闭合同原件' }));
+    expect(screen.queryByRole('img', { name: /关联原件.pdf/ })).not.toBeInTheDocument();
+  } else if (scenario === '同名但记录不匹配') {
+    expect(await screen.findByText('当前无法查看已关联的合同记录。')).toBeVisible();
+  } else if (scenario === '缺关联') {
+    expect(await screen.findByText('暂无可见关联原件。')).toBeVisible();
+  } else {
+    expect(await screen.findByText(first.filename)).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: '合同原件' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: /关联原件.pdf|另一个授权原件.pdf/ })).not.toBeInTheDocument();
+  }
+  const lookupCall = fetch.mock.calls.find(([input]) => String(input).startsWith('/api/v1/knowledge/contracts?'));
+  expect(lookupCall).toBeDefined();
+  const request = new URL(String(lookupCall?.[0]), 'http://localhost');
+  expect(request.searchParams.get('record_id')).toBe(id);
+  expect(request.searchParams.get('contract_no')).toBe(no);
+  expect(fetch.mock.calls.filter(([input]) => String(input).includes('/preview?page=1'))).toHaveLength(scenario === '唯一原件' ? 1 : 0);
+});
+
+test('业务直达的原件重新校验后被拒绝，不继续显示原件', async () => {
+  const number = 'HT-0009';
+  const record = { ...contractRow('record-9', number, 16, null, null), documents: [contractFile(41)] };
+  let offered = true;
+  const fetch = installContracts((path) => {
+    const url = new URL(path, 'http://localhost');
+    if (url.pathname === '/knowledge/contracts') return contractList([{ ...record, documents: offered ? record.documents : [] }]);
+    if (url.pathname === '/knowledge/documents/41/preview') {
+      offered = false;
+      return Response.json({ detail: '资料不存在或无权访问' }, { status: 404 });
+    }
+    throw new Error(`未预期的请求 ${path}`);
+  });
+  openApp(`/knowledge/contracts?contract_no=${number}&record_id=${record.id}&preview=1`);
+  expect(await screen.findByText('资料不存在或无权访问')).toBeVisible();
+  expect(screen.queryByRole('img', { name: /关联原件/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole('dialog', { name: '合同原件' })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.filter(([input]) => String(input).includes('/preview?page=1'))).toHaveLength(1);
+});
+
+test('合同直达指定其他工作空间时不以当前空间查询同号记录', async () => {
+  const fetch = installContracts((path) => { throw new Error(`未预期的请求 ${path}`); });
+  openApp('/knowledge/contracts?workspace=10&contract_no=HT-0009&record_id=record-9&preview=1');
+  expect(await screen.findByText('当前无法查看已关联的合同记录。')).toBeVisible();
+  expect(fetch.mock.calls.some(([input]) => String(input).includes('/knowledge/contracts?'))).toBe(false);
+  expect(fetch.mock.calls.some(([input]) => String(input).includes('/preview?page=1'))).toBe(false);
+});
+
+test('同号超过首屏时用合同号与记录编号直达第 21 条，普通历史入口不自动打开原件', async () => {
+  const number = 'HT-0021 / 合同';
+  const candidates = Array.from({ length: 21 }, (_, index) => ({
+    ...contractRow(`history.${index + 1}/测试`, number, index + 1, null, String(index + 1)),
+    documents: index === 20 ? [contractFile(41)] : [],
+  }));
+  const expected = candidates[20];
+  const fetch = installContracts((path) => {
+    const url = new URL(path, 'http://localhost');
+    if (url.pathname !== '/knowledge/contracts') throw new Error(`未预期的请求 ${path}`);
+    const requested = url.searchParams.get('record_id');
+    if (requested !== null) return contractList(candidates.filter((record) => record.id === requested));
+    expect(url.searchParams.get('contract_no')).toBe(number);
+    expect(url.searchParams.get('limit')).toBe('20');
+    expect(url.searchParams.get('offset')).toBe('0');
+    return Response.json(candidates.slice(0, 20), { headers: { 'X-Total-Count': '21' } });
+  });
+  const query = new URLSearchParams({ contract_no: number });
+  const initial = openApp(`/knowledge/contracts?${query}`);
+  expect(await screen.findByText('合同金额 20')).toBeVisible();
+  expect(screen.queryByText('合同金额 21')).not.toBeInTheDocument();
+  initial.unmount();
+
+  query.set('record_id', expected.id);
+  const history = openApp(`/knowledge/contracts?${query}`);
+  expect(await screen.findByText('合同金额 21')).toBeVisible();
+  expect(screen.getByRole('button', { name: '查看原件 关联原件.pdf' })).toBeVisible();
+  expect(screen.queryByRole('dialog', { name: '合同原件' })).not.toBeInTheDocument();
+  const lookup = fetch.mock.calls.map(([input]) => new URL(String(input), 'http://localhost')).find((url) =>
+    url.pathname === '/api/v1/knowledge/contracts' && url.searchParams.get('record_id') === expected.id);
+  expect(lookup?.searchParams.get('contract_no')).toBe(number);
+  history.unmount();
+
+  query.delete('contract_no');
+  openApp(`/knowledge/contracts?${query}`);
+  expect(await screen.findByText('合同金额 21')).toBeVisible();
+  expect(screen.queryByRole('dialog', { name: '合同原件' })).not.toBeInTheDocument();
+  expect(fetch.mock.calls.some(([input]) => String(input).includes('/preview?'))).toBe(false);
+});
 
 test('同批同客户同单号以可见签订日期与精确金额区分并确认指定记录', async () => {
   const first = contractRow('same-first', 'HT-77', 10, '2026-05-02', '200');
@@ -170,8 +286,13 @@ test.each(['HT-01', 'HT-88'])('重新打开 %s 资料时，按服务端记录定
       return Response.json(linked ? { status: 'LINKED', record_id: second.id, contract_no: number }
         : { status: 'NEEDS_REVIEW', record_id: null });
     }
-    if (path === `/knowledge/contracts?contract_no=${number}`) {
-      return Response.json(number === 'HT-01' ? [second] : [first, second]);
+    const url = new URL(path, 'http://localhost');
+    if (url.pathname === '/knowledge/contracts' && url.searchParams.get('contract_no') === number) {
+      if (url.searchParams.has('record_id')) {
+        expect(url.searchParams.get('record_id')).toBe(second.id);
+        return contractList([second]);
+      }
+      return contractList(number === 'HT-01' ? [second] : [first, second]);
     }
     if (path === '/knowledge/documents/41/preview?page=1') {
       return new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } });
@@ -210,7 +331,10 @@ test('已关联合同记录不在当次台账回执时避免误跳，显式查�
   const first = { ...contractRow('another-mapped-row', 'HT-88', 11, null, '0'), documents: [contractFile(42)] };
   const second = contractRow('new-active-row', 'HT-88', 12, null, null);
   installContracts((path) => {
-    if (path === '/knowledge/contracts?contract_no=HT-88') return Response.json([first, second]);
+    const url = new URL(path, 'http://localhost');
+    if (url.pathname === '/knowledge/contracts' && url.searchParams.get('contract_no') === 'HT-88') {
+      return contractList(url.searchParams.has('record_id') ? [] : [first, second]);
+    }
     throw new Error(`未预期的请求 ${path}`);
   });
   openApp('/knowledge/contracts?contract_no=HT-88&record_id=previous-mapped-row');

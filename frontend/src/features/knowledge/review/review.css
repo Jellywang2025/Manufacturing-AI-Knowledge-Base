@@ -9,6 +9,8 @@
 .review-list button > span { font-size: 12px; }
 .review-list button > small { grid-column: 1 / -1; }
 .review-split { display: grid; align-items: start; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: 16px; }
+.review-page-pane { min-width: 0; }
+.review-page-text { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .review-original, .review-form { min-width: 0; }
 .review-original { border: 1px solid var(--border-subtle); border-radius: 4px; overflow: hidden; }
 .review-page-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 6px; }

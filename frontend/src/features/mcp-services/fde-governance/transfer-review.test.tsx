@@ -22,9 +22,16 @@ test('从其他工作空间的转存草案打开原资料时继续使用目标�
       status: 'CONFIRMED', applied_document_id: 17,
     });
     if (path === '/api/v1/knowledge/spaces') return Response.json([{ id: 56, name: '乙厂资料空间' }]);
-    if (path === '/api/v1/knowledge/spaces/56/documents') return Response.json([
-      { id: 18, filename: '第二份合成资料.pdf', can_read: false, can_download: false },
-    ]);
+    const directory = new URL(path, 'http://localhost');
+    if (/^\/api\/v1\/knowledge\/spaces\/[^/]+\/documents$/.test(directory.pathname)) {
+      expect(directory.pathname).toBe('/api/v1/knowledge/spaces/56/documents');
+      expect(options?.method ?? 'GET').toBe('GET');
+      expect([...directory.searchParams].sort()).toEqual([['limit', '20'], ['offset', '0']]);
+      expect(workspace).toBe('2');
+      return Response.json([
+        { id: 18, filename: '第二份合成资料.pdf', can_read: false, can_download: false },
+      ], { headers: { 'X-Total-Count': '1' } });
+    }
     if (/^\/api\/v1\/knowledge\/documents\/(17|18)$/.test(path)) {
       consultedWorkspaces.push(workspace);
       return Response.json({

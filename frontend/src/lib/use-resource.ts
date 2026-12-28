@@ -45,7 +45,7 @@ export function useResource<T>(api: Api, path: string | null, revision = 0, keep
   return useQueryResource(api, path, revision, keepPrevious, refreshOnFocus, (url, signal) => api<T>(url, { signal }));
 }
 
-export function usePagedResource<T>(api: Api, path: string, revision = 0) {
+export function usePagedResource<T>(api: Api, path: string | null, revision = 0) {
   return useQueryResource(api, path, revision, false, false, async (url, signal) => {
     let total: string | null = null;
     const items = await api<T[]>(url, { signal, headers: (headers) => { total = headers.get('X-Total-Count'); } });
@@ -64,7 +64,7 @@ export function refreshNotifications(client: QueryClient, source?: 'sync') {
   return client.invalidateQueries(filters);
 }
 
-export function useMutation() {
+export function useMutation({ refreshNotificationsOnSuccess = true }: { refreshNotificationsOnSuccess?: boolean } = {}) {
   const client = useContext(QueryClientContext) ?? standaloneClient;
   const [pending, setPending] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -81,7 +81,7 @@ export function useMutation() {
       await mutation.mutateAsync(operation);
       setResult({ message });
       setRevision((value) => value + 1);
-      void refreshNotifications(client);
+      if (refreshNotificationsOnSuccess) void refreshNotifications(client);
     } catch (error) {
       setResult({ error: errorMessage(error) });
     } finally {

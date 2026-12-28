@@ -28,11 +28,11 @@ test('切换知识空间清除旧回答，即使上一空间的提问在切换�
     if (path === '/knowledge/spaces/4/questions/6') return Response.json({
       id: 6, question: '现有采购记录', answer: '采购文件中的内部信息', citations: [],
     });
+    if (path === '/knowledge/spaces/4/questions/stream' && options?.method === 'POST') {
+      previousRequest = options.signal;
+      return response;
+    }
     if (path === '/knowledge/spaces/4/questions') {
-      if (options?.method === 'POST') {
-        previousRequest = options.signal;
-        return response;
-      }
       return Response.json([{ id: 6, question: '现有采购记录' }]);
     }
     if (path === '/knowledge/spaces/5/questions') return Response.json([]);
@@ -47,9 +47,9 @@ test('切换知识空间清除旧回答，即使上一空间的提问在切换�
   expect(screen.queryByText('采购文件中的内部信息')).not.toBeInTheDocument();
   await user.selectOptions(spaces, '5');
   expect(previousRequest?.aborted).toBe(true);
-  await act(() => resolveResponse(Response.json({
+  await act(() => resolveResponse(new Response(`event: done\ndata: ${JSON.stringify({
     id: 7, question: '是否还有采购记录？', answer: '上一空间延迟到达的正文', citations: [],
-  })));
+  })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })));
   expect(await screen.findByText('此空间暂无提问记录。')).toBeVisible();
   expect(screen.queryByText('上一空间延迟到达的正文')).not.toBeInTheDocument();
   expect(screen.getByLabelText('问题')).toHaveValue('');

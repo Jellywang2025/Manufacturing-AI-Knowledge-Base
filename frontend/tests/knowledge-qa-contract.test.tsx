@@ -44,11 +44,11 @@ function startApp(isFde = false) {
     expect(headers.get('Authorization')).toBe(`Bearer ${fixtureToken}`);
     expect(headers.get('X-Workspace-Id')).toBe('27');
     if (path === '/knowledge/spaces') return Response.json([space, { id: 12, name: '售后服务' }]);
-    if (path === `/knowledge/spaces/${space.id}/documents`) return Response.json([]);
+    if (path.startsWith(`/knowledge/spaces/${space.id}/documents?`)) return Response.json([], { headers: { 'X-Total-Count': '0' } });
     // 拟定问答、历史、引用请求。这里提供确定的服务器回执供真实页面消费。
-    if (path === questions && method === 'POST') {
+    if (path === `${questions}/stream` && method === 'POST') {
       expect(JSON.parse(String(options?.body))).toEqual({ question });
-      return Response.json(currentHistory(), { status: 201 });
+      return new Response(`event: done\ndata: ${JSON.stringify(currentHistory())}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (path === questions) return Response.json([{ id: 30, question }]);
     if (path === oldQuestion) return Response.json(currentHistory());

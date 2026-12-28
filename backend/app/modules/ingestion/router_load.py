@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -259,9 +260,21 @@ def add_datasource(
     return DatasourceView.model_validate(datasource)
 
 
-def _can_read_source(context: PermissionContext) -> None:
-    if not (context.allows("ingestion:read") or context.allows("ingestion:datasource:sync")):
-        raise HTTPException(403, "当前账号缺少操作权限")
+class DatasourceManagementView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    datasource_id: int = Field(validation_alias="id")
+    name: str
+    source_system: str
+    db_type: DbType
+
+
+def _source_full_view(context: PermissionContext) -> bool:
+    if context.allows("ingestion:read") or context.allows("ingestion:datasource:sync"):
+        return True
+    if context.allows("ingestion:datasource:create"):
+        return False
+    raise HTTPException(403, "当前账号缺少操作权限")
 
 
 @router.get("/datasources")
@@ -270,8 +283,8 @@ def list_datasources(
     q: Annotated[str | None, Query(max_length=120)] = None, db_type: DbType | None = None,
     limit: Annotated[int | None, Query(ge=1, le=200)] = None,
     offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[DatasourceView]:
-    _can_read_source(context)
+) -> list[DatasourceView | DatasourceManagementView]:
+    full_view = _source_full_view(context)
     query = select(Datasource).where(
         Datasource.workspace_id == context.selected_workspace(), Datasource.deleted_at.is_(None),
     )
@@ -283,16 +296,28 @@ def list_datasources(
     response.headers["X-Total-Count"] = str(db.scalar(
         select(func.count()).select_from(query.subquery()),
     ))
-    rows = db.scalars(query.order_by(Datasource.id).limit(limit).offset(offset))
-    return [DatasourceView.model_validate(row) for row in rows]
+    page = query.order_by(Datasource.id).limit(limit).offset(offset)
+    if full_view:
+        return [DatasourceView.model_validate(row) for row in db.scalars(page)]
+    rows = db.execute(page.with_only_columns(
+        Datasource.id, Datasource.name, Datasource.source_system, Datasource.db_type,
+    )).all()
+    require_fresh_web_authority(db, context, "ingestion:datasource:create")
+    response.headers["Cache-Control"] = "private, no-store"
+    return [DatasourceManagementView.model_validate(row) for row in rows]
 
 
 @router.get("/datasources/{datasource_id}")
-def read_datasource(datasource_id: int, db: Database, context: WebContext) -> DatasourceView:
-    _can_read_source(context)
-    return DatasourceView.model_validate(
-        sources.source_for(db, context.selected_workspace(), datasource_id),
-    )
+def read_datasource(
+    datasource_id: int, db: Database, context: WebContext, response: Response,
+) -> DatasourceView | DatasourceManagementView:
+    full_view = _source_full_view(context)
+    source = sources.source_for(db, context.selected_workspace(), datasource_id)
+    if full_view:
+        return DatasourceView.model_validate(source)
+    require_fresh_web_authority(db, context, "ingestion:datasource:create")
+    response.headers["Cache-Control"] = "private, no-store"
+    return DatasourceManagementView.model_validate(source)
 
 
 @router.put("/datasources/{datasource_id}")

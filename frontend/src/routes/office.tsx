@@ -1,5 +1,6 @@
 import { page, type PageContext } from './page';
 import { reportRead } from '../features/analytics/reports/api';
+import { createQuestionStream } from '../features/knowledge/chat/question-stream';
 
 export const officeRoutes = {
   reports: page(() => import('../features/analytics/reports/ReportsPage'))((m) => m.ReportsPage,
@@ -17,9 +18,10 @@ export const officeRoutes = {
       api: ctx.api, signal: ctx.signal, profile: ctx.profile, workspace: ctx.workspace, token: ctx.token, logout: ctx.logout,
     })),
   contracts: page(() => import('../features/knowledge/contracts/ContractLedger'))((m) => m.ContractLedger,
-    (ctx: PageContext) => ({ api: ctx.api, transfer: ctx.libraryTransfer, hasWorkspace: Boolean(ctx.workspace) })),
+    (ctx: PageContext) => ({ api: ctx.api, transfer: ctx.libraryTransfer, workspaceId: ctx.workspace?.id })),
   chat: page(() => import('../features/knowledge/chat/KnowledgeChat'))((m) => m.KnowledgeChat,
     (ctx: PageContext) => ({
       api: ctx.api, transfer: ctx.libraryTransfer, hasWorkspace: Boolean(ctx.workspace), canRead: ctx.allows('knowledge:read'),
+      stream: createQuestionStream(ctx.token, ctx.workspace?.id, ctx.logout, ctx.signal),
     })),
 };
