@@ -5,11 +5,15 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import StringConstraints
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, false, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import counted_page
-from app.core.policy import PermissionContext, current_web_operation_condition, require_current_web_session
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    require_current_web_session,
+)
 from app.infra.db import Database
 from app.modules.ingestion.quality_values import business_event_date
 from app.modules.knowledge import service
@@ -174,6 +178,10 @@ def _analysis_references(
 ) -> list[dict[str, object]]:
     keys = reviewable(records)
     automatic_record = records[0] if len(records) == 1 else None
+    automatic_link = (
+        and_(ContractLink.record_id.is_(None), RecognitionJob.status == "READY")
+        if automatic_record is not None else false()
+    )
     # 用同一条当前授权查询读取手工关联、自动关联依据及原件版次。
     rows = db.execute(
         readable_documents(context)
@@ -182,10 +190,7 @@ def _analysis_references(
         .where(
             formal_document_condition(),
             current_web_operation_condition(context, MAPPING_READ, all_company=True),
-            or_(
-                ContractLink.record_id.in_(keys),
-                and_(automatic_record is not None, ContractLink.record_id.is_(None), RecognitionJob.status == "READY"),
-            ),
+            or_(ContractLink.record_id.in_(keys), automatic_link),
         )
         .with_only_columns(Document.id, Document.version, ContractLink.record_id, RecognitionJob.pages)
         .order_by(Document.id)
