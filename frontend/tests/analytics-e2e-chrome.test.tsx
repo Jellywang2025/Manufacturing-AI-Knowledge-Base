@@ -8,9 +8,13 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 // 默认前端单测环境没有该浏览器，单独登记跳过。
 type Locator = {
   click(): Promise<void>;
+  hover(): Promise<void>;
   fill(value: string): Promise<void>;
   getAttribute(name: string): Promise<string | null>;
   getByRole(role: string, options: { name: string; exact?: boolean }): Locator;
+  locator(selector: string): Locator;
+  filter(options: { has: Locator }): Locator;
+  evaluate<R>(callback: (element: Element) => R): Promise<R>;
   selectOption(value: string): Promise<void>;
   count(): Promise<number>;
   first(): Locator;
@@ -65,6 +69,35 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 const heading = (page: Page, name: string) => page.getByRole('heading', { name, exact: true });
 const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
 const visible = (page: Page, copy: string) => page.getByText(copy, { exact: true }).waitFor();
+
+async function compactMenuLink(page: Page, width: number, group: string, name: string) {
+  if (width < 860) await button(page, '打开导航').click();
+  const navigation = page.getByRole('navigation', { name: '工作台导航', exact: true });
+  const parent = navigation.locator('.ant-menu-submenu-title').filter({ has: page.getByText(group, { exact: true }) });
+  await parent.waitFor();
+  const menuId = await parent.getAttribute('aria-controls');
+  expect(menuId).toMatch(/^\S+$/u);
+  if (width >= 860) await parent.hover();
+  else if (await parent.getAttribute('aria-expanded') !== 'true') await parent.click();
+  const menu = page.locator(`[id=${JSON.stringify(menuId)}]`);
+  const destination = menu.getByRole('link', { name, exact: true });
+  await destination.waitFor();
+  return { destination, menu };
+}
+
+async function publicationNavigationWeight(page: Page, width: number) {
+  const { destination, menu } = await compactMenuLink(page, width, '开放与权限', 'MCP 服务发布');
+  expect(await destination.getAttribute('aria-current')).toBe('page');
+  const weight = await destination.evaluate((entry) => getComputedStyle(entry).fontWeight);
+  if (width < 860) {
+    await destination.press('Escape');
+    await page.getByRole('dialog', { name: '工作台导航', exact: true }).waitFor({ state: 'hidden' });
+  } else {
+    await heading(page, 'MCP 服务发布').hover();
+    await menu.waitFor({ state: 'hidden' });
+  }
+  return weight;
+}
 
 function digest(body: Buffer) { return createHash('sha256').update(body).digest('hex'); }
 
@@ -224,8 +257,9 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
       return page;
     }
 
-    async function record(page: Page, step: string) {
+    async function record(page: Page, step: string, activeNavigation?: string) {
       const observation = await geometry(page);
+      if (activeNavigation !== undefined) observation.roleWeights.activeNavigation = activeNavigation;
       readings.push({ step, geometry: observation });
       await page.screenshot({ path: join(output, `${current}-${width}-${step}.png`), fullPage: true });
     }
@@ -241,12 +275,16 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
     try {
       await step('publication', async () => {
         const page = await login(current === 'red' ? 'ADMIN' : 'CHAIR');
-        await link(page, 'MCP 服务发布').click();
+        if (width < 1180) {
+          const { destination } = await compactMenuLink(page, width, '开放与权限', 'MCP 服务发布');
+          await destination.click();
+        } else await link(page, 'MCP 服务发布').click();
         await heading(page, 'MCP 服务发布').waitFor();
         await visible(page, phase[current]);
         await visible(page, current === 'red' ? '未发布' : '已发布');
         checkpoints.push(`publication:${current}`);
-        await record(page, 'publication');
+        const weight = width < 1180 ? await publicationNavigationWeight(page, width) : undefined;
+        await record(page, 'publication', weight);
       });
 
       if (current === 'yellow') {
