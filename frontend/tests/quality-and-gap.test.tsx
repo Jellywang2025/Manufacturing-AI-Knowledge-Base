@@ -46,11 +46,12 @@ function repairs(gapIds = [251], facts = receiptFacts) {
 
 function openRepair(path: string, {
   permissions = ['mcp:publish', 'ingestion:gap:read'], readiness = () => Response.json(repairs()),
-  readGap = () => Response.json(gapDetail), writeGap, uploadGap,
+  readGap = () => Response.json(gapDetail), writeGap, uploadGap, downloadTemplate,
 }: {
   permissions?: string[]; readiness?: () => Response | Promise<Response>; readGap?: () => Response | Promise<Response>;
   writeGap?: (method: string, body: string) => Promise<Response>;
   uploadGap?: (form: FormData) => Promise<Response>;
+  downloadTemplate?: (signal?: AbortSignal | null) => Promise<Response>;
 } = {}) {
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === '/api/v1/auth/me') return Response.json({
@@ -60,6 +61,9 @@ function openRepair(path: string, {
     if (url === readinessPath) return readiness();
     if (url === `${gapsPath}/251/supplements` && options?.method === 'POST' && options.body instanceof FormData) {
       return uploadGap?.(options.body) ?? new Response(null, { status: 405 });
+    }
+    if (url === `${gapsPath}/251/template?format=xlsx`) {
+      return downloadTemplate?.(options?.signal) ?? new Response(null, { status: 405 });
     }
     if (url === `${gapsPath}/251`) {
       if (options?.method === 'PATCH' || options?.method === 'DELETE') {
@@ -547,6 +551,115 @@ describe('MCP 黄灯目标', () => {
     expect(fresh.getByLabelText('补录文件')).toHaveValue('');
     expect(writes()).toHaveLength(0);
   });
+
+  it('上传携带选文件时核对的版本，锁内冲突后重验且必须重选文件', async () => {
+    const original = { ...gapDetail, gap_type: 'custom', target_table: 'raw_shipments',
+      target_field: 'signed_quantity', supplement_target_revision: '251:0' };
+    const changed = { ...original, title: '已重新核对的目标', target_field: 'shipped_quantity',
+      supplement_target_revision: '251:17' };
+    const readGap = vi.fn(() => Response.json(changed)).mockImplementationOnce(() => Response.json(original));
+    const uploadGap = vi.fn<(form: FormData) => Promise<Response>>(async () => Response.json({}))
+      .mockResolvedValueOnce(Response.json({ detail: '补录目标已变更，请重新核对并选择文件' }, { status: 409 }));
+    const { user, writes } = openRepair(`${repairRoot}&repairCode=custom&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:upload'], readGap, uploadGap,
+      readiness: () => Response.json({ repair_targets: [{ code: 'custom', gap_ids: [251], facts: [] }] }),
+    });
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    const oldFile = new File(['document_no,supplement_value\nSH-02,3'], '签收数量.csv');
+    await user.upload(drawer.getByLabelText('补录文件'), oldFile);
+    await user.click(drawer.getByRole('button', { name: '上传并落仓' }));
+    await waitFor(() => expect(uploadGap).toHaveBeenCalledTimes(1));
+    expect(uploadGap.mock.calls[0][0].get('supplement_target_revision')).toBe('251:0');
+    expect(uploadGap.mock.calls[0][0].get('file')).toBe(oldFile);
+    expect(await screen.findByRole('heading', { name: changed.title })).toBeVisible();
+    expect(screen.getByText('补录目标已变更，请重新核对并选择文件')).toBeVisible();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '上传补录' }));
+    const fresh = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    expect(fresh.getByLabelText('补录文件')).toHaveValue('');
+    expect(fresh.queryByText(oldFile.name, { exact: false })).not.toBeInTheDocument();
+    await user.click(fresh.getByRole('button', { name: '上传并落仓' }));
+    expect(writes()).toHaveLength(1);
+    const file = new File(['document_no,supplement_value\nSH-02,5'], '发货数量.csv');
+    await user.upload(fresh.getByLabelText('补录文件'), file);
+    await user.click(fresh.getByRole('button', { name: '上传并落仓' }));
+    await waitFor(() => expect(uploadGap).toHaveBeenCalledTimes(2));
+    expect(uploadGap.mock.calls[1][0].get('supplement_target_revision')).toBe('251:17');
+    expect(uploadGap.mock.calls[1][0].get('file')).toBe(file);
+  });
+
+  it('复核发现目标换回原字段时仍撤下曾选的文件', async () => {
+    const original = { ...gapDetail, gap_type: 'custom', target_table: 'raw_shipments',
+      target_field: 'signed_quantity', supplement_target_revision: '251:0' };
+    const updated = { ...original, title: '已核验换回原字段', supplement_target_revision: '251:19' };
+    const readGap = vi.fn(() => Response.json(updated)).mockReturnValueOnce(Response.json(original));
+    const { user, writes } = openRepair(`${repairRoot}&repairCode=custom&gapId=251`, {
+      permissions: ['mcp:publish', 'ingestion:gap:read', 'ingestion:gap:upload'], readGap,
+      readiness: () => Response.json({ repair_targets: [{ code: 'custom', gap_ids: [251], facts: [] }] }),
+    });
+    await user.click(await screen.findByRole('button', { name: '上传补录' }));
+    const drawer = within(await screen.findByRole('dialog', { name: '上传补录文件' }));
+    await user.upload(drawer.getByLabelText('补录文件'), new File(['旧值'], '旧字段.csv'));
+    act(() => window.dispatchEvent(new Event('focus')));
+    expect(await screen.findByRole('heading', { name: updated.title })).toBeVisible();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it.each(['正常', '切换目标', '历史页签', '隐藏', '回焦失效', '离开页面'] as const)(
+    '模板下载遇到%s时仅交付当前目标且完成前保留取消信号',
+    async (scenario) => {
+      let respond!: (response: Response) => void;
+      let finishBlob!: (blob: Blob) => void;
+      const response = new Response('template');
+      const blob = vi.spyOn(response, 'blob')
+        .mockImplementation(() => new Promise<Blob>((resolve) => { finishBlob = resolve; }));
+      const template = vi.fn<(signal?: AbortSignal | null) => Promise<Response>>(
+        () => new Promise<Response>((resolve) => { respond = resolve; }),
+      );
+      const readiness = vi.fn(() => Response.json(repairs()));
+      const createUrl = vi.fn(() => 'blob:gap-template');
+      vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: createUrl, revokeObjectURL: vi.fn() }));
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      const path = `${receiptRepair}&gapId=251`;
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+      try {
+        const { user, router } = openRepair(path, { downloadTemplate: template, readiness });
+        await user.click(await screen.findByRole('button', { name: '下载 Excel 补录模板' }));
+        await waitFor(() => expect(template).toHaveBeenCalledTimes(1));
+        expect(template.mock.calls[0][0]?.aborted).toBe(false);
+        // 至少覆盖一次 HTTP 返回后、Blob 仍未读完的切换。
+        const streaming = scenario === '正常' || scenario === '切换目标' || scenario === '隐藏';
+        if (streaming) {
+          await act(async () => respond(response));
+          expect(blob).toHaveBeenCalledTimes(1);
+        }
+        if (scenario === '切换目标') await act(async () => router.navigate(`${receiptRepair}&repairRef=${receiptFacts[0].ref}`));
+        if (scenario === '历史页签') await act(async () => router.navigate(`${path}&history.panel=1`));
+        if (scenario === '离开页面') await act(async () => router.navigate('/'));
+        if (scenario === '隐藏') {
+          visibility.mockReturnValue('hidden');
+          act(() => document.dispatchEvent(new Event('visibilitychange')));
+        }
+        if (scenario === '回焦失效') {
+          readiness.mockReturnValue(Response.json(repairs([])));
+          act(() => window.dispatchEvent(new Event('focus')));
+        }
+        expect(template.mock.calls[0][0]?.aborted).toBe(scenario !== '正常');
+        await act(async () => {
+          if (streaming) finishBlob(new Blob(['模板']));
+          else respond(response);
+        });
+        expect(createUrl).toHaveBeenCalledTimes(scenario === '正常' ? 1 : 0);
+        expect(click).toHaveBeenCalledTimes(scenario === '正常' ? 1 : 0);
+        if (scenario === '正常') expect(await screen.findByText('补录模板已导出')).toBeVisible();
+      } finally {
+        click.mockRestore();
+        visibility.mockRestore();
+      }
+    },
+  );
 });
 
 function summary(id: number, supplemented: boolean, issueCount: number): QualityRun {

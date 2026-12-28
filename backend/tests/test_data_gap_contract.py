@@ -436,8 +436,10 @@ def test_ac01_bound_custom_gap_rechecks_same_order_and_respects_original(
     gap_id = response.json()["id"]
     before = run_quality_check(client, auth)
     assert quality_issues(before, "completeness", "raw_sales_orders", "A", "promised_date")
+    reviewed = read_gap(client, auth, gap_id)
     supplied = client.post(
         f"{GAPS}/{gap_id}/supplements", headers=auth,
+        data={"supplement_target_revision": reviewed["supplement_target_revision"]},
         files={"file": ("valid.csv", b"document_no,supplement_value\nA,2026-05-29\nB,invalid\n",
                         CSV_MIME)},
     )

@@ -3,7 +3,7 @@ import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type Ke
 import { useLocation } from 'react-router-dom';
 import { Button, Feedback, Panel, ResourceState } from '../../../components/Controls';
 import { useOptionalSearch } from '../../../lib/use-optional-search';
-import type { Api } from '../../../lib/api';
+import { scopedSignal, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { useHistoryRecheck, useHistoryRequestApi } from '../../history/use-history-recheck';
 import { publishPermission, readinessPath, type Readiness, type RepairCode } from '../../mcp-services/api';
@@ -52,8 +52,8 @@ function findRepairFact(group: NonNullable<Readiness['repair_targets']>[number],
   }
 }
 
-function RepairView({ api, address, transfer, permissions }: {
-  api: Api; address: RepairAddress; transfer: IngestionTransfer; permissions: GapPermissions;
+function RepairView({ api, address, transfer, permissions, signal }: {
+  api: Api; address: RepairAddress; transfer: IngestionTransfer; permissions: GapPermissions; signal?: AbortSignal;
 }) {
   // 每次精确落点都独立回读，不能借用发起页或另一个落点的查询结果。
   const read = useHistoryRequestApi(api);
@@ -62,19 +62,30 @@ function RepairView({ api, address, transfer, permissions }: {
   const [completion, setCompletion] = useState<GapCompletion | 'pending'>();
   const writable = useRef(false);
   const canInteract = useCallback(() => writable.current, []);
+  const templateScope = useRef<AbortController>(undefined);
+  const cancelTemplate = useCallback(() => {
+    templateScope.current?.abort();
+    templateScope.current = undefined;
+  }, []);
+  function beginTemplate() {
+    templateScope.current ??= new AbortController();
+    return scopedSignal(signal, templateScope.current.signal);
+  }
   const setCompletionPending = useCallback((pending: boolean) => {
     setCompletion((current) => pending ? 'pending' : current === 'pending' ? undefined : current);
   }, []);
   const refresh = useCallback((receipt?: GapCompletion) => {
     writable.current = false;
+    cancelTemplate();
     if (receipt) setCompletion(receipt);
     setVisible(document.visibilityState !== 'hidden');
     setRevision((current) => current + 1);
-  }, []);
+  }, [cancelTemplate]);
   const hide = useCallback(() => {
     writable.current = false;
+    cancelTemplate();
     setVisible(false);
-  }, []);
+  }, [cancelTemplate]);
   useHistoryRecheck(true, refresh, hide);
 
   const readiness = useResource<Readiness>(read, visible ? readinessPath : null, revision);
@@ -103,8 +114,11 @@ function RepairView({ api, address, transfer, permissions }: {
   const interactive = !waiting && !confirmed && Boolean(selected || fact);
   useLayoutEffect(() => {
     writable.current = interactive;
-    return () => { writable.current = false; };
-  }, [interactive, revision]);
+    return () => {
+      writable.current = false;
+      cancelTemplate();
+    };
+  }, [interactive, revision, signal, cancelTemplate]);
   if (completion && (denied || (receipt && !waiting && !retryable && !confirmed))) setCompletion(undefined);
 
   const error = denied ? forbidden : retryable ? '暂时无法核验数据缺口修复目标，请重试。' : unavailable;
@@ -117,7 +131,8 @@ function RepairView({ api, address, transfer, permissions }: {
     </Panel>}
     {(interactive || waiting || retryable || awaitingReceipt) && <GapLedger api={api} transfer={transfer}
       ledger={{ value: selected ? [selected] : [] }} permissions={permissions} refresh={refresh}
-      targeted repairFact={fact} suspended={!interactive} canInteract={canInteract} setCompletionPending={setCompletionPending} />}
+      targeted repairFact={fact} suspended={!interactive} canInteract={canInteract} setCompletionPending={setCompletionPending}
+      beginTemplate={beginTemplate} />}
   </>;
 }
 
@@ -162,7 +177,7 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
     return <div className="page-stack quality-page">
       <header className="quality-page-header"><h1>体检与 Data Gap</h1></header>
       {transfer && address && allowed
-        ? <RepairView key={authority} api={api} address={address} transfer={transfer} permissions={gapPermissions} />
+        ? <RepairView key={authority} api={api} address={address} transfer={transfer} permissions={gapPermissions} signal={signal} />
         : <Feedback error={address && !allowed ? forbidden : unavailable} />}
     </div>;
   }
