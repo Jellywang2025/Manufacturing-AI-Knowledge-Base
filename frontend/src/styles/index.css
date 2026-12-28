@@ -164,6 +164,7 @@ legend { padding-right: 7px; }
 .manufacturing-layout .ant-pro-sider { border-inline-end: 1px solid var(--border-default); }
 .manufacturing-layout .ant-menu-item, .manufacturing-layout .ant-menu-submenu-title { font-weight: 400; }
 .manufacturing-layout .ant-menu-item-selected { font-weight: 500; }
+.workbench-menu-link[aria-current="page"] { font-weight: 500; }
 .workbench-fde-menu { color: var(--accent-fde); }
 .workspace-picker { width: clamp(96px, 16vw, 224px); }
 .workspace-title { display: block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
