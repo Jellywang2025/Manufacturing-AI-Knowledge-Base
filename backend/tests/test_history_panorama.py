@@ -123,7 +123,7 @@ def test_history_time_sort_is_global_stable_and_authorized(
                     assert found == expected
                 for invalid in ("id:asc", "created_at:ASC", "created_at", ""):
                     assert_status(client.get(path, headers=auth, params={**filters, "sort": invalid}), 422)
-                repeated = [*filters.items(), ("sort", "created_at:asc"), ("sort", "created_at:desc")]
+                repeated = (*filters.items(), ("sort", "created_at:asc"), ("sort", "created_at:desc"))
                 assert_status(client.get(path, headers=auth, params=repeated), 422)
 
             with app.state.session_factory() as db:
