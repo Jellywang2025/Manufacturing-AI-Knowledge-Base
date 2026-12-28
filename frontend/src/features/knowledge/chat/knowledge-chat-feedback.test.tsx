@@ -2,8 +2,10 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, test, vi } from 'vitest';
 import { createApi } from '../../../lib/api';
+import { WorkbenchTheme } from '../../../theme/WorkbenchTheme';
 import { createLibraryTransfer } from '../library/api';
 import { KnowledgeChat } from './KnowledgeChat';
+import { createQuestionStream } from './question-stream';
 
 const spaces = '/api/v1/knowledge/spaces';
 const questions = `${spaces}/42/questions`;
@@ -12,8 +14,8 @@ const draft = '这笔签收数量是多少？';
 
 async function openChat() {
   const user = userEvent.setup();
-  render(<KnowledgeChat api={createApi('fixture', 42)} transfer={createLibraryTransfer('fixture', 42, () => {})}
-    hasWorkspace canRead />);
+  render(<WorkbenchTheme><KnowledgeChat api={createApi('fixture', 42)} transfer={createLibraryTransfer('fixture', 42, () => {})}
+    stream={createQuestionStream('fixture', 42, () => {})} hasWorkspace canRead /></WorkbenchTheme>);
   await screen.findByRole('option', { name: '合成空间' });
   await user.selectOptions(screen.getByRole('combobox', { name: '知识空间' }), '42');
   await screen.findByRole('button', { name: prior.question });
@@ -30,11 +32,11 @@ test.each([
   const sent: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
     if (path === spaces) return Response.json([{ id: 42, name: '合成空间' }]);
-    if (path === questions && options.method === 'POST') {
+    if (path === `${questions}/stream` && options.method === 'POST') {
       sent.push(options.body);
-      return sent.length === 1 ? first : Response.json({
+      return sent.length === 1 ? first : new Response(`event: done\ndata: ${JSON.stringify({
         id: 9, question: draft, answer: '合成签收答复', citations: [],
-      }, { status: 201 });
+      })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (path === questions) return Response.json([prior]);
     throw new Error('非预期问答请求 ' + path);

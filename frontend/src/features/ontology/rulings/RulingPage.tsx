@@ -1,5 +1,6 @@
+import { BusinessTable } from '../../../components/BusinessTable';
 import { useState } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile } from '../../system/types';
@@ -68,13 +69,12 @@ function SelectedRuling({ id, api, profile, canCreate }: {
       return <>
         <ComparisonView card={card} />
         <Panel title="口径版本">
-          <ResourceState state={versions}>{(items) => items.length ? <div className="table-scroll"><table>
-            <thead><tr><th>版本</th><th>计算方法</th><th>生效日期</th><th>确认人及时间</th></tr></thead>
-            <tbody>{items.map((row) => <tr key={row.id}>
-              <td>第 {row.version} 版</td><td>{row.definition}</td><td>{row.effective_on}</td>
-              <td>{row.confirmed_by_name} · {timeLabel(row.confirmed_at)}</td>
-            </tr>)}</tbody>
-          </table></div> : <p className="muted">等待数据所有者首次确认。</p>}</ResourceState>
+          <ResourceState state={versions}>{(items) => items.length ? <div className="table-scroll"><BusinessTable id="versions" rows={items} rowKey="id" columns={[
+            { title: '版本', dataIndex: 'version', render: (_, row) => `第 ${row.version} 版`, sorter: (a, b) => a.version - b.version },
+            { title: '计算方法', dataIndex: 'definition', ellipsis: true },
+            { title: '生效日期', dataIndex: 'effective_on' },
+            { title: '确认人及时间', key: 'confirmation', render: (_, row) => <>{row.confirmed_by_name} · {timeLabel(row.confirmed_at)}</> },
+          ]} /></div> : <p className="muted">等待数据所有者首次确认。</p>}</ResourceState>
           <Feedback {...mutation.result} />
           {canConfirm && (editing
             ? <form className="form-stack ruling-confirm" onSubmit={(event) => {
@@ -131,12 +131,11 @@ function ComparisonView({ card }: { card: CardDetails }) {
       <div><dt>落仓时间</dt><dd>{timeLabel(provenance.created_at)}</dd></div>
       <div><dt>映射与来源批次</dt><dd>映射记录 {provenance.mapping_version_id} · 批次 {provenance.batch_id}</dd></div>
     </dl>
-    <div className="table-scroll"><table>
-      <thead><tr><th>主张部门</th><th>计算方法</th><th>对照数值</th></tr></thead>
-      <tbody>{card.comparison.map((item) => <tr key={item.method}>
-        <td>{item.department_name}</td><td>{item.definition}</td><td><strong>{item.value} {item.unit}</strong></td>
-      </tr>)}</tbody>
-    </table></div>
+    <div className="table-scroll"><BusinessTable id="rulingComparison" rows={card.comparison} rowKey="method" columns={[
+      { title: '主张部门', dataIndex: 'department_name' },
+      { title: '计算方法', dataIndex: 'definition', ellipsis: true },
+      { title: '对照数值', dataIndex: 'value', align: 'right', render: (_, row) => <>{row.value} {row.unit}</> },
+    ]} /></div>
     <details className="ruling-documents">
       <summary>原发货单号（{card.provenance.raw_doc_nos.length}）</summary>
       <p>{card.provenance.raw_doc_nos.join('、')}</p>

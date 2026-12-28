@@ -1,21 +1,24 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, ResourceState } from '../../../components/ui';
+import { Button, Feedback, ResourceState } from '../../../components/Controls';
 import { paths } from '../../../layout/navigation';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
+import { isDocumentAccessDenied, useDocumentAccessLoss } from '../library/access-loss';
 import { contractLinkPath, contractQuery, type ContractLink, type ContractRecord, type RecordId } from './api';
 import { contractIdentity, ContractIdentity, ContractSearch } from './ContractSearch';
 import './contracts.css';
 
-export function ContractLinkPanel({ api, documentId, canManage }: {
+export function ContractLinkPanel({ api, documentId, canManage, onAccessLost }: {
   api: Api; documentId: number; canManage: boolean;
+  onAccessLost?: (message: string) => void;
 }) {
   const [selected, setSelected] = useState<RecordId>();
   const [confirmed, setConfirmed] = useState<Pick<ContractRecord, 'id' | 'contract_no'>>();
   const mutation = useMutation();
   const path = contractLinkPath(documentId);
   const resource = useResource<ContractLink>(api, path, mutation.revision);
+  useDocumentAccessLoss(resource, onAccessLost);
   const request = useRef<AbortController>(null);
   const radioName = useId();
   useEffect(() => () => request.current?.abort(), []);
@@ -27,7 +30,10 @@ export function ContractLinkPanel({ api, documentId, canManage }: {
       try {
         await api(path, { method: 'PUT', body: { record_id: record.id }, signal: controller.signal });
       } catch (error) {
-        if (error instanceof ApiError && [403, 404].includes(error.status)) setSelected(undefined);
+        if (!controller.signal.aborted && error instanceof ApiError && isDocumentAccessDenied(error.status)) {
+          setSelected(undefined);
+          onAccessLost?.(error.message);
+        }
         throw error;
       }
       if (!controller.signal.aborted) setConfirmed({ id: record.id, contract_no: record.contract_no });

@@ -7,10 +7,16 @@ from hashlib import sha256
 from json import dumps
 
 from fastapi import HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.policy import DataScope, PermissionContext
+from app.core.policy import (
+    DataScope,
+    PermissionContext,
+    require_fresh_web_authority,
+    require_web_permission,
+)
 from app.modules.analytics.overview_service import (
     apply_receipt_supplements,
     business_date,
@@ -28,10 +34,14 @@ from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.mcp_server.models import Publication
 from app.modules.mcp_server.schemas import (
+    PUBLISH,
     TOOL_LABELS,
+    AllocationRepairFact,
     Finding,
     GapBasis,
     Readiness,
+    ReceiptRepairFact,
+    RepairGroup,
     Status,
     ToolStatus,
     Warning,
@@ -43,6 +53,7 @@ from app.modules.ontology.mapping_validation import validate_mapping
 from app.modules.ontology.ruling_models import RulingCard
 from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
 from app.modules.system.models import Workspace
+from app.web_authority import current_web_authority
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
 ALLOCATION_GAP: GapType = "missing_production_allocation"
@@ -72,6 +83,7 @@ class Gate:
     mapping_version_id: int | None = None
     ruling_version_id: int | None = None
     gap_basis: tuple[GapBasis, ...] = field(default=(), repr=False)
+    registered_gaps: tuple[tuple[GapType, int], ...] = field(default=(), repr=False)
     unallocated_numbers: tuple[str, ...] = field(default=(), repr=False)
     missing_receipt_numbers: frozenset[str] = field(default=frozenset(), repr=False)
 
@@ -222,6 +234,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
         mapping_version_id=facts.mapping.id,
         ruling_version_id=ruling.id,
         gap_basis=gap_basis,
+        registered_gaps=tuple((gap.gap_type, gap.id) for gap in gaps),
         unallocated_numbers=tuple(sorted({number for number, _ in unallocated})),
         missing_receipt_numbers=frozenset(missing),
     )
@@ -269,6 +282,20 @@ def evaluated_source(
         yield evaluate(db, workspace, facts, today), facts, today
 
 
+def visible_receipt_pairs(gate: Gate, orders: Sequence[Order]) -> set[tuple[str, str]]:
+    return {
+        (order.sales_order_no, shipment.shipment_no)
+        for order in orders
+        for shipment in order.shipments
+        if shipment.shipment_no in gate.missing_receipt_numbers
+        and (shipment.signed_date is None or shipment.signed_quantity is None)
+    }
+
+
+def can_see_allocation_facts(context: PermissionContext) -> bool:
+    return context.allows(READ) and context.data_scope == DataScope.ALL
+
+
 def visible_warnings(
     gate: Gate, context: PermissionContext, orders: Sequence[Order]
 ) -> list[Warning]:
@@ -278,24 +305,13 @@ def visible_warnings(
         if kind == RECEIPT_GAP and not gate.missing_receipt_numbers:
             message = "签收缺口台账尚有未结案记录"
         elif kind == RECEIPT_GAP:
-            numbers = sorted(
-                {
-                    shipment.shipment_no
-                    for order in orders
-                    for shipment in order.shipments
-                    if shipment.shipment_no in gate.missing_receipt_numbers
-                    and (shipment.signed_date is None or shipment.signed_quantity is None)
-                }
-            )
+            numbers = sorted({shipment for _, shipment in visible_receipt_pairs(gate, orders)})
             if numbers:
                 message = f"出库单 {'、'.join(numbers[:20])} 缺少有效签收依据"
                 if len(numbers) > 20:
                     message += "，其余请查看订单跟进"
         elif (
-            kind == ALLOCATION_GAP
-            and context.allows(READ)
-            and context.data_scope == DataScope.ALL
-            and gate.unallocated_numbers
+            kind == ALLOCATION_GAP and gate.unallocated_numbers and can_see_allocation_facts(context)
         ):
             numbers = "、".join(gate.unallocated_numbers[:20])
             message = f"合产工单 {numbers} 有完工量待分配"
@@ -305,6 +321,14 @@ def visible_warnings(
     return warnings
 
 
+def warning_orders(
+    db: Session, context: PermissionContext, gate: Gate, facts: AnalyticsWarehouse | None, today: date
+) -> Sequence[Order]:
+    if gate.missing_receipt_numbers and facts is not None and context.allows(READ):
+        return order_views(facts, today, warning_days(db, context), db=db)
+    return []
+
+
 def gate_warnings(
     db: Session,
     context: PermissionContext,
@@ -312,27 +336,75 @@ def gate_warnings(
     facts: AnalyticsWarehouse | None,
     today: date,
 ) -> list[Warning]:
-    orders = []
-    if gate.missing_receipt_numbers and facts is not None and context.allows(READ):
-        orders = order_views(facts, today, warning_days(db, context), db=db)
-    return visible_warnings(gate, context, orders)
+    return visible_warnings(gate, context, warning_orders(db, context, gate, facts, today))
 
 
-def describe(request: Request, db: Session, context: PermissionContext) -> Readiness:
-    with evaluated_source(request, db, context) as (gate, facts, today):
-        return Readiness(
-            status=gate.status,
-            published=gate.published,
-            enabled=gate.enabled,
-            blockers=list(gate.blockers),
-            warnings=gate_warnings(db, context, gate, facts, today),
-            tools=[
-                ToolStatus(name=name, label=label, status=gate.status)
-                for name, label in TOOL_LABELS.items()
-            ],
-            warning_revision=gate.warning_revision,
-            gap_basis=list(gate.gap_basis) if context.allows(GAP_READ) else [],
-        )
+def repair_targets(gate: Gate, context: PermissionContext, orders: Sequence[Order]) -> list[RepairGroup]:
+    gap_ids: dict[GapType, list[int]] = defaultdict(list)
+    if context.allows(GAP_READ):
+        for kind, gap_id in gate.registered_gaps:
+            gap_ids[kind].append(gap_id)
+
+    def reference(kind: GapType, *numbers: str) -> str:
+        locator = [context.selected_workspace(), gate.mapping_version_id, kind, *numbers]
+        return sha256(dumps(locator).encode()).hexdigest()
+
+    groups = []
+    for kind in gate.gap_types:
+        facts: list[ReceiptRepairFact | AllocationRepairFact] = []
+        if kind == RECEIPT_GAP:
+            facts.extend(
+                ReceiptRepairFact(
+                    ref=reference(kind, order, shipment), sales_order_no=order, shipment_no=shipment
+                )
+                for order, shipment in sorted(visible_receipt_pairs(gate, orders))
+            )
+        elif kind == ALLOCATION_GAP and can_see_allocation_facts(context):
+            facts.extend(
+                AllocationRepairFact(ref=reference(kind, number), work_order_no=number)
+                for number in gate.unallocated_numbers
+            )
+        if gap_ids[kind] or facts:
+            groups.append(RepairGroup(code=kind, gap_ids=gap_ids[kind], facts=facts))
+    return groups
+
+
+def _project(gate: Gate, context: PermissionContext, orders: Sequence[Order]) -> Readiness:
+    return Readiness(
+        status=gate.status,
+        published=gate.published,
+        enabled=gate.enabled,
+        blockers=list(gate.blockers),
+        warnings=visible_warnings(gate, context, orders),
+        tools=[
+            ToolStatus(name=name, label=label, status=gate.status)
+            for name, label in TOOL_LABELS.items()
+        ],
+        warning_revision=gate.warning_revision,
+        gap_basis=list(gate.gap_basis) if context.allows(GAP_READ) else [],
+        repair_targets=repair_targets(gate, context, orders),
+    )
+
+
+def describe(
+    request: Request, db: Session, context: PermissionContext,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> Readiness:
+    def publisher() -> PermissionContext:
+        return require_web_permission(PUBLISH)(current_web_authority(request, db, context, credentials))
+
+    # 就绪状态和确认版本属于工作空间，单号和修复引用只属于当前可读范围。
+    with evaluated_source(request, db, publisher()) as (gate, facts, today):
+        current = publisher()
+        if facts is not None and current != facts.context:
+            facts = AnalyticsWarehouse(facts.warehouse, current, facts.mapping)
+        orders = warning_orders(db, current, gate, facts, today)
+        result = _project(gate, current, orders)
+
+    # 关闭数据源后才锁会话。若取数期间读域变化，旧范围的订单不得参与交付。
+    require_fresh_web_authority(db, context, PUBLISH)
+    latest = publisher()
+    return result if latest == current else _project(gate, latest, [])
 
 
 def require_published(gate: Gate) -> None:

@@ -3,9 +3,9 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, UploadFile
 from pydantic import JsonValue
-from sqlalchemy import delete, func, select
+from sqlalchemy import ColumnElement, String, case, cast, delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
@@ -20,9 +20,10 @@ from app.modules.ingestion.loader_raw import (
     target_table,
 )
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement
-from app.modules.ingestion.quality_schemas import GapAtCheck, GapInput, GapPatch, GapView
+from app.modules.ingestion.quality_schemas import GapAtCheck, GapInput, GapPatch
+from app.modules.ingestion.quality_schemas import GapView as BaseGapView
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
-from app.modules.system.models import Workspace, utc_now
+from app.modules.system.models import AuditLog, Workspace, utc_now
 from app.modules.system.service import audit
 
 RECEIPT = "missing_receipt_date"
@@ -49,7 +50,25 @@ SUPPLEMENTS = {
 }
 
 
-def get_gap(db: Session, workspace_id: int, gap_id: int, *, for_update: bool = False) -> DataGap:
+class GapView(BaseGapView):
+    supplement_target_revision: str | None = None
+
+
+def _target_update_revision(workspace_id: int, gap_id: int | InstrumentedAttribute[int]):
+    # 审计记录与改绑同事务提交。比较该世代可拒绝 A → B → A 的旧文件。
+    changes = cast(AuditLog.diff["after"]["changed_fields"], String)
+    return select(func.coalesce(func.max(AuditLog.id), 0)).where(
+        AuditLog.workspace_id == workspace_id,
+        AuditLog.resource_id == gap_id,
+        AuditLog.action == "ingestion.gap.update",
+        changes.contains('"target_table"') | changes.contains('"target_field"'),
+    ).scalar_subquery()
+
+
+def get_gap(
+    db: Session, workspace_id: int, gap_id: int, *,
+    for_update: bool = False, read_condition: ColumnElement[bool] | None = None,
+) -> DataGap:
     query = select(DataGap).where(
         DataGap.workspace_id == workspace_id,
         DataGap.id == gap_id,
@@ -57,6 +76,8 @@ def get_gap(db: Session, workspace_id: int, gap_id: int, *, for_update: bool = F
     )
     if for_update:
         query = query.with_for_update().execution_options(populate_existing=True)
+    if read_condition is not None:
+        query = query.where(read_condition)
     gap = db.scalar(query)
     if gap is None:
         raise HTTPException(404, "数据缺口不存在")
@@ -68,21 +89,37 @@ def lock_gap_workspace(db: Session, workspace_id: int) -> None:
     db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
 
 
-def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[GapView]:
+def gap_views(
+    db: Session, workspace_id: int, gaps: Sequence[DataGap], *,
+    read_condition: ColumnElement[bool] | None = None,
+) -> list[GapView]:
     if not gaps:
         return []
-    grouped = db.execute(
-        select(DataGapSupplement.gap_id, func.sum(DataGapSupplement.row_count))
+    ids = [gap.id for gap in gaps]
+    grouped = (
+        select(DataGapSupplement.gap_id, func.sum(DataGapSupplement.row_count).label("row_count"))
         .where(
             DataGapSupplement.workspace_id == workspace_id,
             DataGapSupplement.status == "completed",
-            DataGapSupplement.gap_id.in_([gap.id for gap in gaps]),
+            DataGapSupplement.gap_id.in_(ids),
         )
         .group_by(DataGapSupplement.gap_id)
+        .subquery()
     )
-    counts = dict(grouped.tuples().all())
-    return [
-        GapView(
+    revision = case(
+        (DataGap.gap_type == "custom", _target_update_revision(workspace_id, DataGap.id)),
+        else_=None,
+    )
+    query = (
+        select(DataGap, grouped.c.row_count, revision)
+        .outerjoin(grouped, DataGap.id == grouped.c.gap_id)
+        .where(DataGap.workspace_id == workspace_id, DataGap.id.in_(ids))
+        .execution_options(populate_existing=True)
+    )
+    if read_condition is not None:
+        query = query.where(DataGap.deleted_at.is_(None), read_condition)
+    views = {
+        gap.id: GapView(
             id=gap.id,
             workspace_id=workspace_id,
             title=gap.title,
@@ -93,11 +130,13 @@ def gap_views(db: Session, workspace_id: int, gaps: Sequence[DataGap]) -> list[G
             target_table=gap.target_table,
             target_field=gap.target_field,
             status=gap.status,
-            supplement_row_count=counts.get(gap.id, 0),
-            supplement_table=SUPPLEMENTS[gap.gap_type].table(gap.id) if gap.id in counts else None,
+            supplement_row_count=row_count or 0,
+            supplement_table=SUPPLEMENTS[gap.gap_type].table(gap.id) if row_count is not None else None,
+            supplement_target_revision=f"{gap.id}:{version}" if version is not None else None,
         )
-        for gap in gaps
-    ]
+        for gap, row_count, version in db.execute(query)
+    }
+    return [views[gap_id] for gap_id in ids if gap_id in views]
 
 
 def list_gaps(db: Session, workspace_id: int) -> list[GapView]:
@@ -124,13 +163,14 @@ def create_gap(
 ) -> GapView:
     result = register_gaps(db, context, [payload], authorize_write=authorize_write)[0]
     db.commit()
-    return result
+    revision = f"{result.id}:0" if result.gap_type == "custom" else None
+    return GapView(**result.model_dump(), supplement_target_revision=revision)
 
 
 def register_gaps(
     db: Session, context: PermissionContext, payloads: list[GapInput],
     *, authorize_write: Callable[[], PermissionContext] | None = None,
-) -> list[GapView]:
+) -> list[BaseGapView]:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     if authorize_write is not None:
@@ -149,12 +189,21 @@ def register_gaps(
             db, context.user_id, workspace_id, "ingestion.gap.create", gap.id,
             after={"status": gap.status, "gap_type": gap.gap_type},
         )
-    return gap_views(db, workspace_id, records)
+    # MCP 批量登记继续使用原投影，补录目标世代仅由工作台读写回执提供。
+    return [
+        BaseGapView.model_validate(view.model_dump(exclude={"supplement_target_revision"}))
+        for view in gap_views(db, workspace_id, records)
+    ]
+
+
+def _check_repair_target(gap: DataGap, require_unresolved: bool) -> None:
+    if require_unresolved and gap.status not in {"OPEN", "IN_PROGRESS"}:
+        raise HTTPException(409, "数据缺口已结案，请重新核验")
 
 
 def update_gap(
     db: Session, context: PermissionContext, gap: DataGap, patch: GapPatch,
-    authorize_write: Callable[[], PermissionContext],
+    authorize_write: Callable[[], PermissionContext], *, require_unresolved: bool = False,
 ) -> GapView:
     changes = patch.model_dump(exclude_unset=True)
     if any(value is None for key, value in changes.items() if key not in ("target_table", "target_field")):
@@ -163,6 +212,7 @@ def update_gap(
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     context = authorize_write()
+    _check_repair_target(gap, require_unresolved)
     if {"target_table", "target_field"} & changes.keys():
         table, field = _target(
             db, workspace_id, gap.gap_type, changes.get("target_table", gap.target_table),
@@ -170,10 +220,10 @@ def update_gap(
         )
         bound = gap.target_table is not None and gap.target_field is not None
         if (
-            bound and (table, field) != (gap.target_table, gap.target_field)
+            (table, field) != (gap.target_table, gap.target_field)
             and db.scalar(select(DataGapSupplement.id).where(
                 DataGapSupplement.workspace_id == workspace_id, DataGapSupplement.gap_id == gap.id,
-                DataGapSupplement.status.in_(("processing", "completed")),
+                DataGapSupplement.status.in_(("processing", "completed") if bound else ("processing",)),
             ).limit(1)) is not None
         ):
             raise HTTPException(409, "已登记补录的缺口不能更换目标字段")
@@ -196,12 +246,13 @@ def update_gap(
 
 def delete_gap(
     db: Session, context: PermissionContext, gap: DataGap,
-    authorize_write: Callable[[], PermissionContext],
+    authorize_write: Callable[[], PermissionContext], *, require_unresolved: bool = False,
 ) -> None:
     workspace_id = context.selected_workspace()
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap.id, for_update=True)
     context = authorize_write()
+    _check_repair_target(gap, require_unresolved)
     # 台账可撤下，已核实的业务记录及其原件继续随落仓批次留痕。
     gap.deleted_at = utc_now()
     audit(
@@ -257,11 +308,18 @@ def _land_supplement(
     rows: list[tuple[str | None, ...]],
     refresh_quality: Callable[[RawWorkspace], None],
     authorize_write: Callable[[bool], PermissionContext],
+    target_revision: str | None,
+    *, require_unresolved: bool,
 ) -> None:
     workspace_id, gap_id = gap.workspace_id, gap.id
     lock_gap_workspace(db, workspace_id)
     gap = get_gap(db, workspace_id, gap_id, for_update=True)
     authorize_write(True)
+    _check_repair_target(gap, require_unresolved)
+    if gap.gap_type == "custom":
+        revision = db.scalar(select(_target_update_revision(workspace_id, gap_id)))
+        if target_revision != f"{gap_id}:{revision}":
+            raise HTTPException(409, "补录目标已变更，请重新核对并选择文件")
     spec = SUPPLEMENTS[gap.gap_type]
     columns = spec.required + spec.optional
     batch = DataGapSupplement(workspace_id=workspace_id, gap_id=gap_id, filename=archive.filename)
@@ -283,6 +341,11 @@ def _land_supplement(
         raw = RawWorkspace(db.connection(), workspace_id)
         raw.lock_writes(QUALITY_WRITE_KEY)
         authorize_write(False)
+        # 外部归档期间不持有行锁。补录落仓前重新按工作空间、缺口顺序取锁，持有至提交。
+        if require_unresolved:
+            lock_gap_workspace(db, workspace_id)
+            gap = get_gap(db, workspace_id, gap_id, for_update=True)
+            _check_repair_target(gap, require_unresolved)
         raw.land(
             spec.table(gap_id), columns, batch_id, "人工补录", utc_now().replace(tzinfo=None),
             ((row, row[0] or "") for row in rows),
@@ -300,13 +363,14 @@ def _land_supplement(
         failure_message = "补录因自动体检失败未保存，请联系管理员检查落仓数据后重试"
         refresh_quality(raw)
         failure_message = landing_error
-        db.scalar(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(read=True))
-        get_gap(db, workspace_id, gap_id, for_update=True)
+        if not require_unresolved:
+            lock_gap_workspace(db, workspace_id)
+            get_gap(db, workspace_id, gap_id, for_update=True)
         authorize_write(True)
         db.commit()
     except Exception as error:
         db.rollback()
-        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404, 409}:
             discard_revoked_archive(
                 db, storage, workspace_id, relative_key if key is not None else None,
                 delete(DataGapSupplement).where(
@@ -360,6 +424,8 @@ def upload_supplements(
     file: UploadFile,
     refresh_quality: Callable[[RawWorkspace], None],
     authorize_write: Callable[[bool], PermissionContext],
+    target_revision: str | None,
+    *, require_unresolved: bool = False,
 ) -> GapView:
     filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255 or "\x00" in filename:
@@ -372,7 +438,8 @@ def upload_supplements(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     _land_supplement(
-        db, context, gap, storage, Archive(filename, content), rows, refresh_quality, authorize_write,
+        db, context, gap, storage, Archive(filename, content), rows, refresh_quality,
+        authorize_write, target_revision, require_unresolved=require_unresolved,
     )
     return gap_views(db, gap.workspace_id, [gap])[0]
 

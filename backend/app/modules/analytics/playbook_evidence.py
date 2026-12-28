@@ -22,6 +22,7 @@ from app.modules.knowledge.contract_projection_service import (
     displayed_amount,
     identified_contracts,
     original_contract,
+    receivables_evidence_condition,
     reviewable,
 )
 from app.modules.knowledge.models import Access, Document, Scope, Space, UserGrant
@@ -260,12 +261,7 @@ def linked_evidence(
     if scene == "fulfillment":
         query = query.where(FormalEvidence.field == "delivery_date")
     else:
-        query = query.where(
-            or_(
-                FormalEvidence.field.in_(("contract_total", "advance_payment", "advance_rate")),
-                FormalEvidence.field.startswith("payment_"),
-            )
-        )
+        query = query.where(receivables_evidence_condition())
     result = []
     for row in db.scalars(query.order_by(FormalEvidence.document_id, FormalEvidence.id)):
         if formal_source(row) is None:

@@ -1,8 +1,9 @@
-import { ApiError, type Api } from '../../lib/api';
+import { scopedSignal, ApiError, type Api } from '../../lib/api';
 
 export const overviewPath = '/analysis/overview';
 export const readOverview = 'analytics:overview:read';
 export const configureOverview = 'analytics:overview:configure';
+export const supplementOverview = 'analytics:settlement:supplement';
 
 export type Priority = 'order_first' | 'receivables_first';
 export type Amount = string | number;
@@ -61,6 +62,12 @@ export type Overview = {
   work_orders: WorkOrder[];
   receivables: Receivable[];
   monitored_receivables?: Receivable[];
+  kpis?: {
+    confirmed_delayed_order_count: number;
+    confirmed_overdue_amount: Amount | null;
+    insufficient_evidence_amount: Amount | null;
+    unallocated_production_quantity: Amount;
+  };
 };
 
 export type SupplementInput = {
@@ -79,8 +86,10 @@ export type SupplementRevision = SupplementSource & SupplementInput & {
 
 export const supplementPath = (id: string) => `${overviewPath}/receivables/${encodeURIComponent(id)}/supplement`;
 
-export function createAnalyticsApi(api: Api, token: string, workspaceId: number | null, expired: () => void) {
+export function createAnalyticsApi(api: Api, token: string, workspaceId: number | null, expired: () => void, scope?: AbortSignal) {
   async function transfer(path: string, signal: AbortSignal, body?: FormData) {
+    signal = scopedSignal(scope, signal);
+    signal.throwIfAborted();
     const headers = new Headers({ Authorization: `Bearer ${token}` });
     if (workspaceId != null) headers.set('X-Workspace-Id', String(workspaceId));
     const response = await fetch(`/api/v1${path}`, {

@@ -1,0 +1,8 @@
+.history-diff {
+  max-width: 100%;
+  min-width: 0;
+  overflow: auto;
+}
+.history-diff h3 {
+  margin-block: 12px;
+}

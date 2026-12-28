@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -29,6 +29,7 @@ function setupSession(admin: boolean, handle?: (path: string, request?: RequestI
 }
 
 test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工作台', async () => {
+  await import('../src/features/system/Organization');
   let changed = false;
   const fetch = setupSession(true, (path, request) => {
     if (path.endsWith('/auth/login')) return json({ access_token: changed ? 'current-token' : 'initial-token', must_change_password: !changed });
@@ -36,6 +37,12 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
       expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer initial-token');
       expect(request?.body).toBe(JSON.stringify({ old_password: 'initial123', new_password: 'updated123' }));
       changed = true;
+      return new Response(null, { status: 204 });
+    }
+    if (path === '/api/v1/auth/logout' && request?.method === 'POST') {
+      const headers = new Headers(request.headers);
+      expect(headers.get('Authorization')).toBe('Bearer current-token');
+      expect(headers.get('X-Workspace-Id')).toBe('1');
       return new Response(null, { status: 204 });
     }
     throw new Error(`Unexpected request: ${path}`);
@@ -55,23 +62,27 @@ test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工
   await user.type(screen.getByLabelText('用户名'), 'fde_admin');
   await user.type(screen.getByLabelText('密码'), 'updated123');
   await user.click(screen.getByRole('button', { name: '登录' }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/workspaces',
+    expect.objectContaining({ method: 'GET', headers: expect.any(Headers) })));
   expect(await screen.findByRole('heading', { name: '组织与权限', level: 1 })).toBeVisible();
   const navigation = screen.getByRole('navigation', { name: '工作台导航' });
-  expect(within(navigation).getAllByRole('heading')).toHaveLength(5);
+  for (const label of ['业务中心', '知识中心', '数据中心', '开放与权限', 'FDE 入企治理']) {
+    expect(within(navigation).getByText(label)).toBeVisible();
+  }
   expect(within(navigation).getByText('FDE 入企治理')).toBeVisible();
   expect(screen.getByText('FDE 实施视角 · 仅超管可见')).toBeVisible();
-  await user.click(screen.getByRole('button', { name: '退出登录' }));
-  expect(screen.getByRole('heading', { name: '登录工作台' })).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '个人中心' }));
+  await user.click(screen.getByRole('menuitem', { name: '退出登录' }));
+  expect(await screen.findByRole('heading', { name: '登录工作台' })).toBeVisible();
+  expect(fetch.mock.calls.filter(([path]) => path === '/api/v1/auth/logout')).toHaveLength(1);
 });
 
 test('企业角色直接打开 FDE 地址也只渲染四组企业导航', async () => {
   setupSession(false, undefined, ['车间主管', '库存经办人']);
   sessionStorage.setItem('makb.session', 'employee-session');
   mount('/fde/checklists');
-  expect(await screen.findByRole('heading', { name: '经营预警概览' })).toBeVisible();
-  const navigation = screen.getByRole('navigation', { name: '工作台导航' });
-  expect(within(navigation).getAllByRole('heading')).toHaveLength(4);
-  const header = within(screen.getByRole('banner'));
+  expect(await screen.findByText('403', { exact: true })).toBeVisible();
+  const header = within(screen.getByRole('group', { name: '全局操作' }));
   expect(header.getByText('operator')).toBeVisible();
   expect(header.getByText('车间主管、库存经办人')).toBeVisible();
   expect(screen.queryByText('FDE 入企治理')).not.toBeInTheDocument();
@@ -83,8 +94,36 @@ test('未分配角色的企业账号在顶栏显示企业成员', async () => {
   setupSession(false);
   sessionStorage.setItem('makb.session', 'employee-session');
   mount();
-  const header = within(await screen.findByRole('banner'));
+  const header = within(await screen.findByRole('group', { name: '全局操作' }));
   expect(header.getByText('企业成员')).toBeVisible();
+});
+
+test.each([
+  { permissions: ['knowledge:read'], heading: '企业资料库', denied: false },
+  { permissions: ['ontology:mapping:read'], heading: '对象与表映射', denied: true },
+  { permissions: [], heading: '', denied: true },
+])('固定首页按页面准入选择，权限 $permissions', async ({ permissions, heading, denied }) => {
+  const fetcher = vi.fn(async (path: string) => {
+    if (path === '/api/v1/auth/me') return json({
+      workspace_id: 1, user_id: 17, username: 'operator', is_fde_admin: false, permissions,
+      role_ids: [], dept_id: null, dept_descendants: [], data_scope: 'SELF_ONLY',
+    });
+    if (path === '/api/v1/workspaces') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
+    return json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  sessionStorage.setItem('makb.session', 'employee-session');
+  mount();
+  if (denied) {
+    expect(await screen.findByText('当前账号没有可进入的工作台页面')).toBeVisible();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    if (heading) expect(screen.getByRole('link', { name: heading })).toBeVisible();
+    expect(fetcher.mock.calls.some(([path]) => path.includes('/ontology/mappings'))).toBe(false);
+  } else {
+    expect(await screen.findByRole('tab', { name: heading })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: heading })).toBeVisible();
+    expect(screen.getByRole('link', { name: '统一智能对话助手' })).toBeVisible();
+  }
 });
 
 test('部门详情显示完整的父部门和子部门名称', async () => {
@@ -117,8 +156,9 @@ test('创建第二个工作空间后保留现有列表并显示创建回执', as
   await user.click(screen.getByRole('button', { name: '建立工作空间' }));
   expect(await screen.findByText('企业工作空间已建立')).toBeVisible();
   const picker = screen.getByRole('combobox', { name: '企业工作空间' });
-  expect(picker).toHaveValue('2');
-  expect(within(picker).getByRole('option', { name: '精工制造' })).toBeInTheDocument();
+  expect(screen.getByText('协作工厂', { selector: '.ant-select-selection-item' })).toBeVisible();
+  await user.click(picker);
+  expect(await screen.findByText('精工制造', { selector: '.ant-select-item-option-content' })).toBeVisible();
 });
 
 test('系统设置仅展示掩码，保存其他字段时不会把掩码作为新 Key 提交', async () => {

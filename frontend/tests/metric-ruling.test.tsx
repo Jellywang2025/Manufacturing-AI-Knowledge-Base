@@ -87,7 +87,7 @@ async function openCard({ viewer = clerk, hasRevision = false } = {}) {
   const navigation = within(await screen.findByRole('navigation', { name: '工作台导航' }));
   await user.click(navigation.getByRole('link', { name: '指标口径裁决' }));
   const main = within(screen.getByRole('main'));
-  expect(main.getByRole('heading', { name: '指标口径裁决' })).toBeVisible();
+  expect(await main.findByRole('heading', { name: '指标口径裁决' })).toBeVisible();
   await user.click(await main.findByText(cardName, { exact: true }));
   return { user, main };
 }
@@ -148,7 +148,7 @@ test('AC-09 数据日志逐项展示旧新方法、确认人、确认时间与�
   await user.click(await main.findByRole('button', { name: '数据日志' }));
   const log = within(await main.findByRole('region', { name: '数据日志' }));
   for (const label of [/旧值|原方法/, /新值|新方法/, /确认人/, /确认时间/, /生效日期/]) {
-    expect(await log.findByText(label)).toBeVisible();
+    expect(await log.findByRole('columnheader', { name: label })).toBeVisible();
   }
   const change = await log.findByRole('row', { name: /发货.*签收/ });
   expect(change).toHaveTextContent(shipDefinition);

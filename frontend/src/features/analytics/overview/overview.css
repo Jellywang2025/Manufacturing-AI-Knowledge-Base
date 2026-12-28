@@ -72,7 +72,6 @@
 .overview-evidence { padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
 .overview-evidence-key, .overview-history h4 { font-weight: 500; color: var(--text-primary); }
 .overview-missing { list-style: disc; padding-left: 18px; color: #785709; }
-.overview-modal { width: min(calc(100% - 30px), 530px); }
 .overview-modal input { width: 100%; min-width: 0; }
 .overview-modal { overflow-wrap: anywhere; }
 @media (min-width: 1180px) {
@@ -85,4 +84,36 @@
 }
 @media (width < 860px) {
   .overview-table table { min-width: 390px; }
+}
+
+.overview-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.overview-kpis .overview-kpi {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: start;
+  text-align: start;
+  gap: 6px;
+  height: auto;
+  min-height: 90px;
+  padding: 12px 14px;
+  white-space: normal;
+}
+.overview-kpi[aria-pressed="true"] {
+  color: var(--accent-enterprise);
+  border-color: var(--accent-enterprise);
+  background: var(--accent-enterprise-bg);
+}
+.overview-kpi-value { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.overview-kpi-value strong { font-size: 22px; font-weight: 600; }
+.overview-filter { width: min(180px, 100%); }
+.overview-actions { margin-bottom: 10px; }
+.overview-detail .overview-detail-heading { display: flex; align-items: center; margin-bottom: 12px; }
+.overview-detail .overview-detail-heading h2 { margin: 0; }
+@media (width < 900px) {
+  .overview-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

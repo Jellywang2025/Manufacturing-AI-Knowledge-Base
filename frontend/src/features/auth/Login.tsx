@@ -1,6 +1,8 @@
 import { KeyRound, LogIn } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Brand, Button, Feedback, Field, Modal } from '../../components/ui';
+import { Brand } from '../../components/Brand';
+import { FormDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../components/Controls';
 import { type Api, errorMessage } from '../../lib/api';
 
 export type LoginResult = { access_token: string; must_change_password: boolean };
@@ -66,7 +68,7 @@ export function ChangeInitialPassword({ api, onChanged, onCancel }: { api: Api; 
 
   return <main className="login-page">
     <Brand />
-    <Modal title="修改初始密码">
+    <FormDrawer title="修改初始密码" onDismiss={pending ? undefined : onCancel}>
       <p className="modal-context"><KeyRound size={16} aria-hidden="true" />修改密码后即可进入工作台。</p>
       <form className="form-stack" onSubmit={submit}>
         <Field label="初始密码"><input name="old_password" type="password" autoComplete="current-password" required /></Field>
@@ -74,10 +76,10 @@ export function ChangeInitialPassword({ api, onChanged, onCancel }: { api: Api; 
         <Field label="确认新密码"><input name="confirm_password" type="password" autoComplete="new-password" minLength={8} maxLength={256} required /></Field>
         <Feedback error={error} />
         <div className="form-actions">
-          <Button onClick={onCancel} disabled={pending}>返回登录</Button>
+          <Button data-drawer-dismiss onClick={onCancel} disabled={pending}>返回登录</Button>
           <Button type="submit" variant="primary" disabled={pending}>{pending ? '正在保存…' : '保存密码'}</Button>
         </div>
       </form>
-    </Modal>
+    </FormDrawer>
   </main>;
 }

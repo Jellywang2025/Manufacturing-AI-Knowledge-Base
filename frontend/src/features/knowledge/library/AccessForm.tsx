@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Modal, ResourceState } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { Profile } from '../../system/types';
+import { documentOperation, useDocumentAccessLoss } from './access-loss';
 import {
-  accessNames, documentPath, scopeNames, spacesPath, statusNames,
+  accessNames, documentAccept, documentFileHint, documentPath, scopeNames, spacesPath, statusNames,
   type Access, type Acl, type FileStatus, type GrantOptions, type LibraryDocument,
   type LibraryTransfer, type Scope,
 } from './api';
@@ -140,10 +142,10 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
     }, '文件已上传');
   }
 
-  return <Modal title="上传文件" onDismiss={mutation.pending ? undefined : onClose}>
+  return <FormDrawer title="上传文件" dirty={acl !== initialAcl || undefined} onDismiss={mutation.pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={submit}>
-      <Field label="选择文件" hint="支持 PDF、JPG、PNG、TIFF，单份不超过 25 MB。">
-        <input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" required />
+      <Field label="选择文件" hint={documentFileHint}>
+        <input name="file" type="file" accept={documentAccept} required />
       </Field>
       <div className="library-file-fields">
         <Field label="文件版本"><input name="version" maxLength={120} placeholder="留空表示版本不明" /></Field>
@@ -161,15 +163,16 @@ export function UploadForm({ api, transfer, space, profile, onClose, onSaved }: 
       </fieldset>}
       <Feedback {...mutation.result} />
       <div className="form-actions">
-        <Button onClick={onClose} disabled={mutation.pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={onClose} disabled={mutation.pending}>取消</Button>
         <Button type="submit" variant="primary" disabled={mutation.pending}>{mutation.pending ? '正在上传…' : '确认上传'}</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
-function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
+function EditAcl({ api, item, spaceId, value, onClose, onSaved, onAccessLost }: {
   api: Api; item: LibraryDocument; spaceId: number; value: Acl; onClose: () => void; onSaved: () => void;
+  onAccessLost: (message: string) => void;
 }) {
   const [acl, setAcl] = useState(value);
   const mutation = useMutation();
@@ -177,28 +180,33 @@ function EditAcl({ api, item, spaceId, value, onClose, onSaved }: {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void mutation.run(async () => {
-      await api(`${documentPath(item.id)}/acl`, { method: 'PUT', body: activeAcl(acl) });
+      await documentOperation(() => api(`${documentPath(item.id)}/acl`, { method: 'PUT', body: activeAcl(acl) }), onAccessLost);
       onSaved();
     }, '授权已保存');
   }
 
-  return <form className="form-stack" onSubmit={submit}>
-    <GrantFields api={api} spaceId={spaceId} acl={acl} setAcl={setAcl} />
-    <Feedback {...mutation.result} />
-    <div className="form-actions">
-      <Button onClick={onClose} disabled={mutation.pending}>取消</Button>
-      <Button type="submit" variant="primary" disabled={mutation.pending}>保存授权</Button>
-    </div>
-  </form>;
+  return <FormDrawer title="文件授权" dirty={acl !== value} onDismiss={mutation.pending ? undefined : onClose}>
+    <form className="form-stack" onSubmit={submit}>
+      <GrantFields api={api} spaceId={spaceId} acl={acl} setAcl={setAcl} />
+      <Feedback {...mutation.result} />
+      <div className="form-actions">
+        <Button data-drawer-dismiss disabled={mutation.pending}>取消</Button>
+        <Button type="submit" variant="primary" disabled={mutation.pending}>保存授权</Button>
+      </div>
+    </form>
+  </FormDrawer>;
 }
 
 export function EditAccessForm(props: {
   api: Api; item: LibraryDocument; onClose: () => void; onSaved: () => void;
+  onAccessLost: (message: string) => void;
 }) {
   const resource = useResource<Acl>(props.api, `${documentPath(props.item.id)}/acl`);
+  useDocumentAccessLoss(resource, props.onAccessLost);
   const spaceId = props.item.space_id;
   if (spaceId == null) return null;
-  return <Modal title="文件授权" onDismiss={props.onClose}>
-    <ResourceState state={resource}>{(value) => <EditAcl {...props} spaceId={spaceId} value={value} />}</ResourceState>
-  </Modal>;
+  return resource.value && !resource.error ? <EditAcl {...props} spaceId={spaceId} value={resource.value} />
+    : <FormDrawer title="文件授权" onDismiss={props.onClose}>
+        {resource.error ? <Feedback error={resource.error} /> : <p role="status">正在读取文件授权…</p>}
+      </FormDrawer>;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, Feedback, Field, Modal, ResourceState } from '../../components/ui';
+import { FormDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field, ResourceState } from '../../components/Controls';
 import type { Api } from '../../lib/api';
 import { useMutation, useResource } from '../../lib/use-resource';
 import { activeAcl, GrantFields } from '../knowledge/library/AccessForm';
@@ -54,7 +55,7 @@ function TransferForm({ api, attachment, onClose, onSaved }: {
     }, '附件已转存');
   }
 
-  return <Modal title="转存企业空间" onDismiss={mutation.pending ? undefined : onClose}>
+  return <FormDrawer title="转存企业空间" onDismiss={mutation.pending ? undefined : onClose}>
     <p className="fde-filename">{attachment.filename}</p>
     <form className="form-stack" onSubmit={submit}>
       <ResourceState state={spaces}>{(items) => items.length ? <Field label="目标知识空间">
@@ -77,11 +78,11 @@ function TransferForm({ api, attachment, onClose, onSaved }: {
       </fieldset>
       <Feedback error={mutation.result.error} />
       <div className="form-actions">
-        <Button disabled={mutation.pending} onClick={onClose}>取消</Button>
+        <Button data-drawer-dismiss disabled={mutation.pending} onClick={onClose}>取消</Button>
         <Button type="submit" variant="primary" disabled={!canSubmit}>
           {mutation.pending ? '正在转存…' : '确认转存'}
         </Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { rulingsPath, timeLabel, type Card, type CreationOptions } from './types';

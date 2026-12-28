@@ -1,6 +1,7 @@
+import { BusinessTable } from '../../../components/BusinessTable';
 import { Download } from 'lucide-react';
 import { useState } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import { ingestionPath, roles, type Cde, type IngestionTransfer, type Role } from './api';
@@ -49,13 +50,11 @@ export function Catalog({ api, transfer }: { api: Api; transfer: IngestionTransf
         <details>
           <summary>查看 {item.sample_rows.length} 条样例</summary>
           <div className="table-scroll" tabIndex={0} aria-label={`${item.table_name}样例`}>
-            <table><thead><tr>{item.required_fields.map((field) => <th key={field.field_code} scope="col">
-              {field.field_name}<code>{field.field_code}</code>
-            </th>)}</tr></thead>
-              <tbody>{item.sample_rows.map((row, index) => <tr key={index}>
-                {item.required_fields.map((field) => <td className="tabular" key={field.field_code}>{row[field.field_code] ?? '—'}</td>)}
-              </tr>)}</tbody>
-            </table>
+            <BusinessTable id={item.table_code} rows={item.sample_rows.map((row, index) => ({ ...row, tableId: index }))}
+              rowKey="tableId" columns={item.required_fields.map((field) => ({
+                key: field.field_code, dataIndex: field.field_code,
+                title: <>{field.field_name}<code>{field.field_code}</code></>, ellipsis: true,
+              }))} />
           </div>
         </details>
       </article>)}

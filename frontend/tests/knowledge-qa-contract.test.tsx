@@ -44,11 +44,11 @@ function startApp(isFde = false) {
     expect(headers.get('Authorization')).toBe(`Bearer ${fixtureToken}`);
     expect(headers.get('X-Workspace-Id')).toBe('27');
     if (path === '/knowledge/spaces') return Response.json([space, { id: 12, name: '售后服务' }]);
-    if (path === `/knowledge/spaces/${space.id}/documents`) return Response.json([]);
+    if (path.startsWith(`/knowledge/spaces/${space.id}/documents?`)) return Response.json([], { headers: { 'X-Total-Count': '0' } });
     // 拟定问答、历史、引用请求。这里提供确定的服务器回执供真实页面消费。
-    if (path === questions && method === 'POST') {
+    if (path === `${questions}/stream` && method === 'POST') {
       expect(JSON.parse(String(options?.body))).toEqual({ question });
-      return Response.json(currentHistory(), { status: 201 });
+      return new Response(`event: done\ndata: ${JSON.stringify(currentHistory())}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (path === questions) return Response.json([{ id: 30, question }]);
     if (path === oldQuestion) return Response.json(currentHistory());
@@ -92,7 +92,7 @@ function expectBusinessCopy() {
 
 test('AC-03/04/08 从工作台导航提问、复看更正引用并按当前权限清除旧内容', async () => {
   const { user, fetch, state } = startApp();
-  await user.click(await screen.findByRole('link', { name: '知识空间问答' }));
+  await user.click(await screen.findByRole('link', { name: '统一智能对话助手' }));
   expect(await screen.findByRole('heading', { name: '知识空间问答', level: 1 })).toBeVisible();
   await user.selectOptions(await screen.findByLabelText('知识空间'), String(space.id));
   await user.type(await screen.findByRole('textbox', { name: /问题|提问/ }), question);
@@ -103,7 +103,7 @@ test('AC-03/04/08 从工作台导航提问、复看更正引用并按当前权�
 
   state.corrected = true;
   await user.click(screen.getByRole('link', { name: '企业资料库' }));
-  await user.click(screen.getByRole('link', { name: '知识空间问答' }));
+  await user.click(screen.getByRole('link', { name: '统一智能对话助手' }));
   await user.selectOptions(await screen.findByLabelText('知识空间'), String(space.id));
   await user.click(await screen.findByRole('button', { name: question }));
   expect(await screen.findByText('合同总金额为78万元。')).toBeVisible();
@@ -111,7 +111,7 @@ test('AC-03/04/08 从工作台导航提问、复看更正引用并按当前权�
   expect(source).toHaveTextContent('已更正');
   await user.click(source);
   const drawer = await screen.findByRole('dialog', { name: /引用|证据/ });
-  expect(within(drawer).getByText(/已更正/)).toBeVisible();
+  expect(await within(drawer).findByText(/已更正/)).toBeVisible();
   expect(within(drawer).getByText(/18\s*万|180[,.]?000/)).toBeVisible();
   expect(within(drawer).getByText(/第\s*2\s*(?:\/\s*3\s*)?页/)).toBeVisible();
   expect(await within(drawer).findByLabelText('原文高亮')).toBeVisible();

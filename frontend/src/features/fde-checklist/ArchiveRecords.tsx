@@ -1,6 +1,6 @@
 import { Download, Paperclip } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Button, Feedback } from '../../components/ui';
+import { Button, Feedback } from '../../components/Controls';
 import { useMutation } from '../../lib/use-resource';
 import { type ArchiveAttachment, type ArchiveNote, type AttachmentTransfer } from './api';
 import { Timestamp } from './shared';

@@ -306,8 +306,12 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
             with pytest.raises(HTTPException, match="体检记录不存在"):
                 build_remediation_order_payload(db, int(b), check_id=payload.check_id)
 
+        custom_id = custom.json()["id"]
+        reviewed = client.get(f"{GAPS}/{custom_id}", headers=auth)
+        assert reviewed.status_code == 200
+        custom_form = {"supplement_target_revision": reviewed.json()["supplement_target_revision"]}
         for gap_id, data in (
-            (custom.json()["id"], b"document_no,supplement_value\nA,Sales\n"),
+            (custom_id, b"document_no,supplement_value\nA,Sales\n"),
             (
                 standard.json()["id"],
                 (b"shipment_no,signed_date\nS-A,2026-05-23\nS-B,2026-05-23\nS-M,2026-05-23\n"),
@@ -319,6 +323,7 @@ def test_ac01_pg_quality_rechecks_two_gaps_and_exports_traceable_remediation(
                 response = client.post(
                     f"{GAPS}/{gap_id}/supplements",
                     headers=auth,
+                    data=custom_form if gap_id == custom_id else None,
                     files={"file": ("supplement.csv", data)},
                 )
                 assert response.status_code == 201
@@ -503,9 +508,12 @@ def test_ac01_legacy_gap_binds_prior_completed_rows_and_allocation_evidence(
         )
         assert custom.status_code == allocation.status_code == 201
         custom_url = f"{GAPS}/{custom.json()['id']}"
+        reviewed = client.get(custom_url, headers=auth)
+        assert reviewed.status_code == 200
         prior = client.post(
             f"{custom_url}/supplements",
             headers=auth,
+            data={"supplement_target_revision": reviewed.json()["supplement_target_revision"]},
             files={
                 "file": ("earlier.csv", b"document_no,supplement_value\nA,Staff\n"),
             },
@@ -530,9 +538,13 @@ def test_ac01_legacy_gap_binds_prior_completed_rows_and_allocation_evidence(
             },
         )
         assert product.status_code == 201
+        product_url = f"{GAPS}/{product.json()['id']}"
+        product_target = client.get(product_url, headers=auth)
+        assert product_target.status_code == 200
         corrected = client.post(
-            f"{GAPS}/{product.json()['id']}/supplements",
+            f"{product_url}/supplements",
             headers=auth,
+            data={"supplement_target_revision": product_target.json()["supplement_target_revision"]},
             files={
                 "file": ("product.csv", b"document_no,supplement_value\nW,P\n"),
             },

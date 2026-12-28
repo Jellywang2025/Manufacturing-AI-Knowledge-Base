@@ -456,50 +456,45 @@ def _build_context(
     )
 
 
-def get_permission_context(
-    request: Request,
-    db: Database,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-) -> PermissionContext:
+def _credential_target(
+    request: Request, credentials: HTTPAuthorizationCredentials | None,
+) -> tuple[str, int | None]:
     if credentials is None or len(credentials.credentials) > 4096:
         raise _unauthorized()
-    credential = credentials.credentials
-    target = workspace_target(request)
-    if credential.startswith(TOKEN_PREFIX):
-        token = db.scalar(
-            select(McpToken)
-            .where(McpToken.token_hash == hash_mcp_token(credential))
-            .execution_options(populate_existing=True)
-        )
-        if token is None or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
-            raise _unauthorized()
-        if target is not None and target != token.workspace_id:
-            raise HTTPException(403, "无权访问所选工作空间")
-        user = (
-            db.get(User, token.bound_user_id, populate_existing=True)
-            if token.bound_user_id is not None
-            else None
-        )
-        if token.bound_user_id is not None and (
-            user is None
-            or not active_user(db, user)
-            or user.is_fde_admin
-            or user.must_change_password
-            or user.workspace_id != token.workspace_id
-        ):
-            raise _unauthorized()
-        context = _build_context(db, token.workspace_id, user, token)
-        db.add(
-            AuditLog(
-                workspace_id=token.workspace_id,
-                user_id=context.user_id,
-                mcp_token_id=token.id,
-                action="mcp.authenticate",
-            )
-        )
-        db.commit()
-        return context
+    return credentials.credentials, workspace_target(request)
 
+
+def _validated_mcp_context(
+    db: Session, credential: str, target: int | None,
+) -> tuple[PermissionContext, McpToken]:
+    token = db.scalar(
+        select(McpToken)
+        .where(McpToken.token_hash == hash_mcp_token(credential))
+        .execution_options(populate_existing=True)
+    )
+    if token is None or token.revoked_at is not None or as_utc(token.expires_at) <= utc_now():
+        raise _unauthorized()
+    if target is not None and target != token.workspace_id:
+        raise HTTPException(403, "无权访问所选工作空间")
+    user = (
+        db.get(User, token.bound_user_id, populate_existing=True)
+        if token.bound_user_id is not None
+        else None
+    )
+    if token.bound_user_id is not None and (
+        user is None
+        or not active_user(db, user)
+        or user.is_fde_admin
+        or user.must_change_password
+        or user.workspace_id != token.workspace_id
+    ):
+        raise _unauthorized()
+    return _build_context(db, token.workspace_id, user, token), token
+
+
+def _web_permission_context(
+    db: Session, request: Request, credential: str, target: int | None,
+) -> PermissionContext:
     user, session = _web_user(db, request, credential)
     if user.must_change_password:
         raise HTTPException(403, "请先修改初始密码")
@@ -515,6 +510,27 @@ def get_permission_context(
         db, user.workspace_id, user, None,
         web_auth_version=session.version, web_session_id=session.identifier,
     )
+
+
+def get_permission_context(
+    request: Request,
+    db: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> PermissionContext:
+    credential, target = _credential_target(request, credentials)
+    if not credential.startswith(TOKEN_PREFIX):
+        return _web_permission_context(db, request, credential, target)
+    context, token = _validated_mcp_context(db, credential, target)
+    db.add(
+        AuditLog(
+            workspace_id=token.workspace_id,
+            user_id=context.user_id,
+            mcp_token_id=token.id,
+            action="mcp.authenticate",
+        )
+    )
+    db.commit()
+    return context
 
 
 def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionContext:
@@ -600,6 +616,18 @@ def get_web_context(context: Context) -> PermissionContext:
 
 
 WebContext = Annotated[PermissionContext, Depends(get_web_context)]
+
+
+def get_readonly_web_context(
+    request: Request,
+    db: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> PermissionContext:
+    credential, target = _credential_target(request, credentials)
+    if credential.startswith(TOKEN_PREFIX):
+        context, _ = _validated_mcp_context(db, credential, target)
+        return get_web_context(context)
+    return _web_permission_context(db, request, credential, target)
 
 
 def require_fde_admin(context: WebContext) -> PermissionContext:

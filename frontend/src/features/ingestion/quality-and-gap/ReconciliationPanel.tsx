@@ -1,6 +1,6 @@
 import { Copy, Download } from 'lucide-react';
 import { useId, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, type Api } from '../../../lib/api';
 import { useMutation, useResource } from '../../../lib/use-resource';
 import type { IngestionTransfer } from '../extract-and-load/api';

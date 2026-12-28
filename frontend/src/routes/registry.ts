@@ -1,0 +1,120 @@
+import { BarChart3, BookOpen, Database, MessageCircle, ShieldCheck, Workflow, type LucideIcon } from 'lucide-react';
+import type { ComponentType } from 'react';
+import { matchPath } from 'react-router-dom';
+import { readOverview } from '../features/analytics/api';
+import { playbookRead } from '../features/analytics/playbook/api';
+import { reportRead } from '../features/analytics/reports/api';
+import { historyAllowed, historyPermissions } from '../features/history/catalog';
+import { publishPermission } from '../features/mcp-services/api';
+import { canReadMapping } from '../features/ontology/mapping/types';
+import { canReadRulings } from '../features/ontology/rulings/types';
+import type { Profile } from '../features/system/types';
+import { businessRoutes } from './business';
+import { dataRoutes, governanceRoutes } from './data';
+import { HistoryRoute, withHistory } from './history';
+import { officeRoutes } from './office';
+import type { PageContext } from './page';
+
+export const paths = {
+  overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
+  playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
+  fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
+  sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
+  dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  fdeGovernance: '/services/mcp/fde', knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
+};
+
+export type WorkbenchRoute = {
+  path: string;
+  pattern?: string;
+  name: string;
+  Page: ComponentType<{ context: PageContext }>;
+  permissions?: readonly string[];
+  authorize?: (profile: Profile) => boolean;
+  workspaceLink?: boolean;
+};
+
+type Group = { path: string; name: string; icon: LucideIcon; fde?: boolean; routes: WorkbenchRoute[] };
+
+export const assistantRoute: WorkbenchRoute = {
+  path: paths.knowledgeChat, name: '统一智能对话助手', Page: withHistory(officeRoutes.chat, ['question']), permissions: ['knowledge:read'],
+};
+
+export const assistantIcon = MessageCircle;
+
+const groups: Group[] = [
+  { path: 'business', name: '业务中心', icon: BarChart3, routes: [
+    { path: paths.overview, name: '经营预警概览', Page: withHistory(businessRoutes.overview, ['settlement_revision']),
+      permissions: [readOverview], workspaceLink: true },
+    { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
+    { path: paths.reports, name: '分析报告库', Page: withHistory(officeRoutes.reports, ['report', 'report_share']),
+      permissions: [reportRead], workspaceLink: true },
+  ] },
+  { path: 'knowledge', name: '知识中心', icon: BookOpen, routes: [
+    { path: paths.library, pattern: paths.library + '/:documentId?', name: '企业资料库', Page: withHistory(officeRoutes.library, ['ocr_calibration']),
+      permissions: ['knowledge:read', 'knowledge:manage', 'knowledge:upload'], workspaceLink: true },
+    { path: paths.contracts, name: '合同台账', Page: withHistory(officeRoutes.contracts, ['contract']),
+      permissions: ['ontology:mapping:read'], authorize: canReadMapping, workspaceLink: true },
+  ] },
+  { path: 'data', name: '数据中心', icon: Database, routes: [
+    { path: paths.sources, name: '数据源与落仓', Page: withHistory(dataRoutes.sources, ['batch']),
+      permissions: ['ingestion:read', 'ingestion:upload', 'ingestion:datasource:create', 'ingestion:datasource:sync'], workspaceLink: true },
+    { path: paths.dataQuality, name: '体检与 Data Gap', Page: withHistory(dataRoutes.quality, ['quality_check', 'data_gap_supplement']),
+      permissions: ['ingestion:quality:read', 'ingestion:quality:run', 'ingestion:quality:export', 'ingestion:gap:read', 'ingestion:gap:write'], workspaceLink: true },
+    { path: paths.dataMapping, name: '对象与表映射', Page: withHistory(dataRoutes.mapping, ['mapping_version']),
+      permissions: ['ontology:mapping:read'], authorize: canReadMapping, workspaceLink: true },
+    { path: paths.dataMetrics, name: '指标口径裁决', Page: withHistory(dataRoutes.rulings, ['ruling_card', 'ruling_version']),
+      permissions: ['ontology:ruling:read'], authorize: canReadRulings },
+  ] },
+  { path: 'access', name: '开放与权限', icon: ShieldCheck, routes: [
+    { path: paths.mcpServices, name: 'MCP 服务发布', Page: withHistory(businessRoutes.mcp, ['audit'], 'enterprise_mcp_calls'),
+      permissions: [publishPermission, 'system:audit:read'] },
+    { path: paths.organization, name: '组织与权限', Page: withHistory(officeRoutes.organization, ['audit']),
+      permissions: ['system:dept:read', 'system:dept:create', 'system:role:read', 'system:user:read', 'system:audit:read'] },
+    { path: paths.history, name: '变更与追溯总览', Page: HistoryRoute,
+      permissions: historyPermissions, authorize: historyAllowed, workspaceLink: true },
+    { path: paths.settings, name: '系统设置', Page: governanceRoutes.settings },
+  ] },
+  { path: 'fde', name: 'FDE 入企治理', icon: Workflow, fde: true, routes: [
+    { path: paths.fdeChecklist, name: '入企里程碑核对表', Page: governanceRoutes.checklist },
+    { path: paths.fdeArchive, name: '内部过程档案', Page: governanceRoutes.archive },
+    { path: paths.fdeGovernance, name: '治理令牌与待确认草案', Page: withHistory(governanceRoutes.drafts, ['governance_draft']),
+      workspaceLink: true },
+  ] },
+];
+
+export const registry = [assistantRoute, ...groups.flatMap((group) => group.routes)];
+
+export function menuAllows(entry: WorkbenchRoute, profile: Profile) {
+  return profile.is_fde_admin || entry.permissions?.some((permission) => profile.permissions?.includes(permission)) === true;
+}
+
+export function pageAllows(entry: WorkbenchRoute, profile: Profile) {
+  return menuAllows(entry, profile) && (entry.authorize?.(profile) ?? true);
+}
+
+export function routeAt(pathname: string) {
+  return registry.find((entry) => matchPath(entry.pattern ?? entry.path, pathname));
+}
+
+export function groupOf(path: string) {
+  return groups.find((group) => group.routes.some((route) => route.path === path));
+}
+
+export function visibleNavigation(profile: Profile) {
+  return groups
+    .filter((group) => !group.fde || profile.is_fde_admin)
+    .map((group) => ({ ...group, routes: group.routes.filter((entry) => menuAllows(entry, profile)) }))
+    .filter((group) => group.routes.length > 0);
+}
+
+export function findMenu(profile: Profile, keyword: string) {
+  const word = keyword.trim().toLocaleLowerCase();
+  return registry.filter((entry) => menuAllows(entry, profile) && entry.name.toLocaleLowerCase().includes(word));
+}
+
+export function homeFor(profile: Profile) {
+  if (profile.is_fde_admin) return paths.organization;
+  const accessible = registry.filter((entry) => pageAllows(entry, profile));
+  return accessible.find((entry) => entry !== assistantRoute)?.path ?? accessible[0]?.path ?? '/';
+}

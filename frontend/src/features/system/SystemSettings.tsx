@@ -1,6 +1,6 @@
 import { Plug, Save } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../components/ui';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../components/Controls';
 import { type Api, errorMessage } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import type { ModelSettings, Workspace } from './types';

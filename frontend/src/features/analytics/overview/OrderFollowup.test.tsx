@@ -1,3 +1,4 @@
+import { WorkbenchTheme } from '../../../theme/WorkbenchTheme';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, test } from 'vitest';
@@ -24,15 +25,15 @@ test('AC-01 无法归属出库的同号订单可继续跟进并核对授权原�
       unshipped_quantity: null, shipments: [], review_shipment_nos: ['SH-501'],
     }],
   };
-  render(<OverviewPage api={async <T,>() => overview as T} token="" workspaceId={1}
-    logout={() => undefined} canRead canConfigure={false} />);
+  render(<WorkbenchTheme><OverviewPage api={async <T,>() => overview as T} token="" workspaceId={1}
+    logout={() => undefined} canRead canConfigure={false} /></WorkbenchTheme>);
   const order = await screen.findByRole('button', { name: '0007' });
   const row = screen.getByRole('row', { name: /0007/ });
   expect(within(row).getByText('订单归属待核对')).toBeVisible();
   expect(within(row).queryByText('已确认延期')).not.toBeInTheDocument();
   const user = userEvent.setup();
   await user.click(order);
-  const detail = within(screen.getByRole('complementary', { name: '经营单据明细' }));
+  const detail = within(screen.getByRole('dialog', { name: '经营单据明细' }));
   expect(detail.getByRole('heading', { name: '待核对的订单原件' })).toBeVisible();
   for (const value of ['10', '11', '60 件', '90 件']) expect(detail.getByText(value)).toBeVisible();
   expect(detail.queryByText('150 件')).not.toBeInTheDocument();

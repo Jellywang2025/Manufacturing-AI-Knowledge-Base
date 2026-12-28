@@ -1,21 +1,23 @@
 import { FileText } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/ui';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { spacesPath, type LibraryTransfer, type Space } from '../library/api';
 import { questionsPath, type Answer, type Citation, type QuestionSummary } from './api';
 import { CitationDrawer, Correction } from './CitationDrawer';
+import type { QuestionStream } from './question-stream';
+import { streamPresentation } from './stream-presentation';
 import './knowledge-chat.css';
 import '../review/review.css';
 
-type View = { kind: 'loading'; id?: number } | { kind: 'error'; message: string }
+type View = { kind: 'loading'; id?: number; partial?: string } | { kind: 'error'; message: string }
   | { kind: 'answer'; value: Answer; citation?: Citation };
 
 const historyTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 
-export function KnowledgeChat({ api, transfer, hasWorkspace, canRead }: {
-  api: Api; transfer: LibraryTransfer; hasWorkspace: boolean; canRead: boolean;
+export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead }: {
+  api: Api; transfer: LibraryTransfer; stream: QuestionStream; hasWorkspace: boolean; canRead: boolean;
 }) {
   const [spaceId, setSpaceId] = useState('');
   const spaces = useResource<Space[]>(api, hasWorkspace && canRead ? spacesPath : null);
@@ -31,12 +33,12 @@ export function KnowledgeChat({ api, transfer, hasWorkspace, canRead }: {
         </select></Field>
       </section>
       {items.some((space) => String(space.id) === spaceId) &&
-        <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api} transfer={transfer} />}
+        <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api} transfer={transfer} stream={stream} />}
     </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
   </div>;
 }
 
-function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; transfer: LibraryTransfer }) {
+function SpaceQuestions({ path, api, transfer, stream }: { path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream }) {
   const [revision, setRevision] = useState(0);
   const refreshHistory = useCallback(() => setRevision((value) => value + 1), []);
   const history = useResource<QuestionSummary[]>(api, path, revision);
@@ -46,14 +48,15 @@ function SpaceQuestions({ path, api, transfer }: { path: string; api: Api; trans
       <Button onClick={refreshHistory}>重试加载历史</Button>
     </Panel>;
   }
-  return <QuestionThread path={path} api={api} transfer={transfer} history={history} refreshHistory={refreshHistory} />;
+  return <QuestionThread path={path} api={api} transfer={transfer} stream={stream} history={history} refreshHistory={refreshHistory} />;
 }
 
-function QuestionThread({ path, api, transfer, history, refreshHistory }: {
-  path: string; api: Api; transfer: LibraryTransfer;
+function QuestionThread({ path, api, transfer, stream, history, refreshHistory }: {
+  path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream;
   history: { value?: QuestionSummary[]; error?: string }; refreshHistory: () => void;
 }) {
   const [question, setQuestion] = useState('');
+  const [parent, setParent] = useState<number>();
   const [view, setView] = useState<View>();
   const [originalReady, setOriginalReady] = useState(false);
   const request = useRef<AbortController>(null);
@@ -63,15 +66,17 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
   const citation = view?.kind === 'answer' ? view.citation : undefined;
   const currentId = answer?.id ?? (view?.kind === 'loading' ? view.id : undefined);
 
-  useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => () => request.current?.abort(), []);
 
   const accessLost = useCallback((message: string) => {
+    request.current?.abort();
     setView({ kind: 'error', message });
+    setParent(undefined);
     refreshHistory();
     historyHeading.current?.focus();
   }, [refreshHistory]);
 
-  const run = useCallback(async (load: (signal: AbortSignal) => Promise<{
+  const run = useCallback(async (load: (signal: AbortSignal, onDelta: (delta: string) => void) => Promise<{
     value: Answer; citation?: Citation;
   }>, id?: number, retainDrawer = false) => {
     request.current?.abort();
@@ -79,12 +84,20 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
     request.current = controller;
     setOriginalReady(false);
     if (!retainDrawer) setView({ kind: 'loading', id });
+    const presentation = streamPresentation(controller.signal, (partial) => {
+      setView((current) => !controller.signal.aborted && current?.kind === 'loading'
+        ? { ...current, partial } : current);
+    });
     try {
-      const result = await load(controller.signal);
+      const result = await load(controller.signal, presentation.append);
       if (controller.signal.aborted) return;
-      setView({ kind: 'answer', ...result });
-      if (retainDrawer) setOriginalReady(true);
+      presentation.settle(() => {
+        setView({ kind: 'answer', ...result });
+        setParent(result.value.id);
+        if (retainDrawer) setOriginalReady(true);
+      });
     } catch (error) {
+      presentation.dispose();
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) accessLost(error.message);
       else {
@@ -119,8 +132,9 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
     event.preventDefault();
     const text = question.trim();
     if (!text || view?.kind === 'loading') return;
-    void run(async (signal) => {
-      const value = await api<Answer>(path, { method: 'POST', body: { question: text }, signal });
+    void run(async (signal, onDelta) => {
+      const value = await stream(path, { question: text, ...(parent !== undefined ? { parent_question_id: parent } : {}) },
+        onDelta, signal);
       if (!signal.aborted) {
         setQuestion((previous) => previous.trim() === text ? '' : previous);
         refreshHistory();
@@ -167,6 +181,11 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
             placeholder="输入要核对的业务问题" rows={3} required /></Field>
           <div className="knowledge-actions">
             <Button type="submit" variant="primary" disabled={!question.trim() || view?.kind === 'loading'}>提问</Button>
+            {parent !== undefined && <Button disabled={view?.kind === 'loading'} onClick={() => {
+              request.current?.abort();
+              setParent(undefined);
+              setView(undefined);
+            }}>开始新对话</Button>}
           </div>
         </form>
       </Panel>
@@ -175,6 +194,9 @@ function QuestionThread({ path, api, transfer, history, refreshHistory }: {
           ? '正在检索资料并准备回答。如果资料索引尚未就绪，可能需要等待片刻。'
           : '正在核验并读取记录…'}
       </p>}
+      {view?.kind === 'loading' && view.partial && <Panel title="正在回答">
+        <p className="knowledge-answer tabular" aria-live="polite">{view.partial}</p>
+      </Panel>}
       {view?.kind === 'error' && <Feedback error={view.message} />}
       {answer && (!citation || originalReady) && <Panel title="回答">
         <div className="knowledge-answer" aria-live="polite">

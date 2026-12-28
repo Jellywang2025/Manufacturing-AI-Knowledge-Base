@@ -1,19 +1,33 @@
 from collections import defaultdict
 from datetime import date
 from functools import partial
-from typing import Annotated
+from typing import Annotated, NotRequired, TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import StringConstraints
-from sqlalchemy import select
+from sqlalchemy import and_, false, or_, select
+from sqlalchemy.orm import Session
 
 from app.core.pagination import counted_page
-from app.core.policy import current_web_operation_condition, require_current_web_session
+from app.core.policy import (
+    PermissionContext,
+    current_web_operation_condition,
+    get_web_user,
+    require_current_web_session,
+)
 from app.infra.db import Database
+from app.modules.ingestion.quality_values import business_event_date
 from app.modules.knowledge import service
-from app.modules.knowledge.contract_list_queries import contract_rows, contract_warehouse
+from app.modules.knowledge.contract_list_queries import (
+    contract_rows,
+    contract_warehouse,
+    logical_contract_number,
+)
 from app.modules.knowledge.contract_projection_service import (
+    ContractEvidenceBinding,
+    ContractRecord,
     automatic,
+    contract_evidence_binding,
     contract_page_candidates,
     contract_projections,
     contract_records,
@@ -22,19 +36,22 @@ from app.modules.knowledge.contract_projection_service import (
     lock_contract_confirmation,
     lock_mapping,
     original_contract,
+    receivables_evidence_condition,
     require_contract_access,
     reviewable,
     verify_mapping,
 )
-from app.modules.knowledge.models import Document, Status
+from app.modules.knowledge.models import Document, Space, Status
 from app.modules.knowledge.permissions import (
     MANAGE,
     READ,
     formal_document_condition,
     readable_documents,
 )
+from app.modules.knowledge.qa_material import lock_material
 from app.modules.knowledge.qa_models import ContractLink
-from app.modules.knowledge.review_models import RecognitionJob
+from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
+from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.router import no_store
 from app.modules.ontology.mapping_schemas import Draft
 from app.modules.ontology.mapping_service import READ as MAPPING_READ
@@ -148,12 +165,112 @@ def set_link(
     return link_view(selected)
 
 
+def _contract_view(record: ContractRecord, documents: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "id": record.id,
+        "contract_no": record.contract_no,
+        "customer_name": record.customer_name,
+        "source_batch_id": record.source_batch_id,
+        "source_record_no": record.source_record_no,
+        "signed_date": record.signed_date,
+        "signed_business_date": business_event_date(record.signed_date),
+        "contract_amount": record.contract_amount,
+        "documents": documents,
+    }
+
+
+class AnalysisReference(TypedDict):
+    document_id: int
+    record_id: str
+    document_version: str
+    evidence_bindings: NotRequired[list[ContractEvidenceBinding]]
+
+
+def _analysis_references(
+    db: Session, context: PermissionContext, records: list[ContractRecord],
+    *, document_ids: set[int] | None = None,
+) -> list[AnalysisReference]:
+    keys = reviewable(records)
+    automatic_record = records[0] if len(records) == 1 else None
+    automatic_link = (
+        and_(ContractLink.record_id.is_(None), RecognitionJob.status == "READY")
+        if automatic_record is not None else false()
+    )
+    query = (
+        readable_documents(context)
+        .outerjoin(ContractLink, ContractLink.document_id == Document.id)
+        .outerjoin(RecognitionJob, RecognitionJob.document_id == Document.id)
+        .where(
+            formal_document_condition(),
+            current_web_operation_condition(context, MAPPING_READ, all_company=True),
+            or_(ContractLink.record_id.in_(keys), automatic_link),
+        )
+        .with_only_columns(Document.id, Document.version, ContractLink.record_id, RecognitionJob.pages)
+        .order_by(Document.id)
+    )
+    if document_ids is not None:
+        query = query.where(Document.id.in_(document_ids))
+    references: list[AnalysisReference] = []
+    for document_id, document_version, linked_id, pages in db.execute(query):
+        if linked_id is None and automatic_record is not None:
+            origin = original_contract(pages)
+            if origin is not None and origin[0] == automatic_record.contract_no:
+                match = automatic(records, origin[1])
+                linked_id = match.id if match is not None else None
+        if linked_id is not None and linked_id in keys and document_version:
+            references.append({
+                "document_id": document_id, "record_id": linked_id, "document_version": document_version,
+            })
+    return references
+
+
+def _verified_analysis_references(
+    db: Session, context: PermissionContext, records: list[ContractRecord],
+) -> list[AnalysisReference]:
+    document_ids = {item["document_id"] for item in _analysis_references(db, context, records)}
+    if not document_ids:
+        return []
+    workspace = context.selected_workspace()
+    by_space: dict[int, set[int]] = defaultdict(set)
+    for document_id, space_id in db.execute(
+        select(Document.id, Document.space_id)
+        .join(Space, Space.id == Document.space_id)
+        .where(Space.workspace_id == workspace, Document.id.in_(document_ids))
+    ):
+        by_space[space_id].add(document_id)
+    # 与资料授权、空间成员和正式版次写入共用空间、文件锁；等待完成后重读。
+    for space_id, ids in sorted(by_space.items()):
+        lock_material(db, workspace, space_id, ids)
+    locked_ids = {document_id for ids in by_space.values() for document_id in ids}
+    references = _analysis_references(db, context, records, document_ids=locked_ids)
+    by_document = {item["document_id"]: item for item in references}
+    if by_document:
+        evidence = (
+            formal_evidence_query(context)
+            .join(RecognitionJob, RecognitionJob.document_id == FormalEvidence.document_id)
+            .where(
+                RecognitionJob.status == "READY",
+                FormalEvidence.document_id.in_(by_document),
+                receivables_evidence_condition(),
+            )
+            .with_only_columns(FormalEvidence.document_id, FormalEvidence.id)
+            .order_by(FormalEvidence.document_id, FormalEvidence.id)
+        )
+        for document_id, evidence_id in db.execute(evidence):
+            reference = by_document[document_id]
+            reference.setdefault("evidence_bindings", []).append(contract_evidence_binding(
+                evidence_id, reference["record_id"], reference["document_version"],
+            ))
+    return references
+
+
 @router.get("/contracts")
 def list_contracts(
     request: Request,
     response: Response,
     context: MappingRead,
     db: Database,
+    credentials: Bearer,
     contract_no: Annotated[str | None, Query(min_length=1, max_length=120)] = None,
     customer_name: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
     source_batch_id: Annotated[int | None, Query(gt=0, le=2_147_483_647)] = None,
@@ -163,8 +280,36 @@ def list_contracts(
     record_id: Annotated[str | None, Query(min_length=1, max_length=705)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    analysis_receipt: bool = False,
+) -> list[dict[str, object]]:
+    try:
+        result = _read_contracts(
+            request, response, context, db, contract_no=contract_no, customer_name=customer_name,
+            source_batch_id=source_batch_id, signed_from=signed_from, signed_to=signed_to,
+            q=q, record_id=record_id, limit=limit, offset=offset, analysis_receipt=analysis_receipt,
+        )
+    except HTTPException:
+        # 台账读权不足与请求过程中登录失效要用各自的状态码。
+        get_web_user(request, db, credentials)
+        raise
+    if analysis_receipt:
+        # 与注销、角色变更串行。人员锁排在工作空间、资料空间和文件锁之后。
+        db.scalar(select(User.id).where(User.id == context.user_id).with_for_update(read=True))
+    get_web_user(request, db, credentials)
+    if analysis_receipt:
+        require_contract_access(db, context)
+    return result
+
+
+def _read_contracts(
+    request: Request, response: Response, context: PermissionContext, db: Session, *,
+    contract_no: str | None, customer_name: str | None, source_batch_id: int | None,
+    signed_from: date | None, signed_to: date | None, q: str | None, record_id: str | None,
+    limit: int, offset: int, analysis_receipt: bool,
 ) -> list[dict[str, object]]:
     require_contract_access(db, context)
+    if analysis_receipt and record_id is None:
+        raise HTTPException(422, "分析核对需要精确合同记录", headers=service.NO_STORE)
     if signed_from is not None and signed_to is not None and signed_from > signed_to:
         raise HTTPException(422, "签约开始日期不能晚于结束日期", headers=service.NO_STORE)
     response.headers["X-Total-Count"] = "0"
@@ -210,21 +355,41 @@ def list_contracts(
             db, visible.subquery(), (("number", False), ("binding", False), ("batch", False), ("position", False)),
             limit=limit, offset=offset,
         )
+        logical_page = [
+            (logical_contract_number(row["number"]), row) for row in page
+        ]
         if candidates is None:
             candidates = contract_page_candidates(
-                db, warehouse, version, draft, {row["number"] for row in page},
+                db, warehouse, version, draft, {number for number, _ in logical_page},
             )
         indexed = {
             (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
             for number, entries in candidates.items() for raw, record in entries
         }
         records = [
-            indexed[(row["number"], row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
-            for row in page
+            indexed[(number, row["source_table"], projections[row["binding"]][1], row["batch"], row["position"])]
+            for number, row in logical_page
         ]
         all_records = {
             number: [record for _, record in entries] for number, entries in candidates.items()
         }
+    if analysis_receipt and records:
+        if total != 1 or len(records) != 1:
+            return []
+        (selected,) = records
+        same_number = all_records[selected.contract_no]
+        if selected.source_record_no and sum(
+            (entry.source_batch_id, entry.source_record_no) == (selected.source_batch_id, selected.source_record_no)
+            for entry in same_number
+        ) > 1:
+            return []
+        references = _verified_analysis_references(db, context, same_number)
+        verify_mapping(db, workspace, version.id)
+        response.headers["X-Total-Count"] = "1"
+        return [{
+            **_contract_view(selected, []),
+            "analysis_receipt": {"mapping_version_id": version.id, "references": references},
+        }]
     require_contract_access(db, context)
     verify_mapping(db, workspace, version.id)
     response.headers["X-Total-Count"] = str(total)
@@ -293,16 +458,4 @@ def list_contracts(
                         "preview_url": f"/api/v1/knowledge/documents/{doc_id}/preview?page=1",
                     }
                 )
-    return [
-        {
-            "id": record.id,
-            "contract_no": record.contract_no,
-            "customer_name": record.customer_name,
-            "source_batch_id": record.source_batch_id,
-            "source_record_no": record.source_record_no,
-            "signed_date": record.signed_date,
-            "contract_amount": record.contract_amount,
-            "documents": links[record.id],
-        }
-        for record in records
-    ]
+    return [_contract_view(record, links[record.id]) for record in records]

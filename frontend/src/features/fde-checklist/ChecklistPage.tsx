@@ -1,11 +1,12 @@
 import { ChevronRight, MessageSquare, Paperclip, Plus } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
-import { Button, Feedback, Field, Modal } from '../../components/ui';
+import { FormDrawer } from '../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../components/Controls';
 import { useMutation } from '../../lib/use-resource';
 import {
   fdePaths, type Checklist, type ChecklistItem, type ItemInput, type ItemStatus, type Stage, useFdeResource,
 } from './api';
-import { ProcessDrawer } from './ProcessDrawer';
+import { ProcessDrawer, type ProcessDrawerHandle } from './ProcessDrawer';
 import { ConfirmDelete, FdeResourceState, NoWorkspace, Timestamp, ToolLink, toolLinks, type FdePageProps } from './shared';
 
 type ItemEditor = { item?: ChecklistItem; stage: string };
@@ -24,6 +25,7 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
   const [deleting, setDeleting] = useState<ChecklistItem>();
   const [revision, setRevision] = useState(0);
   const drawerId = useId();
+  const process = useRef<ProcessDrawerHandle>(null);
   const opener = useRef<{ itemId: number; button: HTMLButtonElement }>(null);
   const checklist = useFdeResource<Checklist>(api, fdePaths.checklist, revision);
   const changes = useMutation();
@@ -41,12 +43,19 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
   }
 
   function toggleDrawer(itemId: number, button: HTMLButtonElement) {
-    if (itemId === selected) {
-      closeDrawer();
-      return;
-    }
-    opener.current = { itemId, button };
-    setSelected(itemId);
+    leaveProcess(() => {
+      if (itemId === selected) {
+        closeDrawer();
+      } else {
+        opener.current = { itemId, button };
+        setSelected(itemId);
+      }
+    });
+  }
+
+  function leaveProcess(action: () => void) {
+    if (process.current) process.current.requestClose(action);
+    else action();
   }
 
   async function saveItem(form: ItemInput, item?: ChecklistItem) {
@@ -79,7 +88,8 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
     const selectedItem = items.find((item) => item.id === selected && (!stageFilter || item.stage_code === stageFilter));
     const stages = summary.stages.filter((stage) => !stageFilter || stage.stage_code === stageFilter);
     return <>
-      <Overview summary={summary} stageFilter={stageFilter} onFilter={setStageFilter} />
+      <Overview summary={summary} stageFilter={stageFilter}
+        onFilter={(stage) => leaveProcess(() => { closeDrawer(); setStageFilter(stage); })} />
       {!editor && !deleting && <Feedback {...changes.result} />}
       <div className={`fde-checklist-grid${selectedItem ? ' fde-with-drawer' : ''}`}>
         <section className="panel fde-checklist" aria-label="核对项清单">
@@ -88,7 +98,10 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
             <div className="fde-actions">
               {stageFilter && <Button onClick={() => setStageFilter(undefined)}>全部阶段</Button>}
               <Button className="fde-primary" disabled={changes.pending}
-                onClick={() => setEditor({ stage: stageFilter ?? summary.stages[0].stage_code })}>
+                onClick={() => leaveProcess(() => {
+                  closeDrawer();
+                  setEditor({ stage: stageFilter ?? summary.stages[0].stage_code });
+                })}>
                 <Plus size={16} aria-hidden="true" />新增核对项
               </Button>
             </div>
@@ -101,12 +114,18 @@ function WorkspaceChecklist({ api, transfer }: Omit<FdePageProps, 'workspace'>) 
                 <ItemRow key={item.id} item={item} selected={item.id === selected} pending={changes.pending}
                   drawerId={drawerId} onSelect={(button) => toggleDrawer(item.id, button)}
                   onStatus={(status) => setStatus(item, status)}
-                  onEdit={() => setEditor({ item, stage: item.stage_code })} onDelete={() => setDeleting(item)} />,
+                  onEdit={() => leaveProcess(() => {
+                    closeDrawer();
+                    setEditor({ item, stage: item.stage_code });
+                  })}
+                  onDelete={() => selected === item.id
+                    ? leaveProcess(() => { closeDrawer(); setDeleting(item); })
+                    : setDeleting(item)} />,
               )}</ul> : <p className="muted fde-empty-stage">这个阶段还没有核对项。</p>}
             </section>;
           })}
         </section>
-        {selectedItem && <ProcessDrawer key={selectedItem.id} drawerId={drawerId} item={selectedItem}
+        {selectedItem && <ProcessDrawer key={selectedItem.id} ref={process} drawerId={drawerId} item={selectedItem}
           api={api} transfer={transfer} onClose={closeDrawer} onChange={refresh} />}
       </div>
       {editor && <EditItem editor={editor} stages={summary.stages}
@@ -204,7 +223,7 @@ function EditItem({ editor, stages, onClose, onSave }: {
     stage_code: editor.stage, title: editor.item?.title ?? '', guide: editor.item?.guide ?? '',
     tool_path: editor.item?.tool_path ?? null, sort_order: editor.item?.sort_order ?? 100,
   }));
-  return <Modal title={editor.item ? '编辑核对项' : '新增核对项'} onDismiss={pending ? undefined : onClose}>
+  return <FormDrawer title={editor.item ? '编辑核对项' : '新增核对项'} onDismiss={pending ? undefined : onClose}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
       if (!pending && form.title.trim()) void run(() => onSave({ ...form, title: form.title.trim() }), '');
@@ -224,9 +243,9 @@ function EditItem({ editor, stages, onClose, onSave }: {
       </select></Field>
       <Feedback error={result.error} />
       <div className="form-actions">
-        <Button onClick={onClose} disabled={pending}>取消</Button>
+        <Button data-drawer-dismiss onClick={onClose} disabled={pending}>取消</Button>
         <Button type="submit" className="fde-primary" disabled={pending || !form.title.trim()}>保存核对项</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }

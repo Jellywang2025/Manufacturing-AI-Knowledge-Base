@@ -34,7 +34,7 @@ from app.core.security import LoginGuard, SessionTokens, hash_password, verify_p
 from app.infra.db import Database
 from app.infra.model_gateway import ModelConfig, ModelGateway, validate_visual_url
 from app.modules.system import service
-from app.modules.system.audit_history import AUDIT_ORDER, visible_audit
+from app.modules.system.audit_history import AUDIT_ORDER, HistoryTimeSort, visible_audit
 from app.modules.system.models import (
     AuditLog,
     DataScope,
@@ -767,9 +767,11 @@ def list_audit_logs(
     response: Response,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: PageOffset = 0,
+    sort: Annotated[list[HistoryTimeSort] | None, Query(max_length=1)] = None,
 ) -> list[AuditView]:
     page = Page(limit=limit, offset=offset)
-    return [audit_view(request, row) for row in page.scalars(db, query, response, *AUDIT_ORDER)]
+    order = (AuditLog.created_at.asc(), AUDIT_ORDER[1]) if sort == ["created_at:asc"] else AUDIT_ORDER
+    return [audit_view(request, row) for row in page.scalars(db, query, response, *order)]
 
 
 def csv_cell(value: object) -> object:
@@ -785,11 +787,15 @@ def csv_cell(value: object) -> object:
 def export_audit_logs(request: Request, db: Database, query: AuditQuery) -> StreamingResponse:
     columns = tuple(AuditView.model_fields)
 
-    def stream() -> Iterator[str]:
+    def stream() -> Iterator[str | bytes]:
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer)
         writer.writerow(columns)
         yield "\ufeff" + buffer.getvalue()
+
+        max_rows, max_bytes = 256, 64 * 1024
+        chunk = bytearray()
+        chunk_rows = 0
         for row in db.scalars(query.order_by(*AUDIT_ORDER).execution_options(yield_per=500)):
             values = audit_view(request, row).model_dump(mode="json")
             values["diff"] = (
@@ -798,7 +804,18 @@ def export_audit_logs(request: Request, db: Database, query: AuditQuery) -> Stre
             buffer.seek(0)
             buffer.truncate()
             writer.writerow(csv_cell(values[column]) for column in columns)
-            yield buffer.getvalue()
+            line = buffer.getvalue().encode("utf-8")
+            if chunk and (chunk_rows == max_rows or len(chunk) + len(line) > max_bytes):
+                yield bytes(chunk)
+                chunk.clear()
+                chunk_rows = 0
+            if len(line) > max_bytes:
+                yield line
+            else:
+                chunk.extend(line)
+                chunk_rows += 1
+        if chunk:
+            yield bytes(chunk)
 
     return StreamingResponse(
         stream(),

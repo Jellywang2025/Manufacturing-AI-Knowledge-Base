@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Button, Feedback, Field, Modal } from '../../../components/ui';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
+import { Button, Feedback, Field } from '../../../components/Controls';
 import { batchLabel, bindingLabels, fileBatches, joinId, sameJoinPort,
   type Binding, type BusinessObject, type Draft, type Join, type JoinPath, type Source } from './types';
 import type { ColumnLookup, JoinLookup, SourceColumns } from './use-source-columns';
@@ -121,7 +122,7 @@ export function ConfirmJoin({ join, choices, allowAll, onConfirm, onDismiss }: {
   const [path, setPath] = useState<Join['path']>(choices[0]);
   const restriction = allowAll ? undefined : sameJoinPort(join) ? distinctJoinHint
     : '校验所有记录时，两端的列各自需要唯一来源。';
-  return <Modal title="确认对单键适用路径" onDismiss={onDismiss}>
+  return <FormDrawer title="确认对单键适用路径" onDismiss={onDismiss}>
     <form className="mapping-confirm-join" onSubmit={(event) => {
       event.preventDefault();
       if (!path && !allowAll) return;
@@ -131,10 +132,10 @@ export function ConfirmJoin({ join, choices, allowAll, onConfirm, onDismiss }: {
       <JoinPathField choices={choices} path={path} restriction={restriction} onChange={setPath} />
       <div className="mapping-actions">
         <Button type="submit" variant="primary" disabled={!path && !allowAll}>添加对单键</Button>
-        <Button onClick={onDismiss}>取消</Button>
+        <Button data-drawer-dismiss onClick={onDismiss}>取消</Button>
       </div>
     </form>
-  </Modal>;
+  </FormDrawer>;
 }
 
 export function JoinEditor({ draft, sources, sourceColumns, editable, onSave, onRemove }: {

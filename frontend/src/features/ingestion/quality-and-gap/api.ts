@@ -1,4 +1,5 @@
 import { ingestionPath, type IngestionTransfer } from '../extract-and-load/api';
+import { saveExport } from '../../analytics/reports/saveExport';
 
 export const quality = `${ingestionPath}/quality`;
 export const gaps = `${ingestionPath}/data-gaps`;
@@ -31,9 +32,11 @@ export type GapType = keyof typeof gapTypes;
 export type GapStatus = keyof typeof gapStatuses;
 export type GapInput = {
   title: string; gap_type: GapType; affected_scope: string; degradation_strategy: string; owner_name: string;
+  target_table?: string | null; target_field?: string | null;
 };
 export type DataGap = GapInput & {
   id: number; status: GapStatus; supplement_row_count: number; supplement_table: string | null;
+  supplement_target_revision?: string | null;
 };
 
 const tables: Record<string, string> = {
@@ -47,14 +50,7 @@ const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 export const countText = (value: number) => number.format(value);
 export const percent = (value: number) => `${number.format(value)}%`;
 
-export async function download(transfer: IngestionTransfer, path: string, name: string) {
-  const response = await transfer(path);
-  const url = URL.createObjectURL(await response.blob());
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+export async function download(transfer: IngestionTransfer, path: string, name: string, signal?: AbortSignal) {
+  const response = await transfer(path, undefined, signal);
+  await saveExport(response, name, signal);
 }

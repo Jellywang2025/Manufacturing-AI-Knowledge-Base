@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Button, Field, ResourceState } from '../../../components/ui';
+import { Button, Field, ResourceState } from '../../../components/Controls';
 import type { Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { contractRecordsPath, type ContractRecord } from './api';

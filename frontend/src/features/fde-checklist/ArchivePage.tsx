@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Panel } from '../../components/ui';
+import { Panel } from '../../components/Controls';
 import { type Archive, fdePaths, useFdeResource } from './api';
 import { AttachmentList, NoteTimeline } from './ArchiveRecords';
 import { FdeResourceState, NoWorkspace, type FdePageProps } from './shared';
