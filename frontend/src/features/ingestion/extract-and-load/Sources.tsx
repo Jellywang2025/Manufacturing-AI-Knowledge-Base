@@ -107,10 +107,6 @@ function ConfigureSource({ api, source, onSaved, close }: { api: Api; source?: S
           const form = event.currentTarget.form;
           if (blocksCredentialRemoval || !form?.reportValidity()) return;
           const body = payload(form);
-          if (canConfirmEmptyPassword && !body.password) {
-            setValidation('测试连通前请填写当前连接的完整凭据。');
-            return;
-          }
           setShowProbe(true);
           void probe.run(async () => {
             const { reachable } = await api<{ reachable: boolean }>(`${ingestionPath}/datasources/test`, { method: 'POST', body });
