@@ -93,7 +93,7 @@ async function publicationNavigationWeight(page: Page, width: number) {
     await destination.press('Escape');
     await page.getByRole('dialog', { name: '工作台导航', exact: true }).waitFor({ state: 'hidden' });
   } else {
-    await heading(page, 'MCP 服务发布').hover();
+    await button(page, '个人中心').hover();
     await menu.waitFor({ state: 'hidden' });
   }
   return weight;
