@@ -269,6 +269,7 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   let refresh: Promise<Response> | undefined;
   let reads = 0;
   const detailStatuses: number[] = [];
+  const detailResponses = new Set<Response>();
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: vi.fn(() => 'blob:checked-page'), revokeObjectURL: vi.fn() }));
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, request?: RequestInit) => {
     const { pathname: path, search } = new URL(String(input), 'http://localhost');
@@ -276,6 +277,7 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
       reads += 1;
       const response = refresh ? await refresh : Response.json({ ...previousReport, snapshot });
       detailStatuses.push(response.status);
+      detailResponses.add(response);
       return response;
     }
     if (path.endsWith('/formal-evidence/9')) return Response.json({ eligible_for_formal: true });
@@ -284,11 +286,13 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
     throw new Error(path);
   }));
   let firstContent: { evidenceReady: boolean; chartsPending: boolean; figures: number } | undefined;
+  let firstEvidenceButton: HTMLElement | null = null;
   const observed = new MutationObserver(() => {
     const dialog = screen.queryByText(snapshot.narrative, { exact: true })?.closest<HTMLElement>('[role="dialog"]');
     if (!dialog) return;
+    firstEvidenceButton = within(dialog).queryByRole('button', { name: evidence.filename });
     firstContent = {
-      evidenceReady: within(dialog).queryByRole('button', { name: evidence.filename }) !== null,
+      evidenceReady: firstEvidenceButton !== null,
       chartsPending: within(dialog).queryByText('正在加载图表…', { exact: true }) !== null,
       figures: dialog.querySelectorAll('figure').length,
     };
@@ -296,6 +300,35 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   });
   observed.observe(document.body, { childList: true, subtree: true, characterData: true });
   onTestFinished(() => observed.disconnect());
+  const imageName = `${evidence.filename}，第 ${evidence.page_no} 页`;
+  function captureOriginalImage() {
+    const images = screen.queryAllByRole('img', { name: imageName });
+    if (!images.length) return;
+    try {
+      expect(images).toHaveLength(1);
+      const [image] = images;
+      expect(image).toBeInTheDocument();
+      expect(image).toBeVisible();
+      return { image };
+    } catch (error) {
+      // waitFor 只等待首次命中，命中后的断言失败原样抛出。
+      return { error };
+    }
+  }
+  async function visibleOriginalImage() {
+    const result = captureOriginalImage() ?? await waitFor(() => {
+      const first = captureOriginalImage();
+      if (!first) throw new Error('未观察到整页原件图像提交');
+      return first;
+    });
+    if ('error' in result) throw result.error;
+    return result.image;
+  }
+  function expectSameVisibleOriginal(image: HTMLElement) {
+    expect(image).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: imageName })).toBe(image);
+    expect(image).toBeVisible();
+  }
   render(<ReportHarness token="synthetic-recipient" path="/analysis/reports?report_id=57" />);
   await waitFor(() => {
     expect(reads).toBe(1);
@@ -304,28 +337,37 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   const detail = within(await screen.findByRole('dialog', { name: previousReport.title }));
   expect(detail.getByRole('heading', { name: previousReport.title })).toBeVisible();
   expect(await detail.findByText(snapshot.narrative, { exact: true })).toBeVisible();
-  const original = await detail.findByRole('button', { name: evidence.filename });
+  const original = detail.getByRole('button', { name: evidence.filename });
+  expect(original).toBe(firstEvidenceButton);
+  expect(original).toBeInTheDocument();
   expect(original).toBeVisible();
   expect(firstContent).toEqual({ evidenceReady: true, chartsPending: true, figures: 0 });
   expect(reads).toBe(1);
   await userEvent.setup().click(original);
-  fireEvent.click(await screen.findByRole('button', { name: '查看整页原件定位' }));
-  expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
+  const openOriginal = await screen.findByRole('button', { name: '查看整页原件定位' });
+  await act(async () => { fireEvent.click(openOriginal); });
+  const initialImage = await visibleOriginalImage();
   expect(await detail.findAllByText('所选范围暂无可绘制的记录。', { exact: true })).toHaveLength(2);
   const next = deferredReportResponse<Response>();
+  expectSameVisibleOriginal(initialImage);
+  expect(reads).toBe(1);
   refresh = next.pending;
   fireEvent.focus(window);
   await waitFor(() => expect(reads).toBe(2));
   expect(screen.queryByText('原依据正文')).not.toBeInTheDocument();
   expect(screen.queryByRole('img', { name: '合成原件.pdf，第 1 页' })).not.toBeInTheDocument();
+  expect(initialImage).not.toBeInTheDocument();
   await act(async () => next.resolve(Response.json({ ...previousReport, snapshot: {
     ...snapshot, evidence: [{ ...evidence, text: '新授权依据正文' }],
   } })));
   expect(await screen.findByText('新授权依据正文')).toBeVisible();
-  expect(await screen.findByRole('img', { name: '合成原件.pdf，第 1 页' })).toBeVisible();
+  const restoredImage = await visibleOriginalImage();
+  expect(restoredImage).not.toBe(initialImage);
   expect(screen.queryByText('原依据正文')).not.toBeInTheDocument();
 
   const changed = deferredReportResponse<Response>();
+  expectSameVisibleOriginal(restoredImage);
+  expect(reads).toBe(2);
   refresh = changed.pending;
   fireEvent.focus(window);
   await waitFor(() => expect(reads).toBe(3));
@@ -335,6 +377,10 @@ test('报告复核遮蔽原依据后，仅从新回执恢复同一依据的整�
   expect(await screen.findByRole('button', { name: '后续原件.pdf' })).toBeVisible();
   expect(screen.queryByRole('dialog', { name: '原始依据' })).not.toBeInTheDocument();
   expect(screen.queryByRole('img', { name: '合成原件.pdf，第 1 页' })).not.toBeInTheDocument();
+  expect(restoredImage).not.toBeInTheDocument();
+  expect(reads).toBe(3);
+  expect(detailStatuses).toEqual([200, 200, 200]);
+  expect(detailResponses.size).toBe(3);
   await annotate(JSON.stringify({ firstContent: firstContent ?? null }), '报告正文首次提交');
 });
 
@@ -351,9 +397,13 @@ test('报告快照有数据时保留分类图与趋势图', async () => {
     batch_ids: [], source_systems: [], metrics: {}, metric_definitions: {}, rows: [], checks: [],
     chart, trend, warnings: [], limitations: [], narrative: '有数据的合成快照', evidence_notice: null, evidence: [],
   };
+  const next = deferredReportResponse<Response>();
+  let reads = 0;
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const { pathname: path } = new URL(String(input), 'http://localhost');
-    if (path === `/api/v1/analysis/reports/${previousReport.id}`) return Response.json({ ...previousReport, snapshot });
+    if (path === `/api/v1/analysis/reports/${previousReport.id}`) {
+      return ++reads === 1 ? Response.json({ ...previousReport, snapshot }) : next.pending;
+    }
     if (path.endsWith('/analysis/reports')) return reportList([previousReport]);
     throw new Error(path);
   }));
@@ -363,6 +413,25 @@ test('报告快照有数据时保留分类图与趋势图', async () => {
   expect(within(charts).getByText(chart.title, { exact: true })).toBeVisible();
   expect(within(charts).getByText(trend.title, { exact: true })).toBeVisible();
   expect(charts.querySelectorAll('figure svg')).toHaveLength(2);
+
+  const originalSvgs = [...charts.querySelectorAll('figure svg')];
+  expect(reads).toBe(1);
+  fireEvent.focus(window);
+  await waitFor(() => expect(reads).toBe(2));
+  expect(charts).not.toBeInTheDocument();
+  await act(async () => next.resolve(Response.json({ ...previousReport, snapshot: {
+    ...snapshot, trend: { ...trend, categories: [], series: [] },
+  } })));
+  const empty = await screen.findByText('所选范围暂无可绘制的记录。', { exact: true });
+  const mixed = screen.getByRole('img', { name: `${chart.title}与${trend.title}` });
+  expect(mixed).toContainElement(empty);
+  expect(reads).toBe(2);
+  const populatedFigure = within(mixed).getByText(chart.title, { exact: true }).closest('figure');
+  const emptyFigure = within(mixed).getByText(trend.title, { exact: true }).closest('figure');
+  expect(populatedFigure?.querySelectorAll('svg')).toHaveLength(1);
+  expect(emptyFigure?.querySelector('svg')).toBeNull();
+  expect(within(mixed).getByText('所选范围暂无可绘制的记录。', { exact: true })).toBeVisible();
+  for (const svg of originalSvgs) expect(svg).not.toBeInTheDocument();
 });
 
 test('持续可见的接收方自动复核，撤回后清除列表与已打开报告', async () => {
