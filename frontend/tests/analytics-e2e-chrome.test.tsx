@@ -337,6 +337,8 @@ describe.skipIf(process.env.MAKB_E2E_CHILD_MODE === undefined && !origin)('AC-07
           await button(page, '0019').click();
           await visible(page, '缺签收凭据本身不判延期。');
           await record(page, 'order-detail', weight, detail);
+          await detail.getByRole('button', { name: '关闭', exact: true }).click();
+          await detail.waitFor({ state: 'hidden' });
           await button(page, 'HT-77').click();
           await page.getByText(/人工补录说明 ·/).waitFor();
           await button(page, '补录历史').click();
