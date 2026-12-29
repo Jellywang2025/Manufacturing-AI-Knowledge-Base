@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import or_, select
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.infra.db import Database
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.otc import claims
@@ -76,6 +76,8 @@ def list_receipts(
     rows = page(db, filters, select(BankReceipt).where(
         *receipt_visibility(db, context, CLAIM_READ), *conditions,
     ).order_by(BankReceipt.id.desc()))
+    if db.scalar(select(1).where(current_web_operation_condition(context, CLAIM_READ))) is None:
+        raise HTTPException(403, "当前账号缺少操作权限")
     return [claims.receipt_view(row) for row in rows]
 
 
@@ -141,10 +143,11 @@ def get_contract_claims(contract_id: ContractId, db: Database, context: ClaimRea
 
 @router.get("/bank-receipts/{identifier}/events/{event_id}")
 def get_event(identifier: Id, event_id: Id, db: Database, context: ClaimRead) -> dict[str, Any]:
-    claims.find_receipt(db, context, CLAIM_READ, identifier)
-    event = db.scalar(select(ReceiptEvent).where(
-        ReceiptEvent.id == event_id, ReceiptEvent.receipt_id == identifier,
-    ))
+    scope = receipt_visibility(db, context, CLAIM_READ, receipt_id=identifier)
+    event = db.scalar(
+        select(ReceiptEvent).join(BankReceipt, BankReceipt.id == ReceiptEvent.receipt_id)
+        .where(ReceiptEvent.id == event_id, *scope)
+    )
     if event is None:
         raise HTTPException(404, "未找到流水历史记录")
     return {

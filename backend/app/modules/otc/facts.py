@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import cache
+from itertools import batched
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -20,7 +21,9 @@ from app.modules.knowledge.contract_projection_service import (
     link_number,
 )
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
-from otc_domain_pack.mapping_schemas import Draft
+from otc_domain_pack.mapping_schemas import Binding, Draft
+
+ORDER_FIELDS = ("sales_order_no", "contract_no", "order_quantity")
 
 
 @dataclass(frozen=True)
@@ -31,11 +34,16 @@ class OrderFact:
     source_batch_id: int
     source_record_no: str
 
+    @property
+    def source_identity(self) -> tuple[int, str]:
+        return self.source_batch_id, self.source_record_no
+
 
 @dataclass(frozen=True)
 class ContractFact:
     record: ContractRecord
     amount: Decimal | None
+    source_table: str
 
     def origin(self) -> dict[str, str | int]:
         return {
@@ -82,27 +90,39 @@ class Facts:
         amount = decimal_value(fact.values.get("receivable_amount"))
         if amount is None:
             amount = decimal_value(fact.values.get("contract_amount"))
-        return ContractFact(record, amount)
+        catalog = self.source.warehouse
+        source_table = next((
+            table_name for table_name, table in catalog.tables.items()
+            if record.source_batch_id in table.batches
+        ), None)
+        return ContractFact(record, amount, source_table) if source_table is not None else None
 
-    def _order(self, number: str, contract_no: str) -> OrderFact | None:
+    def _order_bindings(self, contract: ContractFact) -> Iterator[Binding]:
         source = self.source
-        if number not in source.related_keys("sales_orders", "sales_order_no", {number}):
-            return None
         for binding in source.bindings("sales_orders"):
-            fields = ("sales_order_no", "contract_no", "order_quantity")
-            if not source.usable(binding, set(fields)):
-                continue
-            if not source.joins(binding, "contract_no", "contracts"):
-                continue
-            physical = tuple(binding.fields[field] for field in fields)
-            for batch, raw_no, _, contract, quantity in source.scan(
-                binding, ("ingest_batch_id", "raw_doc_no", *physical),
-                relation=(physical[0], (number,)),
+            if source.usable(binding, set(ORDER_FIELDS)) and any(
+                parent.source.table_name == contract.source_table
+                and parent.source.batch_id in (None, contract.record.source_batch_id)
+                for parent in source.joins(binding, "contract_no", "contracts")
             ):
-                if text_value(contract) == contract_no:
+                yield binding
+
+    def _order_rows(self, contract: ContractFact, number: str | None) -> Iterator[OrderFact]:
+        code = contract.record.contract_no
+        for binding in self._order_bindings(contract):
+            physical = tuple(binding.fields[field] for field in ORDER_FIELDS)
+            relation = (physical[0], (number,)) if number is not None else (physical[1], (code,))
+            for batch, raw_no, order, reference, quantity in self.source.scan(
+                binding, ("ingest_batch_id", "raw_doc_no", *physical), relation=relation,
+            ):
+                if text_value(reference) == code:
                     assert isinstance(batch, int)
-                    return OrderFact(number, contract_no, decimal_value(quantity), batch, text_value(raw_no))
-        return None
+                    yield OrderFact(text_value(order), code, decimal_value(quantity), batch, text_value(raw_no))
+
+    def _order(self, number: str, contract: ContractFact) -> OrderFact | None:
+        if number not in self.source.related_keys("sales_orders", "sales_order_no", {number}):
+            return None
+        return next(self._order_rows(contract, number), None)
 
     def require_contract(self, identifier: str) -> ContractFact:
         result = self.contract(identifier)
@@ -110,12 +130,16 @@ class Facts:
             raise HTTPException(404, "找不到可操作的合同单据")
         return result
 
-    def delivery(self, identifier: str, number: str) -> tuple[ContractFact, OrderFact] | None:
+    def delivery(
+        self, identifier: str, number: str, *, original: tuple[int, str] | None = None,
+    ) -> tuple[ContractFact, OrderFact] | None:
         contract = self.contract(identifier)
         if contract is None:
             return None
-        order = self.order(number, contract.record.contract_no)
-        return (contract, order) if order is not None else None
+        order = self.order(number, contract)
+        if order is None or (original is not None and order.source_identity != original):
+            return None
+        return contract, order
 
     def require_delivery(self, identifier: str, number: str) -> tuple[ContractFact, OrderFact]:
         result = self.delivery(identifier, number)
@@ -135,20 +159,17 @@ class Facts:
                 if found is not None:
                     yield found
 
-    def order_choices(self, contract_no: str, limit: int) -> Iterator[OrderFact]:
-        source = self.source
-        numbers = set()
-        for binding in source.bindings("sales_orders"):
-            if source.usable(binding, {"sales_order_no", "contract_no"}):
-                number, contract = (binding.fields[field] for field in ("sales_order_no", "contract_no"))
-                numbers.update(
-                    text_value(value) for (value,) in source.scan(
-                        binding, (number,), relation=(contract, (contract_no,)),
-                    )
-                )
-        for number in sorted(numbers)[:limit]:
-            if order := self.order(number, contract_no):
-                yield order
+    def order_choices(self, contract: ContractFact, search: str | None) -> list[OrderFact]:
+        term = (search or "").strip().casefold()
+        candidates = {
+            order.number: order for order in self._order_rows(contract, None)
+            if order.number and term in order.number.casefold()
+        }
+        unique = set().union(*(
+            self.source.related_keys("sales_orders", "sales_order_no", set(part))
+            for part in batched(candidates, 500)
+        ))
+        return [candidates[number] for number in sorted(unique)]
 
 
 @contextmanager

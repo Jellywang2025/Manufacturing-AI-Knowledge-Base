@@ -1,11 +1,11 @@
 import type { ProColumns } from '@ant-design/pro-components';
-import { Button, Descriptions, Space, Table, Tag } from 'antd';
+import { Button, Descriptions, Input, Space, Table, Tag } from 'antd';
 import { useState } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
 import { Feedback, Field, ResourceState } from '../../components/Controls';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import type { Api } from '../../lib/api';
-import { useResource } from '../../lib/use-resource';
+import { usePagedResource, useResource } from '../../lib/use-resource';
 import { deliveriesPath, deliveryDates, relationships, type DeliveryDetail, type DeliveryRow, type OrderChoice, type Segment } from './api';
 import { ContractPicker, listTools, OperationDrawer, RelationshipField, TextField, useLedger, value } from './OtcControls';
 
@@ -21,11 +21,41 @@ function Dates({ detail }: { detail?: DeliveryDetail }) {
   </div>;
 }
 
+function OrderPicker({ api, contract }: { api: Api; contract?: string }) {
+  const [q, search] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [chosen, choose] = useState<OrderChoice>();
+  const limit = 20;
+  const query = new URLSearchParams({ q, offset: String(offset), limit: String(limit) });
+  const options = usePagedResource<OrderChoice>(api, contract
+    ? `/otc/delivery-contracts/${encodeURIComponent(contract)}/orders?${query}` : null);
+  const rows = options.value?.items ?? [];
+  const choices = chosen && !rows.some((order) => order.number === chosen.number) ? [chosen, ...rows] : rows;
+  return <>
+    {contract && <Field label="搜索关联订单"><Input.Search
+      placeholder="输入订单编号" enterButton="查找" maxLength={120}
+      onSearch={(term) => { setOffset(0); search(term.trim()); }} />
+    </Field>}
+    <Field label="销售订单"><select className="otc-native-select" name="order" required
+      disabled={!contract || Boolean(options.error)} value={chosen?.number ?? ''}
+      onChange={(event) => choose(choices.find((order) => order.number === event.target.value))}>
+      <option value="">{contract && options.pending ? '正在读取关联订单…' : '请选择关联订单'}</option>
+      {choices.map((order) => <option key={order.number} value={order.number}>
+        {order.number} · {order.planned_quantity ?? '数量待核'} 件
+      </option>)}
+    </select></Field>
+    {options.value && (offset > 0 || options.value.total > limit) && <Space className="otc-row-actions">
+      <Button disabled={offset === 0} onClick={() => setOffset(offset - limit)}>上一页订单</Button>
+      <span>共 {options.value.total} 张订单</span>
+      <Button disabled={offset + limit >= options.value.total} onClick={() => setOffset(offset + limit)}>下一页订单</Button>
+    </Space>}
+    <Feedback error={options.error} />
+  </>;
+}
+
 function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; saved: (id: number) => void }) {
   const [contract, selectContract] = useState<string>();
   const [count, setCount] = useState(1);
-  const orders = useResource<OrderChoice[]>(api, contract ?
-    `/otc/delivery-contracts/${encodeURIComponent(contract)}/orders` : null);
   return <OperationDrawer title="登记交付承诺" submitText="保存承诺" onClose={close} onSubmit={async (form) => {
     if (!contract || !value(form, 'order')) throw new Error('请选择合同与关联的销售订单');
     const response = await api<{ id: number }>(deliveriesPath, { method: 'POST', body: {
@@ -43,13 +73,7 @@ function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; sa
     saved(response.id);
   }}>
     <ContractPicker api={api} label="签约合同" selected={contract} setSelected={selectContract} />
-    <Field label="销售订单"><select className="otc-native-select" key={contract} name="order" required>
-      <option value="">{contract && orders.pending ? '正在读取关联订单…' : '请选择关联订单'}</option>
-      {orders.value?.map((entry) => <option key={entry.number} value={entry.number}>
-        {entry.number} · {entry.planned_quantity ?? '数量待核'} 件
-      </option>)}
-    </select></Field>
-    <Feedback error={orders.error} />
+    <OrderPicker key={contract} api={api} contract={contract} />
     <Dates />
     <TextField name="payer" label="付款主体" />
     <RelationshipField />

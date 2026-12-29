@@ -19,7 +19,7 @@ from app.modules.system.models import utc_now
 class Commitment(Base):
     __tablename__ = "otc_commitment"
     __table_args__ = (
-        UniqueConstraint("workspace_id", "contract_id", "sales_order_no"),
+        UniqueConstraint("workspace_id", "contract_id", "sales_order_no", "order_batch_id", "order_source_record_no"),
         Index("ix_otc_commitment_scope", "workspace_id", "status", "id"),
     )
 

@@ -78,9 +78,9 @@ export function ContractPicker({ api, financial, label, selected, setSelected }:
   const result = useResource<ContractChoice[]>(api, `${path}?q=${encodeURIComponent(term)}`);
   const rows = result.value ?? [];
   const choices = picked && !rows.some((row) => row.contract_id === picked.contract_id) ? [picked, ...rows] : rows;
-  return <>
+  return <div data-otc-contract={label} data-otc-contract-id={selected}>
     <Field label={label}>
-      <Select showSearch filterOption={false} loading={result.pending} onSearch={search} value={selected}
+      <Select showSearch virtual={false} filterOption={false} loading={result.pending} onSearch={search} value={selected}
         aria-label={label} placeholder="输入合同编号" notFoundContent={result.pending ? <Spin size="small" /> : '无匹配合同'}
         onChange={(identifier) => {
           setPicked(choices.find((row) => row.contract_id === identifier));
@@ -93,7 +93,7 @@ export function ContractPicker({ api, financial, label, selected, setSelected }:
         }))} />
     </Field>
     <Feedback error={result.error} />
-  </>;
+  </div>;
 }
 
 export function OperationDrawer({ title, submitText, onClose, onSubmit, children, done, marker }: {

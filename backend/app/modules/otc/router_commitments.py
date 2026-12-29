@@ -4,7 +4,9 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy import or_, select
 
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.infra.db import Database
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.otc import commitments
 from app.modules.otc.access import (
     COMMITMENT_READ,
@@ -34,7 +36,7 @@ router = APIRouter(prefix="/otc", tags=["对外交付承诺"])
 
 def active_commitment(
     identifier: Id, db: Database, request: Request, context: CommitmentWrite, credentials: Bearer,
-) -> tuple[Commitment, User]:
+) -> tuple[Commitment, User, PermissionContext]:
     commitments.lock_delivery_mapping(db, context)
     commitments.find(db, context, COMMITMENT_WRITE, identifier, lock=True, verify=False)
     current = authorize_write(db, request, credentials, context, COMMITMENT_WRITE)
@@ -43,10 +45,10 @@ def active_commitment(
         raise HTTPException(409, "该交付承诺已停用")
     actor = db.get(User, current.user_id)
     assert actor is not None
-    return row, actor
+    return row, actor, current
 
 
-WritableCommitment = Annotated[tuple[Commitment, User], Depends(active_commitment)]
+WritableCommitment = Annotated[tuple[Commitment, User, PermissionContext], Depends(active_commitment)]
 
 
 @router.get("/commitments")
@@ -64,15 +66,18 @@ def list_commitments(
         conditions.append(Commitment.contract_id == contract_id)
     if status is not None:
         conditions.append(Commitment.status == status)
+    lock_mapping(db, context.selected_workspace())
+    scope = commitment_visibility(db, context, COMMITMENT_READ)
     rows = page(db, filters, select(Commitment).where(
-        *commitment_visibility(db, context, COMMITMENT_READ), *conditions,
+        *scope, *conditions,
     ).order_by(Commitment.id.desc()))
-    if not rows:
-        return []
-    changed = set(db.scalars(select(Reschedule.commitment_id).where(
-        Reschedule.commitment_id.in_([row.id for row in rows]),
-    ).distinct()))
-    return [{**commitments.commitment_view(row), "negotiated": row.id in changed} for row in rows]
+    has_revision = select(Reschedule.id).where(Reschedule.commitment_id == Commitment.id).exists()
+    result = db.execute(select(Commitment, has_revision).where(
+        Commitment.id.in_([row.id for row in rows]), *scope,
+    ).order_by(Commitment.id.desc())).all()
+    if db.scalar(select(1).where(current_web_operation_condition(context, COMMITMENT_READ))) is None:
+        raise HTTPException(403, "当前账号缺少操作权限")
+    return [{**commitments.commitment_view(row), "negotiated": changed} for row, changed in result]
 
 
 @router.post("/commitments", status_code=201)
@@ -94,21 +99,23 @@ def create_commitment(
 
 @router.get("/commitments/{identifier}")
 def get_commitment(identifier: Id, db: Database, context: CommitmentRead) -> dict[str, Any]:
-    return commitments.detail(db, commitments.find(db, context, COMMITMENT_READ, identifier))
+    lock_mapping(db, context.selected_workspace())
+    row = commitments.find(db, context, COMMITMENT_READ, identifier)
+    return commitments.detail(db, row, context, COMMITMENT_READ)
 
 
 @router.patch("/commitments/{identifier}")
 def edit_commitment(form: CommitmentChanges, target: WritableCommitment, db: Database) -> dict[str, Any]:
-    row, actor = target
+    row, actor, context = target
     commitments.modify(db, row, actor, form)
-    result = commitments.detail(db, row)
+    result = commitments.detail(db, row, context, COMMITMENT_WRITE)
     db.commit()
     return result
 
 
 @router.post("/commitments/{identifier}/disable", status_code=204)
 def disable_commitment(target: WritableCommitment, db: Database) -> None:
-    row, actor = target
+    row, actor, _ = target
     row.status = "disabled"
     commitments.record_event(db, row, actor, "disabled", before={"status": "active"}, after={"status": row.status})
     db.commit()
@@ -116,7 +123,7 @@ def disable_commitment(target: WritableCommitment, db: Database) -> None:
 
 @router.post("/commitments/{identifier}/contacts", status_code=201)
 def add_contact(form: ContactInput, target: WritableCommitment, db: Database) -> dict[str, int]:
-    row, actor = target
+    row, actor, _ = target
     contact = commitments.add_contact(db, row, actor, form)
     db.commit()
     return {"id": contact.id}
@@ -127,14 +134,14 @@ def close_contact(
     contact_id: Id, effective_to: Annotated[date, Body(embed=True)], target: WritableCommitment,
     db: Database,
 ) -> None:
-    row, actor = target
+    row, actor, _ = target
     commitments.close_contact(db, row, actor, contact_id, effective_to)
     db.commit()
 
 
 @router.post("/commitments/{identifier}/reschedules", status_code=201)
 def reschedule(form: RescheduleInput, target: WritableCommitment, db: Database) -> dict[str, int]:
-    row, actor = target
+    row, actor, _ = target
     change = commitments.reschedule(db, row, actor, form)
     db.commit()
     return {"id": change.id}
@@ -144,7 +151,7 @@ def reschedule(form: RescheduleInput, target: WritableCommitment, db: Database) 
 def update_progress(
     segment_no: SegmentNo, form: SegmentProgress, target: WritableCommitment, db: Database,
 ) -> dict[str, Any]:
-    row, actor = target
+    row, actor, _ = target
     segment = commitments.progress(db, row, actor, segment_no, form)
     db.commit()
     return commitments.segment_view(segment)
@@ -152,10 +159,12 @@ def update_progress(
 
 @router.get("/commitments/{identifier}/events/{event_id}")
 def get_event(identifier: Id, event_id: Id, db: Database, context: CommitmentRead) -> dict[str, Any]:
-    commitments.find(db, context, COMMITMENT_READ, identifier)
-    event = db.scalar(select(CommitmentEvent).where(
-        CommitmentEvent.id == event_id, CommitmentEvent.commitment_id == identifier,
-    ))
+    lock_mapping(db, context.selected_workspace())
+    scope = commitment_visibility(db, context, COMMITMENT_READ, identifier=identifier)
+    event = db.scalar(
+        select(CommitmentEvent).join(Commitment, Commitment.id == CommitmentEvent.commitment_id)
+        .where(CommitmentEvent.id == event_id, *scope)
+    )
     if event is None:
         raise HTTPException(404, "未找到交付承诺历史记录")
     return {

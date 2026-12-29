@@ -12,7 +12,7 @@ from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.ontology.locks import lock_workspace
 from app.modules.otc.facts import ContractFact, OrderFact, open_facts
 from app.modules.otc.models import Commitment, CommitmentEvent, Contact, Reschedule, Segment
-from app.modules.otc.queries import commitment_scope
+from app.modules.otc.queries import commitment_scope, commitment_visibility
 from app.modules.otc.schemas import (
     CommitmentChanges,
     CommitmentInput,
@@ -58,12 +58,21 @@ def revision_view(row: Reschedule) -> dict[str, Any]:
     }
 
 
-def detail(db: Session, row: Commitment) -> dict[str, Any]:
-    contacts = db.scalars(select(Contact).where(Contact.commitment_id == row.id).order_by(
-        Contact.effective_from, Contact.id,
-    ))
-    revisions = db.scalars(select(Reschedule).where(Reschedule.commitment_id == row.id).order_by(Reschedule.id))
-    segments = db.scalars(select(Segment).where(Segment.commitment_id == row.id).order_by(Segment.id)).all()
+def detail(db: Session, row: Commitment, context: PermissionContext, permission: str) -> dict[str, Any]:
+    scope = commitment_visibility(db, context, permission, identifier=row.id)
+    contacts = db.scalars(
+        select(Contact).join(Commitment, Commitment.id == Contact.commitment_id).where(*scope)
+        .order_by(Contact.effective_from, Contact.id),
+    ).all()
+    revisions = db.scalars(
+        select(Reschedule).join(Commitment, Commitment.id == Reschedule.commitment_id).where(*scope)
+        .order_by(Reschedule.id),
+    ).all()
+    segments = db.scalars(
+        select(Segment).join(Commitment, Commitment.id == Segment.commitment_id).where(*scope).order_by(Segment.id),
+    ).all()
+    if db.scalar(select(Commitment.id).where(*scope)) is None:
+        raise HTTPException(404, "未找到可访问的交付承诺")
     incomplete = any(segment.signed_quantity < segment.planned_quantity for segment in segments)
     completed_on = max((segment.completed_on for segment in segments if segment.completed_on), default=None)
     return {
@@ -101,7 +110,10 @@ def find(
         if not verify:
             return row
         with open_facts(db, context, orders=True) as facts:
-            if facts is not None and facts.delivery(row.contract_id, row.sales_order_no):
+            if facts is not None and facts.delivery(
+                row.contract_id, row.sales_order_no,
+                original=(row.order_batch_id, row.order_source_record_no),
+            ):
                 return row
     raise HTTPException(404, "未找到可访问的交付承诺")
 
@@ -133,8 +145,10 @@ def new_commitment(
         if db.scalar(select(Commitment.id).where(
             Commitment.workspace_id == workspace_id, Commitment.contract_id == form.contract_id,
             Commitment.sales_order_no == form.sales_order_no,
+            Commitment.order_batch_id == order.source_batch_id,
+            Commitment.order_source_record_no == order.source_record_no,
         )) is not None:
-            raise HTTPException(409, "该合同与销售订单已有交付承诺") from error
+            raise HTTPException(409, "该合同与销售订单原单已有交付承诺") from error
         raise
     db.add(Contact(commitment_id=row.id, **form.contact.model_dump()))
     db.add_all(Segment(commitment_id=row.id, **segment.model_dump()) for segment in form.segments)

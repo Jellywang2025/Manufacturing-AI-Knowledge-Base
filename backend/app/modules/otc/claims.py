@@ -42,6 +42,8 @@ def find_receipt(
     )
     query = select(BankReceipt).where(BankReceipt.id == identifier, *scope)
     if lock:
+        # 隔离性能验收通过 pg_stat_activity 按数值流水主键归属真实等待。
+        query = query.prefix_with(f"/* otc_receipt_lock:{identifier:d} */")
         query = query.with_for_update().execution_options(populate_existing=True)
     found = db.scalar(query)
     if found is None:
@@ -137,17 +139,26 @@ def allocation_view(row: Allocation) -> dict[str, str | int]:
 def receipt_claims(
     db: Session, context: PermissionContext, permission: str, receipt_id: int,
 ) -> list[dict[str, Any]]:
+    scope = receipt_visibility(db, context, permission, receipt_id=receipt_id)
     result = db.execute(
         select(BankReceipt, BankClaim)
         .outerjoin(BankClaim, BankClaim.receipt_id == BankReceipt.id)
-        .where(*receipt_visibility(db, context, permission, receipt_id=receipt_id))
+        .where(*scope)
     ).one_or_none()
     if result is None:
         raise HTTPException(404, "未找到可访问的银行流水")
     _, group = result
     if group is None:
         return []
-    lines = db.scalars(select(Allocation).where(Allocation.claim_id == group.id).order_by(Allocation.id))
+    lines = db.scalars(
+        select(Allocation)
+        .join(BankClaim, BankClaim.id == Allocation.claim_id)
+        .join(BankReceipt, BankReceipt.id == BankClaim.receipt_id)
+        .where(BankClaim.id == group.id, *scope)
+        .order_by(Allocation.id),
+    ).all()
+    if not lines:
+        raise HTTPException(404, "未找到可访问的银行流水认领")
     return [{
         "id": group.id, "receipt_id": receipt_id, "actor_id": group.actor_id,
         "evidence_reference": group.evidence_reference, "created_at": group.created_at,

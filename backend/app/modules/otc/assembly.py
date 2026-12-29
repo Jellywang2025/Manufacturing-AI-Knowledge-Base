@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from sqlalchemy import select
 
 from app.core.policy import current_web_operation_condition
@@ -34,15 +34,20 @@ def delivery_contracts(db: Database, context: CommitmentRead, q: Search = None):
 
 
 @lookup_router.get("/delivery-contracts/{contract_id}/orders")
-def delivery_orders(contract_id: ContractId, db: Database, context: CommitmentRead):
+def delivery_orders(
+    contract_id: ContractId, db: Database, context: CommitmentRead, response: Response,
+    q: Search = None, limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+):
     with open_facts(db, context, orders=True) as facts:
         if facts is None:
             raise HTTPException(404, "未找到可访问的合同单据")
         contract = facts.require_contract(contract_id)
-        result = list(facts.order_choices(contract.record.contract_no, 100))
+        result = facts.order_choices(contract, q) if "\x00" not in (q or "") else []
     if db.scalar(select(1).where(current_web_operation_condition(context, COMMITMENT_READ))) is None:
         raise HTTPException(403, "当前账号缺少操作权限")
-    return result
+    response.headers["X-Total-Count"] = str(len(result))
+    return result[offset:offset + limit]
 
 
 @lookup_router.get("/claim-contracts")

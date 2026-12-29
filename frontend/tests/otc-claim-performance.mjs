@@ -2,9 +2,13 @@
 // 默认跑正式 100 + 100 组。显式 smoke 仅用于连通性调试，报告中单列。
 /* global document, Element, MutationObserver, performance, process, requestAnimationFrame, sessionStorage, setTimeout, URL, window */
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { clearTimeout } from 'node:timers';
 
 const env = (name) => {
   const value = process.env[`MAKB_OTC_${name}`];
@@ -66,16 +70,87 @@ async function login(suffix, tab = '第三方代付认领', permission = 'otc:cl
 
 const api = (path) => new URL('/api/v1/otc' + path, origin).href;
 
+function observeLocks() {
+  env('OBSERVE_DATABASE_URL');
+  const child = spawn(env('PROBE_PYTHON'), ['-B', env('PROBE_SCRIPT')], {
+    stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+  });
+  const byReceipt = new Map();
+  const lines = createInterface({ input: child.stdout });
+  let ready = false;
+  let failed = false;
+  lines.on('line', (line) => {
+    const entry = JSON.parse(line);
+    if (entry.type === 'ready') ready = true;
+    if (entry.type === 'wait') byReceipt.set(entry.receipt, entry);
+    if (entry.type === 'error') failed = true;
+  });
+  child.once('error', () => { failed = true; });
+  child.once('exit', () => { failed = true; });
+  return {
+    async ready() {
+      const expires = Date.now() + 5000;
+      while (!ready && !failed && Date.now() < expires) await delay(20);
+      assert(ready && !failed, '真实 PostgreSQL 行锁观察器未就绪');
+    },
+    async evidence(receipt, started, replied) {
+      const expires = Date.now() + 500;
+      while (!byReceipt.has(receipt) && !failed && Date.now() < expires) await delay(10);
+      const observation = byReceipt.get(receipt);
+      assert(!failed && observation && observation.blockers.length, '缺少该流水的真实 PostgreSQL 等锁证据');
+      assert(observation.observedAt >= started && observation.observedAt <= replied,
+        '数据库等锁证据不在两个浏览器请求的重叠区间');
+      return observation;
+    },
+    close() { lines.close(); child.kill(); },
+  };
+}
+
+async function pairedRequests(first, second, receiptId) {
+  const url = api(`/bank-receipts/${receiptId}/claims`);
+  const arrivals = [];
+  let release;
+  let releasedAt;
+  const both = new Promise((resolve) => { release = resolve; });
+  const timeout = setTimeout(() => release(false), 8000);
+  const route = async (requestRoute) => {
+    if (requestRoute.request().method() !== 'POST') return requestRoute.continue();
+    arrivals.push(Date.now());
+    if (arrivals.length === 2) {
+      releasedAt = Date.now();
+      release(true);
+    }
+    if (await both) await requestRoute.continue();
+    else await requestRoute.abort();
+  };
+  await Promise.all([first.page.route(url, route), second.page.route(url, route)]);
+  return {
+    evidence() {
+      assert.equal(arrivals.length, 2, '两个浏览器请求未同时就绪');
+      return { arrivals, releasedAt };
+    },
+    async close() {
+      clearTimeout(timeout);
+      release(false);
+      await Promise.all([first.page.unroute(url, route), second.page.unroute(url, route)]);
+    },
+  };
+}
+
 async function openClaim({ page }, number, evidence, contracts, amounts = contracts.map((contract) => contract.amount)) {
   await page.getByLabel('筛选列表', { exact: true }).fill(number);
   await button(page, number).click();
   await button(page, '拆单认领').click();
+  const drawer = page.getByRole('dialog', { name: '第三方代付拆单认领', exact: true });
+  assert.equal(await drawer.evaluate((element) => element.getBoundingClientRect().width), 720);
   await page.getByLabel('代付委托依据', { exact: true }).fill(evidence);
   for (const [index, contract] of contracts.entries()) {
     const field = page.getByRole('combobox', { name: `合同 ${index + 1}`, exact: true });
     await field.fill(contract.contract_no);
     const choice = page.getByRole('option', { name: new RegExp(`^${contract.contract_no} · `) });
     await choice.click();
+    await page.locator(`[data-otc-contract="合同 ${index + 1}"][data-otc-contract-id="${contract.contract_id}"]`)
+      .waitFor();
     await page.getByLabel(`分摊金额 ${index + 1}（元）`, { exact: true }).fill(amounts[index]);
   }
   // 同一 Chrome 文档内由提交点击触发，待界面提交结果后再采下一帧。
@@ -106,6 +181,7 @@ async function submit({ page }, receiptId) {
   const response = page.waitForResponse((reply) => reply.url() === api(`/bank-receipts/${receiptId}/claims`)
     && reply.request().method() === 'POST', { timeout: 10_000 });
   const [reply] = await Promise.all([response, button(page, '提交拆单认领').click()]);
+  const repliedAt = Date.now();
   const timing = (await reply.allHeaders())['server-timing'];
   const lock = /(?:^|,\s*)otc_receipt_lock;dur=([\d.]+)/.exec(timing ?? '');
   const measured = await page.evaluate(() => Promise.race([
@@ -113,16 +189,18 @@ async function submit({ page }, receiptId) {
     new Promise((_, reject) => setTimeout(() => reject(new Error('界面未在十秒内显示结果')), 10_000)),
   ]));
   assert(lock, '缺少含数据库往返的流水行锁取得时间');
-  return { ...measured, http: reply.status(), rowLockAcquisitionMs: Number(lock[1]) };
+  return { ...measured, repliedAt, http: reply.status(), rowLockAcquisitionMs: Number(lock[1]) };
 }
 
-async function closeResult({ page }, result) {
-  if (result === 'success') await button(page, '关闭').click();
-  else {
+async function closeResult({ page }, result, number) {
+  if (result === 'success') {
+    await page.getByRole('dialog', { name: '第三方代付拆单认领', exact: true })
+      .locator('button.ant-drawer-close').click();
+  } else {
     await button(page, '取消').click();
     await button(page, '舍弃').click();
   }
-  await page.keyboard.press('Escape');
+  await page.getByRole('dialog', { name: number, exact: true }).locator('button.ant-drawer-close').click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
 }
 
@@ -146,7 +224,7 @@ async function verify({ page, headers }, receiptId, contracts) {
   }
 }
 
-async function sample(dest, first, second, contracts, index) {
+async function sample(dest, first, second, contracts, index, observer) {
   const number = `PERF-${tag}-${dest}-${index}`;
   const record = { number, measurements: [] };
   report[dest].push(record);
@@ -164,19 +242,30 @@ async function sample(dest, first, second, contracts, index) {
     ]);
     else await openClaim(first, number, `${number} 委托 A`, contracts);
 
-    const runs = [submit(first, receipt.id)];
-    if (second) runs.push(submit(second, receipt.id));
-    const outcomes = await Promise.allSettled(runs);
+    const paired = second ? await pairedRequests(first, second, receipt.id) : undefined;
+    let outcomes;
+    try {
+      const runs = [submit(first, receipt.id)];
+      if (second) runs.push(submit(second, receipt.id));
+      outcomes = await Promise.allSettled(runs);
+      if (paired) record.barrier = paired.evidence();
+    } finally {
+      await paired?.close();
+    }
     record.measurements = outcomes.map((outcome, index) => ({
       session: index === 0 ? 'A' : 'B',
       ...(outcome.status === 'fulfilled' ? outcome.value : { error: outcome.reason.message }),
     }));
     const results = record.measurements.map((item) => [item.http, item.result]).sort();
     assert.deepEqual(results, second ? [[201, 'success'], [409, 'conflict']] : [[201, 'success']]);
-    if (second) record.startSkewMs = Math.abs(record.measurements[0].startedAt - record.measurements[1].startedAt);
+    if (second) {
+      record.startSkewMs = Math.abs(record.measurements[0].startedAt - record.measurements[1].startedAt);
+      const bothWaitingUntil = Math.min(...record.measurements.map((item) => item.repliedAt));
+      record.wait = await observer.evidence(receipt.id, record.barrier.releasedAt, bothWaitingUntil);
+    }
     await verify(first, receipt.id, contracts);
-    await closeResult(first, record.measurements[0].result);
-    if (second) await closeResult(second, record.measurements[1].result);
+    await closeResult(first, record.measurements[0].result, number);
+    if (second) await closeResult(second, record.measurements[1].result, number);
   } catch (error) {
     record.error = error.message;
     report.errors.push({ number, message: error.message });
@@ -228,6 +317,7 @@ async function salesJourney({ page, headers }) {
   assert.equal(detail.reschedules.at(-1).evidence_reference, letter);
   assert.equal(detail.is_breached, false);
   assert.equal(detail.segments[0].pending_quantity, 25);
+  await page.screenshot({ path: `${dedicatedDirectory}/otc-delivery-${tag}.png` });
   report.salesJourney = 'pass';
   await save();
 }
@@ -247,13 +337,14 @@ async function financeJourney(first, contracts) {
   assert.equal(rejected.result, 'conflict');
   assert.deepEqual(await checkedJson(await page.request.get(api(`/bank-receipts/${receipt.id}/claims`),
     { headers }), 200), []);
-  await closeResult(first, rejected.result);
+  await closeResult(first, rejected.result, number);
   await openClaim(first, number, '华兴集团代付书面委托', contracts);
   const accepted = await submit(first, receipt.id);
   assert.equal(accepted.http, 201);
   assert.equal(accepted.result, 'success');
   await verify(first, receipt.id, contracts);
-  await closeResult(first, accepted.result);
+  await page.screenshot({ path: `${dedicatedDirectory}/otc-claim-${tag}.png` });
+  await closeResult(first, accepted.result, number);
   await button(page, '登记银行流水').click();
   await page.getByLabel('银行流水号', { exact: true }).fill(number);
   await page.getByLabel('到账日期', { exact: true }).fill(env('BUSINESS_DATE'));
@@ -270,6 +361,7 @@ async function financeJourney(first, contracts) {
   await save();
 }
 
+let observer;
 try {
   const first = await login('A');
   const contracts = await Promise.all([['HX-HT-CASH-A', '300000.00'], ['HX-HT-CASH-B', '200000.00']].map(
@@ -288,13 +380,15 @@ try {
   } else {
     const second = await login('B');
     assert.notEqual(first.headers.Authorization, second.headers.Authorization);
+    observer = observeLocks();
+    await observer.ready();
     const count = smoke ? 1 : 100;
     if (!smoke) {
       for (let index = 1; index <= 5; index++) await sample('warmup', first, undefined, contracts, index);
-      for (let index = 6; index <= 10; index++) await sample('warmup', first, second, contracts, index);
+      for (let index = 6; index <= 10; index++) await sample('warmup', first, second, contracts, index, observer);
     }
     for (let index = 1; index <= count; index++) await sample('single', first, undefined, contracts, index);
-    for (let index = 1; index <= count; index++) await sample('concurrent', first, second, contracts, index);
+    for (let index = 1; index <= count; index++) await sample('concurrent', first, second, contracts, index, observer);
     report.summary = {
       single: summarize(report.single, 'A', count),
       concurrentA: summarize(report.concurrent, 'A', count),
@@ -315,6 +409,7 @@ try {
   report.errors.push({ message: error.message });
   process.exitCode = 1;
 } finally {
+  observer?.close();
   await save();
   await browser.close();
 }

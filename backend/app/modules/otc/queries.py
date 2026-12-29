@@ -6,6 +6,7 @@ from sqlalchemy import ColumnElement, Select, false, func, select, tuple_
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.otc.access import receipt_scope
 from app.modules.otc.facts import open_facts
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
@@ -19,22 +20,30 @@ def commitment_scope(context: PermissionContext, permission: str) -> tuple[Colum
 
 
 def commitment_visibility(
-    db: Session, context: PermissionContext, permission: str,
+    db: Session, context: PermissionContext, permission: str, *, identifier: int | None = None,
 ) -> tuple[ColumnElement[bool], ...]:
+    lock_mapping(db, context.selected_workspace())
     scope = commitment_scope(context, permission)
-    linked = db.execute(select(Commitment.contract_id, Commitment.sales_order_no).where(*scope).distinct())
+    if identifier is not None:
+        scope = (*scope, Commitment.id == identifier)
+    order_key = (
+        Commitment.contract_id, Commitment.sales_order_no,
+        Commitment.order_batch_id, Commitment.order_source_record_no,
+    )
+    linked = db.execute(select(*order_key).where(*scope).distinct()).tuples().all()
     with open_facts(db, context, orders=True) as facts:
         visible = [
-            (identifier, order)
-            for identifier, order in linked
-            if facts is not None and facts.delivery(identifier, order) is not None
+            (contract_id, order, batch, raw_no)
+            for contract_id, order, batch, raw_no in linked
+            if facts is not None and facts.delivery(contract_id, order, original=(batch, raw_no)) is not None
         ]
-    return (*scope, tuple_(Commitment.contract_id, Commitment.sales_order_no).in_(visible))
+    return (*scope, tuple_(*order_key).in_(visible))
 
 
 def receipt_visibility(
     db: Session, context: PermissionContext, permission: str, *, receipt_id: int | None = None,
 ) -> tuple[ColumnElement[bool], ...]:
+    lock_mapping(db, context.selected_workspace())
     scope = receipt_scope(context, permission)
     if receipt_id is not None:
         scope = (*scope, BankReceipt.id == receipt_id)

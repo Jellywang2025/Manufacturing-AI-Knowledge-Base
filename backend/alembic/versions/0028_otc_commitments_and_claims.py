@@ -9,6 +9,11 @@ down_revision = "0027_ontology_metrics_and_objects"
 branch_labels = None
 depends_on = None
 
+_TABLES = (
+    "otc_commitment", "otc_commitment_contact", "otc_commitment_segment", "otc_commitment_reschedule",
+    "otc_commitment_event", "otc_bank_receipt", "otc_bank_claim", "otc_bank_allocation", "otc_receipt_event",
+)
+
 
 def link(name: str, target: str, *, nullable: bool = False) -> sa.Column:
     return sa.Column(name, sa.Integer(), sa.ForeignKey(f"{target}.id"), nullable=nullable)
@@ -52,7 +57,7 @@ def upgrade() -> None:
         sa.Column("factory_expected_completion_date", sa.Date()),
         sa.Column("logistics_in_transit_date", sa.Date()),
         sa.Column("customer_promised_receipt_date", sa.Date(), nullable=False),
-        sa.UniqueConstraint("workspace_id", "contract_id", "sales_order_no"),
+        sa.UniqueConstraint("workspace_id", "contract_id", "sales_order_no", "order_batch_id", "order_source_record_no"),
     )
     op.create_index("ix_otc_commitment_scope", "otc_commitment", ["workspace_id", "status", "id"])
     op.create_table(
@@ -114,9 +119,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    for table in (
-        "otc_receipt_event", "otc_bank_allocation", "otc_bank_claim", "otc_bank_receipt",
-        "otc_commitment_event", "otc_commitment_reschedule", "otc_commitment_segment",
-        "otc_commitment_contact", "otc_commitment",
-    ):
+    db = op.get_bind()
+    if db.dialect.name == "postgresql":
+        db.exec_driver_sql(f"LOCK TABLE {', '.join(_TABLES)} IN ACCESS EXCLUSIVE MODE")
+    for table in _TABLES:
+        if db.scalar(sa.select(sa.literal(1)).select_from(sa.table(table)).limit(1)) is not None:
+            raise RuntimeError("数据库中已有交付承诺或代付流水，降级会丢失业务记录。")
+    for table in reversed(_TABLES):
         op.drop_table(table)
