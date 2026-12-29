@@ -13,6 +13,7 @@ from re import sub
 from subprocess import run
 from sys import executable
 from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import HTTPException
@@ -37,7 +38,7 @@ from app.modules.ontology.ruling_models import RulingCard
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
 from app.modules.sandbox import service as huaxing
 from app.modules.system.audit import audit
-from app.modules.system.models import AuditLog, DataScope, Role, RolePermission
+from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User
 from otc_domain_pack.mapping_schemas import Draft
 from tests.test_system_contract import API, admin_token, assert_status, headers, login
 
@@ -337,6 +338,97 @@ def test_high_risk_clock_reminds_and_escalates_once(case: Case):
 
 
 @pytest.mark.slow
+def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(case: Case, monkeypatch):
+    commitment = prepare_commitment(case)
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    owner = case.client.get(f"{API}/auth/me", headers=case.sales_director).json()["user_id"]
+    chair = commitment["assignee_id"]
+    sales_dept = case.client.get(f"{API}/auth/me", headers=case.sales).json()["dept_id"]
+    assert_status(decide(case, commitment, case.chair, "transfer", target_user_id=owner), 200)
+    case.drain()
+    with case.sessions.begin() as db:
+        supervisor = db.get_one(User, chair)
+        home = supervisor.dept_id
+        assert home != sales_dept
+        supervisor.dept_id = sales_dept
+        db.scalars(select(Role).where(Role.workspace_id == case.workspace, Role.code == "chair")).one().data_scope = (
+            DataScope.DEPT_ONLY
+        )
+    source = f"{API}/otc/commitments/{commitment['object_id']}"
+    assert_status(case.client.get(source, headers=case.chair), 200)
+    case.advance(timedelta(hours=47, minutes=59))
+    case.drain()
+    attempts = []
+
+    class RetryNotice:
+        def notify(self, notice) -> None:
+            if notice.kind == "escalated" and notice.proposal_id == commitment["proposal_id"]:
+                attempts.append(notice.event_id)
+                if len(attempts) == 1:
+                    case.notices.append(notice)
+                    raise ConnectionError("模拟平台已登记，返回确认前断开")
+                return
+            case.notices.append(notice)
+
+    app = case.client.app
+    monkeypatch.setattr(app.state, "im", RetryNotice())
+    case.advance(timedelta(minutes=1))
+    for _ in range(8):
+        claim = case.queue.claim(kinds=(KIND,))
+        assert claim is not None
+        try:
+            worker.execute(app, case.queue, claim)
+        except ConnectionError:
+            assert case.queue.fail(claim, "模拟回执连接中断", retryable=True)
+            break
+    assert len(attempts) == 1
+    case.advance(timedelta(minutes=1))
+    case.drain()
+    assert attempts == [attempts[0], attempts[0]]
+    card_path = f"{API}/harness/proposals/{commitment['proposal_id']}"
+    escalations = [notice for notice in case.notices if (
+        notice.kind == "escalated" and notice.proposal_id == commitment["proposal_id"]
+    )]
+    assert [notice.recipient_id for notice in escalations] == [chair]
+    copied = case.client.get(card_path, headers=case.chair)
+    assert_status(copied, 200)
+    payload = copied.json()
+    assert payload["facts"]["订单号"] == "SO-002" and payload["actions"] == payload["options"] == []
+    assert proposals(case, "commitment", case.chair)["items"][0]["facts"] == payload["facts"]
+    assert_status(decide(case, payload, case.chair, "approve"), 404)
+
+    cash_path = f"{API}/harness/proposals/{cash['proposal_id']}"
+    original_cash = case.client.get(cash_path, headers=case.chair)
+    assert_status(original_cash, 200)
+    assert original_cash.json()["impact"]["未收金额（元）"] == "180000.01"
+    record_private_claim(case, cash["object_id"])
+    narrowed_cash = case.client.get(cash_path, headers=case.chair)
+    assert_status(narrowed_cash, 200)
+    assert narrowed_cash.json()["impact"] == {}
+    assert set(narrowed_cash.json()["facts"]) == {"summary", "原单"}
+    assert narrowed_cash.json()["actions"] == narrowed_cash.json()["options"] == []
+    assert "180000.01" not in narrowed_cash.text
+    with case.sessions() as db:
+        escalation_id = db.scalar(select(HistoryEntry.id).where(
+            HistoryEntry.proposal_id == cash["proposal_id"], HistoryEntry.action == "escalated",
+        ))
+    history = case.client.get(f"{cash_path}/history/{escalation_id}", headers=case.chair)
+    assert_status(history, 200)
+    assert {"事实", "影响范围"}.isdisjoint(history.json()["after"])
+
+    with case.sessions.begin() as db:
+        db.get_one(User, chair).dept_id = home
+    assert_status(case.client.get(source, headers=case.chair), 404)
+    assert_status(case.client.get(card_path, headers=case.chair), 404)
+    assert proposals(case, "commitment", case.chair)["items"] == []
+    case.drain()
+    with case.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(HistoryEntry).where(
+            HistoryEntry.proposal_id == commitment["proposal_id"], HistoryEntry.action == "escalated",
+        )) == 1
+
+
+@pytest.mark.slow
 def test_transfer_snooze_reject_and_exception_through_the_same_gate(case: Case):
     card = prepare_commitment(case)
     current = case.queue.clock()
@@ -430,20 +522,9 @@ def test_scope_narrowing_hides_persisted_receivable_amounts(case: Case):
         assert denied.value.status_code == 404
 
 
-@pytest.mark.slow
-def test_hidden_bank_receipt_invalidates_cash_card_and_history(case: Case):
-    case.drain()
-    (cash,) = proposals(case, "receivable", case.finance)["items"]
-    source = cash["object_id"]
+def record_private_claim(case: Case, source: str) -> None:
     actor = case.client.get(f"{API}/auth/me", headers=case.finance_clerk).json()
-    with case.sessions() as db:
-        history = db.scalar(select(HistoryEntry.id).where(HistoryEntry.proposal_id == cash["proposal_id"]))
-    endpoint = f"{API}/harness/proposals/{cash['proposal_id']}"
-    allowed = case.client.get(f"{endpoint}/history/{history}", headers=case.finance)
-    assert_status(allowed, 200)
-    assert allowed.json()["after"]["影响范围"]["未收金额（元）"] == "180000.01"
     with case.sessions.begin() as db:
-        history = db.scalar(select(HistoryEntry.id).where(HistoryEntry.proposal_id == cash["proposal_id"]))
         allocation = BankReceipt(
             workspace_id=case.workspace, owner_id=actor["user_id"], department_id=actor["dept_id"],
             bank_transaction_no="HX-HARNESS-CHECK", received_on=case.queue.clock().astimezone(BUSINESS_TZ).date(),
@@ -463,6 +544,19 @@ def test_hidden_bank_receipt_invalidates_cash_card_and_history(case: Case):
             )),
             source_record_no="HX-HT002", amount_cents=1000,
         ))
+
+
+@pytest.mark.slow
+def test_hidden_bank_receipt_invalidates_cash_card_and_history(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    with case.sessions() as db:
+        history = db.scalar(select(HistoryEntry.id).where(HistoryEntry.proposal_id == cash["proposal_id"]))
+    endpoint = f"{API}/harness/proposals/{cash['proposal_id']}"
+    allowed = case.client.get(f"{endpoint}/history/{history}", headers=case.finance)
+    assert_status(allowed, 200)
+    assert allowed.json()["after"]["影响范围"]["未收金额（元）"] == "180000.01"
+    record_private_claim(case, cash["object_id"])
     for _ in range(2):
         assert_status(case.client.get(endpoint, headers=case.finance), 404)
         entry = case.client.get(f"{endpoint}/history/{history}", headers=case.finance)
@@ -528,6 +622,110 @@ def test_followup_without_current_recipient_is_visible_and_reassignable(case: Ca
     receipt = case.client.get(inbox, headers=case.sales, params=query)
     assert_status(receipt, 200)
     assert [item["id"] for item in receipt.json()["items"]] == [unassigned["id"]]
+
+
+@pytest.mark.slow
+def test_followup_reopens_authorised_receivable_outside_overview_warning_window(case: Case, monkeypatch):
+    case.drain()
+    rules = case.client.app.state.rule_assets
+    default = rules.evaluate
+    number = "HX-COLLECTION-20D"
+    monkeypatch.setattr(rules, "evaluate", lambda db, inputs, *, now: (
+        RuleResult("factory", True, "high", 3, 1) if inputs.risk == "receivable"
+        and inputs.metrics["days_overdue"] == Decimal(-20) else default(db, inputs, now=now)
+    ))
+    sales = case.client.get(f"{API}/auth/me", headers=case.sales).json()
+    now = case.queue.clock()
+    day = now.astimezone(BUSINESS_TZ).date()
+    due = (day + timedelta(days=20)).isoformat()
+    earlier = (day - timedelta(days=10)).isoformat()
+    contract_columns = (
+        "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount",
+        "contract_quantity", "payment_node", "payment_trigger_date", "payment_due_date",
+        "receivable_amount", "owner_user_id", "department_id",
+    )
+    contract_values = (
+        number, "HX-C02", "direct", earlier, "198500.77", "90", "验收后30天", earlier, due,
+        "198500.77", str(sales["user_id"]), str(sales["dept_id"]),
+    )
+    with case.sessions.begin() as db:
+        raw = RawWorkspace(db.connection(), case.workspace)
+        for sheet, columns, values in (
+            ("contracts", contract_columns, contract_values),
+            ("payments", ("payment_no", "invoice_no", "contract_no", "payment_date", "payment_amount"),
+             ("HX-PAY-COLLECTION-20D", "", number, earlier, "0")),
+        ):
+            table = f"raw_{sheet}"
+            batch = IngestionBatch(workspace_id=case.workspace, source_system="华兴真实口径回归",
+                                   target_table=table, row_count=1, status="completed", sheet_name=f"hx_{sheet}")
+            db.add(batch)
+            db.flush()
+            raw.land(table, columns, batch.id, batch.source_system, now, [(values, str(values[0]))])
+    case.drain()
+    (card,) = proposals(case, "receivable", case.finance, q=number)["items"]
+    assert_status(decide(case, card, case.finance, "approve"), 200)
+    case.drain()
+    followup = case.client.get(f"{API}/harness/inbox", headers=case.sales, params={"kind": "followup", "q": number})
+    assert_status(followup, 200)
+    (task,) = followup.json()["items"]
+    query = parse_qs(urlsplit(task["url"]).query)
+    assert query == {"workspace": [str(case.workspace)], "receivable_id": [card["object_id"]]}
+
+    endpoint = f"{API}/analysis/overview"
+    plain = case.client.get(endpoint, headers=case.sales)
+    assert_status(plain, 200)
+    assert plain.json()["warning_days"] == 7
+    assert all(row["id"] != card["object_id"] for field in ("receivables", "monitored_receivables")
+               for row in plain.json()[field])
+    response = case.client.get(endpoint, headers=case.sales, params={"receivable_id": card["object_id"]})
+    assert_status(response, 200)
+    body = response.json()
+    selected = body.pop("target_receivable")
+    assert selected["id"] == card["object_id"] and selected["due_date"] == due
+    assert selected["outstanding_amount"] == "198500.77" and selected["status"] is None
+    assert body == plain.json()
+
+    for viewer, key in (
+        (case.finance_clerk, card["object_id"]),
+        (case.sales, card["object_id"] + "-过期"),
+    ):
+        hidden = case.client.get(endpoint, headers=viewer, params={"receivable_id": key})
+        assert_status(hidden, 200)
+        assert hidden.json().get("target_receivable") is None
+        assert "198500.77" not in hidden.text
+    foreign = {**case.sales, "X-Workspace-Id": str(case.workspace + 1000)}
+    assert_status(case.client.get(endpoint, headers=foreign, params={"receivable_id": card["object_id"]}), 403, 404)
+
+    with case.sessions.begin() as db:
+        batch = IngestionBatch(
+            workspace_id=case.workspace, source_system="华兴同号对照", target_table="raw_contracts",
+            row_count=1, status="completed", sheet_name="hx_contracts",
+        )
+        db.add(batch)
+        db.flush()
+        second_due = (day + timedelta(days=22)).isoformat()
+        duplicate = (*contract_values[:8], second_due, *contract_values[9:])
+        RawWorkspace(db.connection(), case.workspace).land(
+            batch.target_table, contract_columns, batch.id, batch.source_system, now,
+            [(duplicate, "HX-COLLECTION-20D-B")],
+        )
+    overview = case.client.get(endpoint, headers=case.sales)
+    assert_status(overview, 200)
+    same_number = {row["id"]: row["due_date"] for row in overview.json()["receivables"] if row["contract_no"] == number}
+    assert set(same_number.values()) == {due, second_due}
+    for identifier, own_due in same_number.items():
+        comparison = case.client.get(endpoint, headers=case.sales, params={"receivable_id": identifier})
+        assert_status(comparison, 200)
+        own = comparison.json()["target_receivable"]
+        assert own["id"] == identifier and own["due_date"] == own_due
+        assert own["paid_amount"] is None and own["outstanding_amount"] is None
+
+    with case.sessions.begin() as db:
+        sales_role = db.scalar(select(Role.id).where(Role.workspace_id == case.workspace, Role.code == "sales-clerk"))
+        db.execute(delete(RolePermission).where(
+            RolePermission.role_id == sales_role, RolePermission.permission_code == "analytics:overview:read",
+        ))
+    assert_status(case.client.get(endpoint, headers=case.sales, params={"receivable_id": card["object_id"]}), 403)
 
 
 @pytest.mark.slow

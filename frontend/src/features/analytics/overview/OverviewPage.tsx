@@ -90,13 +90,14 @@ function OverviewSession({
   const [missingOrder, setMissingOrder] = useState(false);
   const session = useId();
   const client = useContext(QueryClientContext) ?? standaloneOverviewClient;
-  const queryKey = useMemo(() => ['analytics-overview', session, workspaceId], [session, workspaceId]);
+  const queryKey = useMemo(() => ['analytics-overview', session, workspaceId, receivableId], [receivableId, session, workspaceId]);
   const canLoad = canRead && workspaceId !== null && !workspaceError && !denied;
   const latest = useQuery({
     queryKey, enabled: canLoad, refetchOnWindowFocus: true,
     queryFn: async ({ signal: request }) => {
       const current = scopedSignal(signal, request);
-      const value = await api<Overview>(overviewPath, { signal: current });
+      const path = receivableId ? overviewPath + '?' + new URLSearchParams({ receivable_id: receivableId }) : overviewPath;
+      const value = await api<Overview>(path, { signal: current });
       current.throwIfAborted();
       return value;
     },
@@ -181,9 +182,14 @@ function OverviewSession({
   const orders = selected?.type === 'order' ? data?.orders.filter((row) => row.sales_order_no === selected.key) : undefined;
   const order = orders?.length === 1 ? orders[0] : undefined;
   const work = selected?.type === 'work' ? data?.work_orders.find((row) => row.work_order_no === selected.key) : undefined;
-  const receivable = selected?.type === 'receivable' && data
-    ? [...data.receivables, ...(data.monitored_receivables ?? [])].find((row) => row.id === selected.key)
-    : undefined;
+  let receivable: Receivable | undefined;
+  if (selected?.type === 'receivable' && data) {
+    if (receivableId) {
+      if (!latest.isFetching && data.target_receivable?.id === receivableId) receivable = data.target_receivable;
+    } else {
+      receivable = [...data.receivables, ...(data.monitored_receivables ?? [])].find((row) => row.id === selected.key);
+    }
+  }
   useEffect(() => {
     if (order || work || receivable) detailRef.current?.focus({ preventScroll: true });
   }, [order, work, receivable]);
@@ -225,7 +231,7 @@ function OverviewSession({
               </div>
               {!settings && <Feedback {...mutation.result} />}
               {(missingOrder || (orderNumber && !order)) && <Feedback error="当前范围内无法唯一定位指定订单。" />}
-              {receivableId && !receivable && <Feedback error="当前范围内无法查看指定回款原单。" />}
+              {receivableId && !latest.isFetching && !receivable && <Feedback error="当前范围内无法查看指定回款原单。" />}
               {value.mapping_version_id == null ? <EmptyJourney description="完成经营数据映射后即可查看预警。"
                 action={configureMapping} /> : <div className="overview-lists">
                 {risk === 'delayed' ? orderList : risk === 'overdue' || risk === 'insufficient' ? paymentList

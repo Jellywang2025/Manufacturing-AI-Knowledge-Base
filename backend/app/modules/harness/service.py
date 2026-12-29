@@ -7,7 +7,7 @@ from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
-from sqlalchemy import Select, case, false, or_, select, true
+from sqlalchemy import Select, and_, case, false, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.core.policy import (
@@ -64,6 +64,31 @@ def card(row: Proposal, context: PermissionContext) -> ProposalCard:
         assignee_id=row.assignee_id, status=row.status, level=row.level,
         facts=row.facts, impact=row.impact, options=row.options,
         actions=ACTIONS if row.is_open and row.assignee_id == context.user_id and context.allows(DECIDE) else [],
+    )
+
+
+def project_card(db: Session, row: Proposal, context: PermissionContext, today: date) -> ProposalCard | None:
+    if row.assignee_id == context.user_id:
+        return card(row, context)
+    if row.escalated_to_id != context.user_id:
+        return None
+    risk = cast(Risk, row.risk)
+    source = facts.read(db, context, risk, today, {row.object_id}).get(row.object_id)
+    if source is None and not facts.visible(db, context, risk, row.object_id, today):
+        return None
+    redacted: dict[str, JsonValue] = {
+        "summary": "原单已升级抄送，明细按当前权限查看。",
+        "原单": facts.original_link(row.workspace_id, risk, row.object_id),
+    }
+    return ProposalCard(
+        workspace_id=row.workspace_id, proposal_id=row.id, version=row.version,
+        risk=risk, object_id=row.object_id,
+        fact_version=source.rule_input.fact_version if source is not None else facts.fingerprint(
+            [row.workspace_id, row.id, row.version, "escalated"],
+        ),
+        assignee_id=row.assignee_id, status=row.status, level=row.level,
+        facts=source.facts if source is not None else redacted,
+        impact=source.impact if source is not None else {}, options=[], actions=[],
     )
 
 
@@ -125,21 +150,19 @@ def recipient_context(db: Session, workspace: int, user_id: int, risk: Risk) -> 
     return current
 
 
-def source_proof(context: PermissionContext, source=Proposal):
+def source_proof(context: PermissionContext):
     constraints = (
-        source.workspace_id == Publication.workspace_id,
-        source.source_epoch == case((source.risk == "receivable", Publication.cash_epoch),
-                                    else_=Publication.delivery_epoch),
-        or_(~source.source_needs_claim, current_web_operation_condition(context, CLAIM_READ)),
+        Proposal.workspace_id == Publication.workspace_id,
+        Proposal.source_epoch == case((Proposal.risk == "receivable", Publication.cash_epoch),
+                                      else_=Publication.delivery_epoch),
+        or_(~Proposal.source_needs_claim, current_web_operation_condition(context, CLAIM_READ)),
     )
     if context.data_scope != DataScope.ALL:
-        return (*constraints, source.source_scope == facts.scope_stamp(context))
+        return (*constraints, Proposal.source_scope == facts.scope_stamp(context))
     return constraints
 
 
-def scope(
-    db: Session, context: PermissionContext, *, decide: bool = False, history: bool = False,
-) -> Select[tuple[Proposal]]:
+def proposal_scope(context: PermissionContext, *, decide: bool = False) -> Select[tuple[Proposal]]:
     permission = DECIDE if decide else READ
     reportable = Proposal.assignee_id == context.user_id
     if not decide:
@@ -149,37 +172,55 @@ def scope(
         for risk, operation in facts.SOURCE_PERMISSIONS.items()
         if context.allows(operation)
     ]
-    selection = select(Proposal).where(
+    return select(Proposal).where(
         Proposal.workspace_id == context.selected_workspace(), reportable,
         current_web_operation_condition(context, permission), or_(false(), *risks),
         false() if context.is_fde_admin else true(),
     )
-    if decide or history:
-        return selection
-    return selection.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(*source_proof(context))
+
+
+def original_scope(db: Session, query: Select[tuple[Proposal]], context: PermissionContext, day: date):
+    source_keys: dict[str, set[str]] = defaultdict(set)
+    for risk, key in db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id).distinct()):
+        source_keys[risk].add(key)
+    cash = facts.contracts(db, context, day, source_keys["receivable"])
+    delivery = {str(row.id) for row in facts.commitment_rows(db, context, source_keys["commitment"])}
+    allowed = []
+    if cash:
+        allowed.append((Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash))
+    if delivery:
+        allowed.append((Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery))
+    return or_(*allowed) if allowed else None
+
+
+def scope(
+    db: Session, context: PermissionContext, day: date, *, proposal_id: int | None = None,
+) -> Select[tuple[Proposal]]:
+    query = proposal_scope(context)
+    if proposal_id is not None:
+        query = query.where(Proposal.id == proposal_id)
+    own = Proposal.assignee_id == context.user_id
+    copied = (Proposal.escalated_to_id == context.user_id) & ~own
+    copy_scope = original_scope(db, query.where(copied), context, day)
+    direct = and_(own, *source_proof(context))
+    allowed = direct if copy_scope is None else or_(direct, copied & copy_scope)
+    return query.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(allowed)
 
 
 def history_scope(
     db: Session, context: PermissionContext, day: date, proposal_id: int | None = None,
 ) -> Select[tuple[Proposal]]:
     # 历史可见性使用当前原单，风险结清、规则变化或卡片关闭后仍然可追溯。
-    query = scope(db, context, history=True)
+    query = proposal_scope(context)
     if proposal_id is not None:
         query = query.where(Proposal.id == proposal_id)
-    source_keys: dict[str, set[str]] = defaultdict(set)
-    for risk, key in db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id).distinct()):
-        source_keys[risk].add(key)
-    cash = facts.contracts(db, context, day, source_keys["receivable"])
-    delivery = {str(row.id) for row in facts.commitment_rows(db, context, source_keys["commitment"])}
-    return query.where(or_(
-        (Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash),
-        (Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery),
-    ))
+    allowed = original_scope(db, query, context, day)
+    return query.where(false() if allowed is None else allowed)
 
 
 def visible_history(
     db: Session, context: PermissionContext, risk: Risk, values: dict[str, JsonValue] | None,
-    *, current_cash_visible: bool,
+    *, current_cash_visible: bool, copied: bool,
 ) -> dict[str, JsonValue] | None:
     if values is None:
         return None
@@ -189,7 +230,9 @@ def visible_history(
     allowed_receipt = values.get("_needs_claim") is not True or db.scalar(
         select(current_web_operation_condition(context, CLAIM_READ)),
     )
-    if risk == "receivable" and not (current_cash_visible and allowed_scope and allowed_receipt):
+    if (risk == "receivable" and not (current_cash_visible and allowed_scope and allowed_receipt)) or (
+        copied and not allowed_scope
+    ):
         result.pop("事实", None)
         result.pop("影响范围", None)
     return result
@@ -213,10 +256,12 @@ class Decisions:
         return getattr(self.app.state, "rule_assets", None)
 
     def get(self, db: Session, context: PermissionContext, proposal_id: int) -> ProposalCard:
-        row = db.scalar(scope(db, context).where(Proposal.id == proposal_id))
-        if row is None:
+        today = self.clock().astimezone(BUSINESS_TZ).date()
+        row = db.scalar(scope(db, context, today, proposal_id=proposal_id))
+        projected = project_card(db, row, context, today) if row is not None else None
+        if projected is None:
             raise HTTPException(404, "未找到可访问的提案")
-        return card(row, context)
+        return projected
 
     def emit(
         self, db: Session, row: Proposal, kind: str, now: datetime,
@@ -336,7 +381,7 @@ class Decisions:
             if not context.allows(DECIDE) or context.is_fde_admin:
                 raise HTTPException(403, "当前账号没有提案处置权限")
             row = db.scalar(
-                scope(db, context, decide=True).where(Proposal.id == proposal_id)
+                proposal_scope(context, decide=True).where(Proposal.id == proposal_id)
                 .with_for_update().execution_options(populate_existing=True)
             )
             if row is None:

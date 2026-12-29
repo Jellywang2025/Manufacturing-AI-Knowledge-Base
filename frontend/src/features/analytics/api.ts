@@ -62,6 +62,7 @@ export type Overview = {
   work_orders: WorkOrder[];
   receivables: Receivable[];
   monitored_receivables?: Receivable[];
+  target_receivable?: Receivable;
   kpis?: {
     confirmed_delayed_order_count: number;
     confirmed_overdue_amount: Amount | null;

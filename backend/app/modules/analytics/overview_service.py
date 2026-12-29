@@ -542,6 +542,8 @@ def receivable_view(
     today: date,
     days: int,
     writable: bool,
+    *,
+    exact_target: bool = False,
 ) -> Receivable | None:
     values = row.values
     source = (
@@ -616,7 +618,7 @@ def receivable_view(
             status = "已确认逾期"
         elif remaining <= days:
             status = "即将到期"
-        elif revision is None:
+        elif revision is None and not exact_target:
             return None
         else:
             status = None
@@ -663,6 +665,7 @@ def build_overview(
     *,
     today: date,
     writable: bool,
+    receivable_id: str | None = None,
 ) -> Overview:
     days = warning_days(db, context)
     ruling = ontology_queries(db, context).effective_ruling(warehouse.mapping.id, today)
@@ -673,21 +676,19 @@ def build_overview(
         contracts = receivables_warehouse.contracts(db)
         revisions = latest_revisions(db, context, {row.settlement_key for row in contracts}, today)
         paid, _ = payments(receivables_warehouse, contracts, today)
-        receivables = [
-            entry
-            for row in contracts
-            if (
-                entry := receivable_view(
-                    row,
-                    paid.get(text_value(row.values["contract_no"])),
-                    revisions.get(row.settlement_key),
-                    today,
-                    days,
-                    writable,
+        receivables = []
+        target = None
+        for row in contracts:
+            collected = paid.get(text_value(row.values["contract_no"]))
+            revision = revisions.get(row.settlement_key)
+            entry = receivable_view(row, collected, revision, today, days, writable)
+            if entry is not None:
+                receivables.append(entry)
+            if row.id == receivable_id:
+                # 定位待办原单沿用正式金额和授权，预警窗外的详情不计入列表或汇总。
+                target = entry if entry is not None else receivable_view(
+                    row, collected, revision, today, days, writable, exact_target=True,
                 )
-            )
-            is not None
-        ]
         orders = order_views(warehouse, today, days, db=db)
         work_orders = work_order_views(warehouse)
         totals = receivable_totals(receivables)
@@ -715,4 +716,5 @@ def build_overview(
             ),
             receivables=[entry for entry in receivables if entry.status is not None],
             monitored_receivables=[entry for entry in receivables if entry.status is None],
+            target_receivable=target,
         )

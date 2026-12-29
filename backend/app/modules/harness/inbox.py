@@ -19,8 +19,9 @@ from app.decision_ports import Risk
 from app.modules.harness import followups
 from app.modules.harness.events import utc
 from app.modules.harness.models import Proposal
-from app.modules.harness.service import READ, Decisions, card, scope
+from app.modules.harness.service import READ, Decisions, project_card, scope
 from app.modules.ingestion.quality_models import DataGap
+from app.modules.ingestion.quality_values import BUSINESS_TZ
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import readable_documents
 from app.modules.knowledge.review_models import ReviewFact
@@ -121,9 +122,11 @@ def inbox(
     size = page.limit or 20
     total = 0
     items: list[dict[str, JsonValue]] = []
+    now = service.clock()
     if context.allows(READ) and not context.is_fde_admin and kind in (None, "proposal"):
+        today = now.astimezone(BUSINESS_TZ).date()
         query = filters.apply(
-            scope(db, context),
+            scope(db, context, today),
             at=Proposal.updated_at, status=Proposal.status, text=(Proposal.source_label,),
         )
         if filters.status is None:
@@ -140,9 +143,11 @@ def inbox(
         if ordered:
             visible = {row.id: row for row in db.scalars(query.where(Proposal.id.in_(ordered)))}
             for identifier in ordered:
-                if (proposal := visible.get(identifier)) is not None:
+                if (proposal := visible.get(identifier)) is not None and (
+                    projected := project_card(db, proposal, context, today)
+                ) is not None:
                     items.append({
-                        **card(proposal, context).model_dump(mode="json"), "kind": "proposal",
+                        **projected.model_dump(mode="json"), "kind": "proposal",
                         "updated_at": utc(proposal.updated_at).isoformat(),
                     })
     if level is None and kind != "proposal":
@@ -152,7 +157,7 @@ def inbox(
         if kind in (None, "followup") and not context.is_fde_admin:
             additional.extend(
                 followups.view(task, proposal, unassigned=unassigned)
-                for task, proposal, unassigned in followups.rows(db, context, service.clock())
+                for task, proposal, unassigned in followups.rows(db, context, now)
                 if (risk is None or risk == proposal.risk)
                 and (filters.status is not None or task.completed_at is None)
             )

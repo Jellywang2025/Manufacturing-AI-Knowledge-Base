@@ -124,18 +124,25 @@ def detail(proposal_id: Id, entry_id: Id, request: Request, response: Response, 
     require(context, READ)
     today = service(request).clock().astimezone(BUSINESS_TZ).date()
     checked = history_scope(db, context, today, proposal_id)
-    found = db.execute(checked.with_only_columns(Proposal.risk, Proposal.object_id, HistoryEntry).select_from(Proposal).join(
-        HistoryEntry, HistoryEntry.proposal_id == Proposal.id,
-    ).where(HistoryEntry.id == entry_id)).one_or_none()
+    found = db.execute(checked.with_only_columns(
+        Proposal.risk, Proposal.object_id, Proposal.assignee_id, HistoryEntry,
+    ).select_from(Proposal).join(HistoryEntry, HistoryEntry.proposal_id == Proposal.id).where(
+        HistoryEntry.id == entry_id,
+    )).one_or_none()
     if found is None:
         raise HTTPException(404, "未找到可访问的处置历史")
-    risk, key, entry = found
+    risk, key, assignee, entry = found
+    copied = assignee != context.user_id
     current_cash_visible = risk != "receivable" or key in facts.receivables(db, context, today, {key})
     return {
         "id": entry.id, "proposal_id": proposal_id, "action": entry.action, "actor_id": entry.actor_id,
         "at": utc(entry.at), "status": entry.status,
-        "before": visible_history(db, context, cast(Risk, risk), entry.before, current_cash_visible=current_cash_visible),
-        "after": visible_history(db, context, cast(Risk, risk), entry.after, current_cash_visible=current_cash_visible),
+        "before": visible_history(
+            db, context, cast(Risk, risk), entry.before, current_cash_visible=current_cash_visible, copied=copied,
+        ),
+        "after": visible_history(
+            db, context, cast(Risk, risk), entry.after, current_cash_visible=current_cash_visible, copied=copied,
+        ),
     }
 
 

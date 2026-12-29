@@ -40,6 +40,16 @@ function setup(data: Overview, path = '/analysis/overview', api: Api = async <T,
   </WorkbenchTheme></BrowserSearchProvider></MemoryRouter>;
 }
 
+const sameNumberReceipt = {
+  id: '合同-同号/批次1', contract_no: 'HX-HT002', status: '已结清' as const,
+  due_date: '2026-12-01', trigger_date: null, payment_node: null, missing_items: [], paid_amount: '12800.50',
+  outstanding_amount: '0.00', prepayment_status: null, can_supplement: false, source: null,
+};
+const linkedReceipt = {
+  ...sameNumberReceipt, id: '合同-同号/批次2', status: null, paid_amount: '67300.25', outstanding_amount: '301200.15',
+};
+const linkedAddress = '/analysis/overview?' + new URLSearchParams({ workspace: '1', receivable_id: linkedReceipt.id });
+
 test('KPI 表示服务端值，订单深链精确打开没有跟进标签的记录', async () => {
   render(setup(available, '/analysis/overview?sales_order_no=ON-TIME-0007'));
   expect(await screen.findByRole('button', { name: /已确认逾期总额.*12345\.67.*元/ })).toBeVisible();
@@ -50,21 +60,37 @@ test('KPI 表示服务端值，订单深链精确打开没有跟进标签的记�
 });
 
 test('回款待办按原单键直达详情并区分同号合同', async () => {
-  const record = {
-    id: '合同-同号/批次1', contract_no: 'HX-HT002', status: '已结清' as const,
-    due_date: '2026-12-01', trigger_date: null, payment_node: null, missing_items: [], paid_amount: '12800.50',
-    outstanding_amount: '0.00', prepayment_status: null, can_supplement: false, source: null,
-  };
-  const target = { ...record, id: '合同-同号/批次2', paid_amount: '67300.25' };
-  render(setup({ ...available, receivables: [record, target] },
-    '/analysis/overview?' + new URLSearchParams({ workspace: '1', receivable_id: target.id })));
+  const regular = { ...available, receivables: [sameNumberReceipt] };
+  const api = vi.fn(async (path: string) => path === '/analysis/overview?' + new URLSearchParams({ receivable_id: linkedReceipt.id })
+    ? { ...regular, target_receivable: linkedReceipt } : regular);
+  render(setup(regular, linkedAddress, api as unknown as Api));
   const dialog = within(await screen.findByRole('dialog', { name: '经营单据明细' }));
   expect(dialog.getByRole('heading', { name: '合同 HX-HT002' })).toBeVisible();
   expect(dialog.getByText('67300.25 元')).toBeVisible();
   expect(dialog.queryByText('12800.50 元')).toBeNull();
+  const list = within(screen.getByRole('region', { name: '回款催收' }));
+  expect(list.getAllByRole('button', { name: 'HX-HT002' })).toHaveLength(1);
+  expect(list.queryByText('301200.15 元')).toBeNull();
   await userEvent.setup().click(dialog.getByRole('button', { name: '关闭' }));
   expect(screen.queryByRole('dialog', { name: '经营单据明细' })).toBeNull();
   expect(screen.getByLabelText('概览来向').textContent).toBe('?workspace=1');
+});
+
+test('回款待办重新核权失去原单时，关闭旧金额且保留正常概览', async () => {
+  const regular = { ...available, receivables: [sameNumberReceipt] };
+  const api = vi.fn().mockResolvedValueOnce({ ...regular, target_receivable: linkedReceipt }).mockResolvedValue(regular);
+  render(<QueryClientProvider client={makeQueryClient()}>{setup(regular, linkedAddress, api as Api)}</QueryClientProvider>);
+  try {
+    expect(await screen.findByText('67300.25 元')).toBeVisible();
+    act(() => focusManager.setFocused(false));
+    act(() => focusManager.setFocused(true));
+    expect(await screen.findByText('当前范围内无法查看指定回款原单。')).toBeVisible();
+    expect(screen.queryByText('67300.25 元')).toBeNull();
+    expect(screen.queryByRole('dialog', { name: '经营单据明细' })).toBeNull();
+    expect(screen.getByRole('region', { name: '回款催收' })).toBeVisible();
+  } finally {
+    act(() => focusManager.setFocused(undefined));
+  }
 });
 
 test('回款待办的企业空间不匹配时不读取详情', async () => {

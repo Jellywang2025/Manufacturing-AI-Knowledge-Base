@@ -58,6 +58,14 @@ def scope_stamp(context: PermissionContext) -> str:
     return fingerprint([sorted(context.allowed_dept_ids), context.user_id if context.include_self else None])
 
 
+def original_link(workspace: int, risk: Risk, key: str) -> str:
+    if risk == "receivable":
+        return "/knowledge/contracts?" + urlencode({
+            "workspace": workspace, "contract_no": link_number(key) or "", "record_id": key,
+        })
+    return "/analysis/commitments?" + urlencode({"workspace": workspace, "commitment": key})
+
+
 def text_members(db: Session, field, values: set[str]):
     if db.get_bind().dialect.name == "postgresql":
         return field == any_(cast(sorted(values), ARRAY(Text)))
@@ -202,9 +210,7 @@ def receivables(
                 "summary": f"合同 {number} 未收 {value.outstanding_amount} 元，约定 {value.due_date} 到期",
                 "合同号": number, "到期日": value.due_date.isoformat(),
                 "未收金额（元）": str(value.outstanding_amount), "已收金额（元）": str(collected),
-                "原单": "/knowledge/contracts?" + urlencode({
-                    "workspace": workspace, "contract_no": number, "record_id": row.id,
-                }),
+                "原单": original_link(workspace, "receivable", row.id),
             }
             impact: dict[str, JsonValue] = {
                 "原单数": 1, "未收金额（元）": str(value.outstanding_amount),
@@ -271,9 +277,7 @@ def commitments(
             "合同号": row.contract_no, "订单号": row.sales_order_no, "客户承诺日": due.isoformat(),
             "已发件数": sum(part.shipped_quantity for part in segments), "已签收件数": signed,
             "重点订单": row.priority, "承诺失效": invalid,
-            "原单": "/analysis/commitments?" + urlencode({
-                "workspace": context.selected_workspace(), "commitment": row.id,
-            }),
+            "原单": original_link(context.selected_workspace(), "commitment", str(row.id)),
             "来源批次": row.order_batch_id, "来源单据": row.order_source_record_no,
         }
         impact: dict[str, JsonValue] = {
