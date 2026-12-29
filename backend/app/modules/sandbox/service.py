@@ -20,13 +20,7 @@ from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_check_service import evaluate, record_check
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.mcp_server.models import FdeToken, GovernanceDraft
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_service import contract_handoff, publish_validated_mapping
-from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
-from app.modules.ontology.mapping_validation import validate_mapping
-from app.modules.ontology.ruling_models import RulingCard, RulingVersion
-from app.modules.ontology.ruling_schemas import DEFINITIONS, Comparison, Provenance
-from app.modules.ontology.ruling_sources import calculate_delivery, delivery_sources
+from app.modules.ontology.actions import stage_sandbox_ontology
 from app.modules.sandbox import otc
 from app.modules.sandbox.documents import NAMESPACE, Original, case_originals, stage_documents
 from app.modules.system.models import DataScope, Department, User, Workspace, utc_now
@@ -127,7 +121,7 @@ def create_workspace(
                 NAMESPACE, workspace_id, original.key, original.content,
                 content_type=original.media_type,
             )
-        return stage_workspace(db, context, storage, form, hooks, workspace_id, today, originals)
+        return stage_workspace(db, context, form, hooks, workspace_id, today, originals)
     except Exception:
         db.rollback()
         for key in written:
@@ -143,7 +137,7 @@ def create_workspace(
 
 
 def stage_workspace(
-    db: Session, context: PermissionContext, storage: StorageProvider, form: SandboxInput,
+    db: Session, context: PermissionContext, form: SandboxInput,
     hooks: Sequence[WorkspaceCreatedHook], workspace_id: int, today: date, originals: tuple[Original, ...],
 ) -> Sandbox:
     actor = require_fresh_web_authority(db, context)
@@ -184,17 +178,9 @@ def stage_workspace(
     batches = land_case(db, scoped, raw, data)
     findings, evidence = evaluate(db, raw, workspace.id)
     check, _ = record_check(db, scoped, findings, evidence)
-    draft = otc.mapping(data)
-    with open_warehouse(db, storage, workspace.id) as warehouse:
-        checked = validate_mapping(warehouse, draft)
-        if not checked.valid:
-            raise HTTPException(422, f"演示数据的对象映射未通过校验。{checked.issues[0].message}")
-        version = publish_validated_mapping(
-            db, scoped, draft, checked.yaml, contract_handoff(warehouse, None), None,
-        )
-        card = seed_ruling(
-            db, scoped, warehouse, version, batches["hx_shipments"], today, users["chair"],
-        )
+    mapping_version_id, ruling_card_id = stage_sandbox_ontology(
+        db, scoped, otc.mapping(data), batches["hx_shipments"], today, users["chair"],
+    )
 
     space = Space(workspace_id=workspace.id, name="华兴合同与经营依据")
     db.add(space)
@@ -208,8 +194,9 @@ def stage_workspace(
     )
     result = Sandbox(
         workspace=WorkspaceView.model_validate(workspace), business_date=today, accounts=accounts,
-        batches=batches, quality_check_id=check.id, mapping_version_id=version.id,
-        ruling_card_id=card.id, knowledge_space_id=space.id, document_ids=document_ids, governance_draft_ids=draft_ids,
+        batches=batches, quality_check_id=check.id, mapping_version_id=mapping_version_id,
+        ruling_card_id=ruling_card_id, knowledge_space_id=space.id,
+        document_ids=document_ids, governance_draft_ids=draft_ids,
     )
     require_fresh_web_authority(db, context)
     db.commit()
@@ -237,46 +224,6 @@ def land_case(
         batches[sheet.sheet_name] = batch.id
     return batches
 
-
-def seed_ruling(
-    db: Session, context: PermissionContext, warehouse: Warehouse, mapping: MappingVersion, batch_id: int,
-    today: date, owner: User,
-) -> RulingCard:
-    batch = next(delivery_sources(warehouse, mapping, batch_id), None)
-    if batch is None:
-        raise HTTPException(422, "演示发货批次缺少口径裁决所需字段")
-    totals = calculate_delivery(warehouse, batch)
-    provenance = Provenance(**batch.option(mapping.id).model_dump(), raw_doc_nos=totals.raw_doc_nos)
-    comparison = [
-        Comparison(
-            department_name="销售部" if method == "shipped_quantity" else "商务部",
-            method=method, definition=definition, value=totals.values[method],
-        ).model_dump(mode="json")
-        for method, definition in DEFINITIONS.items()
-    ]
-    card = RulingCard(
-        workspace_id=context.selected_workspace(), owner_user_id=owner.id, owner_name=owner.username,
-        mapping_version_id=mapping.id, batch_id=batch_id, name="SO-001 交付数量认定",
-        request_fingerprint=sha256(f"sandbox:{mapping.id}:{batch_id}".encode()).hexdigest(),
-        provenance=provenance.model_dump(mode="json"), comparison=comparison,
-    )
-    db.add(card)
-    db.flush()
-    audit(
-        db, context.user_id, card.workspace_id, "ontology.ruling.create", card.id,
-        after={"status": "PENDING"},
-    )
-    prior = RulingVersion(
-        card_id=card.id, version=1, method="shipped_quantity", definition=DEFINITIONS["shipped_quantity"],
-        effective_on=today-timedelta(days=2), confirmed_by=owner.id, confirmed_by_name=owner.username,
-    )
-    db.add(prior)
-    db.flush()
-    audit(
-        db, owner.id, card.workspace_id, "ontology.ruling.confirm", card.id,
-        after={"version": 1, "method": prior.method, "definition": prior.definition},
-    )
-    return card
 
 def governance_history(db: Session, context: PermissionContext, actor: User) -> list[int]:
     now = utc_now()

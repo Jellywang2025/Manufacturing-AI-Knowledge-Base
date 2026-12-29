@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import Integer, String, case, cast, func, literal, null, select, union_all
 from sqlalchemy.orm import aliased
@@ -46,17 +46,14 @@ from app.modules.knowledge.qa_models import Question
 from app.modules.knowledge.review_models import CalibrationLog
 from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.ruling_models import RulingCard, RulingVersion
-from app.modules.ontology.ruling_service import READ as RULING_READ
-from app.modules.ontology.ruling_service import ruling_history_fields
-from app.modules.ontology.ruling_sources import active_mapping
+from app.modules.ontology.access import MAPPING_READ
+from app.modules.ontology.facade import ontology_queries
+from app.modules.ontology.history_projection import add_ontology_history
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
+from otc_domain_pack.mapping_schemas import Draft
 
 router = APIRouter(tags=["变更与追溯总览"])
 
@@ -138,7 +135,6 @@ def history(
     context: WebContext,
     filters: Filters,
     response: Response,
-    request: Request,
     category: Category | None = None,
     kind: Annotated[str | None, Query(min_length=1, max_length=40)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
@@ -237,30 +233,7 @@ def history(
             IngestionBatch.status, actor=actor, permission="ingestion:read",
             extra_text=(IngestionBatch.source_system, IngestionBatch.target_table),
         )
-    if include("mappings", MAPPING_READ, all_company=True):
-        add(
-            "mappings", "mapping_version",
-            select(MappingVersion).where(MappingVersion.workspace_id == workspace_id),
-            MappingVersion.id, MappingVersion.created_at, literal("对象映射版本"),
-            literal("published"), actor=MappingVersion.created_by, permission=MAPPING_READ, all_company=True,
-            extra_text=(MappingVersion.yaml,),
-        )
-    if include("rulings", RULING_READ, all_company=True):
-        issuer_event, card_status = ruling_history_fields(workspace_id)
-        add(
-            "rulings", "ruling_card",
-            select(RulingCard).where(RulingCard.workspace_id == workspace_id, issuer_event.is_not(None)),
-            RulingCard.id, issuer_event, RulingCard.name,
-            card_status,
-            actor=RulingCard.owner_user_id, permission=RULING_READ, all_company=True,
-        )
-        add(
-            "rulings", "ruling_version",
-            select(RulingVersion).join(RulingCard).where(RulingCard.workspace_id == workspace_id),
-            RulingVersion.id, RulingVersion.confirmed_at, RulingCard.name,
-            RulingVersion.method, actor=RulingVersion.confirmed_by, parent=RulingCard.id,
-            permission=RULING_READ, all_company=True,
-        )
+    add_ontology_history(workspace_id, include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):
         proposal_title = case(
             {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
@@ -357,10 +330,10 @@ def history(
                     current_web_operation_condition(context, OVERVIEW_READ),
                 ).limit(1)
             ) is not None
-        mapping = active_mapping(db, workspace_id) if contracts_enabled or settlements_enabled else None
+        mapping = ontology_queries(db, context).active_mapping()
         if mapping is not None:
             draft = Draft.model_validate(mapping.public_draft)
-            with contract_warehouse(request, db, workspace_id, draft) as warehouse:
+            with contract_warehouse(db, context, draft) as warehouse:
                 if settlements_enabled:
                     revisions = settlement_revisions_query(warehouse, draft, context)
                     if revisions is not None:
@@ -406,7 +379,7 @@ def history(
     if contracts_enabled and mapping is not None and draft is not None:
         numbers = {logical_contract_number(row["title"]) for row in rows if row["kind"] == "contract"}
         if numbers:
-            with contract_warehouse(request, db, workspace_id, draft) as warehouse:
+            with contract_warehouse(db, context, draft) as warehouse:
                 candidates = contract_page_candidates(db, warehouse, mapping, draft, numbers)
             records = {
                 (number, raw.table, raw.columns, raw.batch, raw.row_witness): record
@@ -420,7 +393,7 @@ def history(
                     select(latest.c.resource_id, AuditLog.user_id).join(AuditLog, AuditLog.id == latest.c.audit_id)
                 ).tuples().all())
         require_contract_access(db, context)
-        verify_mapping(db, workspace_id, mapping.id)
+        verify_mapping(db, context, mapping.id)
     projections = contract_projections(draft) if draft is not None else []
     items = []
     for row in rows:
@@ -447,18 +420,18 @@ def history(
     return HistoryPage(items=items, total=total, limit=limit, offset=offset)
 
 
-def visible_settlement_revisions(db: Database, request: Request, context: PermissionContext):
+def visible_settlement_revisions(db: Database, context: PermissionContext):
     workspace_id = context.selected_workspace()
     lock_mapping(db, workspace_id)
-    current = active_mapping(db, workspace_id)
+    current = ontology_queries(db, context).active_mapping()
     if current is None:
         return None
     draft = Draft.model_validate(current.public_draft)
-    with contract_warehouse(request, db, workspace_id, draft) as warehouse:
+    with contract_warehouse(db, context, draft) as warehouse:
         return settlement_revisions_query(warehouse, draft, context)
 
 
-def settlement_revisions_query(warehouse: Warehouse, draft: Draft, context: PermissionContext):
+def settlement_revisions_query(warehouse: CatalogView, draft: Draft, context: PermissionContext):
     rows = contract_rows(warehouse, draft, settlement_scope=context, settlement_day=business_date())
     if rows is None:
         return None
@@ -472,12 +445,12 @@ def settlement_revisions_query(warehouse: Warehouse, draft: Draft, context: Perm
 @router.get("/workspaces/{workspace_id}/history/settlement-revisions/{revision_id}")
 def settlement_revision(
     workspace_id: Id, revision_id: Id, db: Database,
-    request: Request, response: Response, context: WebContext,
+    response: Response, context: WebContext,
 ) -> SupplementView:
     response.headers["Cache-Control"] = "no-store"
     if not context.allows(OVERVIEW_READ):
         raise HTTPException(403, "当前账号缺少操作权限")
-    revisions = visible_settlement_revisions(db, request, context)
+    revisions = visible_settlement_revisions(db, context)
     revision = db.scalar(revisions.where(SettlementRevision.id == revision_id)) if revisions is not None else None
     if revision is None or revision.workspace_id != workspace_id:
         raise HTTPException(404, "当前可查范围内没有这份结算依据")
