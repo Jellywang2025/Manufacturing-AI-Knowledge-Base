@@ -1,6 +1,7 @@
 """批准结果交付给能访问原单的岗位，同一事件只接单一次。"""
 
 from datetime import datetime
+from itertools import groupby
 from typing import cast
 from urllib.parse import urlencode
 
@@ -28,36 +29,54 @@ OPERATIONS = {"receivable": "analytics:overview:read", "commitment": COMMITMENT_
 TITLES = {"receivable": "跟进回款并核对到账凭证", "commitment": "跟进交付并核对分段签收"}
 
 
+def readable_keys(
+    db: Session, context: PermissionContext, risk: Risk, keys: set[str], now: datetime,
+    *, reassign: bool = False,
+) -> set[str]:
+    """接收人以原单入口授权，重派人另验拍板权限和风险指标权限。"""
+    operation = facts.SOURCE_PERMISSIONS[risk] if reassign else OPERATIONS[risk]
+    if not keys or not context.allows(operation) or (reassign and not context.allows(DECIDE)):
+        return set()
+    current = current_web_operation_condition(context, operation)
+    if reassign:
+        current = current & current_web_operation_condition(context, DECIDE)
+    if not db.scalar(select(current)):
+        return set()
+    if risk == "receivable":
+        return facts.contracts(db, context, now.astimezone(BUSINESS_TZ).date(), keys, permission=operation)
+    return {str(row.id) for row in facts.commitment_rows(db, context, keys)}
+
+
 def may_read(db: Session, row: Proposal, context: PermissionContext, now: datetime) -> bool:
-    today = now.astimezone(BUSINESS_TZ).date()
-    if not context.allows(OPERATIONS[row.risk]):
-        return False
-    if row.risk == "receivable":
-        return bool(facts.contracts(db, context, today, {row.object_id}, permission=OPERATIONS[row.risk]))
-    return facts.visible(db, context, cast(Risk, row.risk), row.object_id, today)
+    return row.object_id in readable_keys(db, context, cast(Risk, row.risk), {row.object_id}, now)
 
 
 def can_reassign(db: Session, row: Proposal, context: PermissionContext, now: datetime) -> bool:
-    risk = cast(Risk, row.risk)
-    return (
-        context.allows(DECIDE) and bool(db.scalar(select(
-            current_web_operation_condition(context, DECIDE)
-            & current_web_operation_condition(context, facts.SOURCE_PERMISSIONS[risk]),
-        )))
-        and facts.visible(db, context, risk, row.object_id, now.astimezone(BUSINESS_TZ).date())
+    return row.object_id in readable_keys(
+        db, context, cast(Risk, row.risk), {row.object_id}, now, reassign=True,
     )
 
 
-def eligible_recipient(db: Session, row: Proposal, identifier: int | None, now: datetime) -> bool:
-    if identifier is None:
-        return False
+def recipient_keys(
+    db: Session, workspace: int, identifier: int | None, risk: Risk, keys: set[str], now: datetime,
+) -> set[str]:
+    if identifier is None or not keys:
+        return set()
     try:
-        recipient = background_web_context(db, row.workspace_id, identifier)
+        recipient = background_web_context(db, workspace, identifier)
     except HTTPException as error:
         if error.status_code not in (401, 403):
             raise
-        return False
-    return not recipient.is_fde_admin and may_read(db, row, recipient, now)
+        return set()
+    if recipient.is_fde_admin:
+        return set()
+    return readable_keys(db, recipient, risk, keys, now)
+
+
+def eligible_recipient(db: Session, row: Proposal, identifier: int | None, now: datetime) -> bool:
+    return row.object_id in recipient_keys(
+        db, row.workspace_id, identifier, cast(Risk, row.risk), {row.object_id}, now,
+    )
 
 
 def assign(db: Session, row: Proposal, approver: JsonValue, now: datetime) -> int | None:
@@ -87,22 +106,33 @@ def create(db: Session, row: Proposal, event: Outbox, now: datetime) -> None:
 
 
 def rows(db: Session, context: PermissionContext, now: datetime):
+    workspace = context.selected_workspace()
     own = Followup.recipient_id == context.user_id
     visible = or_(own, Followup.completed_at.is_(None)) if context.allows(DECIDE) else own
     candidates = db.execute(select(Followup, Proposal).join(Proposal, Proposal.id == Followup.proposal_id).where(
-        Followup.workspace_id == context.selected_workspace(), visible,
-    ))
-    for followup, proposal in candidates:
-        if followup.recipient_id == context.user_id and db.scalar(
-            select(current_web_operation_condition(context, OPERATIONS[proposal.risk])),
-        ) and may_read(
-            db, proposal, context, now,
-        ):
-            yield followup, proposal, False
-        elif followup.completed_at is None and can_reassign(db, proposal, context, now) and not eligible_recipient(
-            db, proposal, followup.recipient_id, now,
-        ):
-            yield followup, proposal, True
+        Followup.workspace_id == workspace, Proposal.workspace_id == workspace, visible,
+    ).order_by(Proposal.risk, Followup.recipient_id)).tuples()
+    # 同一原单可多次拍板。按风险和接收人批量核验，不合并任何一笔跟进。
+    for name, group in groupby(candidates, key=lambda pair: pair[1].risk):
+        risk = cast(Risk, name)
+        entries = list(group)
+        own_keys = {row.object_id for task, row in entries if task.recipient_id == context.user_id}
+        direct = readable_keys(db, context, risk, own_keys, now)
+        pending = []
+        for task, row in entries:
+            if task.recipient_id == context.user_id and row.object_id in direct:
+                yield task, row, False
+            elif task.completed_at is None and context.allows(DECIDE):
+                pending.append((task, row))
+        keys = {row.object_id for _, row in pending}
+        assignable = readable_keys(db, context, risk, keys, now, reassign=True)
+        for identifier, assigned in groupby(pending, key=lambda pair: pair[0].recipient_id):
+            tasks = [(task, row) for task, row in assigned if row.object_id in assignable]
+            targets = {row.object_id for _, row in tasks}
+            eligible = recipient_keys(db, workspace, identifier, risk, targets, now)
+            for task, row in tasks:
+                if row.object_id not in eligible:
+                    yield task, row, True
 
 
 def view(followup: Followup, row: Proposal, *, unassigned: bool) -> dict[str, JsonValue]:

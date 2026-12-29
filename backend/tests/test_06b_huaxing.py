@@ -2,16 +2,124 @@
 
 from datetime import date, timedelta
 from decimal import Decimal
+from time import perf_counter
 from typing import Any
 
 import pytest
+from sqlalchemy import delete, event, select
 
+from app.modules.harness.models import Followup
+from app.modules.system.models import Role, RolePermission
 from tests import test_06b_im_security_contract as platform
 from tests.test_system_contract import API, assert_status, headers, login
 
 app = platform.app
 ASSETS = f"{API}/knowledge/rule-assets"
 DESK = f"{API}/harness"
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_repeated_handovers_do_not_repeat_source_checks(app: platform.App) -> None:
+    """同一订单反复拍板，审批人收件箱不应逐条重读相同原单和接收岗位。"""
+    client = app.client
+    created = client.post(
+        f"{API}/workspaces/sandbox/otc", headers=headers(app.token), json={"code": "hx-06b-repeat"},
+    )
+    assert_status(created, 201)
+    sample = created.json()
+    workspace = sample["workspace"]["id"]
+    accounts = {row["role"]: row for row in sample["accounts"]}
+
+    def actor(role: str) -> dict[str, str]:
+        account = accounts[role]
+        session = login(client, account["username"], account["initial_password"])
+        return headers(session["access_token"], workspace)
+
+    chair, sales = actor("老板"), actor("销售专员")
+    platform.drain(app)
+    inbox = f"{DESK}/inbox"
+    proposals = client.get(inbox, headers=chair, params={"kind": "proposal"})
+    assert_status(proposals, 200)
+    (card,) = (item for item in proposals.json()["items"] if item["risk"] == "commitment")
+    approved = client.post(
+        f"{DESK}/proposals/{card['proposal_id']}/decisions",
+        headers=chair,
+        json={"version": card["version"], "fact_version": card["fact_version"], "action": "approve"},
+    )
+    assert_status(approved, 200)
+    platform.drain(app)
+    with app.sessions() as db:
+        engine = db.get_bind()
+        original = db.scalars(select(Followup).where(Followup.workspace_id == workspace)).one()
+        assert original.recipient_id is not None
+
+    def measure(count: int) -> int:
+        queries = 0
+
+        def observe(*_args: Any) -> None:
+            nonlocal queries
+            queries += 1
+
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            start = perf_counter()
+            response = client.get(inbox, headers=chair, params={"limit": 20, "offset": 0})
+            elapsed = perf_counter() - start
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+        assert_status(response, 200)
+        assert all(item["kind"] != "followup" for item in response.json()["items"])
+        print(f"handovers={count} queries={queries} elapsed_ms={elapsed * 1000:.3f}", flush=True)
+        return queries
+
+    baseline = measure(1)
+    previous = 1
+    for count in (25, 54):
+        with app.sessions.begin() as db:
+            db.add_all(
+                Followup(
+                    workspace_id=workspace, proposal_id=original.proposal_id,
+                    recipient_id=original.recipient_id, event_id=f"handover-{index}",
+                    created_at=original.created_at,
+                )
+                for index in range(previous, count)
+            )
+        previous = count
+        expanded = measure(count)
+    assert expanded <= baseline
+    own = client.get(inbox, headers=sales, params={"kind": "followup", "limit": 20, "offset": 40})
+    assert_status(own, 200)
+    assert own.json()["total"] == 54 and len(own.json()["items"]) == 14
+    done = client.post(f"{DESK}/followups/{original.id}/complete", headers=sales)
+    assert_status(done, 204)
+
+    # 同一原单下混有已完成、仍可办理和暂未分配的事项，不能按原单合并权限。
+    with app.sessions.begin() as db:
+        vacant = Followup(
+            workspace_id=workspace, proposal_id=original.proposal_id, recipient_id=None,
+            event_id="handover-vacant", created_at=original.created_at,
+        )
+        db.add(vacant)
+        db.flush()
+        vacant_id = vacant.id
+    reassignment = {"kind": "followup", "status": "unassigned"}
+    pending = client.get(inbox, headers=chair, params=reassignment)
+    assert_status(pending, 200)
+    assert [item["id"] for item in pending.json()["items"]] == [vacant_id]
+
+    with app.sessions.begin() as db:
+        sales_role = select(Role.id).where(Role.workspace_id == workspace, Role.code == "sales-clerk")
+        db.execute(delete(RolePermission).where(
+            RolePermission.role_id.in_(sales_role),
+            RolePermission.permission_code == "otc:commitment:read",
+        ))
+    lost = client.get(inbox, headers=chair, params=reassignment)
+    assert_status(lost, 200)
+    assert lost.json()["total"] == 54
+    hidden = client.get(inbox, headers=sales, params={"kind": "followup"})
+    assert_status(hidden, 200)
+    assert hidden.json()["total"] == 0
 
 
 @pytest.mark.slow
