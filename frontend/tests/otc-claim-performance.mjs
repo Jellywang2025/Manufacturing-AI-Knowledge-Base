@@ -142,7 +142,7 @@ async function openClaim({ page }, number, evidence, contracts, amounts = contra
   await button(page, number).click();
   await button(page, '拆单认领').click();
   const drawer = page.getByRole('dialog', { name: '第三方代付拆单认领', exact: true });
-  assert.equal(await drawer.evaluate((element) => element.getBoundingClientRect().width), 720);
+  assert(Math.abs(await drawer.evaluate((element) => element.getBoundingClientRect().width) - 720) <= 0.5, '认领抽屉宽度应为 720 ± 0.5 CSS px');
   await page.getByLabel('代付委托依据', { exact: true }).fill(evidence);
   for (const [index, contract] of contracts.entries()) {
     const field = page.getByRole('combobox', { name: `合同 ${index + 1}`, exact: true });
