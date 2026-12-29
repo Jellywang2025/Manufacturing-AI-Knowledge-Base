@@ -1,9 +1,15 @@
 """AC-02：新对象与指标的迁移不改写存量裁决记录。"""
 
+from collections.abc import Iterator
+
 import pytest
 import sqlalchemy as sa
+from pydantic import SecretStr
 from sqlalchemy.engine import Engine
 
+from app.core.config import DatabaseSettings
+from app.infra.db import make_engine
+from tests.knowledge_qa_support import qa_database
 from tests.test_knowledge_audit_migration import (
     TIME,
     history_db,  # noqa: F401 - 隔离 SQLite 文件或 PostgreSQL schema
@@ -16,8 +22,21 @@ PREVIOUS = "0026_history_panorama_indexes"
 REVISION = "0027_ontology_metrics_and_objects"
 
 
-def test_ontology_migration_preserves_previous_ruling(request: pytest.FixtureRequest) -> None:
-    engine: Engine = request.getfixturevalue("history_db")
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.slow)])
+def migration_engine(request: pytest.FixtureRequest) -> Iterator[Engine]:
+    if request.param == "sqlite":
+        yield request.getfixturevalue("history_db")
+        return
+    with qa_database() as url:
+        engine = make_engine(DatabaseSettings(database_url=SecretStr(url)))
+        try:
+            yield engine
+        finally:
+            engine.dispose()
+
+
+def test_ontology_migration_preserves_previous_ruling(migration_engine: Engine) -> None:
+    engine = migration_engine
     with engine.begin() as db:
         migrate(db, PREVIOUS)
         seed_document(db)
@@ -58,8 +77,8 @@ def test_ontology_migration_preserves_previous_ruling(request: pytest.FixtureReq
         assert db.scalar(sa.text("SELECT value FROM ontology_ruling_snapshot")) == "12"
 
 
-def test_ontology_migration_refuses_losing_object_history(request: pytest.FixtureRequest) -> None:
-    engine: Engine = request.getfixturevalue("history_db")
+def test_ontology_migration_refuses_losing_object_history(migration_engine: Engine) -> None:
+    engine = migration_engine
     with engine.begin() as db:
         migrate(db, REVISION)
         db.execute(sa.text("INSERT INTO sys_workspace (id, code, name) VALUES (1, 'ac02', '本体验收')"))

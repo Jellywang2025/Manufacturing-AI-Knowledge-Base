@@ -9,7 +9,7 @@ import type { Api } from '../src/lib/api';
 
 describe('AC-02 开放本体', () => {
   it('轻表单仅渲染对象配置字段，并提交当前对象版本', async () => {
-    const api = vi.fn<Api>().mockImplementation(async (path, options) => {
+    const response = vi.fn(async (path: string, options?: Parameters<Api>[1]) => {
       if (path.startsWith('/ontology/forms?')) {
         options?.headers?.(new Headers({ 'X-Total-Count': '1' }));
         return [{ id: 7, code: 'repair', active: true, name: '维修登记', version: 3,
@@ -17,10 +17,11 @@ describe('AC-02 开放本体', () => {
             { code: 'ticket', name: '维修单', kind: 'text', required: true },
             { code: 'hours', name: '数值工时', kind: 'number', required: true },
             { code: 'approval', name: '审批结果', kind: 'text', required: true },
-          ], relations: [], capabilities: ['Supplementable'] }] as never;
+          ], relations: [], capabilities: ['Supplementable'] }];
       }
-      return { id: 21 } as never;
+      return { id: 21 };
     });
+    const api: Api = async <T,>(path: string, options?: Parameters<Api>[1]) => await response(path, options) as T;
     const user = userEvent.setup();
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <App><FormsPage api={api} hasWorkspace canSubmit /></App>
@@ -31,7 +32,7 @@ describe('AC-02 开放本体', () => {
     await user.type(within(drawer).getByLabelText('维修单'), 'M-007');
     await user.type(within(drawer).getByLabelText('数值工时'), '3.01');
     await user.click(within(drawer).getByRole('button', { name: '提交补录' }));
-    expect(api).toHaveBeenCalledWith('/ontology/forms/7/entries', {
+    expect(response).toHaveBeenCalledWith('/ontology/forms/7/entries', {
       method: 'POST', body: { object_version: 3, values: { ticket: 'M-007', hours: '3.01' } },
     });
   });

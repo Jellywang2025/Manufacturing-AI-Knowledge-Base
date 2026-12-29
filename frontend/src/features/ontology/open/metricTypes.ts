@@ -16,6 +16,7 @@ export type MetricCard = {
 };
 export type MetricSeries = {
   card_id: number; name: string; unit: string; candidate: string; definition: string; date_field: string;
+  date_field_label?: string;
   start_on: string; end_on: string; data_cutoff: string | null; effective_on: string | null; version: number | null;
   missing_rows: number; points: { date: string; value: string | null; evidence_count: number }[];
   sources: { batch_id: number; source_system: string; filename?: string; sheet_name?: string }[];

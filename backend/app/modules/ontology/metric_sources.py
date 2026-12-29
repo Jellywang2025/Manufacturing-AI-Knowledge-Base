@@ -68,8 +68,8 @@ def _select_bindings(
             )
             if set(physical) <= available | {"raw_doc_no"}:
                 found.append(MetricBinding(ref, batch, physical))
-            elif batch_id is not None:
-                raise HTTPException(422, "所选批次缺少该口径所需的已映射属性")
+            else:
+                raise HTTPException(422, "来源批次缺少该口径所需的已映射属性，请重新核对映射或指定可用批次")
     return found
 
 

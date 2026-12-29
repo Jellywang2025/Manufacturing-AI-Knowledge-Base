@@ -1,5 +1,5 @@
-from ontology_core.registry import Capability, DomainPack
 from ontology_core.objects import Relation
+from ontology_core.registry import Capability, DomainPack
 from ontology_core.schema import FieldTemplate, ObjectTemplate, Template
 from otc_domain_pack.mapping_schemas import PathCode
 

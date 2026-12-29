@@ -213,7 +213,13 @@ def entry_detail(object_id: Id, entry_id: Id, db: Database, context: Read, respo
     row = db.scalar(_entries(db, context, object_id).where(FormEntry.id == entry_id))
     if row is None:
         raise HTTPException(404, "当前数据范围内找不到该补录记录")
-    return _entry_view(row)
+    schema = db.scalar(select(ObjectVersion).where(
+        ObjectVersion.object_id == row.object_id, ObjectVersion.version == row.object_version,
+    ))
+    if schema is None:
+        raise HTTPException(503, "暂时无法读取补录原始表单版本")
+    definition = ScopedDefinition.model_validate(schema.definition)
+    return {**_entry_view(row), "field_labels": {field.code: field.name for field in definition.fields}}
 
 
 @forms.post("/{object_id}/entries", status_code=201)

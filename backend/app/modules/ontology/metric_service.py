@@ -228,6 +228,12 @@ def compute_series(
     if candidate is None or candidate_code not in {position["candidate"] for position in card.positions}:
         raise HTTPException(422, "请选择本卡已登记的候选口径")
     formula = MetricFormula.parse(candidate.expression)
+    if spec.object_code in OBJECTS:
+        attributes = OBJECTS[spec.object_code].fields
+    else:
+        _, definition = custom_metric_object(db, context, spec.object_code, enabled=False)
+        attributes = definition.fields
+    date_label = next((field.name for field in attributes if field.code == formula.date_field), formula.date_field)
     with metric_facts(db, context, card, spec.object_code, metric_columns(spec, formula)) as (rows, cutoff, evidence):
         try:
             points, missing = evaluate_metric(
@@ -239,7 +245,8 @@ def compute_series(
     return {
         "card_id": card.id, "metric_code": spec.code, "name": spec.label, "spec_version": spec.version,
         "unit": spec.unit, "tax_basis": spec.tax_basis, "candidate": candidate.code,
-        "definition": candidate.label, "date_field": formula.date_field, "start_on": start_on.isoformat(),
+        "definition": candidate.label, "date_field": formula.date_field, "date_field_label": date_label,
+        "start_on": start_on.isoformat(),
         "end_on": end_on.isoformat(), "effective_on": version.effective_on.isoformat() if version else None,
         "version": version.version if version else None, "version_id": version.id if version else None,
         "data_cutoff": cutoff.isoformat() if cutoff else None, "missing_rows": missing, "sources": evidence,

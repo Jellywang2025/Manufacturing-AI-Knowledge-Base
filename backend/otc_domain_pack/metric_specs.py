@@ -1,10 +1,10 @@
 """OTC 企业台账的指标声明。"""
 
 from ontology_core.metrics import MetricCandidate, MetricSpec
-from otc_domain_pack.delivery import DEFINITIONS
+from otc_domain_pack.delivery import DEFINITIONS, DELIVERY_CODE
 
 DELIVERY = MetricSpec(
-    code="delivered_quantity", version=1, label="交付数量", object_code="shipments", unit="件",
+    code=DELIVERY_CODE, version=1, label="交付数量", object_code="shipments", unit="件",
     candidates=(
         MetricCandidate(code="shipped_quantity", label=DEFINITIONS["shipped_quantity"],
                         expression="sum(shipped_quantity,shipped_date)"),

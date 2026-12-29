@@ -182,7 +182,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
         <ProFormText name="name" label="裁决卡名称" rules={[{ required: true, max: 120 }]} />
         <ProFormSwitch name="active" label="启用裁决卡" />
       </DrawerForm>}
-      {sign && <DrawerForm title="签字生效" open width={560} onOpenChange={(open) => { if (!open) setSign(false); }}
+      <DrawerForm title="签字生效" open={sign} width={560} drawerProps={{ destroyOnHidden: true }} onOpenChange={setSign}
         onFinish={async (form) => {
           const ok = await save(`${detail}/versions`, { ...form, expected_version: card.latest?.version ?? 0 });
           if (ok) setSign(false); return ok;
@@ -190,7 +190,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
         <ProFormSelect name="candidate" label="签字口径" rules={[{ required: true }]} options={card.spec.candidates
           .map((candidate) => ({ value: candidate.code, label: candidate.label }))} />
         <ProFormText name="effective_on" label="生效日期" fieldProps={{ type: 'date' }} rules={[{ required: true }]} />
-      </DrawerForm>}
+      </DrawerForm>
       {recalculate && <DrawerForm title="生成历史结果" open width={560} onOpenChange={(open) => { if (!open) setRecalculate(false); }}
         onFinish={async (form) => { const ok = await save(`${detail}/snapshots`, form);
           if (ok) { setRecalculate(false); setSection('snapshots'); } return ok;

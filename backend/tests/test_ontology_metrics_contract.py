@@ -40,6 +40,9 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     shipment_id = land_sheet(client, admin, "metrics_dispatch", fields, [
         ("SH-01", "0007", "2026-05-11", 30, "2026-05-12", 25),
     ])
+    land_sheet(client, admin, "payments", ["payment_no", "invoice_no", "contract_no", "payment_date", "payment_amount"], [
+        ("PAY-REF-01", "INV-01", "HT-01", "2026-05-13", "-20.01"),
+    ])
     draft["bindings"] = [binding for binding in draft["bindings"] if binding["object"] != "shipments"] + [{
         "object": "shipments", "kind": "main", "source": {"table_name": "raw_metrics_dispatch"},
         "fields": {field: field for field in fields},
@@ -67,6 +70,8 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     first_version = confirm(shipment, "shipped_quantity", 0)
     confirm(contract, "signed_amount", 0)
     confirm(receipt, "net_amount", 0)
+    issued = client.post(f"{shipment}/snapshots", headers=admin, json={"business_date": "2026-05-31"})
+    assert_status(issued, 201)
     second_version = confirm(shipment, "signed_quantity", 1)
     assert second_version["previous_candidate"] == "shipped_quantity"
     assert second_version["version"] == 2
@@ -85,7 +90,7 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     assert signed["points"] == [{"date": "2026-05-12", "value": "25", "evidence_count": 1}]
     signed_contract, cash = series(contract, receipt)
     assert [row["unit"] for row in (signed_contract, cash)] == ["元", "元"]
-    assert [row["points"][0]["value"] for row in (signed_contract, cash)] == ["600", "300"]
+    assert [row["points"][0]["value"] for row in (signed_contract, cash)] == ["600", "279.99"]
     assert [row["date_field"] for row in (signed_contract, cash)] == ["signed_date", "payment_date"]
     assert all(row["data_cutoff"] for row in (signed_contract, cash))
 
@@ -94,6 +99,9 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     })
     assert_status(historical, 201)
     assert historical.json()["result"]["points"] == [{"date": "2026-05-11", "value": "30", "evidence_count": 1}]
+    repeated = client.post(f"{shipment}/snapshots", headers=admin, json={"business_date": "2026-05-31"})
+    assert_status(repeated, 201)
+    assert repeated.json() == issued.json()
     assert len(client.get(f"{shipment}/versions", headers=approver).json()) == 2
     other = create_workspace(client, token, "metric-foreign", "其他工厂")["id"]
     assert_status(client.get(shipment, headers=headers(token, other)), 404)
@@ -153,3 +161,24 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
     (curve,) = result.json()
     assert (curve["unit"], curve["spec_version"], curve["definition"]) == ("小时", 1, "按已填实耗工时合计")
     assert curve["points"] == [{"date": "2026-12-01", "value": "3.05", "evidence_count": 2}]
+    original = client.post(f"{METRICS}/{id_}/snapshots", headers=admin, json={"business_date": "2026-12-31"})
+    assert_status(original, 201)
+    for kind, expected in (
+        ("object_version", "维修工时"), ("form_entry", "工单"), ("metric_spec", "维修工时"),
+        ("metric_card", "总工时"), ("metric_version", "按已填实耗工时合计"),
+        ("metric_snapshot", "3.05"),
+    ):
+        history = client.get(f"{API}/workspaces/{workspace}/history", headers=admin, params={"kind": kind, "limit": 20})
+        assert_status(history, 200)
+        items = history.json()["items"]
+        assert items, kind
+        for item in items:
+            detail = client.get(item["detail_url"], headers=admin)
+            assert_status(detail, 200)
+            rows = detail.json()
+            exact = [row for row in (rows if isinstance(rows, list) else [rows]) if row["id"] == item["id"]]
+            assert len(exact) == 1, kind
+            assert expected in detail.text, kind
+            if kind == "form_entry":
+                assert exact[0]["object_id"] == item["parent_id"]
+                assert exact[0]["field_labels"]["work_order"] == "工单"

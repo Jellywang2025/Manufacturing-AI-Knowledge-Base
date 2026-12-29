@@ -73,13 +73,13 @@ def specs(db: Database, context: Read) -> list[MetricSpec]:
 
 
 @router.get("/specs/{spec_id}")
-def spec_details(spec_id: Id, db: Database, context: Read) -> MetricSpec:
+def spec_details(spec_id: Id, db: Database, context: Read) -> dict[str, object]:
     definition = db.scalar(select(MetricDefinition).where(
         MetricDefinition.workspace_id == context.selected_workspace(), MetricDefinition.id == spec_id,
     ))
     if definition is None:
         raise HTTPException(404, "当前工作空间内找不到该指标声明版本")
-    return MetricSpec.model_validate(definition.definition)
+    return {**MetricSpec.model_validate(definition.definition).model_dump(mode="json"), "id": definition.id}
 
 
 @router.post("/specs", status_code=201)

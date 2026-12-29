@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, URL } from 'node:url';
 
 const required = (key) => {
   assert(process.env[key], `正式 Chrome 缺少 ${key}`);
@@ -15,28 +15,41 @@ const mode = required('MAKB_AC02_MODE');
 await mkdir(output, { recursive: true });
 const runtime = await import(pathToFileURL(resolve(required('MAKB_E2E_PLAYWRIGHT'))).href);
 const browser = await runtime.chromium.launch({ executablePath: required('MAKB_E2E_CHROME'), headless: true });
-const evidence = { mode, chrome: browser.version(), samples: {}, checkpoints: [] };
+const evidence = { mode, chrome: browser.version(), initialPageLoads: [], samples: {}, checkpoints: [] };
 
 async function signIn(role, path) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(15_000);
+  const started = performance.now();
   const response = await page.goto(`${origin}${path}`);
   assert.equal(response.status(), 200);
   await page.getByLabel('用户名', { exact: true }).fill(required(`MAKB_AC02_${role}`));
   await page.getByLabel('密码', { exact: true }).fill(required(`MAKB_AC02_${role}_PASSWORD`));
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.getByRole('button', { name: '个人中心' }).waitFor();
-  await page.getByText(required('MAKB_AC02_WORKSPACE'), { exact: true }).first().waitFor();
+  const workspaceName = required('MAKB_AC02_WORKSPACE');
+  const workspace = page.getByText(workspaceName, { exact: true }).first();
+  if (role === 'ADMIN' && !await workspace.isVisible()) {
+    await page.getByRole('combobox', { name: '企业工作空间' }).click();
+    await selectVisible(page, workspaceName);
+  }
+  await workspace.waitFor();
+  evidence.initialPageLoads.push({ path, role, throughWorkspaceReadyMs: performance.now() - started });
   return page;
 }
 
 async function selectMetrics(page, labels) {
   const selection = page.getByRole('combobox', { name: '已签字裁决卡' });
   for (const label of labels) {
-    await selection.click();
-    await page.getByRole('option', { name: label, exact: true }).click();
+    if (!await page.locator('.ant-select-dropdown:visible').count()) await selection.click();
+    await selectVisible(page, label);
   }
   await selection.press('Escape');
+}
+
+async function selectVisible(page, label) {
+  await page.locator('.ant-select-dropdown:visible .ant-select-item-option')
+    .getByText(label, { exact: true }).click();
 }
 
 async function startOnClick(page, caption) {
@@ -122,7 +135,9 @@ async function sampleGroup(name, operation, limits) {
   async function sample(phase, index) {
     try {
       const milliseconds = await operation();
-      return { milliseconds, overHardLimit: milliseconds > limits[2] };
+      const overHardLimit = milliseconds > limits[2];
+      if (overHardLimit) group.firstFailure ??= { phase, index, milliseconds, reason: 'hard-limit' };
+      return { milliseconds, overHardLimit };
     } catch (error) {
       const failure = { phase, index, error: String(error) };
       group.firstFailure ??= failure;
@@ -142,6 +157,57 @@ async function sampleGroup(name, operation, limits) {
   group.pass = group.formal.length === 100 && group.p95 <= limits[0] && group.p99 <= limits[1] && group.max <= limits[2];
 }
 
+async function checkMetrics() {
+  const metrics = await signIn('DIRECTOR', '/data/metrics');
+  const title = '华兴交付数量';
+  await metrics.getByRole('button', { name: title, exact: true }).click();
+  const details = metrics.getByRole('dialog', { name: title });
+  const opener = details.getByRole('button', { name: '签字生效', exact: true });
+  await opener.click();
+  const signature = metrics.getByRole('dialog', { name: '签字生效' });
+  await signature.getByLabel('签字口径', { exact: true }).click();
+  await selectVisible(metrics, '按签收算，合计已核实的客户实收件数');
+  await signature.getByLabel('生效日期', { exact: true }).fill(new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }));
+  const signed = metrics.waitForResponse((response) => response.request().method() === 'POST'
+    && /\/ontology\/metrics\/\d+\/versions$/.test(new URL(response.url()).pathname));
+  await signature.getByRole('button', { name: /^(确\s*[认定]|提\s*交|OK)$/ }).click();
+  const confirmation = await signed;
+  assert.equal(confirmation.status(), 201);
+  assert.equal((await confirmation.json()).candidate, 'signed_quantity');
+  await metrics.getByText('已保存', { exact: true }).waitFor();
+  await signature.waitFor({ state: 'hidden' });
+  evidence.checkpoints.push('财务总监独立签字新交付口径');
+  try {
+    await metrics.waitForFunction((heading) => {
+      const active = document.activeElement;
+      const dialog = active?.closest('[role="dialog"]');
+      return active?.textContent?.trim() === '签字生效'
+        && dialog?.getAttribute('aria-labelledby')
+        && document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent?.trim() === heading;
+    }, title, { timeout: 5000 });
+  } catch (error) {
+    evidence.focusAfterSignature = await metrics.evaluate(() => ({
+      tag: document.activeElement?.tagName, button: document.activeElement?.closest('button')?.innerText,
+    }));
+    throw error;
+  }
+  evidence.focusAfterSignature = { tag: 'BUTTON', button: await opener.innerText() };
+  await metrics.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  evidence.checkpoints.push('签字关闭后焦点回到外层触发按钮，Escape 退出外层详情');
+  await selectMetrics(metrics, ['华兴签约额（元）', '华兴净回款额（元）']);
+  const milliseconds = await measureTrend(metrics, ['签约额', '净回款额']);
+  const result = metrics.getByRole('region', { name: '指标趋势结果' });
+  await result.getByText('签订日期', { exact: true }).waitFor();
+  await result.getByText('回款日期', { exact: true }).waitFor();
+  const graph = result.locator('svg');
+  await graph.getByText(/^签约额 ·/).waitFor();
+  await graph.getByText(/^净回款额 ·/).waitFor();
+  evidence.trendSmoke = { milliseconds, boundary: '点击查询趋势至 SVG 绘制并进入可见帧' };
+  evidence.checkpoints.push('华兴同一工作空间签约额和净回款双曲线');
+  await metrics.screenshot({ path: join(output, 'ac02-metrics.png') });
+}
+
 try {
   if (mode === 'performance') {
     const graph = await signIn('ADMIN', '/data/mapping');
@@ -156,7 +222,10 @@ try {
     await selectMetrics(metrics, ['负载签约额（元）', '负载净回款额（元）']);
     await sampleGroup('contract-receipts-100000', () => measureTrend(metrics, ['签约额', '净回款额'], true), [3000, 4000, 5000]);
     assert(Object.values(evidence.samples).every((group) => group.pass), '性能样本未满足冻结门槛');
+  } else if (mode === 'metric-resume') {
+    await checkMetrics();
   } else {
+    assert.equal(mode, 'chrome');
     const graph = await signIn('ADMIN', '/data/mapping');
     const canvas = graph.getByLabel('业务对象关系画布');
     const node = canvas.locator('.react-flow__node').filter({ hasText: '发票台账复核记录' });
@@ -179,7 +248,7 @@ try {
     await finance.getByLabel('复核金额（元）', { exact: true }).fill('1200000.00');
     await finance.getByLabel('复核日期', { exact: true }).fill(new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }));
     await finance.getByLabel('复核结果', { exact: true }).click();
-    await finance.getByRole('option', { name: '一致', exact: true }).click();
+    await selectVisible(finance, '一致');
     await finance.getByRole('button', { name: '提交补录', exact: true }).click();
     await finance.getByText('补录已登记', { exact: true }).waitFor();
     await finance.getByRole('button', { name: '补录历史', exact: true }).click();
@@ -187,11 +256,7 @@ try {
     await finance.getByText('HX-INV01', { exact: true }).waitFor();
     evidence.checkpoints.push('财务专员真实轻表单补录与回查');
     await finance.screenshot({ path: join(output, 'ac02-form.png') });
-    const metrics = await signIn('CHAIR', '/data/metrics');
-    await selectMetrics(metrics, ['华兴签约额（元）', '华兴净回款额（元）']);
-    await measureTrend(metrics, ['签约额', '净回款额']);
-    evidence.checkpoints.push('华兴同一工作空间签约额和净回款双曲线');
-    await metrics.screenshot({ path: join(output, 'ac02-metrics.png') });
+    await checkMetrics();
   }
 } catch (error) {
   evidence.failure = String(error);

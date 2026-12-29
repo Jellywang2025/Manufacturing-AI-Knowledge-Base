@@ -21,7 +21,7 @@ export function MetricSeries({ series }: { series: Series[] }) {
         <Descriptions title={`${item.name}（${item.unit}）`} size="small" column={2} items={[
           { key: 'definition', label: '口径', children: item.definition },
           { key: 'period', label: '比较期间', children: `${item.start_on} 至 ${item.end_on}` },
-          { key: 'date', label: '日期字段', children: item.date_field },
+          { key: 'date', label: '日期字段', children: item.date_field_label ?? item.date_field },
           { key: 'cutoff', label: '数据截止', children: item.data_cutoff ? new Date(item.data_cutoff).toLocaleString('zh-CN') : '暂无数据' },
           { key: 'version', label: '生效版本', children: item.version ? `版本 ${item.version} · ${item.effective_on}` : '候选试算' },
           { key: 'sources', label: '来源批次', children: item.sources.map((source) =>

@@ -1,5 +1,5 @@
 import { DrawerForm, ProFormSelect, ProFormText } from '@ant-design/pro-components';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Descriptions, Drawer, Empty, Space } from 'antd';
 import { useState } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
@@ -53,16 +53,20 @@ function FillForm({ api, object, close }: { api: Api; object: ObjectView; close:
 
 function FormHistory({ api, object, close }: { api: Api; object: ObjectView; close: () => void }) {
   const list = useOntologyList<Entry>(api, `${forms}/${object.id}/entries`, true);
-  const [detail, setDetail] = useState<Entry>();
+  const [entryId, setEntryId] = useState<number>();
+  const detail = useQuery({ queryKey: ['open-ontology', 'entry', object.id, entryId], enabled: entryId !== undefined,
+    queryFn: ({ signal }) => api<Entry>(`${forms}/${object.id}/entries/${entryId}`, { signal }),
+  });
   return <Drawer title={`${object.name} · 补录历史`} open width={720} onClose={close}>
     {list.query.isError && <Alert type="error" message={errorMessage(list.query.error)} />}
     <BusinessTable id="ontologyFormHistory" rowKey="id" rows={list.query.data?.rows ?? []} remote={list.remote}
       loading={list.query.isPending} columns={[
         { title: '提交时间', render: (_, row) => new Date(row.created_at).toLocaleString('zh-CN') },
         { title: '表单版本', dataIndex: 'object_version' },
-        { title: '操作', render: (_, row) => <Button type="link" onClick={() => setDetail(row)}>查看详情</Button> },
+        { title: '操作', render: (_, row) => <Button type="link" onClick={() => setEntryId(row.id)}>查看详情</Button> },
       ]} />
-    {detail && <Descriptions title="补录记录" column={1} bordered items={Object.entries(detail.values)
-      .map(([key, value]) => ({ key, label: object.fields.find((field) => field.code === key)?.name ?? key, children: value ?? '—' }))} />}
+    {detail.error && <Alert type="error" message={errorMessage(detail.error)} />}
+    {detail.data && <Descriptions title="补录记录" column={1} bordered items={Object.entries(detail.data.values)
+      .map(([key, value]) => ({ key, label: detail.data?.field_labels?.[key] ?? key, children: value ?? '—' }))} />}
   </Drawer>;
 }

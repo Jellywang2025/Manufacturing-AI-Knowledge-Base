@@ -20,5 +20,5 @@ export type ObjectGraph = { objects: GraphObject[]; capabilities: Capability[] }
 export type ObjectVersion = { id: number; version: number; created_at: string; definition: ObjectDefinition };
 export type Entry = {
   id: number; object_id: number; object_version: number; actor_id: number; created_at: string;
-  values: Record<string, string | null>;
+  values: Record<string, string | null>; field_labels?: Record<string, string>;
 };

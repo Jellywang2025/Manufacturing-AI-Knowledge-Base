@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Descriptions, Drawer, Empty, Select, Space, Tabs, Tag } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { ChangeDiff } from '../../../components/diff/ChangeDiff';
 import { errorMessage, type Api } from '../../../lib/api';
+import { historyQuery, readHistoryRestore } from '../../history/api';
 import { MappingPage } from '../mapping/MappingPage';
 import { ObjectCanvas } from './ObjectCanvas';
 import { ObjectEditor } from './ObjectEditor';
@@ -12,14 +14,26 @@ import { capabilityLabels, type GraphObject, type ObjectGraph, type ObjectVersio
 
 const path = '/ontology/objects';
 
-export function OpenOntologyPage({ api, hasWorkspace, canEdit, canReadObjects }: {
-  api: Api; hasWorkspace: boolean; canEdit: boolean; canReadObjects: boolean;
+export function OpenOntologyPage({ api, hasWorkspace, canEdit, canReadObjects, canActivateMapping }: {
+  api: Api; hasWorkspace: boolean; canEdit: boolean; canReadObjects: boolean; canActivateMapping: boolean;
 }) {
+  const [search, setSearch] = useSearchParams();
+  const recovery = readHistoryRestore(search).requested;
+  const [active, setActive] = useState(recovery ? 'mapping' : 'objects');
+  useEffect(() => { if (recovery) setActive('mapping'); }, [recovery]);
   if (!hasWorkspace) return <Empty description="请先选择工作空间" />;
-  if (!canReadObjects) return <MappingPage api={api} hasWorkspace canEdit={canEdit} />;
-  return <Tabs items={[
+  if (!canReadObjects) return <MappingPage api={api} hasWorkspace canEdit={canActivateMapping} />;
+  return <Tabs activeKey={recovery ? 'mapping' : active} onChange={(tab) => {
+    setActive(tab);
+    if (tab === 'objects' && recovery) {
+      const next = new URLSearchParams(search);
+      next.delete(historyQuery('restore'));
+      next.delete(historyQuery('restorePeer'));
+      setSearch(next, { replace: true });
+    }
+  }} items={[
     { key: 'objects', label: '开放本体', children: <Objects api={api} canEdit={canEdit} /> },
-    { key: 'mapping', label: '落仓映射', children: <MappingPage api={api} hasWorkspace canEdit={canEdit} /> },
+    { key: 'mapping', label: '落仓映射', children: <MappingPage api={api} hasWorkspace canEdit={canActivateMapping} /> },
   ]} />;
 }
 
