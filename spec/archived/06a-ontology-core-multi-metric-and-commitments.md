@@ -2,7 +2,7 @@
 
 - 名称：`ontology-core-multi-metric-and-commitments`
 - 版本：`0.0.6a`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：2026-12-15 老板确认桌 2（`D2.1/D2.5`）、专家会诊（`EX-A2/EX-A4`）与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 老板拍板将原 `Spec-06` 拆分为 `06a`（数据与语义内核）+ `06b`（规则/指导书 + Harness + 双实例 HITL + 三平台 IM 同步直批）以降低单期耦合与加速交付。
 - 2026-12-29 老板批准归档 0.0.5 并冻结 Spec-06a（0.0.6a）进入实施。
 
@@ -22,7 +22,7 @@
      - 独立建模「对外交付承诺」，严格隔离「供应商确认交期 / 工厂预计完工日 / 物流在途日 / 客户收货承诺日」四日；支持销售/计划专员登记客户主动改期为「协商变更（保留原承诺日对比，不判我方违约）」及部分发货分段进度展示；
      - 在 `otc_domain_pack` 中拆清「签约客户（合同责任方）」「联系人/经办人（有时效，离职不改历史合同主体）」「付款主体（支持第三方代付）」；财务专员处理第三方代付时，支持一笔银行流水凭依据拆单认领至多张合同、分摊合计不超实到金额、按唯一流水号硬防重复核销；预留「一单多品订单行」扩展对象位；同步在「华兴精密机械」一键沙箱中补齐该交付承诺与第三方代付数据。
 - **延后处理**：
-  - 知识中心规则库（M3）/指导书库（M4）、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../planned/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
+  - 知识中心规则库（M3）/指导书库（M4）、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../implement/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
   - 外部主流系统受控动作、透明三步举一反三、订单毛利副场景与迁厂包 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
 引用术语与决策：[PRD-v2](../../docs/PRD-v2.md)、[ADR-0006](../../docs/adr/0006-ontology-core-harness-and-event-driven-hitl.md)、[Tech Lock](../../docs/tech-lock.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)。
@@ -76,4 +76,24 @@
 - **公共契约与共享文件**。S1 将 `DataCatalogPort`、`IdentityDirectoryPort`、`OntologyQueryFacade`、能力注册与 `MetricSpec` 的共享类型、路由与历史投影签名随固定 SHA 交接。复用入口鉴权、查询注入 `PermissionContext`、敏感写提交前新鲜度复查及锁内状态重检。S3 在数据库事务内锁定同一流水、校验分配总额并依唯一流水约束防重。父会话独占 `backend/app/main.py`、`backend/app/modules/history/router.py`、`backend/app/modules/sandbox/service.py`、`frontend/src/features/history/catalog.ts`、`frontend/src/routes/{registry.ts,data.tsx,business.tsx}` 等共享接线文件。S2/S3 提供各自的路由、历史投影与沙箱入口供父会话接入。共享签名变化由父会话先冻结再同步两票。
 - **Alembic 线性预留**。当前基线唯一 head 为 `0026_history_panorama_indexes`。S1 按原表原键剥离，预留为零迁移。S2 独占 `0027_ontology_metrics_and_objects`，前驱为 `0026_history_panorama_indexes`。S3 独占 `0028_otc_commitments_and_claims`，前驱为 S2 的 `0027_ontology_metrics_and_objects`。开工前父会话用实际集成基线复核 `alembic heads` 并冻结 revision 和 `down_revision`。如前驱发生变化、S1 确需迁移或 S2 预留未使用，先按合并顺序重排并交接再派发。集成保持单头，禁止并行分叉后补 merge migration。
 
-三票合齐后以固定候选做一次 `ultra` 跨模块独立终审，以单一集成 PR 交付。归档时同步核销[追踪总账](../../docs/review/02-v2-traceability-ledger.md)中的本版范围。
+### 0.0.6a 交付与验收归档
+
+[PR #53](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/53) 已以 [`fc6fdf5cbb1443cc8298f5cf4ddf63cdcc2c54e9`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/fc6fdf5cbb1443cc8298f5cf4ddf63cdcc2c54e9) 合入 `main`。[Milestone `0.0.6a`（#7）](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/milestone/7) 和切片工单 [#50](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/50)、[#51](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/51)、[#52](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/52) 均已关闭。归档同步回填[追踪总账](../../docs/review/02-v2-traceability-ledger.md)的本期技术交付。
+
+- `Codex ultra` 版本级跨模块独立终审在候选 `6a6f67417b9ac980ad55ea260af116d9bc259100` 得出 **PASS（0 P0 / 0 P1 / 0 P2）**。合入前另有一行测试断言提交 [`70e8db47dd5555956c361fe62af4a945633831a5`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/70e8db47dd5555956c361fe62af4a945633831a5)，核对 MCP 口径裁决修复链接保留当前工作空间。
+- PR 检查共 18 项，门禁通过。GitHub 汇总为 **16 项成功、2 项条件跳过**，其中[全量 Linux CI](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/52515260516) **8/8 成功**，含 `backend-slow`。合入后的 [`main` CI](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/52520163486) 与 [Governance](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/52520163559) 工作流均成功。
+- AC-01 通过本体核心独立运行、唯一门面与零反向依赖守门，三中心业务视图和 MCP 消费路径按本期契约核验。
+- AC-02 与 AC-03 性能证据沿用 PR #53 留存的同一华兴空间、生产四容器与安装版 Chrome 正式样本。每组另有 5 次预热，分位数按最近秩法计算。AC-03 正式达标样本取自消除后端 `Facts` 实例缓存内存自环的候选，定向诊断中未再观测到第二代垃圾回收导致的停顿。此前未达标候选、脚本中断与复验过程保留于 PR 正文。
+
+| 验收项 | 正式样本 | P95（ms） | P99（ms） | 最大值（ms） |
+| --- | --- | ---: | ---: | ---: |
+| AC-02 自动排布（100 节点、200 关系） | 100 次 | 276.3 | 308.1 | 550.4 |
+| AC-02 交付数量（10 万行） | 100 次 | 1872.2 | 1979.3 | 1981.3 |
+| AC-02 签约额及净回款双曲线（合计 10 万行） | 100 次 | 2025.9 | 2233.8 | 4029.8 |
+| AC-03 单会话代付拆单 | 100 笔 | 475.6 | 618.3 | 854.0 |
+| AC-03 双会话同流水认领（A） | 100 组中的 A 会话 | 609.2 | 726.0 | 1041.4 |
+| AC-03 双会话同流水认领（B） | 100 组中的 B 会话 | 667.0 | 719.3 | 1105.4 |
+
+- AC-03 双会话 100 组均实抓 PostgreSQL 行锁等待，每组 HTTP `201` / `409` 各一，只有一组 30 万元与 20 万元分摊，合计唯一核平 50 万元。同案覆盖四日隔离、协商改期、分段签收、岗位权限和超额零入账。
+- 检索增强问答（RAG）60 题黄金评测采用确定性外部响应回放，越权 **0/60**、引用忠实 **44/44**、拒答 **16/16**。
+- 老板亲手目视走查待后续安排。未变更的 OCR 黄金集本版未重跑。
