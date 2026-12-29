@@ -41,7 +41,8 @@ class Settings:
             case "dingtalk":
                 return cls(provider, f"ding{suffix}", f"dingapp{suffix}")
             case "wecom":
-                return cls(provider, f"ww{suffix}", "1000002", key=token_urlsafe(32))
+                encoding_key = base64.b64encode(token_bytes(32)).decode("ascii").rstrip("=")
+                return cls(provider, f"ww{suffix}", "1000002", key=encoding_key)
 
     def payload(self) -> JsonObject:
         payload = {
