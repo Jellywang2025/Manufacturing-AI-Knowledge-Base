@@ -12,6 +12,39 @@ ENV_FILE = DEPLOY / ".env.example"
 
 
 class ComposeEmbeddingTest(unittest.TestCase):
+    def test_harness_transport_and_timers_reach_both_processes(self) -> None:
+        settings = {
+            "HARNESS_EVENT_TRANSPORT": "pg",
+            "HARNESS_MOCK_MQ_DIR": "/tmp/isolated-harness",
+            "HARNESS_MQ_ENDPOINT": "https://broker.invalid/events",
+            "HARNESS_COOLDOWN_MINUTES": "90",
+            "HARNESS_REMINDER_HOURS": "12",
+            "HARNESS_ESCALATION_HOURS": "36",
+        }
+        for key in settings:
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self.addCleanup(os.environ.pop, key, None)
+        for transport in ("pg", "mock", "external"):
+            with self.subTest(transport=transport):
+                settings["HARNESS_EVENT_TRANSPORT"] = transport
+                os.environ.update(settings)
+                result = subprocess.run(
+                    [
+                        "docker", "compose", "-p", "makb-harness-config-test",
+                        "--env-file", str(ENV_FILE), "-f", str(DEPLOY / "docker-compose.yml"),
+                        "config", "--format", "json",
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 0)
+                services = json.loads(result.stdout)["services"]
+                self.assertEqual(set(services), {"app", "worker", "postgres", "minio"})
+                for name in ("app", "worker"):
+                    for key, expected in settings.items():
+                        self.assertEqual(services[name]["environment"].get(key), expected)
+
     def test_embedding_configuration(self) -> None:
         template = dict(
             line.split("=", 1)
