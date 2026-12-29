@@ -122,6 +122,7 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
         assert Decimal(scoped["kpis"]["unallocated_production_quantity"]) == 0
         assert {row["sales_order_no"]: row["labels"] for row in details["orders"]} == {
             "SO-001": ["已确认延期", "发收有差异"], "SO-002": ["缺签收凭据"],
+            "HX-SO-DELIVERY": ["临期未发齐"],
         }
         assert Decimal(details["kpis"]["insufficient_evidence_amount"]) == 1_200_000
         assert Decimal(details["kpis"]["confirmed_overdue_amount"]) == Decimal("180000.01")

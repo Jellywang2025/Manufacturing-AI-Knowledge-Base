@@ -1,4 +1,5 @@
 import type { PageContext } from '../../routes/page';
+import { deliveriesPath, receiptsPath } from '../otc/api';
 import { categoryOrder, kinds, sources, type Category, type Kind } from './catalog';
 
 export type HistoryRow = {
@@ -189,6 +190,10 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
     case 'settlement_revision': return '/workspaces/' + workspace + '/history/settlement-revisions/' + id;
     case 'ocr_calibration': return parent ? exact('/knowledge/documents/' + parent + '/calibration-logs', 'log_id') : null;
     case 'contract': return exact('/knowledge/contracts', 'record_id');
+    case 'otc_commitment_reschedule': return parent ? deliveriesPath + '/' + parent : null;
+    case 'otc_commitment_event': return parent ? deliveriesPath + '/' + parent + '/events/' + id : null;
+    case 'otc_bank_claim': return parent ? receiptsPath + '/' + parent + '/claims' : null;
+    case 'otc_receipt_event': return parent ? receiptsPath + '/' + parent + '/events/' + id : null;
     case 'report': return '/analysis/reports/' + id;
     case 'report_share': return parent ? exact('/analysis/reports/' + parent + '/share-history', 'event_id') : null;
     case 'question': return parent ? '/knowledge/spaces/' + parent + '/questions/' + id : null;

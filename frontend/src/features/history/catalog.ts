@@ -2,6 +2,7 @@ import { readOverview } from '../analytics/api';
 import { reportRead } from '../analytics/reports/api';
 import { canReadMapping } from '../ontology/mapping/types';
 import { canReadRulings } from '../ontology/rulings/types';
+import { claimRead, deliveryRead } from '../otc/api';
 import type { Profile } from '../system/types';
 
 export const categories = {
@@ -47,6 +48,14 @@ export const sources = {
     actor: '校准操作人', statuses: ['recorded'] },
   contract: { category: 'business', label: '合同台账', permission: 'ontology:mapping:read',
     authorize: canReadMapping, actor: '来源批次落仓人', statuses: ['registered'] },
+  otc_commitment_reschedule: { category: 'business', label: '协商改期', permission: deliveryRead,
+    actor: '改期经办人', statuses: ['negotiated'] },
+  otc_commitment_event: { category: 'business', label: '交付承诺操作', permission: deliveryRead,
+    actor: '承诺经办人', statuses: ['active', 'disabled'] },
+  otc_bank_claim: { category: 'business', label: '代付拆单认领', permission: claimRead,
+    actor: '认领经办人', statuses: ['claimed'] },
+  otc_receipt_event: { category: 'business', label: '银行流水操作', permission: claimRead,
+    actor: '流水经办人', statuses: ['unclaimed', 'disabled'] },
   report: { category: 'business', label: '已保存报告', permission: reportRead,
     actor: '保存人', statuses: ['fulfillment', 'receivables'] },
   report_share: { category: 'business', label: '报告分享记录', permission: reportRead,
@@ -79,6 +88,9 @@ const statuses: Record<string, string> = {
   completed: '已完成', processing: '处理中', failed: '失败', published: '已生效',
   pending: '待确认', confirmed: '已确认', PENDING: '待审批', CONFIRMED: '已批准', REJECTED: '已驳回',
   recorded: '已登记', registered: '已登记', answered: '已答复',
+  active: '启用', disabled: '已停用', negotiated: '协商变更', claimed: '已认领', unclaimed: '待认领',
+  created: '登记承诺', updated: '修改', imported: '登记流水', progress: '更新分段进度',
+  contact_added: '新增联系人', contact_closed: '结束联系人任期',
   shipped_quantity: '按发货数量', signed_quantity: '按签收数量',
   fulfillment: '履约分析', receivables: '回款分析',
   'analytics.report.share': '分享报告', 'analytics.report.revoke': '撤回分享',
