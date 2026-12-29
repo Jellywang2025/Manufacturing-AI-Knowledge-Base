@@ -132,6 +132,15 @@ class CardView:
     needs_form_code: bool = False
 
 
+@dataclass(frozen=True)
+class ReceiptView:
+    external_id: str
+    handle: str
+    reference: str
+    detail_url: str
+    message: str
+
+
 @dataclass(frozen=True, repr=False)
 class RemoteCard:
     id: str
@@ -156,9 +165,7 @@ class ImProviderPort(Protocol):
     def directory(self) -> Directory: ...
     def send(self, view: CardView) -> RemoteCard: ...
     def replace(self, remote_id: str, view: CardView, credential: str | None) -> RemoteCard: ...
-    def refresh(
-        self, remote_id: str, member: str, message: str, credential: str | None
-    ) -> None: ...
+    def refresh(self, remote_id: str, view: ReceiptView, credential: str | None) -> None: ...
     def callback(
         self, body: bytes, headers: httpx.Headers, query: httpx.QueryParams
     ) -> CardClick | str: ...

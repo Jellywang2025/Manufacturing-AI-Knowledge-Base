@@ -61,9 +61,12 @@ class DecisionObserver:
         self.card = case
         self.commands: list[DecisionCommand] = []
         self.fail_after_binding = False
+        self.readable = True
 
     def get(self, db: Session, actor: PermissionContext, proposal_id: int) -> ProposalCard:
         assert actor.user_id == self.card.assignee_id and proposal_id == self.card.proposal_id
+        if not self.readable:
+            raise HTTPException(404, "未找到可访问的提案")
         return self.card
 
     def decide(
@@ -79,7 +82,9 @@ class DecisionObserver:
         assert channel == "im" and check_binding is not None
         assert actor.role_ids and actor.user_id == self.card.assignee_id
         check_binding(db, actor)
-        if self.commands or self.fail_after_binding:
+        if self.fail_after_binding or any(
+            item.version == command.version for item in self.commands
+        ):
             raise HTTPException(409, "提案已处置")
         self.commands.append(command)
         return DecisionReceipt(
@@ -698,6 +703,14 @@ def test_ac03_wecom_reopens_latest_pending_replacement_from_original_card(im_app
     assert v4_body["response_code"] == proof.response_code
     v4 = SentCard(original.message, v4_body)
     assert v4.wecom_approval_key() != v2.wecom_approval_key()
+    skipped_event = min(parked, key=lambda item: item["id"])
+    detail = im_app.client.get(f"{IM}/history/{skipped_event['id']}", headers=im_app.auth(site))
+    assert detail.json()["status"] == "awaiting_code"
+    assert detail.json()["delivery_status"] == "skipped"
+    skipped_id = skipped_event["detail"]["card_id"]
+    retry = im_app.client.post(f"{IM}/deliveries/{skipped_id}/retry", headers=im_app.auth(site))
+    assert_status(retry, 200)
+    assert retry.json()["delivery_status"] == "skipped" and len(platform.updates) == 2
     stale, _ = _post_click(im_app, config_id, platform, v2, v2.wecom_approval_key())
     assert_status(stale, 403)
     path = _form_path(v4)
@@ -714,6 +727,117 @@ def test_ac03_wecom_reopens_latest_pending_replacement_from_original_card(im_app
     assert platform.updates[-1][1]["response_code"] == proof.response_code
     (decision,) = observer.commands
     assert decision.version == 4 and decision.fact_version == "fact-4"
+
+
+@pytest.mark.parametrize(("initial_version", "final_action"), [(1, "approve"), (2, "exception")])
+def test_ac03_wecom_reopened_proposal_refreshes_explicit_receipt_button(
+    im_app: App, initial_version: int, final_action: str
+) -> None:
+    config = replace(Settings.example("wecom"), key=b64encode(token_bytes(32)).decode().rstrip("="))
+    platform = CardPlatform(config)
+    site, config_id, observer, original = setup_card(im_app, platform)
+    proposal = observer.card
+
+    def notify(version: int) -> None:
+        observer.card = proposal.model_copy(
+            update={"version": version, "fact_version": f"fact-{version}"}
+        )
+        im_app.app.state.im.notify(
+            Notification(
+                f"reopened-{version}",
+                site,
+                proposal.proposal_id,
+                version,
+                proposal.assignee_id,
+                "created",
+            )
+        )
+
+    current = original
+    if initial_version == 2:
+        notify(2)
+        current = SentCard(original.message, platform.updates[-1][1])
+        unlocked, _ = _post_click(im_app, config_id, platform, current, _wecom_form_button(current))
+        assert_status(unlocked, 200)
+
+    form_path = _form_path(current)
+    _form_login(im_app, form_path, platform)
+    rejected = {"action": "reject", "reason": "重新确认客户实际付款日"}
+    origin = {"Origin": "https://testserver"}
+    first = im_app.client.post(form_path, json=rejected, headers=origin)
+    assert_status(first, 200)
+    assert first.json()["refresh_status"] == "refreshed"
+    old_receipt = platform.updates[-1][1]["template_card"]
+    assert old_receipt["card_type"] == "button_interaction" and old_receipt["main_title"]["title"]
+    (button,) = old_receipt["button_list"]
+    assert button["text"] == "刷新最新待办" and button.get("type", 0) == 0
+    same_message = SentCard(original.message, platform.updates[-1][1])
+    before = len(platform.updates)
+    observer.card = proposal.model_copy(
+        update={"version": initial_version + 1, "status": "rejected", "actions": []}
+    )
+    assert_status(_post_click(im_app, config_id, platform, same_message, button["key"])[0], 409)
+    assert_status(im_app.client.post(form_path, json=rejected, headers=origin), 200)
+    assert len(observer.commands) == 1 and len(platform.updates) == before
+
+    newest = initial_version + 2
+    notify(newest)
+    waiting = im_app.client.get(
+        f"{IM}/history?kind=delivery&status=awaiting_code", headers=im_app.auth(site)
+    ).json()["items"]
+    (record,) = waiting
+    assert "刷新最新待办" in record["detail"]["reason"] and len(platform.updates) == before
+    observer.readable = False
+    assert_status(_post_click(im_app, config_id, platform, same_message, button["key"])[0], 404)
+    observer.readable = True
+    result, proof = _post_click(im_app, config_id, platform, same_message, button["key"])
+    assert_status(result, 200)
+    assert len(platform.updates) == before + 1 and len(observer.commands) == len(platform.sent) == 1
+    update = platform.updates[-1][1]
+    assert (
+        update["response_code"] == proof.response_code
+        and update["template_card"]["task_id"] == original.message
+    )
+    replay = im_app.client.post(
+        f"{IM}/callbacks/wecom/{config_id}",
+        content=proof.body,
+        headers=proof.headers,
+        params=proof.query,
+    )
+    assert_status(replay, 403)
+    assert_status(
+        _post_click(im_app, config_id, platform, current, current.wecom_approval_key())[0], 403
+    )
+    assert_status(im_app.client.post(form_path, json=rejected, headers=origin), 403)
+    assert len(platform.updates) == before + 1 and len(observer.commands) == 1
+
+    reopened = SentCard(original.message, update)
+    if final_action == "approve":
+        result, _ = _post_click(
+            im_app, config_id, platform, reopened, reopened.wecom_approval_key()
+        )
+    else:
+        unlocked, form_proof = _post_click(
+            im_app, config_id, platform, reopened, _wecom_form_button(reopened)
+        )
+        assert_status(unlocked, 200)
+        path = _form_path(reopened)
+        _form_login(im_app, path, platform)
+        expiry = (date.today() + timedelta(days=17)).isoformat()
+        result = im_app.client.post(
+            path,
+            json={"action": "exception", "reason": "按客户新承诺分批核对", "expires_on": expiry},
+            headers=origin,
+        )
+        assert platform.updates[-1][1]["response_code"] == form_proof.response_code
+        assert observer.commands[-1].expires_on == date.fromisoformat(expiry)
+    assert_status(result, 200)
+    assert (
+        len(observer.commands) == 2
+        and len(platform.updates) == before + 2
+        and len(platform.sent) == 1
+    )
+    assert observer.commands[-1].action == final_action and observer.commands[-1].version == newest
 
 
 def test_ac03_wecom_first_card_without_code_offers_accessible_detail(im_app: App) -> None:
@@ -866,3 +990,30 @@ def test_ac03_uncertain_update_keeps_original_card_protected(im_app: App, kind: 
     ).json()["items"]
     (pending,) = history
     assert pending["detail"]["replaces_id"] is not None
+
+
+def test_ac03_confirmed_newer_delivery_retires_failed_older_attempt(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("feishu"))
+    site, _, observer, _ = setup_card(im_app, platform)
+    card = observer.card
+    observer.card = card.model_copy(update={"version": 2, "fact_version": "fact-2"})
+    platform.token_offline = True
+    with pytest.raises(PlatformError):
+        im_app.app.state.im.notify(
+            Notification("im-old-failed", site, card.proposal_id, 2, card.assignee_id, "created")
+        )
+    platform.token_offline = False
+    observer.card = card.model_copy(update={"version": 3, "fact_version": "fact-3"})
+    im_app.app.state.im.notify(
+        Notification("im-new-visible", site, card.proposal_id, 3, card.assignee_id, "created")
+    )
+    records = im_app.client.get(
+        f"{IM}/history?kind=delivery&status=failed", headers=im_app.auth(site)
+    ).json()["items"]
+    (older,) = records
+    retry = im_app.client.post(
+        f"{IM}/deliveries/{older['detail']['card_id']}/retry", headers=im_app.auth(site)
+    )
+    assert_status(retry, 200)
+    assert retry.json()["delivery_status"] == "skipped"
+    assert len(platform.updates) == len(platform.sent) == 1

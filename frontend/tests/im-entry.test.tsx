@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { StrictMode } from 'react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { ImCardPage, ImOAuthCallback } from '../src/features/im/entry';
 import type { Api } from '../src/lib/api';
@@ -55,4 +55,25 @@ test('企微首发卡缺码时展示可用的原单入口', async () => {
   expect(await screen.findByRole('link', { name: '查看原单与证据' })).toHaveAttribute('href', path);
   expect(screen.queryByText('先在企微原卡点击「开启表单」')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
+});
+
+test('企微轻表单跳到同一原单后，暂时授权失败可重新发起', async () => {
+  const formPath = `/im/forms/${handle}`;
+  const detailPath = `/im/cards/${handle}/detail`;
+  const start = vi.fn().mockRejectedValueOnce(new Error('原单授权暂时不可用'))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  const api = vi.fn((path: string) => path === formPath ? Promise.resolve({
+    reference: '销售订单 HX-903', provider: 'wecom', actions: ['reject'],
+    needs_form_code: true, can_request_form_code: false, detail_path: detailPath,
+  }) : start(path));
+  function CurrentCard() {
+    return <ImCardPage key={handle} api={api as Api} handle={handle} detail={useLocation().pathname === detailPath} />;
+  }
+  render(<MemoryRouter initialEntries={[formPath]}><CurrentCard /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole('link', { name: '查看原单与证据' }));
+  expect(await screen.findByText('原单授权暂时不可用')).toBeVisible();
+  expect(screen.queryByText('原卡刷新凭证不可用')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '用办公平台授权' }));
+  await waitFor(() => expect(start.mock.calls).toEqual([[`${detailPath}/start`], [`${detailPath}/start`]]));
+  expect(screen.queryByText('原单授权暂时不可用')).not.toBeInTheDocument();
 });

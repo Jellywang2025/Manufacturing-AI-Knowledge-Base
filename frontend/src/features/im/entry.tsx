@@ -107,7 +107,13 @@ type CardForm = {
   detail_path?: string;
 };
 
-export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: string; detail?: boolean }) {
+type CardPageProps = { api: Api; handle: string; detail?: boolean };
+
+export function ImCardPage({ api, handle, detail = false }: CardPageProps) {
+  return <ImCardContent key={`${detail ? 'detail' : 'form'}:${handle}`} api={api} handle={handle} detail={detail} />;
+}
+
+function ImCardContent({ api, handle, detail }: Required<CardPageProps>) {
   const path = detail ? `/im/cards/${handle}/detail/start` : `/im/forms/${handle}`;
   const [data, setData] = useState<CardForm>();
   const [error, setError] = useState<string>();

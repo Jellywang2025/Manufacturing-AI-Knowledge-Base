@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.pagination import Filters, ListPage, counted_page
 from app.decision_ports import Provider
 from app.infra.db import Database
-from app.modules.im.models import ImConfig, ImDepartment, ImEmployee, ImHistory
+from app.modules.im.models import ImCard, ImConfig, ImDepartment, ImEmployee, ImHistory
 from app.modules.im.organization import (
     ActivationInput,
     Admin,
@@ -206,4 +206,12 @@ def history_detail(record_id: Id, admin: Admin, db: Database) -> dict[str, Any]:
     )
     if row is None:
         raise HTTPException(404, "记录不存在")
-    return history_view(row)
+    result = history_view(row)
+    card_id = row.detail.get("card_id")
+    if row.kind == "delivery" and isinstance(card_id, int):
+        result["delivery_status"] = db.scalar(
+            select(ImCard.status).where(
+                ImCard.id == card_id, ImCard.workspace_id == row.workspace_id
+            )
+        )
+    return result

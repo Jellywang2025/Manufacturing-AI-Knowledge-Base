@@ -214,6 +214,7 @@ def upgrade() -> None:
         sa.Column("credential", sa.Text(), nullable=True),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("status", sa.String(length=24), nullable=False),
+        sa.Column("reopen_action", sa.Boolean(), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(
             ["card_id"],

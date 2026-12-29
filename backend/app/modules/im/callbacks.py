@@ -269,8 +269,14 @@ def _decide(
     return {**result.model_dump(mode="json"), "refresh_status": status}
 
 
-def _enable_form(
-    db: Session, request: Request, config: ImConfig, card: ImCard, click: CardClick
+def _prepare_wecom_update(
+    db: Session,
+    request: Request,
+    config: ImConfig,
+    card: ImCard,
+    click: CardClick,
+    *,
+    from_receipt: bool,
 ) -> Response:
     _, _, _, initial = _bound_identity(
         db, card.id, config.id, card.employee_id, config.revision, click.member
@@ -280,23 +286,34 @@ def _enable_form(
         db, card.id, config.id, card.employee_id, config.revision, click.member, lock=True
     )
     if (
-        not can_request_form_code(card)
-        or not click.credential
+        not click.credential
         or not actor.allows("harness:decide")
         or actor.web_auth_version != initial.web_auth_version
     ):
+        raise denied()
+    receipt = db.scalar(select(ImReceipt).where(ImReceipt.card_id == card.id))
+    if from_receipt:
+        if receipt is None or not receipt.reopen_action or receipt.status != "refreshed":
+            raise denied()
+    elif not can_request_form_code(card) or receipt is not None:
         raise denied()
     latest = decisions(request.app).get(db, actor, card.proposal_id)
     if (
         latest.assignee_id != actor.user_id
         or latest.workspace_id != card.workspace_id
+        or latest.proposal_id != card.proposal_id
         or latest.version < card.version
         or (latest.version == card.version and latest.fact_version != card.fact_version)
-        or not (set(card.actions) & set(latest.actions) & {"reject", "exception"})
-        or db.scalar(select(ImReceipt.id).where(ImReceipt.card_id == card.id)) is not None
+        or "approve" not in latest.actions
         or update_slot(card, utc_now()) is not None
     ):
         raise HTTPException(409, "该原卡已更新或处置，请重新打开当前提案")
+    if receipt is not None:
+        decided_version = receipt.payload.get("version")
+        if not isinstance(decided_version, int) or latest.version <= decided_version:
+            raise HTTPException(409, "此提案暂无更新的待办")
+    elif not (set(card.actions) & set(latest.actions) & {"reject", "exception"}):
+        raise HTTPException(409, "当前提案没有可用表单")
     if card.form_code_key != click.request_key and not has_refresh_code(card, utc_now()):
         card.send_credential = request.app.state.credential_cipher.encrypt(click.credential)
         card.credential_expires_at = click.at + WECOM_RECEIPT_WINDOW
@@ -306,7 +323,7 @@ def _enable_form(
     if latest.version > card.version and has_refresh_code(card, utc_now()):
         # 旧卡按钮只给仍在聊天中显示的原卡取码，业务动作从不换绑至新版。
         notice = Notification(
-            f"im-form-code:{card.id}:{latest.version}",
+            f"im-card-code:{card.id}:{latest.version}",
             card.workspace_id,
             latest.proposal_id,
             latest.version,
@@ -384,8 +401,11 @@ def handle_callback(
     )
     if card is None:
         raise denied()
-    if kind == "wecom" and click.action == f"open-form-{card.handle}":
-        return _enable_form(db, request, config, card, click)
+    if kind == "wecom":
+        if click.action == f"open-form-{card.handle}":
+            return _prepare_wecom_update(db, request, config, card, click, from_receipt=False)
+        if click.action == f"refresh-latest-{card.handle}":
+            return _prepare_wecom_update(db, request, config, card, click, from_receipt=True)
     card, action = _action_card(db, kind, card, click)
     result = _submit(
         db,

@@ -11,11 +11,12 @@ from app.modules.im.delivery import (
     SEND_LEASE,
     WECOM_RECEIPT_WINDOW,
     finish_update_slot,
+    origin,
     update_slot,
 )
 from app.modules.im.models import ImCard, ImConfig, ImEmployee, ImReceipt
 from app.modules.im.organization import binding_context, history
-from app.modules.im.provider import Credentials, PlatformError
+from app.modules.im.provider import Credentials, PlatformError, ReceiptView
 from app.modules.system.models import as_utc, utc_now
 
 
@@ -122,15 +123,21 @@ def refreshed(app: FastAPI, receipt_id: int) -> str:
         claim = token_hex(16)
         card.send_claim, card.claim_until = claim, now + SEND_LEASE
         credentials = Credentials.read(config, app.state.credential_cipher)
-        remote_id, member = card.remote_id, employee.external_id
-        message = str(receipt.payload["message"])
+        remote_id = card.remote_id
+        view = ReceiptView(
+            employee.external_id,
+            card.handle,
+            card.reference,
+            origin(credentials.redirect) + f"/im/cards/{card.handle}/detail",
+            str(receipt.payload["message"]),
+        )
         credential = (
             app.state.credential_cipher.decrypt(receipt.credential) if receipt.credential else None
         )
         db.commit()
     status = "refreshed"
     try:
-        provider(app, credentials).refresh(remote_id, member, message, credential)
+        provider(app, credentials).refresh(remote_id, view, credential)
     except PlatformError as error:
         status = "uncertain" if error.uncertain else "failed"
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -145,6 +152,8 @@ def refreshed(app: FastAPI, receipt_id: int) -> str:
         ):
             if status in {"refreshed", "uncertain"}:
                 receipt.credential = None
+            if status == "refreshed" and credentials.provider == "wecom":
+                receipt.reopen_action = True
             _status(db, receipt, card, status)
             db.commit()
     return status

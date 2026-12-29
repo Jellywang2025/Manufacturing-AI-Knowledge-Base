@@ -4,12 +4,12 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.decision_ports import DecisionsPort, Notification, ProposalCard
 from app.modules.im.adapters import provider
-from app.modules.im.models import ImCard, ImConfig, ImEmployee
+from app.modules.im.models import ImCard, ImConfig, ImEmployee, ImReceipt
 from app.modules.im.organization import binding_context, history
 from app.modules.im.provider import CardView, Credentials, PlatformError, RemoteCard
 from app.modules.otc.models import Commitment
@@ -226,14 +226,13 @@ class Delivery:
                 )
                 db.add(row)
             elif (
-                row.status == "sent"
+                row.status in {"sent", "skipped"}
                 or row.config_revision != config.revision
                 or row.binding_revision != employee.revision
             ):
                 return
-            if row.status == "read_latest" or (
-                row.status == "review_required"
-                and (previous is None or update_slot(previous, now) is not None)
+            if row.status == "review_required" and (
+                previous is None or update_slot(previous, now) is not None
             ):
                 return
             if previous is None and (
@@ -267,7 +266,19 @@ class Delivery:
                     return
                 if config.provider == "wecom":
                     if not has_refresh_code(previous, now):
-                        can_request = can_request_form_code(previous)
+                        receipt = db.scalar(
+                            select(ImReceipt).where(ImReceipt.card_id == previous.id)
+                        )
+                        if (
+                            receipt is not None
+                            and receipt.reopen_action
+                            and receipt.status == "refreshed"
+                        ):
+                            _needs_review(
+                                db, row, "awaiting_code", "请在当前企微回执点击「刷新最新待办」"
+                            )
+                            return
+                        can_request = receipt is None and can_request_form_code(previous)
                         _needs_review(
                             db,
                             row,
@@ -368,6 +379,18 @@ class Delivery:
                         result.credential
                     )
                     card.credential_expires_at = sent_at + WECOM_RECEIPT_WINDOW
+                db.execute(
+                    update(ImCard)
+                    .where(
+                        ImCard.config_id == card.config_id,
+                        ImCard.proposal_id == card.proposal_id,
+                        ImCard.user_id == card.user_id,
+                        ImCard.version < card.version,
+                        ImCard.status.in_(("awaiting_code", "failed")),
+                        ImCard.remote_id.is_(None),
+                    )
+                    .values(status="skipped")
+                )
             history(
                 db,
                 card.workspace_id,

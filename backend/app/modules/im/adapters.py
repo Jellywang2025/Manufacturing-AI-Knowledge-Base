@@ -17,6 +17,7 @@ from app.modules.im.provider import (
     IdentityDenied,
     ImProviderPort,
     PlatformError,
+    ReceiptView,
     RemoteCard,
     VendorHttp,
     card_auth,
@@ -254,12 +255,12 @@ class Feishu(VendorHttp):
         )
         return RemoteCard(remote_id)
 
-    def refresh(self, remote_id: str, member: str, message: str, credential: str | None) -> None:
+    def refresh(self, remote_id: str, view: ReceiptView, credential: str | None) -> None:
         self.call(
             "PATCH",
             FEISHU + "/im/v1/messages/" + quote(remote_id, safe=""),
             headers=card_auth(self.tenant_token),
-            data={"content": _feishu_card("处置回执", message)},
+            data={"content": _feishu_card("处置回执", view.message)},
         )
 
     def callback(
@@ -410,8 +411,8 @@ class Dingtalk(VendorHttp):
         )
         return RemoteCard(external_id(result["result"]["outTrackId"]))
 
-    def refresh(self, remote_id: str, member: str, message: str, credential: str | None) -> None:
-        self._update(remote_id, {"status": message, "approveVisible": "false", "formUrl": ""})
+    def refresh(self, remote_id: str, view: ReceiptView, credential: str | None) -> None:
+        self._update(remote_id, {"status": view.message, "approveVisible": "false", "formUrl": ""})
 
     def replace(self, remote_id: str, view: CardView, credential: str | None) -> RemoteCard:
         self._update(remote_id, self._parameters(view))
@@ -545,8 +546,22 @@ class Wecom(VendorHttp):
             raise PlatformError()
         return RemoteCard(view.handle, result.get("response_code"))
 
-    def refresh(self, remote_id: str, member: str, message: str, credential: str | None) -> None:
-        self._update(member, credential, {"button": {"replace_name": message[:24]}})
+    def refresh(self, remote_id: str, view: ReceiptView, credential: str | None) -> None:
+        receipt = {
+            "card_type": "button_interaction",
+            "main_title": {"title": "处置回执", "desc": view.reference[:44]},
+            "sub_title_text": view.message[:160],
+            "card_action": {"type": 1, "url": view.detail_url},
+            "button_list": [
+                {
+                    "type": 0,
+                    "text": "刷新最新待办",
+                    "style": 2,
+                    "key": f"refresh-latest-{view.handle}",
+                }
+            ],
+        }
+        self._update(view.external_id, credential, {"template_card": receipt})
 
     def replace(self, remote_id: str, view: CardView, credential: str | None) -> RemoteCard:
         updated = self._update(
