@@ -23,6 +23,8 @@ DELIVERY_CONTRACT = "HX-HT-DELIVERY"
 DELIVERY_ORDER = "HX-SO-DELIVERY"
 FIRST_CLAIM_CONTRACT = "HX-HT-CASH-A"
 SECOND_CLAIM_CONTRACT = "HX-HT-CASH-B"
+FIRST_CLAIM_ORDER = "HX-SO-CASH-A"
+SECOND_CLAIM_ORDER = "HX-SO-CASH-B"
 RECEIPT_NO = "HX-BANK-500000"
 PAYER = "华兴样例客户乙关联付款公司"
 
@@ -33,27 +35,27 @@ def additional_otc_rows(
     sales, finance = users["sales-clerk"], users["finance-clerk"]
     signed = (today - timedelta(days=15)).isoformat()
     due = (today + timedelta(days=75)).isoformat()
-    promised = (today + timedelta(days=7)).isoformat()
     new_contracts = (
-        (DELIVERY_CONTRACT, "HX-C01", "framework", 120_000, 100, sales),
-        (FIRST_CLAIM_CONTRACT, "HX-C02", "direct", 300_000, 60, finance),
-        (SECOND_CLAIM_CONTRACT, "HX-C02", "direct", 200_000, 40, finance),
+        (DELIVERY_CONTRACT, DELIVERY_ORDER, "HX-C01", "framework", 120_000, 100, sales, 7, "HX-CRM-DELIVERY"),
+        (FIRST_CLAIM_CONTRACT, FIRST_CLAIM_ORDER, "HX-C02", "direct", 300_000, 60, finance, 35, None),
+        (SECOND_CLAIM_CONTRACT, SECOND_CLAIM_ORDER, "HX-C02", "direct", 200_000, 40, finance, 35, None),
     )
     invoices = tuple(
-        (f"HX-INV-AC03-{index}", contract, DELIVERY_ORDER if owner is sales else None, signed, amount)
-        for index, (contract, _, _, amount, _, owner) in enumerate(new_contracts, start=1)
+        (f"HX-INV-AC03-{index}", contract, order, signed, amount)
+        for index, (contract, order, _, _, amount, *_) in enumerate(new_contracts, start=1)
     )
     return {
         "hx_contracts": tuple(
             (contract, customer, kind, signed, amount, quantity,
              "签约后90天", signed, due, amount, owner.id, owner.dept_id)
-            for contract, customer, kind, amount, quantity, owner in new_contracts
+            for contract, _, customer, kind, amount, quantity, owner, *_ in new_contracts
         ),
         "hx_opportunities": (("HX-CRM-DELIVERY", "HX-C01", DELIVERY_CONTRACT, "已签约"),),
-        "hx_sales_orders": ((
-            DELIVERY_ORDER, DELIVERY_CONTRACT, "HX-CRM-DELIVERY", "HX-C01", "HX-P01",
-            100, 120_000, promised, sales.id, sales.dept_id, None, None, None,
-        ),),
+        "hx_sales_orders": tuple(
+            (order, contract, opportunity, customer, "HX-P01", quantity, amount,
+             (today + timedelta(days=days)).isoformat(), owner.id, owner.dept_id, None, None, None)
+            for contract, order, customer, _, amount, quantity, owner, days, opportunity in new_contracts
+        ),
         "hx_invoices": invoices,
         "hx_payments": tuple(
             (f"HX-PAY-AC03-{index}", invoice, contract, signed, 0)

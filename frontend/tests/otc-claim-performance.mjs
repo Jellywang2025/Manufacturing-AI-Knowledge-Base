@@ -18,14 +18,15 @@ assert(/^\/assets\/[^/]+\.js$/.test(requiredEntry), '需要本轮生产构建的
 const workspace = env('WORKSPACE');
 const dedicatedDirectory = env('ARTIFACTS');
 const smoke = process.env.MAKB_OTC_MODE === 'smoke';
-assert(!process.env.MAKB_OTC_MODE || smoke, 'MAKB_OTC_MODE 只允许省略或指定 smoke');
+const journey = process.env.MAKB_OTC_MODE === 'journey';
+assert(!process.env.MAKB_OTC_MODE || smoke || journey, 'MAKB_OTC_MODE 只允许省略、smoke 或 journey');
 const resultPath = new URL('/analysis/commitments', origin);
 resultPath.searchParams.set('workspace', workspace);
 const { chromium } = createRequire(import.meta.url)(env('PLAYWRIGHT'));
 const browser = await chromium.launch({ executablePath: env('CHROME'), headless: true });
 const tag = randomUUID().slice(0, 12);
 const report = {
-  mode: smoke ? 'smoke' : 'formal',
+  mode: journey ? 'journey' : smoke ? 'smoke' : 'formal',
   workspace, tag, buildEntry: requiredEntry, cold: [], warmup: [], single: [], concurrent: [],
   thresholds: { single: [1000, 1500, 2000], concurrent: [2000, 3000, 5000] },
   errors: [],
@@ -38,7 +39,7 @@ const checkedJson = async (response, status) => {
   return response.json();
 };
 
-async function login(suffix) {
+async function login(suffix, tab = '第三方代付认领', permission = 'otc:claim:write') {
   const page = await browser.newPage();
   const started = performance.now();
   const document = await page.goto(resultPath.href);
@@ -47,7 +48,7 @@ async function login(suffix) {
   await page.getByLabel('密码', { exact: true }).fill(env(`PASSWORD_${suffix}`));
   await button(page, '登录').click();
   await page.getByRole('heading', { name: '对外交付承诺与代付认领' }).waitFor();
-  await page.getByRole('tab', { name: '第三方代付认领', exact: true }).click();
+  await page.getByRole('tab', { name: tab, exact: true }).click();
   await page.getByLabel('筛选列表', { exact: true }).waitFor();
   const initial = await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => new URL(entry.name).pathname));
   assert(initial.includes(requiredEntry), 'Chrome 未加载本轮生产入口');
@@ -58,14 +59,14 @@ async function login(suffix) {
   const headers = { ...auth, 'X-Workspace-Id': workspace };
   const profile = await checkedJson(await page.request.get(new URL('/api/v1/auth/me', origin).href, { headers }), 200);
   assert.equal(String(profile.workspace_id), workspace);
-  assert(profile.permissions.includes('otc:claim:write'));
+  assert(profile.permissions.includes(permission));
   report.cold.push({ session: suffix, loginAndRouteMs: performance.now() - started });
   return { page, headers };
 }
 
 const api = (path) => new URL('/api/v1/otc' + path, origin).href;
 
-async function openClaim({ page }, number, evidence, contracts) {
+async function openClaim({ page }, number, evidence, contracts, amounts = contracts.map((contract) => contract.amount)) {
   await page.getByLabel('筛选列表', { exact: true }).fill(number);
   await button(page, number).click();
   await button(page, '拆单认领').click();
@@ -75,7 +76,7 @@ async function openClaim({ page }, number, evidence, contracts) {
     await field.fill(contract.contract_no);
     const choice = page.getByRole('option', { name: new RegExp(`^${contract.contract_no} · `) });
     await choice.click();
-    await page.getByLabel(`分摊金额 ${index + 1}（元）`, { exact: true }).fill(contract.amount);
+    await page.getByLabel(`分摊金额 ${index + 1}（元）`, { exact: true }).fill(amounts[index]);
   }
   // 同一 Chrome 文档内由提交点击触发，待界面提交结果后再采下一帧。
   await page.evaluate(() => {
@@ -197,10 +198,80 @@ function summarize(records, label, sampleSize) {
   };
 }
 
+async function salesJourney({ page, headers }) {
+  assert.equal(await page.getByRole('tab', { name: '第三方代付认领', exact: true }).count(), 0);
+  for (const title of ['供应商确认交期', '工厂预计完工日', '物流在途日', '客户收货承诺日']) {
+    await page.getByRole('columnheader', { name: title, exact: true }).waitFor();
+  }
+  await button(page, 'HX-SO-DELIVERY').click();
+  await button(page, '登记协商改期').click();
+  const day = new Date(env('BUSINESS_DATE'));
+  day.setUTCDate(day.getUTCDate() + 12);
+  const next = day.toISOString().slice(0, 10);
+  const letter = `华兴采购协商改期书面函 ${tag}`;
+  await page.getByLabel('新客户收货承诺日', { exact: true }).fill(next);
+  await page.getByLabel('客户书面依据', { exact: true }).fill(letter);
+  await button(page, '保存').click();
+  await page.getByText(letter, { exact: true }).waitFor();
+  const first = page.getByRole('row').filter({ has: page.getByRole('cell', { name: '01', exact: true }) });
+  await first.getByRole('button', { name: '录入进度', exact: true }).click();
+  await page.getByLabel('已发量', { exact: true }).fill('35');
+  await page.getByLabel('已签收量', { exact: true }).fill('25');
+  await page.getByLabel('签收或发货依据', { exact: true }).fill(`华兴签收材料 ${tag}`);
+  await button(page, '保存').click();
+  await first.getByRole('cell', { name: '35', exact: true }).waitFor();
+  assert.equal(await first.getByRole('cell', { name: '25', exact: true }).count(), 2);
+  const list = await checkedJson(await page.request.get(api('/commitments?q=HX-SO-DELIVERY'), { headers }), 200);
+  assert.equal(list.length, 1);
+  const detail = await checkedJson(await page.request.get(api(`/commitments/${list[0].id}`), { headers }), 200);
+  assert.equal(detail.customer_promised_receipt_date, next);
+  assert.equal(detail.reschedules.at(-1).evidence_reference, letter);
+  assert.equal(detail.is_breached, false);
+  assert.equal(detail.segments[0].pending_quantity, 25);
+  report.salesJourney = 'pass';
+  await save();
+}
+
+async function financeJourney(first, contracts) {
+  const { page, headers } = first;
+  assert.equal(await page.getByRole('tab', { name: '对外交付承诺', exact: true }).count(), 0);
+  const number = 'HX-BANK-500000';
+  const rows = await checkedJson(await page.request.get(api(`/bank-receipts?bank_transaction_no=${number}`),
+    { headers }), 200);
+  assert.equal(rows.length, 1);
+  const [receipt] = rows;
+  assert.equal(receipt.status, 'unclaimed');
+  await openClaim(first, number, '华兴代付书面委托 · 超额对照', contracts, ['300000.00', '200000.01']);
+  const rejected = await submit(first, receipt.id);
+  assert.equal(rejected.http, 409);
+  assert.equal(rejected.result, 'conflict');
+  assert.deepEqual(await checkedJson(await page.request.get(api(`/bank-receipts/${receipt.id}/claims`),
+    { headers }), 200), []);
+  await closeResult(first, rejected.result);
+  await openClaim(first, number, '华兴集团代付书面委托', contracts);
+  const accepted = await submit(first, receipt.id);
+  assert.equal(accepted.http, 201);
+  assert.equal(accepted.result, 'success');
+  await verify(first, receipt.id, contracts);
+  await closeResult(first, accepted.result);
+  await button(page, '登记银行流水').click();
+  await page.getByLabel('银行流水号', { exact: true }).fill(number);
+  await page.getByLabel('到账日期', { exact: true }).fill(env('BUSINESS_DATE'));
+  await page.getByLabel('实到金额（元）', { exact: true }).fill('500000.00');
+  await page.getByLabel('付款主体', { exact: true }).fill('华兴样例客户乙关联付款公司');
+  await page.getByLabel('银行回单依据', { exact: true }).fill('重复导入对照回单');
+  const result = page.waitForResponse((reply) => reply.url() === api('/bank-receipts')
+    && reply.request().method() === 'POST', { timeout: 10_000 });
+  await button(page, '保存银行流水').click();
+  assert.equal((await result).status(), 409);
+  await page.getByRole('alert').filter({ hasText: '该银行流水号已登记' }).waitFor();
+  await verify(first, receipt.id, contracts);
+  report.financeJourney = 'pass';
+  await save();
+}
+
 try {
   const first = await login('A');
-  const second = await login('B');
-  assert.notEqual(first.headers.Authorization, second.headers.Authorization);
   const contracts = await Promise.all([['HX-HT-CASH-A', '300000.00'], ['HX-HT-CASH-B', '200000.00']].map(
     async ([number, amount]) => {
       const matches = await checkedJson(await first.page.request.get(api(`/claim-contracts?q=${number}`),
@@ -210,24 +281,32 @@ try {
       return { ...matches[0], amount };
     },
   ));
-  const count = smoke ? 1 : 100;
-  if (!smoke) {
-    for (let index = 1; index <= 5; index++) await sample('warmup', first, undefined, contracts, index);
-    for (let index = 6; index <= 10; index++) await sample('warmup', first, second, contracts, index);
-  }
-  for (let index = 1; index <= count; index++) await sample('single', first, undefined, contracts, index);
-  for (let index = 1; index <= count; index++) await sample('concurrent', first, second, contracts, index);
-  report.summary = {
-    single: summarize(report.single, 'A', count),
-    concurrentA: summarize(report.concurrent, 'A', count),
-    concurrentB: summarize(report.concurrent, 'B', count),
-  };
-  assert.equal(report.errors.length, 0, '至少一笔失败，详见原始样本');
-  if (!smoke) {
-    for (const [group, summary] of Object.entries(report.summary)) {
-      const limits = report.thresholds[group === 'single' ? 'single' : 'concurrent'];
-      assert(summary.complete && summary.p95 <= limits[0] && summary.p99 <= limits[1] && summary.max <= limits[2],
-        `${group} 未满足正式性能门槛`);
+  if (journey) {
+    const sales = await login('SALES', '对外交付承诺', 'otc:commitment:write');
+    await salesJourney(sales);
+    await financeJourney(first, contracts);
+  } else {
+    const second = await login('B');
+    assert.notEqual(first.headers.Authorization, second.headers.Authorization);
+    const count = smoke ? 1 : 100;
+    if (!smoke) {
+      for (let index = 1; index <= 5; index++) await sample('warmup', first, undefined, contracts, index);
+      for (let index = 6; index <= 10; index++) await sample('warmup', first, second, contracts, index);
+    }
+    for (let index = 1; index <= count; index++) await sample('single', first, undefined, contracts, index);
+    for (let index = 1; index <= count; index++) await sample('concurrent', first, second, contracts, index);
+    report.summary = {
+      single: summarize(report.single, 'A', count),
+      concurrentA: summarize(report.concurrent, 'A', count),
+      concurrentB: summarize(report.concurrent, 'B', count),
+    };
+    assert.equal(report.errors.length, 0, '至少一笔失败，详见原始样本');
+    if (!smoke) {
+      for (const [group, summary] of Object.entries(report.summary)) {
+        const limits = report.thresholds[group === 'single' ? 'single' : 'concurrent'];
+        assert(summary.complete && summary.p95 <= limits[0] && summary.p99 <= limits[1] && summary.max <= limits[2],
+          `${group} 未满足正式性能门槛`);
+      }
     }
   }
   report.outcome = 'pass';

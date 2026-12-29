@@ -16,7 +16,7 @@ def test_huaxing_sales_and_finance_work_from_their_own_originals(
             f"{API}/workspaces/sandbox/otc", headers=headers(token),
             json={"code": "hx-commitments"},
         )
-        assert_status(created, 201)
+        assert created.status_code == 201, created.json().get("detail", "华兴沙箱未成功创建")
         workspace = created.json()["workspace"]["id"]
         today = date.fromisoformat(created.json()["business_date"])
         accounts = {row["role"]: row for row in created.json()["accounts"]}
@@ -53,6 +53,17 @@ def test_huaxing_sales_and_finance_work_from_their_own_originals(
         assert record["reschedules"][0]["id"] == meeting.json()["id"]
         assert record["segments"][0]["pending_quantity"] == 25
         assert record["segments"][0]["signed_quantity"] == 25
+        panorama = f"{API}/workspaces/{workspace}/history"
+        response = client.get(panorama, headers=sales, params={
+            "category": "business", "kind": "otc_commitment_reschedule", "status": "negotiated",
+        })
+        assert_status(response, 200)
+        (history,) = response.json()["items"]
+        assert history["id"] == meeting.json()["id"]
+        reread = client.get(history["detail_url"], headers=sales)
+        assert_status(reread, 200)
+        assert reread.json()["reschedules"][0]["evidence_reference"] == "华兴采购书面改期函一号"
+        assert_status(client.get(history["detail_url"], headers=finance), 403)
 
         response = client.get(receipts, headers=finance, params={"bank_transaction_no": "HX-BANK-500000"})
         assert_status(response, 200)
@@ -78,8 +89,23 @@ def test_huaxing_sales_and_finance_work_from_their_own_originals(
         assert {line["contract_no"]: line["amount"] for line in group["allocations"]} == {
             "HX-HT-CASH-A": "300000.00", "HX-HT-CASH-B": "200000.00",
         }
+        response = client.get(panorama, headers=finance, params={
+            "category": "business", "kind": "otc_bank_claim", "status": "claimed",
+        })
+        assert_status(response, 200)
+        (history,) = response.json()["items"]
+        assert history["id"] == confirmed.json()["id"]
+        reread = client.get(history["detail_url"], headers=finance)
+        assert_status(reread, 200)
+        assert reread.json()[0]["allocations"] == group["allocations"]
+        assert_status(client.get(history["detail_url"], headers=sales), 403)
         response = client.get(f"{API}/analysis/overview", headers=headers(token, workspace))
         assert_status(response, 200)
+        assert {row["sales_order_no"]: row["labels"] for row in response.json()["orders"]} == {
+            "SO-001": ["已确认延期", "发收有差异"], "SO-002": ["缺签收凭据"],
+            "HX-SO-DELIVERY": ["临期未发齐"],
+            "HX-SO-CASH-A": [], "HX-SO-CASH-B": [],
+        }
         kpis = response.json()["kpis"]
         assert Decimal(kpis["confirmed_overdue_amount"]) == Decimal("180000.01")
         assert Decimal(kpis["insufficient_evidence_amount"]) == 1_200_000
