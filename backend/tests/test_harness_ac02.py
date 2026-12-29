@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.policy import background_web_context
 from app.decision_ports import RiskFacts, RuleResult
 from app.infra.raw_warehouse import RawWorkspace
-from app.infra.worker_queue import Queue, Task
+from app.infra.worker_queue import Queue, Task, utc_now
 from app.main import create_app
 from app.modules.harness import assembly, sandbox, worker
 from app.modules.harness.events import KIND
@@ -857,6 +857,10 @@ def test_approval_samples_clock_after_publication_lock(case: Case, monkeypatch):
 def test_configured_mock_mq_with_independent_worker(case: Case, monkeypatch, tmp_path: Path):
     if not case.native:
         pytest.skip("独立 Worker 路由需父会话生产装配")
+    # 先消费沙箱在业务日中午创建的模拟事件。跨进程领取和租约均使用系统时钟。
+    case.drain()
+    monkeypatch.setattr(case.app.state, "harness_clock", utc_now)
+    assert_status(case.client.post(f"{API}/harness/scan", headers=case.chair), 202)
     monkeypatch.setenv("HARNESS_EVENT_TRANSPORT", "mock")
     monkeypatch.setenv("HARNESS_MOCK_MQ_DIR", str(tmp_path / "broker"))
     claim = Queue(case.sessions, lease_seconds=45).claim(kinds=(KIND,))
@@ -871,6 +875,7 @@ def test_configured_mock_mq_with_independent_worker(case: Case, monkeypatch, tmp
         task = db.get_one(Task, claim.id)
         assert task.state == "SUCCEEDED", task.error
         event = db.get_one(Outbox, claim.payload["outbox_id"])
+        assert event.event_type == "source.manual"
         assert event.completed_at is not None and event.payload["broker_sent"] is True
         (message,) = (tmp_path / "broker" / str(case.workspace)).glob("*.json")
         body = loads(message.read_text(encoding="utf-8"))
