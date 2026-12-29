@@ -18,6 +18,7 @@ class AuditActionRegistry:
 
     enterprise_mcp_calls: tuple[str, ...]
     governance_tools: Mapping[str, str] = field(default_factory=dict)
+    module_actions: Mapping[str, str] = field(default_factory=dict)
 
     def label(self, action: str) -> str:
         if action in _ACTIONS:
@@ -29,7 +30,7 @@ class AuditActionRegistry:
                 if prefix == "mcp.fde." and operation.startswith("call."):
                     event = self.governance_tools.get(operation.removeprefix("call."), event)
                 return f"{label} · {event} · {_OUTCOMES.get(outcome, '历史记录')}"
-        return "历史业务操作"
+        return self.module_actions.get(action, "历史业务操作")
 
 
 _ACTIONS = {
