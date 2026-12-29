@@ -1,9 +1,26 @@
 """三种处置入口必须遵守同一动作约束。"""
 
-import pytest
-from pydantic import ValidationError
+from typing import cast
 
-from app.decision_ports import DecisionCommand
+import pytest
+from fastapi import FastAPI, HTTPException
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from app.core.policy import background_web_context, current_web_operation_condition
+from app.decision_ports import DecisionCommand, fresh_actor
+from app.modules.system.models import DataScope
+from tests.test_system_contract import (
+    OpenClient,
+    admin_token,
+    create_department,
+    create_employee,
+    create_role,
+    create_workspace,
+    employee_payload,
+    headers,
+    role_payload,
+)
 
 
 @pytest.mark.parametrize("fields", [
@@ -34,3 +51,36 @@ def test_decision_actions(fields):
 def test_invalid_decision_parameters(fields):
     with pytest.raises(ValidationError):
         DecisionCommand.model_validate({"version": 1, "fact_version": "r1", **fields})
+
+
+def test_locked_recheck_preserves_selected_roles(
+    open_client: OpenClient, isolated_env: dict[str, str],
+) -> None:
+    with open_client() as client:
+        admin = admin_token(client, isolated_env)
+        workspace_id = create_workspace(client, admin, "split", "双轨工厂")["id"]
+        auth = headers(admin, workspace_id)
+        dept = create_department(client, auth, "销售部")
+        read, edit = "otc:commitment:read", "otc:commitment:write"
+        local = create_role(client, auth, role_payload("ALL", permissions=[edit]))["id"]
+        selected = create_role(client, auth, role_payload("DEPT_ONLY", permissions=[read]))["id"]
+        employee = employee_payload("limited-sales", dept["id"], selected)
+        actor = create_employee(client, auth, {**employee, "role_ids": [local, selected]})
+        with cast(FastAPI, client.app).state.session_factory() as db:
+            full = background_web_context(db, workspace_id, actor["id"])
+            limited = background_web_context(
+                db, workspace_id, actor["id"], role_limit=(selected,),
+            )
+            assert not background_web_context(db, workspace_id, actor["id"], role_limit=()).role_ids
+            checked = fresh_actor(db, limited, read, enterprise_only=True)
+            assert checked.role_ids == (selected,)
+            assert checked.data_scope == DataScope.DEPT_ONLY
+            assert checked.allowed_dept_ids == {dept["id"]}
+            assert checked.permissions == {read}
+            assert not db.scalar(select(current_web_operation_condition(
+                limited, read, all_company=True,
+            )))
+            with pytest.raises(HTTPException) as denied:
+                fresh_actor(db, limited, edit)
+            assert denied.value.status_code == 403
+            assert fresh_actor(db, full, edit).data_scope == DataScope.ALL

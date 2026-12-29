@@ -246,6 +246,7 @@ def current_web_operation_condition(
             .where(
                 UserRole.user_id == context.user_id,
                 Role.workspace_id == context.workspace_id,
+                Role.id.in_(context.role_ids),
                 Role.data_scope == DataScope.ALL,
                 Role.is_active,
                 Role.deleted_at.is_(None),
@@ -412,6 +413,7 @@ def _build_context(
     *,
     web_auth_version: int | None = None,
     web_session_id: str | None = None,
+    role_limit: tuple[int, ...] | None = None,
 ) -> PermissionContext:
     admin = bool(user and user.is_fde_admin and token is None)
     user_id = user.id if user else None
@@ -425,6 +427,8 @@ def _build_context(
         else:
             rows = db.execute(_MEMBER_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "role_user": user_id})
         for id_, name, scope, permission in rows:
+            if role_limit is not None and id_ not in role_limit:
+                continue
             roles[id_] = name, DataScope(scope)
             if permission is not None:
                 permissions.add(permission)
@@ -543,6 +547,7 @@ def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionCon
 
 def background_web_context(
     db: Session, workspace_id: int, user_id: int, *, auth_version: int | None = None,
+    role_limit: tuple[int, ...] | None = None,
 ) -> PermissionContext:
     """从服务端登记的操作者重建当前权限，短期请求还必须匹配原会话版本。"""
     user = db.get(User, user_id, populate_existing=True)
@@ -554,7 +559,10 @@ def background_web_context(
     if (not user.is_fde_admin and user.workspace_id != workspace_id
             or db.get(Workspace, workspace_id) is None):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version)
+    return _build_context(
+        db, workspace_id, user, None,
+        web_auth_version=user.auth_version, role_limit=role_limit,
+    )
 
 
 def require_current_web_session(context: PermissionContext, user: User | None) -> None:
@@ -600,7 +608,9 @@ def require_fresh_web_authority(
     if (
         user.workspace_id != context.workspace_id
         or permission is None
-        or not _build_context(db, context.workspace_id, user, None).allows(permission)
+        or not _build_context(
+            db, context.workspace_id, user, None, role_limit=context.role_ids,
+        ).allows(permission)
     ):
         raise HTTPException(403, "当前账号缺少操作权限")
     return user

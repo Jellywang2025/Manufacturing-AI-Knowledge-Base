@@ -31,7 +31,15 @@
 
 ## 共同权限和并发守卫
 
+**并行交接补充（2026-12-29）**。激活时选定当前企业成员已拥有的非空有效角色子集，核对 DataScope 与选中角色的实际范围。OAuth 与 IM 回调仅在该子集内授权，密码登录保留原有角色。服务端核验绑定后把角色上限传入 `_build_context` 或 `background_web_context` 的 `role_limit`，不能信任前端角色。所有查询、重读和提交只使用本次上下文中仍有效的角色。组织与身份变更需回收已失效的授权。
+
 入口核验原凭证与所选空间，所有查询注入 PermissionContext 与 DataScope，原单权限与卡权限取交集。任何决策先按授权范围限定目标，再锁定提案或资产行，重新装载；取得业务锁后才锁操作者并调用 fresh_actor 重建权限，IM 同时执行本地绑定复查，禁止等锁前锁住用户导致撤权不能提交。再重读可见来源、当前有效版本与关键事实，必要时锁源或用原子条件写入确保提交一致。变更或已处置返回 409，提示重算或已处理。源变更与审批保持统一锁序，避免循环等待。失败先回滚业务事务再记录拒绝审计，绝不泄露不可见明细。任何外部 HTTP 均在释放数据库事务和锁后发出。回放、重试与并发均须验证没有重复下游写入。
+
+### 规则变更和受保护测试的交界
+
+- S1 行业回款默认条件为未收金额至少 10 万元且逾期天数不小于 −3。重点承诺必须明确 `priority=true`，且 `days_late>0` 或 `promise_invalid=true`。S2 通过 0030 在承诺登记和编辑增加可选重点标记，既有未知值保持空值。行业默认是可覆盖的规则，禁止固化在 Harness 中。
+- 生效规则或本单特批改变时，S1 在提交前执行 `db.info.setdefault("harness_rule_changes", set()).add((workspace_id, risk))`。S2 在当前应用的会话工厂同事务登记来源版本和 Outbox，提交与回滚均清理。草案不触发，特批到期实时判断。Worker 在现有维护周期调用 `harness.worker.queue_due(app, queue)`。
+- 测试在启动消费前通过华兴正式入口建立工作空间，绑定 chair，调用扫描，再由生产队列消费 `harness_event` 直至无立即任务，捕获原卡。用销售专员在等锁期间 PATCH `/otc/commitments/{id}` 将 priority 改为 false，核对旧卡失效。按空间和提案检查 `harness_outbox` 中 `event_type=proposal.approved` 的唯一 event_id 和 `harness.decision.denied` 拒绝审计。重复回调与不同入口竞争分别验证。
 
 ## 上线前真机联调清单
 
