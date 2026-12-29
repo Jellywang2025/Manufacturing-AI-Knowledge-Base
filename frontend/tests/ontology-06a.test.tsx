@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from 'antd';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { FormsPage } from '../src/features/ontology/open/FormsPage';
@@ -52,15 +52,17 @@ describe('AC-02 开放本体', () => {
     expect(within(area).getByText('payment_date')).toBeVisible();
   });
 
-  it('候选定义显示名相同时仍能看见编号与聚合规则差异', () => {
+  it('候选定义显示名相同时仍能看见编号与聚合规则差异', async () => {
     render(<MetricVersionDiff version={{
       candidate: 'new_total', definition: '净回款', expression: 'sum(payment_amount,payment_date)',
       previous_candidate: 'old_total', old_definition: '净回款', previous_expression: 'sum_positive(payment_amount,payment_date)',
     }} />);
     const diff = screen.getByRole('region', { name: '变更对比' });
-    expect(diff).toHaveTextContent('old_total');
-    expect(diff).toHaveTextContent('new_total');
-    expect(diff).toHaveTextContent('sum_positive(payment_amount,payment_date)');
-    expect(diff).toHaveTextContent('sum(payment_amount,payment_date)');
+    await waitFor(() => {
+      expect(diff).toHaveTextContent('old_total');
+      expect(diff).toHaveTextContent('new_total');
+      expect(diff).toHaveTextContent('sum_positive(payment_amount,payment_date)');
+      expect(diff).toHaveTextContent('sum(payment_amount,payment_date)');
+    });
   });
 });
