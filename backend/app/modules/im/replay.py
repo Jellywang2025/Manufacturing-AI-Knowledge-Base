@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import AwareDatetime, JsonValue, TypeAdapter
 from sqlalchemy.orm import Session
 
+from app.core.policy import require_fresh_web_authority
 from app.decision_ports import Risk, RiskFacts, RuleAssetsPort, RuleResult
 from app.infra.db import Database
 from app.modules.im.organization import Admin, history
@@ -184,6 +185,7 @@ def replay(form: ReplayInput, admin: Admin, db: Database, request: Request) -> d
         )
         else "failed"
     )
+    require_fresh_web_authority(db, admin)
     report = history(
         db,
         workspace,

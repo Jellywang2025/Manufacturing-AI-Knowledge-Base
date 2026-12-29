@@ -13,7 +13,11 @@ from sqlalchemy import Select, literal, select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import HistoryFilters, Page
-from app.core.policy import PermissionContext, current_web_credential_condition
+from app.core.policy import (
+    PermissionContext,
+    current_web_credential_condition,
+    require_fresh_web_authority,
+)
 from app.modules.knowledge import service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.ocr_release import other_labeled_field_lines
@@ -137,6 +141,9 @@ def writable_document(
         db.scalar(select(Document.id).where(Document.id == document_id).with_for_update())
     if not db.scalar(select(current_operation_condition(context, MANAGE))):
         raise service.unavailable()
+    if lock:
+        # 空间和资料行锁之后再锁定原会话。外部识别、原件读取走无锁分支。
+        require_fresh_web_authority(db, context, MANAGE)
     return service.readable_document(db, context, document_id)
 
 

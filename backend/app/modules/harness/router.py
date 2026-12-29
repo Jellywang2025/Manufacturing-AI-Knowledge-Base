@@ -12,6 +12,7 @@ from app.decision_ports import (
     DecisionReceipt,
     ProposalCard,
     Risk,
+    fresh_actor,
 )
 from app.infra.db import Database
 from app.modules.harness import facts, followups, inbox, source_events
@@ -179,6 +180,7 @@ def scan(
     request: Request, db: Database, context: WebContext, _command: ScanCommand | None = None,
 ) -> dict[str, int]:
     require(context, DECIDE)
+    context = fresh_actor(db, context, DECIDE, enterprise_only=True)
     decisions = service(request)
     now = decisions.clock()
     scan_id = uuid4().hex

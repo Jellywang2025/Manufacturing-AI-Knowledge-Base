@@ -21,6 +21,7 @@ from app.core.policy import (
     bearer,
     get_permission_context,
     require_current_web_session,
+    require_fresh_web_authority,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -80,6 +81,7 @@ def update_preference(form: PreferenceInput, db: Database, context: Read) -> Non
     if context.user_id is None:
         raise HTTPException(403, "请使用工作台账号")
     lock_mapping(db, workspace, write=True)
+    require_fresh_web_authority(db, context, READ)
     db.merge(
         OverviewPreference(workspace_id=workspace, user_id=context.user_id, priority=form.priority)
     )
