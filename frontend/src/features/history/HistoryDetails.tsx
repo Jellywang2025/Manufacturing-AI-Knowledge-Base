@@ -24,6 +24,9 @@ import { historyDate, sources, statusLabel, type Kind } from './catalog';
 import { useHistoryRequestApi } from './use-history-recheck';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
+const MetricVersionDiff = lazy(async () => ({
+  default: (await import('../ontology/open/MetricVersionDiff')).MetricVersionDiff,
+}));
 type RecordData = Record<string, unknown>;
 type Fields = Record<string, string>;
 
@@ -107,9 +110,15 @@ function ontologyDetail(kind: Kind, data: RecordData) {
       key: index, label: formatted('', asRecord(item)?.label), children: formatted('', asRecord(item)?.expression),
     }))} />;
   }
-  if (kind === 'metric_version' && typeof data.definition === 'string') {
+  if (kind === 'metric_version') {
+    const { candidate, definition, expression, previous_candidate, old_definition, previous_expression } = data;
+    if (typeof candidate !== 'string' || typeof definition !== 'string' || typeof expression !== 'string'
+      || !(previous_candidate === null && old_definition === null && previous_expression === null
+        || typeof previous_candidate === 'string' && typeof old_definition === 'string' && typeof previous_expression === 'string')) {
+      return <Alert type="warning" showIcon message="口径版本信息不完整，无法对比" />;
+    }
     return <Suspense fallback={<Spin aria-label="正在加载口径对比" />}>
-      <Diff before={typeof data.old_definition === 'string' ? data.old_definition : ''} after={data.definition} />
+      <MetricVersionDiff version={{ candidate, definition, expression, previous_candidate, old_definition, previous_expression }} />
     </Suspense>;
   }
   if (kind === 'metric_snapshot') {

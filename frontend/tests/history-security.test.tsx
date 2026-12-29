@@ -57,6 +57,23 @@ test.each([
   expect(requests).toEqual([]);
 });
 
+test('全站历史按精确签字版本对比同名口径的候选编号和公式', async () => {
+  open('/history?history.record=metric_version&history.id=7&history.parent=4', ['ontology:ruling:read'], (url) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+    if (url.pathname + url.search !== '/api/v1/ontology/metrics/4/versions?version_id=7') return notFound();
+    return Response.json([{ id: 7, version: 2, definition: '净回款', old_definition: '净回款',
+      candidate: 'net_amount', expression: 'sum(payment_amount,payment_date)',
+      previous_candidate: 'positive_receipts', previous_expression: 'sum_positive(payment_amount,payment_date)' }]);
+  });
+  const drawer = await screen.findByRole('dialog', { name: '指标签字版本详情' });
+  await waitFor(() => {
+    expect(drawer).toHaveTextContent('positive_receipts');
+    expect(drawer).toHaveTextContent('net_amount');
+    expect(drawer).toHaveTextContent('sum_positive(payment_amount,payment_date)');
+    expect(drawer).toHaveTextContent('sum(payment_amount,payment_date)');
+  });
+});
+
 test('仅可读业务对象时，映射版本对比地址不会发起映射请求', async () => {
   const requests: string[] = [];
   open('/history?history.category=mappings&history.before=7&history.after=8&history.compare=1',
