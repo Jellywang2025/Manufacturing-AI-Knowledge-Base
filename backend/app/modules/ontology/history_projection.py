@@ -3,12 +3,21 @@ from typing import Any, Literal, Protocol
 
 from sqlalchemy import case, literal, select
 
+from app.core.policy import PermissionContext
 from app.modules.ontology.access import MAPPING_READ, RULING_READ
 from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.metric_models import (
+    MetricCard,
+    MetricDefinition,
+    MetricSnapshot,
+    MetricVersion,
+)
+from app.modules.ontology.object_access import OBJECT_READ, object_scope
+from app.modules.ontology.object_models import BusinessObject, FormEntry, ObjectVersion
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.system.models import AuditLog
 
-type OntologyHistoryCategory = Literal["mappings", "rulings"]
+type OntologyHistoryCategory = Literal["mappings", "rulings", "supplements"]
 
 
 class IncludeHistory(Protocol):
@@ -44,6 +53,7 @@ def ruling_history_fields(workspace_id: int):
 @dataclass(frozen=True)
 class HistoryProjection:
     workspace_id: int
+    context: PermissionContext | None = None
 
     def add_to(self, include: IncludeHistory, add: AddHistory) -> None:
         workspace_id = self.workspace_id
@@ -69,4 +79,56 @@ class HistoryProjection:
                 RulingVersion.id, RulingVersion.confirmed_at, RulingCard.name, RulingVersion.method,
                 actor=RulingVersion.confirmed_by, parent=RulingCard.id, permission=RULING_READ,
                 all_company=True,
+            )
+            if self.context is not None:
+                self._add_metrics(add)
+        if self.context is not None:
+            self._add_objects(self.context, include, add)
+
+    def _add_metrics(self, add: AddHistory) -> None:
+        workspace = MetricCard.workspace_id == self.workspace_id
+        signed = select(MetricVersion.id).where(MetricVersion.card_id == MetricCard.id).exists()
+        add(
+            "rulings", "metric_card", select(MetricCard).where(workspace),
+            MetricCard.id, MetricCard.created_at, MetricCard.name,
+            case((~MetricCard.active, "inactive"), (signed, "confirmed"), else_="pending"),
+            actor=MetricCard.created_by, permission=RULING_READ, all_company=True,
+        )
+        add(
+            "rulings", "metric_spec", select(MetricDefinition).where(MetricDefinition.workspace_id == self.workspace_id),
+            MetricDefinition.id, MetricDefinition.created_at, MetricDefinition.definition["label"].as_string(),
+            literal("defined"), actor=MetricDefinition.actor_id, permission=RULING_READ, all_company=True,
+            extra_text=(MetricDefinition.code,),
+        )
+        add(
+            "rulings", "metric_version", select(MetricVersion).join(MetricCard).where(workspace),
+            MetricVersion.id, MetricVersion.confirmed_at, MetricCard.name, MetricVersion.candidate,
+            actor=MetricVersion.confirmed_by, permission=RULING_READ, all_company=True, parent=MetricCard.id,
+        )
+        add(
+            "rulings", "metric_snapshot", select(MetricSnapshot).join(
+                MetricCard, MetricCard.id == MetricSnapshot.card_id,
+            ).where(workspace),
+            MetricSnapshot.id, MetricSnapshot.created_at, MetricCard.name,
+            case((MetricSnapshot.result_key == "published", "published"), else_="recalculated"),
+            actor=MetricSnapshot.actor_id, permission=RULING_READ, all_company=True, parent=MetricCard.id,
+        )
+
+    def _add_objects(self, context: PermissionContext, include: IncludeHistory, add: AddHistory) -> None:
+        visible = object_scope(context)
+        if include("mappings", OBJECT_READ):
+            add(
+                "mappings", "object_version", select(ObjectVersion).join(BusinessObject).where(visible),
+                ObjectVersion.id, ObjectVersion.created_at, ObjectVersion.definition["name"].as_string(),
+                case((ObjectVersion.definition["active"].as_boolean(), "active"), else_="inactive"),
+                actor=ObjectVersion.actor_id, permission=OBJECT_READ, all_company=False, parent=BusinessObject.id,
+                extra_text=(BusinessObject.code,),
+            )
+        if include("supplements", OBJECT_READ):
+            add(
+                "supplements", "form_entry", select(FormEntry).join(
+                    BusinessObject, BusinessObject.id == FormEntry.object_id,
+                ).where(visible),
+                FormEntry.id, FormEntry.created_at, BusinessObject.name, literal("recorded"),
+                actor=FormEntry.actor_id, permission=OBJECT_READ, all_company=False, parent=BusinessObject.id,
             )

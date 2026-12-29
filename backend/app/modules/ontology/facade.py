@@ -22,7 +22,8 @@ def ontology_queries(
     """将宿主端口组装到请求工作空间或一条已授权映射的历史读取范围。"""
     workspace_id = scope.selected_workspace() if isinstance(scope, PermissionContext) else scope.workspace_id
     return OntologyQueryFacade(
-        workspace_id, CatalogAdapter(db), DirectoryAdapter(db, RULING_READ, RULING_CONFIRM),
+        workspace_id, CatalogAdapter(db, scope if isinstance(scope, PermissionContext) else None),
+        DirectoryAdapter(db, RULING_READ, RULING_CONFIRM),
     )
 
 

@@ -1,0 +1,155 @@
+"""AC-02：同一空间独立签发、查询、对照与重算异构指标。"""
+
+from fastapi.testclient import TestClient
+
+from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
+from tests.test_ontology_objects_contract import client_admin  # noqa: F401 - 同一双库测试入口
+from tests.test_system_contract import (
+    API,
+    EMPLOYEE_PASSWORD,
+    assert_status,
+    create_department,
+    create_employee,
+    create_role,
+    create_workspace,
+    employee_payload,
+    headers,
+    login,
+    role_payload,
+)
+
+METRICS = f"{API}/ontology/metrics"
+
+
+def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
+    client, token = client_admin
+    workspace = create_workspace(client, token, "metric-factory", "多指标工厂")["id"]
+    admin = headers(token, workspace)
+    specs = client.get(f"{METRICS}/specs", headers=admin)
+    assert_status(specs, 200)
+    assert {row["code"] for row in specs.json()} >= {"delivered_quantity", "contract_value", "net_receipts"}
+    sales = create_department(client, admin, "销售部")["id"]
+    accounting = create_department(client, admin, "财务部")["id"]
+    role = create_role(client, admin, role_payload("ALL", permissions=[
+        "ontology:ruling:read", "ontology:ruling:confirm",
+    ]))["id"]
+    user = create_employee(client, admin, employee_payload("approver", accounting, role))["id"]
+    approver = headers(login(client, "approver", EMPLOYEE_PASSWORD)["access_token"], workspace)
+    draft = landed_mapping(client, admin, merged=False)
+    fields = ["shipment_no", "sales_order_no", "shipped_date", "shipped_quantity", "customer_signed_at", "signed_quantity"]
+    shipment_id = land_sheet(client, admin, "metrics_dispatch", fields, [
+        ("SH-01", "0007", "2026-05-11", 30, "2026-05-12", 25),
+    ])
+    draft["bindings"] = [binding for binding in draft["bindings"] if binding["object"] != "shipments"] + [{
+        "object": "shipments", "kind": "main", "source": {"table_name": "raw_metrics_dispatch"},
+        "fields": {field: field for field in fields},
+    }]
+    activate(client, admin, draft)
+
+    def create(metric: str, first: str, second: str, batch_id=None) -> str:
+        result = client.post(METRICS, headers=admin, json={
+            "metric_code": metric, "name": metric, "owner_user_id": user, "batch_id": batch_id,
+            "positions": [{"department_id": sales, "candidate": first}, {"department_id": accounting, "candidate": second}],
+        })
+        assert_status(result, 201)
+        return f"{METRICS}/{result.json()['id']}"
+
+    def confirm(url: str, candidate: str, revision: int):
+        result = client.post(f"{url}/versions", headers=approver, json={
+            "candidate": candidate, "effective_on": "2026-05-01", "expected_version": revision,
+        })
+        assert_status(result, 201)
+        return result.json()
+
+    shipment = create("delivered_quantity", "shipped_quantity", "signed_quantity", shipment_id)
+    contract = create("contract_value", "signed_amount", "positive_signed_amount")
+    receipt = create("net_receipts", "net_amount", "positive_receipts")
+    first_version = confirm(shipment, "shipped_quantity", 0)
+    confirm(contract, "signed_amount", 0)
+    confirm(receipt, "net_amount", 0)
+    second_version = confirm(shipment, "signed_quantity", 1)
+    assert second_version["previous_candidate"] == "shipped_quantity"
+    assert second_version["version"] == 2
+
+    def series(*urls: str):
+        result = client.post(f"{METRICS}/series", headers=approver, json={
+            "card_ids": [int(url.rsplit("/", 1)[1]) for url in urls],
+            "start_on": "2026-05-01", "end_on": "2026-05-31",
+        })
+        assert_status(result, 200)
+        return result.json()
+
+    (signed,) = series(shipment)
+    assert signed["unit"] == "件"
+    assert signed["candidate"] == "signed_quantity"
+    assert signed["points"] == [{"date": "2026-05-12", "value": "25", "evidence_count": 1}]
+    signed_contract, cash = series(contract, receipt)
+    assert [row["unit"] for row in (signed_contract, cash)] == ["元", "元"]
+    assert [row["points"][0]["value"] for row in (signed_contract, cash)] == ["600", "300"]
+    assert [row["date_field"] for row in (signed_contract, cash)] == ["signed_date", "payment_date"]
+    assert all(row["data_cutoff"] for row in (signed_contract, cash))
+
+    historical = client.post(f"{shipment}/snapshots", headers=admin, json={
+        "business_date": "2026-05-31", "version_id": first_version["id"],
+    })
+    assert_status(historical, 201)
+    assert historical.json()["result"]["points"] == [{"date": "2026-05-11", "value": "30", "evidence_count": 1}]
+    assert len(client.get(f"{shipment}/versions", headers=approver).json()) == 2
+    other = create_workspace(client, token, "metric-foreign", "其他工厂")["id"]
+    assert_status(client.get(shipment, headers=headers(token, other)), 404)
+
+
+def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
+    client, token = client_admin
+    workspace = create_workspace(client, token, "meter-factory", "计量工厂")["id"]
+    admin = headers(token, workspace)
+    department = create_department(client, admin, "计量室")["id"]
+    role = create_role(client, admin, role_payload("ALL", permissions=[
+        "ontology:ruling:read", "ontology:ruling:confirm",
+    ]))["id"]
+    owner = create_employee(client, admin, employee_payload("quality-owner", department, role))["id"]
+    approved = headers(login(client, "quality-owner", EMPLOYEE_PASSWORD)["access_token"], workspace)
+    object_ = client.post(f"{API}/ontology/objects", headers=admin, json={
+        "code": "maintenance", "name": "维修工时", "capabilities": ["Supplementable", "RulableMetric"],
+        "fields": [
+            {"code": "work_order", "name": "工单", "kind": "text", "required": True},
+            {"code": "hours", "name": "工时", "kind": "number", "required": True},
+            {"code": "ended_on", "name": "完工日", "kind": "date", "required": True},
+        ], "form_fields": ["work_order", "hours", "ended_on"],
+    })
+    assert_status(object_, 201)
+    form = f"{API}/ontology/forms/{object_.json()['id']}/entries"
+    for number, hours in (("M-3", "1.01"), ("M-4", "2.04"), ("M-4", "2.04")):
+        entry = client.post(form, headers=admin, json={"object_version": 1, "values": {
+            "work_order": number, "hours": hours, "ended_on": "2026-12-01",
+        }})
+        assert_status(entry, 201)
+    spec = {
+        "code": "service_hours", "version": 1, "label": "维修工时", "object_code": "maintenance", "unit": "小时",
+        "deduplicate_by": ["work_order"], "evidence_fields": ["work_order"],
+        "candidates": [{"code": "actual", "label": "按已填实耗工时合计", "expression": "sum(hours,ended_on)"}],
+    }
+    assert_status(client.post(f"{METRICS}/specs", headers=admin, json={
+        **spec, "candidates": [{**spec["candidates"][0], "expression": "SELECT hours FROM maintenance"}],
+    }), 422)
+    assert_status(client.post(f"{METRICS}/specs", headers=admin, json=spec), 201)
+    card = client.post(METRICS, headers=admin, json={
+        "metric_code": "service_hours", "name": "总工时", "owner_user_id": owner,
+        "positions": [{"department_id": department, "candidate": "actual"}],
+    })
+    assert_status(card, 201)
+    id_ = card.json()["id"]
+    assert_status(client.post(f"{METRICS}/{id_}/versions", headers=approved, json={
+        "candidate": "actual", "effective_on": "2026-12-01", "expected_version": 0,
+    }), 201)
+    revised = client.post(f"{METRICS}/specs", headers=admin, json={
+        **spec, "version": 2, "candidates": [{**spec["candidates"][0], "label": "工时新声明"}],
+    })
+    assert_status(revised, 201)
+    result = client.post(f"{METRICS}/series", headers=approved, json={
+        "card_ids": [id_], "start_on": "2026-12-01", "end_on": "2026-12-31",
+    })
+    assert_status(result, 200)
+    (curve,) = result.json()
+    assert (curve["unit"], curve["spec_version"], curve["definition"]) == ("小时", 1, "按已填实耗工时合计")
+    assert curve["points"] == [{"date": "2026-12-01", "value": "3.05", "evidence_count": 2}]

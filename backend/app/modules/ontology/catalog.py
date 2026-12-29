@@ -5,6 +5,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.policy import PermissionContext
 from app.modules.ontology.history_projection import HistoryProjection
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_sources import CatalogView, open_warehouse
@@ -28,8 +29,9 @@ def mapping_view(row: MappingVersion) -> MappingView:
 
 
 class CatalogAdapter:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, context: PermissionContext | None = None):
         self._db = db
+        self._context = context
 
     def active_mapping(self, workspace_id: int) -> MappingView | None:
         row = active_mapping_record(self._db, workspace_id)
@@ -64,7 +66,7 @@ class CatalogAdapter:
         ).all()
 
     def history_projection(self, workspace_id: int) -> HistoryProjection:
-        return HistoryProjection(workspace_id)
+        return HistoryProjection(workspace_id, self._context)
 
     @contextmanager
     def open(self, workspace_id: int, source_tables: Collection[str] | None) -> Iterator[CatalogView]:

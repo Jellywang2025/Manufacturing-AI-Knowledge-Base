@@ -1,4 +1,5 @@
-from ontology_core.registry import DomainPack
+from ontology_core.registry import Capability, DomainPack
+from ontology_core.objects import Relation
 from ontology_core.schema import FieldTemplate, ObjectTemplate, Template
 from otc_domain_pack.mapping_schemas import PathCode
 
@@ -153,7 +154,25 @@ TEMPLATE = Template(
     ],
 )
 
-OTC_PACK = DomainPack(code="otc", version="1", template=TEMPLATE)
+OTC_PACK = DomainPack(code="otc", version="1", template=TEMPLATE, capabilities={
+    "contracts": {Capability.Reconcilable, Capability.RulableMetric, Capability.EvidenceLinkable},
+    "sales_orders": {Capability.Reconcilable, Capability.CommitmentTrackable},
+    "shipments": {Capability.Reconcilable, Capability.Supplementable, Capability.RulableMetric},
+    "payments": {Capability.Reconcilable, Capability.Supplementable, Capability.RulableMetric},
+    "invoices": {Capability.EvidenceLinkable},
+})
+OTC_OBJECT_RELATIONS = {
+    "contracts": (Relation(code="party", name="签约客户", target="customers"),),
+    "opportunities": (Relation(code="follow_on", name="转签合同", target="contracts"),),
+    "sales_orders": (Relation(code="contract", name="执行合同", target="contracts"),),
+    "shipments": (Relation(code="order", name="对应销售订单", target="sales_orders"),),
+    "invoices": (Relation(code="contract", name="开票合同", target="contracts"),),
+    "payments": (Relation(code="invoice", name="对应发票", target="invoices"),),
+    "production_allocations": (
+        Relation(code="work_order", name="归属工单", target="work_orders"),
+        Relation(code="order", name="分配至订单", target="sales_orders"),
+    ),
+}
 CONTRACT_PATHS: set[PathCode] = {"direct", "framework"}
 PRODUCTION_PATHS: set[PathCode] = {"make_to_order", "merged"}
 PATH_ALIASES: dict[PathCode, tuple[str, ...]] = {"merged": ("合产",)}
