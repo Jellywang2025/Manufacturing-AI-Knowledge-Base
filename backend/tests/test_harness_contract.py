@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import Table, create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.decision_ports import RiskFacts, RuleResult
@@ -16,7 +16,9 @@ def test_source_outbox_and_queue_share_commit(tmp_path):
 
     engine = create_engine(f"sqlite:///{tmp_path / 'harness.db'}")
     for model in (Lane, Task, Outbox):
-        model.__table__.create(engine)
+        table = model.__table__
+        assert isinstance(table, Table)
+        table.create(engine)
     factory = sessionmaker(engine)
     clock = lambda: datetime(2026, 12, 29, tzinfo=UTC)
     bus = PgEventBus()

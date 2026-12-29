@@ -27,7 +27,9 @@ from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
+from app.modules.harness import assembly as harness
 from app.modules.history.router import router as history_router
+from app.modules.im import assembly as im
 from app.modules.ingestion.router_load import PERMISSIONS as INGESTION_PERMISSIONS
 from app.modules.ingestion.router_load import router as ingestion_router
 from app.modules.ingestion.router_quality import PERMISSIONS as QUALITY_PERMISSIONS
@@ -53,6 +55,7 @@ from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.mcp_server.transport import enterprise_router
 from app.modules.ontology.assembly import ONTOLOGY_PERMISSIONS, ONTOLOGY_ROUTERS
 from app.modules.otc.assembly import OTC_PERMISSIONS, OTC_ROUTERS
+from app.modules.rule_assets import assembly as rule_assets
 from app.modules.sandbox.router import router as sandbox_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
@@ -93,6 +96,9 @@ def create_app(
         | KNOWLEDGE_PERMISSIONS
         | ONTOLOGY_PERMISSIONS
         | OTC_PERMISSIONS
+        | rule_assets.PERMISSIONS
+        | harness.PERMISSIONS
+        | im.PERMISSIONS
         | ANALYTICS_PERMISSIONS
         | PLAYBOOK_PERMISSIONS
         | MCP_PERMISSIONS
@@ -179,11 +185,17 @@ def create_app(
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
     app.state.audit_actions = AuditActionRegistry(
+        module_actions=(
+            rule_assets.AUDIT_ACTIONS | harness.AUDIT_ACTIONS | im.AUDIT_ACTIONS
+        ),
         enterprise_mcp_calls=TOOL_AUDIT_ACTIONS,
         governance_tools={
             name: description for name, (_, description) in GOVERNANCE_MCP_TOOLS.items()
         },
     )
+    rule_assets.install(app)
+    harness.install(app)
+    im.install(app)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -209,7 +221,10 @@ def create_app(
     app.include_router(knowledge_qa_router, prefix="/api/v1")
     app.include_router(contract_router, prefix="/api/v1")
     app.include_router(review_router, prefix="/api/v1")
-    for router in (*ONTOLOGY_ROUTERS, *OTC_ROUTERS):
+    for router in (
+        *ONTOLOGY_ROUTERS, *OTC_ROUTERS, *rule_assets.ROUTERS,
+        *harness.ROUTERS, *im.ROUTERS,
+    ):
         app.include_router(router, prefix="/api/v1")
     app.include_router(overview_router, prefix="/api/v1")
     app.include_router(playbook_router, prefix="/api/v1")

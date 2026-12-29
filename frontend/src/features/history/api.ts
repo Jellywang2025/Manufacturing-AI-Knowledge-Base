@@ -200,6 +200,14 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
     case 'otc_commitment_event': return parent ? deliveriesPath + '/' + parent + '/events/' + id : null;
     case 'otc_bank_claim': return parent ? receiptsPath + '/' + parent + '/claims' : null;
     case 'otc_receipt_event': return parent ? receiptsPath + '/' + parent + '/events/' + id : null;
+    case 'rule_rule_version': case 'rule_guide_version':
+      return parent ? '/knowledge/rule-assets/' + parent + '/version-entries/' + id : null;
+    case 'rule_rule_event': case 'rule_guide_event':
+      return parent ? '/knowledge/rule-assets/' + parent + '/events/' + id : null;
+    case 'rule_exception': case 'rule_exception_revoked': return '/knowledge/rule-assets/exceptions/' + id;
+    case 'harness_proposal': return parent ? '/harness/proposals/' + parent + '/history/' + id : null;
+    case 'im_provider': case 'im_sync': case 'im_binding': case 'im_delivery':
+    case 'im_receipt': case 'im_replay': case 'im_sandbox': return '/im/history/' + id;
     case 'report': return '/analysis/reports/' + id;
     case 'report_share': return parent ? exact('/analysis/reports/' + parent + '/share-history', 'event_id') : null;
     case 'question': return parent ? '/knowledge/spaces/' + parent + '/questions/' + id : null;

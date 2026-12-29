@@ -16,7 +16,7 @@ from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -93,6 +93,20 @@ class Case:
     notices: list
     advance: Callable[[timedelta], None]
     native: bool
+
+    @property
+    def app(self) -> FastAPI:
+        assert isinstance(self.client.app, FastAPI)
+        return self.client.app
+
+
+def changed_risks(events: list[Outbox]) -> set[str]:
+    risks: set[str] = set()
+    for entry in events:
+        risk = entry.payload["risk"]
+        assert isinstance(risk, str)
+        risks.add(risk)
+    return risks
 
 
 @pytest.fixture
@@ -212,9 +226,9 @@ def test_source_transaction_to_both_inboxes_and_assistant_decision(case: Case):
         assert db.scalar(select(func.count()).select_from(AuditLog).where(
             AuditLog.resource_id == commitment["proposal_id"], AuditLog.action == "harness.decision.denied",
         )) == 1
-        assert db.scalar(select(func.count()).select_from(Outbox).where(
+        assert db.scalars(select(func.count()).select_from(Outbox).where(
             Outbox.workspace_id == case.workspace, Outbox.event_type == "source.changed",
-        )) >= 3
+        )).one() >= 3
 
     case.drain()
     assert proposals(case, "commitment", case.chair)["items"] == []
@@ -286,7 +300,7 @@ def test_mapping_save_and_outbox_commit_or_rollback_together(case: Case):
     def fail_after_enqueue(db: Session) -> None:
         events = pending(db)
         if events:
-            assert {event.payload["risk"] for event in events} == {"receivable", "commitment"}
+            assert changed_risks(events) == {"receivable", "commitment"}
             raise HTTPException(409, "模拟映射事务在真正写入发件箱后回滚")
 
     with case.sessions.begin() as db, db.begin_nested() as savepoint:
@@ -305,18 +319,20 @@ def test_mapping_save_and_outbox_commit_or_rollback_together(case: Case):
         assert pending(db) == []
         publication = db.get_one(Publication, case.workspace)
         assert (publication.revision, publication.cash_epoch, publication.delivery_epoch) == original_epochs
-        assert ontology_queries(db, context).active_mapping().id == original_id
+        mapping = ontology_queries(db, context).active_mapping()
+        assert mapping is not None and mapping.id == original_id
 
     assert_status(case.client.post(target, headers=case.chair, json=draft), 201)
     with case.sessions() as db:
         events = pending(db)
-        assert len(events) == 2 and {entry.payload["risk"] for entry in events} == {"receivable", "commitment"}
+        assert len(events) == 2 and changed_risks(events) == {"receivable", "commitment"}
         assert all(entry.task_id is not None and entry.payload["keys"] is None for entry in events)
         publication = db.get_one(Publication, case.workspace)
         assert (publication.revision, publication.cash_epoch, publication.delivery_epoch) == tuple(
             value + 1 for value in original_epochs
         )
-        assert ontology_queries(db, context).active_mapping().id != original_id
+        mapping = ontology_queries(db, context).active_mapping()
+        assert mapping is not None and mapping.id != original_id
 
 
 @pytest.mark.slow
@@ -377,7 +393,7 @@ def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(
                 return
             case.notices.append(notice)
 
-    app = case.client.app
+    app = case.app
     monkeypatch.setattr(app.state, "im", RetryNotice())
     case.advance(timedelta(minutes=1))
     for _ in range(8):
@@ -469,7 +485,7 @@ def test_transfer_snooze_reject_and_exception_through_the_same_gate(case: Case):
     expiry = current.astimezone(BUSINESS_TZ).date() + timedelta(days=19)
     assert_status(decide(case, cash, case.finance, "exception", reason="客户书面承诺分期",
                          expires_on=expiry.isoformat(), propose_rule=True), 200)
-    rules = case.client.app.state.rule_assets
+    rules = case.app.state.rule_assets
     assert rules.grants == [(
         case.workspace, "receivable", cash["object_id"], cash["proposal_id"], "客户书面承诺分期", expiry, True,
     )]
@@ -513,7 +529,7 @@ def test_revoked_exception_uses_a_new_proposal_even_during_cooldown(case: Case):
     (cash,) = proposals(case, "receivable", case.finance)["items"]
     expiry = case.queue.clock().astimezone(BUSINESS_TZ).date() + timedelta(days=3)
     assert_status(decide(case, cash, case.finance, "exception", expires_on=expiry.isoformat()), 200)
-    rules = case.client.app.state.rule_assets
+    rules = case.app.state.rule_assets
     rules.revoked.add(1)
     with case.sessions.begin() as db:
         db.info.setdefault("harness_rule_changes", set()).add((case.workspace, "receivable"))
@@ -534,7 +550,7 @@ def test_scope_narrowing_hides_persisted_receivable_amounts(case: Case):
         assert current.data_scope == DataScope.ALL
         narrower = replace(current, data_scope=DataScope.DEPT_ONLY, allowed_dept_ids=(sales["dept_id"],), include_self=False)
         with pytest.raises(HTTPException) as denied:
-            case.client.app.state.harness.get(db, narrower, cash["proposal_id"])
+            case.app.state.harness.get(db, narrower, cash["proposal_id"])
         assert denied.value.status_code == 404
 
 
@@ -643,7 +659,7 @@ def test_followup_without_current_recipient_is_visible_and_reassignable(case: Ca
 @pytest.mark.slow
 def test_followup_reopens_authorised_receivable_outside_overview_warning_window(case: Case, monkeypatch):
     case.drain()
-    rules = case.client.app.state.rule_assets
+    rules = case.app.state.rule_assets
     default = rules.evaluate
     number = "HX-COLLECTION-20D"
     monkeypatch.setattr(rules, "evaluate", lambda db, inputs, *, now: (
@@ -802,7 +818,12 @@ def test_workspace_scan_continues_via_existing_queue(case: Case, monkeypatch):
         )).all()
         assert len(pages) == size - 1
         assert all(page.completed_at is not None and page.task_id is not None for page in pages)
-        assert len({page.payload["cursor"] for page in pages}) == size - 1
+        cursors: set[int] = set()
+        for page in pages:
+            cursor = page.payload["cursor"]
+            assert isinstance(cursor, int)
+            cursors.add(cursor)
+        assert len(cursors) == size - 1
     assert proposals(case, "commitment", case.chair)["items"][0]["proposal_id"] == card["proposal_id"]
 
 
@@ -811,7 +832,7 @@ def test_approval_samples_clock_after_publication_lock(case: Case, monkeypatch):
     from app.modules.harness import service
 
     card = prepare_commitment(case)
-    rules = case.client.app.state.rule_assets
+    rules = case.app.state.rule_assets
     original = rules.evaluate
     moment = case.queue.clock() + timedelta(minutes=1)
 
@@ -864,7 +885,7 @@ def test_worker_retries_after_mock_broker_persisted_event(case: Case, tmp_path: 
     monkeypatch.setenv("HARNESS_MOCK_MQ_DIR", str(tmp_path / "broker"))
     transport = configured_transport()
     assert isinstance(transport, MockTransport)
-    app = case.client.app
+    app = case.app
     app.state.harness_transport = transport
     initial = transport.publish
     first = True
@@ -936,7 +957,7 @@ def test_postgres_proposal_wait_reloads_source_or_conflicts(case: Case, amend_so
                 from app.core.policy import background_web_context
                 from app.decision_ports import DecisionCommand
 
-                service = case.client.app.state.harness
+                service = case.app.state.harness
                 current = background_web_context(holder, case.workspace, card["assignee_id"])
                 service.decide(holder, current, card["proposal_id"], DecisionCommand(
                     action="approve", version=card["version"], fact_version=card["fact_version"],
@@ -955,7 +976,7 @@ def test_postgres_publication_wait_observes_new_rule_time(case: Case, monkeypatc
     if case.sessions.kw["bind"].dialect.name != "postgresql":
         pytest.skip("使用项目 PostgreSQL 插件提供独占服务")
     card = prepare_commitment(case)
-    rules = case.client.app.state.rule_assets
+    rules = case.app.state.rule_assets
     prior = rules.evaluate
     changed = case.queue.clock() + timedelta(minutes=1)
     monkeypatch.setattr(rules, "evaluate", lambda db, facts, *, now:

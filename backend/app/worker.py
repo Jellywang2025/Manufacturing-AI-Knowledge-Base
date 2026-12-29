@@ -22,6 +22,7 @@ from app.infra.db import migrate
 from app.infra.worker_process import TaskChannel, TaskProcess
 from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, limit_lock_wait, ticks
 from app.main import create_app
+from app.modules.harness import worker as harness_worker
 from app.modules.ingestion import schedule
 from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
 from app.modules.system.models import Workspace
@@ -33,6 +34,7 @@ LIMITS = {
     "index_recognition": 90,
     "date_pages": 300,
     "datasource_sync": 120,
+    "harness_event": 60,
     "backup": 3600,
 }
 INDEX_SHUTDOWN_DRAIN_SECONDS = 6
@@ -50,6 +52,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None 
                 recognition_dates.execute(app, queue, claim)
             case "datasource_sync":
                 schedule.execute(app, queue, claim)
+            case "harness_event":
+                harness_worker.execute(app, queue, claim)
             case "backup":
                 from app.infra.online_backup import execute_backup
 
@@ -216,6 +220,7 @@ def run(app: FastAPI, queue: Queue) -> None:
         if monotonic() - last_maintenance >= 2:
             announce(queue, identifier, offline_ocr=offline)
             schedule.queue_due(queue)
+            harness_worker.queue_due(app, queue)
             queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
             recognition_dates.reap_expired(queue)
             last_maintenance = monotonic()

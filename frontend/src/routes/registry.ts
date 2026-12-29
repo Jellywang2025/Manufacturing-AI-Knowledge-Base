@@ -4,11 +4,13 @@ import { matchPath } from 'react-router-dom';
 import { readOverview } from '../features/analytics/api';
 import { playbookRead } from '../features/analytics/playbook/api';
 import { reportRead } from '../features/analytics/reports/api';
+import { inboxPermissions } from '../features/harness/api';
 import { historyAllowed, historyPermissions } from '../features/history/catalog';
 import { publishPermission } from '../features/mcp-services/api';
 import { canReadMapping } from '../features/ontology/mapping/types';
 import { canReadRulings } from '../features/ontology/rulings/types';
 import { claimRead, deliveryRead } from '../features/otc/api';
+import { rulesRead } from '../features/rule-assets/api';
 import type { Profile } from '../features/system/types';
 import { businessRoutes } from './business';
 import { dataRoutes, governanceRoutes } from './data';
@@ -20,6 +22,7 @@ export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
   commitments: '/analysis/commitments',
+  inbox: '/business/inbox', ruleAssets: '/knowledge/rule-assets', im: '/system/im',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', dataForms: '/data/forms', mcpServices: '/services/mcp', library: '/knowledge/library',
@@ -39,7 +42,8 @@ export type WorkbenchRoute = {
 type Group = { path: string; name: string; icon: LucideIcon; fde?: boolean; routes: WorkbenchRoute[] };
 
 export const assistantRoute: WorkbenchRoute = {
-  path: paths.knowledgeChat, name: '统一智能对话助手', Page: withHistory(officeRoutes.chat, ['question']), permissions: ['knowledge:read'],
+  path: paths.knowledgeChat, name: '统一智能对话助手', Page: withHistory(officeRoutes.chat, ['question']),
+  permissions: ['knowledge:read', ...inboxPermissions],
 };
 
 export const assistantIcon = MessageCircle;
@@ -48,6 +52,8 @@ const groups: Group[] = [
   { path: 'business', name: '业务中心', icon: BarChart3, routes: [
     { path: paths.overview, name: '经营预警概览', Page: withHistory(businessRoutes.overview, ['settlement_revision']),
       permissions: [readOverview], workspaceLink: true },
+    { path: paths.inbox, name: '待我拍板', Page: withHistory(businessRoutes.inbox,
+      ['harness_proposal', 'rule_rule_event', 'rule_guide_event']), permissions: inboxPermissions, workspaceLink: true },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
     { path: paths.commitments, name: '对外交付承诺与第三方代付认领', Page: withHistory(businessRoutes.commitments,
       ['otc_commitment_reschedule', 'otc_commitment_event', 'otc_bank_claim', 'otc_receipt_event']),
@@ -56,6 +62,9 @@ const groups: Group[] = [
       permissions: [reportRead], workspaceLink: true },
   ] },
   { path: 'knowledge', name: '知识中心', icon: BookOpen, routes: [
+    { path: paths.ruleAssets, name: '规则与场景指导书', Page: withHistory(officeRoutes.ruleAssets,
+      ['rule_rule_version', 'rule_guide_version', 'rule_rule_event', 'rule_guide_event', 'rule_exception', 'rule_exception_revoked']),
+      permissions: [rulesRead], workspaceLink: true },
     { path: paths.library, pattern: paths.library + '/:documentId?', name: '企业资料库', Page: withHistory(officeRoutes.library, ['ocr_calibration']),
       permissions: ['knowledge:read', 'knowledge:manage', 'knowledge:upload'], workspaceLink: true },
     { path: paths.contracts, name: '合同台账', Page: withHistory(officeRoutes.contracts, ['contract']),
@@ -79,6 +88,9 @@ const groups: Group[] = [
       permissions: [publishPermission, 'system:audit:read'] },
     { path: paths.organization, name: '组织与权限', Page: withHistory(officeRoutes.organization, ['audit']),
       permissions: ['system:dept:read', 'system:dept:create', 'system:role:read', 'system:user:read', 'system:audit:read'] },
+    { path: paths.im, name: '办公平台与账号', Page: withHistory(officeRoutes.im,
+      ['im_provider', 'im_sync', 'im_binding', 'im_delivery', 'im_receipt', 'im_replay', 'im_sandbox']),
+      authorize: (profile) => profile.is_fde_admin, workspaceLink: true },
     { path: paths.history, name: '变更与追溯总览', Page: HistoryRoute,
       permissions: historyPermissions, authorize: historyAllowed, workspaceLink: true },
     { path: paths.settings, name: '系统设置', Page: governanceRoutes.settings },

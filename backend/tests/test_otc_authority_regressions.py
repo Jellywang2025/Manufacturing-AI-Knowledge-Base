@@ -22,7 +22,7 @@ from otc_commitments_claims_support import (
 from otc_commitments_claims_support import otc_case as shared_otc_case  # noqa: F401 - 注册公开业务夹具
 from sqlalchemy import event
 
-from tests.test_knowledge_audit_migration import migrate, revisions
+from tests.test_knowledge_audit_migration import assert_current_head, migrate
 from tests.test_ontology_mapping_contract import (
     VERSIONS,
     Rows,
@@ -185,10 +185,11 @@ def test_migration_refuses_to_erase_even_a_disabled_receipt(
     assert_status(case.client.post(receipt + "/disable", headers=finance.auth), 204)
     engine = cast(FastAPI, case.client.app).state.database_engine
     assert engine.dialect.name == storage
-    with pytest.raises(RuntimeError, match="降级会丢失业务记录"), engine.begin() as db:
+    # 正式业务入口现已同步写入发件箱，0030 会先拦截。0028 独立降级保护见 test_06b_release_migration。
+    with pytest.raises(RuntimeError, match="检测到 Harness 业务数据，拒绝降级"), engine.begin() as db:
         migrate(db, "0027_ontology_metrics_and_objects", downgrade=True)
     with engine.connect() as db:
-        assert revisions(db) == {"0028_otc_commitments_and_claims"}
+        assert_current_head(db)
     assert_status(case.client.post(RECEIPTS, headers=finance.auth, json=form), 409)
 
 

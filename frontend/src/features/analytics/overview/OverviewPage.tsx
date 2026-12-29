@@ -51,7 +51,7 @@ type Props = {
   api: Api; token: string; workspaceId: number | null; signal?: AbortSignal; logout: () => void;
   canRead: boolean; canConfigure: boolean; isFde?: boolean;
   canAnalyze?: boolean; canAnalyzeReceivables?: boolean; canPreviewContract?: boolean; canSupplement?: boolean;
-  configureMapping?: NextStep; authorityKey?: string;
+  configureMapping?: NextStep; authorityKey?: string; inbox?: ReactNode;
 };
 
 export function OverviewPage(props: Props) {
@@ -63,7 +63,7 @@ export function OverviewPage(props: Props) {
 
 function OverviewSession({
   api, token, workspaceId, logout, canRead, canConfigure, isFde, signal, canAnalyze, canAnalyzeReceivables,
-  canPreviewContract, canSupplement, configureMapping,
+  canPreviewContract, canSupplement, configureMapping, inbox,
 }: Props) {
   const mutation = useMutation();
   const [selection, setSelection] = useState<Selection>();
@@ -224,6 +224,7 @@ function OverviewSession({
             const lists = priority === 'receivables_first' ? [paymentList, orderList] : [orderList, paymentList];
             return <>
               <RiskCards data={value} active={risk} onSelect={changeRisk} />
+              {inbox}
               <div className="overview-toolbar" role="group" aria-label="首页置顶视角">
                 <Button aria-pressed={priority === 'order_first'} disabled={mutation.pending} onClick={() => void changePriority('order_first')}>订单跟进优先</Button>
                 <Button aria-pressed={priority === 'receivables_first'} disabled={mutation.pending} onClick={() => void changePriority('receivables_first')}>回款催收优先</Button>

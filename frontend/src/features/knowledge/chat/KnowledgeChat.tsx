@@ -8,6 +8,7 @@ import { inboxPath } from '../../harness/api';
 import { spacesPath, type LibraryTransfer, type Space } from '../library/api';
 import { questionsPath, type Answer, type Citation, type QuestionSummary } from './api';
 import { CitationDrawer, Correction } from './CitationDrawer';
+import { GuidePrompts } from './GuidePrompts';
 import type { QuestionStream } from './question-stream';
 import { streamPresentation } from './stream-presentation';
 import './knowledge-chat.css';
@@ -20,9 +21,9 @@ const historyTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', time
 
 const inboxQuestion = /待办|待.{0,2}拍板|高危|风险单|待审批|待激活/;
 
-export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead, canUseInbox = false }: {
+export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead, canUseInbox = false, canUseGuides = false }: {
   api: Api; transfer: LibraryTransfer; stream: QuestionStream; hasWorkspace: boolean; canRead: boolean;
-  canUseInbox?: boolean;
+  canUseInbox?: boolean; canUseGuides?: boolean;
 }) {
   const [spaceId, setSpaceId] = useState('');
   const spaces = useResource<Space[]>(api, hasWorkspace && canRead ? spacesPath : null);
@@ -40,7 +41,7 @@ export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead, ca
         </select></Field>
       </section>
       {active && <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
-        transfer={transfer} stream={stream} canUseInbox={canUseInbox} />}
+        transfer={transfer} stream={stream} canUseInbox={canUseInbox} canUseGuides={canUseGuides} />}
     </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
   </div>;
 }
@@ -78,8 +79,8 @@ function InboxPrompt({ api }: { api: Api }) {
   </>;
 }
 
-function SpaceQuestions({ path, api, transfer, stream, canUseInbox }: {
-  path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream; canUseInbox: boolean;
+function SpaceQuestions({ path, api, transfer, stream, canUseInbox, canUseGuides }: {
+  path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream; canUseInbox: boolean; canUseGuides: boolean;
 }) {
   const [revision, setRevision] = useState(0);
   const refreshHistory = useCallback(() => setRevision((value) => value + 1), []);
@@ -91,13 +92,13 @@ function SpaceQuestions({ path, api, transfer, stream, canUseInbox }: {
     </Panel>;
   }
   return <QuestionThread path={path} api={api} transfer={transfer} stream={stream}
-    history={history} refreshHistory={refreshHistory} canUseInbox={canUseInbox} />;
+    history={history} refreshHistory={refreshHistory} canUseInbox={canUseInbox} canUseGuides={canUseGuides} />;
 }
 
-function QuestionThread({ path, api, transfer, stream, history, refreshHistory, canUseInbox }: {
+function QuestionThread({ path, api, transfer, stream, history, refreshHistory, canUseInbox, canUseGuides }: {
   path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream;
   history: { value?: QuestionSummary[]; error?: string }; refreshHistory: () => void;
-  canUseInbox: boolean;
+  canUseInbox: boolean; canUseGuides: boolean;
 }) {
   const [question, setQuestion] = useState('');
   const [parent, setParent] = useState<number>();
@@ -226,6 +227,7 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory, 
   return <div className={citation ? 'knowledge-questions with-citation' : 'knowledge-questions'}>
     <div className="knowledge-thread">
       <Panel title="提问">
+        {canUseGuides && <GuidePrompts api={api} insert={(text) => setQuestion((draft) => draft ? draft + '\n' + text : text)} />}
         <form className="form-stack" onSubmit={submit}>
           <Field label="问题"><textarea value={question} onChange={(event) => setQuestion(event.target.value)}
             placeholder="输入要核对的业务问题" rows={3} required /></Field>

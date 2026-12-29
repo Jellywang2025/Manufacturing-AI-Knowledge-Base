@@ -15,6 +15,8 @@ from app.core.policy import PermissionContext, require_fresh_web_authority
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.analytics.overview_service import business_date
+from app.modules.harness.sandbox import stage as stage_harness
+from app.modules.im.sandbox import stage as stage_im
 from app.modules.ingestion.loader_raw import normalize_rows
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_check_service import evaluate, record_check
@@ -22,6 +24,7 @@ from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.mcp_server.models import FdeToken, GovernanceDraft
 from app.modules.ontology.actions import stage_sandbox_ontology
 from app.modules.otc.sandbox import additional_otc_rows, stage_otc_sandbox
+from app.modules.rule_assets.sandbox import stage as stage_rule_assets
 from app.modules.sandbox import otc
 from app.modules.sandbox.documents import NAMESPACE, Original, case_originals, stage_documents
 from app.modules.system.models import DataScope, Department, User, Workspace, utc_now
@@ -35,6 +38,7 @@ COMMON = ("analytics:overview:read", "knowledge:read")
 LEAD = (
     *COMMON, "analytics:playbook:read", "analytics:report:read",
     "ontology:ruling:read", "ontology:ruling:confirm", "ontology:mapping:read",
+    "harness:read", "harness:decide", "rules:read",
 )
 ROLES = {
     "finance-clerk": (
@@ -56,10 +60,11 @@ ROLES = {
     "finance-director": (
         "财务总监", "财务", DataScope.ALL, (*LEAD, "analytics:metric:receivables"),
     ),
-    "sales-director": ("销售总监", "销售", DataScope.ALL, LEAD),
+    "sales-director": ("销售总监", "销售", DataScope.ALL, (*LEAD, "otc:commitment:read")),
     "chair": (
         "老板", "管理", DataScope.ALL, (
             *LEAD, "analytics:metric:receivables", "system:audit:read",
+            "otc:commitment:read", "rules:activate",
             "ingestion:quality:read", "ingestion:gap:read", "mcp:publish",
         ),
     ),
@@ -191,6 +196,9 @@ def stage_workspace(
         metric_owner=users["finance-director"],
     )
     stage_otc_sandbox(db, scoped, today, users, batches)
+    stage_rule_assets(db, scoped, today, users, batches)
+    stage_harness(db, scoped, today, users, batches)
+    stage_im(db, scoped, today, users, batches)
 
     space = Space(workspace_id=workspace.id, name="华兴合同与经营依据")
     db.add(space)

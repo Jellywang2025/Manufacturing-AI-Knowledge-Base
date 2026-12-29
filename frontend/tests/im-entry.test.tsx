@@ -71,9 +71,12 @@ test('企微轻表单跳到同一原单后，暂时授权失败可重新发起',
   }
   render(<MemoryRouter initialEntries={[formPath]}><CurrentCard /></MemoryRouter>);
   fireEvent.click(await screen.findByRole('link', { name: '查看原单与证据' }));
-  expect(await screen.findByText('原单授权暂时不可用')).toBeVisible();
-  expect(screen.queryByText('原卡刷新凭证不可用')).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: '用办公平台授权' }));
-  await waitFor(() => expect(start.mock.calls).toEqual([[`${detailPath}/start`], [`${detailPath}/start`]]));
+  expect(await screen.findByText('暂时无法连接，请重试')).toBeVisible();
   expect(screen.queryByText('原单授权暂时不可用')).not.toBeInTheDocument();
+  expect(screen.queryByText('原卡刷新凭证不可用')).not.toBeInTheDocument();
+  const retry = await screen.findByRole('button', { name: /^(?:loading\s*)?用办公平台授权$/ });
+  expect(retry).toBeEnabled();
+  fireEvent.click(retry);
+  await waitFor(() => expect(start.mock.calls).toEqual([[`${detailPath}/start`], [`${detailPath}/start`]]));
+  expect(screen.queryByText('暂时无法连接，请重试')).not.toBeInTheDocument();
 });

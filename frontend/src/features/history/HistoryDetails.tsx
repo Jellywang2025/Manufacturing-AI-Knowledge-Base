@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { Link } from 'react-router-dom';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { reportRead } from '../analytics/reports/api';
+import { riskNames, type Content } from '../rule-assets/api';
 import { contractQuery } from '../knowledge/contracts/api';
 import { Correction, CitationDrawer } from '../knowledge/chat/CitationDrawer';
 import type { Answer, Citation } from '../knowledge/chat/api';
@@ -25,13 +26,29 @@ import { historyDate, sources, statusLabel, type Kind } from './catalog';
 import { useHistoryRequestApi } from './use-history-recheck';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
+const ImHistoryData = lazy(async () => ({ default: (await import('../im/ImPage')).HistoryData }));
+const AssetContent = lazy(async () => ({ default: (await import('../rule-assets/AssetDetails')).ContentDetails }));
 const MetricVersionDiff = lazy(async () => ({
   default: (await import('../ontology/open/MetricVersionDiff')).MetricVersionDiff,
 }));
 type RecordData = Record<string, unknown>;
 type Fields = Record<string, string>;
 
+const assetVersion = { title: '名称', version: '版本', summary: '摘要', actor_id: '保存人编号', created_at: '保存时间' };
+const assetEvent = { title: '名称', version: '版本', action: '操作', status: '状态', reason: '意见',
+  actor_id: '操作人编号', created_at: '操作时间' };
+const exceptionRecord = { object_id: '原单编号', risk: '业务对象', proposal_id: '提案编号', status: '状态',
+  reason: '特批理由', expires_on: '有效期至', actor_id: '登记人编号', created_at: '登记时间',
+  revoked_by: '撤销人编号', revoked_at: '撤销时间' };
+const imRecord = { title: '事项', status: '状态', actor_id: '操作人编号', created_at: '记录时间' };
+
 const fields: Record<Kind, Fields> = {
+  rule_rule_version: assetVersion, rule_guide_version: assetVersion,
+  rule_rule_event: assetEvent, rule_guide_event: assetEvent,
+  rule_exception: exceptionRecord, rule_exception_revoked: exceptionRecord,
+  harness_proposal: { proposal_id: '提案编号', action: '操作', status: '状态', actor_id: '处置人编号', at: '处置时间' },
+  im_provider: imRecord, im_sync: imRecord, im_binding: imRecord, im_delivery: imRecord, im_receipt: imRecord,
+  im_replay: imRecord, im_sandbox: imRecord,
   quality_check: { overall_score: '综合质量得分', alignment_rate: '对齐率', created_at: '体检时间' },
   batch: { batch_id: '批次编号', source_system: '来源系统', target_table: '落仓表',
     filename: '文件', sheet_name: '工作表', row_count: '行数', status: '状态', created_at: '落仓时间' },
@@ -80,7 +97,8 @@ function formatted(key: string, value: unknown) {
   if (typeof value === 'string') {
     if (key === 'target_table') return businessSourceName(value);
     if (key === 'mode') return value === 'published' ? '按日发布' : statusLabel(value);
-    if (key.endsWith('_at') && Number.isFinite(Date.parse(value))) return historyDate(value);
+    if ((key === 'at' || key.endsWith('_at')) && Number.isFinite(Date.parse(value))) return historyDate(value);
+    if (key === 'risk' && (value === 'receivable' || value === 'commitment')) return riskNames[value];
     if (['status', 'action', 'scene', 'method'].includes(key)) return statusLabel(value);
     return value;
   }
@@ -142,6 +160,10 @@ function exactRecord(payload: unknown, { kind, id, parent }: HistorySelection): 
     const row = asRecord(value);
     if (kind === 'form_entry' && row?.object_id !== parent) return;
     if (kind === 'otc_bank_claim' && row?.receipt_id !== parent) return;
+    if (kind === 'harness_proposal' && row?.proposal_id !== parent) return;
+    if (kind.startsWith('im_') && row?.kind !== kind.slice(3)) return;
+    if ((kind.startsWith('rule_rule_') || kind.startsWith('rule_guide_')) && row?.asset_id !== parent) return;
+    if (kind === 'rule_exception_revoked' && row?.status !== 'revoked') return;
     return row && String(kind === 'batch' ? row.batch_id : row.id) === id ? row : undefined;
   };
   if (kind === 'otc_commitment_reschedule') {
@@ -188,6 +210,13 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
   };
   switch (kind) {
     case 'batch': return from(paths.sources, { section: 'sources', batch: id });
+    case 'rule_rule_version': case 'rule_rule_event': case 'rule_guide_version': case 'rule_guide_event':
+      return parent ? from(paths.ruleAssets, { asset: String(parent), ruleTab: kind.startsWith('rule_guide_') ? 'guide' : 'rule' }) : undefined;
+    case 'rule_exception': case 'rule_exception_revoked':
+      return from(paths.ruleAssets, { ruleTab: 'exceptions', exception: id });
+    case 'harness_proposal': return from(paths.inbox, {});
+    case 'im_provider': case 'im_sync': case 'im_binding': case 'im_delivery':
+    case 'im_receipt': case 'im_replay': case 'im_sandbox': return from(paths.im, {});
     case 'object_version': return canReadMapping(context.profile) ? from(paths.dataMapping, {}) : undefined;
     case 'form_entry': return context.allows('ontology:object:read') ? from(paths.dataForms, {}) : undefined;
     case 'metric_card': case 'metric_spec': case 'metric_version': case 'metric_snapshot':
@@ -366,10 +395,20 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
   const link = data && sourceLink(selection, data, context);
   const error = detail.error ?? (!url || missing ? '当前范围内没有这条历史记录' : undefined);
   const calibration = kind === 'ocr_calibration' && data;
+  const snapshot = kind.startsWith('rule_') && data ? asRecord(data.content ?? asRecord(data.snapshot)?.content) : undefined;
+  const platform = kind.startsWith('im_') && data ? asRecord(data.detail) : undefined;
   return <WorkbenchDrawer title={sources[kind].label + '详情'} size={kind === 'audit' || kind === 'mapping_version' ? 'compare' : 'detail'} onDismiss={close}>
     {error ? <Alert type="error" showIcon message={error} /> : data ? <div className="history-record">
       {kind !== 'question' && <Descriptions column={1} size="small" items={summary(kind, data)} />}
       {ontologyDetail(kind, data)}
+      {snapshot && <Suspense fallback={<Spin aria-label="正在读取版本快照" />}>
+        <AssetContent content={snapshot as Content} />
+      </Suspense>}
+      {kind === 'harness_proposal' && <FieldChanges changes={data} />}
+      {kind === 'im_binding' && <FieldChanges changes={platform} />}
+      {kind !== 'im_binding' && platform && <Suspense fallback={<Spin aria-label="正在读取平台详情" />}>
+        <ImHistoryData values={platform} />
+      </Suspense>}
       {kind === 'question' && url && <AnswerDetails key={revision} answer={data as Answer} request={url}
         context={context} onAccessLost={onAccessLost} />}
       {kind === 'quality_check' && Array.isArray(data.issues) && <p>发现 {data.issues.length} 项需核查的问题。</p>}
