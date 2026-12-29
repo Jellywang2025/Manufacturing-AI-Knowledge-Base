@@ -2,7 +2,7 @@
 
 - 名称：`frontend-antd-history-panorama-and-demo-sandbox`
 - 版本：`0.0.5`
-- 状态 `implement`
+- 状态 `archived`
 - 确认记录：2026-12-15 老板确认桌 3（`D3.1`）、桌 5（`D5.1 ~ D5.4` 及全站历史数据全景加强要求）与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 原型演练评审补充锁定 **9 大成熟中后台壳层硬规范**（`ProLayout` 可折叠多级菜单 / 面包屑 / 多标签页 / 声明式路由注册表 / 统一右侧抽屉 / `ProTable` 标准工具栏 / 全局容错与反馈 / 站内统一智能对话基础壳）与 Stitch 22 屏视觉基准；2026-12-26 老板正式拍板启动 0.0.5（Codex gpt-6.3-astra ultra · 全流程临时授权带3轮返修/2次崩溃熔断），正式冻结移入 spec/implement/。
 
 ## 目标和范围
@@ -32,7 +32,7 @@
      - `Ctrl+K / Cmd+K` 全局搜索升级为受 `PermissionContext` 约束的「订单号 + 合同号 + 文档标题 + 页面菜单」四合一快搜弹窗，键盘上下键直达详情；本版明确允许新增 1 个轻量只读后端聚合搜索接口 `GET /api/v1/workspaces/{id}/quick-search`（统一走 `PermissionContext` 鉴权过滤，返回有权限的订单号、合同号与文档标题，并与前端声明式菜单注册表合并展示）；
      - 在仅 FDE 超管可见的「工作空间管理」弹窗内新增「创建 OTC 实景演示工作空间」按钮（普通企业账号彻底不可见，严守生产界面零 Mock/演示开关红线），一键生成「华兴精密机械」并自动切换进入，5 分钟内亲手走通 6 条完整 OTC 冲突故事线。
 - **延后处理**：
-  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](../planned/06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
+  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](../implement/06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
   - 规则/指导书库、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../planned/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
   - 外部主流系统受控动作、透明三步举一反三与订单毛利副场景 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
@@ -65,10 +65,26 @@
 - **AI 与 Golden Eval 门禁**：端到端验证多轮流式问答、拒答零假引用、历史更正对比标签与离线演示问答交互体验。
 - **V3「做深不做大」演进兼容声明**：本版固化的 `ProLayout` 三中心一级骨架（统一智能对话助手 + 业务中心 / 知识中心 / 数据中心 / 开放与权限 + 仅 FDE 治理区）与后续 V3「做深不做大」战略完全对齐——后续聚焦向制造真厂纵深推进（真厂脏账公理、HITL 防疲劳、残缺冷启动），不横向扩张无关新业务域，确保后续版本仅通过声明式 Registry 增量演进、零重构前端壳层。
 - **性能与加载指标统计口径**：凡涉及 1.0s 等页面加载/列表翻页响应指标，统一在单机 16G 推荐配置、四容器或本地服务常驻态（排除首次冷启动建连与首包预热）下测量，以 **P95 ≤ 1.0s、单笔硬上限 ≤ 2.0s** 为验收达标线，不采用无长尾容忍的一刀切单次硬卡。
-- **设计期有界 POC 计划（执行前必跑，暂未启动）**：冻结移入 `spec/implement/` 前须按顺序跑通以下有界验证：
+- **设计期有界 POC 验证范围**：React 19 兼容验证的首轮失败、复验及隔离边界留档见 [集成 PR #47](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/47)。
   1. **POC 第 1 项（高优先级 · `React 19.2` 全链路兼容验证）**：基于 `frontend/package.json` 实装版本（`react@19.2.0` + `tailwindcss@4.2.0` + `@tailwindcss/vite@4.2.0` + `vite@7.3.0` + `vitest@4.0.0`），验证 `Ant Design 5` + `@ant-design/pro-components` + `@ant-design/v5-patch-for-react-19`（或官方等价适配）+ `react-diff-viewer-continued` 的全链路兼容性——覆盖 `pnpm install` peerDeps 冲突检查、`Ant Design 5` `ConfigProvider` 与 Tailwind v4.2 样式隔离（含「精密工业白」视觉规范与 `visual-purity` 守门测试 100% 兼容）、`pnpm build` 生产构建与路由懒加载分包，以及 `pnpm test`（Vitest + jsdom）下组件渲染零 React 19 兼容报错。
 - **已被否决的备选方案及原因**：否决继续沿用极简手搓 `ui.tsx` 或仅靠局部修补原生表格；否决在客户普通页面放置「切换演示模式 / 一键 Mock」开关（仅允许 FDE 超管在工作空间管理弹窗创建真实实景演示空间）；否决在通知抽屉塞入假消息占位或前端硬拼跨模块零散接口替代受控聚合快搜。
 
 ## 切片与证据
 
-当前状态为 `implement`（已由老板批准冻结，对应 GitHub Milestone `0.0.5` 与 5 张切片工单）。按分级提速规范拆分为 5 张前端与联调切片工单（对应 AC-01 ~ AC-05，仅 AC-05 跨角色权限检索红线保留独立 `ultra` 红灯，合齐后统一跑 1 次 `ultra` 跨模块终审），交付完毕后须由老板亲自点开一键「华兴精密机械」空间 3 分钟走通验收，并同步勾销 [65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md) 对应条目。
+[集成 PR #47](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/47) 以 [`8f4a68e1`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/8f4a68e1e837e31643c88e853964c698b83ec214) 合入 `main`。[Milestone `0.0.5`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/milestone/6) 与下表五张切片工单均已关闭。AC-05 跨角色权限检索先由独立测试官固化契约红灯。全版本由独立 `Codex gpt-6.2-sol ultra` 终审，最终增量候选 `cb1c3c7a` 为 **PASS（0 P0 / 0 P1 / 0 P2）**。[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md#005-验收记录) 核销本版承担的 25 项。
+
+| 验收项 | 已关闭工单 | 验收证据 |
+| --- | --- | --- |
+| AC-01 | [#42 前端工作台](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/42) | 三中心布局、真实通知、导航、焦点和共享组件经组合验证，覆盖 1440 / 960 / 760px 三档视口。 |
+| AC-02 | [#43 驾驶舱与跨页导流](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/43) | 4 张风险卡、授权合同原件及分析、补录与报告库精准跳转经组合核验。红黄绿入口另有三档浏览器回执。 |
+| AC-03 | [#44 高频工作流](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/44) | 组织、数据源、补录、办公文档、OCR、问答及报告流程通过组合验证。组合候选验证报告四格式、双真图与分享撤回。 |
+| AC-04 | [#45 历史与追溯](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/45) | `6f7302af` 常驻正式服务和 Chrome，十万行级数据，8 类各翻页和筛选。16 组各 20 笔正式样本及 2 笔预热，最高组 P95 为 **443.7 ms**，最大单笔 **798.6 ms**，满足 1,000 / 2,000 ms 门槛。三类 CSV 四路字节一致。 |
+| AC-05 | [#46 四合一快搜与华兴沙箱](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/46) | `6f7302af` 在安装版 Chrome 上贯通同一「华兴精密机械」工作空间的六个故事，用时 **115.8 秒**（原始计时 115.833 秒，上限 180 秒）。三档视口 18 次跨空间复用均拒绝，业务读取为零。 |
+
+### 终审增量与线上结果
+
+`35d0df92` 的独立终审发现回焦后再次选择缺口状态可能发出空 PATCH，判定 0 P0 / 0 P1 / 1 P2。`cb1c3c7a` 仅改动缺口编辑和对应测试两文件，独立复核清零最后一项 P2，定向 Vitest 64/64。其余证据按已验证的组合候选继承，最终增量未在本地重跑完整 Chrome 旅程及性能计时。
+
+线上全部适用门禁通过。PR #47 汇总 20 条检查记录，17 条成功，3 条按工作流规则跳过，0 条失败。[PR 检查](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/47/checks) · [PR 全量 CI](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/actions/runs/52303125408)
+
+组合验收的聊天与向量服务使用确定性 HTTP 夹具。权限、上传、检索、索引、校准和发布走真实服务。**老板交付后亲手在「华兴精密机械」空间走通六故事并目视验收，待执行。**
