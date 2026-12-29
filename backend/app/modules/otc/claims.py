@@ -139,17 +139,37 @@ def allocation_view(row: Allocation) -> dict[str, str | int]:
 def receipt_claims(
     db: Session, context: PermissionContext, permission: str, receipt_id: int,
 ) -> list[dict[str, Any]]:
+    _, claim = _read_receipt_claim(db, context, permission, receipt_id)
+    return [] if claim is None else [claim]
+
+
+def claim_readback(
+    db: Session, context: PermissionContext, permission: str, receipt_id: int, claim_id: int,
+) -> dict[str, Any]:
+    receipt, claim = _read_receipt_claim(db, context, permission, receipt_id, claim_id=claim_id)
+    return {"receipt": receipt_view(receipt), "claim": claim}
+
+
+def _read_receipt_claim(
+    db: Session, context: PermissionContext, permission: str, receipt_id: int, *,
+    claim_id: int | None = None,
+) -> tuple[BankReceipt, dict[str, Any] | None]:
     scope = receipt_visibility(db, context, permission, receipt_id=receipt_id)
+    if claim_id is not None:
+        scope = (*scope, BankReceipt.status == "claimed", BankClaim.id == claim_id)
     result = db.execute(
         select(BankReceipt, BankClaim)
         .outerjoin(BankClaim, BankClaim.receipt_id == BankReceipt.id)
         .where(*scope)
     ).one_or_none()
     if result is None:
+        if claim_id is not None:
+            raise HTTPException(404, "未找到可访问的银行流水认领")
         raise HTTPException(404, "未找到可访问的银行流水")
-    _, group = result
+    receipt, group = result
     if group is None:
-        return []
+        return receipt, None
+    # 末次查询继续校验当前会话与操作权限，任何关联原单不可见时整组拒绝。
     lines = db.scalars(
         select(Allocation)
         .join(BankClaim, BankClaim.id == Allocation.claim_id)
@@ -157,10 +177,12 @@ def receipt_claims(
         .where(BankClaim.id == group.id, *scope)
         .order_by(Allocation.id),
     ).all()
-    if not lines:
+    if not lines or (
+        claim_id is not None and sum(line.amount_cents for line in lines) != receipt.claimed_cents
+    ):
         raise HTTPException(404, "未找到可访问的银行流水认领")
-    return [{
-        "id": group.id, "receipt_id": receipt_id, "actor_id": group.actor_id,
+    return receipt, {
+        "id": group.id, "receipt_id": group.receipt_id, "actor_id": group.actor_id,
         "evidence_reference": group.evidence_reference, "created_at": group.created_at,
         "allocations": [allocation_view(line) for line in lines],
-    }]
+    }

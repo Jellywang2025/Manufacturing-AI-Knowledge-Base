@@ -7,13 +7,17 @@ from typing import Literal, cast
 import pytest
 from fastapi import FastAPI
 from otc_commitments_claims_support import (
+    CLAIM_READ,
     COMMITMENT_READ,
     COMMITMENT_WRITE,
     COMMITMENTS,
+    FIRST,
     FRAMEWORK,
     RECEIPTS,
+    SECOND,
     Actor,
     OtcCase,
+    another_workspace,
 )
 from otc_commitments_claims_support import otc_case as shared_otc_case  # noqa: F401 - 注册公开业务夹具
 from sqlalchemy import event
@@ -29,7 +33,7 @@ from tests.test_ontology_mapping_contract import (
 )
 from tests.test_otc_claims_contract import claim_form, finance_actor, import_receipt, receipt_form
 from tests.test_otc_commitments_contract import commitment_form
-from tests.test_system_contract import API, assert_status
+from tests.test_system_contract import API, ROLES, assert_status, role_payload
 
 
 def active_draft(case: OtcCase) -> dict:
@@ -188,17 +192,79 @@ def test_migration_refuses_to_erase_even_a_disabled_receipt(
     assert_status(case.client.post(RECEIPTS, headers=finance.auth, json=form), 409)
 
 
+@pytest.mark.parametrize("storage", ["sqlite", pytest.param("postgresql", marks=pytest.mark.slow)])
+def test_claim_readback_binds_both_ids_and_hides_all_amounts_when_any_contract_is_out_of_scope(
+    otc_case: tuple[OtcCase, Actor], storage: str,
+) -> None:
+    case, no_claim_access = otc_case
+    client = case.client
+    assert cast(FastAPI, client.app).state.database_engine.dialect.name == storage
+    finance = finance_actor(case, "readback-finance")
+    scoped = case.actor("readback-one-contract", case.finance, [CLAIM_READ], scope="DEPT_ONLY")
+    outside = case.actor("readback-other-dept", case.other_department, [CLAIM_READ], scope="DEPT_ONLY")
+    form = receipt_form(case)
+    first = import_receipt(case, finance, form)
+    second = import_receipt(case, finance, {**form, "bank_transaction_no": "AC03-BANK-READBACK-2"})
+    assert_status(client.get(first, headers=scoped.auth), 200)
+    evidence = "财务原始书面委托"
+    posted = client.post(f"{first}/claims", headers=finance.auth, json=claim_form(case, evidence))
+    assert_status(posted, 201)
+    receipt_id, claim_id = posted.json()["receipt_id"], posted.json()["id"]
+    url = f"{first}/claims/{claim_id}"
+    assert_status(client.get(f"{second}/claims/{claim_id}", headers=finance.auth), 404)
+    other = client.post(
+        f"{second}/claims", headers=finance.auth, json=claim_form(case, evidence, second="150000.00"),
+    )
+    assert_status(other, 201)
+    assert_status(client.get(f"{second}/claims/{claim_id}", headers=finance.auth), 404)
+    assert_status(client.get(f"{first}/claims/{other.json()['id']}", headers=finance.auth), 404)
+
+    reader = case.actor("readback-viewer", case.finance, [CLAIM_READ])
+    response = client.get(url, headers=reader.auth)
+    assert_status(response, 200)
+    result = response.json()
+    assert result["receipt"]["id"] == result["claim"]["receipt_id"] == receipt_id
+    assert result["receipt"]["status"] == "claimed"
+    assert result["receipt"]["received_amount"] == result["receipt"]["claimed_amount"] == "500000.00"
+    assert result["receipt"]["unallocated_amount"] == "0.00"
+    assert result["claim"]["id"] == claim_id
+    assert result["claim"]["evidence_reference"] == evidence
+    assert [(line["contract_id"], line["amount"]) for line in result["claim"]["allocations"]] == [
+        (case.contracts[FIRST], "300000.00"), (case.contracts[SECOND], "200000.00"),
+    ]
+    assert result["receipt"] == client.get(first, headers=reader.auth).json()
+    assert [result["claim"]] == client.get(f"{first}/claims", headers=reader.auth).json()
+    balance = client.get(f"{second}/claims/{other.json()['id']}", headers=reader.auth)
+    assert_status(balance, 200)
+    assert balance.json()["receipt"]["claimed_amount"] == "450000.00"
+    assert balance.json()["receipt"]["unallocated_amount"] == "50000.00"
+    assert_status(client.get(url, headers=no_claim_access.auth), 403)
+    for auth in (scoped.auth, outside.auth, another_workspace(case, reader)):
+        hidden = client.get(url, headers=auth)
+        assert_status(hidden, 404)
+        assert set(hidden.json()) == {"detail"}
+
+
 @pytest.mark.slow
-@pytest.mark.parametrize("resource", ["claim", "commitment"])
-def test_postgres_read_does_not_return_sensitive_children_after_logout(
-    otc_case: tuple[OtcCase, Actor], resource: Literal["claim", "commitment"],
+@pytest.mark.parametrize(("resource", "withdrawal"), [
+    pytest.param("claim", "logout", id="claim"),
+    pytest.param("commitment", "logout", id="commitment"),
+    pytest.param("claim-readback", "logout", id="claim-readback-logout"),
+    pytest.param("claim-readback", "permission", id="claim-readback-permission"),
+])
+def test_postgres_read_does_not_return_sensitive_children_after_withdrawal(
+    otc_case: tuple[OtcCase, Actor],
+    resource: Literal["claim", "claim-readback", "commitment"], withdrawal: Literal["logout", "permission"],
 ) -> None:
     case, _ = otc_case
     client = case.client
-    if resource == "claim":
+    if resource in {"claim", "claim-readback"}:
         user = finance_actor(case, "withdraw-read-finance")
         url = import_receipt(case, user, receipt_form(case)) + "/claims"
-        assert_status(client.post(url, headers=user.auth, json=claim_form(case, "财务原始书面委托")), 201)
+        posted = client.post(url, headers=user.auth, json=claim_form(case, "财务原始书面委托"))
+        assert_status(posted, 201)
+        if resource == "claim-readback":
+            url = f"{url}/{posted.json()['id']}"
         parent_read = "FROM otc_bank_receipt LEFT OUTER JOIN otc_bank_claim"
     else:
         user = case.actor("withdraw-read-sales", case.sales, [COMMITMENT_READ, COMMITMENT_WRITE])
@@ -209,6 +275,7 @@ def test_postgres_read_does_not_return_sensitive_children_after_logout(
 
     reached, release = Event(), Event()
     engine = cast(FastAPI, client.app).state.database_engine
+    assert engine.dialect.name == "postgresql"
 
     def pause_parent(_conn, _cursor, statement, _parameters, _context, _many) -> None:
         if parent_read in statement and not reached.is_set():
@@ -221,10 +288,18 @@ def test_postgres_read_does_not_return_sensitive_children_after_logout(
             pending = pool.submit(client.get, url, headers=user.auth)
             try:
                 assert reached.wait(8), "未到达读取已授权父记录的边界"
-                assert_status(client.post(f"{API}/auth/logout", headers=user.auth), 204)
+                if withdrawal == "permission":
+                    result = client.put(f"{ROLES}/{user.role_id}", headers=case.admin, json={
+                        **role_payload("ALL", permissions=[COMMITMENT_READ]), "code": user.username,
+                    })
+                    assert_status(result, 200)
+                else:
+                    assert_status(client.post(f"{API}/auth/logout", headers=user.auth), 204)
                 assert_status(client.get(f"{API}/auth/me", headers=user.auth), 401)
             finally:
                 release.set()
-            assert_status(pending.result(timeout=8), 401, 403, 404)
+            response = pending.result(timeout=8)
+            assert_status(response, 401, 403, 404)
+            assert set(response.json()) == {"detail"}
     finally:
         event.remove(engine, "after_cursor_execute", pause_parent)

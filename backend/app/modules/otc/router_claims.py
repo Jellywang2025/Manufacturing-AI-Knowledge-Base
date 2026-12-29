@@ -127,6 +127,11 @@ def get_receipt_claims(identifier: Id, db: Database, context: ClaimRead) -> list
     return claims.receipt_claims(db, context, CLAIM_READ, identifier)
 
 
+@router.get("/bank-receipts/{identifier}/claims/{claim_id}")
+def get_claim_readback(identifier: Id, claim_id: Id, db: Database, context: ClaimRead) -> dict[str, Any]:
+    return claims.claim_readback(db, context, CLAIM_READ, identifier, claim_id)
+
+
 @router.get("/contracts/{contract_id}/claims")
 def get_contract_claims(contract_id: ContractId, db: Database, context: ClaimRead) -> list[dict[str, Any]]:
     with open_facts(db, context) as facts:

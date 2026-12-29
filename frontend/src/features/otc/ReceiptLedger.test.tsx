@@ -9,6 +9,7 @@ import type { Claim, ContractChoice, Receipt } from './api';
 const receipts = '/api/v1/otc/bank-receipts';
 const detail = receipts + '/1';
 const claims = detail + '/claims';
+const readback = claims + '/11';
 const contractLookup = '/api/v1/otc/claim-contracts?q=';
 const receipt: Receipt = {
   id: 1, bank_transaction_no: 'TEST-BANK-01', received_on: '2026-12-01', received_amount: '500000.00',
@@ -80,43 +81,36 @@ async function submitClaim() {
   return { user, drawer };
 }
 
-test('财务认领等两路回读才显示完整回执，关闭时只刷新一次且旧待认领操作不可用', async () => {
-  const readReceipt = deferredResponse();
-  const readClaims = deferredResponse();
+test('财务认领等一次组合回读才显示完整回执，关闭时只刷新一次且旧待认领操作不可用', async () => {
+  const readResult = deferredResponse();
   const refreshDetail = deferredResponse();
   let posted = false;
-  let receiptReads = 0;
-  let claimReads = 0;
   const count = renderLedger((url, method) => {
     if (url === claims && method === 'POST') {
       posted = true;
-      return Response.json({ id: claim.id }, { status: 201 });
+      return Response.json({ id: claim.id, receipt_id: receipt.id }, { status: 201 });
     }
     if (!posted) return;
-    if (url === detail) return ++receiptReads === 1 ? readReceipt.promise : refreshDetail.promise;
-    if (url === claims) return ++claimReads === 1 ? readClaims.promise : Response.json([claim]);
+    if (url === readback) return readResult.promise;
+    if (url === detail) return refreshDetail.promise;
+    if (url === claims) return Response.json([claim]);
     if (url.startsWith(receipts + '?')) return ledgerResponse(claimed);
   });
 
   const { user, drawer } = await submitClaim();
-  await waitFor(() => {
-    expect(count(detail)).toBe(2);
-    expect(count(claims)).toBe(1);
-  });
+  await waitFor(() => expect(count(readback)).toBe(1));
   expect(drawer.queryByText('核平成功')).not.toBeInTheDocument();
-  await act(async () => { readReceipt.resolve(Response.json(claimed)); });
-  expect(drawer.queryByText('核平成功')).not.toBeInTheDocument();
-  await act(async () => { readClaims.resolve(Response.json([claim])); });
+  await act(async () => { readResult.resolve(Response.json({ receipt: claimed, claim })); });
   expect(await drawer.findByText('核平成功')).toBeVisible();
   expect(drawer.getByText('已保存的书面委托')).toBeVisible();
   expect(drawer.getByRole('row', { name: /TEST-HT-A.*300,000.00.*原单-甲/ })).toBeVisible();
   expect(drawer.getByRole('row', { name: /TEST-HT-B.*200,000.00.*原单-乙/ })).toBeVisible();
   expect(count(receipts)).toBe(1);
-  expect(count(detail)).toBe(2);
-  expect(count(claims)).toBe(1);
+  expect(count(detail)).toBe(1);
+  expect(count(claims)).toBe(0);
 
   await user.click(drawer.getByText('关闭', { exact: true }));
-  await waitFor(() => expect(count(detail)).toBe(3));
+  await waitFor(() => expect(count(detail)).toBe(2));
   const pending = within(await screen.findByRole('dialog', { name: '银行流水详情' }));
   expect(pending.getByText('正在加载…')).toBeVisible();
   expect(pending.queryByRole('button', { name: '拆单认领' })).not.toBeInTheDocument();
@@ -128,35 +122,51 @@ test('财务认领等两路回读才显示完整回执，关闭时只刷新一�
   expect(await refreshed.findByText('原单-乙')).toBeVisible();
   expect(screen.getByRole('row', { name: /TEST-BANK-01.*已认领/ })).toBeVisible();
   expect(count(receipts)).toBe(2);
-  expect(count(detail)).toBe(3);
-  expect(count(claims)).toBe(2);
+  expect(count(detail)).toBe(2);
+  expect(count(claims)).toBe(1);
+  expect(count(readback)).toBe(1);
   expect(count(claims, 'POST')).toBe(1);
 });
 
-test('已提交的认领回读失败时只重读流水与分摊', async () => {
-  let posted = false;
-  let claimReads = 0;
+test('读回失败和身份、状态错配均不确认成功，重试只 GET 且显示实读金额', async () => {
+  const responses = [
+    Response.json({ detail: '未找到可访问的认领' }, { status: 404 }),
+    Response.json({ receipt: { ...claimed, id: 2 }, claim }),
+    Response.json({ receipt: claimed, claim: { ...claim, receipt_id: 2 } }),
+    Response.json({ receipt: claimed, claim: { ...claim, id: 12 } }),
+    Response.json({ receipt, claim }),
+    Response.json({
+      receipt: { ...claimed, claimed_amount: '450000.00', unallocated_amount: '50000.00' },
+      claim: { ...claim, allocations: [claim.allocations[0], { ...claim.allocations[1], amount: '150000.00' }] },
+    }),
+  ];
   const count = renderLedger((url, method) => {
     if (url === claims && method === 'POST') {
-      posted = true;
-      return Response.json({ id: claim.id }, { status: 201 });
+      return Response.json({ id: claim.id, receipt_id: receipt.id }, { status: 201 });
     }
-    if (posted && url === detail) return Response.json(claimed);
-    if (url === claims) {
-      return ++claimReads === 1 ? Response.json({ detail: '回执暂不可用' }, { status: 503 }) : Response.json([claim]);
-    }
+    if (url === readback) return responses.shift();
   });
 
   const { user, drawer } = await submitClaim();
-  expect(await drawer.findByText('认领已提交，回执读取失败')).toBeVisible();
-  expect(drawer.queryByText('核平成功')).not.toBeInTheDocument();
-  expect(drawer.queryByRole('button', { name: '提交拆单认领' })).not.toBeInTheDocument();
-  await user.click(drawer.getByRole('button', { name: '重读认领回执' }));
-  expect(await drawer.findByText('核平成功')).toBeVisible();
+  for (let reads = 1; reads <= 5; reads++) {
+    const retry = await drawer.findByRole('button', { name: '重读认领回执' });
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(await drawer.findByText('认领已提交，回执读取失败')).toBeVisible();
+    expect(drawer.queryByText('核平成功')).not.toBeInTheDocument();
+    expect(drawer.queryByText('已保存的书面委托')).not.toBeInTheDocument();
+    expect(drawer.queryByRole('button', { name: '提交拆单认领' })).not.toBeInTheDocument();
+    expect(count(readback)).toBe(reads);
+    await user.click(retry);
+  }
+  expect(await drawer.findByText('已认领，尚有未分摊余额')).toBeVisible();
+  expect(drawer.getByText('¥450,000.00')).toBeVisible();
+  expect(drawer.getByText('¥50,000.00')).toBeVisible();
   expect(drawer.getByText('原单-甲')).toBeVisible();
+  expect(drawer.getByRole('row', { name: /TEST-HT-B.*150,000.00.*原单-乙/ })).toBeVisible();
   expect(count(claims, 'POST')).toBe(1);
-  expect(count(detail)).toBe(3);
-  expect(count(claims)).toBe(2);
+  expect(count(detail)).toBe(1);
+  expect(count(claims)).toBe(0);
+  expect(count(readback)).toBe(6);
   expect(count(receipts)).toBe(1);
 });
 
@@ -173,6 +183,7 @@ test('认领冲突呈现服务端的 409 且不发出回读', async () => {
   expect(conflict).toHaveAttribute('data-otc-result', 'conflict');
   expect(drawer.queryByText('核平成功')).not.toBeInTheDocument();
   expect(count(claims)).toBe(0);
+  expect(count(readback)).toBe(0);
   expect(count(receipts)).toBe(1);
   expect(count(claims, 'POST')).toBe(1);
 });

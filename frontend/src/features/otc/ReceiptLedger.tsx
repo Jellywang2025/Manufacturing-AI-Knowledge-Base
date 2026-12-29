@@ -54,14 +54,17 @@ function ClaimDrawer({ api, receipt, close }: {
   const [contracts, changeContracts] = useState<(string | undefined)[]>([undefined, undefined]);
   const [success, setSuccess] = useState<{ receipt: Receipt; claim: Claim }>();
   const [failedClaimId, setFailedClaimId] = useState<number>();
+  const [retrying, setRetrying] = useState(false);
   const path = `${receiptsPath}/${receipt.id}`;
 
   async function readBack(identifier: number) {
     try {
-      const [current, claims] = await Promise.all([api<Receipt>(path), api<Claim[]>(`${path}/claims`)]);
-      const claim = claims.find((entry) => entry.id === identifier);
-      if (current.status !== 'claimed' || !claim) throw new Error('认领回执暂不可用');
-      setSuccess({ receipt: current, claim });
+      const result = await api<{ receipt: Receipt; claim: Claim }>(`${path}/claims/${identifier}`);
+      if (result.receipt.id !== receipt.id || result.receipt.status !== 'claimed'
+        || result.claim.receipt_id !== receipt.id || result.claim.id !== identifier) {
+        throw new Error('认领回执暂不可用');
+      }
+      setSuccess(result);
     } catch {
       setFailedClaimId(identifier);
     }
@@ -73,7 +76,11 @@ function ClaimDrawer({ api, receipt, close }: {
     <ClaimFacts group={success.claim} />
   </div> : failedClaimId !== undefined ? <div className="otc-detail" data-otc-result="readback-error">
     <Alert type="error" showIcon message="认领已提交，回执读取失败" />
-    <Button onClick={() => void readBack(failedClaimId)}>重读认领回执</Button>
+    <Button disabled={retrying} onClick={async () => {
+      setRetrying(true);
+      await readBack(failedClaimId);
+      setRetrying(false);
+    }}>重读认领回执</Button>
   </div> : undefined;
   return <OperationDrawer title="第三方代付拆单认领" submitText="提交拆单认领" onClose={close}
     done={done} marker="claim" onSubmit={async (form) => {
