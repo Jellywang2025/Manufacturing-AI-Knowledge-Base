@@ -6,7 +6,6 @@ from logging import getLogger
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
@@ -17,6 +16,7 @@ from app.core.config import Settings
 from app.core.crypto import CredentialCipher
 from app.core.security import LoginGuard, SecurityHeaders, SessionTokens
 from app.infra.db import make_engine, make_session_factory, migrate
+from app.infra.frontend_assets import FrontendAssets
 from app.infra.minio_client import create_storage_provider
 from app.infra.model_gateway import ModelGateway
 from app.infra.worker_queue import Queue
@@ -239,7 +239,7 @@ def create_app(
     if (dist / "index.html").is_file():
         assets = dist / "assets"
         if assets.is_dir():
-            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+            app.mount("/assets", FrontendAssets(directory=assets), name="assets")
 
         @app.get("/{path:path}", include_in_schema=False)
         def frontend(path: str) -> FileResponse:

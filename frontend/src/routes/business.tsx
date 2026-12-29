@@ -37,10 +37,11 @@ function gapRepair(ctx: PageContext) {
   };
 }
 
-const InboxPanel = page(() => import('../features/harness'))((m) => m.InboxPanel, (context: PageContext) => ({ context }));
+export const loadInbox = () => import('../features/harness');
+const InboxPanel = page(loadInbox)((m) => m.InboxPanel, (context: PageContext) => ({ context }));
 
 export const businessRoutes = {
-  inbox: page(() => import('../features/harness'))((m) => m.InboxPage, (context: PageContext) => ({ context })),
+  inbox: page(loadInbox)((m) => m.InboxPage, (context: PageContext) => ({ context })),
   commitments: page(() => import('../features/otc'))((m) => m.CommitmentsPage,
     (context: PageContext) => ({ context })),
   overview: page(() => import('../features/analytics/overview/OverviewPage'))((m) => m.OverviewPage,

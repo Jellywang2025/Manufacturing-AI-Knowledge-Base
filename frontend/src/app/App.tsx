@@ -68,6 +68,11 @@ export function App() {
 
 function Authenticated({ token, logout }: { token: string; logout: () => void }) {
   const session = useRequestScope();
+  const { pathname } = useLocation();
+  useEffect(() => {
+    // 与会话核验并行的只有静态模块。业务请求仍由授权后的页面发起，加载错误交给正式路由处理。
+    void routeAt(pathname)?.preload?.().catch(() => undefined);
+  }, [pathname]);
   return <QueryClientProvider client={session.client}>
     <SessionProfile token={token} logout={logout} signal={session.controller.signal} />
   </QueryClientProvider>;

@@ -4,6 +4,15 @@ import { availableHistory, historyStatuses, statusLabel, type Kind } from '../sr
 import type { Profile } from '../src/features/system/types';
 import { assistantRoute, homeFor, pageAllows, routeAt, visibleNavigation } from '../src/routes/registry';
 
+test('首访按当前路由复用页面加载器，登录与原卡入口不加载管理页', async () => {
+  expect(await routeAt('/knowledge/rule-assets')?.preload?.()).toHaveProperty('RuleAssetsPage');
+  expect(await routeAt('/business/inbox')?.preload?.()).toHaveProperty('InboxPage');
+  expect(await routeAt('/system/im')?.preload?.()).toHaveProperty('ImPage');
+  expect(routeAt('/system/organization')?.preload).toBeUndefined();
+  expect(routeAt('/im/oauth/wecom/callback')?.preload).toBeUndefined();
+  expect(routeAt('/')?.preload).toBeUndefined();
+});
+
 function profile(permissions: string[], is_fde_admin = false): Profile {
   return {
     workspace_id: 1, user_id: 9, username: '华兴', is_fde_admin, data_scope: 'ALL',

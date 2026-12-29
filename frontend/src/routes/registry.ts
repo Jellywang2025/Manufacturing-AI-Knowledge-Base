@@ -12,10 +12,10 @@ import { canReadRulings } from '../features/ontology/rulings/types';
 import { claimRead, deliveryRead } from '../features/otc/api';
 import { rulesRead } from '../features/rule-assets/api';
 import type { Profile } from '../features/system/types';
-import { businessRoutes } from './business';
+import { businessRoutes, loadInbox } from './business';
 import { dataRoutes, governanceRoutes } from './data';
 import { HistoryRoute, withHistory } from './history';
-import { officeRoutes } from './office';
+import { loadIm, loadRuleAssets, officeRoutes } from './office';
 import type { PageContext } from './page';
 
 export const paths = {
@@ -34,6 +34,7 @@ export type WorkbenchRoute = {
   pattern?: string;
   name: string;
   Page: ComponentType<{ context: PageContext }>;
+  preload?: () => Promise<unknown>;
   permissions?: readonly string[];
   authorize?: (profile: Profile) => boolean;
   workspaceLink?: boolean;
@@ -52,7 +53,7 @@ const groups: Group[] = [
   { path: 'business', name: '业务中心', icon: BarChart3, routes: [
     { path: paths.overview, name: '经营预警概览', Page: withHistory(businessRoutes.overview, ['settlement_revision']),
       permissions: [readOverview], workspaceLink: true },
-    { path: paths.inbox, name: '待我拍板', Page: withHistory(businessRoutes.inbox,
+    { path: paths.inbox, name: '待我拍板', preload: loadInbox, Page: withHistory(businessRoutes.inbox,
       ['harness_proposal', 'rule_rule_event', 'rule_guide_event']), permissions: inboxPermissions, workspaceLink: true },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
     { path: paths.commitments, name: '对外交付承诺与第三方代付认领', Page: withHistory(businessRoutes.commitments,
@@ -62,7 +63,7 @@ const groups: Group[] = [
       permissions: [reportRead], workspaceLink: true },
   ] },
   { path: 'knowledge', name: '知识中心', icon: BookOpen, routes: [
-    { path: paths.ruleAssets, name: '规则与场景指导书', Page: withHistory(officeRoutes.ruleAssets,
+    { path: paths.ruleAssets, name: '规则与场景指导书', preload: loadRuleAssets, Page: withHistory(officeRoutes.ruleAssets,
       ['rule_rule_version', 'rule_guide_version', 'rule_rule_event', 'rule_guide_event', 'rule_exception', 'rule_exception_revoked']),
       permissions: [rulesRead], workspaceLink: true },
     { path: paths.library, pattern: paths.library + '/:documentId?', name: '企业资料库', Page: withHistory(officeRoutes.library, ['ocr_calibration']),
@@ -88,7 +89,7 @@ const groups: Group[] = [
       permissions: [publishPermission, 'system:audit:read'] },
     { path: paths.organization, name: '组织与权限', Page: withHistory(officeRoutes.organization, ['audit']),
       permissions: ['system:dept:read', 'system:dept:create', 'system:role:read', 'system:user:read', 'system:audit:read'] },
-    { path: paths.im, name: '办公平台与账号', Page: withHistory(officeRoutes.im,
+    { path: paths.im, name: '办公平台与账号', preload: loadIm, Page: withHistory(officeRoutes.im,
       ['im_provider', 'im_sync', 'im_binding', 'im_delivery', 'im_receipt', 'im_replay', 'im_sandbox']),
       authorize: (profile) => profile.is_fde_admin, workspaceLink: true },
     { path: paths.history, name: '变更与追溯总览', Page: HistoryRoute,

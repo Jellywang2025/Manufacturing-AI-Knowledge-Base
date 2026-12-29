@@ -4,9 +4,12 @@ import { inboxPermissions } from '../features/harness/api';
 import { rulesRead } from '../features/rule-assets/api';
 import { createQuestionStream } from '../features/knowledge/chat/question-stream';
 
+export const loadIm = () => import('../features/im');
+export const loadRuleAssets = () => import('../features/rule-assets');
+
 export const officeRoutes = {
-  im: page(() => import('../features/im'))((m) => m.ImPage, (context: PageContext) => ({ context })),
-  ruleAssets: page(() => import('../features/rule-assets'))((m) => m.RuleAssetsPage, (context: PageContext) => ({ context })),
+  im: page(loadIm)((m) => m.ImPage, (context: PageContext) => ({ context })),
+  ruleAssets: page(loadRuleAssets)((m) => m.RuleAssetsPage, (context: PageContext) => ({ context })),
   reports: page(() => import('../features/analytics/reports/ReportsPage'))((m) => m.ReportsPage,
     (ctx: PageContext) => ({
       api: ctx.api, transfer: ctx.libraryTransfer, download: ctx.reportDownload,
