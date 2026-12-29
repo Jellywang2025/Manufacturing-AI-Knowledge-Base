@@ -8,7 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.infra.raw_warehouse import RawFilter
 from app.modules.analytics.models import OverviewPreference, OverviewSettings, SettlementRevision
 from app.modules.analytics.schemas import (
     AllocationView,
@@ -31,16 +30,16 @@ from app.modules.analytics.warehouse import (
     AnalyticsWarehouse,
     ContractRow,
 )
-from app.modules.ingestion.data_gap_service import RECEIPT, supplement_targets
 from app.modules.ingestion.quality_values import (
     BUSINESS_TZ,
     business_event_date,
     date_value,
     text_value,
 )
-from app.modules.ontology.mapping_allocations import classifications, quantity
-from app.modules.ontology.ruling_models import RulingCard, RulingVersion
+from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import DataScope, utc_now
+from ontology_core.values import quantity
+from otc_domain_pack.mapping_allocations import classifications
 
 ZERO = Decimal(0)
 DEFAULT_WARNING_DAYS = 7
@@ -77,22 +76,6 @@ RECEIVABLE_METRIC_STATUSES: dict[str, ReceivableStatus] = {
     "upcoming_receivables": "即将到期",
     "insufficient_receivables": "资料不足·待补依据",
 }
-
-
-def effective_ruling(
-    db: Session, workspace_id: int, mapping_id: int, today: date
-) -> RulingVersion | None:
-    return db.scalar(
-        select(RulingVersion)
-        .join(RulingCard, RulingCard.id == RulingVersion.card_id)
-        .where(
-            RulingCard.workspace_id == workspace_id,
-            RulingCard.mapping_version_id == mapping_id,
-            RulingVersion.effective_on <= today,
-        )
-        .order_by(RulingVersion.effective_on.desc(), RulingVersion.id.desc())
-        .limit(1)
-    )
 
 
 def shipment_view(
@@ -203,38 +186,13 @@ def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter
     ]
 
 
-def supplemental_receipt_dates(
-    db: Session, warehouse: AnalyticsWarehouse, shipment_numbers: set[str],
-) -> dict[str, date]:
-    """按已授权且唯一关联的发货单读取各自最近一次成功补录。"""
-    raw = warehouse.warehouse.raw
-    if raw is None or not shipment_numbers:
-        return {}
-    sources: dict[str, list[int]] = defaultdict(list)
-    for batch, (kind, table) in supplement_targets(db, warehouse.context.selected_workspace()).items():
-        if kind == RECEIPT:
-            sources[table].append(batch)
-    latest: dict[str, tuple[int, date]] = {}
-    for table, batches in sources.items():
-        for batch, number, value in raw.rows(
-            table, ("ingest_batch_id", "shipment_no", "signed_date"), batches,
-            relation=RawFilter("shipment_no", shipment_numbers),
-        ):
-            assert isinstance(batch, int)
-            number = text_value(number)
-            day = date_value(value)
-            if day is not None and (number not in latest or batch >= latest[number][0]):
-                latest[number] = batch, day
-    return {number: day for number, (_, day) in latest.items()}
-
-
 def apply_receipt_supplements(
     db: Session, warehouse: AnalyticsWarehouse, today: date,
     shipment_rows: Sequence[dict[str, object]], unique_dates: dict[str, date | None],
     receipt_details: dict[str, list[dict[str, object]]], incomplete_receipts: set[str],
 ) -> None:
     """只填入唯一发货单缺失的日期，保留原始凭据、数量及冲突。"""
-    corrections = supplemental_receipt_dates(db, warehouse, set(unique_dates))
+    corrections = warehouse.warehouse.receipt_supplements(db, warehouse.context, set(unique_dates))
     for shipment in shipment_rows:
         number = text_value(shipment["shipment_no"])
         shipped_on = unique_dates.get(number)
@@ -703,9 +661,8 @@ def build_overview(
     today: date,
     writable: bool,
 ) -> Overview:
-    workspace = context.selected_workspace()
     days = warning_days(db, context)
-    ruling = effective_ruling(db, workspace, warehouse.mapping.id, today)
+    ruling = ontology_queries(db, context).effective_ruling(warehouse.mapping.id, today)
     receivables_warehouse = AnalyticsWarehouse(
         warehouse.warehouse, context, warehouse.mapping, day=today
     )

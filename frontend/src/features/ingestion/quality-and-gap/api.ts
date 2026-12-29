@@ -39,12 +39,7 @@ export type DataGap = GapInput & {
   supplement_target_revision?: string | null;
 };
 
-const tables: Record<string, string> = {
-  raw_customers: '客户台账', raw_contracts: '销售合同', raw_opportunities: 'CRM 商机',
-  raw_sales_orders: '销售订单', raw_work_orders: '生产工单', raw_production_allocations: '合产分配记录',
-  raw_shipments: '发货与签收', raw_invoices: '开票台账', raw_payments: '回款台账',
-};
-export const tableName = (key: string) => tables[key] ?? key;
+export { businessSourceName as tableName } from '../../../lib/business-source';
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 export const countText = (value: number) => number.format(value);

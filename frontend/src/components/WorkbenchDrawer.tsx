@@ -1,13 +1,13 @@
-import { DrawerForm } from '@ant-design/pro-components';
+import { DrawerForm, type DrawerFormProps } from '@ant-design/pro-components';
 import { App, Drawer, Modal } from 'antd';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useWorkbenchNavigation } from '../lib/workbench-navigation';
 
 const widths = { form: 520, detail: 720, compare: 960 } as const;
 type Width = keyof typeof widths;
 type Props = { title: ReactNode; children: ReactNode; onDismiss?: () => void; className?: string };
 
-function maxWidth(size: Width) {
+export function workbenchDrawerWidth(size: Width) {
   return `min(${widths[size]}px, 100vw)`;
 }
 
@@ -28,7 +28,7 @@ export function WorkbenchDrawer({ title, children, onDismiss, className, size = 
   }
 
   return <Drawer open autoFocus={autoFocus} title={<span id={titleId}>{title}</span>} aria-labelledby={titleId}
-    placement="right" width={maxWidth(size)} onClose={onDismiss} afterOpenChange={afterOpenChange && afterMotion}
+    placement="right" width={workbenchDrawerWidth(size)} onClose={onDismiss} afterOpenChange={afterOpenChange && afterMotion}
     closable={!hideClose && Boolean(onDismiss)} keyboard={Boolean(onDismiss)} mask={!inline}
     maskClosable={!inline && Boolean(onDismiss)} push={false} className={className}>
     {children}
@@ -82,6 +82,44 @@ export function useDiscardChanges() {
   };
 }
 
+type GuardedFormProps<Values> = Pick<DrawerFormProps<Values>, 'title' | 'children' | 'form' | 'initialValues' | 'submitter'> & {
+  size?: Width;
+  onClosed: () => void;
+  onFinish: (values: Values) => Promise<boolean>;
+};
+
+export function GuardedDrawerForm<Values extends object = Record<string, unknown>>({
+  size = 'form', onClosed, onFinish, title, ...props
+}: GuardedFormProps<Values>) {
+  const titleId = useId();
+  const [open, setOpen] = useState(true);
+  const changed = useRef(false);
+  const saving = useRef(false);
+  const discard = useDiscardChanges();
+
+  async function submit(values: Values) {
+    if (!open || saving.current) return false;
+    saving.current = true;
+    try {
+      const saved = await onFinish(values);
+      if (saved) setOpen(false);
+      return saved;
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  return <DrawerForm<Values> {...props} title={<span id={titleId}>{title}</span>} open={open}
+    width={workbenchDrawerWidth(size)} scrollToFirstError onFinish={submit}
+    onValuesChange={() => { changed.current = true; }}
+    drawerProps={{
+      'aria-labelledby': titleId,
+      onClose: () => { if (open && !saving.current) discard(changed.current, () => setOpen(false)); },
+      // 保留抽屉到关闭动画结束，让框架把焦点交还给发起按钮。
+      afterOpenChange: (visible) => { if (!visible) onClosed(); },
+    }} />;
+}
+
 export function FormDrawer({ title, children, onDismiss, className, dirty, size = 'form' }: Props & {
   size?: Width; dirty?: boolean;
 }) {
@@ -92,7 +130,7 @@ export function FormDrawer({ title, children, onDismiss, className, dirty, size 
     if (onDismiss) discard(dirty ?? changed.current, onDismiss);
   }
 
-  return <DrawerForm open title={<span id={titleId}>{title}</span>} width={maxWidth(size)} component={false} submitter={false}
+  return <DrawerForm open title={<span id={titleId}>{title}</span>} width={workbenchDrawerWidth(size)} component={false} submitter={false}
     scrollToFirstError drawerProps={{ placement: 'right', onClose: close, className, 'aria-labelledby': titleId,
       closable: Boolean(onDismiss), keyboard: Boolean(onDismiss), maskClosable: false }}>
     <div onInputCapture={() => { changed.current = true; }} onChangeCapture={() => { changed.current = true; }}

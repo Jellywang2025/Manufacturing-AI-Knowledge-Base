@@ -6,15 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_seri
 
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
+from otc_domain_pack.delivery import DELIVERY_CODE, DeliveryCode, Method
 
-type Method = Literal["shipped_quantity", "signed_quantity"]
 type SnapshotMode = Literal["published", "recalculated"]
-
-DEFINITIONS: dict[Method, str] = {
-    "shipped_quantity": "按发货算，合计实际出库件数",
-    "signed_quantity": "按签收算，合计已核实的客户实收件数",
-}
-
 
 class RulingInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -27,7 +21,7 @@ class PositionInput(RulingInput):
 
 class CardInput(RulingInput):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
-    metric_code: Literal["delivered_quantity"]
+    metric_code: DeliveryCode
     owner_user_id: Id
     mapping_version_id: Id
     batch_id: Id
@@ -91,7 +85,7 @@ class Comparison(BaseModel):
 class CardSummary(BaseModel):
     id: int
     name: str
-    metric_code: Literal["delivered_quantity"] = "delivered_quantity"
+    metric_code: DeliveryCode = DELIVERY_CODE
     owner: Owner
 
 

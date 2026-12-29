@@ -9,8 +9,14 @@ import type { Answer, Citation } from '../knowledge/chat/api';
 import '../knowledge/chat/knowledge-chat.css';
 import '../knowledge/review/review.css';
 import { mappingHistoryRevision, useMappingRestoreAccess } from '../ontology/mapping/history-access';
-import { activatePermission, endpoints, type Version } from '../ontology/mapping/types';
+import { activatePermission, canReadMapping, endpoints, type Version } from '../ontology/mapping/types';
+import { canReadRulings } from '../ontology/rulings/types';
+import { MetricSeries } from '../ontology/open/MetricSeries';
+import type { MetricSeries as Series } from '../ontology/open/metricTypes';
+import '../ontology/open/open.css';
+import { yuan } from '../otc/api';
 import { ApiError, errorMessage } from '../../lib/api';
+import { businessSourceName } from '../../lib/business-source';
 import { useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { paths } from '../../routes/registry';
@@ -19,6 +25,9 @@ import { historyDate, sources, statusLabel, type Kind } from './catalog';
 import { useHistoryRequestApi } from './use-history-recheck';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
+const MetricVersionDiff = lazy(async () => ({
+  default: (await import('../ontology/open/MetricVersionDiff')).MetricVersionDiff,
+}));
 type RecordData = Record<string, unknown>;
 type Fields = Record<string, string>;
 
@@ -27,9 +36,16 @@ const fields: Record<Kind, Fields> = {
   batch: { batch_id: '批次编号', source_system: '来源系统', target_table: '落仓表',
     filename: '文件', sheet_name: '工作表', row_count: '行数', status: '状态', created_at: '落仓时间' },
   mapping_version: { id: '版本编号', created_by: '发布人编号', created_at: '发布时间' },
+  object_version: { version: '对象版本', actor_id: '配置人编号', created_at: '配置时间' },
+  form_entry: { id: '补录编号', object_version: '对象版本', actor_id: '补录人编号', created_at: '补录时间' },
   ruling_card: { id: '卡片编号', name: '裁决名称' },
   ruling_version: { version: '修订版本', method: '口径', definition: '业务定义',
     effective_on: '生效日', confirmed_by_name: '确认人', confirmed_at: '确认时间' },
+  metric_card: { name: '裁决名称', status: '状态', owner_user_id: '负责人编号' },
+  metric_spec: { label: '指标名称', version: '声明版本', unit: '单位', object_code: '来源对象' },
+  metric_version: { version: '签字版本', definition: '业务口径', effective_on: '生效日',
+    confirmed_by_name: '签字人', confirmed_at: '签字时间' },
+  metric_snapshot: { business_date: '业务日', mode: '结果类型', actor_id: '登记人编号', created_at: '登记时间' },
   governance_draft: { title: '事项', status: '状态', created_at: '发起时间',
     decided_at: '审批时间', applied_document_id: '已归档资料编号' },
   data_gap_supplement: { filename: '补录文件', status: '状态', row_count: '补录行数', created_at: '登记时间' },
@@ -38,6 +54,12 @@ const fields: Record<Kind, Fields> = {
   ocr_calibration: { field: '校准字段', actor_name: '操作人', created_at: '校准时间' },
   contract: { contract_no: '合同号', customer_name: '客户', signed_date: '签订日', contract_amount: '合同金额',
     source_batch_id: '来源批次', source_record_no: '来源记录编号' },
+  otc_commitment_reschedule: { contract_no: '合同号', sales_order_no: '销售订单号', status: '状态',
+    old_customer_promised_receipt_date: '原客户收货承诺日', new_customer_promised_receipt_date: '协商后客户收货承诺日',
+    evidence_reference: '改期依据', actor_id: '经办人编号', created_at: '登记时间' },
+  otc_commitment_event: { action: '操作', status: '承诺状态', actor_id: '经办人编号', created_at: '操作时间' },
+  otc_bank_claim: { receipt_id: '流水记录编号', evidence_reference: '认领依据', actor_id: '经办人编号', created_at: '认领时间' },
+  otc_receipt_event: { action: '操作', status: '流水状态', actor_id: '经办人编号', created_at: '操作时间' },
   report: { title: '报告标题', scene: '分析场景', saved_at: '保存时间', generated_at: '生成时间' },
   report_share: { action: '动作', actor_id: '分享操作人编号', created_at: '操作时间' },
   question: {},
@@ -56,6 +78,8 @@ function summary(kind: Kind, row: RecordData) {
 function formatted(key: string, value: unknown) {
   if (value == null || value === '') return '—';
   if (typeof value === 'string') {
+    if (key === 'target_table') return businessSourceName(value);
+    if (key === 'mode') return value === 'published' ? '按日发布' : statusLabel(value);
     if (key.endsWith('_at') && Number.isFinite(Date.parse(value))) return historyDate(value);
     if (['status', 'action', 'scene', 'method'].includes(key)) return statusLabel(value);
     return value;
@@ -68,13 +92,79 @@ function asRecord(value: unknown): RecordData | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as RecordData : undefined;
 }
 
-function exactRecord(payload: unknown, { kind, id }: HistorySelection) {
+function descriptions(values: RecordData, labels: RecordData = {}) {
+  return <Descriptions column={1} size="small" items={Object.entries(values).map(([key, value]) => ({
+    key, label: typeof labels[key] === 'string' ? labels[key] : key, children: formatted('', value),
+  }))} />;
+}
+
+function ontologyDetail(kind: Kind, data: RecordData) {
+  if (kind === 'form_entry') return descriptions(asRecord(data.values) ?? {}, asRecord(data.field_labels));
+  if (kind === 'object_version') {
+    const definition = asRecord(data.definition);
+    if (!definition) return null;
+    const names = (items: unknown) => Array.isArray(items)
+      ? items.map((item) => asRecord(item)?.name).filter(Boolean).join('、') : '';
+    return descriptions({ 对象名称: definition.name, 状态: definition.active ? '启用' : '停用',
+      属性: names(definition.fields), 关系: names(definition.relations) });
+  }
+  if (kind === 'metric_card') return descriptions({
+    指标: asRecord(data.spec)?.label, 当前生效口径: asRecord(data.effective)?.definition,
+    最新签字口径: asRecord(data.latest)?.definition,
+  });
+  if (kind === 'metric_spec' && Array.isArray(data.candidates)) {
+    return <Descriptions column={1} size="small" title="候选口径" items={data.candidates.map((item, index) => ({
+      key: index, label: formatted('', asRecord(item)?.label), children: formatted('', asRecord(item)?.expression),
+    }))} />;
+  }
+  if (kind === 'metric_version') {
+    const { candidate, definition, expression, previous_candidate, old_definition, previous_expression } = data;
+    if (typeof candidate !== 'string' || typeof definition !== 'string' || typeof expression !== 'string'
+      || !(previous_candidate === null && old_definition === null && previous_expression === null
+        || typeof previous_candidate === 'string' && typeof old_definition === 'string' && typeof previous_expression === 'string')) {
+      return <Alert type="warning" showIcon message="口径版本信息不完整，无法对比" />;
+    }
+    return <Suspense fallback={<Spin aria-label="正在加载口径对比" />}>
+      <MetricVersionDiff version={{ candidate, definition, expression, previous_candidate, old_definition, previous_expression }} />
+    </Suspense>;
+  }
+  if (kind === 'metric_snapshot') {
+    const result = asRecord(data.result);
+    if (result && Array.isArray(result.points) && Array.isArray(result.sources)) {
+      return <MetricSeries series={[result as Series]} />;
+    }
+  }
+  return null;
+}
+
+function exactRecord(payload: unknown, { kind, id, parent }: HistorySelection): RecordData | undefined {
   const exact = (value: unknown) => {
     const row = asRecord(value);
+    if (kind === 'form_entry' && row?.object_id !== parent) return;
+    if (kind === 'otc_bank_claim' && row?.receipt_id !== parent) return;
     return row && String(kind === 'batch' ? row.batch_id : row.id) === id ? row : undefined;
   };
+  if (kind === 'otc_commitment_reschedule') {
+    const commitment = asRecord(payload);
+    if (!commitment || commitment.id !== parent || !Array.isArray(commitment.reschedules)) return;
+    const event = commitment.reschedules.map(exact).find(Boolean);
+    return event && { ...event, contract_no: commitment.contract_no, sales_order_no: commitment.sales_order_no };
+  }
   if (!Array.isArray(payload)) return exact(payload);
   return payload.map(exact).find(Boolean);
+}
+
+function Allocations({ rows }: { rows: unknown[] }) {
+  return <>{rows.map((value, index) => {
+    const row = asRecord(value);
+    if (!row) return null;
+    return <Descriptions key={index} column={1} size="small" title={'分摊明细 ' + (index + 1)} items={[
+      { key: 'contract', label: '合同号', children: formatted('', row.contract_no) },
+      { key: 'amount', label: '认领金额', children: typeof row.amount === 'string' ? yuan(row.amount) : '—' },
+      { key: 'batch', label: '来源批次', children: formatted('', row.source_batch_id) },
+      { key: 'source', label: '原单编号', children: formatted('', row.source_record_no) },
+    ]} />;
+  })}</>;
 }
 
 function diffText(snapshot: RecordData) {
@@ -98,6 +188,12 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
   };
   switch (kind) {
     case 'batch': return from(paths.sources, { section: 'sources', batch: id });
+    case 'object_version': return canReadMapping(context.profile) ? from(paths.dataMapping, {}) : undefined;
+    case 'form_entry': return context.allows('ontology:object:read') ? from(paths.dataForms, {}) : undefined;
+    case 'metric_card': case 'metric_spec': case 'metric_version': case 'metric_snapshot':
+      return canReadRulings(context.profile) ? from(paths.dataMetrics, {}) : undefined;
+    case 'otc_commitment_event': case 'otc_commitment_reschedule': case 'otc_receipt_event': case 'otc_bank_claim':
+      return context.allows(sources[kind].permission) ? from(paths.commitments, {}) : undefined;
     case 'contract': return typeof row.contract_no === 'string'
       ? from(paths.contracts, new URLSearchParams(contractQuery(row.contract_no, id))) : undefined;
     case 'report': return context.allows(reportRead) ? from(paths.reports, { report_id: id }) : undefined;
@@ -273,6 +369,7 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
   return <WorkbenchDrawer title={sources[kind].label + '详情'} size={kind === 'audit' || kind === 'mapping_version' ? 'compare' : 'detail'} onDismiss={close}>
     {error ? <Alert type="error" showIcon message={error} /> : data ? <div className="history-record">
       {kind !== 'question' && <Descriptions column={1} size="small" items={summary(kind, data)} />}
+      {ontologyDetail(kind, data)}
       {kind === 'question' && url && <AnswerDetails key={revision} answer={data as Answer} request={url}
         context={context} onAccessLost={onAccessLost} />}
       {kind === 'quality_check' && Array.isArray(data.issues) && <p>发现 {data.issues.length} 项需核查的问题。</p>}
@@ -281,6 +378,8 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
         {mayRestore && historyNumber(selection.id) && <Link to={restoreLink(selection.id, context)}>恢复为草稿</Link>}
       </>}
       {(kind === 'audit' || kind === 'report_share') && <FieldChanges changes={data.diff} />}
+      {(kind === 'otc_commitment_event' || kind === 'otc_receipt_event') && <FieldChanges changes={data} />}
+      {kind === 'otc_bank_claim' && Array.isArray(data.allocations) && <Allocations rows={data.allocations} />}
       {calibration && ('old_value' in calibration || 'new_value' in calibration) && <FieldChanges changes={{
         before: { value: calibration.old_value }, after: { value: calibration.new_value },
       }} />}

@@ -8,8 +8,8 @@ from app.modules.analytics.schemas import READ
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.contract_list_queries import mapped_source, stored_number_contains, trim
-from app.modules.ontology.mapping_allocations import classifications
-from app.modules.ontology.mapping_validation import CONTRACT_PATHS
+from otc_domain_pack.mapping_allocations import classifications
+from otc_domain_pack.mapping_templates import CONTRACT_PATHS
 
 
 def order_candidates(warehouse: AnalyticsWarehouse, query: str, *, pg: bool) -> CTE | None:
@@ -92,10 +92,10 @@ def enabled_contracts(warehouse: AnalyticsWarehouse, orders: CTE, *, pg: bool) -
 def visible_order_numbers(
     db: Session, warehouse: AnalyticsWarehouse, query: str, limit: int,
 ) -> list[str]:
-    raw = warehouse.warehouse.raw
-    if raw is None or (orders := order_candidates(warehouse, query, pg=raw.postgres)) is None:
+    catalog = warehouse.warehouse
+    if not catalog.available or (orders := order_candidates(warehouse, query, pg=catalog.postgres)) is None:
         return []
-    contracts = enabled_contracts(warehouse, orders, pg=raw.postgres)
+    contracts = enabled_contracts(warehouse, orders, pg=catalog.postgres)
     if contracts is None:
         return []
     numbers = db.scalars(

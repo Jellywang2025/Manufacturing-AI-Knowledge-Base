@@ -1,20 +1,10 @@
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, Field
+
+from ontology_core.schema import BindingKind, MappingInput, Name, SourceRef
 
 type PathCode = Literal["direct", "framework", "make_to_order", "merged"]
-type BindingKind = Literal["main", "detail", "bridge"]
-type Name = Annotated[str, StringConstraints(min_length=1, max_length=128)]
-
-
-class MappingInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class SourceRef(MappingInput):
-    table_name: Name
-    batch_id: int | None = Field(default=None, gt=0)
-    sheet_name: str | None = Field(default=None, min_length=1, max_length=31)
 
 
 class Binding(MappingInput):
@@ -38,22 +28,6 @@ class Draft(MappingInput):
     bindings: list[Binding] = Field(max_length=64)
     joins: list[Join] = Field(max_length=128)
     path_values: dict[PathCode, Name] = Field(default_factory=dict)
-
-
-class FieldTemplate(BaseModel):
-    code: str
-    name: str
-
-
-class ObjectTemplate(FieldTemplate):
-    fields: list[FieldTemplate]
-    kind: BindingKind = "main"
-    supports_detail: bool = False
-
-
-class Template(BaseModel):
-    paths: list[FieldTemplate]
-    objects: list[ObjectTemplate]
 
 
 class BatchSource(BaseModel):

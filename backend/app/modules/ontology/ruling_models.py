@@ -12,8 +12,9 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
-from app.modules.ontology.ruling_schemas import Method, SnapshotMode
+from app.modules.ontology.ruling_schemas import SnapshotMode
 from app.modules.system.models import utc_now
+from otc_domain_pack.delivery import Method
 
 
 class RulingCard(Base):

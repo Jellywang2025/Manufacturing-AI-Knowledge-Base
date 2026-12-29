@@ -1,5 +1,7 @@
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import date
 
 from fastapi import HTTPException, UploadFile
 from pydantic import JsonValue
@@ -9,7 +11,7 @@ from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from app.core.policy import PermissionContext
 from app.infra.minio_client import StorageProvider
-from app.infra.raw_warehouse import TRACE, RawWorkspace
+from app.infra.raw_warehouse import TRACE, RawFilter, RawWorkspace
 from app.modules.ingestion.cde_catalog import CATALOG, CSV_MIME, XLSX_MIME
 from app.modules.ingestion.loader_raw import (
     MAX_UPLOAD_BYTES,
@@ -463,6 +465,34 @@ def supplement_targets(db: Session, workspace_id: int) -> dict[int, tuple[str, s
         batch_id: (gap_type, SUPPLEMENTS[gap_type].table(gap_id))
         for batch_id, gap_type, gap_id in rows.tuples()
     }
+
+
+def receipt_supplement_dates(
+    db: Session, context: PermissionContext, raw: RawWorkspace, shipment_numbers: set[str],
+) -> dict[str, date]:
+    """按调用方已授权的发货单号读取最近一次成功补录。"""
+    if not shipment_numbers:
+        return {}
+    workspace_id = context.selected_workspace()
+    if raw.workspace_id != workspace_id:
+        raise ValueError("补录查询不属于当前工作空间")
+    sources: dict[str, list[int]] = defaultdict(list)
+    for batch, (kind, table) in supplement_targets(db, workspace_id).items():
+        if kind == RECEIPT:
+            sources[table].append(batch)
+    # 补录登记在 DataGapSupplement，与导入台账的 IngestionBatch 分开保存。
+    latest: dict[str, tuple[int, date]] = {}
+    for table, batches in sources.items():
+        for batch, number, value in raw.rows(
+            table, ("ingest_batch_id", "shipment_no", "signed_date"), batches,
+            relation=RawFilter("shipment_no", shipment_numbers),
+        ):
+            assert isinstance(batch, int)
+            number = text_value(number)
+            day = date_value(value)
+            if day is not None and (number not in latest or batch >= latest[number][0]):
+                latest[number] = batch, day
+    return {number: day for number, (_, day) in latest.items()}
 
 
 def _target(

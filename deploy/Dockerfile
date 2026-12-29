@@ -32,6 +32,8 @@ COPY --from=pg-client /pg-client /opt/pg-client
 RUN LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_dump --version \
     && LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_restore --version
 COPY backend/app/ ./app/
+COPY backend/ontology_core/ ./ontology_core/
+COPY backend/otc_domain_pack/ ./otc_domain_pack/
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
 COPY --from=frontend /build/dist /srv/frontend/dist

@@ -350,6 +350,15 @@ def test_batch_and_active_mapping_are_ready_in_the_public_baseline(
 
 def test_ac02_clerk_can_create_and_trace_a_same_batch_comparison(ruling_case: RulingCase) -> None:
     case = ruling_case
+    # AC-01 经过真实宿主注入查询批次、数据所有者和组织身份。
+    choices = read(case.client, case.clerk, f"{RULINGS}/creation-options").json()
+    assert case.card_input["owner_user_id"] in {owner["user_id"] for owner in choices["owners"]}
+    assert {item["department_id"] for item in case.card_input["positions"]} <= {
+        department["id"] for department in choices["departments"]
+    }
+    assert (case.card_input["batch_id"], case.card_input["mapping_version_id"]) in {
+        (source["batch_id"], source["mapping_version_id"]) for source in choices["sources"]
+    }
     card = create_card(case)
     detail = read(case.client, case.clerk, card).json()
     assert detail["name"] == CARD_NAME

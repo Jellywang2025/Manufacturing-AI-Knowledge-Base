@@ -22,32 +22,33 @@ from app.core.policy import (
 )
 from app.infra.db import Database, db_session
 from app.infra.minio_client import StorageProvider
-from app.modules.ingestion.models import IngestionBatch
+from app.modules.ontology.access import (
+    MAPPING_ACTIVATE,
+    MAPPING_READ,
+    MappingRead,
+    require_mapping_permission,
+    require_mapping_read,
+)
 from app.modules.ontology.mapping_models import (
     MappingVersion,
 )
-from app.modules.ontology.mapping_schemas import (
+from app.modules.ontology.mapping_service import (
+    activate_mapping,
+    mapping_warehouse,
+)
+from app.modules.ontology.mapping_sources import BatchView
+from app.modules.system.models import as_utc
+from app.web_authority import Bearer, current_web_authority
+from ontology_core.schema import SourceRef, Template
+from otc_domain_pack.mapping_schemas import (
     Draft,
-    SourceRef,
-    Template,
     Validation,
     WarehouseSource,
 )
-from app.modules.ontology.mapping_service import (
-    ACTIVATE,
-    READ,
-    activate_mapping,
-    mapping_warehouse,
-    require_mapping_workspace,
-)
-from app.modules.ontology.mapping_templates import TEMPLATE
-from app.modules.ontology.mapping_validation import validate_mapping
-from app.modules.system.models import as_utc
-from app.web_authority import Bearer, current_web_authority
+from otc_domain_pack.mapping_templates import OTC_PACK
+from otc_domain_pack.mapping_validation import validate_mapping
 
-require_read = require_web_permission(READ)
-ReadPermission = Annotated[PermissionContext, Depends(require_read)]
-Activate = Annotated[PermissionContext, Depends(require_web_permission(ACTIVATE))]
+Activate = Annotated[PermissionContext, Depends(require_web_permission(MAPPING_ACTIVATE))]
 router = APIRouter(prefix="/ontology/mappings", tags=["对象与表映射"])
 RAW_ARCHIVE = "raw-uploads"
 UNVERIFIED_HEADER = "无法核实该批次的原始表头，请检查落仓归档"
@@ -71,25 +72,18 @@ class VersionView(VersionSummary):
     yaml: str
 
 
-def require_mapping_read(context: ReadPermission) -> PermissionContext:
-    return require_mapping_workspace(context)
-
-
-Read = Annotated[PermissionContext, Depends(require_mapping_read)]
-
-
 @router.get("/templates")
-def templates(_context: Read) -> Template:
-    return TEMPLATE
+def templates(_context: MappingRead) -> Template:
+    return OTC_PACK.template
 
 
 @router.get("/sources")
-def sources(request: Request, db: Database, context: Read) -> list[WarehouseSource]:
-    with mapping_warehouse(request, db, context) as warehouse:
+def sources(request: Request, db: Database, context: MappingRead) -> list[WarehouseSource]:
+    with mapping_warehouse(db, context) as warehouse:
         return [table.public_source(name) for name, table in warehouse.tables.items()]
 
 
-def batch_archive_key(batch: IngestionBatch) -> str:
+def batch_archive_key(batch: BatchView) -> str:
     stored = batch.storage_key or ""
     prefix = f"{RAW_ARCHIVE}/{batch.workspace_id}/"
     if not stored.startswith(prefix):
@@ -118,8 +112,8 @@ def column_snapshot(
         current = get_web_context(get_permission_context(request, db, credentials))
     else:
         current = current_web_authority(request, db, initial, credentials)
-    context = require_mapping_read(require_read(current))
-    with mapping_warehouse(request, db, context) as warehouse:
+    context = require_mapping_read(require_mapping_permission(current))
+    with mapping_warehouse(db, context) as warehouse:
         try:
             available = warehouse.columns(source)
         except ValueError as error:
@@ -164,21 +158,21 @@ def validate(
     draft: Draft,
     request: Request,
     db: Database,
-    context: Read,
+    context: MappingRead,
     allocation_page: Annotated[int, Query(ge=1, le=100_000_000)] = 1,
 ) -> Validation:
-    with mapping_warehouse(request, db, context) as warehouse:
+    with mapping_warehouse(db, context) as warehouse:
         return validate_mapping(warehouse, draft, allocation_page)
 
 
 @router.get("/versions", response_model=list[VersionSummary])
 def list_versions(
-    db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
+    db: Database, context: MappingRead, response: Response, filters: Filters, page: ListPage,
 ) -> list[VersionSummary]:
     query = filters.apply(
         select(MappingVersion.id, MappingVersion.created_by, MappingVersion.created_at).where(
             MappingVersion.workspace_id == context.selected_workspace(),
-            current_web_operation_condition(context, READ, all_company=True),
+            current_web_operation_condition(context, MAPPING_READ, all_company=True),
         ),
         at=MappingVersion.created_at, status=literal("published"), actor=MappingVersion.created_by,
         text=(MappingVersion.yaml, cast(MappingVersion.id, String)),
@@ -190,7 +184,7 @@ def list_versions(
 
 
 @router.get("/versions/{version_id}", response_model=VersionView)
-def read_version(version_id: int, db: Database, context: Read) -> MappingVersion:
+def read_version(version_id: int, db: Database, context: MappingRead) -> MappingVersion:
     result = db.scalar(
         select(MappingVersion).where(
             MappingVersion.workspace_id == context.selected_workspace(),
@@ -204,7 +198,7 @@ def read_version(version_id: int, db: Database, context: Read) -> MappingVersion
 
 @router.post("/versions", response_model=VersionView, status_code=201)
 def activate(
-    draft: Draft, request: Request, db: Database, context: Read, _write: Activate,
+    draft: Draft, request: Request, db: Database, context: MappingRead, _write: Activate,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> MappingVersion:
     version = activate_mapping(draft, request, db, context, credentials)

@@ -8,6 +8,7 @@ import { historyAllowed, historyPermissions } from '../features/history/catalog'
 import { publishPermission } from '../features/mcp-services/api';
 import { canReadMapping } from '../features/ontology/mapping/types';
 import { canReadRulings } from '../features/ontology/rulings/types';
+import { claimRead, deliveryRead } from '../features/otc/api';
 import type { Profile } from '../features/system/types';
 import { businessRoutes } from './business';
 import { dataRoutes, governanceRoutes } from './data';
@@ -18,9 +19,10 @@ import type { PageContext } from './page';
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
+  commitments: '/analysis/commitments',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
-  dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  dataMetrics: '/data/metrics', dataForms: '/data/forms', mcpServices: '/services/mcp', library: '/knowledge/library',
   fdeGovernance: '/services/mcp/fde', knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
@@ -47,6 +49,9 @@ const groups: Group[] = [
     { path: paths.overview, name: '经营预警概览', Page: withHistory(businessRoutes.overview, ['settlement_revision']),
       permissions: [readOverview], workspaceLink: true },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
+    { path: paths.commitments, name: '对外交付承诺与第三方代付认领', Page: withHistory(businessRoutes.commitments,
+      ['otc_commitment_reschedule', 'otc_commitment_event', 'otc_bank_claim', 'otc_receipt_event']),
+      permissions: [deliveryRead, claimRead], workspaceLink: true },
     { path: paths.reports, name: '分析报告库', Page: withHistory(officeRoutes.reports, ['report', 'report_share']),
       permissions: [reportRead], workspaceLink: true },
   ] },
@@ -61,10 +66,13 @@ const groups: Group[] = [
       permissions: ['ingestion:read', 'ingestion:upload', 'ingestion:datasource:create', 'ingestion:datasource:sync'], workspaceLink: true },
     { path: paths.dataQuality, name: '体检与 Data Gap', Page: withHistory(dataRoutes.quality, ['quality_check', 'data_gap_supplement']),
       permissions: ['ingestion:quality:read', 'ingestion:quality:run', 'ingestion:quality:export', 'ingestion:gap:read', 'ingestion:gap:write'], workspaceLink: true },
-    { path: paths.dataMapping, name: '对象与表映射', Page: withHistory(dataRoutes.mapping, ['mapping_version']),
+    { path: paths.dataMapping, name: '对象与表映射', Page: withHistory(dataRoutes.mapping, ['mapping_version', 'object_version']),
       permissions: ['ontology:mapping:read'], authorize: canReadMapping, workspaceLink: true },
-    { path: paths.dataMetrics, name: '指标口径裁决', Page: withHistory(dataRoutes.rulings, ['ruling_card', 'ruling_version']),
-      permissions: ['ontology:ruling:read'], authorize: canReadRulings },
+    { path: paths.dataMetrics, name: '指标口径裁决', Page: withHistory(dataRoutes.rulings,
+      ['ruling_card', 'ruling_version', 'metric_card', 'metric_spec', 'metric_version', 'metric_snapshot']),
+      permissions: ['ontology:ruling:read'], authorize: canReadRulings, workspaceLink: true },
+    { path: paths.dataForms, name: '业务对象补录', Page: withHistory(dataRoutes.forms, ['form_entry']),
+      permissions: ['ontology:object:read'], workspaceLink: true },
   ] },
   { path: 'access', name: '开放与权限', icon: ShieldCheck, routes: [
     { path: paths.mcpServices, name: 'MCP 服务发布', Page: withHistory(businessRoutes.mcp, ['audit'], 'enterprise_mcp_calls'),

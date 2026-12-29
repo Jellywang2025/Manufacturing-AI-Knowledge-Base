@@ -1,4 +1,5 @@
 import type { PageContext } from '../../routes/page';
+import { deliveriesPath, receiptsPath } from '../otc/api';
 import { categoryOrder, kinds, sources, type Category, type Kind } from './catalog';
 
 export type HistoryRow = {
@@ -182,13 +183,23 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
     case 'quality_check': return '/ingestion/quality/checks/' + id;
     case 'batch': return '/ingestion/batches/' + id;
     case 'mapping_version': return '/ontology/mappings/versions/' + id;
+    case 'object_version': return parent ? exact('/ontology/objects/' + parent + '/versions', 'version_id') : null;
+    case 'form_entry': return parent ? '/ontology/forms/' + parent + '/entries/' + id : null;
     case 'ruling_card': return '/ontology/rulings/' + id;
     case 'ruling_version': return parent ? exact('/ontology/rulings/' + parent + '/versions', 'version_id') : null;
+    case 'metric_card': return '/ontology/metrics/' + id;
+    case 'metric_spec': return '/ontology/metrics/specs/' + id;
+    case 'metric_version': return parent ? exact('/ontology/metrics/' + parent + '/versions', 'version_id') : null;
+    case 'metric_snapshot': return parent ? exact('/ontology/metrics/' + parent + '/snapshots', 'snapshot_id') : null;
     case 'governance_draft': return '/services/mcp/fde/drafts/' + id;
     case 'data_gap_supplement': return parent ? exact('/ingestion/data-gaps/' + parent + '/supplements', 'supplement_id') : null;
     case 'settlement_revision': return '/workspaces/' + workspace + '/history/settlement-revisions/' + id;
     case 'ocr_calibration': return parent ? exact('/knowledge/documents/' + parent + '/calibration-logs', 'log_id') : null;
     case 'contract': return exact('/knowledge/contracts', 'record_id');
+    case 'otc_commitment_reschedule': return parent ? deliveriesPath + '/' + parent : null;
+    case 'otc_commitment_event': return parent ? deliveriesPath + '/' + parent + '/events/' + id : null;
+    case 'otc_bank_claim': return parent ? receiptsPath + '/' + parent + '/claims' : null;
+    case 'otc_receipt_event': return parent ? receiptsPath + '/' + parent + '/events/' + id : null;
     case 'report': return '/analysis/reports/' + id;
     case 'report_share': return parent ? exact('/analysis/reports/' + parent + '/share-history', 'event_id') : null;
     case 'question': return parent ? '/knowledge/spaces/' + parent + '/questions/' + id : null;

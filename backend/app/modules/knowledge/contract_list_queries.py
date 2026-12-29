@@ -3,10 +3,8 @@
 from datetime import date
 from functools import cache
 from re import escape
-from sqlite3 import Connection
 from typing import Any
 
-from fastapi import Request
 from sqlalchemy import (
     ColumnElement,
     Date,
@@ -38,72 +36,49 @@ from app.modules.knowledge.contract_projection_service import (
     settlement_key,
 )
 from app.modules.knowledge.review_extraction import normalized
-from app.modules.ontology.mapping_allocations import classifications
-from app.modules.ontology.mapping_schemas import Binding, Draft
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_validation import CONTRACT_PATHS
-from app.modules.ontology.ruling_sources import ruling_warehouse
+from app.modules.ontology.facade import read_landed_catalog
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.models import DataScope
+from otc_domain_pack.mapping_allocations import classifications
+from otc_domain_pack.mapping_schemas import Binding, Draft
+from otc_domain_pack.mapping_templates import CONTRACT_PATHS
 
 
-def contract_warehouse(request: Request, db: Session, workspace_id: int, draft: Draft):
+def contract_warehouse(db: Session, context: PermissionContext, draft: Draft):
     # 历史中的合同与结算只依赖生效映射涵盖的合同表及客户主表。
     bindings = [binding for binding, _ in contract_projections(draft)]
     bindings.extend(main_bindings(draft, "customers", {"customer_no", "customer_name"}))
     tables = {binding.source.table_name for binding in bindings}
-    return ruling_warehouse(request, db, workspace_id, source_tables=tables)
+    return read_landed_catalog(db, context, source_tables=tables)
 
 
 def mapped_source(
-    warehouse: Warehouse, binding: Binding, fields: tuple[str, ...], *, include_fingerprint: bool = False,
+    warehouse: CatalogView, binding: Binding, fields: tuple[str, ...], *, include_fingerprint: bool = False,
 ):
-    source = binding.source
-    table = warehouse.tables.get(source.table_name)
-    if warehouse.raw is None or table is None:
-        return None
-    if not set(fields) <= set(table.columns):
-        raise ValueError("映射字段已不在落仓表内")
-    if source.batch_id is None:
-        batch_ids = list(table.batches)
-    else:
-        batch = table.batches.get(source.batch_id)
-        if batch is None or source.sheet_name not in (None, batch.sheet_name):
-            return None
-        batch_ids = [batch.id]
-    return warehouse.raw.quality_projection(
-        source.table_name, fields, batch_ids, include_fingerprint=include_fingerprint,
-    )
+    return warehouse.quality_projection(binding.source, fields, include_fingerprint=include_fingerprint)
 
 
-def prepare_sqlite(raw: RawWorkspace) -> None:
-    if raw.postgres:
-        return
-    connection = raw.connection.connection.driver_connection
-    assert isinstance(connection, Connection)
-    connection.create_function(
+def prepare_sqlite(warehouse: CatalogView) -> None:
+    warehouse.register_sqlite_function(
         "contract_iso_day", 1,
         lambda value: day.isoformat() if (day := date_value(value)) else None,
-        deterministic=True,
     )
-    connection.create_function(
+    warehouse.register_sqlite_function(
         "contract_business_day", 1,
         lambda value: day.isoformat() if (day := business_event_date(value)) else None,
-        deterministic=True,
     )
-    connection.create_function(
+    warehouse.register_sqlite_function(
         "contract_normalize", 1,
         lambda value: normalized(value) if value is not None else None,
-        deterministic=True,
     )
-    connection.create_function("contract_settlement_key", 5, settlement_key, deterministic=True)
-    connection.create_function(
+    warehouse.register_sqlite_function("contract_settlement_key", 5, settlement_key)
+    warehouse.register_sqlite_function(
         "contract_fold", 1,
         lambda value: value.casefold() if value is not None else None,
-        deterministic=True,
     )
 
 
-def customer_projection(warehouse: Warehouse, draft: Draft, *, postgres: bool):
+def customer_projection(warehouse: CatalogView, draft: Draft, *, postgres: bool):
     branches = []
     for binding in main_bindings(draft, "customers", {"customer_no", "customer_name"}):
         code_col, name_col = (binding.fields[key] for key in ("customer_no", "customer_name"))
@@ -252,17 +227,17 @@ def logical_contract_number(stored: str) -> str:
 
 
 def contract_rows(
-    warehouse: Warehouse, draft: Draft, *,
+    warehouse: CatalogView, draft: Draft, *,
     exact: str | None = None, number_search: str | None = None,
     batch_id: int | None = None, customer_name: str | None = None,
     signed_from: date | None = None, signed_to: date | None = None,
     settlement_scope: PermissionContext | None = None, settlement_day: date | None = None,
 ) -> Subquery | None:
-    raw = warehouse.raw
-    if raw is None:
+    if not warehouse.available:
         return None
-    prepare_sqlite(raw)
-    pg = raw.postgres
+    pg = warehouse.postgres
+    if not pg:
+        prepare_sqlite(warehouse)
     enabled = CONTRACT_PATHS.intersection(draft.enabled_paths)
     types = classifications(CONTRACT_PATHS, draft.path_values)
     projections = contract_projections(draft)

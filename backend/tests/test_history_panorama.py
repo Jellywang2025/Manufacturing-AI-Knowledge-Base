@@ -32,6 +32,29 @@ from tests.sqlite_case_template import PreparedAdminClient
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
 
 
+def test_ac01_sync_batch_history_uses_business_title_and_keeps_search(prepared_admin_client):
+    with prepared_admin_client() as (client, token):
+        workspace = create_workspace(client, token, "history-sync-title", "同步历史厂")["id"]
+        app = client.app
+        assert isinstance(app, FastAPI)
+        with app.state.session_factory() as db:
+            db.add(IngestionBatch(
+                workspace_id=int(workspace), source_system="ERP", status="completed",
+                target_table="raw_supplier_deliveries_v2", row_count=1,
+            ))
+            db.commit()
+
+        result = client.get(
+            f"{API}/workspaces/{workspace}/history", headers=headers(token, workspace),
+            params={"category": "batches", "q": "raw_supplier_deliveries_v2"},
+        )
+        assert_status(result, 200)
+        payload = result.json()
+        assert payload["total"] == 1
+        (batch,) = payload["items"]
+        assert batch["title"] == "落仓台账"
+
+
 def test_audit_history_has_a_filtered_total_even_on_an_empty_page(
     prepared_admin_client: PreparedAdminClient,
 ) -> None:

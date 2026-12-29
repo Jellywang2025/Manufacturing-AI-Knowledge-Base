@@ -126,7 +126,7 @@ function openPublication(status: Status, fixture: {
 test('AC-02 红灯口径与黄灯缺口指向不同的受权修复入口', async () => {
   openPublication('red');
   expect(await (await publicationPage()).findByRole('link', { name: '去修复' }))
-    .toHaveAttribute('href', '/data/metrics');
+    .toHaveAttribute('href', '/data/metrics?workspace=31');
 });
 
 test.each([

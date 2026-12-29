@@ -75,7 +75,7 @@ export function HistoryArea({ context, pool, auditCategory }: {
   const repeated = ledgerParameters.some((name) => search.getAll(field(name)).length > 1);
   const invalidCategory = categoryValues.length > 0 && !requestedCategory;
   const invalidKind = kindValues.length > 0 && !requested;
-  const mapping = category === 'mappings';
+  const mapping = candidates.includes('mapping_version') && (!kind || kind === 'mapping_version');
   const beforeValue = search.get(field('before'));
   const afterValue = search.get(field('after'));
   const compareValue = search.get(field('compare'));
@@ -257,7 +257,7 @@ function RecordsTable({ context, category, url, revision, refresh, remote, open,
     ) },
     { title: '操作', key: 'actions', fixed: 'right', width: choose ? 156 : 84, render: (_, record) => <Space size={2}>
       <Button type="link" aria-label={'查看 ' + recordName(record)} onClick={() => open(record)}>查看</Button>
-      {choose && <Dropdown trigger={['click']} menu={{
+      {choose && record.kind === 'mapping_version' && <Dropdown trigger={['click']} menu={{
         items: [
           { key: 'before', label: '设为基准版本', disabled: String(after) === String(record.id) },
           { key: 'after', label: '设为对比版本', disabled: String(before) === String(record.id) },

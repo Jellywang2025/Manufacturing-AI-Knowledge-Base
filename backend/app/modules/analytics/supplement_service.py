@@ -39,7 +39,7 @@ from app.modules.analytics.schemas import (
 from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import link_number, lock_mapping
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.system.models import User
 from app.modules.system.service import audit
 
@@ -177,11 +177,11 @@ def overview_source(
 ) -> Iterator[AnalyticsWarehouse | None]:
     workspace = context.selected_workspace()
     lock_mapping(db, workspace, write=write)
-    mapping = active_mapping(db, workspace)
+    mapping = ontology_queries(db, context).active_mapping()
     if mapping is None:
         yield None
         return
-    with ruling_warehouse(request, db, workspace) as warehouse:
+    with read_landed_catalog(db, context) as warehouse:
         yield AnalyticsWarehouse(warehouse, context, mapping, day=day)
 
 

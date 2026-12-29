@@ -51,10 +51,8 @@ from app.modules.mcp_server.router_fde import router as fde_mcp_router
 from app.modules.mcp_server.schemas import PERMISSIONS as MCP_PERMISSIONS
 from app.modules.mcp_server.schemas import TOOL_AUDIT_ACTIONS
 from app.modules.mcp_server.transport import enterprise_router
-from app.modules.ontology.mapping_service import PERMISSIONS as MAPPING_PERMISSIONS
-from app.modules.ontology.router_mapping import router as mapping_router
-from app.modules.ontology.router_ruling import router as ruling_router
-from app.modules.ontology.ruling_service import PERMISSIONS as RULING_PERMISSIONS
+from app.modules.ontology.assembly import ONTOLOGY_PERMISSIONS, ONTOLOGY_ROUTERS
+from app.modules.otc.assembly import OTC_PERMISSIONS, OTC_ROUTERS
 from app.modules.sandbox.router import router as sandbox_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
@@ -93,8 +91,8 @@ def create_app(
         | INGESTION_PERMISSIONS
         | QUALITY_PERMISSIONS
         | KNOWLEDGE_PERMISSIONS
-        | MAPPING_PERMISSIONS
-        | RULING_PERMISSIONS
+        | ONTOLOGY_PERMISSIONS
+        | OTC_PERMISSIONS
         | ANALYTICS_PERMISSIONS
         | PLAYBOOK_PERMISSIONS
         | MCP_PERMISSIONS
@@ -211,8 +209,8 @@ def create_app(
     app.include_router(knowledge_qa_router, prefix="/api/v1")
     app.include_router(contract_router, prefix="/api/v1")
     app.include_router(review_router, prefix="/api/v1")
-    app.include_router(mapping_router, prefix="/api/v1")
-    app.include_router(ruling_router, prefix="/api/v1")
+    for router in (*ONTOLOGY_ROUTERS, *OTC_ROUTERS):
+        app.include_router(router, prefix="/api/v1")
     app.include_router(overview_router, prefix="/api/v1")
     app.include_router(playbook_router, prefix="/api/v1")
     for router in module_routers:

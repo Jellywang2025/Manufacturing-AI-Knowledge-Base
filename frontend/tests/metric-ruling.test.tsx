@@ -45,6 +45,9 @@ async function openCard({ viewer = clerk, hasRevision = false } = {}) {
     if (path === '/api/v1/workspaces') return Response.json([
       { id: 1, code: 'factory-a', name: '交付口径工厂' },
     ]);
+    if (path.startsWith('/api/v1/ontology/metrics?')) return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    if (path.startsWith('/api/v1/ontology/metrics/series-options?')) return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    if (path === '/api/v1/ontology/metrics/specs') return Response.json([]);
     if (new Headers(request.headers).get('X-Workspace-Id') !== '1') {
       return Response.json({ detail: '请选择正确的企业工作空间' }, { status: 403 });
     }
@@ -87,6 +90,7 @@ async function openCard({ viewer = clerk, hasRevision = false } = {}) {
   const navigation = within(await screen.findByRole('navigation', { name: '工作台导航' }));
   await user.click(navigation.getByRole('link', { name: '指标口径裁决' }));
   const main = within(screen.getByRole('main'));
+  await user.click(await main.findByRole('tab', { name: '既有交付裁决' }));
   expect(await main.findByRole('heading', { name: '指标口径裁决' })).toBeVisible();
   await user.click(await main.findByText(cardName, { exact: true }));
   return { user, main };

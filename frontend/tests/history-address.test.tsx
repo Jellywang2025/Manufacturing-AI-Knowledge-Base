@@ -484,14 +484,23 @@ test('合成企业切换后返回原空间也不恢复旧编辑草稿', async ()
       if (url.pathname === '/api/v1/workspaces') return Promise.resolve(Response.json([
         { id: 9, code: 'fixture', name: '合成工作空间' }, { id: 10, code: 'other', name: '第二合成工作空间' },
       ]));
+      if (url.pathname === '/api/v1/ontology/objects/graph') return Promise.resolve(Response.json({ objects: [], capabilities: [] }));
+      if (url.pathname === '/api/v1/ontology/objects') return Promise.resolve(Response.json([], { headers: { 'X-Total-Count': '0' } }));
       if (url.pathname === mapping + '/templates') scoped.push(new Headers(options?.headers).get('X-Workspace-Id') ?? '');
     });
   const user = userEvent.setup();
+  const openMapping = async () => {
+    const tab = await screen.findByRole('tab', { name: '落仓映射' });
+    if (tab.getAttribute('aria-selected') !== 'true') await user.click(tab);
+  };
+  await openMapping();
   await user.click(await screen.findByRole('checkbox', { name: '框架合同' }));
   expect(screen.getByRole('checkbox', { name: '框架合同' })).toBeChecked();
   await user.click(screen.getByRole('button', { name: '打开测试地址' }));
+  await openMapping();
   expect(await screen.findByRole('checkbox', { name: '框架合同' })).not.toBeChecked();
   await user.click(screen.getByRole('button', { name: '返回测试地址' }));
+  await openMapping();
   expect(await screen.findByRole('checkbox', { name: '框架合同' })).not.toBeChecked();
   expect(scoped).toEqual(['9', '10', '9']);
   expect(requests.filter((request) => request.startsWith('POST ' + mapping + '/versions'))).toEqual([]);

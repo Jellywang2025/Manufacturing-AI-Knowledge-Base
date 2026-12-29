@@ -23,15 +23,14 @@ from app.modules.knowledge.web_upload_authority import current_upload_authority
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.mcp_server.publication_service import stage_publication
 from app.modules.mcp_server.schemas import PublicationInput
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_service import activate_mapping
+from app.modules.ontology.actions import confirm_mapping_proposal, confirm_ruling_proposal
+from app.modules.ontology.facade import ontology_queries
 from app.modules.ontology.ruling_schemas import CardInput
-from app.modules.ontology.ruling_service import stage_card
-from app.modules.ontology.ruling_sources import active_mapping
 from app.modules.system.models import User, as_utc, utc_now
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
 from app.web_authority import current_web_authority
+from otc_domain_pack.mapping_schemas import Draft
 
 type Decision = Literal["confirm", "reject"]
 
@@ -157,7 +156,7 @@ def save_proposal(
     # 记录所见文件授权版本，避免网页确认覆盖其后已经修改的权限。
     workspace = context.selected_workspace()
     if isinstance(form, MappingProposal):
-        previous = active_mapping(db, workspace)
+        previous = ontology_queries(db, context).active_mapping()
         form = ReviewedMapping(
             mapping=form.mapping, base_mapping_version_id=previous.id if previous else 0
         )
@@ -327,7 +326,7 @@ def apply_proposal(
 
     # 正式业务入口继续掌握各自的校验、版本规则和审计。它们在同一事务提交草案终态。
     if isinstance(form, ReviewedMapping):
-        activate_mapping(
+        confirm_mapping_proposal(
             form.mapping,
             request,
             db,
@@ -336,7 +335,7 @@ def apply_proposal(
             expected_version=form.base_mapping_version_id,
         )
     elif isinstance(form, RulingProposal):
-        stage_card(form.card, request, db, context, authorize=authorize)
+        confirm_ruling_proposal(form.card, request, db, context, authorize=authorize)
     elif isinstance(form, SettlementProposal):
         basis = SupplementInput.model_validate(
             form.model_dump(exclude={"record_id"}, exclude_unset=True)

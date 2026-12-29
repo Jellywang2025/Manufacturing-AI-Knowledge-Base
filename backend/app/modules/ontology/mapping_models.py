@@ -1,20 +1,18 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
 from sqlalchemy import JSON, DateTime, ForeignKey, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
 from app.modules.system.models import utc_now
+from ontology_core.ports import MappingHandoff
 
 CONTRACT_HISTORY = "_contract_history"
 
 
-class ContractVersionHistory(BaseModel):
+class ContractVersionHistory(MappingHandoff):
     rule: Literal["projection_v1"] = "projection_v1"
-    previous_version_id: int | None = None
-    completed_batch_ids: list[int] = Field(default_factory=list)
 
 
 class MappingVersion(Base):

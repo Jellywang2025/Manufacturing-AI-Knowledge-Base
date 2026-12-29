@@ -40,7 +40,6 @@ from app.core.policy import PermissionContext, bearer, get_permission_context
 from app.core.security import TOKEN_PREFIX, hash_mcp_token
 from app.infra.db import db_session
 from app.infra.model_gateway import ModelConfig, ModelUnavailable
-from app.modules.analytics.overview_service import effective_ruling
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.mcp_server import enterprise_tools as tools
@@ -55,6 +54,7 @@ from app.modules.mcp_server.readiness_service import (
     visible_warnings,
 )
 from app.modules.mcp_server.schemas import REFUSED_TOOLS, AnalysisInput, SearchInput, Warning
+from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
 from app.modules.system.service import effective_model
 
@@ -424,9 +424,7 @@ class EnterpriseRequest:
         result: dict[str, Any],
         records: dict[int, str | None],
     ) -> None:
-        ruling = effective_ruling(
-            db, facts.context.selected_workspace(), facts.mapping.id, business_day
-        )
+        ruling = ontology_queries(db, facts.context).effective_ruling(facts.mapping.id, business_day)
         if (
             result["mapping_version_id"] != facts.mapping.id
             or ruling is None

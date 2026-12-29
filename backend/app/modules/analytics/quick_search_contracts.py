@@ -18,10 +18,10 @@ from app.modules.knowledge.contract_projection_service import (
     contract_timeline,
     identified_contracts,
 )
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding, Draft
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.access import MAPPING_READ
+from app.modules.ontology.mapping_sources import CatalogView
+from ontology_core.ports import MappingView
+from otc_domain_pack.mapping_schemas import Binding, Draft
 
 
 class ContractKey(NamedTuple):
@@ -32,12 +32,12 @@ class ContractKey(NamedTuple):
 
 
 def identity_rows(
-    warehouse: Warehouse, binding: Binding, fields: tuple[str, ...], number_field: str, number: str,
+    db: Session, warehouse: CatalogView, binding: Binding, fields: tuple[str, ...],
+    number_field: str, number: str,
     visible_batches: set[int] | None, keys: set[ContractKey], limit: int,
 ) -> Iterator[tuple[object, ...]]:
-    raw = warehouse.raw
     source = mapped_source(warehouse, binding, fields)
-    if raw is None or source is None:
+    if source is None:
         return
     batch = source.c.ingest_batch_id
     source_no = source.c.raw_doc_no
@@ -56,13 +56,13 @@ def identity_rows(
         return
     projection = select(batch, source_no, position, *values).where(
         or_(*scope),
-        trim(source.c[RawWorkspace.quality_field(number_field)], raw.postgres, matching=True) == _encode(number),
+        trim(source.c[RawWorkspace.quality_field(number_field)], warehouse.postgres, matching=True) == _encode(number),
     )
     ranked = projection.add_columns(
         func.row_number().over(partition_by=(batch, source_no, *values), order_by=position),
     ).subquery()
     *row_columns, occurrence = ranked.c
-    for row in raw.connection.execute(
+    for row in db.execute(
         select(*row_columns).where(occurrence <= limit)
         .order_by(ranked.c.ingest_batch_id, ranked.c[ROW_NUMBER.value])
     ):
@@ -70,7 +70,7 @@ def identity_rows(
 
 
 def visible_contract_ids(
-    db: Session, context: PermissionContext, warehouse: Warehouse, version: MappingVersion,
+    db: Session, context: PermissionContext, warehouse: CatalogView, version: MappingView,
     draft: Draft, query: str, limit: int,
 ) -> list[tuple[str, str]]:
     allowed = current_web_operation_condition(context, MAPPING_READ, all_company=True)
@@ -113,7 +113,7 @@ def visible_contract_ids(
         visible_batches: set[int] | None,
     ) -> Iterator[tuple[object, ...]]:
         # 同号在一页最多出现 limit 次。每个精确投影键另留一行供历史判定有无重复。
-        yield from identity_rows(warehouse, binding, fields, column, number, visible_batches,
+        yield from identity_rows(db, warehouse, binding, fields, column, number, visible_batches,
                                  keys[number], limit + 1)
 
     timeline = contract_timeline(db, version)

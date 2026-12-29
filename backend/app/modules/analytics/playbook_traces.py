@@ -16,10 +16,10 @@ from app.modules.analytics.warehouse import (
 )
 from app.modules.ingestion.quality_values import business_event_date, text_value
 from app.modules.knowledge.contract_projection_service import identified_contracts
-from app.modules.ontology.mapping_allocations import quantity
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding
-from app.modules.ontology.mapping_sources import Warehouse
+from app.modules.ontology.mapping_sources import CatalogView
+from ontology_core.ports import MappingView
+from ontology_core.values import quantity
+from otc_domain_pack.mapping_schemas import Binding
 
 
 class RawEvidence(BaseModel):
@@ -44,7 +44,7 @@ class ReceivablesWarehouse(AnalyticsWarehouse):
     """保留业务日内回款核对采用的实际流水。"""
 
     def __init__(
-        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
+        self, warehouse: CatalogView, context: PermissionContext, mapping: MappingView, day: date
     ) -> None:
         super().__init__(warehouse, context, mapping, day=day)
         self.payment_rows: list[dict[str, object]] = []
@@ -131,7 +131,7 @@ class FulfillmentWarehouse(AnalyticsWarehouse):
     """保留既有履约计算读取的来源，并由最终采用的事实筛选证据。"""
 
     def __init__(
-        self, warehouse: Warehouse, context: PermissionContext, mapping: MappingVersion, day: date
+        self, warehouse: CatalogView, context: PermissionContext, mapping: MappingView, day: date
     ) -> None:
         super().__init__(warehouse, context, mapping, day=day)
         self.headers: dict[str, object] = {}

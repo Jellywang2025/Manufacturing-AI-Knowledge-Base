@@ -124,7 +124,7 @@ function SupplementUpload({ item, reviewedRevision, pending, file, onSelectFile,
     }}>
       <p className="quality-break">{item.title}</p>
       {item.gap_type === 'custom' && <p className="quality-break">{item.target_table && item.target_field
-        ? `补录目标 ${item.target_table} · ${item.target_field}` : '本次补录暂未绑定目标字段'}</p>}
+        ? `补录目标 ${tableName(item.target_table)} · ${item.target_field}` : '本次补录暂未绑定目标字段'}</p>}
       <p className="muted">{supplementInstructions[item.gap_type]} 请保留模板表头，单号按文本填写。</p>
       <Field label="补录文件" hint="支持 XLSX 或 UTF-8 CSV，单个文件最多 25 MB。">
         <input type="file" name="file" accept=".xlsx,.csv" required={!file} disabled={pending}

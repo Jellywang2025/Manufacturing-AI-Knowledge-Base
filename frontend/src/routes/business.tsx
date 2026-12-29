@@ -37,6 +37,8 @@ function gapRepair(ctx: PageContext) {
 }
 
 export const businessRoutes = {
+  commitments: page(() => import('../features/otc'))((m) => m.CommitmentsPage,
+    (context: PageContext) => ({ context })),
   overview: page(() => import('../features/analytics/overview/OverviewPage'))((m) => m.OverviewPage,
     (ctx: PageContext) => ({
       api: ctx.api, signal: ctx.signal, token: ctx.token, workspaceId: ctx.workspace?.id ?? null, logout: ctx.logout,

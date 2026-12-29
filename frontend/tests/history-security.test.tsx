@@ -39,6 +39,10 @@ test.each([
   ['有排序的分类', '/history?history.category=audit&history.sort=created_at%3Aasc', 'knowledge:read'],
   ['子类', '/history?history.category=business&history.kind=report', 'knowledge:read'],
   ['记录', '/history?history.category=business&history.record=report&history.id=7', 'knowledge:read'],
+  ['映射版本', '/history?history.category=mappings&history.record=mapping_version&history.id=7', 'ontology:object:read'],
+  ['对象版本', '/history?history.category=mappings&history.record=object_version&history.id=7&history.parent=2', 'ontology:mapping:read'],
+  ['越权读代付', '/history?history.category=business&history.kind=otc_bank_claim', 'otc:commitment:read'],
+  ['越权读改期', '/history?history.category=business&history.kind=otc_commitment_reschedule', 'otc:claim:read'],
   ['模块记录', '/analysis/reports?history.panel=1&history.record=audit&history.id=51', 'analytics:report:read'],
 ])('显式无权历史目标保留地址且拒绝替代查询：%s', async (_label, path, permission) => {
   const requests: string[] = [];
@@ -53,6 +57,54 @@ test.each([
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   expect(screen.queryByRole('region', { name: '历史台账' })).not.toBeInTheDocument();
   expect(requests).toEqual([]);
+});
+
+test('全站历史按精确签字版本对比同名口径的候选编号和公式', async () => {
+  open('/history?history.record=metric_version&history.id=7&history.parent=4', ['ontology:ruling:read'], (url) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+    if (url.pathname + url.search !== '/api/v1/ontology/metrics/4/versions?version_id=7') return notFound();
+    return Response.json([{ id: 7, version: 2, definition: '净回款', old_definition: '净回款',
+      candidate: 'net_amount', expression: 'sum(payment_amount,payment_date)',
+      previous_candidate: 'positive_receipts', previous_expression: 'sum_positive(payment_amount,payment_date)' }]);
+  });
+  const drawer = await screen.findByRole('dialog', { name: '指标签字版本详情' });
+  await waitFor(() => {
+    expect(drawer).toHaveTextContent('positive_receipts');
+    expect(drawer).toHaveTextContent('net_amount');
+    expect(drawer).toHaveTextContent('sum_positive(payment_amount,payment_date)');
+    expect(drawer).toHaveTextContent('sum(payment_amount,payment_date)');
+  });
+});
+
+test('仅可读业务对象时，映射版本对比地址不会发起映射请求', async () => {
+  const requests: string[] = [];
+  open('/history?history.category=mappings&history.before=7&history.after=8&history.compare=1',
+    ['ontology:object:read'], (url) => {
+      if (url.pathname.includes('/ontology/mappings/')) requests.push(url.pathname);
+      return itemPage([]);
+    });
+  expect(await screen.findByText(/映射对比参数无效/)).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test('协商改期历史严格匹配承诺编号和改期编号', async () => {
+  const path = '/history?history.record=otc_commitment_reschedule&history.id=7&history.parent=4';
+  open(path, ['otc:commitment:read'], (url) => {
+    if (url.pathname === '/api/v1/workspaces/9/history') return itemPage([]);
+    if (url.pathname === '/api/v1/otc/commitments/4') return Response.json({
+      id: 4, contract_no: 'HX-HT-DELIVERY', sales_order_no: 'HX-SO-DELIVERY', reschedules: [
+        { id: 4, evidence_reference: '其他协商依据' },
+        { id: 7, evidence_reference: '目标改期依据', old_customer_promised_receipt_date: '2026-12-21',
+          new_customer_promised_receipt_date: '2026-12-27' },
+      ],
+    });
+    return notFound();
+  });
+  const drawer = await screen.findByRole('dialog', { name: '协商改期详情' });
+  await waitFor(() => expect(drawer).toHaveTextContent('目标改期依据'));
+  expect(drawer).toHaveTextContent('2026-12-21');
+  expect(drawer).toHaveTextContent('2026-12-27');
+  expect(drawer).not.toHaveTextContent('其他协商依据');
 });
 
 test('显式无权历史目标取消上一条详情，晚到响应不重开抽屉', async () => {
@@ -316,6 +368,17 @@ test.each([
   { kind: 'report', category: 'business', parent: undefined, permission: 'analytics:report:read', event: 'focus',
     endpoint: '/analysis/reports/7', dialog: '已保存报告详情', oldText: '已撤回分享的履约报告',
     restored: '重新授权后取得的履约报告', payload: (text: string) => ({ id: 7, title: text, scene: 'fulfillment', saved_at: day }) },
+  { kind: 'form_entry', category: 'supplements', parent: 2, permission: 'ontology:object:read', event: 'focus',
+    endpoint: '/ontology/forms/2/entries/7', dialog: '表单补录详情', oldText: '已撤权的发票复核记录',
+    restored: '复权后的发票复核记录', payload: (text: string) => ({ id: 7, object_id: 2, values: { note: text } }) },
+  { kind: 'metric_spec', category: 'rulings', parent: undefined, permission: 'ontology:ruling:read', event: 'visibilitychange',
+    endpoint: '/ontology/metrics/specs/7', dialog: '指标声明详情', oldText: '已撤权的签约额定义',
+    restored: '复权后的签约额定义', payload: (text: string) => ({ id: 7, label: text }) },
+  { kind: 'otc_bank_claim', category: 'business', parent: 4, permission: 'otc:claim:read', event: 'focus',
+    endpoint: '/otc/bank-receipts/4/claims', dialog: '代付拆单认领详情', oldText: '已撤权的代付分摊',
+    restored: '复权后的代付分摊', payload: (text: string) => [{ id: 7, receipt_id: 4, allocations: [
+      { contract_no: text, amount: '300000.00', source_batch_id: 2, source_record_no: 'HX-HT-CASH-A' },
+    ] }] },
   { kind: 'report_share', category: 'business', parent: 17, permission: 'analytics:report:read', event: 'visibilitychange',
     endpoint: '/analysis/reports/17/share-history', dialog: '报告分享记录详情', oldText: '已撤权分享明细',
     restored: '重新授权后的分享明细', payload: (text: string) => [{ id: 7, action: 'analytics.report.share',

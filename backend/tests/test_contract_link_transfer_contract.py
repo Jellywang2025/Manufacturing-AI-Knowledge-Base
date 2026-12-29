@@ -1,6 +1,7 @@
 """工单 #15，AC-06：从真实合同台账、资料库和实施档案验证受控原件。"""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from queue import Queue
 from threading import Event
@@ -542,17 +543,18 @@ def test_contract_confirmation_uses_mapping_published_while_waiting(
 
     started: Queue[tuple[int, float]] = Queue()
     release = Event()
-    validate = mapping_service.validate_mapping
+    open_catalog = mapping_service.mapping_warehouse
 
-    def hold_mapping_read(warehouse, draft, *args):
-        assert warehouse.raw is not None
-        holder = warehouse.raw.connection.scalar(text("SELECT pg_backend_pid()"))
-        # 读者排队与确认等待共用五秒，不能各自计时超过发布闸门。
-        started.put((holder, monotonic() + 5))
-        assert release.wait(8)
-        return validate(warehouse, draft, *args)
+    @contextmanager
+    def hold_mapping_read(db, context):
+        with open_catalog(db, context) as warehouse:
+            holder = db.scalar(text("SELECT pg_backend_pid()"))
+            # 读者排队与确认等待共用五秒，不能各自计时超过发布闸门。
+            started.put((holder, monotonic() + 5))
+            assert release.wait(8)
+            yield warehouse
 
-    monkeypatch.setattr(mapping_service, "validate_mapping", hold_mapping_read)
+    monkeypatch.setattr(mapping_service, "mapping_warehouse", hold_mapping_read)
     path = contract_link_path(case.document)
     with ThreadPoolExecutor(max_workers=3) as pool:
         publishing = pool.submit(activate, case.client, case.admin, case.mapping)
