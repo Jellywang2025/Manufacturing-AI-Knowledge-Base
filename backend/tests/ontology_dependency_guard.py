@@ -112,6 +112,8 @@ def alias_origins(initial: str, exports: dict[str, set[str]]) -> set[str]:
 
 
 def violation(source: str, target: str) -> str | None:
+    if target.endswith(".*") and any(within(source, root) for root in (HOST, CORE, OTC)):
+        return "本体层禁止星号重导出"
     if within(source, CORE) and any(within(target, package) for package in ("app", OTC)):
         return "核心反向依赖"
     if within(source, OTC) and within(target, "app"):

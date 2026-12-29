@@ -75,6 +75,21 @@ def test_public_schema_cannot_reexport_the_host_orm_through_an_intermediate_modu
     assert any("公开符号重导出" in item and "mapping_models.MappingVersion" in item for item in violations)
 
 
+@pytest.mark.parametrize(("package", "public", "symbol"), [
+    ("app.modules.ontology", "facade", "ontology_queries"),
+    ("ontology_core", "ports", "MappingView"),
+    ("otc_domain_pack", "mapping_templates", "OBJECTS"),
+])
+def test_ontology_layers_reject_wildcard_reexports(package, public, symbol):
+    sources = {
+        "app.modules.analytics.query": ast.parse(f"from {package}.{public} import {symbol}"),
+        f"{package}.{public}": ast.parse("from .internal import *"),
+        f"{package}.internal": ast.parse(f"class {symbol}: pass"),
+    }
+    violations = inspect_dependencies(sources, set())
+    assert any("星号重导出" in item and f"{package}.internal.*" in item for item in violations)
+
+
 def test_production_consumers_and_packages_respect_ontology_boundaries():
     root = Path(__file__).resolve().parents[1]
     sources = {}

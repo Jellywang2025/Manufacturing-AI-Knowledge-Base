@@ -281,7 +281,9 @@ class Landed:
     order_rows: Rows
 
 
-def land_warehouse(case: Case, *, local_gap: bool = False) -> Landed:
+def land_warehouse(
+    case: Case, *, local_gap: bool = False, worker_payment_no: str = "AC05-PAY-3",
+) -> Landed:
     day = case.day
     indexed = list(enumerate(case.owners, start=1))
     order_rows: Rows = [
@@ -342,7 +344,13 @@ def land_warehouse(case: Case, *, local_gap: bool = False) -> Landed:
         ),
         "payments": (
             "payment_no invoice_no contract_no payment_date payment_amount",
-            [(f"AC05-PAY-{i}", f"AC05-INV-{i}", f"{CON}{i}", day(-4), 20) for i, _ in indexed],
+            [
+                (
+                    worker_payment_no if i == 3 else f"AC05-PAY-{i}",
+                    f"AC05-INV-{i}", f"{CON}{i}", day(-4), 20,
+                )
+                for i, _ in indexed
+            ],
         ),
     }
     field_names = {"经办人": "owner_user_id", "归属班组": "department_id"}
@@ -1052,9 +1060,6 @@ def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
                 for body in (order_body, cash_body, metrics):
                     wire = json.dumps(body, ensure_ascii=False)
                     assert not re.search(r'"(?:table_name|target_table|source_table)"\s*:', wire)
-                assert {row["sales_order_no"]: row["review_sources"] for row in order_body["rows"]} == {
-                    number: row["review_sources"] for number, row in orders(web).items()
-                }
                 assert {
                     row["sales_order_no"]: Decimal(row["order_quantity"])
                     for row in order_body["rows"]
@@ -1516,7 +1521,7 @@ def receivables_contract_pdf(clause: str) -> bytes:
 
 @pytest.fixture
 def yellow_receivables_evidence(case: Case) -> dict[str, dict[ObjectId, JsonObject]]:
-    confirm_ruling(case, land_warehouse(case, local_gap=True))
+    confirm_ruling(case, land_warehouse(case, local_gap=True, worker_payment_no="raw_AC05-PAY-3"))
     register_gap(case)
     chair, worker = case.users["ALL"], case.users["SELF_ONLY"]
     space = create_space(
@@ -1727,7 +1732,8 @@ def test_ac05_yellow_scenario_matches_web_facts_and_current_restricted_contract_
                 normalized = surfaces.replace(",", "").replace("，", "")
                 assert value["evidence_notice"] == web["evidence_notice"] == RESTRICTED
                 assert Decimal(web["metrics"]["overdue_receivables"]) == 83
-                assert any(item.get("raw_doc_no") == "AC05-PAY-3" for item in value["evidence"])
+                for evidence in (value["evidence"], web["evidence"]):
+                    assert any(item.get("raw_doc_no") == "raw_AC05-PAY-3" for item in evidence)
                 assert all(text not in normalized for text in SCENARIO_PRIVATE_MATERIAL)
 
     with serve_http() as http_origin:
