@@ -19,8 +19,8 @@ from app.core.config import DatabaseSettings
 from app.infra.db import make_engine
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.knowledge import contract_projection_service
-from app.modules.ontology.mapping_schemas import Draft
 from app.modules.system.models import DataScope, Role
+from otc_domain_pack.mapping_schemas import Draft
 from tests.knowledge_qa_support import qa_database
 from tests.test_contract_link_transfer_contract import contract_records
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
