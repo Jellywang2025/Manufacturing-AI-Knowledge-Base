@@ -468,21 +468,19 @@ def supplement_targets(db: Session, workspace_id: int) -> dict[int, tuple[str, s
 
 
 def receipt_supplement_dates(
-    db: Session, context: PermissionContext, shipment_numbers: set[str],
+    db: Session, context: PermissionContext, raw: RawWorkspace, shipment_numbers: set[str],
 ) -> dict[str, date]:
     """按调用方已授权的发货单号读取最近一次成功补录。"""
     if not shipment_numbers:
         return {}
     workspace_id = context.selected_workspace()
+    if raw.workspace_id != workspace_id:
+        raise ValueError("补录查询不属于当前工作空间")
     sources: dict[str, list[int]] = defaultdict(list)
     for batch, (kind, table) in supplement_targets(db, workspace_id).items():
         if kind == RECEIPT:
             sources[table].append(batch)
-    if not sources:
-        return {}
-
     # 补录登记在 DataGapSupplement，与导入台账的 IngestionBatch 分开保存。
-    raw = RawWorkspace(db.connection(), workspace_id)
     latest: dict[str, tuple[int, date]] = {}
     for table, batches in sources.items():
         for batch, number, value in raw.rows(

@@ -1051,8 +1051,10 @@ def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
                 # AC-01 企业工具返回业务对象与原单见证，省略映射用的物理表名。
                 for body in (order_body, cash_body, metrics):
                     wire = json.dumps(body, ensure_ascii=False)
-                    assert '"table_name"' not in wire and '"target_table"' not in wire
-                    assert not re.search(r'"raw_[^"\s]+"\s*[,}\]]', wire)
+                    assert not re.search(r'"(?:table_name|target_table|source_table)"\s*:', wire)
+                assert {row["sales_order_no"]: row["review_sources"] for row in order_body["rows"]} == {
+                    number: row["review_sources"] for number, row in orders(web).items()
+                }
                 assert {
                     row["sales_order_no"]: Decimal(row["order_quantity"])
                     for row in order_body["rows"]

@@ -30,7 +30,6 @@ from app.modules.analytics.warehouse import (
     AnalyticsWarehouse,
     ContractRow,
 )
-from app.modules.ingestion.data_gap_service import receipt_supplement_dates
 from app.modules.ingestion.quality_values import (
     BUSINESS_TZ,
     business_event_date,
@@ -193,7 +192,7 @@ def apply_receipt_supplements(
     receipt_details: dict[str, list[dict[str, object]]], incomplete_receipts: set[str],
 ) -> None:
     """只填入唯一发货单缺失的日期，保留原始凭据、数量及冲突。"""
-    corrections = receipt_supplement_dates(db, warehouse.context, set(unique_dates))
+    corrections = warehouse.warehouse.receipt_supplements(db, warehouse.context, set(unique_dates))
     for shipment in shipment_rows:
         number = text_value(shipment["shipment_no"])
         shipped_on = unique_dates.get(number)

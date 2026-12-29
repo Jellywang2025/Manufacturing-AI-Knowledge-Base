@@ -27,6 +27,7 @@ from app.modules.ontology.access import (
 )
 from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.history_projection import ruling_history_fields
 from app.modules.ontology.locks import lock_sqlite
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
@@ -46,7 +47,6 @@ from app.modules.ontology.ruling_schemas import (
 from app.modules.ontology.ruling_service import (
     card_details,
     card_summary,
-    ruling_history_fields,
     stage_card,
 )
 from app.modules.ontology.ruling_sources import (

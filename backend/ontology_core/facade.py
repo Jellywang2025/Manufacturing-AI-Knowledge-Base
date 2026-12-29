@@ -12,11 +12,11 @@ from ontology_core.ports import (
 )
 
 
-class OntologyQueryFacade[Catalog, MethodCode: str]:
+class OntologyQueryFacade[Catalog, MethodCode: str, History]:
     """每个实例绑定一个已授权工作空间，端口共享调用方的事务。"""
 
     def __init__(
-        self, workspace_id: int, catalog: DataCatalogPort[Catalog, MethodCode],
+        self, workspace_id: int, catalog: DataCatalogPort[Catalog, MethodCode, History],
         directory: IdentityDirectoryPort,
     ) -> None:
         self._workspace_id = workspace_id
@@ -41,6 +41,9 @@ class OntologyQueryFacade[Catalog, MethodCode: str]:
 
     def lock_ruling_cards(self, mapping_id: int) -> None:
         self._catalog.lock_ruling_cards(self._workspace_id, mapping_id)
+
+    def history_projection(self) -> History:
+        return self._catalog.history_projection(self._workspace_id)
 
     def eligible_owners(self, user_id: int | None = None) -> Sequence[OwnerRef]:
         return self._directory.eligible_owners(self._workspace_id, user_id)

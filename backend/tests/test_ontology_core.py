@@ -28,6 +28,9 @@ class MemoryCatalog:
     def lock_ruling_cards(self, workspace_id, mapping_id):
         raise AssertionError("纯查询不得取得裁决卡锁")
 
+    def history_projection(self, workspace_id):
+        return {7: (8, 9), 8: (4,)}[workspace_id]
+
 
 class MemoryDirectory:
     def eligible_owners(self, workspace_id, user_id):
@@ -47,6 +50,7 @@ def test_workspace_data_and_identity_are_obtained_from_injected_ports():
     mapping = facade.active_mapping()
     assert mapping is not None and mapping.id == 9
     assert [item.id for item in facade.mapping_timeline(mapping)] == [8, 9]
+    assert facade.history_projection() == (8, 9)
     assert facade.effective_ruling(9, date(2026, 12, 29)) == EffectiveRuling(12, "normalized")
     assert facade.eligible_owners() == [OwnerRef(4, "planner")]
     assert facade.eligible_owners(5) == []

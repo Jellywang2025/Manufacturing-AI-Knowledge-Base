@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.ontology.access import RULING_CONFIRM, RULING_READ
 from app.modules.ontology.catalog import CatalogAdapter
+from app.modules.ontology.history_projection import HistoryProjection
 from app.modules.ontology.identity import DirectoryAdapter
 from app.modules.ontology.mapping_sources import CatalogView
 from ontology_core.facade import OntologyQueryFacade
@@ -17,7 +18,7 @@ from otc_domain_pack.delivery import Method
 
 def ontology_queries(
     db: Session, scope: PermissionContext | MappingView,
-) -> OntologyQueryFacade[CatalogView, Method]:
+) -> OntologyQueryFacade[CatalogView, Method, HistoryProjection]:
     """将宿主端口组装到请求工作空间或一条已授权映射的历史读取范围。"""
     workspace_id = scope.selected_workspace() if isinstance(scope, PermissionContext) else scope.workspace_id
     return OntologyQueryFacade(

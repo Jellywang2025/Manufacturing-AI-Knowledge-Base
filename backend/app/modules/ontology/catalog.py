@@ -5,6 +5,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.modules.ontology.history_projection import HistoryProjection
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_sources import CatalogView, open_warehouse
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
@@ -61,6 +62,9 @@ class CatalogAdapter:
                 RulingCard.workspace_id == workspace_id, RulingCard.mapping_version_id == mapping_id,
             ).order_by(RulingCard.id).with_for_update(read=True)
         ).all()
+
+    def history_projection(self, workspace_id: int) -> HistoryProjection:
+        return HistoryProjection(workspace_id)
 
     @contextmanager
     def open(self, workspace_id: int, source_tables: Collection[str] | None) -> Iterator[CatalogView]:

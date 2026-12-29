@@ -1,5 +1,6 @@
 import ast
 from graphlib import CycleError, TopologicalSorter
+from importlib.util import resolve_name
 
 from tests.test_module_boundaries_04a import imports, module_target
 
@@ -24,7 +25,6 @@ PUBLIC_SYMBOLS = {
 }
 HOST_ENTRY_POINTS = {
     "app.main": {f"{HOST}.assembly.{name}" for name in ("ONTOLOGY_PERMISSIONS", "ONTOLOGY_ROUTERS")},
-    "app.modules.history.router": {f"{HOST}.history_projection.add_ontology_history"},
     "app.modules.sandbox.service": {f"{HOST}.actions.stage_sandbox_ontology"},
     "app.modules.mcp_server.draft_service": {
         f"{HOST}.actions.confirm_mapping_proposal", f"{HOST}.actions.confirm_ruling_proposal",
@@ -65,11 +65,50 @@ def references(tree: ast.Module, package: str) -> set[str]:
             ):
                 target = argument.value
                 if target.startswith("."):
-                    from importlib.util import resolve_name
-
                     target = resolve_name(target, package)
                 targets.add(target)
     return targets
+
+
+def exported_aliases(sources: dict[str, ast.Module], packages: set[str]) -> dict[str, set[str]]:
+    exports = {}
+    for module, tree in sources.items():
+        package = module if module in packages else module.rpartition(".")[0]
+        module_level = ast.Module(
+            body=[item for item in tree.body if not isinstance(
+                item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            )],
+            type_ignores=[],
+        )
+        bindings = imports(module_level, package)
+        for item in tree.body:
+            if isinstance(item, ast.Assign | ast.AnnAssign) and isinstance(item.value, ast.Name | ast.Attribute):
+                names = item.targets if isinstance(item, ast.Assign) else [item.target]
+                for name in names:
+                    if isinstance(name, ast.Name):
+                        bindings.setdefault(name.id, set()).add(f"{module}.{ast.unparse(item.value)}")
+        exports.update({f"{module}.{name}": targets for name, targets in bindings.items()})
+    return exports
+
+
+def alias_origins(initial: str, exports: dict[str, set[str]]) -> set[str]:
+    visited = {initial}
+    expanded = set()
+    pending = [initial]
+    while pending:
+        reference = pending.pop()
+        parts = reference.split(".")
+        prefix = next(
+            (name for index in range(len(parts), 0, -1) if (name := ".".join(parts[:index])) in exports),
+            None,
+        )
+        if prefix is None or prefix in expanded:
+            continue
+        expanded.add(prefix)
+        for origin in matching_import(reference, exports) - visited:
+            visited.add(origin)
+            pending.append(origin)
+    return visited - {initial}
 
 
 def violation(source: str, target: str) -> str | None:
@@ -95,9 +134,20 @@ def inspect_dependencies(sources: dict[str, ast.Module], packages: set[str]) -> 
     findings = []
     modules = TopologicalSorter[str]()
     domains = TopologicalSorter[str]()
+    aliases = exported_aliases(sources, packages)
+    for module, symbols in PUBLIC_SYMBOLS.items():
+        for symbol in symbols:
+            public = f"{module}.{symbol}"
+            for origin in sorted(alias_origins(public, aliases)):
+                findings.append(f"{module}: 公开符号重导出 ({public} → {origin})")
     for source, tree in sorted(sources.items()):
         package = source if source in packages else source.rpartition(".")[0]
-        for reference in sorted(references(tree, package)):
+        direct = references(tree, package)
+        indirect = {
+            origin for reference in direct if any(within(reference, root) for root in (HOST, CORE, OTC))
+            for origin in alias_origins(reference, aliases)
+        }
+        for reference in sorted(direct | indirect):
             if problem := violation(source, reference):
                 findings.append(f"{source}: {problem} ({reference})")
             target = module_target(reference, sources)

@@ -2,7 +2,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from json import dumps
 from pathlib import PurePath
 from sqlite3 import Connection
@@ -12,7 +12,9 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.selectable import CTE
 
+from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import ROW_NUMBER, TRACE, RawColumn, RawFilter, RawWorkspace
+from app.modules.ingestion.data_gap_service import receipt_supplement_dates
 from app.modules.ingestion.models import IngestionBatch
 from ontology_core.schema import SourceRef
 from otc_domain_pack.mapping_schemas import BatchSource, WarehouseSource
@@ -91,6 +93,13 @@ class CatalogView:
             connection = self._raw.connection.connection.driver_connection
             assert isinstance(connection, Connection)
             connection.create_function(name, arity, function, deterministic=True)
+
+    def receipt_supplements(
+        self, db: Session, context: PermissionContext, shipment_numbers: set[str],
+    ) -> dict[str, date]:
+        if self._raw is None:
+            return {}
+        return receipt_supplement_dates(db, context, self._raw, shipment_numbers)
 
     def catalog_rows(
         self, table: str, columns: Sequence[RawColumn], batch_ids: Sequence[int], *,

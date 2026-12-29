@@ -55,6 +55,26 @@ def test_cycle_across_core_and_domain_pack_is_rejected_at_both_levels():
         assert any(level in item and "otc_domain_pack" in item for item in violations)
 
 
+def test_public_facade_symbol_cannot_be_an_alias_of_an_internal_adapter():
+    sources = {
+        "app.modules.analytics.query": ast.parse("from ..ontology.facade import ontology_queries as query"),
+        "app.modules.ontology.facade": ast.parse("from .catalog import CatalogAdapter as builder\nontology_queries = builder"),
+        "app.modules.ontology.catalog": ast.parse("class CatalogAdapter: pass"),
+    }
+    violations = inspect_dependencies(sources, set())
+    assert any("公开符号重导出" in item and "CatalogAdapter" in item for item in violations)
+
+
+def test_public_schema_cannot_reexport_the_host_orm_through_an_intermediate_module():
+    sources = {
+        "app.modules.analytics.query": ast.parse("from ontology_core.ports import MappingView"),
+        "ontology_core.ports": ast.parse("from .internal import Alias as MappingView"),
+        "ontology_core.internal": ast.parse("from app.modules.ontology.mapping_models import MappingVersion as Alias"),
+    }
+    violations = inspect_dependencies(sources, set())
+    assert any("公开符号重导出" in item and "mapping_models.MappingVersion" in item for item in violations)
+
+
 def test_production_consumers_and_packages_respect_ontology_boundaries():
     root = Path(__file__).resolve().parents[1]
     sources = {}
