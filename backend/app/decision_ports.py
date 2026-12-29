@@ -32,6 +32,7 @@ def fresh_actor(
     actor = require_fresh_web_authority(db, initial, permission)
     current = background_web_context(
         db, workspace_id, actor.id, auth_version=initial.web_auth_version,
+        role_limit=initial.role_ids,
     )
     if current.is_fde_admin != initial.is_fde_admin or (enterprise_only and current.is_fde_admin):
         raise HTTPException(403, "当前账号不能执行此操作")
