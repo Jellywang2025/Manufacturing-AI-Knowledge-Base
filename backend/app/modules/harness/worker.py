@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.decision_ports import Notification, NotificationPort, Risk
 from app.infra.worker_queue import Claim, Queue, Timer, finish, ticks
+from app.modules.harness import followups
 from app.modules.harness.events import ExternalTransport, insert_for
 from app.modules.harness.models import Outbox, Proposal
 from app.modules.harness.service import Decisions, history_payload, recipient_context, record
@@ -68,6 +69,7 @@ def scheduled_notice(
         recipient = decisions.escalation(db, row, now)
         if recipient is not None:
             row.escalation_id = recipient
+            row.escalated_to_id = recipient
             record(db, row, now, "escalated", details={"抄送对象": recipient})
             return "escalated", recipient
         return None
@@ -92,7 +94,7 @@ def stage_delivery(db: Session, decisions: Decisions, event: Outbox, now: dateti
     if row is not None:
         if event.event_type in ("proposal.reminder", "proposal.escalated", "proposal.resume"):
             target = scheduled_notice(db, decisions, event, row, now)
-        elif event.event_type == "proposal.created" and row.is_open:
+        elif event.event_type in ("proposal.created", "proposal.updated") and row.is_open:
             target = ("created", row.assignee_id)
         elif (
             event.event_type == "proposal.transferred" and row.is_open
@@ -100,7 +102,9 @@ def stage_delivery(db: Session, decisions: Decisions, event: Outbox, now: dateti
         ):
             target = ("transferred", row.assignee_id)
         elif event.event_type in ("proposal.approved", "proposal.exception"):
-            target = ("decided", row.assignee_id)
+            if event.event_type == "proposal.approved":
+                followups.create(db, row, event, now)
+            target = ("decided", int(cast(int, event.payload["recipient_id"])))
     if row is None or target is None:
         event.payload = {**event.payload, "delivery": False}
         return None
@@ -137,14 +141,14 @@ def consume(
         risk = cast(Risk, event.payload["risk"])
         selected = event.payload.get("keys")
         keys = {str(key) for key in selected} if isinstance(selected, list) else None
-        decisions.scan(db, event.workspace_id, risk, now, keys)
+        decisions.scan(db, event.workspace_id, risk, keys)
         return None
     if event.event_type == "proposal.recalculate":
         info = db.execute(select(Proposal.risk, Proposal.object_id).where(
             Proposal.workspace_id == event.workspace_id, Proposal.id == event.proposal_id,
         )).one_or_none()
         if info is not None:
-            decisions.scan(db, event.workspace_id, cast(Risk, info.risk), now, {info.object_id})
+            decisions.scan(db, event.workspace_id, cast(Risk, info.risk), {info.object_id})
         return None
     return stage_delivery(db, decisions, event, now)
 

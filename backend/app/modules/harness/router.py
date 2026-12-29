@@ -1,8 +1,7 @@
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import select
 
 from app.core.pagination import Filters, ListPage
 from app.core.policy import PermissionContext, WebContext
@@ -15,10 +14,18 @@ from app.decision_ports import (
     Risk,
 )
 from app.infra.db import Database
-from app.modules.harness import facts, inbox, source_events
+from app.modules.harness import facts, followups, inbox, source_events
 from app.modules.harness.events import utc
 from app.modules.harness.models import HistoryEntry, Proposal
-from app.modules.harness.service import DECIDE, READ, Decisions, candidates, recipient_context
+from app.modules.harness.service import (
+    DECIDE,
+    READ,
+    Decisions,
+    candidates,
+    recipient_context,
+    scope,
+    visible_history,
+)
 from app.modules.ingestion.quality_values import BUSINESS_TZ
 from app.modules.system.models import User
 from app.modules.system.schemas import Id, Input
@@ -46,7 +53,7 @@ def read_inbox(
     level: Literal["normal", "high"] | None = None,
 ):
     response.headers["Cache-Control"] = "no-store"
-    if not context.is_fde_admin and not any(context.allows(p) for p in (READ, *inbox.LEGACY)):
+    if not context.is_fde_admin and not any(context.allows(p) for p in (READ, *inbox.LEGACY, *followups.OPERATIONS.values())):
         raise HTTPException(403, "当前账号没有待办查看权限")
     if kind == "proposal":
         require(context, READ)
@@ -112,22 +119,30 @@ def recipients(
 
 
 @router.get("/proposals/{proposal_id}/history/{entry_id}")
-def detail(
-    proposal_id: Id, entry_id: Id, request: Request, response: Response, db: Database, context: WebContext,
-):
+def detail(proposal_id: Id, entry_id: Id, response: Response, db: Database, context: WebContext):
     response.headers["Cache-Control"] = "no-store"
     require(context, READ)
-    card = service(request).get(db, context, proposal_id)
-    entry = db.scalar(select(HistoryEntry).join(Proposal, Proposal.id == HistoryEntry.proposal_id).where(
-        HistoryEntry.id == entry_id, HistoryEntry.proposal_id == card.proposal_id,
-        Proposal.workspace_id == card.workspace_id,
-    ))
-    if entry is None:
+    checked = scope(db, context, history=True).where(Proposal.id == proposal_id)
+    found = db.execute(checked.with_only_columns(Proposal.risk, HistoryEntry).select_from(Proposal).join(
+        HistoryEntry, HistoryEntry.proposal_id == Proposal.id,
+    ).where(HistoryEntry.id == entry_id)).one_or_none()
+    if found is None:
         raise HTTPException(404, "未找到可访问的处置历史")
+    risk, entry = found
     return {
         "id": entry.id, "proposal_id": proposal_id, "action": entry.action, "actor_id": entry.actor_id,
-        "at": utc(entry.at), "status": entry.status, "before": entry.before, "after": entry.after,
+        "at": utc(entry.at), "status": entry.status,
+        "before": visible_history(db, context, cast(Risk, risk), entry.before),
+        "after": visible_history(db, context, cast(Risk, risk), entry.after),
     }
+
+
+@router.post("/followups/{followup_id}/complete", status_code=204)
+def complete_followup(
+    followup_id: Id, request: Request, db: Database, context: WebContext, _command: ScanCommand | None = None,
+) -> None:
+    followups.complete(db, context, followup_id, service(request).clock)
+    db.commit()
 
 
 @router.post("/assets/{asset_id}/decisions")

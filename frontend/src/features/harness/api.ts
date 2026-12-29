@@ -20,7 +20,7 @@ export type Proposal = {
 };
 
 export type Gate = {
-  kind: 'asset' | 'fde' | 'ruling' | 'supplement' | 'ocr';
+  kind: 'asset' | 'fde' | 'ruling' | 'supplement' | 'ocr' | 'followup';
   id: number;
   title: string;
   url: string;
@@ -29,6 +29,7 @@ export type Gate = {
 };
 export type AssetGate = Gate & {
   kind: 'asset';
+  workspace_id: number;
   asset_kind: 'rule' | 'guide';
   asset_id: number;
   version: number;
@@ -42,9 +43,9 @@ export const inboxPath = '/harness/inbox';
 export const decisionPath = (id: number, channel: 'web' | 'assistant') =>
   `/harness${channel === 'assistant' ? '/assistant' : ''}/proposals/${id}/decisions`;
 export const inboxPermissions = ['harness:read', 'rules:activate', 'ontology:ruling:confirm',
-  'ingestion:gap:read', 'knowledge:manage'];
+  'ingestion:gap:read', 'knowledge:manage', 'analytics:overview:read', 'otc:commitment:read'];
 export const riskLabels: Record<Risk, string> = { receivable: '应收回款', commitment: '交付承诺' };
 export const statusLabels: Record<string, string> = {
   pending: '待拍板', snoozed: '已暂缓', approved: '已批准', rejected: '已驳回',
-  excepted: '本单特批', resolved: '风险已解除',
+  excepted: '本单特批', resolved: '风险已解除', completed: '跟进已完成',
 };

@@ -23,6 +23,7 @@ AUDIT_ACTIONS = {
     "harness.decision.exception": "批准本单特批",
     "harness.decision.transfer": "转交业务提案",
     "harness.decision.snooze": "暂缓业务提案",
+    "harness.followup.complete": "完成业务提案跟进",
     DENIED: "拦截业务提案处置",
 }
 logger = getLogger(__name__)

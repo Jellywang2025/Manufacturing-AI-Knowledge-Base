@@ -7,8 +7,8 @@ from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
-from sqlalchemy import Select, exists, false, or_, select, true
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, case, false, or_, select, true
+from sqlalchemy.orm import Session, aliased
 
 from app.core.policy import (
     PermissionContext,
@@ -25,14 +25,14 @@ from app.decision_ports import (
     RuleResult,
     fresh_actor,
 )
-from app.infra.worker_queue import utc_now
 from app.modules.harness import facts
-from app.modules.harness.events import EventBusPort, lock_publication, utc
-from app.modules.harness.models import HistoryEntry, Proposal
+from app.modules.harness.events import EventBusPort, lock_publication, source_epoch, utc
+from app.modules.harness.models import HistoryEntry, Proposal, Publication
 from app.modules.harness.replay import assess, submission_problem
 from app.modules.ingestion.quality_values import BUSINESS_TZ
+from app.modules.otc.access import CLAIM_READ
 from app.modules.system.audit import audit
-from app.modules.system.models import Role, RolePermission, User, UserRole
+from app.modules.system.models import DataScope, Role, RolePermission, User, UserRole
 
 READ = "harness:read"
 DECIDE = "harness:decide"
@@ -77,6 +77,7 @@ def history_payload(row: Proposal) -> dict[str, JsonValue]:
     return {
         "状态": row.status, "版本": row.version, "责任人": row.assignee_id, "风险等级": row.level,
         "事实": row.facts, "影响范围": row.impact,
+        "_scope": row.source_scope, "_needs_claim": row.source_needs_claim,
     }
 
 
@@ -124,27 +125,62 @@ def recipient_context(db: Session, workspace: int, user_id: int, risk: Risk) -> 
     return current
 
 
-def scope(db: Session, context: PermissionContext, *, decide: bool = False) -> Select[tuple[Proposal]]:
+def source_proof(context: PermissionContext, source=Proposal):
+    constraints = (
+        source.workspace_id == Publication.workspace_id,
+        source.source_epoch == case((source.risk == "receivable", Publication.cash_epoch),
+                                    else_=Publication.delivery_epoch),
+        or_(~source.source_needs_claim, current_web_operation_condition(context, CLAIM_READ)),
+    )
+    if context.data_scope != DataScope.ALL:
+        return (*constraints, source.source_scope == facts.scope_stamp(context))
+    return constraints
+
+
+def scope(
+    db: Session, context: PermissionContext, *, decide: bool = False, history: bool = False,
+) -> Select[tuple[Proposal]]:
     permission = DECIDE if decide else READ
     reportable = Proposal.assignee_id == context.user_id
     if not decide:
-        reportable = or_(reportable, (
-            (Proposal.escalation_id == context.user_id)
-            & exists().where(
-                HistoryEntry.proposal_id == Proposal.id, HistoryEntry.action == "escalated",
-                HistoryEntry.after["抄送对象"].as_integer() == context.user_id,
-            )
-        ))
+        reportable = or_(reportable, Proposal.escalated_to_id == context.user_id)
     risks = [
         (Proposal.risk == risk) & current_web_operation_condition(context, operation)
         for risk, operation in facts.SOURCE_PERMISSIONS.items()
         if context.allows(operation)
     ]
-    return select(Proposal).where(
+    selection = select(Proposal).where(
         Proposal.workspace_id == context.selected_workspace(), reportable,
         current_web_operation_condition(context, permission), or_(false(), *risks),
         false() if context.is_fde_admin else true(),
     )
+    if decide:
+        return selection
+    if history:
+        current = aliased(Proposal)
+        checked = select(current.id).join(Publication, Publication.workspace_id == current.workspace_id).where(
+            current.workspace_id == Proposal.workspace_id, current.risk == Proposal.risk,
+            current.object_id == Proposal.object_id, *source_proof(context, current),
+        )
+        return selection.where(checked.exists())
+    return selection.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(*source_proof(context))
+
+
+def visible_history(
+    db: Session, context: PermissionContext, risk: Risk, values: dict[str, JsonValue] | None,
+) -> dict[str, JsonValue] | None:
+    if values is None:
+        return None
+    result = {key: value for key, value in values.items() if key not in {"_scope", "_needs_claim"}}
+    proof = values.get("_scope")
+    allowed_scope = context.data_scope == DataScope.ALL or proof == facts.scope_stamp(context)
+    allowed_receipt = values.get("_needs_claim") is not True or db.scalar(
+        select(current_web_operation_condition(context, CLAIM_READ)),
+    )
+    if risk == "receivable" and not (allowed_scope and allowed_receipt):
+        result.pop("事实", None)
+        result.pop("影响范围", None)
+    return result
 
 
 class Decisions:
@@ -166,8 +202,7 @@ class Decisions:
 
     def get(self, db: Session, context: PermissionContext, proposal_id: int) -> ProposalCard:
         row = db.scalar(scope(db, context).where(Proposal.id == proposal_id))
-        today = self.clock().astimezone(BUSINESS_TZ).date()
-        if row is None or not facts.visible(db, context, cast(Risk, row.risk), row.object_id, today):
+        if row is None:
             raise HTTPException(404, "未找到可访问的提案")
         return card(row, context)
 
@@ -189,11 +224,12 @@ class Decisions:
 
     def resolve(
         self, db: Session, row: Proposal, current: PermissionContext, command: DecisionCommand,
-        channel: Literal["web", "assistant", "im"], now: datetime,
+        channel: Literal["web", "assistant", "im"],
     ) -> DecisionReceipt:
         risk = cast(Risk, row.risk)
+        publication = lock_publication(db, row.workspace_id, write=command.action == "exception")
+        now = self.clock()
         today = now.astimezone(BUSINESS_TZ).date()
-        lock_publication(db, row.workspace_id, write=command.action == "exception")
         if not facts.visible(db, current, risk, row.object_id, today):
             raise HTTPException(404, "未找到可访问的提案")
         submitted = submission_problem(
@@ -226,6 +262,7 @@ class Decisions:
             raise HTTPException(422, "请选择未来的提醒时间")
         target = command.target_user_id
         target_source = None
+        new_owner = None
         if target is not None:
             if target == current.user_id:
                 raise HTTPException(422, "请选择其他责任人")
@@ -248,12 +285,16 @@ class Decisions:
         row.updated_at = now
         row.closed_at = None if row.is_open else now
         row.remind_at = command.remind_at
-        if target is not None and target_source is not None:
+        if target is not None and target_source is not None and new_owner is not None:
             row.assignee_id = target
             row.fact_version, row.facts, row.impact = (
                 target_source.rule_input.fact_version, target_source.facts, target_source.impact,
             )
+            row.source_epoch = source_epoch(publication, risk)
+            row.source_scope = facts.scope_stamp(new_owner)
+            row.source_needs_claim = target_source.needs_claim
             row.escalation_id = self.escalation(db, row, now)
+            row.escalated_to_id = None
         payload: dict[str, JsonValue] = {"version": row.version, "recipient_id": row.assignee_id}
         event_id = self.emit(db, row, EVENT_TYPES[command.action], now, payload)
         if row.is_open:
@@ -295,7 +336,7 @@ class Decisions:
                 check_binding(db, current)
             if not current.allows(facts.SOURCE_PERMISSIONS[cast(Risk, row.risk)]):
                 raise HTTPException(403, "当前账号缺少原单操作权限")
-            return self.resolve(db, row, current, command, channel, self.clock())
+            return self.resolve(db, row, current, command, channel)
         except HTTPException as error:
             if error.status_code in (401, 403, 409) and context.user_id is not None:
                 db.info.setdefault(DENIALS, []).append((context.user_id, workspace, proposal_id))
@@ -314,17 +355,29 @@ class Decisions:
 
     def apply_snapshot(
         self, db: Session, row: Proposal | None, source: facts.Snapshot, rule: RuleResult,
-        selected: str, actor: PermissionContext, now: datetime,
+        selected: str, actor: PermissionContext, now: datetime, epoch: int,
     ) -> None:
         inputs = source.rule_input
         stamp = rule_stamp(rule)
+        authorised = facts.scope_stamp(actor)
         if (
             row is not None and row.fact_version == inputs.fact_version and row.rule == stamp
             and (row.assignee_id == actor.user_id or not row.is_open)
             and row.status not in ("excepted", "resolved")
         ):
-            return
-        if row is not None and row.closed_at is not None and utc(row.closed_at) + self.cooldown <= now:
+            same_proof = (
+                row.source_epoch == epoch and row.source_scope == authorised
+                and row.source_needs_claim == source.needs_claim
+            )
+            if not row.is_open and row.assignee_id == actor.user_id:
+                row.source_epoch, row.source_scope = epoch, authorised
+                row.source_needs_claim = source.needs_claim
+            if same_proof or not row.is_open:
+                return
+        prior = row.id if row is not None else None
+        if row is not None and (
+            row.status == "excepted" or (row.closed_at is not None and utc(row.closed_at) + self.cooldown <= now)
+        ):
             row = None
         if row is None:
             assert actor.user_id is not None
@@ -333,6 +386,8 @@ class Decisions:
                 source_label=source.label, assignee_id=actor.user_id, version=1,
                 fact_version=inputs.fact_version, rule=stamp, status="pending", level=rule.level,
                 facts=source.facts, impact=source.impact, options=choices(inputs.risk, selected),
+                source_epoch=epoch, source_scope=authorised, source_needs_claim=source.needs_claim,
+                prior_proposal_id=prior,
                 created_at=now, updated_at=now, reminder_cycle=1,
             )
             db.add(row)
@@ -348,31 +403,39 @@ class Decisions:
             assert actor.user_id is not None
             row.assignee_id = actor.user_id
             row.escalation_id = self.escalation(db, row, now)
+            row.escalated_to_id = None
             row.status, row.closed_at, row.remind_at = "pending", None, None
         row.version += 1
         row.updated_at, row.rule, row.level = now, stamp, rule.level
         row.fact_version, row.facts, row.impact = inputs.fact_version, source.facts, source.impact
+        row.source_epoch, row.source_scope = epoch, authorised
+        row.source_needs_claim = source.needs_claim
         row.options = choices(inputs.risk, selected)
         record(db, row, now, "merged", previous)
+        self.emit(db, row, "proposal.updated", now, {"version": row.version, "recipient_id": row.assignee_id})
         if reset and row.status == "pending":
             row.reminder_cycle += 1
             self.reminders(db, row, now)
 
-    def scan(self, db: Session, workspace: int, risk: Risk, now: datetime, keys: set[str] | None) -> None:
+    def scan(self, db: Session, workspace: int, risk: Risk, keys: set[str] | None) -> None:
         rules = self.rules
         if rules is None or keys == set():
             return
         history = select(Proposal).where(Proposal.workspace_id == workspace, Proposal.risk == risk)
         if keys is not None:
-            history = history.where(Proposal.object_id.in_(keys))
+            history = history.where(facts.text_members(db, Proposal.object_id, keys))
         newer = Proposal.__table__.alias("newer")
         rows = db.scalars(history.where(
-            ~exists().where(newer.c.workspace_id == Proposal.workspace_id, newer.c.risk == Proposal.risk,
-                            newer.c.object_id == Proposal.object_id, newer.c.id > Proposal.id),
+            ~select(newer.c.id).where(
+                newer.c.workspace_id == Proposal.workspace_id, newer.c.risk == Proposal.risk,
+                newer.c.object_id == Proposal.object_id, newer.c.id > Proposal.id,
+            ).exists(),
         ).order_by(Proposal.id).with_for_update().execution_options(populate_existing=True))
         latest = {row.object_id: row for row in rows}
-        lock_publication(db, workspace)
+        publication = lock_publication(db, workspace)
+        now = self.clock()
         today = now.astimezone(BUSINESS_TZ).date()
+        epoch = source_epoch(publication, risk)
         snapshots: dict[str, list[tuple[facts.Snapshot, PermissionContext]]] = defaultdict(list)
         for identifier, _ in candidates(db, workspace, risk):
             actor = recipient_context(db, workspace, identifier, risk)
@@ -392,14 +455,16 @@ class Decisions:
                 rule = rules.evaluate(db, source.rule_input, now=now)
                 selected = assess(source.rule_input, rule)
                 if selected is not None:
-                    self.apply_snapshot(db, row, source, rule, selected, actor, now)
+                    self.apply_snapshot(db, row, source, rule, selected, actor, now, epoch)
                     continue
             if row is not None and row.is_open:
                 previous = history_payload(row)
+                if chosen is not None and chosen[1].user_id == row.assignee_id:
+                    verified, actor = chosen
+                    row.source_epoch, row.source_scope = epoch, facts.scope_stamp(actor)
+                    row.source_needs_claim = verified.needs_claim
+                    row.facts, row.impact = verified.facts, verified.impact
+                    row.fact_version = verified.rule_input.fact_version
                 row.status, row.closed_at, row.updated_at, row.remind_at = "resolved", now, now, None
                 row.version += 1
                 record(db, row, now, "resolved", previous)
-
-
-def now_from_app(app: FastAPI) -> datetime:
-    return getattr(app.state, "harness_clock", utc_now)()

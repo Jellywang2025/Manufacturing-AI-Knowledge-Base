@@ -2,30 +2,36 @@
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from json import loads
 from math import ceil
+from os import environ
 from pathlib import Path
 from subprocess import run
 from sys import executable
 from time import monotonic, sleep
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.policy import background_web_context
 from app.decision_ports import RiskFacts, RuleResult
+from app.infra.raw_warehouse import RawWorkspace
 from app.infra.worker_queue import Queue, Task
 from app.main import create_app
 from app.modules.harness import assembly, sandbox, worker
 from app.modules.harness.events import KIND
-from app.modules.harness.models import Outbox, Proposal
+from app.modules.harness.models import HistoryEntry, Outbox, Proposal, Publication
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import BUSINESS_TZ
+from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
 from app.modules.sandbox import service as huaxing
-from app.modules.system.models import AuditLog
+from app.modules.system.models import AuditLog, DataScope
 from tests.test_system_contract import API, admin_token, assert_status, headers, login
 
 
@@ -34,13 +40,14 @@ class Rules:
 
     def __init__(self):
         self.grants = []
+        self.revoked = set()
 
     def pending(self, *_args, **_paging):
         return [], 0
 
     def evaluate(self, _db: Session, facts: RiskFacts, *, now: datetime) -> RuleResult:
-        if any(item[:3] == (facts.workspace_id, facts.risk, facts.object_id)
-               and item[5] >= now.astimezone(BUSINESS_TZ).date() for item in self.grants):
+        if any(index not in self.revoked and item[:3] == (facts.workspace_id, facts.risk, facts.object_id)
+               and item[5] >= now.astimezone(BUSINESS_TZ).date() for index, item in enumerate(self.grants, 1)):
             return RuleResult("exception", False, "high")
         if facts.risk == "receivable":
             amount, days = facts.metrics["amount_due"], facts.metrics["days_overdue"]
@@ -54,6 +61,9 @@ class Rules:
     def grant_exception(self, db: Session, context, facts: RiskFacts, *,
                         proposal_id, expires_on, reason, propose_rule):
         assert db.in_transaction() and context.selected_workspace() == facts.workspace_id
+        for index, match in enumerate(self.grants, 1):
+            if match[3] == proposal_id:
+                return index
         self.grants.append((facts.workspace_id, facts.risk, facts.object_id,
                             proposal_id, reason, expires_on, propose_rule))
         return len(self.grants)
@@ -70,6 +80,7 @@ class Case:
     sales: dict[str, str]
     sales_director: dict[str, str]
     finance: dict[str, str]
+    finance_clerk: dict[str, str]
     drain: Callable[[], None]
     notices: list
     advance: Callable[[timedelta], None]
@@ -146,7 +157,7 @@ def case(isolated_env, monkeypatch) -> Iterator[Case]:
 
         yield Case(
             client, app.state.session_factory, queue, workspace, access("老板"), access("老板"), access("销售专员"),
-            access("销售总监"), access("财务总监"), drain, notices, advance, native,
+            access("销售总监"), access("财务总监"), access("财务专员"), drain, notices, advance, native,
         )
 
 
@@ -203,7 +214,10 @@ def test_source_transaction_to_both_inboxes_and_assistant_decision(case: Case):
     case.drain()
     (reopened,) = proposals(case, "commitment", case.chair)["items"]
     assert reopened["proposal_id"] == commitment["proposal_id"] and reopened["version"] > commitment["version"]
-    assert sum(notice.kind == "created" for notice in case.notices) == count
+    with case.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.event_type == "proposal.created",
+        )) == count
     approved = decide(case, cash, case.finance, "approve", assistant=True)
     assert_status(approved, 200)
     assert approved.json()["status"] == "approved"
@@ -291,6 +305,135 @@ def test_transfer_snooze_reject_and_exception_through_the_same_gate(case: Case):
 
 
 @pytest.mark.slow
+def test_publication_updates_original_card_and_approval_creates_a_distinct_handoff(case: Case):
+    commitment = prepare_commitment(case)
+    path = f"{API}/otc/commitments/{commitment['object_id']}/segments/01"
+    assert_status(case.client.put(path, headers=case.sales, json={
+        "shipped_quantity": 90, "signed_quantity": 1, "evidence_reference": "华兴首件签收",
+    }), 200)
+    case.drain()
+    (updated,) = proposals(case, "commitment", case.chair)["items"]
+    assert updated["proposal_id"] == commitment["proposal_id"]
+    assert updated["version"] > commitment["version"]
+    sent = [notice for notice in case.notices if notice.proposal_id == updated["proposal_id"]]
+    assert [(notice.kind, notice.version) for notice in sent] == [
+        ("created", commitment["version"]), ("created", updated["version"]),
+    ]
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    assert_status(decide(case, updated, case.chair, "approve"), 200)
+    assert_status(decide(case, cash, case.finance, "approve"), 200)
+    case.drain()
+    case.drain()
+    received = case.client.get(f"{API}/harness/inbox", headers=case.sales, params={"kind": "followup"})
+    assert_status(received, 200)
+    records = received.json()["items"]
+    assert {item["risk"] for item in records} == {"commitment", "receivable"}
+    assert len(records) == 2
+    assert all(item["kind"] == "followup" and item["url"].startswith("/") for item in records)
+    action = f"{API}/harness/followups/{records[0]['id']}/complete"
+    assert_status(case.client.post(action, headers=case.finance), 404)
+    assert_status(case.client.post(action, headers=case.sales), 204)
+    assert_status(case.client.post(action, headers=case.sales), 409)
+
+
+@pytest.mark.slow
+def test_revoked_exception_uses_a_new_proposal_even_during_cooldown(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    expiry = case.queue.clock().astimezone(BUSINESS_TZ).date() + timedelta(days=3)
+    assert_status(decide(case, cash, case.finance, "exception", expires_on=expiry.isoformat()), 200)
+    rules = case.client.app.state.rule_assets
+    rules.revoked.add(1)
+    with case.sessions.begin() as db:
+        db.info.setdefault("harness_rule_changes", set()).add((case.workspace, "receivable"))
+    case.drain()
+    (next_card,) = proposals(case, "receivable", case.finance)["items"]
+    assert next_card["proposal_id"] != cash["proposal_id"]
+    assert_status(decide(case, next_card, case.finance, "exception", expires_on=expiry.isoformat()), 200)
+    assert len(rules.grants) == 2
+
+
+@pytest.mark.slow
+def test_scope_narrowing_hides_persisted_receivable_amounts(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    sales = case.client.get(f"{API}/auth/me", headers=case.sales).json()
+    with case.sessions() as db:
+        current = background_web_context(db, case.workspace, cash["assignee_id"])
+        assert current.data_scope == DataScope.ALL
+        narrower = replace(current, data_scope=DataScope.DEPT_ONLY, allowed_dept_ids=(sales["dept_id"],), include_self=False)
+        with pytest.raises(HTTPException) as denied:
+            case.client.app.state.harness.get(db, narrower, cash["proposal_id"])
+        assert denied.value.status_code == 404
+
+
+@pytest.mark.slow
+def test_hidden_bank_receipt_invalidates_cash_card_and_history(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    source = cash["object_id"]
+    actor = case.client.get(f"{API}/auth/me", headers=case.finance_clerk).json()
+    with case.sessions() as db:
+        history = db.scalar(select(HistoryEntry.id).where(HistoryEntry.proposal_id == cash["proposal_id"]))
+    endpoint = f"{API}/harness/proposals/{cash['proposal_id']}"
+    allowed = case.client.get(f"{endpoint}/history/{history}", headers=case.finance)
+    assert_status(allowed, 200)
+    assert allowed.json()["after"]["影响范围"]["未收金额（元）"] == "180000.01"
+    with case.sessions.begin() as db:
+        history = db.scalar(select(HistoryEntry.id).where(HistoryEntry.proposal_id == cash["proposal_id"]))
+        allocation = BankReceipt(
+            workspace_id=case.workspace, owner_id=actor["user_id"], department_id=actor["dept_id"],
+            bank_transaction_no="HX-HARNESS-CHECK", received_on=case.queue.clock().astimezone(BUSINESS_TZ).date(),
+            received_cents=1000, claimed_cents=1000, payer_name="合成银行回单",
+            payer_relationship="signing_customer", original_evidence_reference="华兴合成凭据",
+            evidence_reference="华兴合成凭据", status="claimed",
+        )
+        db.add(allocation)
+        db.flush()
+        claim = BankClaim(receipt_id=allocation.id, actor_id=actor["user_id"], evidence_reference="华兴合成凭据")
+        db.add(claim)
+        db.flush()
+        db.add(Allocation(
+            claim_id=claim.id, contract_id=source, contract_no="HX-HT002",
+            source_batch_id=db.scalar(select(IngestionBatch.id).where(
+                IngestionBatch.workspace_id == case.workspace, IngestionBatch.target_table == "raw_contracts",
+            )),
+            source_record_no="HX-HT002", amount_cents=1000,
+        ))
+    for _ in range(2):
+        assert_status(case.client.get(endpoint, headers=case.finance), 404)
+        assert_status(case.client.get(f"{endpoint}/history/{history}", headers=case.finance), 404)
+        assert proposals(case, "receivable", case.finance)["items"] == []
+        case.drain()
+
+
+@pytest.mark.slow
+def test_approval_samples_clock_after_publication_lock(case: Case, monkeypatch):
+    from app.modules.harness import service
+
+    card = prepare_commitment(case)
+    rules = case.client.app.state.rule_assets
+    original = rules.evaluate
+    moment = case.queue.clock() + timedelta(minutes=1)
+
+    def expiring_rule(db, facts, *, now):
+        if now >= moment:
+            return RuleResult("none", False, "normal")
+        return original(db, facts, now=now)
+
+    lock = service.lock_publication
+
+    def acquired(db, workspace, *, write=False):
+        publication = lock(db, workspace, write=write)
+        case.advance(timedelta(minutes=2))
+        return publication
+
+    monkeypatch.setattr(service, "lock_publication", acquired)
+    monkeypatch.setattr(rules, "evaluate", expiring_rule)
+    assert_status(decide(case, card, case.chair, "approve"), 409)
+
+
+@pytest.mark.slow
 def test_configured_mock_mq_with_independent_worker(case: Case, monkeypatch, tmp_path: Path):
     if not case.native:
         pytest.skip("独立 Worker 路由需父会话生产装配")
@@ -301,6 +444,7 @@ def test_configured_mock_mq_with_independent_worker(case: Case, monkeypatch, tmp
     result = run(
         [executable, "-B", "-m", "app.worker", "--task", str(claim.id), "--token", claim.token],
         cwd=Path(__file__).resolve().parents[1], timeout=40, capture_output=True, check=False,
+        env={key: value for key, value in environ.items() if not key.upper().startswith("ORCA_")},
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     with case.sessions() as db:
@@ -352,17 +496,17 @@ def test_worker_retries_after_mock_broker_persisted_event(case: Case, tmp_path: 
     assert len(proposals(case, "receivable", case.finance)["items"]) == 1
 
 
-def wait_for_proposal_lock(case: Case, holder: int) -> None:
+def wait_for_proposal_lock(case: Case, holder: int, relation: str = "harness_proposal") -> None:
     expires = monotonic() + 4
     while monotonic() < expires:
         with case.sessions() as witness:
             if witness.scalar(text("""
                 SELECT EXISTS (
                     SELECT 1 FROM pg_stat_activity
-                    WHERE datname = current_database() AND query LIKE '%harness_proposal%'
+                    WHERE datname = current_database() AND query LIKE :relation
                     AND :holder = ANY(pg_blocking_pids(pid))
                 )
-            """), {"holder": holder}):
+            """), {"holder": holder, "relation": f"%{relation}%"}):
                 return
         sleep(0.02)
     pytest.fail("未观测到 PostgreSQL 真正等待同一卡行锁")
@@ -408,41 +552,151 @@ def test_postgres_proposal_wait_reloads_source_or_conflicts(case: Case, amend_so
 
 @pytest.mark.slow
 @pytest.mark.system_postgres
+def test_postgres_publication_wait_observes_new_rule_time(case: Case, monkeypatch):
+    if case.sessions.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("使用项目 PostgreSQL 插件提供独占服务")
+    card = prepare_commitment(case)
+    rules = case.client.app.state.rule_assets
+    prior = rules.evaluate
+    changed = case.queue.clock() + timedelta(minutes=1)
+    monkeypatch.setattr(rules, "evaluate", lambda db, facts, *, now:
+                        RuleResult("none", False, "normal") if now >= changed else prior(db, facts, now=now))
+    with ThreadPoolExecutor(max_workers=2) as requests:
+        with case.sessions.begin() as holder:
+            assert holder.get(Publication, case.workspace, with_for_update=True) is not None
+            pid = holder.scalar(text("SELECT pg_backend_pid()"))
+            pending = requests.submit(decide, case, card, case.other_chair, "approve")
+            wait_for_proposal_lock(case, pid, "harness_publication")
+            case.advance(timedelta(minutes=2))
+            holder.info.setdefault("harness_rule_changes", set()).add((case.workspace, "commitment"))
+        assert_status(pending.result(timeout=5), 409)
+
+
+def seed_performance_originals(case: Case, card: dict) -> None:
+    sales = case.client.get(f"{API}/auth/me", headers=case.sales).json()
+    assert sales["dept_id"] is not None
+    size = 100_000
+    prefix = "SO-PERF-"
+    with case.sessions.begin() as db:
+        original = db.get_one(Commitment, int(card["object_id"]))
+        prior_batch = db.get_one(IngestionBatch, original.order_batch_id)
+        batch = IngestionBatch(
+            workspace_id=case.workspace, source_system=prior_batch.source_system, target_table=prior_batch.target_table,
+            sheet_name=prior_batch.sheet_name, status="completed", row_count=size,
+        )
+        db.add(batch)
+        db.flush()
+        raw = RawWorkspace(db.connection(), case.workspace)
+        reference = {
+            "contract_no": original.contract_no, "customer_no": "HX-C02", "product_code": "HX-P01",
+            "order_quantity": "90", "order_amount": "180000.01",
+            "promised_date": original.customer_promised_receipt_date.isoformat(),
+            "owner_user_id": str(sales["user_id"]), "department_id": str(sales["dept_id"]),
+        }
+        columns = tuple(raw.columns(batch.target_table))
+        raw.land(
+            batch.target_table, columns, batch.id, batch.source_system, case.queue.clock(),
+            ((tuple(key if column == "sales_order_no" else reference.get(column) for column in columns), key)
+             for key in (f"{prefix}{index}" for index in range(1, size + 1))),
+        )
+        db.execute(text("""
+            INSERT INTO otc_commitment (
+                workspace_id, contract_id, contract_no, source_batch_id, source_record_no, sales_order_no,
+                order_batch_id, order_source_record_no, order_source_position, signing_customer_name, payer_name,
+                payer_relationship, customer_promised_receipt_date, priority, status, created_at
+            )
+            SELECT workspace_id, contract_id, contract_no, source_batch_id, source_record_no, :pref || i,
+                   :batch, :pref || i, i, signing_customer_name, payer_name,
+                   payer_relationship, customer_promised_receipt_date, true, status, created_at
+            FROM otc_commitment, generate_series(1, :size) AS seed(i)
+            WHERE otc_commitment.id = :original
+        """), {"pref": prefix, "batch": batch.id, "size": size, "original": original.id})
+
+    with case.sessions.begin() as db:
+        source = db.get_one(Proposal, card["proposal_id"])
+        source.source_epoch = db.get_one(Publication, case.workspace).delivery_epoch
+        db.flush()
+        db.execute(text("""
+            INSERT INTO otc_commitment_segment (
+                commitment_id, segment_no, planned_quantity, shipped_quantity, signed_quantity
+            )
+            SELECT id, '01', 90, 90, 0 FROM otc_commitment
+            WHERE workspace_id = :workspace AND sales_order_no LIKE 'SO-PERF-%'
+        """), {"workspace": case.workspace})
+        db.execute(text("""
+            INSERT INTO harness_proposal (
+                workspace_id, risk, object_id, source_label, assignee_id, escalation_id,
+                source_epoch, source_scope, source_needs_claim, version, fact_version, rule,
+                status, level, facts, impact, options, created_at, updated_at, reminder_cycle
+            )
+            SELECT p.workspace_id, p.risk, cast(c.id as text), c.sales_order_no, p.assignee_id, p.escalation_id,
+                p.source_epoch, p.source_scope, p.source_needs_claim, p.version, p.fact_version, p.rule,
+                CASE WHEN c.order_source_position % 2 = 0 THEN 'pending' ELSE 'approved' END,
+                p.level, (p.facts::jsonb || jsonb_build_object(
+                  'summary', '订单 ' || c.sales_order_no || ' 承诺收货未完成',
+                  '订单号', c.sales_order_no, '来源单据', c.order_source_record_no, '来源批次', c.order_batch_id,
+                  '原单', '/analysis/commitments?workspace=' || p.workspace_id || '&commitment=' || c.id))::json,
+                p.impact, p.options, p.created_at - make_interval(secs => c.order_source_position::int),
+                p.updated_at - make_interval(secs => c.order_source_position::int), 1
+            FROM harness_proposal p JOIN otc_commitment c ON c.workspace_id = p.workspace_id
+            WHERE p.id = :proposal AND c.sales_order_no LIKE 'SO-PERF-%'
+        """), {"proposal": card["proposal_id"]})
+        db.execute(text("ANALYZE harness_proposal"))
+        distinct = db.scalar(select(func.count(func.distinct(Proposal.object_id))).where(
+            Proposal.workspace_id == case.workspace, Proposal.risk == "commitment",
+        ))
+        assert distinct == size + 1
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
 def test_postgres_inbox_100000_rows_timing(case: Case):
     if case.sessions.kw["bind"].dialect.name != "postgresql":
         pytest.skip("使用项目 PostgreSQL 插件提供独占服务")
     card = prepare_commitment(case)
-    # 按华兴真实可见原单构造同范围的待办和历史，仅此负载组做 10 万行合成。
-    with case.sessions.begin() as db:
-        db.execute(text("""
-            INSERT INTO harness_proposal (
-                workspace_id, risk, object_id, source_label, assignee_id, escalation_id,
-                version, fact_version, rule, status, level, facts, impact, options, created_at,
-                updated_at, closed_at, remind_at, reminder_cycle
-            )
-            SELECT workspace_id, risk, object_id, source_label, assignee_id, escalation_id,
-                version, fact_version, rule, CASE WHEN i % 2 = 0 THEN 'pending' ELSE 'approved' END,
-                level, facts, impact, options, created_at - make_interval(secs => i),
-                updated_at - make_interval(secs => i), NULL, NULL, 1
-            FROM harness_proposal, generate_series(1, 100000) AS seed(i)
-            WHERE harness_proposal.id = :proposal
-        """), {"proposal": card["proposal_id"]})
-        db.execute(text("ANALYZE harness_proposal"))
+    seed_performance_originals(case, card)
+    example = proposals(case, "commitment", case.chair, q="SO-PERF-100000")["items"][0]
+    assert "SO-PERF-100000" in example["facts"]["summary"]
+    response = case.client.get(f"{API}/otc/commitments/{example['object_id']}", headers=case.sales)
+    assert_status(response, 200)
+    assert response.json()["sales_order_no"] == "SO-PERF-100000"
 
+    bind = case.sessions.kw["bind"]
+    statements = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if "harness_proposal" in statement and "_page_total" in statement:
+            statements.append((statement, parameters))
+
+    over_budget = []
     for label, filters, total in (
-        ("筛选", {"q": "SO-002", "status": "approved", "offset": 0}, 50_000),
+        ("筛选", {"q": "SO-PERF", "status": "approved", "offset": 0}, 50_000),
         ("翻页", {"offset": 2000}, 50_001),
     ):
+        statements.clear()
+        event.listen(bind, "before_cursor_execute", capture)
+        try:
+            assert proposals(case, "commitment", case.chair, **filters)["total"] == total
+        finally:
+            event.remove(bind, "before_cursor_execute", capture)
         samples = []
-        for iteration in range(105):
+        # 采集 SQL 的请求就是第一笔预热。查询计划在计时组之后执行。
+        for iteration in range(104):
             started = monotonic()
             payload = proposals(case, "commitment", case.chair, **filters)
             duration = monotonic() - started
             assert payload["total"] == total and len(payload["items"]) == 20
-            if iteration >= 5:
+            if iteration >= 4:
                 samples.append(duration)
         scores = sorted(samples)
+        p95, p99, maximum = scores[ceil(len(scores) * 0.95) - 1], scores[ceil(len(scores) * 0.99) - 1], scores[-1]
         print(
-            f"PG HTTP {label} 样本={len(scores)} P95={scores[ceil(len(scores) * 0.95) - 1]:.3f}s "
-            f"P99={scores[ceil(len(scores) * 0.99) - 1]:.3f}s 最大={scores[-1]:.3f}s"
+            f"PG HTTP {label} 样本={len(scores)} P95={p95:.3f}s P99={p99:.3f}s 最大={maximum:.3f}s",
         )
+        (statement, parameters), = statements
+        with bind.connect() as db:
+            measured = db.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS) " + statement, parameters).scalars()
+            print(f"PG {label} 的授权与取页查询计划\n" + "\n".join(measured))
+        if p95 > 1.0 or p99 > 1.5 or maximum > 2.0:
+            over_budget.append(label)
+    assert not over_budget, f"仅 HTTP 段已超时：{', '.join(over_budget)}"

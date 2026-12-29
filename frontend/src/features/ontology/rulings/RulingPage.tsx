@@ -12,14 +12,19 @@ import {
 } from './types';
 import './rulings.css';
 
-export function RulingPage({ api, profile, hasWorkspace }: {
-  api: Api; profile: Profile; hasWorkspace: boolean;
+export function RulingPage({ api, profile, hasWorkspace, targetId, clearTarget }: {
+  api: Api; profile: Profile; hasWorkspace: boolean; targetId?: number; clearTarget?: () => void;
 }) {
   const [selected, setSelected] = useState<number>();
   const [creating, setCreating] = useState(false);
   const [revision, setRevision] = useState(0);
   const cards = useResource<Card[]>(api, hasWorkspace ? rulingsPath : null, revision);
   const canCreate = canChangeRulings(profile, createPermission);
+  const shown = targetId ?? selected;
+  function open(id: number) {
+    if (targetId !== undefined) clearTarget?.();
+    setSelected(id);
+  }
 
   return <div className="page-stack ruling-page">
     <div className="page-heading">
@@ -32,7 +37,7 @@ export function RulingPage({ api, profile, hasWorkspace }: {
         {creating && <CreateRuling
           api={api} onCancel={() => setCreating(false)}
           onCreated={(card) => {
-            setSelected(card.id);
+            open(card.id);
             setCreating(false);
             setRevision((value) => value + 1);
           }}
@@ -40,32 +45,42 @@ export function RulingPage({ api, profile, hasWorkspace }: {
         <Panel title="裁决卡">
           <ResourceState state={cards}>{(items) => items.length ? <ul className="ruling-card-list">
             {items.map((item) => <li key={item.id}>
-              <Button aria-pressed={selected === item.id} onClick={() => setSelected(item.id)}>
+              <Button aria-pressed={shown === item.id} onClick={() => open(item.id)}>
                 {item.name}
               </Button>
             </li>)}
           </ul> : <p className="muted">暂无裁决卡。</p>}</ResourceState>
           {cards.error && <Button onClick={() => setRevision((value) => value + 1)}>重试</Button>}
         </Panel>
-        {selected !== undefined && <SelectedRuling key={selected} id={selected} api={api} profile={profile} canCreate={canCreate} />}
+        {shown !== undefined && <SelectedRuling key={`${shown}:${targetId !== undefined}`} id={shown}
+          api={api} profile={profile} canCreate={canCreate} pendingOnly={targetId !== undefined} />}
       </>}
   </div>;
 }
 
-function SelectedRuling({ id, api, profile, canCreate }: {
-  id: number; api: Api; profile: Profile; canCreate: boolean;
+function SelectedRuling({ id, api, profile, canCreate, pendingOnly }: {
+  id: number; api: Api; profile: Profile; canCreate: boolean; pendingOnly: boolean;
 }) {
   const path = `${rulingsPath}/${id}`;
   const [section, setSection] = useState<'history' | 'logs'>();
   const [revision, setRevision] = useState(0);
-  const detail = useResource<CardDetails>(api, path, revision);
+  const detail = useResource<CardDetails>(api, path, revision, false, pendingOnly);
   const mutation = useMutation();
-  const versions = useResource<Version[]>(api, detail.value ? `${path}/versions` : null, mutation.revision);
+  const owner = detail.value?.owner.user_id === profile.user_id && canChangeRulings(profile, confirmPermission);
+  const versions = useResource<Version[]>(api,
+    detail.value && !detail.error && (!pendingOnly || owner) ? `${path}/versions` : null,
+    mutation.revision, false, pendingOnly);
   const [editing, setEditing] = useState(false);
 
   return <>
     <ResourceState state={detail}>{(card) => {
       const canConfirm = profile.user_id === card.owner.user_id && canChangeRulings(profile, confirmPermission);
+      if (pendingOnly && (card.id !== id || !canConfirm || versions.value?.length)) {
+        return <p role="status">此裁决待办已失效</p>;
+      }
+      if (pendingOnly && (!versions.value || versions.error)) {
+        return <ResourceState state={versions}>{() => null}</ResourceState>;
+      }
       return <>
         <ComparisonView card={card} />
         <Panel title="口径版本">

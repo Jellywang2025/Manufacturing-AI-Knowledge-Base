@@ -5,24 +5,22 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlencode
 
-from fastapi import Response
 from pydantic import JsonValue
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.pagination import HistoryFilters, Page
+from app.core.pagination import HistoryFilters, Page, counted_page
 from app.core.policy import (
     PermissionContext,
     current_web_credential_condition,
     current_web_operation_condition,
 )
 from app.decision_ports import Risk
-from app.modules.harness import facts
+from app.modules.harness import followups
 from app.modules.harness.events import utc
 from app.modules.harness.models import Proposal
 from app.modules.harness.service import READ, Decisions, card, scope
 from app.modules.ingestion.quality_models import DataGap
-from app.modules.ingestion.quality_values import BUSINESS_TZ
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import readable_documents
 from app.modules.knowledge.review_models import ReviewFact
@@ -34,7 +32,7 @@ from app.modules.ontology.metric_models import MetricCard, MetricDefinition, Met
 from app.modules.ontology.ruling_models import RulingCard, RulingVersion
 from app.modules.system.models import AuditLog
 
-type Kind = Literal["proposal", "asset", "fde", "ruling", "supplement", "ocr"]
+type Kind = Literal["proposal", "asset", "fde", "ruling", "supplement", "ocr", "followup"]
 
 GAP = "ingestion:gap:read"
 OCR = "knowledge:manage"
@@ -71,7 +69,7 @@ def legacy_rows(db: Session, context: PermissionContext, kind: Kind | None) -> I
         )
         for metric in db.scalars(current):
             yield legacy_item("ruling", metric.id, metric.name, "pending", metric.created_at,
-                              f"/data/metrics?metric={metric.id}")
+                              f"/data/metrics?workspace={workspace}&metric={metric.id}")
         stamp = select(AuditLog.resource_id.label("card_id"), func.min(AuditLog.created_at).label("created")).where(
             AuditLog.action == "ontology.ruling.create", AuditLog.workspace_id == workspace,
         ).group_by(AuditLog.resource_id).subquery()
@@ -83,15 +81,14 @@ def legacy_rows(db: Session, context: PermissionContext, kind: Kind | None) -> I
         )
         for ruling, created in db.execute(query):
             yield legacy_item("ruling", ruling.id, ruling.name, "pending", created,
-                              f"/data/metrics?ruling={ruling.id}")
+                              f"/data/metrics?workspace={workspace}&ruling={ruling.id}")
     if kind in (None, "supplement") and context.allows(GAP):
         for gap in db.scalars(select(DataGap).where(
             DataGap.workspace_id == workspace, DataGap.status != "RESOLVED",
             DataGap.deleted_at.is_(None), current_web_operation_condition(context, GAP),
         )):
             url = "/data/quality?" + urlencode({
-                "section": "gaps", "gapStatus": "open", "workspace": workspace,
-                "repairCode": gap.gap_type, "gapId": gap.id,
+                "section": "gaps", "workspace": workspace, "inboxGap": gap.id,
             })
             yield legacy_item("supplement", gap.id, gap.title, "pending", gap.created_at, url)
     if kind in (None, "ocr") and context.allows(OCR):
@@ -103,7 +100,10 @@ def legacy_rows(db: Session, context: PermissionContext, kind: Kind | None) -> I
             current_web_operation_condition(context, OCR),
         )
         for key, name, created, space, document in db.execute(query):
-            yield legacy_item("ocr", key, name, "pending", created, f"/knowledge/library/{document}?space={space}")
+            yield legacy_item(
+                "ocr", key, name, "pending", created,
+                f"/knowledge/library/{document}?workspace={workspace}&space={space}",
+            )
 
 
 def asset_rows(
@@ -119,7 +119,7 @@ def asset_rows(
             yield {
                 **entry.model_dump(mode="json"),
                 "asset_kind": entry.kind, "kind": "asset", "id": entry.asset_id,
-                "url": "/knowledge/rule-assets",
+                "url": f"/knowledge/rule-assets?workspace={entry.workspace_id}",
             }
         offset += len(entries)
         if not entries or offset >= total:
@@ -137,14 +137,6 @@ def search_legacy(row: dict[str, JsonValue], filters: HistoryFilters) -> bool:
     )
 
 
-def source_filter(db: Session, context: PermissionContext, now: datetime, risk: Risk | None = None):
-    day = now.astimezone(BUSINESS_TZ).date()
-    return or_(False, *(
-        (Proposal.risk == code) & Proposal.object_id.in_(facts.visible_keys(db, context, code, day))
-        for code in facts.SOURCE_PERMISSIONS if risk is None or code == risk
-    ))
-
-
 def inbox(
     db: Session, service: Decisions, context: PermissionContext, filters: HistoryFilters, page: Page,
     kind: Kind | None, risk: Risk | None, level: str | None = None,
@@ -154,27 +146,41 @@ def inbox(
     items: list[dict[str, JsonValue]] = []
     if context.allows(READ) and not context.is_fde_admin and kind in (None, "proposal"):
         query = filters.apply(
-            scope(db, context).where(source_filter(db, context, service.clock(), risk)),
+            scope(db, context),
             at=Proposal.updated_at, status=Proposal.status, text=(Proposal.source_label,),
         )
         if filters.status is None:
             query = query.where(Proposal.status.in_(("pending", "snoozed")))
         if level is not None:
             query = query.where(Proposal.level == level)
-        counted = Response()
-        rows = page.scalars(db, query, counted, Proposal.updated_at.desc(), Proposal.id.desc(), default_limit=size)
-        total = int(counted.headers["X-Total-Count"])
-        for proposal in rows:
-            items.append({
-                **card(proposal, context).model_dump(mode="json"), "kind": "proposal",
-                "updated_at": utc(proposal.updated_at).isoformat(),
-            })
-    if risk is None and level is None and kind != "proposal":
+        if risk is not None:
+            query = query.where(Proposal.risk == risk)
+        # 先在权限范围内对窄索引列计数取页，只装配这一页的业务快照。
+        relation = query.with_only_columns(Proposal.id, Proposal.updated_at).subquery()
+        rows, total = counted_page(db, relation, (("updated_at", True), ("id", True)),
+                                   limit=size, offset=page.offset, reuse_rows=False)
+        ordered = [row["id"] for row in rows]
+        if ordered:
+            visible = {row.id: row for row in db.scalars(query.where(Proposal.id.in_(ordered)))}
+            for identifier in ordered:
+                if (proposal := visible.get(identifier)) is not None:
+                    items.append({
+                        **card(proposal, context).model_dump(mode="json"), "kind": "proposal",
+                        "updated_at": utc(proposal.updated_at).isoformat(),
+                    })
+    if level is None and kind != "proposal":
         additional = list(legacy_rows(db, context, kind))
         if kind in (None, "asset"):
             additional.extend(asset_rows(db, service, context))
+        if kind in (None, "followup") and not context.is_fde_admin:
+            additional.extend(
+                followups.view(task, proposal)
+                for task, proposal in followups.rows(db, context, service.clock())
+                if (risk is None or risk == proposal.risk)
+                and (filters.status is not None or task.completed_at is None)
+            )
         additional = sorted(
-            (row for row in additional if search_legacy(row, filters)),
+            (row for row in additional if (risk is None or row["kind"] == "followup") and search_legacy(row, filters)),
             key=lambda item: (str(item["created_at"]), str(item["kind"]), int(str(item["id"])), str(item["url"])),
             reverse=True,
         )

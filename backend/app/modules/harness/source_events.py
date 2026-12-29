@@ -38,7 +38,7 @@ def changes_for(db: Session, row: object) -> list[Change]:
             select(BankReceipt.workspace_id).join(BankClaim, BankClaim.receipt_id == BankReceipt.id)
             .where(BankClaim.id == row.claim_id)
         )
-        return [(workspace, "receivable", row.contract_id)] if workspace is not None else []
+        return [(workspace, "receivable", None)] if workspace is not None else []
     if isinstance(row, SettlementRevision):
         return [(row.workspace_id, "receivable", None)]
     if isinstance(row, MappingVersion) or isinstance(row, IngestionBatch) and (
@@ -73,11 +73,15 @@ def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[
         for changes in db.info.pop(CHANGES, {}).values():
             for workspace, risk, key in changes:
                 by_workspace[workspace][risk].add(key)
+        invalidate = {
+            workspace: {risk for risk, keys in by_risk.items() if None in keys}
+            for workspace, by_risk in by_workspace.items()
+        }
         for workspace, risk in db.info.pop(RULE_CHANGES, set()):
             by_workspace[workspace][risk].add(None)
         now = clock()
         for workspace, affected in sorted(by_workspace.items()):
-            revision = advance_publication(db, workspace)
+            revision = advance_publication(db, workspace, invalidate.get(workspace, set()))
             for risk, keys in sorted(affected.items()):
                 packed: list[JsonValue] = []
                 packed.extend(sorted(key for key in keys if key is not None))

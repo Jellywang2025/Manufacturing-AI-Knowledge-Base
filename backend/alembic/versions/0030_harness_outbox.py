@@ -16,6 +16,8 @@ def upgrade() -> None:
         "harness_publication",
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), primary_key=True),
         sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("cash_epoch", sa.Integer(), nullable=False),
+        sa.Column("delivery_epoch", sa.Integer(), nullable=False),
     )
     op.create_table(
         "harness_proposal",
@@ -26,6 +28,11 @@ def upgrade() -> None:
         sa.Column("source_label", sa.String(), nullable=False),
         sa.Column("assignee_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
         sa.Column("escalation_id", sa.Integer(), sa.ForeignKey("sys_user.id")),
+        sa.Column("escalated_to_id", sa.Integer(), sa.ForeignKey("sys_user.id")),
+        sa.Column("prior_proposal_id", sa.Integer(), sa.ForeignKey("harness_proposal.id")),
+        sa.Column("source_epoch", sa.Integer(), nullable=False),
+        sa.Column("source_scope", sa.String(64), nullable=False),
+        sa.Column("source_needs_claim", sa.Boolean(), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("fact_version", sa.String(64), nullable=False),
         sa.Column("rule", sa.JSON(), nullable=False),
@@ -47,6 +54,21 @@ def upgrade() -> None:
     op.create_index(
         "ix_harness_proposal_source", "harness_proposal", ["workspace_id", "risk", "object_id", "id"],
     )
+    op.create_index(
+        "ix_harness_proposal_escalated", "harness_proposal", ["workspace_id", "escalated_to_id", "status", "id"],
+    )
+    op.create_table(
+        "harness_followup",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
+        sa.Column("proposal_id", sa.Integer(), sa.ForeignKey("harness_proposal.id"), nullable=False),
+        sa.Column("recipient_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("event_id", sa.String(120), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("completed_at", sa.DateTime(timezone=True)),
+        sa.UniqueConstraint("workspace_id", "event_id"),
+    )
+    op.create_index("ix_harness_followup_recipient", "harness_followup", ["workspace_id", "recipient_id", "id"])
     op.create_table(
         "harness_decision",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -77,11 +99,16 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     connection = op.get_bind()
-    for name in ("harness_proposal", "harness_decision", "harness_outbox"):
-        if connection.execute(sa.text(f"SELECT 1 FROM {name} LIMIT 1")).first():
+    affected = ("harness_outbox", "harness_followup", "harness_decision", "harness_proposal", "harness_publication")
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            f"LOCK TABLE {', '.join((*affected, 'otc_commitment'))} IN ACCESS EXCLUSIVE MODE"
+        )
+    for name in affected:
+        if connection.scalar(sa.select(sa.literal(1)).select_from(sa.table(name)).limit(1)) is not None:
             raise RuntimeError("检测到 Harness 业务数据，拒绝降级")
     if connection.execute(sa.text("SELECT 1 FROM otc_commitment WHERE priority IS NOT NULL LIMIT 1")).first():
         raise RuntimeError("检测到交付承诺重点标记，拒绝降级")
-    for name in ("harness_outbox", "harness_decision", "harness_proposal", "harness_publication"):
+    for name in affected:
         op.drop_table(name)
     op.drop_column("otc_commitment", "priority")

@@ -14,6 +14,19 @@ const actionLabels: Record<Action, string> = {
 
 type FormData = { reason?: string; expires_on?: string; propose_rule?: boolean; target_user_id?: number; remind_at?: string };
 type Recipient = { id: number; name: string };
+type Selection = Pick<Proposal, 'proposal_id' | 'version' | 'fact_version' | 'workspace_id'> & { action: Action };
+
+function snapshot(card: Proposal, action: Action): Selection {
+  return {
+    action, proposal_id: card.proposal_id, version: card.version,
+    fact_version: card.fact_version, workspace_id: card.workspace_id,
+  };
+}
+
+function isCurrent(card: Proposal, target: Selection) {
+  return target.workspace_id === card.workspace_id && target.proposal_id === card.proposal_id
+    && target.version === card.version && target.fact_version === card.fact_version && card.actions.includes(target.action);
+}
 
 function Details({ values }: { values: Record<string, unknown> }) {
   const visible = Object.entries(values).filter(([, value]) => typeof value === 'string'
@@ -28,7 +41,9 @@ function Details({ values }: { values: Record<string, unknown> }) {
 export function StopCard({ api, card, channel, onReceipt, onRefresh }: {
   api: Api; card: Proposal; channel: 'web' | 'assistant'; onReceipt: (message: string) => void; onRefresh?: () => void;
 }) {
-  const [action, setAction] = useState<Action>();
+  const [selection, setSelection] = useState<Selection>();
+  const dialog = selection && isCurrent(card, selection) ? selection : undefined;
+  const action = dialog?.action;
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState<string>();
   const [blocked, setBlocked] = useState(false);
@@ -36,24 +51,24 @@ export function StopCard({ api, card, channel, onReceipt, onRefresh }: {
   const resource = useResource<Recipient[]>(api, action === 'transfer' ? `/harness/proposals/${card.proposal_id}/recipients` : null);
   const { summary, 原单: source, ...details } = card.facts;
 
-  async function submit(chosen: Action, data: FormData = {}) {
-    if (running.current || blocked) return false;
+  async function submit(target: Selection, data: FormData = {}) {
+    if (running.current || blocked || !isCurrent(card, target)) return false;
     running.current = true;
     setPending(true);
     setFailed(undefined);
     try {
-      const reply = await api<DecisionReceipt>(decisionPath(card.proposal_id, channel), {
-        method: 'POST', body: { action: chosen, version: card.version, fact_version: card.fact_version, ...data },
+      const reply = await api<DecisionReceipt>(decisionPath(target.proposal_id, channel), {
+        method: 'POST', body: { action: target.action, version: target.version, fact_version: target.fact_version, ...data },
       });
       setBlocked(true);
-      setAction(undefined);
+      setSelection(undefined);
       onReceipt(reply.message);
       return true;
     } catch (error) {
       setFailed(errorMessage(error));
       if (error instanceof ApiError && [401, 403, 404, 409].includes(error.status)) {
         setBlocked(true);
-        setAction(undefined);
+        setSelection(undefined);
       }
       return false;
     } finally {
@@ -85,22 +100,26 @@ export function StopCard({ api, card, channel, onReceipt, onRefresh }: {
       {!blocked && <Space wrap>
         {card.actions.map((candidate) =>
           <Button key={candidate} type={candidate === 'approve' ? 'primary' : 'default'}
-            disabled={pending} onClick={() => candidate === 'approve' ? void submit(candidate) : setAction(candidate)}>
+            disabled={pending} onClick={() => {
+              const target = snapshot(card, candidate);
+              if (candidate === 'approve') void submit(target);
+              else setSelection(target);
+            }}>
             {actionLabels[candidate]}
           </Button>)}
       </Space>}
     </section>
-    {action && <DrawerForm<FormData> title={actionLabels[action]} open width={workbenchDrawerWidth('form')}
-      onOpenChange={(open) => { if (!open && !pending) { setAction(undefined); setFailed(undefined); } }}
+    {dialog && <DrawerForm<FormData> title={actionLabels[dialog.action]} open width={workbenchDrawerWidth('form')}
+      onOpenChange={(open) => { if (!open && !pending) { setSelection(undefined); setFailed(undefined); } }}
       drawerProps={{ destroyOnHidden: true, maskClosable: !pending }}
       submitter={{ searchConfig: { submitText: '确认提交' }, submitButtonProps: { loading: pending } }}
       onFinish={(value) => {
         const { reason, expires_on, target_user_id, remind_at, propose_rule } = value;
-        if (action === 'reject') return submit(action, { reason });
-        if (action === 'exception') return submit(action, { reason: reason?.trim() || undefined, expires_on,
+        if (action === 'reject') return submit(dialog, { reason });
+        if (action === 'exception') return submit(dialog, { reason: reason?.trim() || undefined, expires_on,
           propose_rule: propose_rule ?? false });
-        if (action === 'transfer') return submit(action, { target_user_id });
-        return submit(action, { remind_at: remind_at ? new Date(remind_at).toISOString() : undefined });
+        if (action === 'transfer') return submit(dialog, { target_user_id });
+        return submit(dialog, { remind_at: remind_at ? new Date(remind_at).toISOString() : undefined });
       }}>
       {failed && <Alert type="error" showIcon message={failed} />}
       {(action === 'reject' || action === 'exception') && <ProFormTextArea name="reason" label="理由"

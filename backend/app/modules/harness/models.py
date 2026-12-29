@@ -12,12 +12,15 @@ class Publication(Base):
 
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
     revision: Mapped[int]
+    cash_epoch: Mapped[int]
+    delivery_epoch: Mapped[int]
 
 
 class Proposal(Base):
     __tablename__ = "harness_proposal"
     __table_args__ = (
         Index("ix_harness_proposal_inbox", "workspace_id", "assignee_id", "status", "updated_at", "id"),
+        Index("ix_harness_proposal_escalated", "workspace_id", "escalated_to_id", "status", "id"),
         Index("ix_harness_proposal_source", "workspace_id", "risk", "object_id", "id"),
     )
 
@@ -28,6 +31,11 @@ class Proposal(Base):
     source_label: Mapped[str]
     assignee_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     escalation_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
+    escalated_to_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
+    prior_proposal_id: Mapped[int | None] = mapped_column(ForeignKey("harness_proposal.id"))
+    source_epoch: Mapped[int]
+    source_scope: Mapped[str] = mapped_column(String(64))
+    source_needs_claim: Mapped[bool]
     version: Mapped[int]
     fact_version: Mapped[str] = mapped_column(String(64))
     rule: Mapped[list[JsonValue]] = mapped_column(JSON)
@@ -77,3 +85,19 @@ class Outbox(Base):
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     task_id: Mapped[int | None]
+
+
+class Followup(Base):
+    __tablename__ = "harness_followup"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "event_id"),
+        Index("ix_harness_followup_recipient", "workspace_id", "recipient_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
+    proposal_id: Mapped[int] = mapped_column(ForeignKey("harness_proposal.id"))
+    recipient_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+    event_id: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

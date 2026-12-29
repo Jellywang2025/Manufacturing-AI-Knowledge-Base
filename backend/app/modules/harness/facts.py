@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from hashlib import sha256
+from itertools import batched
 from json import dumps
 from urllib.parse import urlencode
 
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import Text, and_, any_, cast, func, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
@@ -25,10 +27,11 @@ from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import FormalEvidence
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
-from app.modules.otc.access import COMMITMENT_READ
+from app.modules.otc.access import CLAIM_READ, COMMITMENT_READ, receipt_scope
 from app.modules.otc.facts import open_facts
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment, Segment
 from app.modules.otc.queries import commitment_scope
+from app.modules.system.models import DataScope
 from otc_domain_pack.commitments import missed_commitment
 from otc_domain_pack.mapping_schemas import Draft
 
@@ -42,25 +45,41 @@ class Snapshot:
     label: str
     facts: dict[str, JsonValue]
     impact: dict[str, JsonValue]
+    needs_claim: bool = False
 
 
 def fingerprint(value: object) -> str:
     return sha256(dumps(value, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
 
 
+def scope_stamp(context: PermissionContext) -> str:
+    if context.data_scope == DataScope.ALL:
+        return "all"
+    return fingerprint([sorted(context.allowed_dept_ids), context.user_id if context.include_self else None])
+
+
+def text_members(db: Session, field, values: set[str]):
+    if db.get_bind().dialect.name == "postgresql":
+        return field == any_(cast(sorted(values), ARRAY(Text)))
+    expanded = func.json_each(dumps(sorted(values))).table_valued("value")
+    return field.in_(select(expanded.c.value))
+
+
 def snapshot(
     context: PermissionContext, risk: Risk, key: str, label: str, facts: dict[str, JsonValue],
     metrics: dict[str, Decimal | bool | str], impact: dict[str, JsonValue], proof: object,
+    *, needs_claim: bool = False,
 ) -> Snapshot:
     stamped = fingerprint([context.workspace_id, risk, key, facts, metrics, impact, proof])
-    return Snapshot(RiskFacts(context.selected_workspace(), risk, key, stamped, metrics), label, facts, impact)
+    return Snapshot(RiskFacts(context.selected_workspace(), risk, key, stamped, metrics), label, facts, impact, needs_claim)
 
 
 def contracts(
     db: Session, context: PermissionContext, day: date, keys: set[str] | None = None,
+    *, permission: str = RECEIVABLE_READ,
 ) -> set[str]:
     """列表和历史按当前映射及组织范围投影源键。"""
-    if not context.allows(RECEIVABLE_READ) or keys == set():
+    if not context.allows(permission) or keys == set():
         return set()
     mapping = ontology_queries(db, context).active_mapping()
     if mapping is None:
@@ -82,19 +101,34 @@ def contract_rows(
 
 
 def cash_claims(
-    db: Session, workspace: int, keys: set[str], day: date,
-) -> dict[str, list[tuple[int, str, int]]]:
+    db: Session, context: PermissionContext, keys: set[str], day: date,
+) -> tuple[dict[str, list[tuple[int, str, int]]], set[str]]:
+    if not keys:
+        return {}, set()
     rows: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
-    for key, identifier, number, cents in db.execute(
-        select(Allocation.contract_id, Allocation.id, BankReceipt.bank_transaction_no, Allocation.amount_cents)
+    records = db.execute(select(
+        Allocation.contract_id, Allocation.id, BankReceipt.bank_transaction_no, Allocation.amount_cents,
+        BankClaim.id, and_(*receipt_scope(context, CLAIM_READ)).label("may_read"),
+    )
         .join(BankClaim, BankClaim.id == Allocation.claim_id)
         .join(BankReceipt, BankReceipt.id == BankClaim.receipt_id)
-        .where(BankReceipt.workspace_id == workspace, BankReceipt.status == "claimed",
-               BankReceipt.received_on <= day, Allocation.contract_id.in_(keys))
+        .where(BankReceipt.workspace_id == context.selected_workspace(), BankReceipt.status == "claimed",
+               BankReceipt.received_on <= day, text_members(db, Allocation.contract_id, keys))
         .order_by(Allocation.id)
-    ):
-        rows[key].append((identifier, number, cents))
-    return rows
+    ).all()
+    related = {group for _, _, _, _, group, may_read in records if may_read}
+    blocked_group: set[int] = set()
+    for part in batched(sorted(related), 1000):
+        siblings = db.execute(select(Allocation.claim_id, Allocation.contract_id).where(Allocation.claim_id.in_(part))).all()
+        permitted = contracts(db, context, day, {key for _, key in siblings} - keys)
+        blocked_group.update(group for group, key in siblings if key not in keys and key not in permitted)
+    blocked: set[str] = set()
+    for key, identifier, number, cents, group, may_read in records:
+        if not may_read or group in blocked_group:
+            blocked.add(key)
+        else:
+            rows[key].append((identifier, number, cents))
+    return rows, blocked
 
 
 def formal_revisions(
@@ -106,7 +140,7 @@ def formal_revisions(
     query = (
         formal_evidence_query(context)
         .join(ContractLink, ContractLink.document_id == FormalEvidence.document_id)
-        .where(ContractLink.record_id.in_(keys), receivables_evidence_condition())
+        .where(text_members(db, ContractLink.record_id, keys), receivables_evidence_condition())
         .with_only_columns(ContractLink.record_id, FormalEvidence.id)
         .order_by(FormalEvidence.id)
     )
@@ -133,14 +167,18 @@ def receivables(
     with read_landed_catalog(db, context, source_tables=tables) as landed, localcontext(prec=90):
         warehouse = AnalyticsWarehouse(landed, context, mapping, day=day, draft=draft)
         records = contract_rows(db, warehouse, keys)
-        revisions = latest_revisions(db, context, {row.settlement_key for row in records}, day)
+        revisions = {}
+        for part in batched(sorted({row.settlement_key for row in records}), 1000):
+            revisions.update(latest_revisions(db, context, set(part), day))
         identifiers = {row.id for row in records}
-        claims = cash_claims(db, workspace, identifiers, day)
+        claims, withheld = cash_claims(db, context, identifiers, day)
         evidence = formal_revisions(db, context, identifiers)
         ledger_ids: dict[str, set[str]] = {}
         paid, _ = payments(warehouse, records, day, payment_ids=ledger_ids)
         result: dict[str, Snapshot] = {}
         for row in records:
+            if row.id in withheld:
+                continue
             number = text_value(row.values["contract_no"])
             collected = paid.get(number)
             if collected is not None:
@@ -157,7 +195,9 @@ def receivables(
                 "summary": f"合同 {number} 未收 {value.outstanding_amount} 元，约定 {value.due_date} 到期",
                 "合同号": number, "到期日": value.due_date.isoformat(),
                 "未收金额（元）": str(value.outstanding_amount), "已收金额（元）": str(collected),
-                "原单": "/knowledge/contracts?" + urlencode({"contract_no": number, "record_id": row.id}),
+                "原单": "/knowledge/contracts?" + urlencode({
+                    "workspace": workspace, "contract_no": number, "record_id": row.id,
+                }),
             }
             impact: dict[str, JsonValue] = {
                 "原单数": 1, "未收金额（元）": str(value.outstanding_amount),
@@ -169,6 +209,7 @@ def receivables(
                 {"amount_due": value.outstanding_amount, "days_overdue": Decimal(days)}, impact,
                 (mapping.id, row.settlement_key, revision.id if revision else None, claims.get(row.id),
                  evidence.get(row.id), sorted(ledger_ids.get(number, set()))),
+                needs_claim=bool(claims.get(row.id)),
             )
         return result
 
@@ -222,7 +263,9 @@ def commitments(
             "合同号": row.contract_no, "订单号": row.sales_order_no, "客户承诺日": due.isoformat(),
             "已发件数": sum(part.shipped_quantity for part in segments), "已签收件数": signed,
             "重点订单": row.priority, "承诺失效": invalid,
-            "原单": "/analysis/commitments?" + urlencode({"commitment": row.id}),
+            "原单": "/analysis/commitments?" + urlencode({
+                "workspace": context.selected_workspace(), "commitment": row.id,
+            }),
             "来源批次": row.order_batch_id, "来源单据": row.order_source_record_no,
         }
         impact: dict[str, JsonValue] = {
@@ -241,12 +284,6 @@ def read(
     db: Session, context: PermissionContext, risk: Risk, day: date, keys: set[str] | None = None,
 ) -> dict[str, Snapshot]:
     return receivables(db, context, day, keys) if risk == "receivable" else commitments(db, context, day, keys)
-
-
-def visible_keys(db: Session, context: PermissionContext, risk: Risk, today: date) -> set[str]:
-    if risk == "receivable":
-        return contracts(db, context, today)
-    return {str(row.id) for row in commitment_rows(db, context, None)}
 
 
 def visible(db: Session, context: PermissionContext, risk: Risk, key: str, today: date) -> bool:
