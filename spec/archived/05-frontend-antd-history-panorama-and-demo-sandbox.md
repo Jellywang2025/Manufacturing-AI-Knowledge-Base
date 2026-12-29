@@ -32,8 +32,8 @@
      - `Ctrl+K / Cmd+K` 全局搜索升级为受 `PermissionContext` 约束的「订单号 + 合同号 + 文档标题 + 页面菜单」四合一快搜弹窗，键盘上下键直达详情；本版明确允许新增 1 个轻量只读后端聚合搜索接口 `GET /api/v1/workspaces/{id}/quick-search`（统一走 `PermissionContext` 鉴权过滤，返回有权限的订单号、合同号与文档标题，并与前端声明式菜单注册表合并展示）；
      - 在仅 FDE 超管可见的「工作空间管理」弹窗内新增「创建 OTC 实景演示工作空间」按钮（普通企业账号彻底不可见，严守生产界面零 Mock/演示开关红线），一键生成「华兴精密机械」并自动切换进入，5 分钟内亲手走通 6 条完整 OTC 冲突故事线。
 - **延后处理**：
-  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](../implement/06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
-  - 规则/指导书库、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../planned/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
+  - `ontology_core` 独立子包开放自定义对象与轻表单、通用多指标裁决、对外交付承诺与第三方代付 → 见 [Spec-06a](06a-ontology-core-multi-metric-and-commitments.md)（`0.0.6a`）；
+  - 规则/指导书库、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../implement/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
   - 外部主流系统受控动作、透明三步举一反三与订单毛利副场景 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
 引用术语与决策：[PRD-v2](../../docs/PRD-v2.md)、[视觉与交互设计规范](../../docs/visual-design-spec.md)、[Tech Lock](../../docs/tech-lock.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)。
