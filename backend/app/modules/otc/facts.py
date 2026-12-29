@@ -4,7 +4,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from functools import cache
 from itertools import batched
 
 from fastapi import HTTPException
@@ -68,8 +67,23 @@ class Facts:
         self.db = db
         self.source = source
         # 缓存仅限本次带权限的台账读取，避免一页多行重复核对同一合同。
-        self.contract = cache(self._contract)
-        self.order = cache(self._order)
+        self._contracts: dict[str, ContractFact | None] = {}
+        self._orders: dict[tuple[str, ContractFact], OrderFact | None] = {}
+
+    def clear(self) -> None:
+        self._contracts.clear()
+        self._orders.clear()
+
+    def contract(self, identifier: str) -> ContractFact | None:
+        if identifier not in self._contracts:
+            self._contracts[identifier] = self._contract(identifier)
+        return self._contracts[identifier]
+
+    def order(self, number: str, contract: ContractFact) -> OrderFact | None:
+        key = (number, contract)
+        if key not in self._orders:
+            self._orders[key] = self._order(number, contract)
+        return self._orders[key]
 
     def _contract(self, identifier: str) -> ContractFact | None:
         number = link_number(identifier)
@@ -83,7 +97,7 @@ class Facts:
             return None
         record = next((
             record for record in contract_records(
-                self.db, self.source.warehouse, self.source.mapping, number,
+                self.db, self.source.warehouse, self.source.mapping, number, draft=self.source.draft,
             ) if record.id == identifier
         ), None)
         if record is None:
@@ -187,4 +201,8 @@ def open_facts(
     draft = Draft.model_validate(mapping.public_draft)
     tables = {binding.source.table_name for binding in draft.bindings if binding.object in objects}
     with read_landed_catalog(db, context, source_tables=tables) as catalog:
-        yield Facts(db, AnalyticsWarehouse(catalog, context, mapping))
+        facts = Facts(db, AnalyticsWarehouse(catalog, context, mapping, draft=draft))
+        try:
+            yield facts
+        finally:
+            facts.clear()

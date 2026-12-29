@@ -4,10 +4,10 @@ import os
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import inspect, update
+from sqlalchemy import create_engine, event, inspect, update
 from sqlalchemy.engine import Engine
 
-from app.infra.raw_warehouse import ROW_NUMBER
+from app.infra.raw_warehouse import ROW_NUMBER, RawFilter, RawWorkspace
 from tests.raw_warehouse_support import isolated_raw_database, raw_at
 from tests.test_ingestion_raw_contract import UPLOADS
 from tests.test_system_contract import (
@@ -28,6 +28,55 @@ def warehouse_database(isolated_env: dict[str, str], monkeypatch: pytest.MonkeyP
     with isolated_raw_database(url) as app_url:
         monkeypatch.setenv("DATABASE_URL", app_url)
         yield
+
+
+def test_repeated_raw_reads_reuse_compilation_with_fresh_scope_and_workspace(
+    isolated_env: dict[str, str],
+) -> None:
+    table = "raw_scoped"
+    with raw_at(isolated_env, 71) as first:
+        connection = first.connection
+        at = datetime.now(UTC)
+        first.land(table, ("dept", "note"), 1, "测试", at, [(("A", "甲"), "1"), (("B", "乙"), "2")])
+        RawWorkspace(connection, 72).land(
+            table, ("dept", "note"), 1, "测试", at, [(("A", "外部"), "1")],
+        )
+        reads: list[str] = []
+
+        @event.listens_for(connection, "before_cursor_execute")
+        def observe(_conn, _cursor, _sql, _params, context, _many) -> None:
+            if context.compiled is not None and context.compiled.statement.is_select:
+                reads.append(context.cache_hit.name)
+
+        def read(workspace: int, dept: str) -> list[tuple[object, ...]]:
+            raw = RawWorkspace(connection, workspace)
+            raw.require_batches(table, (1,))
+            return list(raw.rows(table, ("note",), (1,), organization=(RawFilter("dept", (dept,)),)))
+
+        assert read(71, "A") == [("甲",)]
+        reads.clear()
+        assert read(71, "B") == [("乙",)]
+        assert len(reads) >= 3 and set(reads) == {"CACHE_HIT"}
+        assert read(72, "A") == [("外部",)]
+        assert read(71, "A") == [("甲",)]
+
+
+def test_matching_physical_names_can_have_different_column_definitions() -> None:
+    first = create_engine("sqlite+pysqlite://")
+    second = create_engine("sqlite+pysqlite://")
+    table = "raw_layout"
+    try:
+        with first.begin() as left, second.begin() as right:
+            one, two = RawWorkspace(left, 73), RawWorkspace(right, 73)
+            at = datetime.now(UTC)
+            one.land(table, ("note",), 1, "测试", at, [(("甲",), "1")])
+            two.land(table, ("qty",), 1, "测试", at, [(("2",), "1")])
+            assert list(one.rows(table, ("note", "qty"), (1,))) == [("甲", None)]
+            assert list(two.rows(table, ("note", "qty"), (1,))) == [(None, "2")]
+            assert list(one.rows(table, ("note", "qty"), (1,))) == [("甲", None)]
+    finally:
+        first.dispose()
+        second.dispose()
 
 
 def test_sqlite_reads_historical_batches_across_compound_query_limit(

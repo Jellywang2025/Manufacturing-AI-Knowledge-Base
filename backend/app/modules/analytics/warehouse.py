@@ -47,12 +47,14 @@ class AnalyticsWarehouse:
         mapping: MappingView,
         *,
         day: date | None = None,
+        draft: Draft | None = None,
     ):
         self.warehouse = warehouse
         self.context = context
         self.mapping = mapping
-        self.draft = Draft.model_validate(mapping.public_draft)
+        self.draft = draft if draft is not None else Draft.model_validate(mapping.public_draft)
         self.day = day
+        self._projection_sql: dict[tuple[int, str, tuple[str, ...]], str] = {}
 
     def bindings(self, object_code: str) -> list[Binding]:
         return [
@@ -107,15 +109,22 @@ class AnalyticsWarehouse:
             columns = (*columns, signed_column)
         else:
             signed_column = None
-        projection = exp.select(*(column(name) for name in columns)).from_(
-            exp.Table(
-                this=exp.to_identifier(binding.source.table_name, quoted=True),
-                db=exp.to_identifier(workspace_namespace(warehouse.workspace_id), quoted=True),
-            )
-        )
+        table_name = binding.source.table_name
+        # 只复用本次读取的投影 SQL，每次仍按当前批次、关系和组织范围过守门。
+        shape = (warehouse.workspace_id, table_name, tuple(columns))
+        if shape not in self._projection_sql:
+            self._projection_sql[shape] = exp.Select(
+                expressions=[column(name) for name in columns],
+            ).from_(
+                exp.Table(
+                    this=exp.to_identifier(table_name, quoted=True),
+                    db=exp.to_identifier(workspace_namespace(warehouse.workspace_id), quoted=True),
+                ),
+                copy=False,
+            ).sql("postgres")
         access = QueryAccess(
             warehouse.workspace_id,
-            binding.source.table_name,
+            table_name,
             frozenset(fields.union(TRACE)),
             batches,
             binding.fields.get("department_id")
@@ -130,7 +139,7 @@ class AnalyticsWarehouse:
             include_identity=identity,
             include_fingerprint=fingerprint,
         )
-        checked = checked_select(projection.sql("postgres"), access, self.context)
+        checked = checked_select(self._projection_sql[shape], access, self.context)
         for row in warehouse.catalog_rows(
             checked.table, checked.columns, checked.batch_ids,
             relation=checked.relation, organization=checked.organization,

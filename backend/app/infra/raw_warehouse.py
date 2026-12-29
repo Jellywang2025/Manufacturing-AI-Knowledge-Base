@@ -157,11 +157,40 @@ def _raw_table_definition(schema: str | None, name: str, columns: tuple[str, ...
 
 
 @lru_cache(maxsize=256)
-def _quality_table_definition(
+def _read_table_definition(
     _dialect: tuple[str, str], schema: str | None, name: str, columns: tuple[str, ...],
 ) -> sa.Table:
     # SQLAlchemy 的编译键包含 Table 对象本身。仅缓存无连接和数据的定型表定义。
     return _raw_table_definition(schema, name, columns)
+
+
+@lru_cache(maxsize=256)
+def _catalog_table_definitions(
+    _dialect: tuple[str, str], schema: str | None, catalog_name: str, receipt_name: str,
+) -> tuple[sa.Table, sa.Table]:
+    catalog = sa.Table(
+        catalog_name,
+        sa.MetaData(),
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("logical", sa.Text, nullable=False),
+        sa.Column("logical_key", sa.Text, nullable=False),
+        sa.Column("physical", sa.Text, nullable=False, unique=True),
+        sa.Column("signature", sa.String(64), nullable=False),
+        sa.Column("fields", sa.JSON, nullable=False),
+        sa.UniqueConstraint("logical_key", "signature"),
+        schema=schema,
+    )
+    receipts = sa.Table(
+        receipt_name,
+        sa.MetaData(),
+        sa.Column("logical_key", sa.Text, primary_key=True),
+        sa.Column("batch_id", sa.BigInteger, primary_key=True),
+        sa.Column("row_count", sa.BigInteger, nullable=False),
+        sa.Column("source_digest", sa.String(64), nullable=True),
+        sa.Column("fields", sa.JSON, nullable=False),
+        schema=schema,
+    )
+    return catalog, receipts
 
 
 class RawWorkspace:
@@ -171,31 +200,17 @@ class RawWorkspace:
         self.connection = connection
         self.workspace_id = workspace_id
         self.namespace = workspace_namespace(workspace_id)
-        self.postgres = connection.dialect.name == "postgresql"
-        if not self.postgres and connection.dialect.name != "sqlite":
+        dialect = connection.dialect
+        self._dialect = (dialect.name, dialect.driver)
+        self.postgres = dialect.name == "postgresql"
+        if not self.postgres and dialect.name != "sqlite":
             raise ValueError("原始层仅支持 PostgreSQL 与本地 SQLite")
         self.schema = self.namespace if self.postgres else None
-        self.catalog = sa.Table(
+        self.catalog, self.receipts = _catalog_table_definitions(
+            self._dialect,
+            self.schema,
             self._table_name("__raw_layouts"),
-            sa.MetaData(),
-            sa.Column("id", sa.Integer, primary_key=True),
-            sa.Column("logical", sa.Text, nullable=False),
-            sa.Column("logical_key", sa.Text, nullable=False),
-            sa.Column("physical", sa.Text, nullable=False, unique=True),
-            sa.Column("signature", sa.String(64), nullable=False),
-            sa.Column("fields", sa.JSON, nullable=False),
-            sa.UniqueConstraint("logical_key", "signature"),
-            schema=self.schema,
-        )
-        self.receipts = sa.Table(
             self._table_name("__raw_batches"),
-            sa.MetaData(),
-            sa.Column("logical_key", sa.Text, primary_key=True),
-            sa.Column("batch_id", sa.BigInteger, primary_key=True),
-            sa.Column("row_count", sa.BigInteger, nullable=False),
-            sa.Column("source_digest", sa.String(64), nullable=True),
-            sa.Column("fields", sa.JSON, nullable=False),
-            schema=self.schema,
         )
         self._layouts: dict[str, list[RawLayout]] | None = None
 
@@ -267,7 +282,9 @@ class RawWorkspace:
             raise ValueError("原始层批次尚未迁移或落仓回执缺失")
 
     def _relation(self, layout: RawLayout) -> sa.Table:
-        return _raw_table_definition(self.schema, self._table_name(layout.physical), layout.columns)
+        return _read_table_definition(
+            self._dialect, self.schema, self._table_name(layout.physical), layout.columns,
+        )
 
     def lock_writes(self, key: int) -> None:
         if self.postgres:
@@ -318,7 +335,7 @@ class RawWorkspace:
             physical = "raw__layout_" + _digest([key, signature])[:51]
         official = entries[0].logical if entries else logical
         layout = RawLayout(official, physical, fields)
-        self._relation(layout).create(self.connection)
+        _raw_table_definition(self.schema, self._table_name(physical), fields).create(self.connection)
         self.connection.execute(
             self.catalog.insert().values(
                 logical=official,
@@ -573,14 +590,8 @@ class RawWorkspace:
         fields = ("ingest_batch_id", "raw_doc_no", *columns)
         branches = []
         witness = (FINGERPRINT.value,) if include_fingerprint else ()
-        dialect = self.connection.dialect
         for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
-            relation = _quality_table_definition(
-                (dialect.name, dialect.driver),
-                self.schema,
-                self._table_name(layout.physical),
-                layout.columns,
-            )
+            relation = self._relation(layout)
             actual = {
                 name.casefold(): relation.c[_physical_column(name)] for name in layout.columns
             }

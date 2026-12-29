@@ -383,9 +383,11 @@ def conflicting_digests(
 
 
 def contract_records(
-    db: Session, warehouse: CatalogView, version: MappingView, number: str
+    db: Session, warehouse: CatalogView, version: MappingView, number: str,
+    *, draft: Draft | None = None,
 ) -> list[ContractRecord]:
-    draft = Draft.model_validate(version.public_draft)
+    if draft is None:
+        draft = Draft.model_validate(version.public_draft)
     rows = identified_contracts(db, warehouse, version, draft, number)
     if not rows:
         return []
