@@ -474,7 +474,8 @@ def latest_revisions(
 
 
 def payments(
-    warehouse: AnalyticsWarehouse, contracts: list[ContractRow], today: date
+    warehouse: AnalyticsWarehouse, contracts: list[ContractRow], today: date,
+    *, payment_ids: dict[str, set[str]] | None = None,
 ) -> tuple[dict[str, Decimal | None], set[str]]:
     def in_payment_window(paid_on: date | None) -> bool:
         return paid_on is None or paid_on <= today
@@ -529,6 +530,8 @@ def payments(
             total += amount
         else:
             result[number] = total
+            if payment_ids is not None:
+                payment_ids[number] = seen
     return result, ambiguous
 
 

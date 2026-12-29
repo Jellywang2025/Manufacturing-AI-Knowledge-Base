@@ -42,6 +42,7 @@ class Commitment(Base):
     factory_expected_completion_date: Mapped[date | None]
     logistics_in_transit_date: Mapped[date | None]
     customer_promised_receipt_date: Mapped[date]
+    priority: Mapped[bool | None]
     status: Mapped[str] = mapped_column(default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

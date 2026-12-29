@@ -1,6 +1,7 @@
 import type { ProColumns } from '@ant-design/pro-components';
 import { Button, Descriptions, Input, Space, Table, Tag } from 'antd';
 import { useId, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../components/BusinessTable';
 import { Feedback, Field, ResourceState } from '../../components/Controls';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
@@ -19,6 +20,19 @@ function Dates({ detail }: { detail?: DeliveryDetail }) {
       <TextField key={name} name={name} label={label} type="date" value={detail?.[name]}
         required={name === 'customer_promised_receipt_date'} />)}
   </div>;
+}
+
+function PriorityField({ priority }: { priority?: boolean | null }) {
+  return <Field label="重点订单"><select name="priority" defaultValue={priority == null ? '' : String(priority)}>
+    <option value="">待确认</option>
+    <option value="true">是</option>
+    <option value="false">否</option>
+  </select></Field>;
+}
+
+function priorityValue(form: FormData) {
+  const selected = value(form, 'priority');
+  return selected ? selected === 'true' : null;
 }
 
 function OrderPicker({ api, contract, searchForm }: { api: Api; contract?: string; searchForm: string }) {
@@ -63,6 +77,7 @@ function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; sa
     if (!contract || !value(form, 'order')) throw new Error('请选择合同与关联的销售订单');
     const response = await api<{ id: number }>(deliveriesPath, { method: 'POST', body: {
       contract_id: contract, sales_order_no: value(form, 'order'),
+      priority: priorityValue(form),
       ...Object.fromEntries(deliveryDates.map(([field]) => [field, value(form, field) || null])),
       payer: { name: value(form, 'payer'), relationship: value(form, 'relationship') },
       contact: {
@@ -78,6 +93,7 @@ function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; sa
     <ContractPicker api={api} label="签约合同" selected={contract} setSelected={selectContract} />
     <OrderPicker key={contract} api={api} contract={contract} searchForm={searchForm} />
     <Dates />
+    <PriorityField />
     <TextField name="payer" label="付款主体" />
     <RelationshipField />
     <TextField name="contact" label="联系人或经办人" />
@@ -110,6 +126,7 @@ function DeliveryAction({ api, detail, action, close, saved }: {
       switch (action.kind) {
         case 'edit':
           await api(resource, { method: 'PATCH', body: {
+            priority: priorityValue(form),
             ...Object.fromEntries(deliveryDates.slice(0, 3).map(([field]) => [field, value(form, field) || null])),
             payer: { name: value(form, 'payer'), relationship: value(form, 'relationship') },
           } });
@@ -142,6 +159,7 @@ function DeliveryAction({ api, detail, action, close, saved }: {
     }}>
     {action.kind === 'edit' && <>
       <Dates detail={detail} />
+      <PriorityField priority={detail.priority} />
       <TextField name="payer" label="付款主体" value={detail.payer.name} />
       <RelationshipField value={detail.payer.relationship} />
     </>}
@@ -185,6 +203,7 @@ function DeliveryContent({ detail, write, open }: { detail: DeliveryDetail; writ
       { key: 'contract', label: '签约合同', children: detail.contract_no },
       { key: 'customer', label: '签约客户', children: detail.signing_customer_name },
       { key: 'payer', label: '付款主体', children: detail.payer.name },
+      { key: 'priority', label: '重点订单', children: detail.priority == null ? '待确认' : detail.priority ? '是' : '否' },
       { key: 'relationship', label: '付款关系', children: relationships[detail.payer.relationship] },
       ...deliveryDates.map(([name, label]) => ({ key: name, label, children: detail[name] ?? '待登记' })),
       { key: 'contractSource', label: '合同原单', children: `${detail.source.raw_doc_no} · 批次 ${detail.source.batch_id}` },
@@ -223,9 +242,21 @@ function DeliveryContent({ detail, write, open }: { detail: DeliveryDetail; writ
 }
 
 export function DeliveryLedger({ api, write }: { api: Api; write: boolean }) {
+  const [search, setSearch] = useSearchParams();
   const [revision, setRevision] = useState(0);
   const [creating, create] = useState(false);
-  const [selected, select] = useState<number>();
+  const [local, setLocal] = useState<number>();
+  const linked = search.get('commitment');
+  const selected = local ?? (linked && /^[1-9][0-9]{0,9}$/.test(linked)
+    && Number(linked) <= 2_147_483_647 ? Number(linked) : undefined);
+  function select(id?: number) {
+    setLocal(id);
+    if (!id && linked) {
+      const updated = new URLSearchParams(search);
+      updated.delete('commitment');
+      setSearch(updated, { replace: true });
+    }
+  }
   const [action, openAction] = useState<Action>();
   const refresh = () => setRevision((current) => current + 1);
   const ledger = useLedger<DeliveryRow>(api, deliveriesPath, revision);

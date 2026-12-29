@@ -33,6 +33,7 @@ export type DeliveryRow = Record<(typeof deliveryDates)[number][0], string | nul
   contract_no: string;
   sales_order_no: string;
   signing_customer_name: string;
+  priority?: boolean | null;
   payer: Payer;
   status: 'active' | 'disabled';
   negotiated?: boolean;
