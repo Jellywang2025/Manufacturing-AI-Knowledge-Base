@@ -48,7 +48,6 @@ from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.access import MAPPING_READ
 from app.modules.ontology.facade import ontology_queries
-from app.modules.ontology.history_projection import add_ontology_history
 from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
@@ -229,11 +228,11 @@ def history(
         add(
             "batches", "batch", batches,
             IngestionBatch.id, IngestionBatch.created_at,
-            func.coalesce(IngestionBatch.filename, IngestionBatch.target_table),
+            func.coalesce(IngestionBatch.filename, literal("落仓台账")),
             IngestionBatch.status, actor=actor, permission="ingestion:read",
             extra_text=(IngestionBatch.source_system, IngestionBatch.target_table),
         )
-    add_ontology_history(workspace_id, include, add)
+    ontology_queries(db, context).history_projection().add_to(include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):
         proposal_title = case(
             {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
