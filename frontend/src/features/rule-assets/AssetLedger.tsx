@@ -8,7 +8,7 @@ import { useResource } from '../../lib/use-resource';
 import { historyFilter, historyPaging, historyQuery, normalizeHistoryFilters } from '../history/api';
 import { ledgerField, statusNames, type Page } from './api';
 
-const filterKeys = ['q', 'status', 'actor', 'from', 'to', 'page', 'size'];
+const filterKeys = ['q', 'status', 'actor', 'from', 'to', 'page', 'size', 'risk'];
 
 export function AssetLedger<Row extends { id?: number } | { asset_id: number }>({
   api, path, name, workspaceId, columns, revision, refresh, statuses, toolbar = [], filterActor = false,

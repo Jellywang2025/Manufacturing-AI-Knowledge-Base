@@ -94,7 +94,7 @@ test('FDE 能打开结构化条件编辑器，详情中没有拍板按钮', asyn
   await user.click(await screen.findByRole('button', { name: rule.title }));
   const detail = within(await screen.findByRole('dialog', { name: rule.title }));
   expect(detail.queryByRole('button', { name: '激活启用' })).not.toBeInTheDocument();
-  await user.click(detail.getByRole('button', { name: 'Close' }));
+  await user.click(detail.getByRole('button', { name: '关闭' }));
   await user.click(screen.getByRole('button', { name: '新建规则' }));
   const editor = within(await screen.findByRole('dialog', { name: '新建业务规则' }));
   expect(editor.getByText('指标')).toBeVisible();
@@ -192,4 +192,30 @@ test('深链和页签切换保留当前工作空间的分页与筛选', async ()
     offset: '20', q: '华兴', status: 'pending',
     from: '2026-12-29T00:00:00+08:00', to: '2026-12-30T23:59:59.999999+08:00',
   });
+});
+
+test('重置本单特批筛选清除对象并恢复两类台账记录', async () => {
+  const user = userEvent.setup();
+  const entries = [
+    { id: 21, risk: 'receivable', object_id: 'HX-回款原单' },
+    { id: 22, risk: 'commitment', object_id: 'HX-交付承诺' },
+  ].map((entry) => ({ ...entry, status: 'active', expires_on: '2026-12-31', created_at: rule.updated_at }));
+  const risks: (string | null)[] = [];
+  mount(false, (url) => {
+    if (url.pathname !== root + '/exceptions') return page([]);
+    const risk = url.searchParams.get('risk');
+    risks.push(risk);
+    return page(entries.filter((entry) => risk === null || entry.risk === risk));
+  }, '?ruleTab=exceptions');
+  const delivery = 'HX-交付承诺';
+  expect(await screen.findByRole('button', { name: delivery })).toBeVisible();
+  await user.click(screen.getByRole('combobox', { name: '筛选特批对象' }));
+  await user.click(await screen.findByText('回款原单', { selector: '.ant-select-item-option-content' }));
+  await waitFor(() => expect(risks.at(-1)).toBe('receivable'));
+  expect(await screen.findByRole('button', { name: 'HX-回款原单' })).toBeVisible();
+  expect(screen.queryByRole('button', { name: delivery })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: '重置筛选' }));
+  expect(await screen.findByRole('button', { name: delivery })).toBeVisible();
+  expect(screen.getByText('全部对象')).toBeVisible();
+  expect(risks.at(-1)).toBeNull();
 });

@@ -172,8 +172,15 @@ export function AssetDetails({ api, id, workspaceId, revision, refresh, fde, can
   const pending = data?.status === 'pending' && canDecide;
   async function change(target: AssetSnapshot, action: Activation | 'submit' | 'disable', reason?: string) {
     const decision = action !== 'submit' && action !== 'disable';
-    const body = decision ? { version: target.version, action, reason }
-      : action === 'disable' ? { version: target.version, expected_status: target.status } : { version: target.version };
+    const body: { version: number; action?: Activation; reason?: string; expected_status?: string } = {
+      version: target.version,
+    };
+    if (decision) {
+      body.action = action;
+      body.reason = reason;
+    } else if (action === 'disable') {
+      body.expected_status = target.status;
+    }
     try {
       await api(`${rulesPath}/${target.id}/${decision ? 'decisions' : action}`, {
         method: 'POST', body,
