@@ -41,8 +41,8 @@ from ontology_core.registry import Capability
 Read = Annotated[PermissionContext, Depends(require_web_permission(OBJECT_READ))]
 Submit = Annotated[PermissionContext, Depends(require_web_permission(FORM_SUBMIT))]
 Fde = Annotated[PermissionContext, Depends(require_fde_admin)]
-router = APIRouter(prefix="/ontology/objects", tags=["业务对象"])
-forms = APIRouter(prefix="/ontology/forms", tags=["单对象表单"])
+_object_routes = APIRouter(prefix="/ontology/objects", tags=["业务对象"])
+_form_routes = APIRouter(prefix="/ontology/forms", tags=["单对象表单"])
 
 
 class ExpectedVersion(BaseModel):
@@ -61,7 +61,7 @@ def _current_version(current: tuple[BusinessObject, ObjectVersion], expected: in
         raise HTTPException(409, "业务对象或表单已更新，请刷新后重试")
 
 
-@router.get("/graph")
+@_object_routes.get("/graph")
 def object_graph(db: Database, context: Read, response: Response) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
     objects = db.execute(object_definitions(context).where(BusinessObject.active).order_by(BusinessObject.id)).all()
@@ -73,7 +73,7 @@ def object_graph(db: Database, context: Read, response: Response) -> dict[str, o
     }
 
 
-@router.get("")
+@_object_routes.get("")
 def list_objects(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
 ) -> list[dict[str, object]]:
@@ -88,8 +88,8 @@ def list_objects(
     return [object_view(obj, version, visible) for obj, version in rows]
 
 
-@router.get("/{object_id}")
-@forms.get("/{object_id}")
+@_object_routes.get("/{object_id}")
+@_form_routes.get("/{object_id}")
 def object_detail(
     object_id: Id, db: Database, context: Read, response: Response, request: Request,
 ) -> dict[str, object]:
@@ -100,7 +100,7 @@ def object_detail(
     return object_view(obj, version, available_codes(db, context, active=not context.is_fde_admin))
 
 
-@router.post("", status_code=201)
+@_object_routes.post("", status_code=201)
 def create_object(
     form: CreateObject, request: Request, db: Database, context: Fde, credentials: Bearer,
 ) -> dict[str, object]:
@@ -114,8 +114,8 @@ def create_object(
     return view
 
 
-@router.put("/{object_id}")
-@router.delete("/{object_id}")
+@_object_routes.put("/{object_id}")
+@_object_routes.delete("/{object_id}")
 def change_object(
     object_id: Id, form: EditObject | ExpectedVersion, request: Request, db: Database, context: Fde,
     credentials: Bearer,
@@ -137,7 +137,7 @@ def change_object(
     return view
 
 
-@router.get("/{object_id}/versions")
+@_object_routes.get("/{object_id}/versions")
 def list_versions(
     object_id: Id, db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
     version_id: Id | None = None,
@@ -171,7 +171,7 @@ def _entry_view(row: FormEntry) -> dict[str, object]:
             "values": row.values, "actor_id": row.actor_id, "created_at": row.created_at}
 
 
-@forms.get("")
+@_form_routes.get("")
 def list_forms(
     db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
 ) -> list[dict[str, object]]:
@@ -195,7 +195,7 @@ def _entries(db: Session, context: PermissionContext, object_id: int):
     )
 
 
-@forms.get("/{object_id}/entries")
+@_form_routes.get("/{object_id}/entries")
 def list_entries(
     object_id: Id, db: Database, context: Read, response: Response, filters: Filters, page: ListPage,
 ) -> list[dict[str, object]]:
@@ -207,7 +207,7 @@ def list_entries(
     return [_entry_view(row) for row in page.scalars(db, query, response, FormEntry.id.desc(), default_limit=20)]
 
 
-@forms.get("/{object_id}/entries/{entry_id}")
+@_form_routes.get("/{object_id}/entries/{entry_id}")
 def entry_detail(object_id: Id, entry_id: Id, db: Database, context: Read, response: Response) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
     row = db.scalar(_entries(db, context, object_id).where(FormEntry.id == entry_id))
@@ -222,7 +222,7 @@ def entry_detail(object_id: Id, entry_id: Id, db: Database, context: Read, respo
     return {**_entry_view(row), "field_labels": {field.code: field.name for field in definition.fields}}
 
 
-@forms.post("/{object_id}/entries", status_code=201)
+@_form_routes.post("/{object_id}/entries", status_code=201)
 def submit_entry(
     object_id: Id, form: EntryInput, request: Request, db: Database, context: Read, _submit: Submit,
     credentials: Bearer,
@@ -248,3 +248,8 @@ def submit_entry(
     get_object(db, current_permission(lambda: final, OBJECT_READ), object_id)
     db.commit()
     return _entry_view(row)
+
+
+router = APIRouter()
+router.include_router(_object_routes)
+router.include_router(_form_routes)

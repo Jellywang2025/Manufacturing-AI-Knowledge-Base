@@ -58,7 +58,6 @@ function Objects({ api, canEdit }: { api: Api; canEdit: boolean }) {
     try {
       await save.mutateAsync(request);
       await cache.invalidateQueries({ queryKey: ['open-ontology'] });
-      setEditing(undefined);
       void message.success('业务对象已保存');
       return true;
     } catch (error) { void message.error(errorMessage(error)); return false; }

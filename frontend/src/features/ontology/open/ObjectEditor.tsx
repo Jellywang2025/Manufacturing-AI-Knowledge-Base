@@ -1,6 +1,7 @@
-import { DrawerForm, ProFormList, ProFormSelect, ProFormSwitch, ProFormText } from '@ant-design/pro-components';
+import { ProFormList, ProFormSelect, ProFormSwitch, ProFormText } from '@ant-design/pro-components';
 import { useQuery } from '@tanstack/react-query';
 import { Col, Form, Row } from 'antd';
+import { GuardedDrawerForm } from '../../../components/WorkbenchDrawer';
 import type { Api } from '../../../lib/api';
 import { capabilityLabels, type GraphObject, type ObjectDefinition, type ObjectView } from './types';
 
@@ -20,8 +21,8 @@ export function ObjectEditor({ api, draft, objects, onClose, onSave }: {
   const users = useQuery({ queryKey: ['open-ontology', 'organization', 'users'],
     queryFn: ({ signal }) => api<Organization[]>('/system/users', { signal }),
   });
-  return <DrawerForm<Editor> title={draft ? '编辑业务对象' : '新建业务对象'} width={720} open form={form}
-    onOpenChange={(open) => { if (!open) onClose(); }} drawerProps={{ destroyOnHidden: true }}
+  return <GuardedDrawerForm<Editor> title={draft ? '编辑业务对象' : '新建业务对象'} size="detail" form={form}
+    onClosed={onClose}
     initialValues={draft ?? { active: true, fields: [], capabilities: [], relations: [], form_fields: [] }}
     onFinish={onSave}>
     <Row gutter={12}>
@@ -55,5 +56,5 @@ export function ObjectEditor({ api, draft, objects, onClose, onSave }: {
           options={objects.map((object) => ({ value: object.code, label: object.name }))} /></Col>
       </Row>
     </ProFormList>
-  </DrawerForm>;
+  </GuardedDrawerForm>;
 }

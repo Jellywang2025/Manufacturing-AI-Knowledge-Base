@@ -1,8 +1,9 @@
-import { DrawerForm, ProForm, ProFormSelect, ProFormSwitch, ProFormText } from '@ant-design/pro-components';
+import { ProForm, ProFormSelect, ProFormSwitch, ProFormText } from '@ant-design/pro-components';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Card, Descriptions, Drawer, Empty, Select, Space, Tabs, Tag } from 'antd';
 import { useState } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
+import { GuardedDrawerForm, workbenchDrawerWidth } from '../../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { Profile } from '../../system/types';
 import { RulingPage } from '../rulings/RulingPage';
@@ -80,8 +81,8 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
     {selected !== undefined && <MetricDetails key={selected} api={api} id={selected} profile={profile} canCreate={canCreate}
       close={() => setSelected(undefined)} />}
     {adding && <MetricCardEditor api={api} specs={specs.data ?? []} onClose={() => setAdding(false)}
-      onSave={async (body) => { const ok = await save(path, body); if (ok) setAdding(false); return ok; }} />}
-    {editSpec !== undefined && <Drawer title="指标声明" open width={720} onClose={() => setEditSpec(undefined)}>
+      onSave={(body) => save(path, body)} />}
+    {editSpec !== undefined && <Drawer title="指标声明" open width={workbenchDrawerWidth('detail')} onClose={() => setEditSpec(undefined)}>
       {specs.isError && <Alert type="error" message={errorMessage(specs.error)} />}
       <BusinessTable id="metricSpecs" rows={specs.data ?? []} rowKey="code" loading={specs.isPending}
         toolbar={[<Button key="add" type="primary" onClick={() => setDefinition('new')}>登记指标</Button>]} columns={[
@@ -90,7 +91,7 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
         ]} />
     </Drawer>}
     {definition && <MetricSpecEditor api={api} draft={definition === 'new' ? undefined : definition} onClose={() => setDefinition(undefined)}
-      onSave={async (body) => { const ok = await save(`${path}/specs`, body); if (ok) setDefinition(undefined); return ok; }} />}
+      onSave={(body) => save(`${path}/specs`, body)} />}
   </Space>;
 }
 
@@ -151,7 +152,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
   const trial = useMutation({ mutationFn: (form: Record<string, string>) => api<Series>(`${detail}/preview?${new URLSearchParams(form)}`) });
   const card = query.data;
   const save = useSave(api);
-  return <Drawer title={card?.name ?? '裁决卡详情'} open width={840} onClose={close}>
+  return <Drawer title={card?.name ?? '裁决卡详情'} open width={workbenchDrawerWidth('detail')} onClose={close}>
     {query.isError && <Alert type="error" message={errorMessage(query.error)} />}
     {card && <>
       <Descriptions column={2} size="small" items={[
@@ -200,30 +201,26 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
           {trial.data && <MetricSeries series={[trial.data]} />}
         </> },
       ]} />
-      {edit && <DrawerForm title="编辑裁决卡" open width={560} initialValues={{ name: card.name, active: card.active }}
-        onOpenChange={(open) => { if (!open) setEdit(false); }} onFinish={async (form) => {
-          const ok = await save(detail, form, 'PUT'); if (ok) setEdit(false); return ok;
-        }}>
+      {edit && <GuardedDrawerForm title="编辑裁决卡" initialValues={{ name: card.name, active: card.active }}
+        onClosed={() => setEdit(false)} onFinish={(form) => save(detail, form, 'PUT')}>
         <ProFormText name="name" label="裁决卡名称" rules={[{ required: true, max: 120 }]} />
         <ProFormSwitch name="active" label="启用裁决卡" />
-      </DrawerForm>}
-      <DrawerForm title="签字生效" open={sign} width={560} drawerProps={{ destroyOnHidden: true }} onOpenChange={setSign}
-        onFinish={async (form) => {
-          const ok = await save(`${detail}/versions`, { ...form, expected_version: card.latest?.version ?? 0 });
-          if (ok) setSign(false); return ok;
-        }}>
+      </GuardedDrawerForm>}
+      {sign && <GuardedDrawerForm title="签字生效" onClosed={() => setSign(false)}
+        onFinish={(form) => save(`${detail}/versions`, { ...form, expected_version: card.latest?.version ?? 0 })}>
         <ProFormSelect name="candidate" label="签字口径" rules={[{ required: true }]} options={card.spec.candidates
           .map((candidate) => ({ value: candidate.code, label: candidate.label }))} />
         <ProFormText name="effective_on" label="生效日期" fieldProps={{ type: 'date' }} rules={[{ required: true }]} />
-      </DrawerForm>
-      {recalculate && <DrawerForm title="生成历史结果" open width={560} onOpenChange={(open) => { if (!open) setRecalculate(false); }}
+      </GuardedDrawerForm>}
+      {recalculate && <GuardedDrawerForm title="生成历史结果" onClosed={() => setRecalculate(false)}
         onFinish={async (form) => { const ok = await save(`${detail}/snapshots`, form);
-          if (ok) { setRecalculate(false); setSection('snapshots'); } return ok;
+          if (ok) setSection('snapshots');
+          return ok;
         }}>
         <ProFormText name="business_date" label="业务日期" fieldProps={{ type: 'date' }} rules={[{ required: true }]} />
         <ProFormSelect name="version_id" label="历史重算版本" placeholder="留空使用当日生效口径发布"
           options={(history.query.data?.rows ?? []).map((row) => ({ value: row.id, label: `版本 ${row.version} · ${row.definition}` }))} />
-      </DrawerForm>}
+      </GuardedDrawerForm>}
     </>}
   </Drawer>;
 }

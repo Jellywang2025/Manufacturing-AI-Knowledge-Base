@@ -1,8 +1,9 @@
-import { DrawerForm, ProFormSelect, ProFormText } from '@ant-design/pro-components';
+import { ProFormSelect, ProFormText } from '@ant-design/pro-components';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Descriptions, Drawer, Empty, Space } from 'antd';
 import { useEffect, useState } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
+import { GuardedDrawerForm } from '../../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useHistoryRecheck } from '../../history/use-history-recheck';
 import { useOntologyList } from './resources';
@@ -35,13 +36,12 @@ function FillForm({ api, object, close }: { api: Api; object: ObjectView; close:
   const { message } = App.useApp();
   const cache = useQueryClient();
   const fields = object.form_fields.flatMap((code) => object.fields.filter((field) => field.code === code));
-  return <DrawerForm<Record<string, string>> title={`填写${object.name}`} open width={560}
-    onOpenChange={(open) => { if (!open) close(); }} drawerProps={{ destroyOnHidden: true }}
+  return <GuardedDrawerForm<Record<string, string>> title={`填写${object.name}`} onClosed={close}
     submitter={{ searchConfig: { submitText: '提交补录' } }} onFinish={async (values) => {
       try {
         await api(`${forms}/${object.id}/entries`, { method: 'POST', body: { object_version: object.version, values } });
         await cache.invalidateQueries({ queryKey: ['open-ontology'] });
-        void message.success('补录已登记'); close(); return true;
+        void message.success('补录已登记'); return true;
       } catch (error) { void message.error(errorMessage(error)); return false; }
     }}>
     {fields.map((field) => field.kind === 'enum' ? <ProFormSelect key={field.code} name={field.code}
@@ -50,7 +50,7 @@ function FillForm({ api, object, close }: { api: Api; object: ObjectView; close:
       rules={[{ required: field.required }]} fieldProps={{
         type: field.kind === 'date' ? 'date' : 'text', inputMode: field.kind === 'number' ? 'decimal' : undefined,
       }} />)}
-  </DrawerForm>;
+  </GuardedDrawerForm>;
 }
 
 function FormHistory({ api, object, close, accessLost }: { api: Api; object: ObjectView; close: () => void; accessLost: () => void }) {

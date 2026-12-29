@@ -1,6 +1,7 @@
-import { DrawerForm, ProFormList, ProFormSelect, ProFormText } from '@ant-design/pro-components';
+import { ProFormList, ProFormSelect, ProFormText } from '@ant-design/pro-components';
 import { useQuery } from '@tanstack/react-query';
 import { Alert, Form, Space, Typography } from 'antd';
+import { GuardedDrawerForm } from '../../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { MetricSpec } from './metricTypes';
 import type { ObjectGraph } from './types';
@@ -20,8 +21,7 @@ export function MetricCardEditor({ api, specs, onClose, onSave }: {
   const choices = useQuery({ queryKey: ['open-ontology', 'metric-options'],
     queryFn: ({ signal }) => api<Choices>('/ontology/metrics/options', { signal }),
   });
-  return <DrawerForm<CreateCard> title="新建指标裁决卡" open width={560} form={form}
-    onOpenChange={(open) => { if (!open) onClose(); }} drawerProps={{ destroyOnHidden: true }}
+  return <GuardedDrawerForm<CreateCard> title="新建指标裁决卡" form={form} onClosed={onClose}
     onFinish={({ departments, ...values }) => onSave({ ...values, positions: metric?.candidates.map((candidate) => ({
       candidate: candidate.code, department_id: departments[candidate.code],
     })) })}>
@@ -33,7 +33,7 @@ export function MetricCardEditor({ api, specs, onClose, onSave }: {
     <ProFormSelect name="owner_user_id" label="签字数据所有者" rules={[{ required: true }]} options={options(choices.data?.owners ?? [])} />
     {metric?.candidates.map((candidate) => <ProFormSelect key={candidate.code} name={['departments', candidate.code]}
       label={`${candidate.label} · 主张部门`} rules={[{ required: true }]} options={options(choices.data?.departments ?? [])} />)}
-  </DrawerForm>;
+  </GuardedDrawerForm>;
 }
 
 type SpecInput = Omit<MetricSpec, 'version'>;
@@ -50,8 +50,8 @@ export function MetricSpecEditor({ api, draft, onClose, onSave }: {
   const object = objects.find((item) => item.code === objectCode);
   const fields = object?.fields.map((field) => ({ value: field.code, label: `${field.name} · ${field.code}` })) ?? [];
   const initial = draft ?? { tax_basis: 'not_applicable', missing_value: 'unavailable', candidates: [] };
-  return <DrawerForm<SpecInput> title={draft ? '修订指标声明' : '登记指标声明'} width={720} form={form} open
-    onOpenChange={(open) => { if (!open) onClose(); }} drawerProps={{ destroyOnHidden: true }} initialValues={initial}
+  return <GuardedDrawerForm<SpecInput> title={draft ? '修订指标声明' : '登记指标声明'} size="detail" form={form}
+    onClosed={onClose} initialValues={initial}
     onFinish={(values) => onSave({ ...values, version: (draft?.version ?? 0) + 1 })}>
     <Space align="start" wrap>
       <ProFormText name="code" label="指标编号" disabled={Boolean(draft)} rules={[code]} />
@@ -72,5 +72,5 @@ export function MetricSpecEditor({ api, draft, onClose, onSave }: {
       <ProFormText name="label" label="业务定义" rules={[{ required: true }]} />
       <ProFormText name="expression" label="聚合规则" rules={[{ required: true }]} />
     </ProFormList>
-  </DrawerForm>;
+  </GuardedDrawerForm>;
 }
