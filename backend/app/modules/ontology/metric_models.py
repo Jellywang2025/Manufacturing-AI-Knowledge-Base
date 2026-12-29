@@ -1,6 +1,14 @@
 from datetime import date, datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    String,
+    UniqueConstraint,
+    case,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -69,3 +77,7 @@ class MetricSnapshot(Base):
     result: Mapped[dict[str, object]] = mapped_column(JSON)
     actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+def snapshot_status():
+    return case((MetricSnapshot.result_key == "published", "published"), else_="recalculated")

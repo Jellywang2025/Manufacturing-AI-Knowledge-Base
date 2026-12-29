@@ -6,11 +6,13 @@ from sqlalchemy import case, literal, select
 from app.core.policy import PermissionContext
 from app.modules.ontology.access import MAPPING_READ, RULING_READ
 from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.metric_access import metric_definition_scope
 from app.modules.ontology.metric_models import (
     MetricCard,
     MetricDefinition,
     MetricSnapshot,
     MetricVersion,
+    snapshot_status,
 )
 from app.modules.ontology.object_access import OBJECT_READ, object_scope
 from app.modules.ontology.object_models import BusinessObject, FormEntry, ObjectVersion
@@ -81,36 +83,36 @@ class HistoryProjection:
                 all_company=True,
             )
             if self.context is not None:
-                self._add_metrics(add)
+                self._add_metrics(self.context, add)
         if self.context is not None:
             self._add_objects(self.context, include, add)
 
-    def _add_metrics(self, add: AddHistory) -> None:
+    def _add_metrics(self, context: PermissionContext, add: AddHistory) -> None:
         workspace = MetricCard.workspace_id == self.workspace_id
+        visible = metric_definition_scope(context)
         signed = select(MetricVersion.id).where(MetricVersion.card_id == MetricCard.id).exists()
         add(
-            "rulings", "metric_card", select(MetricCard).where(workspace),
+            "rulings", "metric_card", select(MetricCard).join(MetricDefinition).where(workspace, visible),
             MetricCard.id, MetricCard.created_at, MetricCard.name,
             case((~MetricCard.active, "inactive"), (signed, "confirmed"), else_="pending"),
             actor=MetricCard.created_by, permission=RULING_READ, all_company=True,
         )
         add(
-            "rulings", "metric_spec", select(MetricDefinition).where(MetricDefinition.workspace_id == self.workspace_id),
+            "rulings", "metric_spec", select(MetricDefinition).where(visible),
             MetricDefinition.id, MetricDefinition.created_at, MetricDefinition.definition["label"].as_string(),
             literal("defined"), actor=MetricDefinition.actor_id, permission=RULING_READ, all_company=True,
             extra_text=(MetricDefinition.code,),
         )
         add(
-            "rulings", "metric_version", select(MetricVersion).join(MetricCard).where(workspace),
+            "rulings", "metric_version", select(MetricVersion).join(MetricCard).join(MetricDefinition).where(workspace, visible),
             MetricVersion.id, MetricVersion.confirmed_at, MetricCard.name, MetricVersion.candidate,
             actor=MetricVersion.confirmed_by, permission=RULING_READ, all_company=True, parent=MetricCard.id,
         )
         add(
             "rulings", "metric_snapshot", select(MetricSnapshot).join(
                 MetricCard, MetricCard.id == MetricSnapshot.card_id,
-            ).where(workspace),
-            MetricSnapshot.id, MetricSnapshot.created_at, MetricCard.name,
-            case((MetricSnapshot.result_key == "published", "published"), else_="recalculated"),
+            ).join(MetricDefinition).where(workspace, visible),
+            MetricSnapshot.id, MetricSnapshot.created_at, MetricCard.name, snapshot_status(),
             actor=MetricSnapshot.actor_id, permission=RULING_READ, all_company=True, parent=MetricCard.id,
         )
 

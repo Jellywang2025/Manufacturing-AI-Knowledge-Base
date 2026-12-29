@@ -51,6 +51,9 @@ function Objects({ api, canEdit }: { api: Api; canEdit: boolean }) {
   const save = useMutation({ mutationFn: (request: { url: string; method: string; body: object }) =>
     api(request.url, { method: request.method, body: request.body }),
   });
+  const loadEditor = useMutation({ mutationFn: (id: number) => api<ObjectView>(`${path}/${id}`),
+    onSuccess: setEditing, onError: (error) => { void message.error(errorMessage(error)); },
+  });
   async function apply(request: { url: string; method: string; body: object }) {
     try {
       await save.mutateAsync(request);
@@ -76,7 +79,7 @@ function Objects({ api, canEdit }: { api: Api; canEdit: boolean }) {
         { title: '状态', render: (_, row) => row.active ? '启用' : '停用' },
         { title: '版本', dataIndex: 'version' },
         { title: '操作', render: (_, row) => canEdit && <Space>
-          <Button type="link" onClick={() => setEditing(row)}>编辑</Button>
+          <Button type="link" disabled={loadEditor.isPending} onClick={() => loadEditor.mutate(row.id)}>编辑</Button>
           {row.active && <Button type="link" danger onClick={() => modal.confirm({
             title: `停用${row.name}`, content: '此对象的表单将停止接收补录。',
             onOk: async () => { await apply({ url: `${path}/${row.id}`, method: 'DELETE', body: { version: row.version } }); },

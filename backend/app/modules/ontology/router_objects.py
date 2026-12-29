@@ -97,7 +97,7 @@ def object_detail(
     obj, version = get_object(db, context, object_id)
     if "/forms/" in request.url.path:
         _require_form(obj, version)
-    return object_view(obj, version, available_codes(db, context))
+    return object_view(obj, version, available_codes(db, context, active=not context.is_fde_admin))
 
 
 @router.post("", status_code=201)
@@ -108,7 +108,7 @@ def create_object(
     current = fresh_write(db, context, OBJECT_READ, authorize)
     definition = ScopedDefinition.model_validate(form.model_dump(exclude={"code"}))
     obj, version = write_definition(db, current, form.code, definition)
-    view = object_view(obj, version, available_codes(db, current))
+    view = object_view(obj, version, available_codes(db, current, active=False))
     current_permission(authorize, OBJECT_READ)
     db.commit()
     return view
@@ -131,7 +131,7 @@ def change_object(
         else ScopedDefinition.model_validate(old[1].definition).model_copy(update={"active": False})
     )
     obj, version = write_definition(db, current, old[0].code, definition, old)
-    view = object_view(obj, version, available_codes(db, current))
+    view = object_view(obj, version, available_codes(db, current, active=False))
     current_permission(authorize, OBJECT_READ)
     db.commit()
     return view

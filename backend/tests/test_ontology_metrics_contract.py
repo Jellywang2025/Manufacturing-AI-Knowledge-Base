@@ -1,7 +1,11 @@
 """AC-02：同一空间独立签发、查询、对照与重算异构指标。"""
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.infra.raw_warehouse import RawWorkspace
+from app.modules.ingestion.models import IngestionBatch
+from app.modules.system.models import utc_now
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
 from tests.test_ontology_objects_contract import client_admin  # noqa: F401 - 同一双库测试入口
 from tests.test_system_contract import (
@@ -75,6 +79,8 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     second_version = confirm(shipment, "signed_quantity", 1)
     assert second_version["previous_candidate"] == "shipped_quantity"
     assert second_version["version"] == 2
+    assert second_version["previous_expression"] == "sum(shipped_quantity,shipped_date)"
+    assert second_version["expression"] == "sum(signed_quantity,customer_signed_at)"
 
     def series(*urls: str):
         result = client.post(f"{METRICS}/series", headers=approver, json={
@@ -102,9 +108,46 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
     repeated = client.post(f"{shipment}/snapshots", headers=admin, json={"business_date": "2026-05-31"})
     assert_status(repeated, 201)
     assert repeated.json() == issued.json()
+    filtered = client.get(f"{shipment}/snapshots", headers=approver, params={"status": "recalculated"})
+    assert_status(filtered, 200)
+    assert filtered.json() == [historical.json()]
+    deactivated = client.put(shipment, headers=admin, json={"name": "停用交付", "active": False})
+    assert_status(deactivated, 200)
+    assert_status(client.post(f"{shipment}/snapshots", headers=admin, json={"business_date": "2026-06-01"}), 409)
+    existing = client.post(f"{shipment}/snapshots", headers=admin, json={"business_date": "2026-05-31"})
+    assert_status(existing, 201)
+    assert existing.json() == issued.json()
+    audits = client.get(f"{API}/system/audit-logs", headers=admin, params={"action": "ontology.metric.edit"})
+    assert_status(audits, 200)
+    assert audits.json()[0]["diff"] == {
+        "before": {"name": "delivered_quantity", "active": True}, "after": {"name": "停用交付", "active": False},
+    }
+    choices = client.get(f"{METRICS}/series-options", headers=approver, params={"q": "net_receipts", "limit": 1})
+    assert_status(choices, 200)
+    assert choices.headers["X-Total-Count"] == "1"
+    assert choices.json() == [{"id": int(receipt.rsplit("/", 1)[1]), "name": "net_receipts", "unit": "元"}]
     assert len(client.get(f"{shipment}/versions", headers=approver).json()) == 2
     other = create_workspace(client, token, "metric-foreign", "其他工厂")["id"]
     assert_status(client.get(shipment, headers=headers(token, other)), 404)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    now = utc_now()
+    with app.state.session_factory.begin() as db:
+        batch = IngestionBatch(workspace_id=workspace, source_system="台账同步", target_table="raw_contracts",
+                               row_count=1, status="completed", created_at=now)
+        db.add(batch)
+        db.flush()
+        batch_id = batch.id
+        RawWorkspace(db.connection(), workspace).land(
+            "raw_contracts", ("contract_no", "contract_amount"), batch_id, "台账同步", now,
+            [(('HT-NODATE', '32.01'), 'HT-NODATE')],
+        )
+    incomplete = client.post(METRICS, headers=admin, json={
+        "metric_code": "contract_value", "name": "缺少签订日的批次", "owner_user_id": user, "batch_id": batch_id,
+        "positions": [{"department_id": sales, "candidate": "signed_amount"},
+                      {"department_id": accounting, "candidate": "positive_signed_amount"}],
+    })
+    assert_status(incomplete, 422)
 
 
 def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
@@ -113,10 +156,14 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
     admin = headers(token, workspace)
     department = create_department(client, admin, "计量室")["id"]
     role = create_role(client, admin, role_payload("ALL", permissions=[
-        "ontology:ruling:read", "ontology:ruling:confirm",
+        "ontology:ruling:read", "ontology:ruling:confirm", "ontology:object:read",
     ]))["id"]
+    observer = create_role(client, admin, {**role_payload("ALL", permissions=["ontology:ruling:read"]),
+                                          "code": "metric-reader"})["id"]
     owner = create_employee(client, admin, employee_payload("quality-owner", department, role))["id"]
+    create_employee(client, admin, employee_payload("metric-observer", department, observer))
     approved = headers(login(client, "quality-owner", EMPLOYEE_PASSWORD)["access_token"], workspace)
+    ungranted = headers(login(client, "metric-observer", EMPLOYEE_PASSWORD)["access_token"], workspace)
     object_ = client.post(f"{API}/ontology/objects", headers=admin, json={
         "code": "maintenance", "name": "维修工时", "capabilities": ["Supplementable", "RulableMetric"],
         "fields": [
@@ -163,6 +210,24 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
     assert curve["points"] == [{"date": "2026-12-01", "value": "3.05", "evidence_count": 2}]
     original = client.post(f"{METRICS}/{id_}/snapshots", headers=admin, json={"business_date": "2026-12-31"})
     assert_status(original, 201)
+    assert_status(client.get(f"{METRICS}/{id_}", headers=ungranted), 404)
+    assert_status(client.get(f"{METRICS}/{id_}/versions", headers=ungranted), 404)
+    assert_status(client.get(f"{METRICS}/{id_}/snapshots", headers=ungranted), 404)
+    assert_status(client.get(f"{METRICS}/{id_}/preview", headers=ungranted, params={
+        "candidate": "actual", "start_on": "2026-12-01", "end_on": "2026-12-31",
+    }), 404)
+    assert_status(client.post(f"{METRICS}/series", headers=ungranted, json={
+        "card_ids": [id_], "start_on": "2026-12-01", "end_on": "2026-12-31",
+    }), 404)
+    assert all(row["code"] != "service_hours" for row in client.get(f"{METRICS}/specs", headers=ungranted).json())
+    log = client.get(f"{API}/system/audit-logs", headers=admin, params={"action": "ontology.form.submit"})
+    assert_status(log, 200)
+    assert log.json()[0]["diff"] == {
+        "before": {}, "after": {"object_id": object_.json()["id"], "object_version": 1},
+    }
+    signs = client.get(f"{API}/system/audit-logs", headers=admin, params={"action": "ontology.metric.confirm"})
+    assert_status(signs, 200)
+    assert set(signs.json()[0]["diff"]["after"]) == {"version_id", "version", "effective_on"}
     for kind, expected in (
         ("object_version", "维修工时"), ("form_entry", "工单"), ("metric_spec", "维修工时"),
         ("metric_card", "总工时"), ("metric_version", "按已填实耗工时合计"),
@@ -172,6 +237,9 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
         assert_status(history, 200)
         items = history.json()["items"]
         assert items, kind
+        unauthorized_history = client.get(f"{API}/workspaces/{workspace}/history", headers=ungranted, params={"kind": kind})
+        assert_status(unauthorized_history, 200)
+        assert unauthorized_history.json()["items"] == []
         for item in items:
             detail = client.get(item["detail_url"], headers=admin)
             assert_status(detail, 200)
@@ -182,3 +250,5 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
             if kind == "form_entry":
                 assert exact[0]["object_id"] == item["parent_id"]
                 assert exact[0]["field_labels"]["work_order"] == "工单"
+            if kind == "metric_spec":
+                assert_status(client.get(item["detail_url"], headers=ungranted), 404)

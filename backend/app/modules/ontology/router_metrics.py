@@ -11,11 +11,13 @@ from app.core.policy import PermissionContext, require_fde_admin, require_web_pe
 from app.infra.db import Database
 from app.modules.ontology.access import RULING_CONFIRM, RULING_CREATE, RULING_READ
 from app.modules.ontology.facade import ontology_queries
+from app.modules.ontology.metric_access import metric_definition_scope
 from app.modules.ontology.metric_models import (
     MetricCard,
     MetricDefinition,
     MetricSnapshot,
     MetricVersion,
+    snapshot_status,
 )
 from app.modules.ontology.metric_service import (
     CardEdit,
@@ -75,7 +77,7 @@ def specs(db: Database, context: Read) -> list[MetricSpec]:
 @router.get("/specs/{spec_id}")
 def spec_details(spec_id: Id, db: Database, context: Read) -> dict[str, object]:
     definition = db.scalar(select(MetricDefinition).where(
-        MetricDefinition.workspace_id == context.selected_workspace(), MetricDefinition.id == spec_id,
+        metric_definition_scope(context), MetricDefinition.id == spec_id,
     ))
     if definition is None:
         raise HTTPException(404, "当前工作空间内找不到该指标声明版本")
@@ -135,6 +137,18 @@ def create_card(
     return result
 
 
+@router.get("/series-options")
+def series_options(db: Database, context: Read, response: Response, filters: Filters, page: ListPage) -> list[dict[str, object]]:
+    signed = select(MetricVersion.id).where(MetricVersion.card_id == MetricCard.id).exists()
+    query = filters.apply(
+        metric_cards(context).where(MetricCard.active, signed), at=MetricCard.created_at,
+        status=literal("confirmed"), actor=MetricCard.owner_user_id,
+        text=(MetricCard.name, MetricDefinition.definition["label"].as_string()),
+    )
+    return [{"id": card.id, "name": card.name, "unit": MetricSpec.model_validate(spec.definition).unit}
+            for card, spec in page.rows(db, query, response, MetricCard.id.desc(), default_limit=20)]
+
+
 def _check_dates(start_on: date, end_on: date) -> None:
     if not 0 <= (end_on - start_on).days <= 365:
         raise HTTPException(422, "查询日期范围须在 366 天以内")
@@ -158,7 +172,9 @@ def series(
         if version is None:
             raise HTTPException(409, "查询截至日没有已生效口径")
         result.append(compute_series(db, context, card, spec, version.candidate, form.start_on, form.end_on, version))
-    _check_authority(partial(current_web_authority, request, db, context, credentials), RULING_READ)
+    final = _check_authority(partial(current_web_authority, request, db, context, credentials), RULING_READ)
+    for card_id in form.card_ids:
+        get_metric(db, final, card_id)
     return result
 
 
@@ -190,8 +206,9 @@ def list_versions(
     version_id: Id | None = None,
 ) -> list[dict[str, object]]:
     card, spec = get_metric(db, context, card_id)
+    statement = versions(card).join(MetricCard).join(MetricDefinition).where(metric_definition_scope(context))
     query = filters.apply(
-        versions(card), at=MetricVersion.confirmed_at, status=MetricVersion.candidate, actor=MetricVersion.confirmed_by,
+        statement, at=MetricVersion.confirmed_at, status=MetricVersion.candidate, actor=MetricVersion.confirmed_by,
         text=(MetricVersion.candidate, MetricVersion.confirmed_by_name),
     )
     if version_id is not None:
@@ -244,8 +261,11 @@ def preview(
 ) -> dict[str, object]:
     _check_dates(start_on, end_on)
     card, spec = get_metric(db, context, card_id)
+    if not card.active:
+        raise HTTPException(409, "该指标已停用，请从历史查询已保留的结果")
     result = compute_series(db, context, card, spec, candidate, start_on, end_on, None)
-    _check_authority(partial(current_web_authority, request, db, context, credentials), RULING_READ)
+    final = _check_authority(partial(current_web_authority, request, db, context, credentials), RULING_READ)
+    get_metric(db, final, card_id)
     return result
 
 
@@ -261,9 +281,12 @@ def snapshots(
     snapshot_id: Id | None = None,
 ) -> list[dict[str, object]]:
     card, _ = get_metric(db, context, card_id)
+    statement = select(MetricSnapshot).join(MetricCard, MetricCard.id == MetricSnapshot.card_id).join(MetricDefinition).where(
+        MetricSnapshot.card_id == card.id, metric_definition_scope(context),
+    )
     query = filters.apply(
-        select(MetricSnapshot).where(MetricSnapshot.card_id == card.id), at=MetricSnapshot.created_at,
-        status=MetricSnapshot.result_key, actor=MetricSnapshot.actor_id, text=(literal(card.name),),
+        statement, at=MetricSnapshot.created_at, status=snapshot_status(),
+        actor=MetricSnapshot.actor_id, text=(literal(card.name),),
     )
     if snapshot_id is not None:
         query = query.where(MetricSnapshot.id == snapshot_id)
@@ -285,6 +308,8 @@ def snapshot(
     ))
     if prior is not None:
         return _snapshot_view(prior)
+    if not card.active:
+        raise HTTPException(409, "停用指标不可生成新的历史结果")
     version = effective_version(db, card, form.business_date) if form.version_id is None else db.scalar(
         versions(card).where(MetricVersion.id == form.version_id),
     )
@@ -300,7 +325,8 @@ def snapshot(
     db.add(row)
     db.flush()
     audit(db, current.user_id, card.workspace_id, "ontology.metric.snapshot", row.id,
-          after={"card_id": card.id, "version_id": version.id, "mode": key})
+          after={"card_id": card.id, "version_id": version.id,
+                 "mode": "published" if form.version_id is None else "recalculated"})
     _check_authority(authorize, RULING_CREATE)
     db.commit()
     return _snapshot_view(row)

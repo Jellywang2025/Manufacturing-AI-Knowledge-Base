@@ -6,6 +6,7 @@ export type MetricSpec = {
 };
 export type MetricVersion = {
   id: number; version: number; candidate: string; definition: string; old_definition: string | null;
+  expression: string; previous_candidate: string | null; previous_expression: string | null;
   effective_on: string; confirmed_by_name: string; confirmed_at: string;
 };
 export type MetricCard = {

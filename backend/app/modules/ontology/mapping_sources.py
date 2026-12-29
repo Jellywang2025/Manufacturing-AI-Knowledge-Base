@@ -141,12 +141,20 @@ class CatalogView:
         batch = table.batches.get(source.batch_id)
         if batch is None:
             raise ValueError("所选批次不属于当前空间或当前表")
-        if source.sheet_name is not None and batch.sheet_name != source.sheet_name:
-            raise ValueError("所选工作表与该批次登记的工作表不一致")
         extension = PurePath(batch.filename or "").suffix.lower()
         if extension not in {".xlsx", ".csv"}:
             raise ValueError("该同步批次没有独立列记录，请选择整张落仓表")
-        if self._raw is None:
+        return self.registered_batch_columns(source)
+
+    def registered_batch_columns(self, source: SourceRef) -> set[str]:
+        """按原落仓回执取实列，适用于文件、同步和演示批次。"""
+        table = self.tables.get(source.table_name)
+        batch = table.batches.get(source.batch_id) if table is not None and source.batch_id is not None else None
+        if batch is None:
+            raise ValueError("所选批次不属于当前空间或当前表")
+        if source.sheet_name is not None and batch.sheet_name != source.sheet_name:
+            raise ValueError("所选工作表与该批次登记的工作表不一致")
+        if self._raw is None or table is None:
             raise ValueError("未找到落仓批次的原始表头")
         if batch.id not in self.batch_columns:
             self.batch_columns[batch.id] = self._raw.batch_columns(source.table_name, batch.id)

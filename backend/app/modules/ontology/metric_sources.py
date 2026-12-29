@@ -2,14 +2,12 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import PurePath
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.ontology.access import RULING_READ
 from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import read_landed_catalog
 from app.modules.ontology.mapping_models import MappingVersion
@@ -34,7 +32,7 @@ class MetricBinding:
 def custom_metric_object(
     db: Session, context: PermissionContext, code: str, *, enabled: bool,
 ) -> tuple[BusinessObject, ScopedDefinition]:
-    pair = db.execute(object_definitions(context, RULING_READ).where(BusinessObject.code == code)).one_or_none()
+    pair = db.execute(object_definitions(context).where(BusinessObject.code == code)).one_or_none()
     if pair is None or (enabled and not pair[0].active):
         raise HTTPException(404, "当前数据范围内找不到启用的业务对象")
     obj, version = pair
@@ -62,10 +60,7 @@ def _select_bindings(
             ref = SourceRef(table_name=binding.source.table_name, batch_id=batch.id, sheet_name=batch.sheet_name)
             batches.add(batch.id)
             physical = tuple(binding.fields.get(column, "") if column != "raw_doc_no" else column for column in columns)
-            available = (
-                warehouse.columns(ref) if PurePath(batch.filename or "").suffix.lower() in {".xlsx", ".csv"}
-                else set(table.columns)
-            )
+            available = warehouse.registered_batch_columns(ref)
             if set(physical) <= available | {"raw_doc_no"}:
                 found.append(MetricBinding(ref, batch, physical))
             else:
@@ -96,7 +91,7 @@ def metric_facts(
         # 已登记事实使用同一业务对象的当前范围，即使表单配置已发生修订。
         rows = db.execute(select(FormEntry.values, FormEntry.created_at).join(
             BusinessObject, BusinessObject.id == FormEntry.object_id,
-        ).where(FormEntry.object_id == obj.id, object_scope(context, RULING_READ)).order_by(
+        ).where(FormEntry.object_id == obj.id, object_scope(context)).order_by(
             FormEntry.created_at.desc(), FormEntry.id.desc(),
         )).yield_per(1000)
         try:

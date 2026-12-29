@@ -1,4 +1,4 @@
-/* global window, document, performance, MutationObserver, requestAnimationFrame, setTimeout, clearTimeout */
+/* global window, document, performance, MutationObserver, requestAnimationFrame, setTimeout, clearTimeout, DOMMatrixReadOnly, getComputedStyle */
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
@@ -113,7 +113,8 @@ async function measureLayout(page, count, edges) {
   }, { count, edges });
   assert.equal(await canvas.locator('.react-flow__node').count(), count);
   assert.equal(await canvas.locator('.react-flow__edge').count(), edges);
-  const initial = await canvas.locator('.react-flow__node').evaluateAll((nodes) => nodes.map((node) => node.style.transform));
+  const initial = await canvas.locator('.react-flow__node').evaluateAll((nodes) =>
+    Object.fromEntries(nodes.map((node) => [node.dataset.id, node.style.transform])));
   const prior = await canvas.getAttribute('data-layout-revision');
   await startOnClick(page, '自动排布');
   await page.getByRole('button', { name: '自动排布', exact: true }).click();
@@ -121,8 +122,16 @@ async function measureLayout(page, count, edges) {
     const canvas = document.querySelector('[data-layout-revision]');
     if (!canvas || canvas.dataset.layoutRevision === prior || window.ac02Started === undefined) return false;
     const nodes = [...canvas.querySelectorAll('.react-flow__node')];
-    return nodes.length === count && nodes.every((node) => node.classList.contains('draggable'))
-      && nodes.some((node, index) => node.style.transform !== initial[index]) && performance.now() - window.ac02Started;
+    const targets = JSON.parse(canvas.dataset.layoutPositions);
+    if (Object.keys(targets).length !== count || nodes.length !== count) return false;
+    const complete = nodes.every((node) => {
+      const target = targets[node.dataset.id];
+      const style = getComputedStyle(node);
+      if (!target || !node.classList.contains('draggable') || style.pointerEvents === 'none') return false;
+      const positioned = new DOMMatrixReadOnly(style.transform);
+      return Math.abs(positioned.e - target.x) < .05 && Math.abs(positioned.f - target.y) < .05;
+    });
+    return complete && nodes.some((node) => node.style.transform !== initial[node.dataset.id]) && performance.now() - window.ac02Started;
   }, { prior, count, initial }, { timeout: 15_000 });
   return rendered.jsonValue();
 }
@@ -208,6 +217,59 @@ async function checkMetrics() {
   await metrics.screenshot({ path: join(output, 'ac02-metrics.png') });
 }
 
+async function checkReviewEdges() {
+  const admin = await signIn('ADMIN', '/data/mapping');
+  evidence.layoutSmoke = {
+    milliseconds: await measureLayout(admin, 100, 200),
+    boundary: '点击到每个节点位于预定排布坐标并可拖动',
+  };
+  evidence.checkpoints.push('100 节点全部达到本次布局坐标');
+  const finance = await signIn('FINANCE', '/data/forms');
+  await finance.getByRole('button', { name: '补录历史', exact: true }).click();
+  await finance.getByRole('button', { name: '查看详情', exact: true }).click();
+  await finance.getByText('HX-FOCUS-VERIFY', { exact: true }).waitFor();
+  const token = await admin.evaluate(() => window.sessionStorage.getItem('makb.session'));
+  assert(token, '需要真实 FDE 会话');
+  const objectId = required('MAKB_AC02_FORM_ID');
+  const headers = { Authorization: `Bearer ${token}`, 'X-Workspace-Id': required('MAKB_AC02_WORKSPACE_ID') };
+  const endpoint = `${origin}/api/v1/ontology/objects/${objectId}`;
+  const detail = await admin.request.get(endpoint, { headers });
+  assert.equal(detail.status(), 200);
+  const object = await detail.json();
+  const changed = await admin.request.put(endpoint, { headers, data: {
+    name: object.name, version: object.version, active: object.active, owner_user_id: object.owner_user_id,
+    department_id: Number(required('MAKB_AC02_TARGET_DEPT')), fields: object.fields,
+    relations: object.relations, form_fields: object.form_fields, capabilities: object.capabilities,
+  } });
+  assert.equal(changed.status(), 200);
+  const rechecked = finance.waitForResponse((response) => response.url().includes(`/ontology/forms/${objectId}/entries`)
+    && response.status() === 404);
+  await finance.evaluate(() => window.dispatchEvent(new window.Event('focus')));
+  await rechecked;
+  await finance.getByText('当前数据范围内无法访问该对象的补录历史', { exact: true }).waitFor();
+  await finance.getByText('HX-FOCUS-VERIFY', { exact: true }).waitFor({ state: 'hidden' });
+  evidence.checkpoints.push('实际对象改派后聚焦复查，补录数据清除');
+  const metrics = await signIn('DIRECTOR', '/data/metrics');
+  const selection = metrics.getByRole('combobox', { name: '已签字裁决卡' });
+  for (const name of ['华兴签约额', '华兴净回款额']) {
+    if (!await metrics.locator('.ant-select-dropdown:visible').count()) await selection.click();
+    const loaded = metrics.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith('/ontology/metrics/series-options') && url.searchParams.get('q') === name;
+    });
+    await selection.fill(name);
+    assert.equal((await loaded).status(), 200);
+    await selectVisible(metrics, `${name}（元）`);
+  }
+  await selection.press('Escape');
+  evidence.trendSmoke = {
+    milliseconds: await measureTrend(metrics, ['签约额', '净回款额']),
+    boundary: '点击查询趋势至 SVG 绘制并进入可见帧',
+  };
+  evidence.checkpoints.push('独立搜索跨页卡片，已选口径保留且双曲线渲染');
+  await metrics.screenshot({ path: join(output, 'ac02-ocr-edges-metrics.png') });
+}
+
 try {
   if (mode === 'performance') {
     const graph = await signIn('ADMIN', '/data/mapping');
@@ -224,6 +286,8 @@ try {
     assert(Object.values(evidence.samples).every((group) => group.pass), '性能样本未满足冻结门槛');
   } else if (mode === 'metric-resume') {
     await checkMetrics();
+  } else if (mode === 'ocr-edges') {
+    await checkReviewEdges();
   } else {
     assert.equal(mode, 'chrome');
     const graph = await signIn('ADMIN', '/data/mapping');

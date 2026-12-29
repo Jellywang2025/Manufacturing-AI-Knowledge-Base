@@ -5,13 +5,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, case, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, current_web_operation_condition
+from app.core.policy import PermissionContext
 from app.modules.ingestion.quality_values import business_event_date, decimal_value
-from app.modules.ontology.access import RULING_READ
+from app.modules.ontology.access import RULING_CONFIRM, RULING_READ
 from app.modules.ontology.facade import ontology_queries
+from app.modules.ontology.identity import workspace_members
+from app.modules.ontology.metric_access import metric_definition_scope
 from app.modules.ontology.metric_models import MetricCard, MetricDefinition, MetricVersion
 from app.modules.ontology.metric_sources import custom_metric_object, metric_facts
-from app.modules.system.models import DataScope, as_utc, utc_now
+from app.modules.ontology.object_access import OBJECT_READ
+from app.modules.system.models import DataScope, User, as_utc, utc_now
 from app.modules.system.schemas import Id
 from app.modules.system.service import audit
 from ontology_core.metric_evaluation import (
@@ -77,7 +80,7 @@ def company_context(context: PermissionContext) -> PermissionContext:
 def metric_cards(context: PermissionContext) -> Select[tuple[MetricCard, MetricDefinition]]:
     return select(MetricCard, MetricDefinition).join(MetricDefinition).where(
         MetricCard.workspace_id == context.selected_workspace(),
-        current_web_operation_condition(context, RULING_READ, all_company=True),
+        metric_definition_scope(context),
     )
 
 
@@ -96,8 +99,7 @@ def metric_status():
 def available_specs(db: Session, context: PermissionContext) -> dict[str, MetricSpec]:
     specs = OTC_METRIC_SPECS.copy()
     for row in db.scalars(select(MetricDefinition).where(
-        MetricDefinition.workspace_id == context.selected_workspace(),
-        current_web_operation_condition(context, RULING_READ, all_company=True),
+        metric_definition_scope(context),
     ).order_by(MetricDefinition.version)):
         specs[row.code] = MetricSpec.model_validate(row.definition)
     return specs
@@ -156,6 +158,10 @@ def build_card(db: Session, context: PermissionContext, form: CreateMetricCard) 
     owners = queries.eligible_owners(form.owner_user_id)
     if not owners:
         raise HTTPException(422, "请选择本企业具备签字权限的数据所有者")
+    if spec.object_code not in OBJECTS and db.scalar(workspace_members(
+        context.selected_workspace(), RULING_READ, RULING_CONFIRM, OBJECT_READ,
+    ).with_only_columns(User.id).where(User.id == form.owner_user_id)) is None:
+        raise HTTPException(422, "自定义指标的数据所有者须同时具备该业务对象的查看权限")
     dept_ids = {position.department_id for position in form.positions}
     departments = {row.id: row.name for row in queries.eligible_departments(dept_ids)}
     if departments.keys() != dept_ids:
@@ -195,11 +201,15 @@ def effective_version(db: Session, card: MetricCard, as_of: date) -> MetricVersi
 
 
 def version_view(version: MetricVersion, spec: MetricSpec) -> dict[str, object]:
-    labels = {candidate.code: candidate.label for candidate in spec.candidates}
+    candidates = {candidate.code: candidate for candidate in spec.candidates}
+    current = candidates[version.candidate]
+    previous = candidates.get(version.previous_candidate) if version.previous_candidate is not None else None
     return {
         "id": version.id, "version": version.version, "candidate": version.candidate,
-        "definition": labels[version.candidate], "previous_candidate": version.previous_candidate,
-        "old_definition": labels.get(version.previous_candidate) if version.previous_candidate is not None else None,
+        "definition": current.label, "expression": current.expression,
+        "previous_candidate": version.previous_candidate,
+        "old_definition": previous.label if previous else None,
+        "previous_expression": previous.expression if previous else None,
         "effective_on": version.effective_on, "confirmed_by": version.confirmed_by,
         "confirmed_by_name": version.confirmed_by_name, "confirmed_at": as_utc(version.confirmed_at),
     }

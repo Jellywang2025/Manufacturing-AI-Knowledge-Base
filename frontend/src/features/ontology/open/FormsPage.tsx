@@ -1,9 +1,10 @@
 import { DrawerForm, ProFormSelect, ProFormText } from '@ant-design/pro-components';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Descriptions, Drawer, Empty, Space } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
-import { errorMessage, type Api } from '../../../lib/api';
+import { ApiError, errorMessage, type Api } from '../../../lib/api';
+import { useHistoryRecheck } from '../../history/use-history-recheck';
 import { useOntologyList } from './resources';
 import type { Entry, ObjectView } from './types';
 
@@ -15,7 +16,7 @@ export function FormsPage({ api, hasWorkspace, canSubmit }: { api: Api; hasWorks
   if (!hasWorkspace) return <Empty description="请先选择工作空间" />;
   return <>
     {list.query.isError && <Alert type="error" message={errorMessage(list.query.error)} />}
-    <BusinessTable id="ontologyForms" rowKey="id" rows={list.query.data?.rows ?? []} remote={list.remote}
+    <BusinessTable id="ontologyForms" rowKey="id" rows={list.query.isFetching || list.query.isError ? [] : list.query.data?.rows ?? []} remote={list.remote}
       loading={list.query.isPending} onRefresh={async () => { await list.query.refetch(); }} columns={[
         { title: '补录表单', dataIndex: 'name' }, { title: '版本', dataIndex: 'version' },
         { title: '状态', render: (_, row) => row.active ? '可填写' : '已停用' },
@@ -25,7 +26,8 @@ export function FormsPage({ api, hasWorkspace, canSubmit }: { api: Api; hasWorks
         </Space> },
       ]} />
     {selected?.edit && <FillForm key={selected.form.id} api={api} object={selected.form} close={() => setSelected(undefined)} />}
-    {selected && !selected.edit && <FormHistory key={selected.form.id} api={api} object={selected.form} close={() => setSelected(undefined)} />}
+    {selected && !selected.edit && <FormHistory key={selected.form.id} api={api} object={selected.form} close={() => setSelected(undefined)}
+      accessLost={() => { void list.query.refetch(); }} />}
   </>;
 }
 
@@ -51,22 +53,42 @@ function FillForm({ api, object, close }: { api: Api; object: ObjectView; close:
   </DrawerForm>;
 }
 
-function FormHistory({ api, object, close }: { api: Api; object: ObjectView; close: () => void }) {
-  const list = useOntologyList<Entry>(api, `${forms}/${object.id}/entries`, true);
+function FormHistory({ api, object, close, accessLost }: { api: Api; object: ObjectView; close: () => void; accessLost: () => void }) {
+  const cache = useQueryClient();
   const [entryId, setEntryId] = useState<number>();
-  const detail = useQuery({ queryKey: ['open-ontology', 'entry', object.id, entryId], enabled: entryId !== undefined,
-    queryFn: ({ signal }) => api<Entry>(`${forms}/${object.id}/entries/${entryId}`, { signal }),
+  const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
+  const [revision, advanceRevision] = useState(0);
+  const [denied, setDenied] = useState(false);
+  const path = `${forms}/${object.id}/entries`;
+  const list = useOntologyList<Entry>(api, path, visible && !denied, {}, revision);
+  const detail = useQuery({
+    queryKey: ['open-ontology', 'entry', object.id, entryId, revision], enabled: entryId !== undefined && visible && !denied,
+    gcTime: 0, queryFn: ({ signal }) => api<Entry>(`${path}/${entryId}`, { signal }),
   });
+  useHistoryRecheck(!denied, () => { advanceRevision((value) => value + 1); setVisible(true); }, () => setVisible(false));
+  const rejected = [list.query.error, detail.error].some((error) =>
+    error instanceof ApiError && [401, 403, 404].includes(error.status));
+  useEffect(() => {
+    if (!rejected || denied) return;
+    setDenied(true);
+    setEntryId(undefined);
+    cache.removeQueries({ queryKey: ['open-ontology', path] });
+    cache.removeQueries({ queryKey: ['open-ontology', 'entry', object.id] });
+    accessLost();
+  }, [accessLost, cache, denied, object.id, path, rejected]);
+  const data = visible && !denied && !rejected && list.query.isSuccess && detail.isSuccess && !detail.isFetching ? detail.data : undefined;
   return <Drawer title={`${object.name} · 补录历史`} open width={720} onClose={close}>
+    {denied && <Alert type="error" message="当前数据范围内无法访问该对象的补录历史" />}
     {list.query.isError && <Alert type="error" message={errorMessage(list.query.error)} />}
-    <BusinessTable id="ontologyFormHistory" rowKey="id" rows={list.query.data?.rows ?? []} remote={list.remote}
+    <BusinessTable id="ontologyFormHistory" rowKey="id"
+      rows={visible && !denied && !rejected && list.query.isSuccess ? list.query.data.rows : []} remote={list.remote}
       loading={list.query.isPending} columns={[
         { title: '提交时间', render: (_, row) => new Date(row.created_at).toLocaleString('zh-CN') },
         { title: '表单版本', dataIndex: 'object_version' },
         { title: '操作', render: (_, row) => <Button type="link" onClick={() => setEntryId(row.id)}>查看详情</Button> },
       ]} />
     {detail.error && <Alert type="error" message={errorMessage(detail.error)} />}
-    {detail.data && <Descriptions title="补录记录" column={1} bordered items={Object.entries(detail.data.values)
-      .map(([key, value]) => ({ key, label: detail.data?.field_labels?.[key] ?? key, children: value ?? '—' }))} />}
+    {data && <Descriptions title="补录记录" column={1} bordered items={Object.entries(data.values)
+      .map(([key, value]) => ({ key, label: data.field_labels?.[key] ?? key, children: value ?? '—' }))} />}
   </Drawer>;
 }

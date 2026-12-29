@@ -172,12 +172,42 @@ def prepare_ac02_performance(
     return cards
 
 
+def prepare_ocr_edges(
+    client: TestClient, admin: dict[str, str], chair_auth: dict[str, str], finance_auth: dict[str, str],
+    owner_id: int, today: date,
+) -> dict[str, str]:
+    load_graph(client, admin)
+    options = client.get(f"{METRICS}/options", headers=admin)
+    assert_status(options, 200)
+    departments = {row["name"]: row["id"] for row in options.json()["departments"]}
+    for index in range(20):
+        card = client.post(METRICS, headers=admin, json={
+            "metric_code": "contract_value", "name": f"独立对照候选 {index + 1:02}", "owner_user_id": owner_id,
+            "positions": [{"candidate": candidate, "department_id": departments[department]}
+                          for candidate, department in (("signed_amount", "销售部"), ("positive_signed_amount", "财务部"))],
+        })
+        assert_status(card, 201)
+        assert_status(client.post(f"{METRICS}/{card.json()['id']}/versions", headers=chair_auth, json={
+            "candidate": "signed_amount", "effective_on": (today - timedelta(days=80)).isoformat(), "expected_version": 0,
+        }), 201)
+    objects = client.get(f"{API}/ontology/forms", headers=finance_auth)
+    assert_status(objects, 200)
+    invoice = next(row for row in objects.json() if row["code"] == "invoice_check")
+    entry = client.post(f"{API}/ontology/forms/{invoice['id']}/entries", headers=finance_auth, json={
+        "object_version": invoice["version"], "values": {
+            "invoice_number": "HX-FOCUS-VERIFY", "verified_amount": "10.01", "checked_on": today.isoformat(), "result": "一致",
+        },
+    })
+    assert_status(entry, 201)
+    return {"MAKB_AC02_FORM_ID": str(invoice["id"]), "MAKB_AC02_TARGET_DEPT": str(departments["销售部"])}
+
+
 @pytest.mark.slow
 def test_ac02_chrome(open_client: OpenClient, isolated_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
     mode = os.environ.get("MAKB_AC02_MODE")
     if mode is None:
         pytest.skip("普通模式未请求 AC-02 正式 Chrome")
-    assert mode in {"chrome", "metric-resume", "performance", "load-check"}
+    assert mode in {"chrome", "metric-resume", "performance", "load-check", "ocr-edges"}
     assert os.environ.get("MAKB_QA_TEST_POSTGRES_URL"), "正式 Chrome 需要 PostgreSQL"
     node = None
     if mode != "load-check":
@@ -227,7 +257,12 @@ def test_ac02_chrome(open_client: OpenClient, isolated_env: dict[str, str], monk
                 "MAKB_AC02_FINANCE": finance["username"], "MAKB_AC02_FINANCE_PASSWORD": finance["initial_password"],
                 "MAKB_AC02_DIRECTOR": director["username"], "MAKB_AC02_DIRECTOR_PASSWORD": director["initial_password"],
                 "MAKB_AC02_WORKSPACE": sandbox["workspace"]["name"],
+                "MAKB_AC02_WORKSPACE_ID": str(workspace_id),
             }
+            if mode == "ocr-edges":
+                chair_auth = headers(login(client, chair["username"], chair["initial_password"])["access_token"], workspace_id)
+                finance_auth = headers(login(client, finance["username"], finance["initial_password"])["access_token"], workspace_id)
+                credentials.update(prepare_ocr_edges(client, auth, chair_auth, finance_auth, chair["user_id"], today))
             assert node is not None
             with serve(app) as origin:
                 result = run([node, str(BROWSER)], env={**os.environ, **credentials, "MAKB_AC02_ORIGIN": origin},

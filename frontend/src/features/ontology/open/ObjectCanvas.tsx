@@ -41,6 +41,7 @@ export function ObjectCanvas({ objects, onSelect }: { objects: GraphObject[]; on
   const [nodes, setNodes, onNodesChange] = useNodesState(initial);
   const [revision, setRevision] = useState(0);
   const [rendered, setRendered] = useState(0);
+  const [layoutPositions, setLayoutPositions] = useState('');
   useEffect(() => {
     setNodes((previous) => {
       const positions = new Map(previous.map((node) => [node.id, node.position]));
@@ -60,10 +61,13 @@ export function ObjectCanvas({ objects, onSelect }: { objects: GraphObject[]; on
       <h2 id={id}>业务对象关系</h2>
       <Space><Button onClick={() => { void instance.current?.fitView(); }}>适合窗口</Button>
         <Button type="primary" disabled={nodes.length === 0} onClick={() => {
-          setNodes(arrange(nodes, edges)); setRevision((value) => value + 1);
+          const arranged = arrange(nodes, edges);
+          setLayoutPositions(JSON.stringify(Object.fromEntries(arranged.map(({ id, position }) => [id, position]))));
+          setNodes(arranged);
+          setRevision((value) => value + 1);
         }}>自动排布</Button></Space>
     </div>
-    <div className="ontology-flow" data-layout-revision={rendered} aria-label="业务对象关系画布">
+    <div className="ontology-flow" data-layout-revision={rendered} data-layout-positions={layoutPositions} aria-label="业务对象关系画布">
       <ReactFlow nodes={nodes} edges={edges} onNodesChange={onNodesChange} onInit={(value) => { instance.current = value; }}
         onNodeDoubleClick={(_, node) => onSelect(node.id)} nodesConnectable={false} fitView minZoom={0.08}>
         <Background gap={20} /><Controls showInteractive={false} />

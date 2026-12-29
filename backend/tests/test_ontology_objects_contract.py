@@ -114,6 +114,34 @@ def test_ac02_scoped_form_does_not_escape_its_object(client_admin: tuple[TestCli
     assert_status(client.get(form, headers=headers(token, other_space)), 404)
 
 
+def test_ac02_edit_keeps_existing_relation_to_disabled_target(client_admin: tuple[TestClient, str]) -> None:
+    client, token = client_admin
+    workspace = create_workspace(client, token, "linked-workshop", "对象关联工厂")["id"]
+    admin = headers(token, workspace)
+    target = client.post(OBJECTS, headers=admin, json={"code": "instrument", "name": "量具", "fields": []})
+    assert_status(target, 201)
+    relation = {"code": "verified_with", "name": "使用量具", "target": "instrument"}
+    source = client.post(OBJECTS, headers=admin, json={
+        "code": "inspection", "name": "点检", "fields": [], "relations": [relation],
+    })
+    assert_status(source, 201)
+    assert_status(client.request("DELETE", f"{OBJECTS}/{target.json()['id']}", headers=admin, json={"version": 1}), 200)
+    path = f"{OBJECTS}/{source.json()['id']}"
+    detail = client.get(path, headers=admin)
+    assert_status(detail, 200)
+    assert detail.json()["relations"] == [relation]
+    changed = client.put(path, headers=admin, json={
+        "name": "量具点检", "fields": [], "version": detail.json()["version"], "relations": detail.json()["relations"],
+    })
+    assert_status(changed, 200)
+    assert changed.json()["relations"] == [relation]
+    audit = client.get(f"{API}/system/audit-logs", headers=admin, params={"action": "ontology.object.configure"})
+    assert_status(audit, 200)
+    for item in audit.json():
+        assert set(item["diff"]["after"]) == {"active", "version"}
+    assert audit.json()[0]["diff"] == {"before": {"active": True, "version": 1}, "after": {"active": True, "version": 2}}
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("client_admin", ["postgres"], indirect=True)
 @pytest.mark.parametrize("change", ["permission", "data_scope"])

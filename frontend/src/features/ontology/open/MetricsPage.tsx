@@ -3,12 +3,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Card, Descriptions, Drawer, Empty, Select, Space, Tabs, Tag } from 'antd';
 import { useState } from 'react';
 import { BusinessTable } from '../../../components/BusinessTable';
-import { ChangeDiff } from '../../../components/diff/ChangeDiff';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { Profile } from '../../system/types';
 import { RulingPage } from '../rulings/RulingPage';
 import { MetricCardEditor, MetricSpecEditor } from './MetricEditors';
 import { MetricSeries } from './MetricSeries';
+import { MetricVersionDiff } from './MetricVersionDiff';
 import type { MetricCard, MetricSeries as Series, MetricSnapshot, MetricSpec, MetricVersion } from './metricTypes';
 import { useOntologyList } from './resources';
 import './open.css';
@@ -63,7 +63,7 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
   const rows = cards.query.data?.rows ?? [];
   return <Space direction="vertical" size="large" style={{ width: '100%' }}>
     {cards.query.isError && <Alert type="error" message={errorMessage(cards.query.error)} />}
-    <TrendQuery api={api} rows={rows} />
+    <TrendQuery api={api} />
     <BusinessTable id="metricCards" rows={rows} rowKey="id" remote={cards.remote} loading={cards.query.isPending}
       onRefresh={async () => { await cards.query.refetch(); }} toolbar={[
         <Select key="status" aria-label="裁决状态" value={status} onChange={(value) => { setStatus(value); cards.resetPage(); }}
@@ -94,14 +94,39 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
   </Space>;
 }
 
-function TrendQuery({ api, rows }: { api: Api; rows: MetricCard[] }) {
+type SeriesOption = { id: number; name: string; unit: string };
+
+function TrendQuery({ api }: { api: Api }) {
   const request = useMutation({ mutationFn: (form: object) => api<Series[]>(`${path}/series`, { method: 'POST', body: form }) });
-  const eligible = rows.filter((card) => card.active && card.latest);
+  const choices = useOntologyList<SeriesOption>(api, `${path}/series-options`, true);
+  const [selected, setSelected] = useState<Record<number, SeriesOption>>({});
+  const rows = choices.query.data?.rows ?? [];
+  const options = new Map([...Object.values(selected), ...rows].map((row) => [row.id, row]));
+  const { remote } = choices;
   return <Card title="指标趋势对照" size="small">
+    {choices.query.error && <Alert type="error" message={errorMessage(choices.query.error)} />}
     <ProForm layout="inline" initialValues={recentPeriod()} submitter={{ resetButtonProps: false, searchConfig: { submitText: '查询趋势' } }}
       onFinish={async (form) => { await request.mutateAsync(form).catch(() => undefined); }}>
       <ProFormSelect name="card_ids" label="已签字裁决卡" mode="multiple" width="lg" rules={[{ required: true, type: 'array', max: 2 }]}
-        options={eligible.map((card) => ({ value: card.id, label: `${card.name}（${card.spec.unit}）` }))} />
+        options={[...options.values()].map((row) => ({ value: row.id, label: `${row.name}（${row.unit}）` }))}
+        fieldProps={{
+          showSearch: true, filterOption: false, autoClearSearchValue: false, maxCount: 2, loading: choices.query.isFetching,
+          onSearch: remote.onKeyword,
+          onSelect: (id: number) => {
+            const row = options.get(id);
+            if (row) setSelected((current) => ({ ...current, [id]: row }));
+          },
+          onDeselect: (id: number) => setSelected((current) => Object.fromEntries(
+            Object.entries(current).filter(([key]) => Number(key) !== id),
+          )),
+          popupRender: (menu) => <>{menu}{remote.total > remote.size &&
+            <Space onMouseDown={(event) => event.preventDefault()}>
+              <Button disabled={remote.page === 1} onClick={() => remote.onPage(remote.page - 1, remote.size)}>上一页</Button>
+              <Button disabled={remote.page * remote.size >= remote.total}
+                onClick={() => remote.onPage(remote.page + 1, remote.size)}>下一页</Button>
+            </Space>}
+          </>,
+        }} />
       <ProFormText name="start_on" label="开始日期" rules={[{ required: true }]} fieldProps={{ type: 'date' }} />
       <ProFormText name="end_on" label="结束日期" rules={[{ required: true }]} fieldProps={{ type: 'date' }} />
     </ProForm>
@@ -139,7 +164,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
         {canCreate && <Button onClick={() => setEdit(true)}>编辑裁决卡</Button>}
         {card.active && card.owner_user_id === profile.user_id && profile.permissions.includes('ontology:ruling:confirm') &&
           <Button type="primary" onClick={() => setSign(true)}>签字生效</Button>}
-        {canCreate && <Button onClick={() => setRecalculate(true)}>生成历史结果</Button>}
+        {canCreate && card.active && <Button onClick={() => setRecalculate(true)}>生成历史结果</Button>}
       </Space>
       <Tabs activeKey={section} onChange={setSection} items={[
         { key: 'versions', label: '签字版本', children: <>
@@ -150,7 +175,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
               { title: '口径', dataIndex: 'definition' }, { title: '签字人', dataIndex: 'confirmed_by_name' },
               { title: '操作', render: (_, row) => <Button type="link" onClick={() => setSelectedVersion(row)}>查看差异</Button> },
             ]} />
-          {selectedVersion && <ChangeDiff before={selectedVersion.old_definition ?? ''} after={selectedVersion.definition} />}
+          {selectedVersion && <MetricVersionDiff version={selectedVersion} />}
         </> },
         { key: 'snapshots', label: '历史结果', children: <>
           {snapshots.query.isError && <Alert type="error" message={errorMessage(snapshots.query.error)} />}
@@ -163,7 +188,7 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
             ]} />
           {selectedSnapshot && <MetricSeries series={[selectedSnapshot.result]} />}
         </> },
-        { key: 'preview', label: '候选试算', children: <>
+        { key: 'preview', label: '候选试算', disabled: !card.active, children: <>
           <ProForm<Record<string, string>> layout="inline" initialValues={recentPeriod()} submitter={{ resetButtonProps: false }}
             onFinish={async (form) => { await trial.mutateAsync(form).catch(() => undefined); }}>
             <ProFormSelect name="candidate" label="候选口径" rules={[{ required: true }]} options={card.spec.candidates

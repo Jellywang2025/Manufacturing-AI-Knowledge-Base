@@ -111,10 +111,12 @@ def write_definition(
     )).exists())):
         raise HTTPException(422, "请选择本企业的有效负责人")
     if current is None:
+        before = None
         object_ = BusinessObject(workspace_id=workspace_id, code=code, version=1)
         db.add(object_)
     else:
         object_ = current[0]
+        before = {"version": object_.version, "active": object_.active}
         object_.version += 1
     object_.name = definition.name
     object_.active = definition.active
@@ -127,6 +129,6 @@ def write_definition(
     )
     db.add(version)
     db.flush()
-    audit(db, context.user_id, workspace_id, "ontology.object.configure", object_.id,
+    audit(db, context.user_id, workspace_id, "ontology.object.configure", object_.id, before=before,
           after={"version": version.version, "active": object_.active})
     return object_, version

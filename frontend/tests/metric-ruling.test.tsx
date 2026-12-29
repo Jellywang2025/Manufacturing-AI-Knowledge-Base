@@ -46,6 +46,7 @@ async function openCard({ viewer = clerk, hasRevision = false } = {}) {
       { id: 1, code: 'factory-a', name: '交付口径工厂' },
     ]);
     if (path.startsWith('/api/v1/ontology/metrics?')) return Response.json([], { headers: { 'X-Total-Count': '0' } });
+    if (path.startsWith('/api/v1/ontology/metrics/series-options?')) return Response.json([], { headers: { 'X-Total-Count': '0' } });
     if (path === '/api/v1/ontology/metrics/specs') return Response.json([]);
     if (new Headers(request.headers).get('X-Workspace-Id') !== '1') {
       return Response.json({ detail: '请选择正确的企业工作空间' }, { status: 403 });
