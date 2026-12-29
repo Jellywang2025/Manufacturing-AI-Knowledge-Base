@@ -58,7 +58,10 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 
 @router.get("")
-def overview(request: Request, db: Database, context: Read, response: Response) -> Overview:
+def overview(
+    request: Request, db: Database, context: Read, response: Response,
+    receivable_id: Annotated[str | None, Query(min_length=1, max_length=705)] = None,
+) -> Overview:
     response.headers.update(NO_STORE)
     with overview_source(request, db, context) as warehouse:
         if warehouse is None:
@@ -66,7 +69,8 @@ def overview(request: Request, db: Database, context: Read, response: Response) 
                 priority=preference(db, context), warning_days=warning_days(db, context)
             )
         return build_overview(
-            db, context, warehouse, today=business_date(), writable=context.allows(SUPPLEMENT)
+            db, context, warehouse, today=business_date(), writable=context.allows(SUPPLEMENT),
+            receivable_id=receivable_id,
         )
 
 

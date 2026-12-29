@@ -23,6 +23,7 @@ class Commitment(Base):
             "workspace_id", "contract_id", "sales_order_no", "order_batch_id", "order_source_position",
         ),
         Index("ix_otc_commitment_scope", "workspace_id", "status", "id"),
+        Index("ix_otc_commitment_harness_scan", "workspace_id", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -42,6 +43,7 @@ class Commitment(Base):
     factory_expected_completion_date: Mapped[date | None]
     logistics_in_transit_date: Mapped[date | None]
     customer_promised_receipt_date: Mapped[date]
+    priority: Mapped[bool | None]
     status: Mapped[str] = mapped_column(default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

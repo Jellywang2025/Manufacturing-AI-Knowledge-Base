@@ -1,7 +1,7 @@
 from datetime import date
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import Select, case, select
 from sqlalchemy.orm import Session, aliased
 
@@ -55,6 +55,7 @@ class CardEdit(MetricInput):
 class ConfirmMetric(MetricInput):
     candidate: ObjectCode
     effective_on: date
+    first_confirmation_only: StrictBool = False
     expected_version: int = Field(ge=0, le=2_147_483_647)
 
 

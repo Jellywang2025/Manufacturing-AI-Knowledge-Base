@@ -1,0 +1,13 @@
+.harness-stack { display: grid; gap: 12px; min-width: 0; }
+.harness-card { min-width: 0; overflow-wrap: anywhere; }
+.harness-card section + section { border-top: 1px solid #edf1f5; margin-top: 12px; padding-top: 10px; }
+.harness-card h3 { font-size: 0.95rem; margin: 0 0 6px; }
+.harness-card p, .harness-card ol { margin: 0 0 6px; }
+.harness-card ol { padding-inline-start: 20px; }
+.harness-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 5px 14px; margin: 0 0 4px; }
+.harness-details dt { color: #526176; font-size: 0.85rem; }
+.harness-details dd { margin: 0; }
+.harness-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.harness-filters > label { display: grid; gap: 4px; }
+.harness-filters .ant-select { min-width: 110px; }
+.harness-chat-prompt { margin: 0 0 8px; color: #526176; }

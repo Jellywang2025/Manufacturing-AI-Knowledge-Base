@@ -9,7 +9,12 @@ from sqlalchemy import literal, select
 from app.core.pagination import Filters, ListPage
 from app.core.policy import PermissionContext, require_fde_admin, require_web_permission
 from app.infra.db import Database
-from app.modules.ontology.access import RULING_CONFIRM, RULING_CREATE, RULING_READ
+from app.modules.ontology.access import (
+    RULING_CONFIRM,
+    RULING_CREATE,
+    RULING_READ,
+    refuse_closed_confirmation,
+)
 from app.modules.ontology.facade import ontology_queries
 from app.modules.ontology.metric_access import metric_definition_scope
 from app.modules.ontology.metric_models import (
@@ -235,6 +240,8 @@ def confirm(
     if form.candidate not in {position["candidate"] for position in card.positions}:
         raise HTTPException(422, "请选择本卡已登记的候选口径")
     latest = db.scalar(versions(current, card).order_by(MetricVersion.version.desc()).limit(1))
+    if form.first_confirmation_only and latest is not None:
+        refuse_closed_confirmation(db, current, "ontology.metric.confirm.denied", card.id, latest.version)
     if latest and latest.version == form.expected_version + 1 and (
         latest.candidate, latest.effective_on,
     ) == (form.candidate, form.effective_on):

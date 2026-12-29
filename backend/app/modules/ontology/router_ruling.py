@@ -24,6 +24,7 @@ from app.modules.ontology.access import (
 )
 from app.modules.ontology.access import (
     ensure_current_access,
+    refuse_closed_confirmation,
 )
 from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
@@ -189,6 +190,10 @@ def confirm_version(
         raise HTTPException(403, "仅指定的数据所有者可以确认")
     ensure_current_access(db, context, CONFIRM, authorize=authorize)
     history = _versions(card, db)
+    if form.first_confirmation_only and history:
+        ensure_current_access(db, context, CONFIRM, lock_actor=True, authorize=authorize)
+        refuse_closed_confirmation(db, context, "ontology.ruling.confirm.denied", card.id,
+                                   max(row.version for row in history))
     existing = next((row for row in history if row.effective_on == form.effective_on), None)
     if existing is not None:
         ensure_current_access(db, context, CONFIRM, authorize=authorize)

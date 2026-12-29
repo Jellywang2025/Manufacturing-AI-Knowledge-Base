@@ -34,6 +34,7 @@ def commitment_view(row: Commitment) -> dict[str, Any]:
     return {
         "id": row.id, "contract_id": row.contract_id, "contract_no": row.contract_no,
         "sales_order_no": row.sales_order_no, "signing_customer_name": row.signing_customer_name,
+        "priority": row.priority,
         "status": row.status, "created_at": row.created_at,
         "payer": {"name": row.payer_name, "relationship": row.payer_relationship},
         **{field: getattr(row, field) for field in DATES},
@@ -134,7 +135,7 @@ def new_commitment(
         workspace_id=workspace_id, **contract.origin(), sales_order_no=order.number,
         order_batch_id=order.source_batch_id, order_source_record_no=order.source_record_no,
         order_source_position=order.source_position,
-        signing_customer_name=contract.record.customer_name,
+        signing_customer_name=contract.record.customer_name, priority=form.priority,
         payer_name=form.payer.name, payer_relationship=form.payer.relationship,
         **{field: getattr(form, field) for field in DATES},
     )
@@ -175,7 +176,7 @@ def record_event(
 
 def modify(db: Session, row: Commitment, actor: User, form: CommitmentChanges) -> None:
     before = commitment_view(row)
-    for field in form.model_fields_set.intersection(DATES):
+    for field in form.model_fields_set.intersection((*DATES, "priority")):
         setattr(row, field, getattr(form, field))
     if form.payer is not None:
         row.payer_name = form.payer.name
