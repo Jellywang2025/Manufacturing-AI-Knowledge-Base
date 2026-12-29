@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from secrets import token_hex
 from typing import cast
@@ -82,8 +83,9 @@ def source_reference(db: Session, card: ProposalCard) -> str:
 
 
 class Delivery:
-    def __init__(self, app: FastAPI):
+    def __init__(self, app: FastAPI, refresh_decided: Callable[[FastAPI, Notification], None]):
         self.app = app
+        self.refresh_decided = refresh_decided
 
     @property
     def sessions(self) -> sessionmaker[Session]:
@@ -91,9 +93,7 @@ class Delivery:
 
     def notify(self, notice: Notification) -> None:
         if notice.kind == "decided":
-            from app.modules.im.receipts import refresh_decided
-
-            refresh_decided(self.app, notice)
+            self.refresh_decided(self.app, notice)
             return
         with self.sessions() as db:
             configs = list(

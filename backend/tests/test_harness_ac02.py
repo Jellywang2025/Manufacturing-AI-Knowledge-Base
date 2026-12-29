@@ -541,6 +541,51 @@ def test_revoked_exception_uses_a_new_proposal_even_during_cooldown(case: Case):
 
 
 @pytest.mark.slow
+def test_proposal_history_counts_only_current_originals_before_paging(case: Case):
+    card = prepare_commitment(case)
+    sales = case.client.get(f"{API}/auth/me", headers=case.sales).json()
+    with case.sessions.begin() as db:
+        original = db.get_one(Proposal, card["proposal_id"])
+        actor = db.get_one(User, original.assignee_id)
+        original_dept = actor.dept_id
+        assert original_dept != sales["dept_id"]
+        actor.dept_id = sales["dept_id"]
+        db.scalars(select(Role).where(Role.workspace_id == case.workspace, Role.code == "chair")).one().data_scope = (
+            DataScope.DEPT_ONLY
+        )
+        # 多版历史仍指向同一原单。最晚的另一条仅有相同标题，不能占据页首或计入总数。
+        fields = {column.name: getattr(original, column.name) for column in Proposal.__table__.columns
+                  if column.name not in ("id", "object_id", "status")}
+        for index in range(36):
+            proposal = Proposal(**fields, object_id="2147483647" if index == 35 else original.object_id,
+                                status="approved")
+            db.add(proposal)
+            db.flush()
+            db.add(HistoryEntry(proposal_id=proposal.id, actor_id=actor.id, action="approve", status="approved",
+                                at=case.queue.clock() + timedelta(seconds=index), after={}))
+
+    path = f"{API}/workspaces/{case.workspace}/history"
+    params = {"category": "business", "kind": "harness_proposal", "status": "approved", "q": "SO-002"}
+
+    def page(offset: int) -> dict:
+        response = case.client.get(path, headers=case.chair, params={**params, "offset": offset})
+        assert_status(response, 200)
+        return response.json()
+
+    first, last = page(0), page(20)
+    assert first["total"] == last["total"] == 35
+    assert len(first["items"]) == 20 and len(last["items"]) == 15
+    assert len({row["id"] for row in first["items"] + last["items"]}) == 35
+    detail = first["items"][0]["detail_url"]
+    assert_status(case.client.get(detail, headers=case.chair), 200)
+    with case.sessions.begin() as db:
+        db.get_one(User, card["assignee_id"]).dept_id = original_dept
+    assert page(0)["total"] == 0
+    assert page(20)["items"] == []
+    assert_status(case.client.get(detail, headers=case.chair), 404)
+
+
+@pytest.mark.slow
 def test_scope_narrowing_hides_persisted_receivable_amounts(case: Case):
     case.drain()
     (cash,) = proposals(case, "receivable", case.finance)["items"]
@@ -1088,6 +1133,68 @@ def explain_for_statement(bind, label: str, statement: str, parameters) -> None:
     plan = sub(r"(?i)\b[0-9a-f]{64}\b", "[已隐去授权指纹]", plan)
     plan = sub(r"\{\d+(?:,\d+){20,}\}", "{批量承诺键}", plan)
     print(f"PG {label} 查询计划\n" + plan)
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_postgres_history_100000_distinct_orders(case: Case):
+    bind = case.sessions.kw["bind"]
+    if bind.dialect.name != "postgresql":
+        pytest.skip("使用项目 PostgreSQL 插件提供独占服务")
+    seed_performance_originals(case, prepare_commitment(case))
+    with case.sessions.begin() as db:
+        db.execute(text("""
+            INSERT INTO harness_decision (proposal_id, actor_id, at, status, action, after)
+            SELECT id, assignee_id, updated_at, status, 'created', '{}'::json
+            FROM harness_proposal WHERE workspace_id=:workspace AND source_label LIKE 'SO-PERF-%'
+        """), {"workspace": case.workspace})
+        db.execute(text("ANALYZE harness_decision"))
+        db.execute(text("ANALYZE otc_commitment"))
+
+    calls = 0
+    queries = {}
+
+    def trace(_conn, _cursor, sql, params, _context, _many):
+        nonlocal calls
+        calls += 1
+        if "harness_proposal" in sql:
+            label = "计数分页" if "_page_total" in sql else "原单范围"
+            queries[label] = (sql, params)
+
+    for offset in (0, 2000):
+        if offset:
+            # 来源换版但原单仍有效。即使旧证明不能复用，授权计数和深页也要准确。
+            with case.sessions.begin() as db:
+                db.get_one(Publication, case.workspace).delivery_epoch += 1
+        calls = 0
+        queries.clear()
+        event.listen(bind, "before_cursor_execute", trace)
+        try:
+            start = monotonic()
+            response = case.client.get(f"{API}/workspaces/{case.workspace}/history", headers=case.chair, params={
+                "category": "business", "kind": "harness_proposal", "q": "SO-PERF-", "offset": offset,
+            })
+            elapsed = monotonic() - start
+        finally:
+            event.remove(bind, "before_cursor_execute", trace)
+        print(f"历史 offset={offset} HTTP={elapsed:.3f}s SQL={calls}")
+        with bind.connect() as connection:
+            for label, (sql, params) in queries.items():
+                plan = connection.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params).scalar_one()[0]
+                print(f"{label} execution={plan['Execution Time']}ms")
+                nodes = [plan["Plan"]]
+                while nodes:
+                    node = nodes.pop()
+                    if node["Actual Rows"] * node["Actual Loops"] >= 1000 or node["Actual Total Time"] >= 5:
+                        print(node["Node Type"], node.get("Relation Name", ""), node["Plan Rows"],
+                              node["Actual Rows"], node["Actual Loops"], node["Shared Hit Blocks"],
+                              node["Actual Total Time"])
+                    nodes.extend(node.get("Plans", ()))
+        assert_status(response, 200)
+        page = response.json()
+        assert page["total"] == 100_000 and len(page["items"]) == 20
+        assert page["items"][0]["title"] == f"SO-PERF-{offset + 1}"
+        assert elapsed <= 2.0, "仅提案历史 HTTP 段已超单笔上限"
 
 
 @pytest.mark.slow

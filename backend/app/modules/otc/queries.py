@@ -10,6 +10,7 @@ from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.otc.access import receipt_scope
 from app.modules.otc.facts import open_facts
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
+from app.modules.otc.order_scope import order_condition
 
 
 def commitment_scope(context: PermissionContext, permission: str) -> tuple[ColumnElement[bool], ...]:
@@ -24,8 +25,13 @@ def commitment_visibility(
 ) -> tuple[ColumnElement[bool], ...]:
     lock_mapping(db, context.selected_workspace())
     scope = commitment_scope(context, permission)
-    if identifier is not None:
-        scope = (*scope, Commitment.id == identifier)
+    if identifier is None:
+        contracts = db.scalars(select(Commitment.contract_id).where(*scope).distinct()).all()
+        if not contracts:
+            return (*scope, false())
+        with open_facts(db, context, orders=True) as facts:
+            return (*scope, order_condition(facts, contracts) if facts else false())
+    scope = (*scope, Commitment.id == identifier)
     order_key = (
         Commitment.contract_id, Commitment.sales_order_no,
         Commitment.order_batch_id, Commitment.order_source_position,

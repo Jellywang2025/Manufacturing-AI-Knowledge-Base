@@ -113,7 +113,7 @@ class Facts:
         ), None)
         return ContractFact(record, amount, source_table) if source_table is not None else None
 
-    def _order_bindings(self, contract: ContractFact) -> Iterator[Binding]:
+    def order_bindings(self, contract: ContractFact) -> Iterator[Binding]:
         source = self.source
         for binding in source.bindings("sales_orders"):
             if source.usable(binding, set(ORDER_FIELDS)) and any(
@@ -125,7 +125,7 @@ class Facts:
 
     def _order_rows(self, contract: ContractFact, number: str | None) -> Iterator[OrderFact]:
         code = contract.record.contract_no
-        for binding in self._order_bindings(contract):
+        for binding in self.order_bindings(contract):
             physical = tuple(binding.fields[field] for field in ORDER_FIELDS)
             relation = (physical[0], (number,)) if number is not None else (physical[1], (code,))
             for batch, raw_no, position, order, reference, quantity in self.source.scan(
@@ -169,7 +169,7 @@ class Facts:
         for identifier, number, _ in references:
             contract = self.contract(identifier)
             if contract is not None:
-                for binding in self._order_bindings(contract):
+                for binding in self.order_bindings(contract):
                     index = id(binding)
                     bindings[index] = binding
                     requested[index][number].add(contract.record.contract_no)

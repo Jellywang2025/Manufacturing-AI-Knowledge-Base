@@ -7,7 +7,8 @@ from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
-from sqlalchemy import Select, and_, case, false, or_, select, true
+from sqlalchemy import Select, Text, and_, case, false, or_, select, true
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import Session
 
 from app.core.policy import (
@@ -30,7 +31,9 @@ from app.modules.harness.events import EventBusPort, lock_publication, source_ep
 from app.modules.harness.models import HistoryEntry, Proposal, Publication
 from app.modules.harness.replay import assess, eligible, submission_problem
 from app.modules.ingestion.quality_values import BUSINESS_TZ
-from app.modules.otc.access import CLAIM_READ
+from app.modules.otc.access import CLAIM_READ, COMMITMENT_READ
+from app.modules.otc.models import Commitment
+from app.modules.otc.queries import commitment_visibility
 from app.modules.system.audit import audit
 from app.modules.system.models import DataScope, Role, RolePermission, User, UserRole
 
@@ -180,16 +183,26 @@ def proposal_scope(context: PermissionContext, *, decide: bool = False) -> Selec
 
 
 def original_scope(db: Session, query: Select[tuple[Proposal]], context: PermissionContext, day: date):
-    source_keys: dict[str, set[str]] = defaultdict(set)
-    for risk, key in db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id).distinct()):
-        source_keys[risk].add(key)
-    cash = facts.contracts(db, context, day, source_keys["receivable"])
-    delivery = {str(row.id) for row in facts.commitment_rows(db, context, source_keys["commitment"])}
+    # 只取有界样本。少量原单沿用精确回读，大批订单在数据库中核对原始批次、行号和行域。
+    def sample(risk: Risk) -> list[str]:
+        if not context.allows(facts.SOURCE_PERMISSIONS[risk]):
+            return []
+        return list(db.scalars(query.with_only_columns(Proposal.object_id).where(Proposal.risk == risk).limit(31)))
+
+    keys = sample("receivable")
+    cash = facts.contracts(db, context, day, set(keys) if len(keys) <= 30 else None)
     allowed = []
     if cash:
         allowed.append((Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash))
-    if delivery:
-        allowed.append((Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery))
+    orders = sample("commitment")
+    if len(orders) > 30:
+        visible = select(sql_cast(Commitment.id, Text)).where(*commitment_visibility(db, context, COMMITMENT_READ))
+        # 明确以布尔成员判断核权，避免 PG 将重号窗口的低基数估计传给历史联接。
+        allowed.append((Proposal.risk == "commitment") & Proposal.object_id.in_(visible).is_(True))
+    elif orders:
+        delivery = {str(row.id) for row in facts.commitment_rows(db, context, set(orders))}
+        if delivery:
+            allowed.append((Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery))
     return or_(*allowed) if allowed else None
 
 
@@ -214,6 +227,28 @@ def history_scope(
     query = proposal_scope(context)
     if proposal_id is not None:
         query = query.where(Proposal.id == proposal_id)
+    elif context.allows(COMMITMENT_READ):
+        # 登记后的承诺原单不可换绑。映射发布和落仓变更在同一事务内使来源版本失效。
+        # 仅责任人、相同行域、当前来源版本复用收件箱证明，仍在本次查询核对原单。
+        epoch = select(Publication.delivery_epoch).where(
+            Publication.workspace_id == context.selected_workspace(),
+        ).scalar_subquery()
+        verified = and_(
+            Proposal.risk == "commitment", Proposal.assignee_id == context.user_id,
+            Proposal.source_scope == facts.scope_stamp(context),
+            Proposal.source_epoch == epoch,
+        ).is_(True)
+        # 抄送、来源或行域变化时按当前映射重验，不因旧证明失效一律错拒。回款仍走合同权限。
+        remaining = original_scope(db, query.where(~verified), context, day)
+        query = query.outerjoin(Commitment, and_(
+            Commitment.workspace_id == Proposal.workspace_id,
+            sql_cast(Commitment.id, Text) == Proposal.object_id,
+            Proposal.risk == "commitment",
+        ))
+        return query.where(case(
+            (verified, Commitment.sales_order_no == Proposal.source_label),
+            else_=remaining if remaining is not None else false(),
+        ))
     allowed = original_scope(db, query, context, day)
     return query.where(false() if allowed is None else allowed)
 

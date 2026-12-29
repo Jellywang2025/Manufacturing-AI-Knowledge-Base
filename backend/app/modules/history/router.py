@@ -390,7 +390,7 @@ def history(
     rows, total = counted_page(
         db, data, (("created_at", newest_first), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind == "contract",
+        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
     )
     records = {}
     contract_actors = {}

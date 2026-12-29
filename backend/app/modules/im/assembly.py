@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from app.modules.im import callbacks, oauth, replay, router
 from app.modules.im.delivery import Delivery
 from app.modules.im.provider import protect_vendor_logs
+from app.modules.im.receipts import refresh_decided
 
 ROUTERS = (router.router, oauth.router, callbacks.router, replay.router)
 PERMISSIONS: dict[str, str] = {}
@@ -18,4 +19,4 @@ AUDIT_ACTIONS = {
 
 def install(app: FastAPI) -> None:
     protect_vendor_logs()
-    app.state.im = Delivery(app)
+    app.state.im = Delivery(app, refresh_decided)
