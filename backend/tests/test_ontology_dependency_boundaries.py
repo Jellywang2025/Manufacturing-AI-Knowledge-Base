@@ -23,6 +23,8 @@ from tests.ontology_dependency_guard import inspect_dependencies
         ("ontology_core.workflow", "from otc_domain_pack import mapping_templates as domain", "反向依赖"),
         ("ontology_core.workflow", "from app.infra import raw_warehouse", "反向依赖"),
         ("otc_domain_pack.workflow", "from app.modules.system import models", "反向依赖"),
+        ("app.modules.otc.claims", "from otc_domain_pack.commitments import allocation_total", None),
+        ("app.modules.otc.claims", "from otc_domain_pack.commitments import OrderLineReference", "公开符号"),
     ],
 )
 def test_symbol_boundary(module, text, violation):

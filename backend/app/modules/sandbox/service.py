@@ -21,6 +21,7 @@ from app.modules.ingestion.quality_check_service import evaluate, record_check
 from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.mcp_server.models import FdeToken, GovernanceDraft
 from app.modules.ontology.actions import stage_sandbox_ontology
+from app.modules.otc.sandbox import additional_otc_rows, stage_otc_sandbox
 from app.modules.sandbox import otc
 from app.modules.sandbox.documents import NAMESPACE, Original, case_originals, stage_documents
 from app.modules.system.models import DataScope, Department, User, Workspace, utc_now
@@ -38,10 +39,15 @@ LEAD = (
 ROLES = {
     "finance-clerk": (
         "财务专员", "财务", DataScope.DEPT_ONLY,
-        (*COMMON, "analytics:settlement:supplement", "knowledge:manage", "ontology:object:read", "ontology:form:submit"),
+        (
+            *COMMON, "analytics:settlement:supplement", "knowledge:manage",
+            "ontology:object:read", "ontology:form:submit", "otc:claim:read", "otc:claim:write",
+        ),
     ),
     "sales-clerk": (
-        "销售专员", "销售", DataScope.SELF_ONLY, (*COMMON, "ingestion:gap:read", "ingestion:gap:write", "ingestion:gap:upload"),
+        "销售专员", "销售", DataScope.SELF_ONLY,
+        (*COMMON, "ingestion:gap:read", "ingestion:gap:write", "ingestion:gap:upload",
+         "otc:commitment:read", "otc:commitment:write"),
     ),
     "commerce-clerk": (
         "商务专员", "商务", DataScope.DEPT_ONLY,
@@ -174,6 +180,8 @@ def stage_workspace(
         today, sales_id=users["sales-clerk"].id, sales_dept=departments["销售"].id,
         finance_id=users["finance-clerk"].id, finance_dept=departments["财务"].id,
     )
+    additional = additional_otc_rows(today, users)
+    data = tuple(replace(sheet, rows=sheet.rows + additional.get(sheet.sheet_name, ())) for sheet in data)
     raw = RawWorkspace(db.connection(), workspace.id)
     batches = land_case(db, scoped, raw, data)
     findings, evidence = evaluate(db, raw, workspace.id)
@@ -182,6 +190,7 @@ def stage_workspace(
         db, scoped, otc.mapping(data), batches["hx_shipments"], today, users["chair"],
         metric_owner=users["finance-director"],
     )
+    stage_otc_sandbox(db, scoped, today, users, batches)
 
     space = Space(workspace_id=workspace.id, name="华兴合同与经营依据")
     db.add(space)

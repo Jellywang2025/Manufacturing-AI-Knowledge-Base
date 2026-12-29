@@ -14,6 +14,7 @@ import { canReadRulings } from '../ontology/rulings/types';
 import { MetricSeries } from '../ontology/open/MetricSeries';
 import type { MetricSeries as Series } from '../ontology/open/metricTypes';
 import '../ontology/open/open.css';
+import { yuan } from '../otc/api';
 import { ApiError, errorMessage } from '../../lib/api';
 import { businessSourceName } from '../../lib/business-source';
 import { useResource } from '../../lib/use-resource';
@@ -53,6 +54,12 @@ const fields: Record<Kind, Fields> = {
   ocr_calibration: { field: '校准字段', actor_name: '操作人', created_at: '校准时间' },
   contract: { contract_no: '合同号', customer_name: '客户', signed_date: '签订日', contract_amount: '合同金额',
     source_batch_id: '来源批次', source_record_no: '来源记录编号' },
+  otc_commitment_reschedule: { contract_no: '合同号', sales_order_no: '销售订单号', status: '状态',
+    old_customer_promised_receipt_date: '原客户收货承诺日', new_customer_promised_receipt_date: '协商后客户收货承诺日',
+    evidence_reference: '改期依据', actor_id: '经办人编号', created_at: '登记时间' },
+  otc_commitment_event: { action: '操作', status: '承诺状态', actor_id: '经办人编号', created_at: '操作时间' },
+  otc_bank_claim: { receipt_id: '流水记录编号', evidence_reference: '认领依据', actor_id: '经办人编号', created_at: '认领时间' },
+  otc_receipt_event: { action: '操作', status: '流水状态', actor_id: '经办人编号', created_at: '操作时间' },
   report: { title: '报告标题', scene: '分析场景', saved_at: '保存时间', generated_at: '生成时间' },
   report_share: { action: '动作', actor_id: '分享操作人编号', created_at: '操作时间' },
   question: {},
@@ -130,14 +137,34 @@ function ontologyDetail(kind: Kind, data: RecordData) {
   return null;
 }
 
-function exactRecord(payload: unknown, { kind, id, parent }: HistorySelection) {
+function exactRecord(payload: unknown, { kind, id, parent }: HistorySelection): RecordData | undefined {
   const exact = (value: unknown) => {
     const row = asRecord(value);
     if (kind === 'form_entry' && row?.object_id !== parent) return;
+    if (kind === 'otc_bank_claim' && row?.receipt_id !== parent) return;
     return row && String(kind === 'batch' ? row.batch_id : row.id) === id ? row : undefined;
   };
+  if (kind === 'otc_commitment_reschedule') {
+    const commitment = asRecord(payload);
+    if (!commitment || commitment.id !== parent || !Array.isArray(commitment.reschedules)) return;
+    const event = commitment.reschedules.map(exact).find(Boolean);
+    return event && { ...event, contract_no: commitment.contract_no, sales_order_no: commitment.sales_order_no };
+  }
   if (!Array.isArray(payload)) return exact(payload);
   return payload.map(exact).find(Boolean);
+}
+
+function Allocations({ rows }: { rows: unknown[] }) {
+  return <>{rows.map((value, index) => {
+    const row = asRecord(value);
+    if (!row) return null;
+    return <Descriptions key={index} column={1} size="small" title={'分摊明细 ' + (index + 1)} items={[
+      { key: 'contract', label: '合同号', children: formatted('', row.contract_no) },
+      { key: 'amount', label: '认领金额', children: typeof row.amount === 'string' ? yuan(row.amount) : '—' },
+      { key: 'batch', label: '来源批次', children: formatted('', row.source_batch_id) },
+      { key: 'source', label: '原单编号', children: formatted('', row.source_record_no) },
+    ]} />;
+  })}</>;
 }
 
 function diffText(snapshot: RecordData) {
@@ -165,6 +192,8 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
     case 'form_entry': return context.allows('ontology:object:read') ? from(paths.dataForms, {}) : undefined;
     case 'metric_card': case 'metric_spec': case 'metric_version': case 'metric_snapshot':
       return canReadRulings(context.profile) ? from(paths.dataMetrics, {}) : undefined;
+    case 'otc_commitment_event': case 'otc_commitment_reschedule': case 'otc_receipt_event': case 'otc_bank_claim':
+      return context.allows(sources[kind].permission) ? from(paths.commitments, {}) : undefined;
     case 'contract': return typeof row.contract_no === 'string'
       ? from(paths.contracts, new URLSearchParams(contractQuery(row.contract_no, id))) : undefined;
     case 'report': return context.allows(reportRead) ? from(paths.reports, { report_id: id }) : undefined;
@@ -349,6 +378,8 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
         {mayRestore && historyNumber(selection.id) && <Link to={restoreLink(selection.id, context)}>恢复为草稿</Link>}
       </>}
       {(kind === 'audit' || kind === 'report_share') && <FieldChanges changes={data.diff} />}
+      {(kind === 'otc_commitment_event' || kind === 'otc_receipt_event') && <FieldChanges changes={data} />}
+      {kind === 'otc_bank_claim' && Array.isArray(data.allocations) && <Allocations rows={data.allocations} />}
       {calibration && ('old_value' in calibration || 'new_value' in calibration) && <FieldChanges changes={{
         before: { value: calibration.old_value }, after: { value: calibration.new_value },
       }} />}

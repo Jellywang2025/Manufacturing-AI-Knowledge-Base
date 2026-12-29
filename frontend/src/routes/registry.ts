@@ -8,6 +8,7 @@ import { historyAllowed, historyPermissions } from '../features/history/catalog'
 import { publishPermission } from '../features/mcp-services/api';
 import { canReadMapping } from '../features/ontology/mapping/types';
 import { canReadRulings } from '../features/ontology/rulings/types';
+import { claimRead, deliveryRead } from '../features/otc/api';
 import type { Profile } from '../features/system/types';
 import { businessRoutes } from './business';
 import { dataRoutes, governanceRoutes } from './data';
@@ -18,6 +19,7 @@ import type { PageContext } from './page';
 export const paths = {
   overview: '/analysis/overview', organization: '/system/organization', settings: '/system/settings',
   playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
+  commitments: '/analysis/commitments',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', dataForms: '/data/forms', mcpServices: '/services/mcp', library: '/knowledge/library',
@@ -47,6 +49,9 @@ const groups: Group[] = [
     { path: paths.overview, name: '经营预警概览', Page: withHistory(businessRoutes.overview, ['settlement_revision']),
       permissions: [readOverview], workspaceLink: true },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
+    { path: paths.commitments, name: '对外交付承诺与第三方代付认领', Page: withHistory(businessRoutes.commitments,
+      ['otc_commitment_reschedule', 'otc_commitment_event', 'otc_bank_claim', 'otc_receipt_event']),
+      permissions: [deliveryRead, claimRead], workspaceLink: true },
     { path: paths.reports, name: '分析报告库', Page: withHistory(officeRoutes.reports, ['report', 'report_share']),
       permissions: [reportRead], workspaceLink: true },
   ] },

@@ -22,6 +22,9 @@ PUBLIC_SYMBOLS = {
     f"{OTC}.mapping_templates": {"OBJECTS", "CONTRACT_PATHS", "OTC_PACK"},
     f"{OTC}.mapping_allocations": {"classifications"},
     f"{OTC}.mapping_validation": {"validate_mapping"},
+    f"{OTC}.commitments": {
+        "allocation_total", "amount_text", "cents", "delivery_progress", "missed_commitment",
+    },
 }
 HOST_ENTRY_POINTS = {
     "app.main": {f"{HOST}.assembly.{name}" for name in ("ONTOLOGY_PERMISSIONS", "ONTOLOGY_ROUTERS")},

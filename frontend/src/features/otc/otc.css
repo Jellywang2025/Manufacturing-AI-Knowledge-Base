@@ -1,0 +1,45 @@
+.otc-date {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.otc-row-link.ant-btn {
+  height: auto;
+  padding-inline: 0;
+}
+
+.otc-detail {
+  display: grid;
+  gap: 16px;
+}
+
+.otc-detail h3 {
+  margin: 0;
+}
+
+.otc-form-fields {
+  min-width: 0;
+  margin: 12px 0;
+  padding: 0;
+  border: 0;
+}
+
+.otc-date-fields,
+.otc-allocation-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 12px;
+}
+
+.otc-native-select {
+  width: 100%;
+  min-height: 32px;
+  padding-inline: 10px;
+  background: var(--ant-color-bg-container, white);
+  border: 1px solid var(--ant-color-border, #d9d9d9);
+  border-radius: 6px;
+}
+
+.otc-row-actions {
+  margin-block-end: 12px;
+}

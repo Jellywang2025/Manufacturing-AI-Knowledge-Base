@@ -49,6 +49,7 @@ from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.access import MAPPING_READ
 from app.modules.ontology.facade import ontology_queries
 from app.modules.ontology.mapping_sources import CatalogView
+from app.modules.otc.history_projection import OTC_HISTORY_DETAILS, add_otc_history
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
@@ -102,6 +103,7 @@ DETAILS = {
     "report_share": "/analysis/reports/{parent_id}/share-history?event_id={id}",
     "question": "/knowledge/spaces/{parent_id}/questions/{id}",
     "audit": "/system/audit-logs/{id}",
+    **OTC_HISTORY_DETAILS,
 }
 
 
@@ -239,6 +241,8 @@ def history(
             extra_text=(IngestionBatch.source_system, IngestionBatch.target_table),
         )
     ontology_queries(db, context).history_projection().add_to(include, add)
+    if kind is None or kind in OTC_HISTORY_DETAILS:
+        add_otc_history(db, context, include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):
         proposal_title = case(
             {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
