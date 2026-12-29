@@ -5,9 +5,29 @@ from time import sleep
 from unittest.mock import Mock, patch
 
 import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
 
+from app.core.crypto import CredentialCipher
 from app.infra.worker_process import TaskChannel, TaskProcess
 from app.infra.worker_queue import Claim, Queue
+from app.worker import execute
+
+
+@pytest.mark.parametrize("authority", [None, "invalid"])
+def test_date_reader_does_not_retry_missing_or_invalid_session_snapshot(authority: str | None) -> None:
+    app = FastAPI()
+    app.state.credential_cipher = CredentialCipher(Fernet.generate_key().decode())
+    app.state.ocr_provider = Mock()
+    queue = Mock(spec=Queue, factory=Mock())
+    payload = {"user": 7, "auth_version": 1, "document_id": 4}
+    claim = Claim(1, 1, "date_pages", payload, 1, "lease", None)
+    if authority is not None:
+        claim.payload["authority"] = authority
+    execute(app, queue, claim)
+    queue.fail.assert_called_once_with(claim, "日期补读授权已失效，请重新发起", retryable=False)
+    queue.factory.assert_not_called()
+    app.state.ocr_provider.recognize_pages.assert_not_called()
 
 
 def process_commands(channel: TaskChannel) -> None:

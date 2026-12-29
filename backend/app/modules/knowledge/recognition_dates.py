@@ -104,7 +104,15 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         return
     document_id = int(payload["document_id"])
     workspace = claim.workspace_id
-    authority = WebAuthority.model_validate_json(app.state.credential_cipher.decrypt(payload["authority"]))
+    # 升级前的短期任务没有原会话边界，禁止按用户的全部本地岗位补读。
+    protected_authority = payload.get("authority")
+    try:
+        if not isinstance(protected_authority, str):
+            raise TypeError
+        authority = WebAuthority.model_validate_json(app.state.credential_cipher.decrypt(protected_authority))
+    except (TypeError, ValueError):
+        queue.fail(claim, "日期补读授权已失效，请重新发起", retryable=False)
+        return
     if authority.workspace_id != workspace:
         raise service.unavailable()
 
