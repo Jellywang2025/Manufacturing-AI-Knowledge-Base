@@ -36,6 +36,7 @@ from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_service import contract_handoff, publish_validated_mapping
 from app.modules.ontology.ruling_models import RulingCard
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
+from app.modules.rule_assets import assembly as rule_assembly
 from app.modules.sandbox import service as huaxing
 from app.modules.system.audit import audit
 from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User
@@ -274,7 +275,21 @@ def test_rule_publication_marker_rolls_back_and_coalesces(case: Case):
         for _ in range(2):
             db.info.setdefault("harness_rule_changes", set()).add((case.workspace, "receivable"))
             db.flush()
+        db.info["harness_rule_changes"].add((case.workspace, "receivable", "a"))
     assert publication_count() == initial + 1
+    with case.sessions.begin() as db:
+        markers = db.info.setdefault("harness_rule_changes", set())
+        markers.add((case.workspace, "receivable", "b"))
+        with db.begin_nested() as nested:
+            markers.add((case.workspace, "receivable"))
+            nested.rollback()
+        db.info["harness_rule_changes"].add((case.workspace, "receivable", "a"))
+    with case.sessions() as db:
+        keyed, broad = db.scalars(select(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.event_type == "source.changed",
+        ).order_by(Outbox.id.desc()).limit(2)).all()
+        assert broad.payload == {"risk": "receivable", "keys": None}
+        assert keyed.payload == {"risk": "receivable", "keys": ["a", "b"]}
 
 
 @pytest.mark.slow
@@ -1218,6 +1233,73 @@ def test_postgres_history_100000_distinct_orders(case: Case):
             assert page["total"] == 100_000
             assert page["items"][0]["title"] == f"SO-PERF-{offset + 1}"
         assert elapsed <= 2.0, "仅提案历史 HTTP 段已超单笔上限"
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+@pytest.mark.parametrize("risk", ["commitment", "receivable"])
+def test_exception_rechecks_only_its_original(case: Case, risk: str):
+    rule_assembly.install(case.app)
+    case.drain()
+    actor = case.chair if risk == "commitment" else case.finance
+    (card,) = proposals(case, risk, actor)["items"]
+    bind = case.sessions.kw["bind"]
+    large = risk == "commitment" and bind.dialect.name == "postgresql"
+    other = None
+    if large:
+        # 历史基线单独落库，避免把造数批次的全量发布混入待观测的两个正式业务事务。
+        seed_performance_originals(replace(case, sessions=sessionmaker(bind=bind)), card)
+        with case.sessions() as db:
+            other = db.scalar(select(Commitment.id).where(
+                Commitment.workspace_id == case.workspace, Commitment.sales_order_no == "SO-PERF-100000",
+            ))
+        assert other is not None
+        assert_status(case.client.patch(
+            f"{API}/otc/commitments/{other}", headers=case.sales, json={"priority": False},
+        ), 200)
+        case.drain()
+
+    changes = select(Outbox).where(
+        Outbox.workspace_id == case.workspace, Outbox.event_type.like("source.%"), Outbox.completed_at.is_(None),
+    ).order_by(Outbox.id)
+
+    def pending_sources() -> list[dict]:
+        with case.sessions() as db:
+            return [row.payload for row in db.scalars(changes)]
+
+    assert pending_sources() == []
+    expiry = case.queue.clock().astimezone(BUSINESS_TZ).date() + timedelta(days=7)
+    assert_status(decide(case, card, actor, "exception", expires_on=expiry.isoformat()), 200)
+    expected = {"risk": risk, "keys": [card["object_id"]]}
+    assert pending_sources() == [expected]
+    notice_count = len(case.notices)
+    started = monotonic()
+    if other is not None:
+        assert_status(case.client.patch(
+            f"{API}/otc/commitments/{other}", headers=case.sales, json={"priority": True},
+        ), 200)
+        assert pending_sources() == [expected, {"risk": risk, "keys": [str(other)]}]
+    case.drain()
+    if other is not None:
+        (reopened,) = proposals(case, risk, case.chair, q="SO-PERF-100000")["items"]
+        delay = monotonic() - started
+        assert reopened["object_id"] == str(other)
+        assert any(n.proposal_id == reopened["proposal_id"] for n in case.notices[notice_count:])
+        print(f"PG 十万订单本单特批紧跟另一原单 PATCH 发起至入箱 {delay:.3f}s")
+        assert delay <= 5
+    with case.sessions() as db:
+        assert db.scalar(select(Proposal.id).where(Proposal.prior_proposal_id == card["proposal_id"])) is None
+    ledger = f"{API}/knowledge/rule-assets/exceptions"
+    (entry,) = case.client.get(ledger, headers=case.chair).json()["items"]
+    assert_status(case.client.post(f"{ledger}/{entry['id']}/revoke", headers=case.chair, json={}), 200)
+    assert pending_sources() == [expected]
+    case.drain()
+    with case.sessions() as db:
+        prior = db.get_one(Proposal, card["proposal_id"])
+        assert prior.status == "excepted"
+        successor = db.scalars(select(Proposal).where(Proposal.prior_proposal_id == prior.id)).one()
+        assert successor.object_id == prior.object_id and successor.status == "pending"
+        assert db.scalar(select(Outbox.id).where(Outbox.event_type == "source.commitment_page")) is None
 
 
 @pytest.mark.slow

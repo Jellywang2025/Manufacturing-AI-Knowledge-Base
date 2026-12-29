@@ -82,8 +82,9 @@ def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[
             workspace: {risk for risk, keys in by_risk.items() if None in keys}
             for workspace, by_risk in by_workspace.items()
         }
-        for workspace, risk in db.info.pop(RULE_CHANGES, set()):
-            by_workspace[workspace][risk].add(None)
+        # 通用规则变更覆盖整个场景，本单特批只重评绑定的原单。两者均不改变来源世代。
+        for workspace, risk, *original in db.info.pop(RULE_CHANGES, set()):
+            by_workspace[workspace][risk].add(original[0] if original else None)
         now = clock()
         for workspace, affected in sorted(by_workspace.items()):
             revision = advance_publication(db, workspace, invalidate.get(workspace, set()))

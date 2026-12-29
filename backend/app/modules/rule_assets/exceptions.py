@@ -28,6 +28,10 @@ def business_day(now: datetime) -> date:
     return as_utc(now).astimezone(BUSINESS_TZ).date()
 
 
+def mark_exception_change(db: Session, row: OrderException) -> None:
+    db.info.setdefault("harness_rule_changes", set()).add((row.workspace_id, row.risk, row.object_id))
+
+
 def exception_status(day: date):
     return case(
         (OrderException.revoked_at.is_not(None), literal("revoked")),
@@ -58,7 +62,7 @@ def revoke_exception(db: Session, context: PermissionContext, identifier: int) -
     if row.revoked_at is not None or row.expires_on < business_day(now):
         raise HTTPException(409, "该特批已失效，请刷新后查看")
     row.revoked_at, row.revoked_by = now, actor_id(current)
-    db.info.setdefault("harness_rule_changes", set()).add((row.workspace_id, row.risk))
+    mark_exception_change(db, row)
     audit(db, actor_id(current), row.workspace_id, "rule.exception.revoke", row.id)
     return row
 
@@ -122,7 +126,7 @@ def grant_exception(
     if propose_rule:
         row.proposed_asset_id = propose(db, workspace, actor, facts, content, now)
     audit(db, actor, workspace, "rule.exception.grant", row.id)
-    db.info.setdefault("harness_rule_changes", set()).add((workspace, facts.risk))
+    mark_exception_change(db, row)
     return row.id
 
 
