@@ -1,0 +1,350 @@
+from datetime import timedelta
+from secrets import token_hex
+from typing import cast
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.decision_ports import DecisionsPort, Notification, ProposalCard
+from app.modules.im.adapters import provider
+from app.modules.im.models import ImCard, ImConfig, ImEmployee
+from app.modules.im.organization import binding_context, history
+from app.modules.im.provider import CardView, Credentials, PlatformError, RemoteCard
+from app.modules.otc.models import Commitment
+from app.modules.system.models import as_utc, utc_now
+
+CARD_ACTIONS = frozenset({"approve", "reject", "exception"})
+SEND_LEASE = timedelta(seconds=35)
+# 飞书消息 UUID 在一小时内去重，超过该窗口的未知送达结果需要人工核对。
+SAFE_RESEND = timedelta(minutes=50)
+WECOM_RECEIPT_WINDOW = timedelta(hours=24)
+
+
+def origin(redirect: str) -> str:
+    parsed = urlsplit(redirect)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def decisions(app: FastAPI) -> DecisionsPort:
+    service = getattr(app.state, "harness", None)
+    if service is None:
+        raise HTTPException(503, "拍板服务暂不可用")
+    return cast(DecisionsPort, service)
+
+
+def source_reference(db: Session, card: ProposalCard) -> str:
+    if card.risk == "commitment":
+        source = db.scalar(
+            select(Commitment.sales_order_no).where(
+                Commitment.workspace_id == card.workspace_id,
+                Commitment.id == int(card.object_id),
+            )
+        )
+        if source is not None:
+            return f"销售订单 {source}"[:160]
+    return (
+        f"回款原单 {card.object_id}" if card.risk == "receivable" else f"交付承诺 {card.object_id}"
+    )[:160]
+
+
+class Delivery:
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    @property
+    def sessions(self) -> sessionmaker[Session]:
+        return self.app.state.session_factory
+
+    def notify(self, notice: Notification) -> None:
+        if notice.kind == "decided":
+            from app.modules.im.receipts import refresh_decided
+
+            refresh_decided(self.app, notice)
+            return
+        with self.sessions() as db:
+            configs = list(
+                db.scalars(
+                    select(ImConfig.id)
+                    .where(
+                        ImConfig.workspace_id == notice.workspace_id,
+                        ImConfig.enabled,
+                    )
+                    .order_by(ImConfig.id)
+                )
+            )
+        failed = False
+        for key in configs:
+            try:
+                self._send(key, notice)
+            except PlatformError:
+                failed = True
+        if failed:
+            raise PlatformError()
+
+    def retry(self, workspace: int, card_id: int) -> str:
+        with self.sessions() as db:
+            card = db.get(ImCard, card_id)
+            if card is None or card.workspace_id != workspace:
+                raise HTTPException(404, "投递记录不存在")
+            if card.status not in {"failed", "uncertain", "sending"}:
+                return card.status
+            notice = Notification(
+                f"im-card-retry:{card.id}",
+                workspace,
+                card.proposal_id,
+                card.version,
+                card.user_id,
+                "created" if card.actions else "escalated",
+            )
+            config_id = card.config_id
+        try:
+            self._send(config_id, notice)
+        except PlatformError:
+            # 已落盘的结果由历史页呈现，重试不会再生成提案。
+            pass
+        with self.sessions() as db:
+            card = db.get(ImCard, card_id)
+            assert card is not None
+            return card.status
+
+    def _send(self, config_id: int, notice: Notification) -> None:
+        with self.sessions() as db:
+            config = db.get(ImConfig, config_id, with_for_update={"read": True})
+            if config is None or not config.enabled or config.workspace_id != notice.workspace_id:
+                return
+            employee = db.scalar(
+                select(ImEmployee)
+                .where(
+                    ImEmployee.config_id == config.id,
+                    ImEmployee.user_id == notice.recipient_id,
+                    ImEmployee.directory_revision == config.directory_revision,
+                )
+                .with_for_update()
+            )
+            if employee is None:
+                return
+            try:
+                context = binding_context(db, config, employee)
+                card = decisions(self.app).get(db, context, notice.proposal_id)
+            except HTTPException as error:
+                if error.status_code not in {401, 403, 404}:
+                    raise
+                return
+            if card.version != notice.version or card.workspace_id != notice.workspace_id:
+                return
+            actions = tuple(
+                action
+                for action in card.actions
+                if action in CARD_ACTIONS
+                and card.assignee_id == context.user_id
+                and notice.kind != "escalated"
+            )
+            if not actions and notice.kind != "escalated":
+                return
+            rows = list(
+                db.scalars(
+                    select(ImCard)
+                    .where(
+                        ImCard.config_id == config.id,
+                        ImCard.proposal_id == notice.proposal_id,
+                        ImCard.user_id == notice.recipient_id,
+                    )
+                    .order_by(ImCard.version.desc())
+                    .with_for_update()
+                )
+            )
+            now = utc_now()
+            if any(
+                old.status == "sending" and old.claim_until and as_utc(old.claim_until) > now
+                for old in rows
+            ):
+                raise PlatformError()
+            if rows and rows[0].version > notice.version:
+                return
+            row = next((old for old in rows if old.version == notice.version), None)
+            previous = next(
+                (old for old in rows if old.version < notice.version and old.remote_id), None
+            )
+            if row is None:
+                row = ImCard(
+                    config_id=config.id,
+                    workspace_id=config.workspace_id,
+                    config_revision=config.revision,
+                    proposal_id=card.proposal_id,
+                    user_id=notice.recipient_id,
+                    employee_id=employee.id,
+                    binding_revision=employee.revision,
+                    version=card.version,
+                    fact_version=card.fact_version,
+                    actions=list(actions),
+                    handle=token_hex(16),
+                    reference=source_reference(db, card),
+                    replaces_id=previous.id if previous else None,
+                    status="pending",
+                )
+                db.add(row)
+            elif (
+                row.status == "sent"
+                or row.config_revision != config.revision
+                or row.binding_revision != employee.revision
+            ):
+                return
+            if row.status in {"review_required", "read_latest"}:
+                return
+            if previous is None and (
+                row.status in {"sending", "uncertain"}
+                and now - as_utc(row.created_at) > SAFE_RESEND
+                or any(
+                    old.version < row.version
+                    and old.status in {"sending", "uncertain", "review_required"}
+                    for old in rows
+                )
+            ):
+                _needs_review(db, row, "review_required", "原投递结果待核实")
+                return
+            protected = None
+            if previous is not None:
+                if (
+                    previous.employee_id != employee.id
+                    or previous.binding_revision != employee.revision
+                ):
+                    _needs_review(
+                        db, row, "read_latest", "原收件人绑定已变化，请查看工作台最新提案"
+                    )
+                    return
+                if config.provider == "wecom":
+                    if (
+                        not previous.send_credential
+                        or previous.sent_at is None
+                        or as_utc(previous.sent_at) + WECOM_RECEIPT_WINDOW <= now
+                    ):
+                        _needs_review(
+                            db, row, "read_latest", "原卡刷新凭证不可用，请从原卡查看工作台最新提案"
+                        )
+                        return
+                    # 发送前在原卡上单次占用凭证，连接明确失败时才可还回。
+                    protected, previous.send_credential = previous.send_credential, None
+            remote_id = previous.remote_id if previous is not None else None
+            replace_id = previous.id if previous is not None else None
+            claim = token_hex(16)
+            row.status, row.send_claim, row.claim_until = "sending", claim, now + SEND_LEASE
+            db.flush()
+            existing_id = row.id
+            credentials = Credentials.read(config, self.app.state.credential_cipher)
+            credential = (
+                self.app.state.credential_cipher.decrypt(protected)
+                if protected is not None
+                else None
+            )
+            base = origin(credentials.redirect)
+            title = "交期承诺待拍板" if card.risk == "commitment" else "回款风险待拍板"
+            if not actions:
+                title = "交期承诺升级提醒" if card.risk == "commitment" else "回款风险升级提醒"
+            if previous is not None and config.provider == "wecom":
+                # 企微整卡替换会消耗旧凭证。新版批准按钮会取得本次点击的新凭证。
+                row.actions = [action for action in actions if action == "approve"]
+            summary = card.facts.get("summary")
+            recommendation = card.options[0].get("label") if card.options else None
+            view = CardView(
+                employee.external_id,
+                row.handle,
+                title,
+                row.reference,
+                tuple(row.actions),
+                base + f"/im/forms/{row.handle}"
+                if set(row.actions) & {"reject", "exception"}
+                else "",
+                base + f"/im/cards/{row.handle}/detail",
+                summary[:140] if isinstance(summary, str) else "",
+                recommendation[:80] if isinstance(recommendation, str) else "",
+            )
+            db.commit()
+        try:
+            adapter = provider(self.app, credentials)
+            sent = (
+                adapter.replace(remote_id, view, credential)
+                if remote_id is not None
+                else adapter.send(view)
+            )
+        except PlatformError as error:
+            self._finish(
+                existing_id,
+                claim,
+                None,
+                "uncertain" if error.uncertain else "failed",
+                replace_id,
+                protected if not error.uncertain else None,
+            )
+            raise
+        except (AttributeError, KeyError, TypeError, ValueError):
+            self._finish(existing_id, claim, None, "uncertain", replace_id, None)
+            raise PlatformError(uncertain=True) from None
+        self._finish(existing_id, claim, sent, "sent", replace_id, None)
+
+    def _finish(
+        self,
+        card_id: int,
+        claim: str,
+        result: RemoteCard | None,
+        status: str,
+        replace_id: int | None,
+        restore_credential: str | None,
+    ) -> None:
+        with self.sessions() as db:
+            card = db.get(ImCard, card_id, with_for_update=True)
+            if card is None or card.send_claim != claim:
+                return
+            card.status, card.send_claim, card.claim_until = status, None, None
+            previous = (
+                db.get(ImCard, replace_id, with_for_update=True) if replace_id is not None else None
+            )
+            if previous is not None:
+                if result is not None:
+                    previous.remote_id, previous.status = None, "superseded"
+                    db.flush()
+                elif restore_credential is not None:
+                    previous.send_credential = restore_credential
+            if result is not None:
+                card.remote_id, card.sent_at = result.id, utc_now()
+                if result.credential:
+                    card.send_credential = self.app.state.credential_cipher.encrypt(
+                        result.credential
+                    )
+            history(
+                db,
+                card.workspace_id,
+                None,
+                "delivery",
+                card.reference,
+                status,
+                {
+                    "card_id": card.id,
+                    "proposal_id": card.proposal_id,
+                    "replaces_id": replace_id,
+                },
+                card.config_id,
+            )
+            db.commit()
+
+
+def _needs_review(db: Session, card: ImCard, status: str, reason: str) -> None:
+    card.status = status
+    db.flush()
+    history(
+        db,
+        card.workspace_id,
+        None,
+        "delivery",
+        card.reference,
+        status,
+        {
+            "card_id": card.id,
+            "proposal_id": card.proposal_id,
+            "reason": reason,
+            "inbox_path": "/business/inbox",
+        },
+        card.config_id,
+    )
+    db.commit()

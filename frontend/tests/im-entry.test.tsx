@@ -1,0 +1,35 @@
+import { render, screen } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { expect, test, vi } from 'vitest';
+import { ImCardPage, ImOAuthCallback } from '../src/features/im/entry';
+import type { Api } from '../src/lib/api';
+
+const handle = '0123456789abcdef0123456789abcdef';
+
+test('办公平台回跳仅签发表单授权时不会登录工作台', async () => {
+  const issue = vi.fn(() => Promise.resolve({ form_path: `/im/forms/${handle}` }));
+  const login = vi.fn();
+  const api = issue as Api;
+  render(<StrictMode><MemoryRouter initialEntries={['/im/oauth/wecom/callback']}><Routes>
+    <Route path="/im/oauth/wecom/callback" element={<ImOAuthCallback api={api} platform="wecom"
+      search="?authCode=platform-code&state=issued-browser-state" onLogin={login} />} />
+    <Route path="/im/forms/:handle" element={<p>原卡轻表单</p>} />
+  </Routes></MemoryRouter></StrictMode>);
+  expect(await screen.findByText('原卡轻表单')).toBeVisible();
+  expect(issue).toHaveBeenCalledExactlyOnceWith('/im/oauth/wecom/callback', {
+    method: 'POST', body: { code: 'platform-code', state: 'issued-browser-state' },
+  });
+  expect(login).not.toHaveBeenCalled();
+});
+
+test('轻表单显示业务成功和回执失败，避免用户误以为需要再次提交', async () => {
+  const read = vi.fn(() => Promise.resolve({
+    reference: '销售订单 HX-872', provider: 'dingtalk', actions: ['reject', 'exception'],
+    receipt: { message: '已驳回，待重新核算', refresh_status: 'failed' },
+  }));
+  render(<ImCardPage api={read as Api} handle={handle} />);
+  expect(await screen.findByText('已驳回，待重新核算')).toBeVisible();
+  expect(screen.getByText('处置已提交，原卡刷新待确认。')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
+});

@@ -4,10 +4,13 @@ import { Brand } from '../../components/Brand';
 import { FormDrawer } from '../../components/WorkbenchDrawer';
 import { Button, Feedback, Field } from '../../components/Controls';
 import { type Api, errorMessage } from '../../lib/api';
+import { ImLogin } from '../im/entry';
 
 export type LoginResult = { access_token: string; must_change_password: boolean };
 
-export function Login({ api, onLogin, notice }: { api: Api; onLogin: (login: LoginResult) => void; notice?: string }) {
+export function Login({ api, onLogin, notice, search = '' }: {
+  api: Api; onLogin: (login: LoginResult) => void; notice?: string; search?: string;
+}) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -37,6 +40,7 @@ export function Login({ api, onLogin, notice }: { api: Api; onLogin: (login: Log
         <Feedback error={error} message={notice} />
         <Button type="submit" variant="primary" disabled={pending}><LogIn size={16} aria-hidden="true" />{pending ? '正在登录…' : '登录'}</Button>
       </form>
+      <ImLogin api={api} search={search} />
     </section>
   </main>;
 }
