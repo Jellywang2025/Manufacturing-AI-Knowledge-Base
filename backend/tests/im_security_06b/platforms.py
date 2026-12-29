@@ -376,6 +376,25 @@ class Platform:
     def _dingtalk(
         self, request: httpx.Request, method: str, path: str, body: JsonObject
     ) -> httpx.Response | None:
+        if (
+            method == "POST"
+            and request.url.host == "api.dingtalk.com"
+            and path.startswith("/v1.0/oauth2/")
+            and path.endswith("/token")
+        ):
+            if (
+                body.get("client_id") != self.config.app
+                or body.get("client_secret") != self.config.secret
+            ):
+                return httpx.Response(400, json={"code": "invalid.client"})
+            if body.get("grant_type") != "client_credentials":
+                return httpx.Response(400, json={"code": "unsupported.grant.type"})
+            if path != f"/v1.0/oauth2/{self.config.tenant}/token":
+                return httpx.Response(400, json={"code": "unauthorized.client"})
+            return httpx.Response(
+                200,
+                json={"access_token": f"ding-contract-{self.config.tenant}", "expires_in": 7200},
+            )
         if (method, path) == ("POST", "/v1.0/oauth2/accessToken"):
             assert body["appKey"] == self.config.app
             assert body["appSecret"] == self.config.secret
@@ -388,8 +407,11 @@ class Platform:
             )
         if (method, path) == ("POST", "/v1.0/oauth2/userAccessToken"):
             code = body["code"]
-            self._identity(code)
-            return httpx.Response(200, json={"accessToken": code, "expireIn": 7200})
+            _, foreign = self._identity(code)
+            corp_id = "ding00000000000000ff" if foreign else self.config.tenant
+            return httpx.Response(
+                200, json={"accessToken": code, "expireIn": 7200, "corpId": corp_id}
+            )
         if (method, path) == ("GET", "/v1.0/contact/users/me"):
             code = request.headers["x-acs-dingtalk-access-token"]
             self._identity(code)
