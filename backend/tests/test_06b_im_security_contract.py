@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from secrets import token_urlsafe
 from threading import Event
@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -391,6 +392,8 @@ class Huaxing:
     chair_id: int
     sales: dict[str, str]
     day: date
+    chair_username: str
+    chair_password: SecretStr
 
 
 def huaxing(app: App) -> Huaxing:
@@ -402,7 +405,7 @@ def huaxing(app: App) -> Huaxing:
     site = data["workspace"]["id"]
     accounts = {row["role"]: row for row in data["accounts"]}
 
-    def sign_in(role: str) -> dict[str, str]:
+    def sign_in(role: str) -> tuple[dict[str, str], SecretStr]:
         row = accounts[role]
         password = row["initial_password"]
         session = login(app.client, row["username"], password)
@@ -417,15 +420,20 @@ def huaxing(app: App) -> Huaxing:
                 200,
                 204,
             )
-            session = login(app.client, row["username"], new_password)
-        return headers(session["access_token"], site)
+            password = new_password
+            session = login(app.client, row["username"], password)
+        return headers(session["access_token"], site), SecretStr(password)
 
+    chair, chair_password = sign_in("老板")
+    sales, _ = sign_in("销售专员")
     return Huaxing(
-        site,
-        sign_in("老板"),
-        accounts["老板"]["user_id"],
-        sign_in("销售专员"),
-        date.fromisoformat(data["business_date"]),
+        site=site,
+        chair=chair,
+        chair_id=accounts["老板"]["user_id"],
+        sales=sales,
+        day=date.fromisoformat(data["business_date"]),
+        chair_username=accounts["老板"]["username"],
+        chair_password=chair_password,
     )
 
 
@@ -813,7 +821,12 @@ def test_ac03_im_waiter_rechecks_revocation_and_fact_changes(
             assert not waiter.done() and approved_events(app, case, delivery) == []
         result = waiter.result(timeout=12)
     assert_status(result, *((409,) if change == "fact" else DENIED))
-    after = proposal(app, case, delivery)
+    observer = case
+    if change == "role":
+        assert_status(app.client.get(delivery.proposal_path, headers=case.chair), 401)
+        session = login(app.client, case.chair_username, case.chair_password.get_secret_value())
+        observer = replace(case, chair=headers(session["access_token"], case.site))
+    after = proposal(app, observer, delivery)
     assert (after["status"], after["version"]) == (original["status"], original["version"])
     assert approved_events(app, case, delivery) == [] and delivery.platform.updates == []
     assert len(rejected_audits(app, case, delivery)) == len(prior_audits) + 1
