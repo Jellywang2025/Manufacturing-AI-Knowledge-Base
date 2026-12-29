@@ -161,6 +161,23 @@ class CatalogView:
         available = self.batch_columns[batch.id]
         return {column for column in table.columns if column.casefold() in available}
 
+    def supports_metric_columns(self, source: SourceRef, fields: Sequence[str]) -> bool:
+        registered = self.registered_batch_columns(source)
+        required = set(fields) - TRACE_COLUMNS
+        if not required <= registered:
+            return False
+        assert self._raw is not None and source.batch_id is not None
+        receipt = self._raw.receipt(source.table_name, source.batch_id)
+        if receipt is None:
+            raise ValueError("未找到指标来源的落仓批次回执")
+        if receipt[1] is None:
+            return True
+        # 旧仓迁入回执的列集可能是整表推定值。无独立记录时，只采信能在本批核对到实际值的列。
+        table_fields = set(self.tables[source.table_name].columns)
+        return all(self._raw.batch_has_values_outside(
+            source.table_name, source.batch_id, table_fields - {column},
+        ) for column in sorted(required))
+
     def rows(self, source: SourceRef, columns: Sequence[str]) -> Iterator[tuple[object, ...]]:
         assert self._raw is not None
         table = self.tables[source.table_name]

@@ -130,6 +130,11 @@ def test_ac02_edit_keeps_existing_relation_to_disabled_target(client_admin: tupl
     detail = client.get(path, headers=admin)
     assert_status(detail, 200)
     assert detail.json()["relations"] == [relation]
+    new_relation = {**relation, "code": "replacement", "name": "替代量具"}
+    assert_status(client.put(path, headers=admin, json={
+        "name": "量具点检", "fields": [], "version": detail.json()["version"],
+        "relations": [relation, new_relation],
+    }), 422)
     changed = client.put(path, headers=admin, json={
         "name": "量具点检", "fields": [], "version": detail.json()["version"], "relations": detail.json()["relations"],
     })

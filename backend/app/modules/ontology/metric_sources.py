@@ -60,11 +60,10 @@ def _select_bindings(
             ref = SourceRef(table_name=binding.source.table_name, batch_id=batch.id, sheet_name=batch.sheet_name)
             batches.add(batch.id)
             physical = tuple(binding.fields.get(column, "") if column != "raw_doc_no" else column for column in columns)
-            available = warehouse.registered_batch_columns(ref)
-            if set(physical) <= available | {"raw_doc_no"}:
+            if warehouse.supports_metric_columns(ref, physical):
                 found.append(MetricBinding(ref, batch, physical))
             else:
-                raise HTTPException(422, "来源批次缺少该口径所需的已映射属性，请重新核对映射或指定可用批次")
+                raise HTTPException(422, "来源批次缺少该口径所需的列证据，请核对映射、批次或重新落仓")
     return found
 
 

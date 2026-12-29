@@ -27,6 +27,7 @@ from app.modules.ontology.metric_service import (
     SnapshotRequest,
     available_specs,
     build_card,
+    card_read_rows,
     card_view,
     company_context,
     compute_series,
@@ -34,6 +35,7 @@ from app.modules.ontology.metric_service import (
     get_metric,
     metric_cards,
     metric_status,
+    read_card_view,
     save_spec,
     validate_spec_for_object,
     version_view,
@@ -115,10 +117,11 @@ def options(db: Database, context: Read, _create: Create) -> dict[str, object]:
 @router.get("")
 def cards(db: Database, context: Read, response: Response, filters: Filters, page: ListPage) -> list[dict[str, object]]:
     query = filters.apply(
-        metric_cards(context), at=MetricCard.created_at, status=metric_status(),
+        card_read_rows(context), at=MetricCard.created_at, status=metric_status(),
         actor=MetricCard.owner_user_id, text=(MetricCard.name,),
     )
-    return [card_view(db, card, MetricSpec.model_validate(spec.definition)) for card, spec in page.rows(
+    return [card_view(card, MetricSpec.model_validate(spec.definition), latest, effective)
+            for card, spec, latest, effective in page.rows(
         db, query, response, MetricCard.id.desc(), default_limit=20,
     )]
 
@@ -131,7 +134,7 @@ def create_card(
     current = company_context(fresh_write(db, context, RULING_CREATE, authorize))
     _check_authority(lambda: current, RULING_CREATE)
     card, spec = build_card(db, current, form)
-    result = card_view(db, card, spec)
+    result = card_view(card, spec)
     _check_authority(authorize, RULING_CREATE)
     db.commit()
     return result
@@ -168,7 +171,7 @@ def series(
     for card, spec in cards_:
         if not card.active:
             raise HTTPException(409, "该指标已停用，请从历史查询已保留的结果")
-        version = effective_version(db, card, form.as_of or form.end_on)
+        version = effective_version(db, context, card, form.as_of or form.end_on)
         if version is None:
             raise HTTPException(409, "查询截至日没有已生效口径")
         result.append(compute_series(db, context, card, spec, version.candidate, form.start_on, form.end_on, version))
@@ -180,7 +183,7 @@ def series(
 
 @router.get("/{card_id}")
 def detail(card_id: Id, db: Database, context: Read) -> dict[str, object]:
-    return card_view(db, *get_metric(db, context, card_id))
+    return read_card_view(db, context, card_id)
 
 
 @router.put("/{card_id}")
@@ -190,11 +193,11 @@ def edit_card(
 ) -> dict[str, object]:
     authorize = partial(current_web_authority, request, db, context, credentials)
     current = company_context(fresh_write(db, context, RULING_CREATE, authorize))
-    card, spec = get_metric(db, current, card_id)
+    card, _ = get_metric(db, current, card_id)
     before = {"name": card.name, "active": card.active}
     card.name, card.active = form.name, form.active
     audit(db, current.user_id, card.workspace_id, "ontology.metric.edit", card.id, before=before, after=form.model_dump())
-    result = card_view(db, card, spec)
+    result = read_card_view(db, current, card_id)
     _check_authority(authorize, RULING_CREATE)
     db.commit()
     return result
@@ -206,7 +209,7 @@ def list_versions(
     version_id: Id | None = None,
 ) -> list[dict[str, object]]:
     card, spec = get_metric(db, context, card_id)
-    statement = versions(card).join(MetricCard).join(MetricDefinition).where(metric_definition_scope(context))
+    statement = versions(context, card)
     query = filters.apply(
         statement, at=MetricVersion.confirmed_at, status=MetricVersion.candidate, actor=MetricVersion.confirmed_by,
         text=(MetricVersion.candidate, MetricVersion.confirmed_by_name),
@@ -231,7 +234,7 @@ def confirm(
         raise HTTPException(409, "停用指标不可签发新版本")
     if form.candidate not in {position["candidate"] for position in card.positions}:
         raise HTTPException(422, "请选择本卡已登记的候选口径")
-    latest = db.scalar(versions(card).order_by(MetricVersion.version.desc()).limit(1))
+    latest = db.scalar(versions(current, card).order_by(MetricVersion.version.desc()).limit(1))
     if latest and latest.version == form.expected_version + 1 and (
         latest.candidate, latest.effective_on,
     ) == (form.candidate, form.effective_on):
@@ -239,7 +242,7 @@ def confirm(
     latest_number = latest.version if latest else 0
     if latest_number != form.expected_version:
         raise HTTPException(409, "已有新的口径版本，请刷新后确认")
-    previous = effective_version(db, card, form.effective_on)
+    previous = effective_version(db, current, card, form.effective_on)
     version = MetricVersion(
         card_id=card.id, version=latest_number + 1, candidate=form.candidate,
         previous_candidate=previous.candidate if previous else None, effective_on=form.effective_on,
@@ -310,8 +313,8 @@ def snapshot(
         return _snapshot_view(prior)
     if not card.active:
         raise HTTPException(409, "停用指标不可生成新的历史结果")
-    version = effective_version(db, card, form.business_date) if form.version_id is None else db.scalar(
-        versions(card).where(MetricVersion.id == form.version_id),
+    version = effective_version(db, current, card, form.business_date) if form.version_id is None else db.scalar(
+        versions(current, card).where(MetricVersion.id == form.version_id),
     )
     if version is None:
         raise HTTPException(409, "该指标没有适用的已确认版本")

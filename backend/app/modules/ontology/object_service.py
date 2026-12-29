@@ -96,11 +96,12 @@ def write_definition(
     ):
         raise HTTPException(409, "该对象编号已使用或为系统保留编号")
     existing_targets = available_codes(db, context)
-    if current is not None:
-        # 停用或修改对象时允许保留既有关系，配置新增关系仍只能指向启用对象。
-        prior = ScopedDefinition.model_validate(current[1].definition)
-        existing_targets.update(item.target for item in prior.relations if item in definition.relations)
-    if any(relation.target not in existing_targets | {code} for relation in definition.relations):
+    existing_targets.discard(code)
+    if definition.active:
+        existing_targets.add(code)
+    # 停用目标只豁免原样保留的关系，新关系仍须指向启用对象。
+    prior = ScopedDefinition.model_validate(current[1].definition).relations if current is not None else ()
+    if any(relation.target not in existing_targets and relation not in prior for relation in definition.relations):
         raise HTTPException(422, "关联对象须属于当前工作空间并处于启用状态")
     if definition.department_id is not None and not db.scalar(
         select(active_department_condition(workspace_id, definition.department_id)),

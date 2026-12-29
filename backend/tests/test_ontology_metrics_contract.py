@@ -1,7 +1,12 @@
 """AC-02：同一空间独立签发、查询、对照与重算异构指标。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.ingestion.models import IngestionBatch
@@ -23,6 +28,21 @@ from tests.test_system_contract import (
 )
 
 METRICS = f"{API}/ontology/metrics"
+
+
+@contextmanager
+def capture_version_reads(engine: Engine) -> Iterator[list[str]]:
+    statements: list[str] = []
+
+    def record(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if "ontology_metric_version" in statement:
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
 
 
 def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
@@ -148,6 +168,33 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
                       {"department_id": accounting, "candidate": "positive_signed_amount"}],
     })
     assert_status(incomplete, 422)
+    with app.state.session_factory.begin() as db:
+        migrated = IngestionBatch(workspace_id=workspace, source_system="旧仓同步", target_table="raw_contracts",
+                                  row_count=1, status="completed", created_at=now)
+        witnessed = IngestionBatch(workspace_id=workspace, source_system="旧仓同步", target_table="raw_contracts",
+                                   row_count=1, status="completed", created_at=now)
+        db.add_all([migrated, witnessed])
+        db.flush()
+        migrated_id = migrated.id
+        witnessed_id = witnessed.id
+        raw = RawWorkspace(db.connection(), workspace)
+        raw.land_records(
+            "raw_contracts", ("contract_no", "contract_amount"), migrated_id,
+            [("旧仓同步", "HT-LEGACY-NODATE", now, ("HT-LEGACY-NODATE", "32.01"))],
+            batch_fields=("contract_no", "contract_amount", "signed_date"), source_digest="0" * 64,
+        )
+        raw.land_records(
+            "raw_contracts", ("contract_no", "contract_amount", "signed_date"), witnessed_id,
+            [("旧仓同步", "HT-LEGACY-DATED", now, ("HT-LEGACY-DATED", "3.14", "2026-05-16"))],
+            source_digest="1" * 64,
+        )
+    old_incomplete = client.post(METRICS, headers=admin, json={
+        "metric_code": "contract_value", "name": "旧仓批次缺少签订日", "owner_user_id": user, "batch_id": migrated_id,
+        "positions": [{"department_id": sales, "candidate": "signed_amount"},
+                      {"department_id": accounting, "candidate": "positive_signed_amount"}],
+    })
+    assert_status(old_incomplete, 422)
+    create("contract_value", "signed_amount", "positive_signed_amount", witnessed_id)
 
 
 def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
@@ -208,6 +255,16 @@ def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin
     (curve,) = result.json()
     assert (curve["unit"], curve["spec_version"], curve["definition"]) == ("小时", 1, "按已填实耗工时合计")
     assert curve["points"] == [{"date": "2026-12-01", "value": "3.05", "evidence_count": 2}]
+    app = client.app
+    assert isinstance(app, FastAPI)
+    for endpoint in (METRICS, f"{METRICS}/{id_}"):
+        with capture_version_reads(app.state.database_engine) as reads:
+            response = client.get(endpoint, headers=approved)
+        assert_status(response, 200)
+        data = response.json()
+        assert (data[0] if isinstance(data, list) else data)["effective"]["candidate"] == "actual"
+        assert len(reads) == 1
+        assert "ontology_object" in reads[0]
     original = client.post(f"{METRICS}/{id_}/snapshots", headers=admin, json={"business_date": "2026-12-31"})
     assert_status(original, 201)
     assert_status(client.get(f"{METRICS}/{id_}", headers=ungranted), 404)

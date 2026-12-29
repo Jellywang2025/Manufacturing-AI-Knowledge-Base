@@ -3,7 +3,7 @@ from datetime import date
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, case, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.core.policy import PermissionContext
 from app.modules.ingestion.quality_values import business_event_date, decimal_value
@@ -82,6 +82,29 @@ def metric_cards(context: PermissionContext) -> Select[tuple[MetricCard, MetricD
         MetricCard.workspace_id == context.selected_workspace(),
         metric_definition_scope(context),
     )
+
+
+def card_read_rows(context: PermissionContext):
+    """一个权限快照同时取得卡片与两种内嵌签字版本。"""
+    latest = aliased(MetricVersion, name="latest_metric_signature")
+    effective = aliased(MetricVersion, name="effective_metric_signature")
+    version_ids = select(MetricVersion.id).where(MetricVersion.card_id == MetricCard.id).correlate(MetricCard)
+    latest_id = version_ids.order_by(MetricVersion.version.desc()).limit(1).scalar_subquery()
+    today = business_event_date(utc_now()) or date.today()
+    effective_id = version_ids.where(MetricVersion.effective_on <= today).order_by(
+        MetricVersion.effective_on.desc(), MetricVersion.version.desc(),
+    ).limit(1).scalar_subquery()
+    return metric_cards(context).add_columns(latest, effective).outerjoin(
+        latest, latest.id == latest_id,
+    ).outerjoin(effective, effective.id == effective_id)
+
+
+def read_card_view(db: Session, context: PermissionContext, card_id: int) -> dict[str, object]:
+    row = db.execute(card_read_rows(context).where(MetricCard.id == card_id)).one_or_none()
+    if row is None:
+        raise HTTPException(404, "当前工作空间内找不到该指标裁决卡")
+    card, spec, latest, effective = row
+    return card_view(card, MetricSpec.model_validate(spec.definition), latest, effective)
 
 
 def get_metric(db: Session, context: PermissionContext, card_id: int) -> tuple[MetricCard, MetricSpec]:
@@ -190,12 +213,14 @@ def build_card(db: Session, context: PermissionContext, form: CreateMetricCard) 
     return card, spec
 
 
-def versions(card: MetricCard) -> Select[tuple[MetricVersion]]:
-    return select(MetricVersion).where(MetricVersion.card_id == card.id)
+def versions(context: PermissionContext, card: MetricCard) -> Select[tuple[MetricVersion]]:
+    return select(MetricVersion).join(MetricCard).join(MetricDefinition).where(
+        MetricVersion.card_id == card.id, metric_definition_scope(context),
+    )
 
 
-def effective_version(db: Session, card: MetricCard, as_of: date) -> MetricVersion | None:
-    return db.scalar(versions(card).where(MetricVersion.effective_on <= as_of).order_by(
+def effective_version(db: Session, context: PermissionContext, card: MetricCard, as_of: date) -> MetricVersion | None:
+    return db.scalar(versions(context, card).where(MetricVersion.effective_on <= as_of).order_by(
         MetricVersion.effective_on.desc(), MetricVersion.version.desc(),
     ).limit(1))
 
@@ -215,11 +240,9 @@ def version_view(version: MetricVersion, spec: MetricSpec) -> dict[str, object]:
     }
 
 
-def card_view(db: Session, card: MetricCard, spec: MetricSpec) -> dict[str, object]:
-    latest = db.scalar(versions(card).order_by(MetricVersion.version.desc()).limit(1))
-    # 列表的生效日是当前业务日，未来预约单列为最近修订。
-    today = business_event_date(utc_now()) or date.today()
-    effective = effective_version(db, card, today) if latest else None
+def card_view(
+    card: MetricCard, spec: MetricSpec, latest: MetricVersion | None = None, effective: MetricVersion | None = None,
+) -> dict[str, object]:
     return {
         "id": card.id, "name": card.name, "active": card.active, "owner_user_id": card.owner_user_id,
         "batch_id": card.batch_id, "mapping_version_id": card.mapping_version_id, "positions": card.positions,
