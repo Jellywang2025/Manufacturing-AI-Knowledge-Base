@@ -1,7 +1,7 @@
 """规则、提案与消息适配共用的服务边界。事务由最外层调用者提交。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal, Protocol, Self
@@ -10,12 +10,9 @@ from fastapi import HTTPException
 from pydantic import AwareDatetime, JsonValue, StrictBool, StringConstraints, model_validator
 from sqlalchemy.orm import Session
 
-from app.core.policy import (
-    PermissionContext,
-    background_web_context,
-    require_fresh_web_authority,
-)
+from app.core.policy import PermissionContext, require_fresh_web_authority
 from app.modules.system.schemas import Id, Input, Label
+from app.web_authority import WebAuthority
 
 type Risk = Literal["receivable", "commitment"]
 type Provider = Literal["feishu", "dingtalk", "wecom"]
@@ -28,15 +25,11 @@ def fresh_actor(
     db: Session, initial: PermissionContext, permission: str, *, enterprise_only: bool = False,
 ) -> PermissionContext:
     """取得业务行锁后验证原会话并重建数据范围，调用方仍需复查对象与来源。"""
-    workspace_id = initial.selected_workspace()
-    actor = require_fresh_web_authority(db, initial, permission)
-    current = background_web_context(
-        db, workspace_id, actor.id, auth_version=initial.web_auth_version,
-        role_limit=initial.role_ids,
-    )
-    if current.is_fde_admin != initial.is_fde_admin or (enterprise_only and current.is_fde_admin):
+    require_fresh_web_authority(db, initial, permission)
+    current = WebAuthority.capture(initial).recheck(db)
+    if enterprise_only and current.is_fde_admin:
         raise HTTPException(403, "当前账号不能执行此操作")
-    return replace(current, web_session_id=initial.web_session_id)
+    return current
 
 
 class ActivationCommand(Input):

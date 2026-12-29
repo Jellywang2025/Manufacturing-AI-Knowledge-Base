@@ -46,6 +46,7 @@ class PermissionContext:
     role_names: tuple[str, ...] = ()
     web_auth_version: int | None = field(default=None, repr=False, compare=False)
     web_session_id: str | None = field(default=None, repr=False, compare=False)
+    im_binding: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions

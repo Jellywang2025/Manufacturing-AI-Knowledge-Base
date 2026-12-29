@@ -15,6 +15,7 @@ from app.modules.ingestion.loader_raw import land_scheduled_batch
 from app.modules.ingestion.models import DatasourceSchedule
 from app.modules.ingestion.schemas import ScheduleInput, ScheduleView, SyncInput
 from app.modules.system.service import audit, lock_organization
+from app.web_authority import WebAuthority
 
 CONFIGURE = "ingestion:datasource:create"
 SYNC = "ingestion:datasource:sync"
@@ -62,9 +63,7 @@ def configure(
     workspace = context.selected_workspace()
     lock_organization(db, workspace)
     actor = require_fresh_web_authority(db, context, CONFIGURE)
-    require_schedule_permissions(background_web_context(
-        db, workspace, actor.id, auth_version=context.web_auth_version,
-    ))
+    require_schedule_permissions(WebAuthority.capture(context).recheck(db))
     source = sources.source_for(db, workspace, datasource_id, lock=True)
     try:
         sources.validate_sync(sources.snapshot(source, cipher), payload.sync)
