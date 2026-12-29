@@ -39,6 +39,8 @@ test.each([
   ['有排序的分类', '/history?history.category=audit&history.sort=created_at%3Aasc', 'knowledge:read'],
   ['子类', '/history?history.category=business&history.kind=report', 'knowledge:read'],
   ['记录', '/history?history.category=business&history.record=report&history.id=7', 'knowledge:read'],
+  ['映射版本', '/history?history.category=mappings&history.record=mapping_version&history.id=7', 'ontology:object:read'],
+  ['对象版本', '/history?history.category=mappings&history.record=object_version&history.id=7&history.parent=2', 'ontology:mapping:read'],
   ['模块记录', '/analysis/reports?history.panel=1&history.record=audit&history.id=51', 'analytics:report:read'],
 ])('显式无权历史目标保留地址且拒绝替代查询：%s', async (_label, path, permission) => {
   const requests: string[] = [];
@@ -52,6 +54,17 @@ test.each([
   expect(screen.getByLabelText('工作台测试地址')).toHaveTextContent(path.slice(path.indexOf('?')));
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   expect(screen.queryByRole('region', { name: '历史台账' })).not.toBeInTheDocument();
+  expect(requests).toEqual([]);
+});
+
+test('仅可读业务对象时，映射版本对比地址不会发起映射请求', async () => {
+  const requests: string[] = [];
+  open('/history?history.category=mappings&history.before=7&history.after=8&history.compare=1',
+    ['ontology:object:read'], (url) => {
+      if (url.pathname.includes('/ontology/mappings/')) requests.push(url.pathname);
+      return itemPage([]);
+    });
+  expect(await screen.findByText(/映射对比参数无效/)).toBeVisible();
   expect(requests).toEqual([]);
 });
 
@@ -316,6 +329,12 @@ test.each([
   { kind: 'report', category: 'business', parent: undefined, permission: 'analytics:report:read', event: 'focus',
     endpoint: '/analysis/reports/7', dialog: '已保存报告详情', oldText: '已撤回分享的履约报告',
     restored: '重新授权后取得的履约报告', payload: (text: string) => ({ id: 7, title: text, scene: 'fulfillment', saved_at: day }) },
+  { kind: 'form_entry', category: 'supplements', parent: 2, permission: 'ontology:object:read', event: 'focus',
+    endpoint: '/ontology/forms/2/entries/7', dialog: '表单补录详情', oldText: '已撤权的发票复核记录',
+    restored: '复权后的发票复核记录', payload: (text: string) => ({ id: 7, object_id: 2, values: { note: text } }) },
+  { kind: 'metric_spec', category: 'rulings', parent: undefined, permission: 'ontology:ruling:read', event: 'visibilitychange',
+    endpoint: '/ontology/metrics/specs/7', dialog: '指标声明详情', oldText: '已撤权的签约额定义',
+    restored: '复权后的签约额定义', payload: (text: string) => ({ id: 7, label: text }) },
   { kind: 'report_share', category: 'business', parent: 17, permission: 'analytics:report:read', event: 'visibilitychange',
     endpoint: '/analysis/reports/17/share-history', dialog: '报告分享记录详情', oldText: '已撤权分享明细',
     restored: '重新授权后的分享明细', payload: (text: string) => [{ id: 7, action: 'analytics.report.share',

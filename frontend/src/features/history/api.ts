@@ -182,8 +182,14 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
     case 'quality_check': return '/ingestion/quality/checks/' + id;
     case 'batch': return '/ingestion/batches/' + id;
     case 'mapping_version': return '/ontology/mappings/versions/' + id;
+    case 'object_version': return parent ? exact('/ontology/objects/' + parent + '/versions', 'version_id') : null;
+    case 'form_entry': return parent ? '/ontology/forms/' + parent + '/entries/' + id : null;
     case 'ruling_card': return '/ontology/rulings/' + id;
     case 'ruling_version': return parent ? exact('/ontology/rulings/' + parent + '/versions', 'version_id') : null;
+    case 'metric_card': return '/ontology/metrics/' + id;
+    case 'metric_spec': return '/ontology/metrics/specs/' + id;
+    case 'metric_version': return parent ? exact('/ontology/metrics/' + parent + '/versions', 'version_id') : null;
+    case 'metric_snapshot': return parent ? exact('/ontology/metrics/' + parent + '/snapshots', 'snapshot_id') : null;
     case 'governance_draft': return '/services/mcp/fde/drafts/' + id;
     case 'data_gap_supplement': return parent ? exact('/ingestion/data-gaps/' + parent + '/supplements', 'supplement_id') : null;
     case 'settlement_revision': return '/workspaces/' + workspace + '/history/settlement-revisions/' + id;

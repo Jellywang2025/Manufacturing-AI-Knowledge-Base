@@ -38,7 +38,7 @@ LEAD = (
 ROLES = {
     "finance-clerk": (
         "财务专员", "财务", DataScope.DEPT_ONLY,
-        (*COMMON, "analytics:settlement:supplement", "knowledge:manage"),
+        (*COMMON, "analytics:settlement:supplement", "knowledge:manage", "ontology:object:read", "ontology:form:submit"),
     ),
     "sales-clerk": (
         "销售专员", "销售", DataScope.SELF_ONLY, (*COMMON, "ingestion:gap:read", "ingestion:gap:write", "ingestion:gap:upload"),
@@ -180,6 +180,7 @@ def stage_workspace(
     check, _ = record_check(db, scoped, findings, evidence)
     mapping_version_id, ruling_card_id = stage_sandbox_ontology(
         db, scoped, otc.mapping(data), batches["hx_shipments"], today, users["chair"],
+        metric_owner=users["finance-director"],
     )
 
     space = Space(workspace_id=workspace.id, name="华兴合同与经营依据")

@@ -20,7 +20,7 @@ export const paths = {
   playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
-  dataMetrics: '/data/metrics', mcpServices: '/services/mcp', library: '/knowledge/library',
+  dataMetrics: '/data/metrics', dataForms: '/data/forms', mcpServices: '/services/mcp', library: '/knowledge/library',
   fdeGovernance: '/services/mcp/fde', knowledgeChat: '/knowledge/chat', contracts: '/knowledge/contracts',
 };
 
@@ -61,10 +61,13 @@ const groups: Group[] = [
       permissions: ['ingestion:read', 'ingestion:upload', 'ingestion:datasource:create', 'ingestion:datasource:sync'], workspaceLink: true },
     { path: paths.dataQuality, name: '体检与 Data Gap', Page: withHistory(dataRoutes.quality, ['quality_check', 'data_gap_supplement']),
       permissions: ['ingestion:quality:read', 'ingestion:quality:run', 'ingestion:quality:export', 'ingestion:gap:read', 'ingestion:gap:write'], workspaceLink: true },
-    { path: paths.dataMapping, name: '对象与表映射', Page: withHistory(dataRoutes.mapping, ['mapping_version']),
+    { path: paths.dataMapping, name: '对象与表映射', Page: withHistory(dataRoutes.mapping, ['mapping_version', 'object_version']),
       permissions: ['ontology:mapping:read'], authorize: canReadMapping, workspaceLink: true },
-    { path: paths.dataMetrics, name: '指标口径裁决', Page: withHistory(dataRoutes.rulings, ['ruling_card', 'ruling_version']),
-      permissions: ['ontology:ruling:read'], authorize: canReadRulings },
+    { path: paths.dataMetrics, name: '指标口径裁决', Page: withHistory(dataRoutes.rulings,
+      ['ruling_card', 'ruling_version', 'metric_card', 'metric_spec', 'metric_version', 'metric_snapshot']),
+      permissions: ['ontology:ruling:read'], authorize: canReadRulings, workspaceLink: true },
+    { path: paths.dataForms, name: '业务对象补录', Page: withHistory(dataRoutes.forms, ['form_entry']),
+      permissions: ['ontology:object:read'], workspaceLink: true },
   ] },
   { path: 'access', name: '开放与权限', icon: ShieldCheck, routes: [
     { path: paths.mcpServices, name: 'MCP 服务发布', Page: withHistory(businessRoutes.mcp, ['audit'], 'enterprise_mcp_calls'),
