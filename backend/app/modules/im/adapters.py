@@ -19,6 +19,7 @@ from app.modules.im.provider import (
     PlatformError,
     RemoteCard,
     VendorHttp,
+    card_auth,
     external_id,
     oauth_url,
 )
@@ -215,7 +216,7 @@ class Feishu(VendorHttp):
         body = self.call(
             "POST",
             FEISHU + "/im/v1/messages",
-            headers=self.tenant_token(),
+            headers=card_auth(self.tenant_token),
             params={"receive_id_type": "open_id"},
             data={
                 "receive_id": view.external_id,
@@ -238,7 +239,7 @@ class Feishu(VendorHttp):
         self.call(
             "PATCH",
             FEISHU + "/im/v1/messages/" + quote(remote_id, safe=""),
-            headers=self.tenant_token(),
+            headers=card_auth(self.tenant_token),
             data={
                 "content": _feishu_card(
                     view.title,
@@ -257,7 +258,7 @@ class Feishu(VendorHttp):
         self.call(
             "PATCH",
             FEISHU + "/im/v1/messages/" + quote(remote_id, safe=""),
-            headers=self.tenant_token(),
+            headers=card_auth(self.tenant_token),
             data={"content": _feishu_card("处置回执", message)},
         )
 
@@ -394,7 +395,7 @@ class Dingtalk(VendorHttp):
         result = self.call(
             "POST",
             DING + "/v1.0/card/instances/createAndDeliver",
-            headers=self._headers(),
+            headers=card_auth(self._headers),
             data={
                 "cardTemplateId": self.config.template,
                 "outTrackId": view.handle,
@@ -420,7 +421,7 @@ class Dingtalk(VendorHttp):
         self.call(
             "PUT",
             DING + "/v1.0/card/instances",
-            headers=self._headers(),
+            headers=card_auth(self._headers),
             data={
                 "outTrackId": remote_id,
                 "userIdType": 1,
@@ -530,7 +531,7 @@ class Wecom(VendorHttp):
         result = self.call(
             "POST",
             WECOM + "/message/send",
-            params=self._params(),
+            params=card_auth(self._params),
             data={
                 "touser": view.external_id,
                 "agentid": int(self.config.app),
@@ -561,7 +562,7 @@ class Wecom(VendorHttp):
         result = self.call(
             "POST",
             WECOM + "/message/update_template_card",
-            params=self._params(),
+            params=card_auth(self._params),
             data={
                 "agentid": int(self.config.app),
                 "response_code": credential,

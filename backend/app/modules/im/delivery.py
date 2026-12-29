@@ -46,6 +46,14 @@ def has_refresh_code(card: ImCard, now: datetime) -> bool:
     )
 
 
+def can_request_form_code(card: ImCard) -> bool:
+    return (
+        card.replaces_id is not None
+        and "approve" in card.actions
+        and bool(set(card.actions) & {"reject", "exception"})
+    )
+
+
 def origin(redirect: str) -> str:
     parsed = urlsplit(redirect)
     return f"{parsed.scheme}://{parsed.netloc}"
@@ -101,7 +109,7 @@ class Delivery:
         failed = False
         for key in configs:
             try:
-                self._send(key, notice)
+                self.deliver(key, notice)
             except PlatformError:
                 failed = True
         if failed:
@@ -112,7 +120,13 @@ class Delivery:
             card = db.get(ImCard, card_id)
             if card is None or card.workspace_id != workspace:
                 raise HTTPException(404, "投递记录不存在")
-            if card.status not in {"failed", "uncertain", "sending", "review_required"}:
+            if card.status not in {
+                "failed",
+                "uncertain",
+                "sending",
+                "review_required",
+                "awaiting_code",
+            }:
                 return card.status
             notice = Notification(
                 f"im-card-retry:{card.id}",
@@ -124,7 +138,7 @@ class Delivery:
             )
             config_id = card.config_id
         try:
-            self._send(config_id, notice)
+            self.deliver(config_id, notice)
         except PlatformError:
             # 已落盘的结果由历史页呈现，重试不会再生成提案。
             pass
@@ -133,7 +147,7 @@ class Delivery:
             assert card is not None
             return card.status
 
-    def _send(self, config_id: int, notice: Notification) -> None:
+    def deliver(self, config_id: int, notice: Notification) -> None:
         with self.sessions() as db:
             config = db.get(ImConfig, config_id, with_for_update={"read": True})
             if config is None or not config.enabled or config.workspace_id != notice.workspace_id:
@@ -253,8 +267,14 @@ class Delivery:
                     return
                 if config.provider == "wecom":
                     if not has_refresh_code(previous, now):
+                        can_request = can_request_form_code(previous)
                         _needs_review(
-                            db, row, "read_latest", "原卡刷新凭证不可用，请从原卡查看工作台最新提案"
+                            db,
+                            row,
+                            "awaiting_code" if can_request else "read_latest",
+                            "请在当前企微原卡点击「开启表单」，更新后重新打开原卡"
+                            if can_request
+                            else "原卡刷新凭证不可用，请打开查看原单与证据",
                         )
                         return
                     # 发送前在原卡上单次占用凭证，连接明确失败时才可还回。
@@ -366,6 +386,8 @@ class Delivery:
 
 
 def _needs_review(db: Session, card: ImCard, status: str, reason: str) -> None:
+    if card.status == status:
+        return
     card.status = status
     db.flush()
     history(

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from json import loads
@@ -39,6 +40,14 @@ class PlatformError(Exception):
     def __init__(self, *, uncertain: bool = False):
         self.uncertain = uncertain
         super().__init__("办公平台请求失败")
+
+
+def card_auth[T](fetch: Callable[[], T]) -> T:
+    try:
+        return fetch()
+    except (PlatformError, KeyError, TypeError, ValueError):
+        # 此时只请求了应用令牌，尚未向平台发出卡片变更。
+        raise PlatformError() from None
 
 
 class IdentityDenied(PlatformError):

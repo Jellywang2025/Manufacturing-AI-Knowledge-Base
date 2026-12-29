@@ -34,10 +34,10 @@ const labels: Record<string, string> = {
   replay: '回放与影子', sandbox: '华兴联调', awaiting_config: '待配置', enabled: '已启用', disabled: '已停用',
   pending: '待激活', active: '已激活', succeeded: '已完成', running: '同步中', superseded: '已被新批次取代',
   failed: '失败', cancelled: '已取消', sent: '已送达', refreshing: '刷新中', refreshed: '已刷新', uncertain: '待核实', expired: '凭证已过期',
-  review_required: '待人工核实', read_latest: '请查看最新提案', passed: '已通过', unavailable: '不可刷新',
+  review_required: '待人工核实', awaiting_code: '等待原卡取码', read_latest: '请查看最新提案', passed: '已通过', unavailable: '不可刷新',
 };
 const showStatus = (value: string) => <Tag color={['succeeded', 'active', 'refreshed', 'passed'].includes(value)
-  ? 'success' : ['failed', 'uncertain', 'review_required'].includes(value) ? 'warning' : 'default'}>{labels[value] ?? value}</Tag>;
+  ? 'success' : ['failed', 'uncertain', 'review_required', 'awaiting_code'].includes(value) ? 'warning' : 'default'}>{labels[value] ?? value}</Tag>;
 const displayTime = (value?: string) => value ? new Date(value).toLocaleString('zh-CN') : '—';
 
 export function ImPage({ context }: { context: PageContext }) {
@@ -317,7 +317,7 @@ function ImHistory({ context, workspace }: { context: PageContext; workspace: nu
           options={['provider', 'sync', 'binding', 'delivery', 'receipt', 'replay', 'sandbox'].map((value) => ({ value, label: labels[value] }))}
           onChange={(kind) => select({ kind })} />
         <Select aria-label="筛选历史状态" value={filter.get('im.status') ?? undefined} placeholder="全部状态" allowClear style={{ minWidth: 115 }}
-          options={['succeeded', 'failed', 'expired', 'uncertain', 'refreshed', 'passed'].map((value) => ({ value, label: labels[value] }))}
+          options={['succeeded', 'failed', 'expired', 'uncertain', 'awaiting_code', 'refreshed', 'passed'].map((value) => ({ value, label: labels[value] }))}
           onChange={(status) => select({ status })} />
         <DatePicker.RangePicker onChange={(dates) => select({ from: dates?.[0]?.startOf('day').toISOString(), to: dates?.[1]?.endOf('day').toISOString() })} />
         <Button loading={mutate.isPending} onClick={() => mutate.mutate('replay')}>运行历史回放</Button>
@@ -335,7 +335,7 @@ function ImHistory({ context, workspace }: { context: PageContext; workspace: nu
         <HistoryData values={detail.data.detail} />
         {detail.data.kind === 'receipt' && detail.data.status === 'failed' && typeof detail.data.detail.receipt_id === 'number'
           && <Button loading={mutate.isPending} onClick={() => mutate.mutate(`/im/receipts/${detail.data?.detail.receipt_id}/refresh`)}>重试原卡刷新</Button>}
-        {detail.data.kind === 'delivery' && (detail.data.status === 'failed'
+        {detail.data.kind === 'delivery' && (['failed', 'awaiting_code'].includes(detail.data.status)
           || (detail.data.status === 'review_required' && typeof detail.data.detail.replaces_id === 'number'))
           && typeof detail.data.detail.card_id === 'number'
           && <Button loading={mutate.isPending} onClick={() => mutate.mutate(`/im/deliveries/${detail.data?.detail.card_id}/retry`)}>重试原卡投递</Button>}

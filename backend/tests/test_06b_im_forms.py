@@ -60,6 +60,7 @@ class DecisionObserver:
     def __init__(self, case: ProposalCard):
         self.card = case
         self.commands: list[DecisionCommand] = []
+        self.fail_after_binding = False
 
     def get(self, db: Session, actor: PermissionContext, proposal_id: int) -> ProposalCard:
         assert actor.user_id == self.card.assignee_id and proposal_id == self.card.proposal_id
@@ -78,7 +79,7 @@ class DecisionObserver:
         assert channel == "im" and check_binding is not None
         assert actor.role_ids and actor.user_id == self.card.assignee_id
         check_binding(db, actor)
-        if self.commands:
+        if self.commands or self.fail_after_binding:
             raise HTTPException(409, "提案已处置")
         self.commands.append(command)
         return DecisionReceipt(
@@ -97,8 +98,16 @@ class CardPlatform(Platform):
     revoke_session: Callable[[], None] | None = None
     org_matches = True
     omit_oauth_org = False
+    token_offline = False
+    omit_send_code = False
 
     def respond(self, request: httpx.Request) -> httpx.Response:
+        if self.token_offline and request.url.path in {
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            f"/v1.0/oauth2/{self.config.tenant}/token",
+            "/cgi-bin/gettoken",
+        }:
+            return httpx.Response(503)
         if request.url.path == f"/v1.0/oauth2/{self.config.tenant}/token":
             return (
                 httpx.Response(200, json={"access_token": "ding-contract"})
@@ -137,6 +146,8 @@ class CardPlatform(Platform):
                 payload.pop("corpId", None)
             return httpx.Response(200, json=payload)
         if request.url.path == "/cgi-bin/message/send":
+            if self.omit_send_code:
+                return response
             return httpx.Response(
                 200, json={**response.json(), "response_code": "synthetic-one-use-code"}
             )
@@ -321,6 +332,7 @@ def test_ac03_updates_same_recipient_card_and_rejects_old_action(
         ),
         403,
     )
+    assert len(_denial_records(app, site)) == 1
     assert observer.commands == []
     current_click = click(config, platform.active.external_id, sent.message, approval, value=value)
     for _ in range(2):
@@ -388,6 +400,20 @@ def _form_login(app: App, path: str, platform: CardPlatform) -> None:
     assert_status(
         oauth_callback(app, platform.config.provider, state, platform.code(platform.active)), 200
     )
+
+
+def _wecom_form_button(sent: SentCard) -> str:
+    return next(
+        button["key"]
+        for button in sent.body["template_card"]["button_list"]
+        if button["text"] == "开启表单"
+    )
+
+
+def _denial_records(app: App, site: int):
+    return app.client.get(
+        AUDIT_LOGS, headers=app.auth(site), params={"action": "harness.decision.denied"}
+    ).json()
 
 
 @pytest.mark.parametrize("action", ["reject", "exception"])
@@ -617,3 +643,226 @@ def test_ac03_known_distinct_click_after_committed_receipt_is_audited(im_app: Ap
     (denial,) = history.json()
     assert denial["resource_id"] == observer.card.proposal_id
     assert len(observer.commands) == 1 and len(platform.updates) == 1
+
+
+def test_ac03_wecom_reopens_latest_pending_replacement_from_original_card(im_app: App) -> None:
+    config = replace(Settings.example("wecom"), key=b64encode(token_bytes(32)).decode().rstrip("="))
+    platform = CardPlatform(config)
+    site, config_id, observer, original = setup_card(im_app, platform)
+    card = observer.card
+    for version in (2, 3, 4):
+        observer.card = card.model_copy(
+            update={"version": version, "fact_version": f"fact-{version}"}
+        )
+        im_app.app.state.im.notify(
+            Notification(
+                f"im-v{version}", site, card.proposal_id, version, card.assignee_id, "created"
+            )
+        )
+    im_app.app.state.im.notify(
+        Notification("im-v4-retry", site, card.proposal_id, 4, card.assignee_id, "created")
+    )
+    parked = im_app.client.get(
+        f"{IM}/history?kind=delivery&status=awaiting_code", headers=im_app.auth(site)
+    ).json()["items"]
+    assert len(parked) == 2
+    ((_, v2_body),) = platform.updates
+    v2 = SentCard(original.message, v2_body)
+    foreign = click(config, platform.pending.external_id, v2.message, _wecom_form_button(v2))
+    assert_status(
+        im_app.client.post(
+            f"{IM}/callbacks/wecom/{config_id}",
+            content=foreign.body,
+            headers=foreign.headers,
+            params=foreign.query,
+        ),
+        403,
+    )
+    assert len(platform.updates) == 1
+    platform.token_offline = True
+    opened, proof = _post_click(im_app, config_id, platform, v2, _wecom_form_button(v2))
+    assert_status(opened, 502)
+    assert len(platform.updates) == 1
+    platform.token_offline = False
+    assert_status(
+        im_app.client.post(
+            f"{IM}/callbacks/wecom/{config_id}",
+            content=proof.body,
+            headers=proof.headers,
+            params=proof.query,
+        ),
+        200,
+    )
+    assert len(platform.sent) == 1 and len(platform.updates) == 2 and observer.commands == []
+    _, v4_body = platform.updates[-1]
+    assert v4_body["response_code"] == proof.response_code
+    v4 = SentCard(original.message, v4_body)
+    assert v4.wecom_approval_key() != v2.wecom_approval_key()
+    stale, _ = _post_click(im_app, config_id, platform, v2, v2.wecom_approval_key())
+    assert_status(stale, 403)
+    path = _form_path(v4)
+    _form_login(im_app, path, platform)
+    opened, proof = _post_click(im_app, config_id, platform, v4, _wecom_form_button(v4))
+    assert_status(opened, 200)
+    result = im_app.client.post(
+        path,
+        json={"action": "reject", "reason": "重核实际回款"},
+        headers={"Origin": "https://testserver"},
+    )
+    assert_status(result, 200)
+    assert result.json()["refresh_status"] == "refreshed"
+    assert platform.updates[-1][1]["response_code"] == proof.response_code
+    (decision,) = observer.commands
+    assert decision.version == 4 and decision.fact_version == "fact-4"
+
+
+def test_ac03_wecom_first_card_without_code_offers_accessible_detail(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("wecom"))
+    platform.omit_send_code = True
+    _, _, _, card = setup_card(im_app, platform)
+    path = _form_path(card)
+    _form_login(im_app, path, platform)
+    view = im_app.client.get(path).json()
+    assert view["needs_form_code"] is True and view["can_request_form_code"] is False
+    detail = card.body["template_card"]["card_action"]["url"]
+    assert view["detail_path"] == urlsplit(detail).path
+
+
+@pytest.mark.parametrize("kind", ["dingtalk", "wecom"])
+@pytest.mark.parametrize("revoked", [False, True])
+def test_ac03_proven_form_conflict_or_revocation_is_audited_once(
+    im_app: App, kind: Provider, revoked: bool
+) -> None:
+    config = Settings.example(kind)
+    if kind == "wecom":
+        config = replace(config, key=b64encode(token_bytes(32)).decode().rstrip("="))
+    platform = CardPlatform(config)
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    if kind == "wecom":
+        path = _form_path(sent)
+        action, value = sent.wecom_approval_key(), None
+    else:
+        href = sent.body["cardData"]["cardParamMap"]["formUrl"]
+        path = API + urlsplit(parse_qs(urlsplit(href).query)["url"][0]).path
+        action, value = "approve-button", None
+    _form_login(im_app, path, platform)
+    if revoked:
+        entries = im_app.client.get(
+            f"{IM}/employees?provider={kind}", headers=im_app.auth(site)
+        ).json()["items"]
+        employee = next(
+            entry for entry in entries if entry["external_id"] == platform.active.external_id
+        )
+        assert_status(
+            im_app.client.post(
+                f"{IM}/employees/{employee['id']}/disable", headers=im_app.auth(site)
+            ),
+            200,
+        )
+    else:
+        first, _ = _post_click(im_app, config_id, platform, sent, action, value=value)
+        assert_status(first, 200)
+    form = {"action": "reject", "reason": "本单的另一项处置"}
+    assert_status(
+        im_app.client.post(path, json=form, headers={"Origin": "https://other.invalid"}), 403
+    )
+    assert _denial_records(im_app, site) == []
+    for _ in range(2):
+        result = im_app.client.post(path, json=form, headers={"Origin": "https://testserver"})
+        assert_status(result, 403 if revoked else 409)
+    (record,) = _denial_records(im_app, site)
+    assert record["resource_id"] == observer.card.proposal_id
+    assert len(observer.commands) == (0 if revoked else 1)
+
+
+def test_ac03_same_callback_denial_is_deduplicated_across_transaction_boundaries(
+    im_app: App,
+) -> None:
+    platform = CardPlatform(Settings.example("feishu"))
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    observer.fail_after_binding = True
+    rejected, proof = _post_click(
+        im_app, config_id, platform, sent, "approve", value=sent.feishu_value("approve")
+    )
+    assert_status(rejected, 409)
+    assert len(_denial_records(im_app, site)) == 1
+    observer.fail_after_binding = False
+    winner, _ = _post_click(
+        im_app, config_id, platform, sent, "approve", value=sent.feishu_value("approve")
+    )
+    assert_status(winner, 200)
+    assert_status(
+        im_app.client.post(
+            f"{IM}/callbacks/feishu/{config_id}",
+            content=proof.body,
+            headers=proof.headers,
+            params=proof.query,
+        ),
+        409,
+    )
+    assert len(_denial_records(im_app, site)) == 1
+    assert len(observer.commands) == len(platform.updates) == 1
+
+
+@pytest.mark.parametrize("kind", ["feishu", "dingtalk", "wecom"])
+@pytest.mark.parametrize("operation", ["receipt", "replace"])
+def test_ac03_card_token_failure_is_safe_to_retry(
+    im_app: App, kind: Provider, operation: str
+) -> None:
+    config = Settings.example(kind)
+    if kind == "wecom":
+        config = replace(config, key=b64encode(token_bytes(32)).decode().rstrip("="))
+    platform = CardPlatform(config)
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    card = observer.card
+    notice = Notification("im-token-v2", site, card.proposal_id, 2, card.assignee_id, "created")
+    platform.token_offline = True
+    if operation == "receipt":
+        if kind == "feishu":
+            action, value = "approve", sent.feishu_value("approve")
+        elif kind == "dingtalk":
+            action, value = "approve-button", None
+        else:
+            action, value = sent.wecom_approval_key(), None
+        result, proof = _post_click(im_app, config_id, platform, sent, action, value=value)
+        assert_status(result, 200)
+        rows = im_app.client.get(
+            f"{IM}/history?kind=receipt&status=failed", headers=im_app.auth(site)
+        ).json()["items"]
+        (failed,) = rows
+        assert platform.updates == []
+        platform.token_offline = False
+        receipt_id = failed["detail"]["receipt_id"]
+        retry = im_app.client.post(f"{IM}/receipts/{receipt_id}/refresh", headers=im_app.auth(site))
+        assert retry.json()["refresh_status"] == "refreshed"
+        if kind == "wecom":
+            assert platform.updates[-1][1]["response_code"] == proof.response_code
+    else:
+        observer.card = card.model_copy(update={"version": 2, "fact_version": "fact-2"})
+        with pytest.raises(PlatformError):
+            im_app.app.state.im.notify(notice)
+        assert platform.updates == []
+        platform.token_offline = False
+    observer.card = card.model_copy(update={"version": 2, "fact_version": "fact-2"})
+    im_app.app.state.im.notify(notice)
+    assert len(platform.sent) == 1 and len(platform.updates) == (2 if operation == "receipt" else 1)
+
+
+@pytest.mark.parametrize("kind", ["feishu", "dingtalk", "wecom"])
+def test_ac03_uncertain_update_keeps_original_card_protected(im_app: App, kind: Provider) -> None:
+    platform = CardPlatform(Settings.example(kind))
+    site, _, observer, _ = setup_card(im_app, platform)
+    card = observer.card
+    observer.card = card.model_copy(update={"version": 2, "fact_version": "fact-2"})
+    notice = Notification("im-uncertain-v2", site, card.proposal_id, 2, card.assignee_id, "created")
+    platform.update_error = True
+    with pytest.raises(PlatformError):
+        im_app.app.state.im.notify(notice)
+    platform.update_error = False
+    im_app.app.state.im.notify(notice)
+    assert len(platform.sent) == len(platform.updates) == 1
+    history = im_app.client.get(
+        f"{IM}/history?kind=delivery&status=review_required", headers=im_app.auth(site)
+    ).json()["items"]
+    (pending,) = history
+    assert pending["detail"]["replaces_id"] is not None

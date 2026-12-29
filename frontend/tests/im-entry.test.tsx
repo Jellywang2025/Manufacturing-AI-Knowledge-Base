@@ -35,7 +35,7 @@ test('轻表单显示业务成功和回执失败，避免用户误以为需要�
 });
 
 test('企微缺少凭据时引导返回原卡，重新检查后允许正常提交', async () => {
-  const view = { reference: '销售订单 HX-902', provider: 'wecom', actions: ['reject'] };
+  const view = { reference: '销售订单 HX-902', provider: 'wecom', actions: ['reject'], can_request_form_code: true };
   const read = vi.fn().mockResolvedValueOnce({ ...view, needs_form_code: true })
     .mockResolvedValueOnce({ ...view, needs_form_code: false });
   render(<ImCardPage api={read as Api} handle={handle} />);
@@ -43,4 +43,16 @@ test('企微缺少凭据时引导返回原卡，重新检查后允许正常提�
   expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
   expect(await screen.findByRole('button', { name: '提交处置' })).toBeVisible();
+});
+
+test('企微首发卡缺码时展示可用的原单入口', async () => {
+  const path = `/im/cards/${handle}/detail`;
+  const read = vi.fn().mockResolvedValue({
+    reference: '销售订单 HX-903', provider: 'wecom', actions: ['reject'],
+    needs_form_code: true, can_request_form_code: false, detail_path: path,
+  });
+  render(<MemoryRouter><ImCardPage api={read as Api} handle={handle} /></MemoryRouter>);
+  expect(await screen.findByRole('link', { name: '查看原单与证据' })).toHaveAttribute('href', path);
+  expect(screen.queryByText('先在企微原卡点击「开启表单」')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
 });

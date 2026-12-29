@@ -13,12 +13,13 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import PermissionContext, require_fresh_web_authority
-from app.decision_ports import DecisionCommand, Provider, Reason
+from app.decision_ports import DecisionCommand, Notification, Provider, Reason
 from app.infra.db import Database
 from app.modules.im.adapters import provider
 from app.modules.im.delivery import (
     WECOM_RECEIPT_WINDOW,
     Delivery,
+    can_request_form_code,
     decisions,
     has_refresh_code,
     origin,
@@ -134,8 +135,7 @@ def _bound_identity(
     return card, config, employee, context
 
 
-def _audit_early_denial(db: Session, key: Checked) -> None:
-    db.rollback()
+def _audit_denial(db: Session, key: Checked) -> None:
     target = db.execute(
         select(ImCard.id, ImCard.workspace_id, ImCard.user_id, ImCard.proposal_id)
         .join(ImEmployee, ImEmployee.id == ImCard.employee_id)
@@ -160,7 +160,12 @@ def _audit_early_denial(db: Session, key: Checked) -> None:
 
 def _check_form_code(card: ImCard, config: ImConfig) -> None:
     if config.provider == "wecom" and not has_refresh_code(card, utc_now()):
-        raise HTTPException(409, "请先返回原卡点击「开启表单」，再提交处置")
+        message = (
+            "请先返回原卡点击「开启表单」，再提交处置"
+            if can_request_form_code(card)
+            else "原卡刷新凭证不可用，请打开查看原单与证据"
+        )
+        raise HTTPException(409, message)
 
 
 def _submit(
@@ -172,21 +177,33 @@ def _submit(
     form_check: Callable[[Session, PermissionContext], FormGrant] | None = None,
 ) -> dict[str, Any]:
     try:
-        card, config, _employee, context = _bound_card(db, key)
-        proposal_id = card.proposal_id
-        existing = db.scalar(select(ImReceipt).where(ImReceipt.card_id == card.id))
-        if form_check is not None:
-            form_check(db, context)
-        if existing is not None:
-            if existing.request_key == key.request_key:
-                return receipt_view(existing)
-            raise HTTPException(409, "此提案已处置")
-        if form_check is not None:
-            _check_form_code(card, config)
+        return _decide(db, request, key, click=click, form_check=form_check)
     except HTTPException as error:
-        if click is not None and error.status_code in {401, 403, 409}:
-            _audit_early_denial(db, key)
+        db.rollback()
+        if error.status_code in {401, 403, 404, 409}:
+            _audit_denial(db, key)
         raise
+
+
+def _decide(
+    db: Session,
+    request: Request,
+    key: Checked,
+    *,
+    click: CardClick | None,
+    form_check: Callable[[Session, PermissionContext], FormGrant] | None,
+) -> dict[str, Any]:
+    card, config, _employee, context = _bound_card(db, key)
+    proposal_id = card.proposal_id
+    existing = db.scalar(select(ImReceipt).where(ImReceipt.card_id == card.id))
+    if form_check is not None:
+        form_check(db, context)
+    if existing is not None:
+        if existing.request_key == key.request_key:
+            return receipt_view(existing)
+        raise HTTPException(409, "此提案已处置")
+    if form_check is not None:
+        _check_form_code(card, config)
 
     grant: FormGrant | None = None
 
@@ -233,9 +250,20 @@ def _submit(
             grant.receipt_id = receipt.id
         receipt_id = receipt.id
         db.commit()
-    except HTTPException:
-        # S2 在外层事务结束后记录拒绝，保留单条审计。
+    except HTTPException as error:
         db.rollback()
+        if error.status_code == 409:
+            # 两次相同请求可能都在首笔提交前通过预检。
+            card, _, _, current = _bound_card(db, key)
+            if form_check is not None:
+                form_check(db, current)
+            received = db.scalar(
+                select(ImReceipt).where(
+                    ImReceipt.card_id == card.id, ImReceipt.request_key == key.request_key
+                )
+            )
+            if received is not None:
+                return receipt_view(received)
         raise
     status = refreshed(request.app, receipt_id)
     return {**result.model_dump(mode="json"), "refresh_status": status}
@@ -252,7 +280,7 @@ def _enable_form(
         db, card.id, config.id, card.employee_id, config.revision, click.member, lock=True
     )
     if (
-        card.replaces_id is None
+        not can_request_form_code(card)
         or not click.credential
         or not actor.allows("harness:decide")
         or actor.web_auth_version != initial.web_auth_version
@@ -261,8 +289,9 @@ def _enable_form(
     latest = decisions(request.app).get(db, actor, card.proposal_id)
     if (
         latest.assignee_id != actor.user_id
-        or latest.version != card.version
-        or latest.fact_version != card.fact_version
+        or latest.workspace_id != card.workspace_id
+        or latest.version < card.version
+        or (latest.version == card.version and latest.fact_version != card.fact_version)
         or not (set(card.actions) & set(latest.actions) & {"reject", "exception"})
         or db.scalar(select(ImReceipt.id).where(ImReceipt.card_id == card.id)) is not None
         or update_slot(card, utc_now()) is not None
@@ -272,8 +301,62 @@ def _enable_form(
         card.send_credential = request.app.state.credential_cipher.encrypt(click.credential)
         card.credential_expires_at = click.at + WECOM_RECEIPT_WINDOW
         card.form_code_key = click.request_key
-        db.commit()
+    notice = None
+    config_id = config.id
+    if latest.version > card.version and has_refresh_code(card, utc_now()):
+        # 旧卡按钮只给仍在聊天中显示的原卡取码，业务动作从不换绑至新版。
+        notice = Notification(
+            f"im-form-code:{card.id}:{latest.version}",
+            card.workspace_id,
+            latest.proposal_id,
+            latest.version,
+            card.user_id,
+            "created",
+        )
+    db.commit()
+    if notice is not None:
+        service: Delivery = request.app.state.im
+        try:
+            service.deliver(config_id, notice)
+        except PlatformError:
+            raise HTTPException(502, "原卡更新未确认，请稍后重试或查看原单与证据") from None
     return PlainTextResponse("success")
+
+
+def _action_card(
+    db: Session, kind: Provider, displayed: ImCard, click: CardClick
+) -> tuple[ImCard, str]:
+    action = click.action
+    if kind == "wecom":
+        action, _, marker = click.action.partition("-")
+        if action != "approve":
+            raise denied()
+    else:
+        marker = click.value.get("cardVersion")
+        if kind == "dingtalk":
+            if action != "approve-button":
+                raise denied()
+            action = "approve"
+            if marker is None and displayed.replaces_id is None:
+                return displayed, action
+    if marker == displayed.handle:
+        return displayed, action
+    if not isinstance(marker, str) or len(marker) != len(displayed.handle):
+        raise denied()
+    # 旧动作仍指向原来的卡片版本，已证实的拒绝可以归属至该版本。
+    original = db.scalar(
+        select(ImCard).where(
+            ImCard.config_id == displayed.config_id,
+            ImCard.proposal_id == displayed.proposal_id,
+            ImCard.user_id == displayed.user_id,
+            ImCard.version < displayed.version,
+            ImCard.status == "superseded",
+            ImCard.handle == marker,
+        )
+    )
+    if original is None:
+        raise denied()
+    return original, action
 
 
 def handle_callback(
@@ -301,22 +384,9 @@ def handle_callback(
     )
     if card is None:
         raise denied()
-    action = click.action
-    if kind == "wecom":
-        if action == f"open-form-{card.handle}":
-            return _enable_form(db, request, config, card, click)
-        if action != f"approve-{card.handle}":
-            raise denied()
-        action = "approve"
-    elif kind == "dingtalk":
-        marker = click.value.get("cardVersion")
-        if action != "approve-button" or (
-            (marker is not None or card.replaces_id is not None) and marker != card.handle
-        ):
-            raise denied()
-        action = "approve"
-    elif click.value.get("cardVersion") != card.handle:
-        raise denied()
+    if kind == "wecom" and click.action == f"open-form-{card.handle}":
+        return _enable_form(db, request, config, card, click)
+    card, action = _action_card(db, kind, card, click)
     result = _submit(
         db,
         request,
@@ -354,7 +424,7 @@ async def callback(kind: Provider, config_id: Id, request: Request, db: Database
     return await run_in_threadpool(handle_callback, kind, config_id, request, db, bytes(body))
 
 
-def _grant(db: Session, request: Request, card: ImCard, auth_version: int | None) -> FormGrant:
+def _form_grant(db: Session, request: Request, card: ImCard) -> FormGrant:
     value = request.cookies.get(FORM_COOKIE, "")
     if len(value) != 43:
         raise HTTPException(401, "请从原卡完成办公平台授权")
@@ -363,9 +433,15 @@ def _grant(db: Session, request: Request, card: ImCard, auth_version: int | None
         grant is None
         or grant.card_id != card.id
         or grant.binding_revision != card.binding_revision
-        or grant.auth_version != auth_version
         or as_utc(grant.expires_at) <= utc_now()
     ):
+        raise HTTPException(401, "请对这张原卡重新完成办公平台授权")
+    return grant
+
+
+def _grant(db: Session, request: Request, card: ImCard, auth_version: int | None) -> FormGrant:
+    grant = _form_grant(db, request, card)
+    if grant.auth_version != auth_version:
         raise HTTPException(401, "请对这张原卡重新完成办公平台授权")
     return grant
 
@@ -402,6 +478,8 @@ def form_view(handle: str, request: Request, response: Response, db: Database) -
         "needs_form_code": config.provider == "wecom"
         and receipt is None
         and not has_refresh_code(card, utc_now()),
+        "can_request_form_code": config.provider == "wecom" and can_request_form_code(card),
+        "detail_path": f"/im/cards/{card.handle}/detail",
     }
 
 
@@ -409,9 +487,21 @@ def form_view(handle: str, request: Request, response: Response, db: Database) -
 def form_submit(
     handle: str, form: FormInput, request: Request, response: Response, db: Database
 ) -> dict[str, Any]:
-    card, config, employee, grant = _form_context(db, request, handle)
-    if request.headers.get("Origin") != origin(config.redirect_uri):
+    card = db.scalar(select(ImCard).where(ImCard.handle == handle))
+    if card is None:
         raise denied()
+    config = db.get(ImConfig, card.config_id)
+    employee = db.get(ImEmployee, card.employee_id)
+    if (
+        config is None
+        or employee is None
+        or config.workspace_id != card.workspace_id
+        or config.provider not in {"dingtalk", "wecom"}
+        or request.headers.get("Origin") != origin(config.redirect_uri)
+    ):
+        raise denied()
+    # 证明请求来自这张卡的既有 OAuth 授权，业务授权仍须重核。
+    grant = _form_grant(db, request, card)
     card_id = card.id
 
     def check_form(locked: Session, actor: PermissionContext) -> FormGrant:
