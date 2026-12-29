@@ -170,10 +170,13 @@ class CatalogView:
         receipt = self._raw.receipt(source.table_name, source.batch_id)
         if receipt is None:
             raise ValueError("未找到指标来源的落仓批次回执")
-        if receipt[1] is None:
+        table = self.tables[source.table_name]
+        batch = table.batches[source.batch_id]
+        # 旧仓迁移按文件后缀读取并核验 CSV/XLSX 的原始表头。
+        if receipt[1] is None or PurePath(batch.filename or "").suffix.lower() in {".csv", ".xlsx"}:
             return True
-        # 旧仓迁入回执的列集可能是整表推定值。无独立记录时，只采信能在本批核对到实际值的列。
-        table_fields = set(self.tables[source.table_name].columns)
+        # 其他旧仓迁入回执登记的是整表推定列，须有同批实值支持。
+        table_fields = set(table.columns)
         return all(self._raw.batch_has_values_outside(
             source.table_name, source.batch_id, table_fields - {column},
         ) for column in sorted(required))

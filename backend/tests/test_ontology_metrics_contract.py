@@ -2,13 +2,19 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
 
+import duckdb
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
+from app.infra.minio_client import LocalFsStorageProvider
 from app.infra.raw_warehouse import RawWorkspace
+from app.modules.ingestion.migrate_legacy_raw import migrate_source
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.system.models import utc_now
 from tests.test_ontology_mapping_contract import activate, land_sheet, landed_mapping
@@ -45,7 +51,10 @@ def capture_version_reads(engine: Engine) -> Iterator[list[str]]:
         event.remove(engine, "before_cursor_execute", record)
 
 
-def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
+def test_ac02_independent_signed_metrics_and_same_day_revisions(
+    client_admin: tuple[TestClient, str],  # noqa: F811
+    tmp_path: Path,
+) -> None:
     client, token = client_admin
     workspace = create_workspace(client, token, "metric-factory", "多指标工厂")["id"]
     admin = headers(token, workspace)
@@ -168,33 +177,65 @@ def test_ac02_independent_signed_metrics_and_same_day_revisions(client_admin: tu
                       {"department_id": accounting, "candidate": "positive_signed_amount"}],
     })
     assert_status(incomplete, 422)
+
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    sheet.append(["contract_no", "contract_amount", "signed_date"])
+    sheet.append(["HT-XLSX-EMPTY", None, "2026-05-16"])
+    with BytesIO() as stream:
+        book.save(stream)
+        xlsx = stream.getvalue()
+    archives = tmp_path / "legacy-archives"
+    storage = LocalFsStorageProvider(archives)
+    backup = tmp_path / "legacy-contracts.duckdb"
+    samples = [
+        (
+            "HT-CSV-EMPTY", None, "2026-05-16", "已登记.CSV",
+            b"contract_no,contract_amount,signed_date\nHT-CSV-EMPTY,,2026-05-16\n",
+        ),
+        ("HT-XLSX-EMPTY", None, "2026-05-16", "已登记.xlsx", xlsx),
+        ("HT-FILE-NODATE", "32.01", None, "缺列.csv", b"contract_no,contract_amount\nHT-FILE-NODATE,32.01\n"),
+        ("HT-SYNC-NODATE", "32.01", None, None, None),
+        ("HT-SYNC-DATED", "3.14", "2026-05-16", None, None),
+    ]
+    batch_ids: dict[str, int] = {}
+    with app.state.session_factory.begin() as db, duckdb.connect(str(backup), config={"threads": "1"}) as legacy:
+        legacy.execute(
+            "CREATE TABLE raw_contracts (source_system VARCHAR, raw_doc_no VARCHAR, ingest_batch_id BIGINT, "
+            "ingested_at TIMESTAMP, contract_no VARCHAR, contract_amount VARCHAR, signed_date VARCHAR)"
+        )
+        for number, amount, signed_on, filename, content in samples:
+            batch = IngestionBatch(
+                workspace_id=workspace, source_system="历史台账", target_table="raw_contracts",
+                row_count=1, status="completed", created_at=now, filename=filename,
+            )
+            db.add(batch)
+            db.flush()
+            batch_ids[number] = batch.id
+            legacy.execute("INSERT INTO raw_contracts VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                "历史台账", number, batch.id, now, number, amount, signed_on,
+            ])
+            if filename is not None and content is not None:
+                storage.put("raw-uploads", workspace, f"{batch.id}/original{Path(filename).suffix.lower()}", content)
     with app.state.session_factory.begin() as db:
-        migrated = IngestionBatch(workspace_id=workspace, source_system="旧仓同步", target_table="raw_contracts",
-                                  row_count=1, status="completed", created_at=now)
-        witnessed = IngestionBatch(workspace_id=workspace, source_system="旧仓同步", target_table="raw_contracts",
-                                   row_count=1, status="completed", created_at=now)
-        db.add_all([migrated, witnessed])
-        db.flush()
-        migrated_id = migrated.id
-        witnessed_id = witnessed.id
-        raw = RawWorkspace(db.connection(), workspace)
-        raw.land_records(
-            "raw_contracts", ("contract_no", "contract_amount"), migrated_id,
-            [("旧仓同步", "HT-LEGACY-NODATE", now, ("HT-LEGACY-NODATE", "32.01"))],
-            batch_fields=("contract_no", "contract_amount", "signed_date"), source_digest="0" * 64,
-        )
-        raw.land_records(
-            "raw_contracts", ("contract_no", "contract_amount", "signed_date"), witnessed_id,
-            [("旧仓同步", "HT-LEGACY-DATED", now, ("HT-LEGACY-DATED", "3.14", "2026-05-16"))],
-            source_digest="1" * 64,
-        )
-    old_incomplete = client.post(METRICS, headers=admin, json={
-        "metric_code": "contract_value", "name": "旧仓批次缺少签订日", "owner_user_id": user, "batch_id": migrated_id,
-        "positions": [{"department_id": sales, "candidate": "signed_amount"},
-                      {"department_id": accounting, "candidate": "positive_signed_amount"}],
-    })
-    assert_status(old_incomplete, 422)
-    create("contract_value", "signed_amount", "positive_signed_amount", witnessed_id)
+        assert migrate_source(db, workspace, backup, archives) == (len(samples), 0, 0)
+
+    for number in ("HT-FILE-NODATE", "HT-SYNC-NODATE"):
+        assert_status(client.post(METRICS, headers=admin, json={
+            "metric_code": "contract_value", "name": number, "owner_user_id": user, "batch_id": batch_ids[number],
+            "positions": [{"department_id": sales, "candidate": "signed_amount"},
+                          {"department_id": accounting, "candidate": "positive_signed_amount"}],
+        }), 422)
+    create("contract_value", "signed_amount", "positive_signed_amount", batch_ids["HT-SYNC-DATED"])
+    for number in ("HT-CSV-EMPTY", "HT-XLSX-EMPTY"):
+        old_card = create("contract_value", "signed_amount", "positive_signed_amount", batch_ids[number])
+        preview = client.get(f"{old_card}/preview", headers=approver, params={
+            "candidate": "signed_amount", "start_on": "2026-05-01", "end_on": "2026-05-31",
+        })
+        assert_status(preview, 200)
+        assert preview.json()["missing_rows"] == 1
+        assert preview.json()["points"] == [{"date": "2026-05-16", "value": None, "evidence_count": 0}]
 
 
 def test_ac02_custom_metric_uses_submitted_form_and_pins_definition(client_admin: tuple[TestClient, str]) -> None:  # noqa: F811
