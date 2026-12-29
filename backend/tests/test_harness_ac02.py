@@ -338,7 +338,10 @@ def test_high_risk_clock_reminds_and_escalates_once(case: Case):
 
 
 @pytest.mark.slow
-def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(case: Case, monkeypatch):
+@pytest.mark.parametrize("merge_before_retry", [False, True])
+def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(
+    case: Case, monkeypatch, merge_before_retry: bool,
+):
     commitment = prepare_commitment(case)
     (cash,) = proposals(case, "receivable", case.finance)["items"]
     owner = case.client.get(f"{API}/auth/me", headers=case.sales_director).json()["user_id"]
@@ -363,10 +366,14 @@ def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(
     class RetryNotice:
         def notify(self, notice) -> None:
             if notice.kind == "escalated" and notice.proposal_id == commitment["proposal_id"]:
-                attempts.append(notice.event_id)
+                attempts.append(notice)
                 if len(attempts) == 1:
+                    if merge_before_retry:
+                        raise ConnectionError("平台尚未收到升级通知")
                     case.notices.append(notice)
                     raise ConnectionError("模拟平台已登记，返回确认前断开")
+                if merge_before_retry:
+                    case.notices.append(notice)
                 return
             case.notices.append(notice)
 
@@ -382,9 +389,15 @@ def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(
             assert case.queue.fail(claim, "模拟回执连接中断", retryable=True)
             break
     assert len(attempts) == 1
+    if merge_before_retry:
+        assert_status(case.client.put(f"{source}/segments/01", headers=case.sales, json={
+            "shipped_quantity": 90, "signed_quantity": 1, "evidence_reference": "升级退避期间签收",
+        }), 200)
+        case.drain()
+        assert len(attempts) == 1
     case.advance(timedelta(minutes=1))
     case.drain()
-    assert attempts == [attempts[0], attempts[0]]
+    assert [notice.event_id for notice in attempts] == [attempts[0].event_id] * 2
     card_path = f"{API}/harness/proposals/{commitment['proposal_id']}"
     escalations = [notice for notice in case.notices if (
         notice.kind == "escalated" and notice.proposal_id == commitment["proposal_id"]
@@ -393,6 +406,9 @@ def test_department_supervisor_receives_readonly_escalation_until_scope_is_lost(
     copied = case.client.get(card_path, headers=case.chair)
     assert_status(copied, 200)
     payload = copied.json()
+    if merge_before_retry:
+        assert payload["version"] > attempts[0].version
+    assert escalations[0].version == payload["version"]
     assert payload["facts"]["订单号"] == "SO-002" and payload["actions"] == payload["options"] == []
     assert proposals(case, "commitment", case.chair)["items"][0]["facts"] == payload["facts"]
     assert_status(decide(case, payload, case.chair, "approve"), 404)

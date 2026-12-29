@@ -14,7 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine, make_url
 
 from app.core.config import Settings
-from app.infra.worker_queue import Task
+from app.infra.worker_queue import Queue, Task
+from app.modules.harness.worker import execute as consume_event
 
 SQLITE_MEMORY_URL = "sqlite+pysqlite:///:memory:"
 
@@ -38,6 +39,19 @@ def wait_for_template_indexes(client: TestClient, document_ids: set[int]) -> Non
             return
         assert monotonic() < deadline, f"模板中的资料索引未在 10 秒内完成，任务状态为 {rows}"
         sleep(0.05)
+
+
+def complete_template_events(client: TestClient) -> None:
+    """建模板时同步消费落仓和正式证据事件，快照继续拒绝携带在途任务。"""
+    app = client.app
+    assert isinstance(app, FastAPI)
+    queue = Queue(app.state.session_factory)
+    deadline = monotonic() + 30
+    while claim := queue.claim(kinds=("harness_event",)):
+        consume_event(app, queue, claim)
+        with queue.factory() as db:
+            assert db.get_one(Task, claim.id).state == "SUCCEEDED"
+        assert monotonic() < deadline, "模板事件未收敛"
 
 
 @dataclass(frozen=True)
@@ -185,6 +199,7 @@ def prepared_sqlite_case[Seed, Case](
     if key not in templates:
         with open_client() as client:
             prepared = provision(client)
+            complete_template_events(client)
             if memory:
                 app = client.app
                 assert isinstance(app, FastAPI)

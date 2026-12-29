@@ -395,7 +395,8 @@ class Decisions:
                 raise HTTPException(403, "当前账号缺少原单操作权限")
             return self.resolve(db, row, current, command, channel)
         except HTTPException as error:
-            if error.status_code in (401, 403, 409) and context.user_id is not None:
+            # IM 原卡与表单在外层回滚后按持久请求键统一记录入口与锁内拒绝。
+            if channel != "im" and error.status_code in (401, 403, 409) and context.user_id is not None:
                 db.info.setdefault(DENIALS, []).append((context.user_id, workspace, proposal_id))
             raise
 

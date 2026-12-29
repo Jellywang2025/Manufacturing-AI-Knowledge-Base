@@ -85,8 +85,20 @@ def stage_delivery(db: Session, decisions: Decisions, event: Outbox, now: dateti
     if cached is False:
         return None
     if isinstance(cached, dict):
+        version = int(cast(int, cached["version"]))
+        if cached["kind"] == "escalated":
+            # 退避期间同单可合并换版。只沿用同一周期的抄送人和事件键，不重复推进升级。
+            current = db.scalar(select(Proposal.version).where(
+                Proposal.id == event.proposal_id, Proposal.workspace_id == event.workspace_id,
+                Proposal.status == "pending", Proposal.level == "high",
+                Proposal.reminder_cycle == event.payload.get("cycle"),
+                Proposal.escalated_to_id == cached["recipient"],
+            ))
+            if current is None:
+                return None
+            version = current
         return Notification(
-            event.event_id, event.workspace_id, int(cast(int, event.proposal_id)), int(cast(int, cached["version"])),
+            event.event_id, event.workspace_id, int(cast(int, event.proposal_id)), version,
             int(cast(int, cached["recipient"])), cast(Literal["created", "reminder", "escalated", "transferred", "decided"], cached["kind"]),
         )
     row = db.scalar(select(Proposal).where(

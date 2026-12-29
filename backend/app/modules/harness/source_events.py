@@ -48,10 +48,11 @@ def changes_for(db: Session, row: object) -> list[Change]:
         return [(row.workspace_id, risk, None) for risk in RISKS]
     if isinstance(row, (FormalEvidence, ReviewFact, ContractLink, Document)):
         document = row.id if isinstance(row, Document) else row.document_id
-        workspace = connection.scalar(
-            select(Space.workspace_id).join(Document, Document.space_id == Space.id)
-            .where(Document.id == document)
-        )
+        query = select(Space.workspace_id).join(Document, Document.space_id == Space.id).where(Document.id == document)
+        if isinstance(row, (ReviewFact, Document)):
+            # 普通上传与候选识别不改变正式回款依据。证据产生、撤销和合同挂接另有独立事件。
+            query = query.where(select(FormalEvidence.id).where(FormalEvidence.document_id == document).exists())
+        workspace = connection.scalar(query)
         if workspace is not None:
             return [(workspace, "receivable", None)]
     return []
