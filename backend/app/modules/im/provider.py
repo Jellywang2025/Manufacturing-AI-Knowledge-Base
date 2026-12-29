@@ -120,6 +120,7 @@ class CardView:
     detail_url: str
     summary: str
     recommendation: str
+    needs_form_code: bool = False
 
 
 @dataclass(frozen=True, repr=False)

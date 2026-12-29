@@ -102,6 +102,8 @@ class ImCard(Base):
     send_claim: Mapped[str | None] = mapped_column(String(36))
     claim_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     send_credential: Mapped[str | None] = mapped_column(Text)
+    credential_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    form_code_key: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -119,6 +121,13 @@ class ImReceipt(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ImDeniedClick(Base):
+    __tablename__ = "im_denied_click"
+
+    card_id: Mapped[int] = mapped_column(ForeignKey("im_card.id"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(128), primary_key=True)
 
 
 class FormGrant(Base):

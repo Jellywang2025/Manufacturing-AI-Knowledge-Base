@@ -97,7 +97,7 @@ export function ImOAuthCallback({ api, platform, search, onLogin }: {
 
 type FormAction = 'reject' | 'exception';
 type Receipt = { message: string; refresh_status: string };
-type CardForm = { reference: string; provider: Platform; actions: FormAction[]; receipt?: Receipt | null };
+type CardForm = { reference: string; provider: Platform; actions: FormAction[]; receipt?: Receipt | null; needs_form_code?: boolean };
 
 export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: string; detail?: boolean }) {
   const path = detail ? `/im/cards/${handle}/detail/start` : `/im/forms/${handle}`;
@@ -106,6 +106,7 @@ export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: 
   const [pending, setPending] = useState(detail);
   const [needsAuth, setNeedsAuth] = useState(detail);
   const [receipt, setReceipt] = useState<Receipt>();
+  const [refresh, setRefresh] = useState(0);
   const [form] = Form.useForm<{ action: FormAction; reason: string; expires_on?: { format: (pattern: string) => string } }>();
   const action = Form.useWatch('action', form);
   const request = useRef<Promise<unknown> | null>(null);
@@ -125,6 +126,7 @@ export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: 
       void api<CardForm>(path, { signal: controller.signal }).then((view) => {
         if (alive) {
           setData(view);
+          setNeedsAuth(false);
           if (view.receipt) setReceipt(view.receipt);
         }
       }).catch((failure: unknown) => {
@@ -135,7 +137,7 @@ export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: 
       return () => { alive = false; controller.abort(); };
     }
     return () => { alive = false; };
-  }, [api, detail, path]);
+  }, [api, detail, path, refresh]);
 
   return <main className="login-page"><Card className="login-card" title={detail ? '查看原单与证据' : '提案处置'}>
     {data && <Typography.Text strong>{data.reference}</Typography.Text>}
@@ -149,7 +151,10 @@ export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: 
     {receipt && <Alert showIcon type={receipt.refresh_status === 'refreshed' ? 'success' : 'warning'}
       message={receipt.message} description={receipt.refresh_status === 'refreshed'
         ? '原卡已更新，可以返回聊天。' : '处置已提交，原卡刷新待确认。'} />}
-    {data && !receipt && <Form form={form} layout="vertical" scrollToFirstError
+    {data?.needs_form_code && !receipt && <Alert showIcon type="info" message="先在企微原卡点击「开启表单」"
+      description="取得回执凭据后重新打开此表单，也可点击下方重新检查。"
+      action={<Button size="small" onClick={() => { setError(undefined); setRefresh((value) => value + 1); }}>重新检查</Button>} />}
+    {data && !needsAuth && !data.needs_form_code && !receipt && <Form form={form} layout="vertical" scrollToFirstError
       initialValues={{ action: data.actions[0] }} onFinish={async (values) => {
         setPending(true);
         setError(undefined);
@@ -158,7 +163,10 @@ export function ImCardPage({ api, handle, detail = false }: { api: Api; handle: 
             action: values.action, reason: values.reason?.trim() || undefined,
             expires_on: values.action === 'exception' ? values.expires_on?.format('YYYY-MM-DD') : undefined,
           } }));
-        } catch (failure) { setError(errorMessage(failure)); }
+        } catch (failure) {
+          if (failure instanceof ApiError && failure.status === 401) setNeedsAuth(true);
+          setError(errorMessage(failure));
+        }
         finally { setPending(false); }
       }}>
       <Form.Item label="处置动作" name="action" rules={[{ required: true }]}>

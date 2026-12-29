@@ -8,7 +8,7 @@
   {"key":"CM-2713","risk":"commitment","first":{"at":"2026-10-07T01:00:00Z","metrics":{"priority":false,"days_late":"12","promise_invalid":true}}},
   {"key":"CM-2714","risk":"commitment","first":{"at":"2026-10-08T01:00:00Z","metrics":{"priority":true,"days_late":"0","promise_invalid":false}}},
   {"key":"CM-2715","risk":"commitment","first":{"at":"2026-10-09T01:00:00Z","metrics":{"priority":true}}},
-  {"key":"RC-2801","risk":"receivable","first":{"at":"2026-10-10T01:00:00Z","metrics":{"amount_due":"250000","days_overdue":"7"}},"submissions":3},
+  {"key":"RC-2801","risk":"receivable","first":{"at":"2026-10-10T01:00:00Z","metrics":{"amount_due":"250000","days_overdue":"7"}},"follow_up":{"at":"2026-10-10T03:00:00Z","metrics":{"amount_due":"250000","days_overdue":"7"}},"submissions":3},
   {"key":"RC-2802","risk":"receivable","first":{"at":"2026-10-11T01:00:00Z","metrics":{"amount_due":"360000","days_overdue":"11"}},"follow_up":{"at":"2026-10-11T03:00:00Z","metrics":{"amount_due":"0","days_overdue":"11"}},"submissions":2},
   {"key":"RC-2803","risk":"receivable","first":{"at":"2026-10-12T01:00:00Z","metrics":{"amount_due":"125000","days_overdue":"2"}},"old_card":true},
   {"key":"RC-2804","risk":"receivable","first":{"at":"2026-10-13T01:00:00Z","metrics":{"days_overdue":"22"}}},

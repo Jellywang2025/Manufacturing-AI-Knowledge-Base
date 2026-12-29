@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -32,4 +32,15 @@ test('轻表单显示业务成功和回执失败，避免用户误以为需要�
   expect(await screen.findByText('已驳回，待重新核算')).toBeVisible();
   expect(screen.getByText('处置已提交，原卡刷新待确认。')).toBeVisible();
   expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
+});
+
+test('企微缺少凭据时引导返回原卡，重新检查后允许正常提交', async () => {
+  const view = { reference: '销售订单 HX-902', provider: 'wecom', actions: ['reject'] };
+  const read = vi.fn().mockResolvedValueOnce({ ...view, needs_form_code: true })
+    .mockResolvedValueOnce({ ...view, needs_form_code: false });
+  render(<ImCardPage api={read as Api} handle={handle} />);
+  expect(await screen.findByText('先在企微原卡点击「开启表单」')).toBeVisible();
+  expect(screen.queryByRole('button', { name: '提交处置' })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
+  expect(await screen.findByRole('button', { name: '提交处置' })).toBeVisible();
 });

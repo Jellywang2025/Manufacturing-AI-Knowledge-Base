@@ -271,26 +271,28 @@ class Dingtalk(VendorHttp):
     def tenant_token(self) -> str:
         return self.call(
             "POST",
-            DING + "/v1.0/oauth2/accessToken",
+            DING + "/v1.0/oauth2/" + quote(self.config.tenant, safe="") + "/token",
             data={
-                "appKey": self.config.app,
-                "appSecret": self.config.secret,
+                "client_id": self.config.app,
+                "client_secret": self.config.secret,
+                "grant_type": "client_credentials",
             },
-        )["accessToken"]
+        )["access_token"]
 
     def authorize(self, state: str) -> str:
         return oauth_url(
             "https://login.dingtalk.com/oauth2/auth",
             client_id=self.config.app,
             response_type="code",
-            scope="openid",
+            scope="openid corpid",
+            corpId=self.config.tenant,
             prompt="consent",
             redirect_uri=self.config.redirect,
             state=state,
         )
 
     def identity(self, code: str) -> str:
-        token = self.call(
+        authorization = self.call(
             "POST",
             DING + "/v1.0/oauth2/userAccessToken",
             data={
@@ -299,7 +301,10 @@ class Dingtalk(VendorHttp):
                 "clientSecret": self.config.secret,
                 "code": code,
             },
-        )["accessToken"]
+        )
+        if authorization.get("corpId") != self.config.tenant:
+            raise IdentityDenied()
+        token = authorization["accessToken"]
         member = self.call(
             "GET", DING + "/v1.0/contact/users/me", headers={"x-acs-dingtalk-access-token": token}
         )
@@ -506,6 +511,10 @@ class Wecom(VendorHttp):
                 button_list=[{"text": "批准生效", "style": 1, "key": f"approve-{view.handle}"}],
             )
             if view.form_url:
+                if view.needs_form_code:
+                    card["button_list"].append(
+                        {"text": "开启表单", "style": 2, "key": f"open-form-{view.handle}"}
+                    )
                 card["button_list"].append(
                     {
                         "type": 1,

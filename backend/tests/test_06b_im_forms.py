@@ -2,9 +2,12 @@
 
 import json
 from base64 import b64encode
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, timedelta
 from secrets import token_bytes
+from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -21,7 +24,9 @@ from app.decision_ports import (
     ProposalCard,
     Provider,
 )
-from tests.im_security_06b.platforms import Platform, SentCard, Settings, click
+from app.modules.im.provider import PlatformError
+from app.modules.system.models import WebSessionRevocation
+from tests.im_security_06b.platforms import Click, Platform, SentCard, Settings, click
 from tests.test_06b_im_security_contract import (
     API,
     IM,
@@ -34,7 +39,9 @@ from tests.test_06b_im_security_contract import (
 )
 from tests.test_06b_im_security_contract import app as _protected_app
 from tests.test_system_contract import (
+    AUDIT_LOGS,
     EMPLOYEE_PASSWORD,
+    PublicResponse,
     assert_status,
     create_department,
     create_employee,
@@ -85,8 +92,34 @@ class DecisionObserver:
 
 class CardPlatform(Platform):
     update_offline = False
+    receipt_started: Event | None = None
+    release_receipt: Event | None = None
+    revoke_session: Callable[[], None] | None = None
+    org_matches = True
+    omit_oauth_org = False
 
     def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1.0/oauth2/{self.config.tenant}/token":
+            return (
+                httpx.Response(200, json={"access_token": "ding-contract"})
+                if self.org_matches
+                else httpx.Response(400, json={"code": "unauthorized.client"})
+            )
+        if (
+            self.receipt_started is not None
+            and request.method == "PATCH"
+            and request.url.path.startswith("/open-apis/im/v1/messages/")
+        ):
+            content = json.loads(json.loads(request.content)["content"])
+            if content["header"]["title"]["content"] == "处置回执":
+                self.receipt_started.set()
+                assert self.release_receipt is not None and self.release_receipt.wait(8)
+        if (
+            self.revoke_session is not None
+            and request.url.path == "/open-apis/contact/v3/departments/0/children"
+        ):
+            self.revoke_session()
+            self.revoke_session = None
         if self.update_offline and request.url.path in {
             "/v1.0/card/instances",
             "/cgi-bin/message/update_template_card",
@@ -98,6 +131,11 @@ class CardPlatform(Platform):
                 self.sent.append(SentCard("readonly-cc", payload))
                 return httpx.Response(200, json={"errcode": 0, "msgid": "readonly-cc"})
         response = super().respond(request)
+        if request.url.path == "/v1.0/oauth2/userAccessToken":
+            payload = response.json()
+            if self.omit_oauth_org:
+                payload.pop("corpId", None)
+            return httpx.Response(200, json=payload)
         if request.url.path == "/cgi-bin/message/send":
             return httpx.Response(
                 200, json={**response.json(), "response_code": "synthetic-one-use-code"}
@@ -313,3 +351,269 @@ def test_ac03_readonly_escalation_is_still_delivered(im_app: App, kind: Provider
         assert sent.body["template_card"]["card_type"] == "text_notice"
         assert "button_list" not in sent.body["template_card"]
     assert observer.commands == []
+
+
+def _post_click(
+    app: App, config_id: int, platform: CardPlatform, sent: SentCard, action: str, *, value=None
+) -> tuple[PublicResponse, Click]:
+    envelope = click(
+        platform.config, platform.active.external_id, sent.message, action, value=value
+    )
+    result = app.client.post(
+        f"{IM}/callbacks/{platform.config.provider}/{config_id}",
+        content=envelope.body,
+        headers=envelope.headers,
+        params=envelope.query,
+    )
+    return result, envelope
+
+
+def _form_path(sent: SentCard) -> str:
+    return (
+        API
+        + urlsplit(
+            next(
+                button["url"]
+                for button in sent.body["template_card"]["button_list"]
+                if button.get("type") == 1
+            )
+        ).path
+    )
+
+
+def _form_login(app: App, path: str, platform: CardPlatform) -> None:
+    launched = app.client.get(path + "/start")
+    assert_status(launched, 200)
+    state = parse_qs(urlsplit(launched.json()["authorization_url"]).query)["state"][0]
+    assert_status(
+        oauth_callback(app, platform.config.provider, state, platform.code(platform.active)), 200
+    )
+
+
+@pytest.mark.parametrize("action", ["reject", "exception"])
+def test_ac03_wecom_replaced_card_can_prepare_code_and_complete_form(
+    im_app: App, action: str
+) -> None:
+    config = replace(Settings.example("wecom"), key=b64encode(token_bytes(32)).decode().rstrip("="))
+    platform = CardPlatform(config)
+    site, config_id, observer, original = setup_card(im_app, platform)
+    _form_login(im_app, _form_path(original), platform)
+    old = observer.card
+    observer.card = old.model_copy(update={"version": 2, "fact_version": "fact-2"})
+    im_app.app.state.im.notify(
+        Notification("im-wecom-v2", site, old.proposal_id, 2, old.assignee_id, "created")
+    )
+    ((_endpoint, body),) = platform.updates
+    current = SentCard(original.message, body)
+    path = _form_path(current)
+    assert_status(im_app.client.get(path), 401)  # 相同浏览器已有另一张卡的合法凭据。
+    _form_login(im_app, path, platform)
+    view = im_app.client.get(path)
+    assert_status(view, 200)
+    assert view.json()["needs_form_code"] is True
+    assert_status(
+        im_app.client.post(
+            path,
+            json={"action": "reject", "reason": "还未取码"},
+            headers={"Origin": "https://testserver"},
+        ),
+        409,
+    )
+    (unlock,) = [
+        button["key"]
+        for button in body["template_card"]["button_list"]
+        if button["text"] == "开启表单"
+    ]
+    first, proof = _post_click(im_app, config_id, platform, current, unlock)
+    assert_status(first, 200)
+    duplicate = im_app.client.post(
+        f"{IM}/callbacks/wecom/{config_id}",
+        content=proof.body,
+        headers=proof.headers,
+        params=proof.query,
+    )
+    assert_status(duplicate, 200)
+    assert observer.commands == [] and len(platform.updates) == 1
+    form = {"action": action, "reason": "成套件按客户书面确认分批签收"}
+    if action == "exception":
+        form["expires_on"] = (date.today() + timedelta(days=23)).isoformat()
+    result = im_app.client.post(path, json=form, headers={"Origin": "https://testserver"})
+    assert_status(result, 200)
+    assert result.json()["refresh_status"] == "refreshed"
+    assert platform.updates[-1][1]["response_code"] == proof.response_code
+    assert len(platform.sent) == 1 and len(observer.commands) == 1
+
+
+def test_ac03_old_receipt_cannot_overtake_original_card_replacement(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("feishu"))
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    original = observer.card
+    platform.receipt_started, platform.release_receipt = Event(), Event()
+    latest = Notification(
+        "im-card-new", site, original.proposal_id, 2, original.assignee_id, "created"
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            _post_click,
+            im_app,
+            config_id,
+            platform,
+            sent,
+            "approve",
+            value=sent.feishu_value("approve"),
+        )
+        try:
+            assert platform.receipt_started.wait(5)
+            observer.card = original.model_copy(update={"version": 2, "fact_version": "fact-2"})
+            with pytest.raises(PlatformError):
+                im_app.app.state.im.notify(latest)
+        finally:
+            platform.release_receipt.set()
+        assert_status(pending.result(timeout=8)[0], 200)
+    platform.receipt_started = None
+    im_app.app.state.im.notify(latest)
+    assert len(platform.sent) == 1 and len(platform.updates) == 2
+    assert SentCard(sent.message, platform.updates[-1][1]).feishu_value(
+        "approve"
+    ) != sent.feishu_value("approve")
+
+
+def test_ac03_known_revoked_callback_adds_one_denial_audit(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("feishu"))
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    row = im_app.client.get(f"{IM}/employees?provider=feishu", headers=im_app.auth(site)).json()[
+        "items"
+    ]
+    employee = next(entry for entry in row if entry["external_id"] == platform.active.external_id)
+    assert_status(
+        im_app.client.post(f"{IM}/employees/{employee['id']}/disable", headers=im_app.auth(site)),
+        200,
+    )
+    result, proof = _post_click(
+        im_app, config_id, platform, sent, "approve", value=sent.feishu_value("approve")
+    )
+    assert_status(result, 403)
+    assert_status(
+        im_app.client.post(
+            f"{IM}/callbacks/feishu/{config_id}",
+            content=proof.body,
+            headers=proof.headers,
+            params=proof.query,
+        ),
+        403,
+    )
+    records = im_app.client.get(
+        AUDIT_LOGS, headers=im_app.auth(site), params={"action": "harness.decision.denied"}
+    ).json()
+    (record,) = records
+    assert record["resource_id"] == observer.card.proposal_id
+    assert observer.commands == [] and platform.updates == []
+
+
+def test_ac03_sync_loses_authority_during_directory_request_and_leaves_terminal_history(
+    im_app: App,
+) -> None:
+    site = workspace(im_app, "im-sync-revocation")
+    platform = CardPlatform(Settings.example("feishu"))
+    configure(im_app, site, platform)
+    admin = im_app.app.state.session_tokens.session(im_app.token)
+
+    def revoke() -> None:
+        with im_app.sessions.begin() as db:
+            db.add(WebSessionRevocation(identifier=admin.identifier, expires_at=admin.expires_at))
+
+    platform.revoke_session = revoke
+    denied = im_app.client.post(f"{IM}/providers/feishu/sync", headers=im_app.auth(site))
+    assert_status(denied, 401, 403)
+    with im_app.sessions() as db:
+        from sqlalchemy import select
+
+        from app.modules.im.models import ImHistory
+
+        assert db.scalar(select(ImHistory.status).where(ImHistory.kind == "sync")) == "cancelled"
+
+
+def test_ac03_dingtalk_wrong_tenant_cannot_synchronize(im_app: App) -> None:
+    site = workspace(im_app, "im-foreign-tenant")
+    platform = CardPlatform(Settings.example("dingtalk"))
+    configure(im_app, site, platform)
+    platform.org_matches = False
+    assert_status(
+        im_app.client.post(f"{IM}/providers/dingtalk/sync", headers=im_app.auth(site)), 502
+    )
+    assert (
+        im_app.client.get(f"{IM}/employees?provider=dingtalk", headers=im_app.auth(site)).json()[
+            "items"
+        ]
+        == []
+    )
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_ac03_dingtalk_oauth_rejects_missing_or_mismatched_selected_org(
+    im_app: App, missing: bool
+) -> None:
+    platform = CardPlatform(Settings.example("dingtalk"))
+    site, _, _, _ = setup_card(im_app, platform)
+    start = im_app.client.get(f"{IM}/oauth/dingtalk/start", params={"workspace_id": site})
+    assert_status(start, 200)
+    params = parse_qs(urlsplit(start.json()["authorization_url"]).query)
+    assert params["scope"] == ["openid corpid"] and params["corpId"] == [platform.config.tenant]
+    platform.omit_oauth_org = missing
+    before = len(platform.calls)
+    assert_status(
+        oauth_callback(
+            im_app,
+            "dingtalk",
+            params["state"][0],
+            platform.code(platform.active, cross_tenant=not missing),
+        ),
+        403,
+    )
+    assert platform.calls[before:] == [("POST", "/v1.0/oauth2/userAccessToken")]
+
+
+def test_ac03_second_active_card_can_reauthorize_in_same_browser(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("wecom"))
+    site, _, observer, first = setup_card(im_app, platform)
+    first_path = _form_path(first)
+    _form_login(im_app, first_path, platform)
+    card = observer.card.model_copy(update={"proposal_id": 2, "object_id": "TEST-AR-102"})
+    observer.card = card
+    im_app.app.state.im.notify(
+        Notification("im-second-active", site, card.proposal_id, 1, card.assignee_id, "created")
+    )
+    _, second = platform.sent
+    path = _form_path(second)
+    assert_status(im_app.client.get(first_path), 200)
+    assert_status(im_app.client.get(path), 401)
+    _form_login(im_app, path, platform)
+    assert im_app.client.get(path).json()["needs_form_code"] is False
+
+
+def test_ac03_known_distinct_click_after_committed_receipt_is_audited(im_app: App) -> None:
+    platform = CardPlatform(Settings.example("feishu"))
+    site, config_id, observer, sent = setup_card(im_app, platform)
+    first, _ = _post_click(
+        im_app, config_id, platform, sent, "approve", value=sent.feishu_value("approve")
+    )
+    assert_status(first, 200)
+    second, proof = _post_click(
+        im_app, config_id, platform, sent, "approve", value=sent.feishu_value("approve")
+    )
+    assert_status(second, 409)
+    assert_status(
+        im_app.client.post(
+            f"{IM}/callbacks/feishu/{config_id}",
+            content=proof.body,
+            headers=proof.headers,
+            params=proof.query,
+        ),
+        409,
+    )
+    history = im_app.client.get(
+        AUDIT_LOGS, headers=im_app.auth(site), params={"action": "harness.decision.denied"}
+    )
+    (denial,) = history.json()
+    assert denial["resource_id"] == observer.card.proposal_id
+    assert len(observer.commands) == 1 and len(platform.updates) == 1

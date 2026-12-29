@@ -33,7 +33,7 @@ const labels: Record<string, string> = {
   provider: '平台配置', sync: '组织同步', binding: '员工绑定', delivery: '原卡投递', receipt: '原卡回执',
   replay: '回放与影子', sandbox: '华兴联调', awaiting_config: '待配置', enabled: '已启用', disabled: '已停用',
   pending: '待激活', active: '已激活', succeeded: '已完成', running: '同步中', superseded: '已被新批次取代',
-  failed: '失败', sent: '已送达', refreshed: '已刷新', uncertain: '待核实', expired: '凭证已过期',
+  failed: '失败', cancelled: '已取消', sent: '已送达', refreshing: '刷新中', refreshed: '已刷新', uncertain: '待核实', expired: '凭证已过期',
   review_required: '待人工核实', read_latest: '请查看最新提案', passed: '已通过', unavailable: '不可刷新',
 };
 const showStatus = (value: string) => <Tag color={['succeeded', 'active', 'refreshed', 'passed'].includes(value)
@@ -335,7 +335,9 @@ function ImHistory({ context, workspace }: { context: PageContext; workspace: nu
         <HistoryData values={detail.data.detail} />
         {detail.data.kind === 'receipt' && detail.data.status === 'failed' && typeof detail.data.detail.receipt_id === 'number'
           && <Button loading={mutate.isPending} onClick={() => mutate.mutate(`/im/receipts/${detail.data?.detail.receipt_id}/refresh`)}>重试原卡刷新</Button>}
-        {detail.data.kind === 'delivery' && detail.data.status === 'failed' && typeof detail.data.detail.card_id === 'number'
+        {detail.data.kind === 'delivery' && (detail.data.status === 'failed'
+          || (detail.data.status === 'review_required' && typeof detail.data.detail.replaces_id === 'number'))
+          && typeof detail.data.detail.card_id === 'number'
           && <Button loading={mutate.isPending} onClick={() => mutate.mutate(`/im/deliveries/${detail.data?.detail.card_id}/retry`)}>重试原卡投递</Button>}
       </Space>}
     </Drawer>
@@ -344,7 +346,8 @@ function ImHistory({ context, workspace }: { context: PageContext; workspace: nu
 
 export function HistoryData({ values }: { values: Record<string, unknown> }) {
   return <Descriptions column={1} size="small" bordered items={Object.entries(values).map(([key, value]) => ({
-    key, label: ({ before: '变更前', after: '变更后', summary: '评测摘要', cases: '评测明细',
+    key, label: ({ before: '变更前', after: '变更后', summary: '评测摘要', cases: '评测明细', dataset: '输入材料',
+      observations_sha256: '观察快照摘要', expert_sha256: '专家对照摘要', first_rule: '首次规则', submit_rule: '提交时规则',
       employees: '员工数', departments: '部门数', disabled: '停用成员数', mode: '评测模式',
       total: '总单数', false_triggers: '误触发', duplicate_executions: '重复误执行', stale_executions: '过期误执行',
       agreement_rate: '方向一致率', groups: '对照组', direction: '建议方向', expert_direction: '专家方向',

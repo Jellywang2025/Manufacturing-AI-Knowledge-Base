@@ -1,19 +1,22 @@
-from datetime import datetime, timedelta
-from typing import Any, cast
+from datetime import datetime
+from secrets import token_hex
 
 from fastapi import FastAPI, HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.decision_ports import DecisionReceipt, Notification
 from app.modules.im.adapters import provider
-from app.modules.im.delivery import WECOM_RECEIPT_WINDOW
+from app.modules.im.delivery import (
+    SEND_LEASE,
+    WECOM_RECEIPT_WINDOW,
+    finish_update_slot,
+    update_slot,
+)
 from app.modules.im.models import ImCard, ImConfig, ImEmployee, ImReceipt
 from app.modules.im.organization import binding_context, history
 from app.modules.im.provider import Credentials, PlatformError
 from app.modules.system.models import as_utc, utc_now
-
-REFRESH_LEASE = timedelta(seconds=35)
 
 
 def enqueue(
@@ -26,14 +29,14 @@ def enqueue(
     callback_code: str | None = None,
     callback_at: datetime | None = None,
 ) -> ImReceipt:
-    expires = None
-    protected = card.send_credential
-    card.send_credential = None
+    protected, expires = card.send_credential, card.credential_expires_at
     if callback_code is not None and callback_at is not None:
+        if protected and app.state.credential_cipher.decrypt(protected) == callback_code:
+            card.send_credential, card.credential_expires_at = None, None
         protected = app.state.credential_cipher.encrypt(callback_code)
         expires = callback_at + WECOM_RECEIPT_WINDOW
-    elif protected is not None and card.sent_at is not None:
-        expires = as_utc(card.sent_at) + WECOM_RECEIPT_WINDOW
+    else:
+        card.send_credential, card.credential_expires_at = None, None
     receipt = ImReceipt(
         config_id=card.config_id,
         card_id=card.id,
@@ -65,18 +68,30 @@ def enqueue(
 def refreshed(app: FastAPI, receipt_id: int) -> str:
     sessions: sessionmaker[Session] = app.state.session_factory
     with sessions() as db:
-        receipt = db.get(ImReceipt, receipt_id, with_for_update=True)
-        if receipt is None:
+        card_id = db.scalar(select(ImReceipt.card_id).where(ImReceipt.id == receipt_id))
+        if card_id is None:
             return "unavailable"
-        card = db.get(ImCard, receipt.card_id)
-        config = db.get(ImConfig, receipt.config_id)
-        if card is None or config is None or not card.remote_id:
+        card = db.get(ImCard, card_id, with_for_update=True, populate_existing=True)
+        receipt = db.get(ImReceipt, receipt_id, with_for_update=True, populate_existing=True)
+        if card is None or receipt is None:
             return "unavailable"
-        active_attempt = receipt.status == "refreshing"
-        if active_attempt and utc_now() - as_utc(receipt.updated_at) < REFRESH_LEASE:
-            return "refreshing"
         if receipt.status not in {"pending", "failed", "refreshing"}:
             return receipt.status
+        config = db.get(ImConfig, receipt.config_id)
+        if config is None:
+            return "unavailable"
+        if card.status == "superseded" or not card.remote_id:
+            _status(db, receipt, card, "superseded")
+            db.commit()
+            return "superseded"
+        now = utc_now()
+        slot = update_slot(card, now)
+        if slot == "busy":
+            return "refreshing"
+        if slot == "uncertain":
+            _status(db, receipt, card, "uncertain")
+            db.commit()
+            return "uncertain"
         employee = db.get(ImEmployee, card.employee_id, populate_existing=True)
         status = "refreshing"
         try:
@@ -90,67 +105,48 @@ def refreshed(app: FastAPI, receipt_id: int) -> str:
             binding_context(db, config, employee)
         except HTTPException:
             status = "unavailable"
-        if config.provider == "wecom" and status == "refreshing":
-            if active_attempt:
-                status = "uncertain"
-            elif (
+        if (
+            config.provider == "wecom"
+            and status == "refreshing"
+            and (
                 not receipt.credential
                 or not receipt.expires_at
-                or as_utc(receipt.expires_at) <= utc_now()
-            ):
-                status = "expired"
+                or as_utc(receipt.expires_at) <= now
+            )
+        ):
+            status = "expired"
         _status(db, receipt, card, status)
         if status != "refreshing" or employee is None:
             db.commit()
             return status
-        started = receipt.updated_at
+        claim = token_hex(16)
+        card.send_claim, card.claim_until = claim, now + SEND_LEASE
         credentials = Credentials.read(config, app.state.credential_cipher)
         remote_id, member = card.remote_id, employee.external_id
         message = str(receipt.payload["message"])
         credential = (
             app.state.credential_cipher.decrypt(receipt.credential) if receipt.credential else None
         )
-        detail = {
-            "receipt_id": receipt.id,
-            "proposal_id": card.proposal_id,
-            "result": receipt.payload["status"],
-        }
-        workspace, config_id, reference = card.workspace_id, card.config_id, card.reference
         db.commit()
     status = "refreshed"
     try:
         provider(app, credentials).refresh(remote_id, member, message, credential)
     except PlatformError as error:
-        status = "uncertain" if credentials.provider == "wecom" and error.uncertain else "failed"
+        status = "uncertain" if error.uncertain else "failed"
     except (AttributeError, KeyError, TypeError, ValueError):
-        status = "uncertain" if credentials.provider == "wecom" else "failed"
+        status = "uncertain"
     with sessions() as db:
-        changed = db.execute(
-            update(ImReceipt)
-            .where(
-                ImReceipt.id == receipt_id,
-                ImReceipt.status == "refreshing",
-                ImReceipt.updated_at == started,
-            )
-            .values(
-                status=status,
-                updated_at=utc_now(),
-                **({"credential": None} if status == "refreshed" else {}),
-            )
-            .returning(ImReceipt.id)
-        ).scalar_one_or_none()
-        if changed is not None:
-            history(
-                db,
-                workspace,
-                None,
-                "receipt",
-                reference,
-                status,
-                cast(dict[str, Any], detail),
-                config_id,
-            )
-        db.commit()
+        card = db.get(ImCard, card_id, with_for_update=True)
+        receipt = db.get(ImReceipt, receipt_id, with_for_update=True)
+        if (
+            card is not None
+            and receipt is not None
+            and finish_update_slot(card, claim, uncertain=status == "uncertain")
+        ):
+            if status in {"refreshed", "uncertain"}:
+                receipt.credential = None
+            _status(db, receipt, card, status)
+            db.commit()
     return status
 
 
@@ -209,5 +205,7 @@ def refresh_decided(app: FastAPI, notice: Notification) -> None:
                 )
             pending.append(receipt.id)
         db.commit()
-    if any(status == "failed" for status in [refreshed(app, id_) for id_ in pending]):
+    if any(
+        status in {"failed", "refreshing"} for status in [refreshed(app, id_) for id_ in pending]
+    ):
         raise PlatformError()

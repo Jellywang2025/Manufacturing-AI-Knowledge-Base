@@ -15,6 +15,7 @@ _TABLES = (
     "im_employee",
     "im_history",
     "im_card",
+    "im_denied_click",
     "im_oauth_state",
     "im_receipt",
     "im_form_grant",
@@ -145,6 +146,8 @@ def upgrade() -> None:
         sa.Column("send_claim", sa.String(length=36), nullable=True),
         sa.Column("claim_until", sa.DateTime(timezone=True), nullable=True),
         sa.Column("send_credential", sa.Text(), nullable=True),
+        sa.Column("credential_expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("form_code_key", sa.String(length=128), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(["replaces_id"], ["im_card.id"]),
@@ -171,6 +174,13 @@ def upgrade() -> None:
     )
     op.create_index(
         "ix_im_card_workspace_status", "im_card", ["workspace_id", "status", "id"], unique=False
+    )
+    op.create_table(
+        "im_denied_click",
+        sa.Column("card_id", sa.Integer(), nullable=False),
+        sa.Column("request_key", sa.String(length=128), nullable=False),
+        sa.ForeignKeyConstraint(["card_id"], ["im_card.id"]),
+        sa.PrimaryKeyConstraint("card_id", "request_key"),
     )
     op.create_table(
         "im_oauth_state",

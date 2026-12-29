@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from secrets import token_hex
 from typing import cast
 from urllib.parse import urlsplit
@@ -20,6 +20,30 @@ SEND_LEASE = timedelta(seconds=35)
 # 飞书消息 UUID 在一小时内去重，超过该窗口的未知送达结果需要人工核对。
 SAFE_RESEND = timedelta(minutes=50)
 WECOM_RECEIPT_WINDOW = timedelta(hours=24)
+
+
+def update_slot(card: ImCard, now: datetime) -> str | None:
+    if card.send_claim is None:
+        return None
+    return "busy" if card.claim_until and as_utc(card.claim_until) > now else "uncertain"
+
+
+def finish_update_slot(card: ImCard, claim: str, *, uncertain: bool) -> bool:
+    if card.send_claim != claim:
+        return False
+    # 等不到明确结果时保留占位，防止尚在途的旧更新覆盖新版。
+    if not uncertain:
+        card.send_claim = None
+    card.claim_until = None
+    return True
+
+
+def has_refresh_code(card: ImCard, now: datetime) -> bool:
+    return bool(
+        card.send_credential
+        and card.credential_expires_at
+        and as_utc(card.credential_expires_at) > now
+    )
 
 
 def origin(redirect: str) -> str:
@@ -88,7 +112,7 @@ class Delivery:
             card = db.get(ImCard, card_id)
             if card is None or card.workspace_id != workspace:
                 raise HTTPException(404, "投递记录不存在")
-            if card.status not in {"failed", "uncertain", "sending"}:
+            if card.status not in {"failed", "uncertain", "sending", "review_required"}:
                 return card.status
             notice = Notification(
                 f"im-card-retry:{card.id}",
@@ -167,6 +191,8 @@ class Delivery:
             previous = next(
                 (old for old in rows if old.version < notice.version and old.remote_id), None
             )
+            if previous is not None and update_slot(previous, now) == "busy":
+                raise PlatformError()
             if row is None:
                 row = ImCard(
                     config_id=config.id,
@@ -191,7 +217,10 @@ class Delivery:
                 or row.binding_revision != employee.revision
             ):
                 return
-            if row.status in {"review_required", "read_latest"}:
+            if row.status == "read_latest" or (
+                row.status == "review_required"
+                and (previous is None or update_slot(previous, now) is not None)
+            ):
                 return
             if previous is None and (
                 row.status in {"sending", "uncertain"}
@@ -206,6 +235,14 @@ class Delivery:
                 return
             protected = None
             if previous is not None:
+                if update_slot(previous, now) == "uncertain":
+                    _needs_review(
+                        db,
+                        row,
+                        "review_required",
+                        "原卡的上一次更新结果待核实，请查看工作台最新提案",
+                    )
+                    return
                 if (
                     previous.employee_id != employee.id
                     or previous.binding_revision != employee.revision
@@ -215,11 +252,7 @@ class Delivery:
                     )
                     return
                 if config.provider == "wecom":
-                    if (
-                        not previous.send_credential
-                        or previous.sent_at is None
-                        or as_utc(previous.sent_at) + WECOM_RECEIPT_WINDOW <= now
-                    ):
+                    if not has_refresh_code(previous, now):
                         _needs_review(
                             db, row, "read_latest", "原卡刷新凭证不可用，请从原卡查看工作台最新提案"
                         )
@@ -230,6 +263,8 @@ class Delivery:
             replace_id = previous.id if previous is not None else None
             claim = token_hex(16)
             row.status, row.send_claim, row.claim_until = "sending", claim, now + SEND_LEASE
+            if previous is not None:
+                previous.send_claim, previous.claim_until = claim, row.claim_until
             db.flush()
             existing_id = row.id
             credentials = Credentials.read(config, self.app.state.credential_cipher)
@@ -242,9 +277,6 @@ class Delivery:
             title = "交期承诺待拍板" if card.risk == "commitment" else "回款风险待拍板"
             if not actions:
                 title = "交期承诺升级提醒" if card.risk == "commitment" else "回款风险升级提醒"
-            if previous is not None and config.provider == "wecom":
-                # 企微整卡替换会消耗旧凭证。新版批准按钮会取得本次点击的新凭证。
-                row.actions = [action for action in actions if action == "approve"]
             summary = card.facts.get("summary")
             recommendation = card.options[0].get("label") if card.options else None
             view = CardView(
@@ -259,6 +291,7 @@ class Delivery:
                 base + f"/im/cards/{row.handle}/detail",
                 summary[:140] if isinstance(summary, str) else "",
                 recommendation[:80] if isinstance(recommendation, str) else "",
+                needs_form_code=previous is not None and config.provider == "wecom",
             )
             db.commit()
         try:
@@ -301,17 +334,20 @@ class Delivery:
                 db.get(ImCard, replace_id, with_for_update=True) if replace_id is not None else None
             )
             if previous is not None:
+                finish_update_slot(previous, claim, uncertain=status == "uncertain")
                 if result is not None:
                     previous.remote_id, previous.status = None, "superseded"
                     db.flush()
                 elif restore_credential is not None:
                     previous.send_credential = restore_credential
             if result is not None:
-                card.remote_id, card.sent_at = result.id, utc_now()
+                sent_at = utc_now()
+                card.remote_id, card.sent_at = result.id, sent_at
                 if result.credential:
                     card.send_credential = self.app.state.credential_cipher.encrypt(
                         result.credential
                     )
+                    card.credential_expires_at = sent_at + WECOM_RECEIPT_WINDOW
             history(
                 db,
                 card.workspace_id,
@@ -342,6 +378,7 @@ def _needs_review(db: Session, card: ImCard, status: str, reason: str) -> None:
         {
             "card_id": card.id,
             "proposal_id": card.proposal_id,
+            "replaces_id": card.replaces_id,
             "reason": reason,
             "inbox_path": "/business/inbox",
         },

@@ -457,6 +457,7 @@ def sync_directory(db: Session, admin: PermissionContext, request: Request, kind
     credentials = Credentials.read(row, request.app.state.credential_cipher)
     run = history(db, workspace, admin.user_id, "sync", f"{kind} 通讯录同步", "running", {}, row.id)
     db.commit()
+    run_id = run.id
     try:
         directory = provider(request.app, credentials).directory()
     except (PlatformError, KeyError, AttributeError, TypeError, ValueError):
@@ -464,7 +465,16 @@ def sync_directory(db: Session, admin: PermissionContext, request: Request, kind
         run.detail = {"message": "平台通讯录读取失败，可重新同步"}
         db.commit()
         raise HTTPException(502, "平台通讯录读取失败，可重新同步") from None
-    _lock_workspace(db, admin)
+    try:
+        _lock_workspace(db, admin)
+    except HTTPException:
+        db.rollback()
+        original = db.get(ImHistory, run_id)
+        if original is not None and original.status == "running":
+            original.status = "cancelled"
+            original.detail = {"message": "发起会话已经失效，同步未写入目录"}
+            db.commit()
+        raise
     current = get_config(db, workspace, kind, lock=True)
     if (
         current is None

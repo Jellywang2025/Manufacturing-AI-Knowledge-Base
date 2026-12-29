@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, cast
 
@@ -8,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import AwareDatetime, JsonValue, TypeAdapter
 from sqlalchemy.orm import Session
 
-from app.decision_ports import Risk, RiskFacts, RuleAssetsPort
+from app.decision_ports import Risk, RiskFacts, RuleAssetsPort, RuleResult
 from app.infra.db import Database
 from app.modules.im.organization import Admin, history
 from app.modules.im.proofs import digest
@@ -57,10 +58,12 @@ def _evaluate(
     workspace: int,
     rules: RuleAssetsPort,
     mode: Literal["replay", "shadow"],
-) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
+) -> tuple[dict[str, JsonValue], dict[str, JsonValue], dict[str, JsonValue]]:
     from app.modules.harness.replay import assess, submission_problem
+    from app.modules.harness.service import rule_stamp
 
-    cases = TypeAdapter(list[Case]).validate_json((DATA / "facts.json").read_bytes())
+    observation_bytes = (DATA / "facts.json").read_bytes()
+    cases = TypeAdapter(list[Case]).validate_json(observation_bytes)
     if mode == "shadow":
         # 影子按输入抵达顺序旁路消费快照，计算完成后与回放使用相同的专家计分口径。
         cases.sort(key=lambda case: case.first.at)
@@ -68,12 +71,16 @@ def _evaluate(
     duplicate_executions = stale_executions = 0
     for case in cases:
         first = _risk_facts(workspace, case, case.first)
-        action = assess(first, rules.evaluate(db, first, now=case.first.at))
+        first_rule = rules.evaluate(db, first, now=case.first.at)
+        action = assess(first, first_rule)
+        submit_rule = None
         status, allowed, blocked = "pending", 0, Counter[str]()
         if action is not None:
             later = case.follow_up or case.first
             live = _risk_facts(workspace, case, later)
-            still_eligible = assess(live, rules.evaluate(db, live, now=later.at)) is not None
+            submit_rule = rules.evaluate(db, live, now=later.at)
+            still_eligible = assess(live, submit_rule) is not None
+            current_rule = rule_stamp(first_rule) == rule_stamp(submit_rule)
             for _attempt in range(case.submissions):
                 problem = submission_problem(
                     status=status,
@@ -81,14 +88,19 @@ def _evaluate(
                     requested_version=1,
                     fact_version=first.fact_version,
                     requested_fact_version=first.fact_version,
-                    live_fact_version=live.fact_version if still_eligible else None,
+                    live_fact_version=live.fact_version
+                    if still_eligible and current_rule
+                    else None,
                 )
                 if problem is not None:
                     blocked[problem] += 1
                     continue
                 duplicate_executions += int(allowed > 0)
                 stale_executions += int(
-                    case.old_card or not still_eligible or live.fact_version != first.fact_version
+                    case.old_card
+                    or not still_eligible
+                    or not current_rule
+                    or live.fact_version != first.fact_version
                 )
                 allowed += 1
                 status = "approved"
@@ -96,10 +108,13 @@ def _evaluate(
             "direction": "review" if action is not None else "hold",
             "simulation_accepted": allowed,
             "blocked": dict(blocked),
+            "first_rule": _rule_evidence(first_rule),
+            "submit_rule": _rule_evidence(submit_rule) if submit_rule is not None else None,
         }
 
     # 专家文件只在全部判断、去重与新鲜度模拟完成后读入。
-    expert = TypeAdapter(list[Expert]).validate_json((DATA / "expert.json").read_bytes())
+    expert_bytes = (DATA / "expert.json").read_bytes()
+    expert = TypeAdapter(list[Expert]).validate_json(expert_bytes)
     if (
         len(results) != len(cases)
         or len(expert) != len(results)
@@ -125,7 +140,24 @@ def _evaluate(
         "agreement_rate": correct / len(expert),
         "groups": {name: dict(counts) for name, counts in groups.items()},
     }
-    return summary, results
+    return (
+        summary,
+        results,
+        {
+            "observations_sha256": sha256(observation_bytes).hexdigest(),
+            "expert_sha256": sha256(expert_bytes).hexdigest(),
+        },
+    )
+
+
+def _rule_evidence(rule: RuleResult) -> dict[str, JsonValue]:
+    return {
+        "source": rule.source,
+        "asset_id": rule.asset_id,
+        "version": rule.version,
+        "level": rule.level,
+        "trigger": rule.trigger,
+    }
 
 
 @router.post("/replay")
@@ -135,7 +167,7 @@ def replay(form: ReplayInput, admin: Admin, db: Database, request: Request) -> d
     if rules is None:
         raise HTTPException(503, "规则评估服务暂不可用")
     try:
-        summary, detail = _evaluate(db, workspace, cast(RuleAssetsPort, rules), form.mode)
+        summary, detail, dataset = _evaluate(db, workspace, cast(RuleAssetsPort, rules), form.mode)
     except (ImportError, OSError, ValueError):
         raise HTTPException(503, "历史评测材料或判定服务暂不可用") from None
     db.rollback()
@@ -163,6 +195,7 @@ def replay(form: ReplayInput, admin: Admin, db: Database, request: Request) -> d
             "mode": form.mode,
             "summary": summary,
             "cases": detail,
+            "dataset": dataset,
         },
     )
     db.flush()
