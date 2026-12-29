@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { InboxPanel } from '../src/features/harness';
 import { QualityAndGap } from '../src/features/ingestion/quality-and-gap/QualityAndGap';
+import { BrowserSearchProvider } from '../src/lib/use-optional-search';
 import { MetricsPage } from '../src/features/ontology/open/MetricsPage';
 import type { Profile } from '../src/features/system/types';
 import { ApiError, type Api } from '../src/lib/api';
@@ -19,7 +20,7 @@ const profile: Profile = {
 
 function tree(path: string, page: ReactNode, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return <QueryClientProvider client={client}><MemoryRouter initialEntries={[path]}>
-    <App>{page}</App>
+    <BrowserSearchProvider><App>{page}</App></BrowserSearchProvider>
   </MemoryRouter></QueryClientProvider>;
 }
 
@@ -111,19 +112,25 @@ it('首页待办全部入口与闸门链接保留所选企业空间', async () =
   ));
 });
 
-it('销售专员从待办打开指定缺口时使用原缺口读权限', async () => {
+it.each(['OPEN', 'RESOLVED'] as const)('销售专员从待办打开指定缺口时使用原缺口读权限 %s', async (status) => {
   const fake = vi.fn(async (path: string) => {
     if (path !== '/ingestion/data-gaps/18') throw new Error(`非预期接口 ${path}`);
     return {
       id: 18, workspace_id: 7, title: '签收日期待补录', gap_type: 'custom',
       affected_scope: '销售交付', degradation_strategy: '待补依据', owner_name: '销售专员',
       target_table: 'raw_shipments', target_field: 'customer_signed_at',
-      status: 'OPEN', supplement_row_count: 0,
+      status, supplement_row_count: 0,
     };
   });
   render(tree('/data/quality?section=gaps&workspace=7&inboxGap=18',
     <QualityAndGap api={fake as unknown as Api} workspace={{ id: 7, code: 'hx', name: '华兴' }} token="web"
       logout={vi.fn()} profile={{ ...profile, permissions: ['ingestion:gap:read', 'ingestion:gap:upload'] }} />));
-  expect(await screen.findByText('签收日期待补录')).toBeVisible();
+  if (status === 'OPEN') {
+    expect(await screen.findByText('签收日期待补录')).toBeVisible();
+  } else {
+    expect(await screen.findByText('该数据缺口已办理。')).toBeVisible();
+    expect(screen.queryByText('签收日期待补录')).toBeNull();
+    expect(screen.queryByRole('button', { name: /上传|编辑|删除/ })).toBeNull();
+  }
   expect(fake.mock.calls.map(([path]) => path)).toEqual(['/ingestion/data-gaps/18']);
 });

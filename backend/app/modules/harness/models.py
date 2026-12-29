@@ -97,7 +97,7 @@ class Followup(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
     proposal_id: Mapped[int] = mapped_column(ForeignKey("harness_proposal.id"))
-    recipient_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+    recipient_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     event_id: Mapped[str] = mapped_column(String(120))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

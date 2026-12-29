@@ -48,4 +48,5 @@ export const riskLabels: Record<Risk, string> = { receivable: '应收回款', co
 export const statusLabels: Record<string, string> = {
   pending: '待拍板', snoozed: '已暂缓', approved: '已批准', rejected: '已驳回',
   excepted: '本单特批', resolved: '风险已解除', completed: '跟进已完成',
+  unassigned: '待分派',
 };

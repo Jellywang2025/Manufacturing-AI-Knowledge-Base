@@ -1,14 +1,14 @@
 """业务提案、事务内处置和对话/平台共用授权。"""
 
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from os import getenv
 from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
 from sqlalchemy import Select, case, false, or_, select, true
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from app.core.policy import (
     PermissionContext,
@@ -28,7 +28,7 @@ from app.decision_ports import (
 from app.modules.harness import facts
 from app.modules.harness.events import EventBusPort, lock_publication, source_epoch, utc
 from app.modules.harness.models import HistoryEntry, Proposal, Publication
-from app.modules.harness.replay import assess, submission_problem
+from app.modules.harness.replay import assess, eligible, submission_problem
 from app.modules.ingestion.quality_values import BUSINESS_TZ
 from app.modules.otc.access import CLAIM_READ
 from app.modules.system.audit import audit
@@ -154,20 +154,32 @@ def scope(
         current_web_operation_condition(context, permission), or_(false(), *risks),
         false() if context.is_fde_admin else true(),
     )
-    if decide:
+    if decide or history:
         return selection
-    if history:
-        current = aliased(Proposal)
-        checked = select(current.id).join(Publication, Publication.workspace_id == current.workspace_id).where(
-            current.workspace_id == Proposal.workspace_id, current.risk == Proposal.risk,
-            current.object_id == Proposal.object_id, *source_proof(context, current),
-        )
-        return selection.where(checked.exists())
     return selection.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(*source_proof(context))
+
+
+def history_scope(
+    db: Session, context: PermissionContext, day: date, proposal_id: int | None = None,
+) -> Select[tuple[Proposal]]:
+    # 历史可见性使用当前原单，风险结清、规则变化或卡片关闭后仍然可追溯。
+    query = scope(db, context, history=True)
+    if proposal_id is not None:
+        query = query.where(Proposal.id == proposal_id)
+    source_keys: dict[str, set[str]] = defaultdict(set)
+    for risk, key in db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id).distinct()):
+        source_keys[risk].add(key)
+    cash = facts.contracts(db, context, day, source_keys["receivable"])
+    delivery = {str(row.id) for row in facts.commitment_rows(db, context, source_keys["commitment"])}
+    return query.where(or_(
+        (Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash),
+        (Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery),
+    ))
 
 
 def visible_history(
     db: Session, context: PermissionContext, risk: Risk, values: dict[str, JsonValue] | None,
+    *, current_cash_visible: bool,
 ) -> dict[str, JsonValue] | None:
     if values is None:
         return None
@@ -177,7 +189,7 @@ def visible_history(
     allowed_receipt = values.get("_needs_claim") is not True or db.scalar(
         select(current_web_operation_condition(context, CLAIM_READ)),
     )
-    if risk == "receivable" and not (allowed_scope and allowed_receipt):
+    if risk == "receivable" and not (current_cash_visible and allowed_scope and allowed_receipt):
         result.pop("事实", None)
         result.pop("影响范围", None)
     return result
@@ -445,12 +457,12 @@ class Decisions:
                 snapshots[key].append((source, actor))
         for key in sorted(latest.keys() | snapshots.keys()):
             row = latest.get(key)
-            eligible = snapshots.get(key, [])
+            available = snapshots.get(key, [])
             chosen = next(
-                (item for item in eligible if row is not None and item[1].user_id == row.assignee_id),
-                eligible[0] if eligible else None,
+                (item for item in available if row is not None and item[1].user_id == row.assignee_id),
+                available[0] if available else None,
             )
-            if chosen is not None:
+            if chosen is not None and eligible(chosen[0].rule_input):
                 source, actor = chosen
                 rule = rules.evaluate(db, source.rule_input, now=now)
                 selected = assess(source.rule_input, rule)

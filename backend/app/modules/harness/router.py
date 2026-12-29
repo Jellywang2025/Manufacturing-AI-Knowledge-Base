@@ -22,8 +22,8 @@ from app.modules.harness.service import (
     READ,
     Decisions,
     candidates,
+    history_scope,
     recipient_context,
-    scope,
     visible_history,
 )
 from app.modules.ingestion.quality_values import BUSINESS_TZ
@@ -119,21 +119,23 @@ def recipients(
 
 
 @router.get("/proposals/{proposal_id}/history/{entry_id}")
-def detail(proposal_id: Id, entry_id: Id, response: Response, db: Database, context: WebContext):
+def detail(proposal_id: Id, entry_id: Id, request: Request, response: Response, db: Database, context: WebContext):
     response.headers["Cache-Control"] = "no-store"
     require(context, READ)
-    checked = scope(db, context, history=True).where(Proposal.id == proposal_id)
-    found = db.execute(checked.with_only_columns(Proposal.risk, HistoryEntry).select_from(Proposal).join(
+    today = service(request).clock().astimezone(BUSINESS_TZ).date()
+    checked = history_scope(db, context, today, proposal_id)
+    found = db.execute(checked.with_only_columns(Proposal.risk, Proposal.object_id, HistoryEntry).select_from(Proposal).join(
         HistoryEntry, HistoryEntry.proposal_id == Proposal.id,
     ).where(HistoryEntry.id == entry_id)).one_or_none()
     if found is None:
         raise HTTPException(404, "未找到可访问的处置历史")
-    risk, entry = found
+    risk, key, entry = found
+    current_cash_visible = risk != "receivable" or key in facts.receivables(db, context, today, {key})
     return {
         "id": entry.id, "proposal_id": proposal_id, "action": entry.action, "actor_id": entry.actor_id,
         "at": utc(entry.at), "status": entry.status,
-        "before": visible_history(db, context, cast(Risk, risk), entry.before),
-        "after": visible_history(db, context, cast(Risk, risk), entry.after),
+        "before": visible_history(db, context, cast(Risk, risk), entry.before, current_cash_visible=current_cash_visible),
+        "after": visible_history(db, context, cast(Risk, risk), entry.after, current_cash_visible=current_cash_visible),
     }
 
 
@@ -142,6 +144,13 @@ def complete_followup(
     followup_id: Id, request: Request, db: Database, context: WebContext, _command: ScanCommand | None = None,
 ) -> None:
     followups.complete(db, context, followup_id, service(request).clock)
+    db.commit()
+
+
+@router.post("/followups/{followup_id}/reassign", status_code=204)
+def reassign_followup(followup_id: Id, request: Request, db: Database, context: WebContext) -> None:
+    require(context, DECIDE)
+    followups.reassign(db, context, followup_id, service(request).clock)
     db.commit()
 
 

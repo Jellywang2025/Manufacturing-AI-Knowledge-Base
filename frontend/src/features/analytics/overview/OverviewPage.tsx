@@ -70,10 +70,18 @@ function OverviewSession({
   const [search, , setSearch] = useOptionalSearch();
   const requestedWorkspace = search.get('workspace');
   const orderNumber = search.get('sales_order_no');
-  const workspaceError = requestedWorkspace !== null && requestedWorkspace !== String(workspaceId ?? '')
+  const requestedReceivable = search.getAll('receivable_id');
+  const receivableId = requestedReceivable[0];
+  const invalidReceivableLink = requestedReceivable.length > 0 && (
+    requestedReceivable.length !== 1 || !receivableId || receivableId.length > 705 ||
+    /\p{Cc}/u.test(receivableId) || search.has('sales_order_no') || search.getAll('workspace').length !== 1
+  );
+  const workspaceError = invalidReceivableLink ? '回款原单链接无效。'
+    : requestedWorkspace !== null && requestedWorkspace !== String(workspaceId ?? '')
     ? '无法访问链接指定的企业工作空间'
     : isFde && requestedWorkspace === null && orderNumber ? '链接缺少企业工作空间，请重新选择订单。' : undefined;
-  const selected: Selection | undefined = orderNumber ? { type: 'order', key: orderNumber } : selection;
+  const selected: Selection | undefined = receivableId ? { type: 'receivable', key: receivableId }
+    : orderNumber ? { type: 'order', key: orderNumber } : selection;
   const riskValue = search.get('risk');
   const risk = riskValue && risks.has(riskValue) ? riskValue as Risk : undefined;
   const [settings, setSettings] = useState(false);
@@ -134,8 +142,9 @@ function OverviewSession({
   function select(next?: Selection) {
     setMissingOrder(false);
     setSelection(next?.type === 'order' ? undefined : next);
-    if (!orderNumber && next?.type !== 'order') return;
+    if (!orderNumber && !receivableId && next?.type !== 'order') return;
     const params = new URLSearchParams(search);
+    params.delete('receivable_id');
     if (next?.type === 'order') {
       params.set('sales_order_no', next.key);
       if (workspaceId !== null) params.set('workspace', String(workspaceId));
@@ -148,7 +157,7 @@ function OverviewSession({
     setMissingOrder(false);
     setSelection(undefined);
     const params = new URLSearchParams(search);
-    for (const key of ['sales_order_no', 'orders.page', 'receivables.page', 'work.page']) params.delete(key);
+    for (const key of ['sales_order_no', 'receivable_id', 'orders.page', 'receivables.page', 'work.page']) params.delete(key);
     if (risk === next) params.delete('risk');
     else params.set('risk', next);
     setSearch(params);
@@ -161,12 +170,13 @@ function OverviewSession({
     setSelection(undefined);
     setSettings(false);
     client.removeQueries({ queryKey, exact: true });
-    if (orderNumber) {
+    if (orderNumber || receivableId) {
       const params = new URLSearchParams(search);
       params.delete('sales_order_no');
+      params.delete('receivable_id');
       setSearch(params);
     }
-  }, [client, denied, latest.error, orderNumber, queryKey, revoked, search, setSearch]);
+  }, [client, denied, latest.error, orderNumber, queryKey, receivableId, revoked, search, setSearch]);
 
   const orders = selected?.type === 'order' ? data?.orders.filter((row) => row.sales_order_no === selected.key) : undefined;
   const order = orders?.length === 1 ? orders[0] : undefined;
@@ -215,6 +225,7 @@ function OverviewSession({
               </div>
               {!settings && <Feedback {...mutation.result} />}
               {(missingOrder || (orderNumber && !order)) && <Feedback error="当前范围内无法唯一定位指定订单。" />}
+              {receivableId && !receivable && <Feedback error="当前范围内无法查看指定回款原单。" />}
               {value.mapping_version_id == null ? <EmptyJourney description="完成经营数据映射后即可查看预警。"
                 action={configureMapping} /> : <div className="overview-lists">
                 {risk === 'delayed' ? orderList : risk === 'overdue' || risk === 'insufficient' ? paymentList

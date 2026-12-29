@@ -97,7 +97,8 @@ function SelectedRuling({ id, api, profile, canCreate, pendingOnly }: {
               const form = new FormData(event.currentTarget);
               void mutation.run(async () => {
                 await api<Version>(`${path}/versions`, {
-                  method: 'POST', body: { method: form.get('method'), effective_on: form.get('date') },
+                  method: 'POST',
+                  body: { method: form.get('method'), effective_on: form.get('date'), ...(pendingOnly && { first_confirmation_only: true }) },
                 });
                 setEditing(false);
               }, '口径已确认');

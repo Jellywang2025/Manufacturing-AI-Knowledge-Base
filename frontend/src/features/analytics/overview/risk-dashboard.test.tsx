@@ -49,6 +49,32 @@ test('KPI 表示服务端值，订单深链精确打开没有跟进标签的记�
   expect(dialog.queryByRole('link', { name: '查看关联合同原文' })).not.toBeInTheDocument();
 });
 
+test('回款待办按原单键直达详情并区分同号合同', async () => {
+  const record = {
+    id: '合同-同号/批次1', contract_no: 'HX-HT002', status: '已结清' as const,
+    due_date: '2026-12-01', trigger_date: null, payment_node: null, missing_items: [], paid_amount: '12800.50',
+    outstanding_amount: '0.00', prepayment_status: null, can_supplement: false, source: null,
+  };
+  const target = { ...record, id: '合同-同号/批次2', paid_amount: '67300.25' };
+  render(setup({ ...available, receivables: [record, target] },
+    '/analysis/overview?' + new URLSearchParams({ workspace: '1', receivable_id: target.id })));
+  const dialog = within(await screen.findByRole('dialog', { name: '经营单据明细' }));
+  expect(dialog.getByRole('heading', { name: '合同 HX-HT002' })).toBeVisible();
+  expect(dialog.getByText('67300.25 元')).toBeVisible();
+  expect(dialog.queryByText('12800.50 元')).toBeNull();
+  await userEvent.setup().click(dialog.getByRole('button', { name: '关闭' }));
+  expect(screen.queryByRole('dialog', { name: '经营单据明细' })).toBeNull();
+  expect(screen.getByLabelText('概览来向').textContent).toBe('?workspace=1');
+});
+
+test('回款待办的企业空间不匹配时不读取详情', async () => {
+  const api = vi.fn().mockResolvedValue(available);
+  render(setup(available, '/analysis/overview?workspace=2&receivable_id=HX-HT002', api as Api));
+  expect(screen.getByText('无法访问链接指定的企业工作空间')).toBeVisible();
+  expect(api).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog', { name: '经营单据明细' })).toBeNull();
+});
+
 test('金额按十进制尾数升降序排序并导出跨页匹配行', async () => {
   const capture = vi.fn<(blob: Blob) => string>(() => 'blob:test-precise');
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: capture, revokeObjectURL: vi.fn() }));

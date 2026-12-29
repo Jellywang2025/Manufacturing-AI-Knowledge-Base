@@ -281,7 +281,9 @@ function MetricDetails({ api, id, profile, canCreate, target, close }: {
         <ProFormSwitch name="active" label="启用裁决卡" />
       </GuardedDrawerForm>}
       {sign && <GuardedDrawerForm title="签字生效" onClosed={() => setSign(false)}
-        onFinish={(form) => save(`${detail}/versions`, { ...form, expected_version: card.latest?.version ?? 0 })}>
+        onFinish={(form) => save(`${detail}/versions`, {
+          ...form, expected_version: card.latest?.version ?? 0, ...(target && { first_confirmation_only: true }),
+        })}>
         <ProFormSelect name="candidate" label="签字口径" rules={[{ required: true }]} options={card.spec.candidates
           .map((candidate) => ({ value: candidate.code, label: candidate.label }))} />
         <ProFormText name="effective_on" label="生效日期" fieldProps={{ type: 'date' }} rules={[{ required: true }]} />

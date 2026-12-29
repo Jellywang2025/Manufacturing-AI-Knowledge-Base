@@ -24,6 +24,9 @@ AUDIT_ACTIONS = {
     "harness.decision.transfer": "转交业务提案",
     "harness.decision.snooze": "暂缓业务提案",
     "harness.followup.complete": "完成业务提案跟进",
+    "harness.followup.reassign": "重派业务提案跟进",
+    "ontology.ruling.confirm.denied": "拦截已确认的旧口径裁决待办",
+    "ontology.metric.confirm.denied": "拦截已确认的旧指标裁决待办",
     DENIED: "拦截业务提案处置",
 }
 logger = getLogger(__name__)

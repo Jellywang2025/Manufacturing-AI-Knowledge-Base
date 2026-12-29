@@ -15,9 +15,11 @@ from app.modules.harness.models import Outbox, Proposal
 from app.modules.harness.service import Decisions, history_payload, recipient_context, record
 from app.modules.harness.source_events import RISKS
 from app.modules.ingestion.quality_values import BUSINESS_TZ
+from app.modules.otc.models import Commitment
 from app.modules.system.models import Workspace
 
 TIMER = "harness_business_day"
+COMMITMENT_PAGE_SIZE = 2000
 
 
 def queue_due(app: FastAPI, queue: Queue) -> None:
@@ -141,7 +143,10 @@ def consume(
         risk = cast(Risk, event.payload["risk"])
         selected = event.payload.get("keys")
         keys = {str(key) for key in selected} if isinstance(selected, list) else None
-        decisions.scan(db, event.workspace_id, risk, keys)
+        if risk == "commitment" and keys is None:
+            scan_commitment_page(db, decisions, event, now)
+        else:
+            decisions.scan(db, event.workspace_id, risk, keys)
         return None
     if event.event_type == "proposal.recalculate":
         info = db.execute(select(Proposal.risk, Proposal.object_id).where(
@@ -151,6 +156,22 @@ def consume(
             decisions.scan(db, event.workspace_id, cast(Risk, info.risk), {info.object_id})
         return None
     return stage_delivery(db, decisions, event, now)
+
+
+def scan_commitment_page(db: Session, decisions: Decisions, event: Outbox, now: datetime) -> None:
+    if decisions.rules is None:
+        return
+    cursor = cast(int, event.payload.get("cursor", 0))
+    root = cast(int, event.payload.get("root", event.id))
+    keys = db.scalars(select(Commitment.id).where(
+        Commitment.workspace_id == event.workspace_id, Commitment.id > cursor,
+    ).order_by(Commitment.id).limit(COMMITMENT_PAGE_SIZE + 1)).all()
+    page = keys[:COMMITMENT_PAGE_SIZE]
+    decisions.scan(db, event.workspace_id, "commitment", {str(key) for key in page})
+    if len(keys) > len(page):
+        last = page[-1]
+        decisions.bus.emit(db, event.workspace_id, "source.commitment_page", f"commitment-page:{root}:{last}",
+                           {"risk": "commitment", "root": root, "cursor": last}, now=now)
 
 
 def publish_for_claim(queue: Queue, claim: Claim, transport: ExternalTransport) -> bool:

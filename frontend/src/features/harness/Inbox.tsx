@@ -90,13 +90,14 @@ function FollowupCard({ api, item, saved }: { api: Api; item: Exclude<InboxItem,
   saved: (message: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  async function complete() {
+  const unassigned = item.status === 'unassigned';
+  async function submit() {
     if (busy) return;
     setBusy(true);
     setError(undefined);
     try {
-      await api(`/harness/followups/${item.id}/complete`, { method: 'POST' });
-      saved('跟进已完成');
+      await api(`/harness/followups/${item.id}/${unassigned ? 'reassign' : 'complete'}`, { method: 'POST' });
+      saved(unassigned ? '已重新分派跟进岗位' : '跟进已完成');
     } catch (error) {
       setError(errorMessage(error));
     } finally {
@@ -107,7 +108,9 @@ function FollowupCard({ api, item, saved }: { api: Api; item: Exclude<InboxItem,
     {error && <Alert type="error" showIcon message={error} />}
     <Space wrap>
       <a href={item.url}>{item.title}</a>
-      {item.status === 'pending' && <Button loading={busy} onClick={() => void complete()}>完成跟进</Button>}
+      {(item.status === 'pending' || unassigned) && <Button loading={busy} onClick={() => void submit()}>
+        {unassigned ? '重新分派' : '完成跟进'}
+      </Button>}
     </Space>
   </Card>;
 }

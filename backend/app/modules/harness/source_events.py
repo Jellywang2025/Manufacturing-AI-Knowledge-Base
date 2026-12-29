@@ -16,11 +16,11 @@ from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.models import Document, Space
 from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import FormalEvidence, ReviewFact
-from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment, Segment
 
 type Change = tuple[int, Risk, str | None]
 CHANGES = "harness_source_changes"
+MAPPING_CHANGES = "ontology_mapping_changes"
 RULE_CHANGES = "harness_rule_changes"
 SAVEPOINTS = "harness_rule_savepoints"
 RISKS: tuple[Risk, ...] = ("receivable", "commitment")
@@ -41,7 +41,7 @@ def changes_for(db: Session, row: object) -> list[Change]:
         return [(workspace, "receivable", None)] if workspace is not None else []
     if isinstance(row, SettlementRevision):
         return [(row.workspace_id, "receivable", None)]
-    if isinstance(row, MappingVersion) or isinstance(row, IngestionBatch) and (
+    if isinstance(row, IngestionBatch) and (
         row.status == "completed" or row in db.deleted
         or "completed" in inspect(row).attrs.status.history.deleted
     ):
@@ -73,6 +73,10 @@ def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[
         for changes in db.info.pop(CHANGES, {}).values():
             for workspace, risk, key in changes:
                 by_workspace[workspace][risk].add(key)
+        for workspaces in db.info.pop(MAPPING_CHANGES, {}).values():
+            for workspace in workspaces:
+                for risk in RISKS:
+                    by_workspace[workspace][risk].add(None)
         invalidate = {
             workspace: {risk for risk, keys in by_risk.items() if None in keys}
             for workspace, by_risk in by_workspace.items()
@@ -93,18 +97,20 @@ def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[
         if transaction.nested:
             saved = db.info.get(SAVEPOINTS, {}).pop(transaction, set())
             db.info[RULE_CHANGES] = saved
-        buckets = db.info.get(CHANGES, {})
-        for bucket in list(buckets):
-            current = bucket
-            while current is not None:
-                if current is transaction:
-                    buckets.pop(bucket, None)
-                    break
-                current = current.parent
+        for marker in (CHANGES, MAPPING_CHANGES):
+            buckets = db.info.get(marker, {})
+            for bucket in list(buckets):
+                current = bucket
+                while current is not None:
+                    if current is transaction:
+                        buckets.pop(bucket, None)
+                        break
+                    current = current.parent
 
     def clean(db: Session, transaction: SessionTransaction) -> None:
         if transaction.parent is None:
             db.info.pop(CHANGES, None)
+            db.info.pop(MAPPING_CHANGES, None)
             db.info.pop(RULE_CHANGES, None)
             db.info.pop(SAVEPOINTS, None)
 

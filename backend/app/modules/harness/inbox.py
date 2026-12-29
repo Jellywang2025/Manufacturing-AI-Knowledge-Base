@@ -6,7 +6,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 from pydantic import JsonValue
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.pagination import HistoryFilters, Page, counted_page
@@ -26,18 +26,14 @@ from app.modules.knowledge.permissions import readable_documents
 from app.modules.knowledge.review_models import ReviewFact
 from app.modules.mcp_server import draft_service
 from app.modules.mcp_server.models import GovernanceDraft
-from app.modules.ontology.access import RULING_CONFIRM, RULING_READ
-from app.modules.ontology.metric_access import metric_definition_scope
-from app.modules.ontology.metric_models import MetricCard, MetricDefinition, MetricVersion
-from app.modules.ontology.ruling_models import RulingCard, RulingVersion
-from app.modules.system.models import AuditLog
+from app.modules.ontology.facade import ontology_queries
 
 type Kind = Literal["proposal", "asset", "fde", "ruling", "supplement", "ocr", "followup"]
 
 GAP = "ingestion:gap:read"
 OCR = "knowledge:manage"
 ACTIVATE = "rules:activate"
-LEGACY = (RULING_CONFIRM, GAP, OCR, ACTIVATE)
+LEGACY = ("ontology:ruling:confirm", GAP, OCR, ACTIVATE)
 
 
 def legacy_item(
@@ -59,29 +55,10 @@ def legacy_rows(db: Session, context: PermissionContext, kind: Kind | None) -> I
         )):
             data = draft_service.summary(row)
             yield legacy_item("fde", row.id, data.title, "pending", data.created_at, data.review_url)
-    if kind in (None, "ruling") and context.allows(RULING_CONFIRM):
-        current = select(MetricCard).join(
-            MetricDefinition, MetricDefinition.id == MetricCard.spec_id,
-        ).where(
-            MetricCard.workspace_id == workspace, MetricCard.active, MetricCard.owner_user_id == context.user_id,
-            ~select(MetricVersion.id).where(MetricVersion.card_id == MetricCard.id).exists(),
-            metric_definition_scope(context), current_web_operation_condition(context, RULING_CONFIRM, all_company=True),
-        )
-        for metric in db.scalars(current):
-            yield legacy_item("ruling", metric.id, metric.name, "pending", metric.created_at,
-                              f"/data/metrics?workspace={workspace}&metric={metric.id}")
-        stamp = select(AuditLog.resource_id.label("card_id"), func.min(AuditLog.created_at).label("created")).where(
-            AuditLog.action == "ontology.ruling.create", AuditLog.workspace_id == workspace,
-        ).group_by(AuditLog.resource_id).subquery()
-        query = select(RulingCard, stamp.c.created).join(stamp, stamp.c.card_id == RulingCard.id).where(
-            RulingCard.workspace_id == workspace, RulingCard.owner_user_id == context.user_id,
-            ~select(RulingVersion.id).where(RulingVersion.card_id == RulingCard.id).exists(),
-            current_web_operation_condition(context, RULING_READ, all_company=True),
-            current_web_operation_condition(context, RULING_CONFIRM, all_company=True),
-        )
-        for ruling, created in db.execute(query):
-            yield legacy_item("ruling", ruling.id, ruling.name, "pending", created,
-                              f"/data/metrics?workspace={workspace}&ruling={ruling.id}")
+    if kind in (None, "ruling"):
+        for ruling in ontology_queries(db, context).pending_rulings():
+            yield legacy_item("ruling", ruling.id, ruling.title, "pending", ruling.created_at,
+                              f"/data/metrics?workspace={workspace}&{ruling.kind}={ruling.id}")
     if kind in (None, "supplement") and context.allows(GAP):
         for gap in db.scalars(select(DataGap).where(
             DataGap.workspace_id == workspace, DataGap.status != "RESOLVED",
@@ -174,8 +151,8 @@ def inbox(
             additional.extend(asset_rows(db, service, context))
         if kind in (None, "followup") and not context.is_fde_admin:
             additional.extend(
-                followups.view(task, proposal)
-                for task, proposal in followups.rows(db, context, service.clock())
+                followups.view(task, proposal, unassigned=unassigned)
+                for task, proposal, unassigned in followups.rows(db, context, service.clock())
                 if (risk is None or risk == proposal.risk)
                 and (filters.status is not None or task.completed_at is None)
             )

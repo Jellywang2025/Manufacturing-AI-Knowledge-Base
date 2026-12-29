@@ -141,13 +141,13 @@ function InboxGapView({ api, scope, id, transfer, permissions }: {
 }) {
   const [revision, setRevision] = useState(0);
   const detail = useResource<DataGap & { workspace_id: number }>(api, `${gaps}/${id}`, revision, false, true);
-  return <ResourceState state={detail}>{(item) => (
-    item.id === id && item.workspace_id === scope
-      ? <GapLedger key={`${scope}:${id}:${permissions.canWrite}:${permissions.canUpload}`}
-        api={api} transfer={transfer} ledger={{ value: [item] }} permissions={permissions}
-        refresh={() => setRevision((previous) => previous + 1)} />
-      : <Feedback error={unavailable} />
-  )}</ResourceState>;
+  return <ResourceState state={detail}>{(item) => {
+    if (item.id !== id || item.workspace_id !== scope) return <Feedback error={unavailable} />;
+    if (item.status !== 'OPEN' && item.status !== 'IN_PROGRESS') return <Feedback message="该数据缺口已办理。" />;
+    return <GapLedger key={`${scope}:${id}:${permissions.canWrite}:${permissions.canUpload}`}
+      api={api} transfer={transfer} ledger={{ value: [item] }} permissions={permissions}
+      targeted targetTitle="待补录的数据缺口" refresh={() => setRevision((previous) => previous + 1)} />;
+  }}</ResourceState>;
 }
 
 export function QualityAndGap({ api, profile, workspace, token, logout, signal }: {

@@ -9,6 +9,7 @@ from json import loads
 from math import ceil
 from os import environ
 from pathlib import Path
+from re import sub
 from subprocess import run
 from sys import executable
 from time import monotonic, sleep
@@ -16,7 +17,7 @@ from time import monotonic, sleep
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import event, func, select, text
+from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.policy import background_web_context
@@ -29,9 +30,15 @@ from app.modules.harness.events import KIND
 from app.modules.harness.models import HistoryEntry, Outbox, Proposal, Publication
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import BUSINESS_TZ
+from app.modules.ontology.facade import ontology_queries
+from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.mapping_service import contract_handoff, publish_validated_mapping
+from app.modules.ontology.ruling_models import RulingCard
 from app.modules.otc.models import Allocation, BankClaim, BankReceipt, Commitment
 from app.modules.sandbox import service as huaxing
-from app.modules.system.models import AuditLog, DataScope
+from app.modules.system.audit import audit
+from app.modules.system.models import AuditLog, DataScope, Role, RolePermission
+from otc_domain_pack.mapping_schemas import Draft
 from tests.test_system_contract import API, admin_token, assert_status, headers, login
 
 
@@ -256,6 +263,62 @@ def test_rule_publication_marker_rolls_back_and_coalesces(case: Case):
 
 
 @pytest.mark.slow
+def test_mapping_save_and_outbox_commit_or_rollback_together(case: Case):
+    chair = case.client.get(f"{API}/auth/me", headers=case.chair).json()["user_id"]
+    with case.sessions.begin() as db:
+        role = db.scalar(select(Role.id).where(Role.workspace_id == case.workspace, Role.code == "chair"))
+        db.add(RolePermission(role_id=role, permission_code="ontology:mapping:activate"))
+        context = background_web_context(db, case.workspace, chair)
+        mapping = ontology_queries(db, context).active_mapping()
+        assert mapping is not None
+        original_id, draft = mapping.id, mapping.public_draft
+        publication = db.get_one(Publication, case.workspace)
+        original_epochs = publication.revision, publication.cash_epoch, publication.delivery_epoch
+        last_outbox = db.scalar(select(func.max(Outbox.id)).where(Outbox.workspace_id == case.workspace))
+    assert last_outbox is not None
+
+    def pending(db: Session) -> list[Outbox]:
+        return list(db.scalars(select(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.id > last_outbox, Outbox.event_type == "source.changed",
+        )))
+
+    def fail_after_enqueue(db: Session) -> None:
+        events = pending(db)
+        if events:
+            assert {event.payload["risk"] for event in events} == {"receivable", "commitment"}
+            raise HTTPException(409, "模拟映射事务在真正写入发件箱后回滚")
+
+    with case.sessions.begin() as db, db.begin_nested() as savepoint:
+        previous = db.get_one(MappingVersion, original_id)
+        with ontology_queries(db, context).open_catalog() as warehouse:
+            history = contract_handoff(warehouse, previous)
+        publish_validated_mapping(db, context, Draft.model_validate(draft), previous.yaml, history, previous)
+        savepoint.rollback()
+    target = f"{API}/ontology/mappings/versions"
+    event.listen(case.sessions, "before_commit", fail_after_enqueue)
+    try:
+        assert_status(case.client.post(target, headers=case.chair, json=draft), 409)
+    finally:
+        event.remove(case.sessions, "before_commit", fail_after_enqueue)
+    with case.sessions() as db:
+        assert pending(db) == []
+        publication = db.get_one(Publication, case.workspace)
+        assert (publication.revision, publication.cash_epoch, publication.delivery_epoch) == original_epochs
+        assert ontology_queries(db, context).active_mapping().id == original_id
+
+    assert_status(case.client.post(target, headers=case.chair, json=draft), 201)
+    with case.sessions() as db:
+        events = pending(db)
+        assert len(events) == 2 and {entry.payload["risk"] for entry in events} == {"receivable", "commitment"}
+        assert all(entry.task_id is not None and entry.payload["keys"] is None for entry in events)
+        publication = db.get_one(Publication, case.workspace)
+        assert (publication.revision, publication.cash_epoch, publication.delivery_epoch) == tuple(
+            value + 1 for value in original_epochs
+        )
+        assert ontology_queries(db, context).active_mapping().id != original_id
+
+
+@pytest.mark.slow
 def test_high_risk_clock_reminds_and_escalates_once(case: Case):
     prepare_commitment(case)
     case.advance(timedelta(hours=23, minutes=59))
@@ -402,9 +465,131 @@ def test_hidden_bank_receipt_invalidates_cash_card_and_history(case: Case):
         ))
     for _ in range(2):
         assert_status(case.client.get(endpoint, headers=case.finance), 404)
-        assert_status(case.client.get(f"{endpoint}/history/{history}", headers=case.finance), 404)
+        entry = case.client.get(f"{endpoint}/history/{history}", headers=case.finance)
+        assert_status(entry, 200)
+        assert {"事实", "影响范围"}.isdisjoint(entry.json()["after"])
         assert proposals(case, "receivable", case.finance)["items"] == []
         case.drain()
+
+
+@pytest.mark.slow
+def test_settled_receivable_remains_in_authorised_history(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    assert_status(decide(case, cash, case.finance, "approve"), 200)
+    with case.sessions.begin() as db:
+        history = db.scalar(select(HistoryEntry.id).where(
+            HistoryEntry.proposal_id == cash["proposal_id"], HistoryEntry.action == "approve",
+        ))
+        batch = IngestionBatch(
+            workspace_id=case.workspace, source_system="华兴到账确认", target_table="raw_payments",
+            row_count=1, status="completed", sheet_name="hx_payments",
+        )
+        db.add(batch)
+        db.flush()
+        now = case.queue.clock()
+        RawWorkspace(db.connection(), case.workspace).land(
+            batch.target_table, ("payment_no", "invoice_no", "contract_no", "payment_date", "payment_amount"),
+            batch.id, batch.source_system, now,
+            [(("HX-R2-SETTLED", "HX-INV02", "HX-HT002", now.date().isoformat(), "180000.01"), "HX-R2-SETTLED")],
+        )
+    case.drain()
+    assert proposals(case, "receivable", case.finance)["items"] == []
+    response = case.client.get(f"{API}/harness/proposals/{cash['proposal_id']}/history/{history}", headers=case.finance)
+    assert_status(response, 200)
+    assert response.json()["status"] == "approved"
+    assert response.json()["after"]["影响范围"]["未收金额（元）"] == "180000.01"
+
+
+@pytest.mark.slow
+def test_followup_without_current_recipient_is_visible_and_reassignable(case: Case):
+    case.drain()
+    (cash,) = proposals(case, "receivable", case.finance)["items"]
+    assert_status(decide(case, cash, case.finance, "approve"), 200)
+    with case.sessions.begin() as db:
+        roles = select(Role.id).where(Role.workspace_id == case.workspace)
+        db.execute(delete(RolePermission).where(
+            RolePermission.role_id.in_(roles), RolePermission.permission_code == "analytics:overview:read",
+        ))
+    case.drain()
+    query = {"kind": "followup"}
+    inbox = f"{API}/harness/inbox"
+    response = case.client.get(inbox, headers=case.finance, params=query)
+    assert_status(response, 200)
+    (unassigned,) = response.json()["items"]
+    assert unassigned["status"] == "unassigned"
+    assert "receivable_id=" in unassigned["url"]
+    reassignment = f"{API}/harness/followups/{unassigned['id']}/reassign"
+    assert_status(case.client.post(reassignment, headers=case.finance), 409)
+    with case.sessions.begin() as db:
+        sales_role = db.scalar(select(Role.id).where(Role.workspace_id == case.workspace, Role.code == "sales-clerk"))
+        db.add(RolePermission(role_id=sales_role, permission_code="analytics:overview:read"))
+    assert_status(case.client.post(reassignment, headers=case.finance), 204)
+    receipt = case.client.get(inbox, headers=case.sales, params=query)
+    assert_status(receipt, 200)
+    assert [item["id"] for item in receipt.json()["items"]] == [unassigned["id"]]
+
+
+@pytest.mark.slow
+def test_legacy_ruling_pending_link_cannot_create_a_second_version(case: Case):
+    with case.sessions.begin() as db:
+        original = db.scalars(select(RulingCard).where(RulingCard.workspace_id == case.workspace)).one()
+        pending = RulingCard(
+            workspace_id=original.workspace_id, owner_user_id=original.owner_user_id, owner_name=original.owner_name,
+            mapping_version_id=original.mapping_version_id, batch_id=original.batch_id,
+            name="华兴待办的首次口径确认", request_fingerprint="pending-inbox-regression",
+            provenance=original.provenance, comparison=original.comparison,
+        )
+        db.add(pending)
+        db.flush()
+        key = pending.id
+        audit(db, pending.owner_user_id, case.workspace, "ontology.ruling.create", key)
+    inbox = f"{API}/harness/inbox?kind=ruling"
+    pending_url = f"/data/metrics?workspace={case.workspace}&ruling={key}"
+    for actor, visible in ((case.chair, True), (case.sales_director, False)):
+        rows = case.client.get(inbox, headers=actor)
+        assert_status(rows, 200)
+        assert any(row["url"] == pending_url for row in rows.json()["items"]) == visible
+    target = f"{API}/ontology/rulings/{key}/versions"
+    for auth in (case.chair, case.other_chair):
+        current = case.client.get(target, headers=auth)
+        assert_status(current, 200)
+        assert current.json() == []
+    day = case.queue.clock().astimezone(BUSINESS_TZ).date()
+    first = {"method": "signed_quantity", "effective_on": day.isoformat(), "first_confirmation_only": True}
+    assert_status(case.client.post(target, headers=case.chair, json=first), 201)
+    rows = case.client.get(inbox, headers=case.chair)
+    assert_status(rows, 200)
+    assert all(row["url"] != pending_url for row in rows.json()["items"])
+    stale = {**first, "effective_on": (day + timedelta(days=1)).isoformat()}
+    assert_status(case.client.post(target, headers=case.other_chair, json=stale), 409)
+    assert_status(case.client.post(target, headers=case.other_chair, json=stale), 409)
+    stale.pop("first_confirmation_only")
+    assert_status(case.client.post(target, headers=case.other_chair, json=stale), 201)
+    with case.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.workspace_id == case.workspace, AuditLog.resource_id == key,
+            AuditLog.action == "ontology.ruling.confirm.denied",
+        )) == 2
+
+
+@pytest.mark.slow
+def test_workspace_scan_continues_via_existing_queue(case: Case, monkeypatch):
+    card = prepare_commitment(case)
+    with case.sessions() as db:
+        size = db.scalar(select(func.count()).select_from(Commitment).where(Commitment.workspace_id == case.workspace))
+    assert size is not None and size > 1
+    monkeypatch.setattr(worker, "COMMITMENT_PAGE_SIZE", 1)
+    assert_status(case.client.post(f"{API}/harness/scan", headers=case.chair), 202)
+    case.drain()
+    with case.sessions() as db:
+        pages = db.scalars(select(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.event_type == "source.commitment_page",
+        )).all()
+        assert len(pages) == size - 1
+        assert all(page.completed_at is not None and page.task_id is not None for page in pages)
+        assert len({page.payload["cursor"] for page in pages}) == size - 1
+    assert proposals(case, "commitment", case.chair)["items"][0]["proposal_id"] == card["proposal_id"]
 
 
 @pytest.mark.slow
@@ -572,7 +757,7 @@ def test_postgres_publication_wait_observes_new_rule_time(case: Case, monkeypatc
         assert_status(pending.result(timeout=5), 409)
 
 
-def seed_performance_originals(case: Case, card: dict) -> None:
+def seed_performance_originals(case: Case, card: dict, *, seed_proposals: bool = True) -> None:
     sales = case.client.get(f"{API}/auth/me", headers=case.sales).json()
     assert sales["dept_id"] is not None
     size = 100_000
@@ -607,15 +792,16 @@ def seed_performance_originals(case: Case, card: dict) -> None:
             )
             SELECT workspace_id, contract_id, contract_no, source_batch_id, source_record_no, :pref || i,
                    :batch, :pref || i, i, signing_customer_name, payer_name,
-                   payer_relationship, customer_promised_receipt_date, true, status, created_at
+                   payer_relationship,
+                   CASE WHEN :seed_proposals OR i >= :size - 1
+                       THEN customer_promised_receipt_date ELSE customer_promised_receipt_date + 30 END,
+                   (:seed_proposals OR i <> :size - 1), status, created_at
             FROM otc_commitment, generate_series(1, :size) AS seed(i)
             WHERE otc_commitment.id = :original
-        """), {"pref": prefix, "batch": batch.id, "size": size, "original": original.id})
+        """), {"pref": prefix, "batch": batch.id, "size": size, "original": original.id,
+               "seed_proposals": seed_proposals})
 
     with case.sessions.begin() as db:
-        source = db.get_one(Proposal, card["proposal_id"])
-        source.source_epoch = db.get_one(Publication, case.workspace).delivery_epoch
-        db.flush()
         db.execute(text("""
             INSERT INTO otc_commitment_segment (
                 commitment_id, segment_no, planned_quantity, shipped_quantity, signed_quantity
@@ -623,6 +809,14 @@ def seed_performance_originals(case: Case, card: dict) -> None:
             SELECT id, '01', 90, 90, 0 FROM otc_commitment
             WHERE workspace_id = :workspace AND sales_order_no LIKE 'SO-PERF-%'
         """), {"workspace": case.workspace})
+        assert db.scalar(select(func.count(func.distinct(Commitment.sales_order_no))).where(
+            Commitment.workspace_id == case.workspace, Commitment.sales_order_no.like("SO-PERF-%"),
+        )) == size
+        if not seed_proposals:
+            return
+        source = db.get_one(Proposal, card["proposal_id"])
+        source.source_epoch = db.get_one(Publication, case.workspace).delivery_epoch
+        db.flush()
         db.execute(text("""
             INSERT INTO harness_proposal (
                 workspace_id, risk, object_id, source_label, assignee_id, escalation_id,
@@ -646,6 +840,72 @@ def seed_performance_originals(case: Case, card: dict) -> None:
             Proposal.workspace_id == case.workspace, Proposal.risk == "commitment",
         ))
         assert distinct == size + 1
+
+
+def explain_for_statement(bind, label: str, statement: str, parameters) -> None:
+    with bind.connect() as db:
+        plan = "\n".join(db.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS) " + statement, parameters).scalars())
+    plan = sub(r"(?i)\b[0-9a-f]{64}\b", "[已隐去授权指纹]", plan)
+    plan = sub(r"\{\d+(?:,\d+){20,}\}", "{批量承诺键}", plan)
+    print(f"PG {label} 查询计划\n" + plan)
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_postgres_commitment_workspace_rescan_and_single_source_intake(case: Case):
+    bind = case.sessions.kw["bind"]
+    if bind.dialect.name != "postgresql":
+        pytest.skip("使用项目 PostgreSQL 插件提供独占服务")
+    card = prepare_commitment(case)
+    seed_performance_originals(case, card, seed_proposals=False)
+    statements = {}
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if "otc_commitment_segment" in statement and " = ANY " in statement:
+            statements.setdefault("分段原单键", (statement, parameters))
+        if "FROM otc_commitment " in statement and "ORDER BY otc_commitment.id" in statement and "LIMIT" in statement:
+            statements.setdefault("原单游标", (statement, parameters))
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        started = monotonic()
+        case.drain()
+        tail = proposals(case, "commitment", case.chair, q="SO-PERF-100000")
+        workspace_duration = monotonic() - started
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+    assert tail["total"] == 1
+    assert tail["items"][0]["facts"]["订单号"] == "SO-PERF-100000"
+    with case.sessions() as db:
+        sequels = db.scalars(select(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.event_type == "source.commitment_page",
+        )).all()
+        assert len(sequels) >= (100_000 - 1) // worker.COMMITMENT_PAGE_SIZE
+        assert all(event.completed_at is not None for event in sequels)
+        original = db.scalar(select(Commitment.id).where(
+            Commitment.workspace_id == case.workspace, Commitment.sales_order_no == "SO-PERF-99999",
+        ))
+        latest_event = db.scalar(select(func.max(Outbox.id)).where(Outbox.workspace_id == case.workspace))
+    assert original is not None and latest_event is not None
+    print(f"PG 全量重扫 100000 个不同源订单，续投 {len(sequels)} 页，到尾单入箱 {workspace_duration:.3f}s")
+    assert statements.keys() == {"分段原单键", "原单游标"}
+    for label, (statement, parameters) in statements.items():
+        explain_for_statement(bind, label, statement, parameters)
+
+    changed = case.client.patch(f"{API}/otc/commitments/{original}", headers=case.sales, json={"priority": True})
+    started = monotonic()
+    assert_status(changed, 200)
+    case.drain()
+    point = proposals(case, "commitment", case.chair, q="SO-PERF-99999")
+    delay = monotonic() - started
+    assert point["total"] == 1 and point["items"][0]["object_id"] == str(original)
+    with case.sessions() as db:
+        (source_event,) = db.scalars(select(Outbox).where(
+            Outbox.workspace_id == case.workspace, Outbox.id > latest_event, Outbox.event_type.like("source.%"),
+        )).all()
+        assert source_event.event_type == "source.changed" and source_event.payload["keys"] == [str(original)]
+    print(f"PG 单张订单源提交回执至对应提案入箱，仅一条源事件 {delay:.3f}s")
+    assert delay <= 5.0
 
 
 @pytest.mark.slow
@@ -694,9 +954,7 @@ def test_postgres_inbox_100000_rows_timing(case: Case):
             f"PG HTTP {label} 样本={len(scores)} P95={p95:.3f}s P99={p99:.3f}s 最大={maximum:.3f}s",
         )
         (statement, parameters), = statements
-        with bind.connect() as db:
-            measured = db.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS) " + statement, parameters).scalars()
-            print(f"PG {label} 的授权与取页查询计划\n" + "\n".join(measured))
+        explain_for_statement(bind, f"{label}的授权与取页", statement, parameters)
         if p95 > 1.0 or p99 > 1.5 or maximum > 2.0:
             over_budget.append(label)
     assert not over_budget, f"仅 HTTP 段已超时：{', '.join(over_budget)}"

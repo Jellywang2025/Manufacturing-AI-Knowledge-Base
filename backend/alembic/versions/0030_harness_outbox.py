@@ -12,6 +12,7 @@ depends_on = None
 
 def upgrade() -> None:
     op.add_column("otc_commitment", sa.Column("priority", sa.Boolean(), nullable=True))
+    op.create_index("ix_otc_commitment_harness_scan", "otc_commitment", ["workspace_id", "id"])
     op.create_table(
         "harness_publication",
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), primary_key=True),
@@ -62,7 +63,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
         sa.Column("proposal_id", sa.Integer(), sa.ForeignKey("harness_proposal.id"), nullable=False),
-        sa.Column("recipient_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("recipient_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=True),
         sa.Column("event_id", sa.String(120), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("completed_at", sa.DateTime(timezone=True)),
@@ -111,4 +112,5 @@ def downgrade() -> None:
         raise RuntimeError("检测到交付承诺重点标记，拒绝降级")
     for name in affected:
         op.drop_table(name)
+    op.drop_index("ix_otc_commitment_harness_scan", table_name="otc_commitment")
     op.drop_column("otc_commitment", "priority")

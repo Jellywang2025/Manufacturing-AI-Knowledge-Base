@@ -10,7 +10,7 @@ from json import dumps
 from urllib.parse import urlencode
 
 from pydantic import JsonValue
-from sqlalchemy import Text, and_, any_, cast, func, select
+from sqlalchemy import Integer, Text, and_, any_, cast, func, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
@@ -63,6 +63,13 @@ def text_members(db: Session, field, values: set[str]):
         return field == any_(cast(sorted(values), ARRAY(Text)))
     expanded = func.json_each(dumps(sorted(values))).table_valued("value")
     return field.in_(select(expanded.c.value))
+
+
+def integer_members(db: Session, field, values: set[int]):
+    if db.get_bind().dialect.name == "postgresql":
+        return field == any_(cast(sorted(values), ARRAY(Integer)))
+    expanded = func.json_each(dumps(sorted(values))).table_valued("value")
+    return field.in_(select(cast(expanded.c.value, Integer)))
 
 
 def snapshot(
@@ -221,16 +228,17 @@ def commitment_rows(
         return []
     query = select(Commitment).where(*commitment_scope(context, COMMITMENT_READ))
     if keys is not None:
-        query = query.where(Commitment.id.in_([
+        query = query.where(integer_members(db, Commitment.id, {
             int(key) for key in keys if key.isascii() and key.isdecimal() and len(key) <= 10
             and int(key) <= 2_147_483_647
-        ]))
+        }))
     with open_facts(db, context, orders=True) as source:
         if source is None:
             return []
-        return [row for row in db.scalars(query.execution_options(populate_existing=True)) if source.delivery(
-            row.contract_id, row.sales_order_no, original=(row.order_batch_id, row.order_source_position),
-        ) is not None]
+        entries = [(row, (row.contract_id, row.sales_order_no, (row.order_batch_id, row.order_source_position)))
+                   for row in db.scalars(query.execution_options(populate_existing=True))]
+        allowed = source.deliveries([reference for _, reference in entries])
+        return [row for row, reference in entries if reference in allowed]
 
 
 def commitments(
@@ -241,7 +249,7 @@ def commitments(
         return {}
     grouped: dict[int, list[Segment]] = defaultdict(list)
     for segment in db.scalars(select(Segment).where(
-        Segment.commitment_id.in_([row.id for row in rows]),
+        integer_members(db, Segment.commitment_id, {row.id for row in rows}),
     ).order_by(Segment.id).execution_options(populate_existing=True)):
         grouped[segment.commitment_id].append(segment)
     result: dict[str, Snapshot] = {}
