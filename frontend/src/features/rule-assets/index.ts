@@ -1,0 +1,1 @@
+export { RuleAssetsPage } from './RuleAssetsPage';
