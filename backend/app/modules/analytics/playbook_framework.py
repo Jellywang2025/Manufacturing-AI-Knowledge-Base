@@ -10,9 +10,10 @@ from app.modules.analytics.overview_service import ZERO, business_event_date
 from app.modules.analytics.playbook_traces import FulfillmentWarehouse, RawEvidence
 from app.modules.analytics.schemas import Order
 from app.modules.ingestion.quality_values import text_value
-from app.modules.ontology.mapping_allocations import classifications, quantity
-from app.modules.ontology.mapping_validation import CONTRACT_PATHS
 from app.modules.system.models import DataScope
+from ontology_core.values import quantity
+from otc_domain_pack.mapping_allocations import classifications
+from otc_domain_pack.mapping_templates import CONTRACT_PATHS
 
 RATE_UNIT = "ratio"
 

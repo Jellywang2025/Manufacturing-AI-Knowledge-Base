@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Literal
 
-from app.modules.ontology.mapping_schemas import Binding, Draft, Join, SourceRef
-from app.modules.ontology.mapping_templates import OBJECTS
+from ontology_core.schema import SourceRef
+from otc_domain_pack.mapping_schemas import Binding, Draft, Join
+from otc_domain_pack.mapping_templates import OBJECTS
 
 
 @dataclass(frozen=True)

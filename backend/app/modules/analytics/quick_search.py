@@ -23,12 +23,12 @@ from app.modules.knowledge.contract_projection_service import (
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.permissions import readable_documents
 from app.modules.knowledge.service import NO_STORE
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.ontology.access import MAPPING_READ
+from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.system.models import DataScope
 from app.modules.system.schemas import Id
 from app.web_authority import Bearer
+from otc_domain_pack.mapping_schemas import Draft
 
 RESULTS_PER_KIND = 20
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["工作台快搜"])
@@ -55,7 +55,7 @@ def _business_hits(
     if not (orders or contracts):
         return []
     lock_mapping(db, workspace_id)
-    version = active_mapping(db, workspace_id)
+    version = ontology_queries(db, context).active_mapping()
     if version is None:
         return []
     draft = Draft.model_validate(version.public_draft)
@@ -68,7 +68,7 @@ def _business_hits(
     if contracts:
         source_tables.update(binding.source.table_name for binding, _ in contract_projections(draft))
     hits = []
-    with ruling_warehouse(request, db, workspace_id, source_tables=source_tables) as source:
+    with read_landed_catalog(db, context, source_tables=source_tables) as source:
         if orders:
             warehouse = AnalyticsWarehouse(source, context, version)
             hits.extend(
@@ -82,7 +82,7 @@ def _business_hits(
                     db, context, source, version, draft, query, RESULTS_PER_KIND,
                 )
             )
-    verify_mapping(db, workspace_id, version.id)
+    verify_mapping(db, context, version.id)
     return hits
 
 

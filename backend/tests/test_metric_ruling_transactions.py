@@ -12,8 +12,9 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.modules.ontology import router_ruling
+from app.modules.ontology.access import RULING_CONFIRM as CONFIRM
+from app.modules.ontology.access import RULING_CREATE as CREATE
 from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
-from app.modules.ontology.ruling_service import CONFIRM, CREATE
 from app.modules.system.models import AuditLog, DataScope, Role, RolePermission, User, Workspace
 from tests.raw_warehouse_support import backend_pid, isolated_raw_database, wait_for_blocked_session
 from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates

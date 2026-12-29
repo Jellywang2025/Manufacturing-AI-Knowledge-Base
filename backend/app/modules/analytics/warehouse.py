@@ -15,13 +15,12 @@ from app.modules.knowledge.contract_projection_service import (
     identified_contracts,
     settlement_key,
 )
-from app.modules.ontology.mapping_allocations import classifications
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding, Draft
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_templates import OBJECTS
-from app.modules.ontology.mapping_validation import CONTRACT_PATHS
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.models import DataScope
+from ontology_core.ports import MappingView
+from otc_domain_pack.mapping_allocations import classifications
+from otc_domain_pack.mapping_schemas import Binding, Draft
+from otc_domain_pack.mapping_templates import CONTRACT_PATHS, OBJECTS
 
 TRACE = ("ingest_batch_id", "raw_doc_no")
 OWNERSHIP = {"department_id", "owner_user_id"}
@@ -43,9 +42,9 @@ class ContractRow:
 class AnalyticsWarehouse:
     def __init__(
         self,
-        warehouse: Warehouse,
+        warehouse: CatalogView,
         context: PermissionContext,
-        mapping: MappingVersion,
+        mapping: MappingView,
         *,
         day: date | None = None,
     ):
@@ -78,7 +77,7 @@ class AnalyticsWarehouse:
     ) -> Iterator[tuple[object, ...]]:
         warehouse = self.warehouse
         table = warehouse.tables.get(binding.source.table_name)
-        if table is None or warehouse.raw is None:
+        if table is None or not warehouse.available:
             return
         fields = {field for field in binding.fields.values() if field in table.columns}
         if not set(columns) <= fields.union(TRACE):
@@ -132,7 +131,10 @@ class AnalyticsWarehouse:
             include_fingerprint=fingerprint,
         )
         checked = checked_select(projection.sql("postgres"), access, self.context)
-        for row in checked.rows(warehouse.raw):
+        for row in warehouse.catalog_rows(
+            checked.table, checked.columns, checked.batch_ids,
+            relation=checked.relation, organization=checked.organization,
+        ):
             if day is None or signed_column is None:
                 yield row
             elif (signed := business_event_date(row[-1])) is None or signed <= day:

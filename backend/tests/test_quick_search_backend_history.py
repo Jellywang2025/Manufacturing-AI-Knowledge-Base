@@ -11,9 +11,8 @@ from test_quick_search_contract import LEDGER, Company, expect_hits, hit, land_b
 
 from app.core.policy import background_web_context
 from app.modules.knowledge.contract_list_queries import contract_rows
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_sources import open_warehouse
-from app.modules.ontology.ruling_sources import active_mapping
+from app.modules.ontology.facade import ontology_queries
+from otc_domain_pack.mapping_schemas import Draft
 from tests.test_system_contract import API, assert_status, create_role, role_payload
 
 company = contract.company
@@ -135,11 +134,10 @@ def test_settlement_contract_projection_keeps_frozen_stored_length_limit(company
     assert isinstance(app, FastAPI)
     with app.state.session_factory() as db:
         scope = background_web_context(db, int(company.workspace), int(company.boss.id))
-        version = active_mapping(db, int(company.workspace))
+        version = ontology_queries(db, scope).active_mapping()
         assert version is not None
         draft = Draft.model_validate(version.public_draft)
-        storage = app.state.storage_provider
-        with open_warehouse(db, storage, int(company.workspace), source_tables={"raw_contracts"}) as warehouse:
+        with ontology_queries(db, scope).open_catalog(source_tables={"raw_contracts"}) as warehouse:
             candidates = contract_rows(warehouse, draft, settlement_scope=scope, settlement_day=date(2026, 6, 1))
             assert candidates is not None
             actual = set(db.scalars(select(candidates.c.number).where(candidates.c.number.startswith(prefix))))

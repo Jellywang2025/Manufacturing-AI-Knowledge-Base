@@ -22,14 +22,14 @@ from app.modules.knowledge.permissions import current_operation_condition
 from app.modules.knowledge.review_extraction import normalized, page_lines, quality_issue
 from app.modules.knowledge.review_models import FormalEvidence
 from app.modules.knowledge.review_types import RecognitionPage
-from app.modules.ontology.mapping_allocations import classifications
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding, Draft, PathCode
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_validation import CONTRACT_PATHS
-from app.modules.ontology.ruling_sources import active_mapping
+from app.modules.ontology.access import MAPPING_READ
+from app.modules.ontology.facade import ontology_queries
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.models import AuditLog, Workspace
+from ontology_core.ports import MappingView
+from otc_domain_pack.mapping_allocations import classifications
+from otc_domain_pack.mapping_schemas import Binding, Draft, PathCode
+from otc_domain_pack.mapping_templates import CONTRACT_PATHS
 
 CONTRACT_LABEL = re.compile(r"^本?合同\s*(?:编号|号码|号)\s*:\s*(?P<value>.*)$")
 CUSTOMER_LABEL = re.compile(
@@ -118,7 +118,7 @@ def main_bindings(draft: Draft, object_name: str, fields: set[str]) -> list[Bind
     ]
 
 
-def customers(warehouse: Warehouse, draft: Draft, codes: set[str]) -> dict[str, str]:
+def customers(warehouse: CatalogView, draft: Draft, codes: set[str]) -> dict[str, str]:
     names: dict[str, set[str]] = defaultdict(set)
     for binding in main_bindings(draft, "customers", {"customer_no", "customer_name"}):
         code, name = (binding.fields[key] for key in ("customer_no", "customer_name"))
@@ -210,7 +210,7 @@ def prepare_contract_projection(draft: Draft) -> ContractProjection:
 
 
 def projected_contracts(
-    warehouse: Warehouse,
+    warehouse: CatalogView,
     draft: Draft,
     number: str,
     *,
@@ -300,8 +300,8 @@ def legacy_audit_order(
 
 
 def historical_batches(
-    prior: MappingVersion,
-    successor: MappingVersion,
+    prior: MappingView,
+    successor: MappingView,
     batches: set[int],
     audit_order: dict[tuple[str, int], int],
 ) -> set[int]:
@@ -318,29 +318,18 @@ def historical_batches(
     }
 
 
-def contract_timeline(db: Session, version: MappingVersion) -> list[MappingVersion]:
-    timeline = list(
-        db.scalars(
-            select(MappingVersion)
-            .where(
-                MappingVersion.workspace_id == version.workspace_id,
-                MappingVersion.id < version.id,
-            )
-            .order_by(MappingVersion.id)
-        )
-    )
-    timeline.append(version)
-    return timeline
+def contract_timeline(db: Session, version: MappingView) -> list[MappingView]:
+    return ontology_queries(db, version).mapping_timeline(version)
 
 
 def conflicting_digests(
     db: Session,
-    warehouse: Warehouse,
-    version: MappingVersion,
+    warehouse: CatalogView,
+    version: MappingView,
     number: str,
     current: list[ProjectedContract],
     read_rows: ContractRowReader | None = None,
-    timeline: Sequence[MappingVersion] | None = None,
+    timeline: Sequence[MappingView] | None = None,
     *,
     historical_drafts: HistoricalDrafts | None = None,
 ) -> set[str]:
@@ -394,7 +383,7 @@ def conflicting_digests(
 
 
 def contract_records(
-    db: Session, warehouse: Warehouse, version: MappingVersion, number: str
+    db: Session, warehouse: CatalogView, version: MappingView, number: str
 ) -> list[ContractRecord]:
     draft = Draft.model_validate(version.public_draft)
     rows = identified_contracts(db, warehouse, version, draft, number)
@@ -418,7 +407,7 @@ def contract_records(
 
 
 def contract_page_candidates(
-    db: Session, warehouse: Warehouse, version: MappingVersion, draft: Draft, numbers: set[str],
+    db: Session, warehouse: CatalogView, version: MappingView, draft: Draft, numbers: set[str],
 ) -> dict[str, list[tuple[ProjectedContract, ContractRecord]]]:
     if not numbers:
         return {}
@@ -472,13 +461,13 @@ def contract_page_candidates(
 
 def identified_contracts(
     db: Session,
-    warehouse: Warehouse,
-    version: MappingVersion,
+    warehouse: CatalogView,
+    version: MappingView,
     draft: Draft,
     number: str,
     *,
     read_rows: ContractRowReader | None = None,
-    timeline: Sequence[MappingVersion] | None = None,
+    timeline: Sequence[MappingView] | None = None,
     historical_drafts: HistoricalDrafts | None = None,
     projection: ContractProjection | None = None,
 ) -> list[tuple[ProjectedContract, str]]:
@@ -551,8 +540,8 @@ def link_number(record_id: str) -> str | None:
     return number if 1 <= len(number) <= 120 else None
 
 
-def verify_mapping(db: Session, workspace: int, version_id: int) -> None:
-    latest = active_mapping(db, workspace)
+def verify_mapping(db: Session, context: PermissionContext, version_id: int) -> None:
+    latest = ontology_queries(db, context).active_mapping()
     if latest is None or latest.id != version_id:
         raise HTTPException(409, "合同台账的生效映射已变化，请重新查询", headers=service.NO_STORE)
 

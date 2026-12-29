@@ -13,10 +13,24 @@ from app.core.policy import (
     require_web_permission,
 )
 from app.infra.db import Database
+from app.modules.ontology.access import (
+    RULING_CONFIRM as CONFIRM,
+)
+from app.modules.ontology.access import (
+    RULING_CREATE as CREATE,
+)
+from app.modules.ontology.access import (
+    RULING_READ as READ,
+)
+from app.modules.ontology.access import (
+    ensure_current_access,
+)
+from app.modules.ontology.catalog import mapping_view
+from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.locks import lock_sqlite
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.ruling_models import RulingCard, RulingSnapshot, RulingVersion
 from app.modules.ontology.ruling_schemas import (
-    DEFINITIONS,
     CardDetails,
     CardInput,
     CardSummary,
@@ -30,30 +44,21 @@ from app.modules.ontology.ruling_schemas import (
     VersionView,
 )
 from app.modules.ontology.ruling_service import (
-    CONFIRM,
-    CREATE,
-    READ,
     card_details,
     card_summary,
-    eligible_departments,
-    eligible_owners,
-    ensure_current_access,
-    lock_sqlite,
     ruling_history_fields,
     stage_card,
 )
 from app.modules.ontology.ruling_sources import (
-    active_mapping,
     calculate_delivery,
     delivery_sources,
-    ruling_warehouse,
 )
 from app.modules.system.models import (
     DataScope,
-    Department,
 )
 from app.modules.system.service import audit
 from app.web_authority import Bearer, current_web_authority
+from otc_domain_pack.delivery import DEFINITIONS
 
 ReadPermission = Annotated[PermissionContext, Depends(require_web_permission(READ))]
 Create = Annotated[PermissionContext, Depends(require_web_permission(CREATE))]
@@ -111,19 +116,17 @@ def cards(
 def creation_options(
     request: Request, db: Database, context: Read, _create: Create
 ) -> CreationOptions:
-    workspace_id = context.selected_workspace()
-    departments = db.scalars(
-        eligible_departments(workspace_id).order_by(Department.name, Department.id)
-    )
-    mapping = active_mapping(db, workspace_id)
+    queries = ontology_queries(db, context)
+    departments = queries.eligible_departments()
+    mapping = queries.active_mapping()
     sources = []
     if mapping is not None:
-        with ruling_warehouse(request, db, workspace_id) as warehouse:
+        with read_landed_catalog(db, context) as warehouse:
             sources = [source.option(mapping.id) for source in delivery_sources(warehouse, mapping)]
     return CreationOptions(
         owners=[
             Owner(user_id=owner.id, username=owner.username)
-            for owner in eligible_owners(db, workspace_id)
+            for owner in queries.eligible_owners()
         ],
         departments=[DepartmentOption.model_validate(dept) for dept in departments],
         sources=sources,
@@ -296,8 +299,8 @@ def create_snapshot(
         )
         if mapping is None:
             raise HTTPException(503, "暂时无法核对该卡的原映射")
-        with ruling_warehouse(request, db, card.workspace_id) as warehouse:
-            source = next(delivery_sources(warehouse, mapping, card.batch_id), None)
+        with read_landed_catalog(db, context) as warehouse:
+            source = next(delivery_sources(warehouse, mapping_view(mapping), card.batch_id), None)
             if source is None:
                 raise HTTPException(503, "暂时无法核对该卡的原批次")
             value = calculate_delivery(warehouse, source).values[version.method]

@@ -1048,6 +1048,11 @@ def test_ac05_protocol_and_web_use_same_scope_rows_and_effective_ruling(
                 order_body = result_data(await session.call_tool(ORDERS, {}))
                 cash_body = result_data(await session.call_tool(RECEIVABLES, {}))
                 metrics = result_data(await session.call_tool(METRICS, {}))
+                # AC-01 企业工具返回业务对象与原单见证，省略映射用的物理表名。
+                for body in (order_body, cash_body, metrics):
+                    wire = json.dumps(body, ensure_ascii=False)
+                    assert '"table_name"' not in wire and '"target_table"' not in wire
+                    assert not re.search(r'"raw_[^"\s]+"\s*[,}\]]', wire)
                 assert {
                     row["sales_order_no"]: Decimal(row["order_quantity"])
                     for row in order_body["rows"]

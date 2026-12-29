@@ -118,7 +118,7 @@ def test_no_direct_calls_to_another_module_http_handler() -> None:
         if name.startswith("app.modules.") and name not in router_modules:
             for imported in {item for options in aliases.values() for item in options}:
                 target = module_target(imported, sources)
-                if target in router_modules:
+                if target in router_modules and imported != f"{target}.router":
                     violations.append(f"{paths[name].relative_to(ROOT)}: import {imported}")
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(

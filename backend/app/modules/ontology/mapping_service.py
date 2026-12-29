@@ -8,51 +8,32 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, get_permission_context, require_current_web_session
+from app.modules.ontology.access import MAPPING_ACTIVATE, MAPPING_READ, require_mapping_workspace
+from app.modules.ontology.catalog import active_mapping_record
+from app.modules.ontology.facade import ontology_queries
 from app.modules.ontology.mapping_models import (
     CONTRACT_HISTORY,
     ContractVersionHistory,
     MappingVersion,
 )
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
-from app.modules.ontology.mapping_validation import validate_mapping
-from app.modules.ontology.ruling_sources import active_mapping
-from app.modules.system.models import DataScope, User, Workspace
+from app.modules.ontology.mapping_sources import CatalogView
+from app.modules.system.models import User, Workspace
 from app.modules.system.service import audit
-
-READ = "ontology:mapping:read"
-ACTIVATE = "ontology:mapping:activate"
-PERMISSIONS = {
-    READ: "查看对象与表映射及校验落仓数据",
-    ACTIVATE: "保存并生效对象与表映射",
-}
-
-
-def require_mapping_workspace(context: PermissionContext) -> PermissionContext:
-    # 配置包含全厂数据结构，校验会读取原始台账。原始层没有部门归属，限全公司数据权限。
-    if context.data_scope != DataScope.ALL:
-        raise HTTPException(403, "对象与表映射需要全公司数据权限")
-    context.selected_workspace()
-    return context
+from otc_domain_pack.mapping_schemas import Draft
+from otc_domain_pack.mapping_validation import validate_mapping
 
 
 @contextmanager
-def mapping_warehouse(
-    request: Request, db: Session, context: PermissionContext
-) -> Iterator[Warehouse]:
+def mapping_warehouse(db: Session, context: PermissionContext) -> Iterator[CatalogView]:
     try:
-        with open_warehouse(
-            db,
-            request.app.state.storage_provider,
-            context.selected_workspace(),
-        ) as warehouse:
+        with ontology_queries(db, context).open_catalog() as warehouse:
             yield warehouse
     except (SQLAlchemyError, OSError, ValueError):
         raise HTTPException(503, "暂时无法读取工作空间的落仓数据，请稍后重试") from None
 
 
 def contract_handoff(
-    warehouse: Warehouse, previous: MappingVersion | None
+    warehouse: CatalogView, previous: MappingVersion | None
 ) -> ContractVersionHistory:
     if previous is None:
         return ContractVersionHistory()
@@ -82,7 +63,7 @@ def _authorized_mapping(
     context = require_mapping_workspace(get_permission_context(request, db, credentials))
     if context.credential_type != "web" or context.selected_workspace() != workspace_id:
         raise HTTPException(403, "当前账号缺少操作权限")
-    if not context.allows(READ) or not context.allows(ACTIVATE):
+    if not context.allows(MAPPING_READ) or not context.allows(MAPPING_ACTIVATE):
         raise HTTPException(403, "当前账号缺少操作权限")
     return context
 
@@ -101,10 +82,10 @@ def activate_mapping(
     db.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
     context = _authorized_mapping(request, db, workspace_id, credentials)
     assert context.user_id is not None
-    previous = active_mapping(db, workspace_id)
+    previous = active_mapping_record(db, workspace_id)
     if expected_version is not None and expected_version != (previous.id if previous else 0):
         raise HTTPException(409, "生效映射已更新，请重新提交映射草案")
-    with mapping_warehouse(request, db, context) as warehouse:
+    with mapping_warehouse(db, context) as warehouse:
         checked = validate_mapping(warehouse, draft)
         history = contract_handoff(warehouse, previous)
     if not checked.valid:

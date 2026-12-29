@@ -53,14 +53,13 @@ from app.modules.knowledge.qa_models import ContractLink
 from app.modules.knowledge.review_models import FormalEvidence, RecognitionJob
 from app.modules.knowledge.review_service import formal_evidence_query
 from app.modules.knowledge.router import no_store
-from app.modules.ontology.mapping_schemas import Draft
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.router_mapping import Read as MappingRead
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.ontology.access import MAPPING_READ, MappingRead
+from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.system.models import User
 from app.modules.system.schemas import Id, Input
 from app.modules.system.service import audit
 from app.web_authority import Bearer, current_web_authority
+from otc_domain_pack.mapping_schemas import Draft
 
 router = APIRouter(prefix="/knowledge", tags=["合同原件"], dependencies=[Depends(no_store)])
 
@@ -77,14 +76,14 @@ def get_link(
     document = service.readable_document(db, context, document_id)
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
-    version = active_mapping(db, workspace)
+    version = ontology_queries(db, context).active_mapping()
     record = None
     original = None
     selected = None
     if version is not None and document.version and document.status == Status.ACTIVE:
         selected = db.get(ContractLink, document_id)
         job = db.get(RecognitionJob, document_id)
-        with ruling_warehouse(request, db, workspace) as warehouse:
+        with read_landed_catalog(db, context) as warehouse:
             if selected is not None and (number := link_number(selected.record_id)):
                 records = contract_records(db, warehouse, version, number)
                 record = reviewable(records).get(selected.record_id)
@@ -96,7 +95,7 @@ def get_link(
     if not final.version or final.status != Status.ACTIVE:
         return link_view(None)
     if version is not None:
-        verify_mapping(db, workspace, version.id)
+        verify_mapping(db, context, version.id)
     if record is not None:
         latest = db.get(ContractLink, document_id, populate_existing=True)
         if selected is not None:
@@ -128,11 +127,11 @@ def set_link(
     document = service.editable_document(db, context, document_id, lock=True)
     current = authorize()
     require_contract_access(db, current, document_permission=MANAGE)
-    version = active_mapping(db, workspace)
+    version = ontology_queries(db, context).active_mapping()
     number = link_number(form.record_id)
     selected = None
     if version is not None and number and document.version and document.status == Status.ACTIVE:
-        with ruling_warehouse(request, db, workspace) as warehouse:
+        with read_landed_catalog(db, context) as warehouse:
             records = contract_records(db, warehouse, version, number)
             selected = reviewable(records).get(form.record_id)
     user = (
@@ -315,7 +314,7 @@ def _read_contracts(
     response.headers["X-Total-Count"] = "0"
     workspace = context.selected_workspace()
     lock_mapping(db, workspace)
-    version = active_mapping(db, workspace)
+    version = ontology_queries(db, context).active_mapping()
     number = contract_no.strip() if contract_no is not None else None
     detail_number = link_number(record_id) if record_id is not None else None
     if version is None or number == "" or (
@@ -323,7 +322,7 @@ def _read_contracts(
     ):
         return []
     draft = Draft.model_validate(version.public_draft)
-    with contract_warehouse(request, db, workspace, draft) as warehouse:
+    with contract_warehouse(db, context, draft) as warehouse:
         projected = contract_rows(
             warehouse, draft,
             exact=detail_number or number, number_search=q, batch_id=source_batch_id,
@@ -384,14 +383,14 @@ def _read_contracts(
         ) > 1:
             return []
         references = _verified_analysis_references(db, context, same_number)
-        verify_mapping(db, workspace, version.id)
+        verify_mapping(db, context, version.id)
         response.headers["X-Total-Count"] = "1"
         return [{
             **_contract_view(selected, []),
             "analysis_receipt": {"mapping_version_id": version.id, "references": references},
         }]
     require_contract_access(db, context)
-    verify_mapping(db, workspace, version.id)
+    verify_mapping(db, context, version.id)
     response.headers["X-Total-Count"] = str(total)
     if not records:
         return []
@@ -423,7 +422,7 @@ def _read_contracts(
         if match is not None and match in keys:
             documents[match].append((document_id, filename, found))
     require_contract_access(db, context)
-    verify_mapping(db, workspace, version.id)
+    verify_mapping(db, context, version.id)
     current = {
         document_id: (saved, status, pages)
         for document_id, saved, status, pages in db.execute(

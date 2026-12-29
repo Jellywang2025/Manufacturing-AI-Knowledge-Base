@@ -23,7 +23,6 @@ from app.modules.analytics.overview_service import (
     OTC_METRICS,
     ZERO,
     business_event_date,
-    effective_ruling,
     latest_revisions,
     order_views,
     payments,
@@ -49,12 +48,11 @@ from app.modules.knowledge.contract_projection_service import (
     lock_mapping,
 )
 from app.modules.knowledge.permissions import current_operation_condition
-from app.modules.ontology.mapping_allocations import quantity
-from app.modules.ontology.mapping_service import READ as MAPPING_READ
-from app.modules.ontology.mapping_sources import open_warehouse
-from app.modules.ontology.ruling_sources import active_mapping
+from app.modules.ontology.access import MAPPING_READ
+from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import DataScope, Role, RolePermission, as_utc, utc_now
 from app.modules.system.service import effective_model
+from ontology_core.values import quantity
 
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLES_DOMAIN = "analytics:metric:receivables"
@@ -281,15 +279,15 @@ def verify_web_result(
     playbook_evidence.lock_documents(db, workspace, {item.document_id for item in documents})
     current = verify_scope(db, context)
     require_analysis(db, current, result.scene)
-    mapping = active_mapping(db, workspace)
+    mapping = ontology_queries(db, context).active_mapping()
     if mapping is None or mapping.id != result.mapping_version_id:
         raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
-    ruling = effective_ruling(db, workspace, mapping.id, result.business_date)
+    ruling = ontology_queries(db, current).effective_ruling(mapping.id, result.business_date)
     if ruling is None or ruling.id != result.ruling_version_id:
         raise HTTPException(409, "分析业务日的生效口径已变化，请重新分析")
     if documents:
         try:
-            with open_warehouse(db, storage, workspace) as raw:
+            with ontology_queries(db, current).open_catalog() as raw:
                 facts = AnalyticsWarehouse(raw, context, mapping)
                 playbook_evidence.require_current_contract_evidence(
                     db, facts, result.business_date, result.scene, documents,
@@ -1069,14 +1067,14 @@ def calculate_otc_facts(
     lock_mapping(db, workspace_id)
     current = verify_scope(db, context, lock=False)
     require_analysis(db, current, scene)
-    mapping = active_mapping(db, workspace_id)
+    mapping = ontology_queries(db, context).active_mapping()
     if mapping is None:
         raise HTTPException(409, "请先完成经营台账映射并确认生效口径")
-    ruling = effective_ruling(db, workspace_id, mapping.id, business_date)
+    ruling = ontology_queries(db, current).effective_ruling(mapping.id, business_date)
     if ruling is None:
         raise HTTPException(409, "所选业务日没有生效指标口径，请先确认口径")
     try:
-        with open_warehouse(db, storage, workspace_id) as raw, localcontext(prec=90):
+        with ontology_queries(db, current).open_catalog() as raw, localcontext(prec=90):
             days = warning_days(db, context)
             allowed_records = None
             if scene == "fulfillment":

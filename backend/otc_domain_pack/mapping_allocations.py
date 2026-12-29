@@ -1,17 +1,17 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, localcontext
 
-from app.modules.ingestion.quality_values import text_value
-from app.modules.ontology.mapping_schemas import (
+from ontology_core.ports import BoundSources
+from ontology_core.values import number_for_display, quantity, text_value
+from otc_domain_pack.mapping_schemas import (
     Allocation,
     Binding,
     Issue,
     PathCode,
     WorkAllocation,
 )
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_templates import PATH_LABELS
+from otc_domain_pack.mapping_templates import PATH_ALIASES, PATH_LABELS
 
 PREVIEW_LIMIT = 100
 
@@ -23,39 +23,11 @@ class SalesOrders:
     duplicates: set[str] = field(default_factory=set)
 
 
-def quantity(value: object) -> Decimal | None:
-    try:
-        number = Decimal(text_value(value))
-    except InvalidOperation:
-        return None
-    if number.is_zero():
-        return Decimal(0)
-    if not number.is_finite() or number < 0 or not -28 <= number.adjusted() <= 28:
-        return None
-    parts = number.as_tuple()
-    if not isinstance(parts.exponent, int):
-        return None
-    excess = -28 - parts.exponent
-    if excess <= 0:
-        return number
-    if any(parts.digits[-excess:]):
-        return None
-    return Decimal((parts.sign, parts.digits[:-excess] or (0,), -28))
-
-
-def number_for_display(value: Decimal) -> int | str:
-    # 小数及超出浏览器整数安全范围的值以精确文本返回。
-    if value == value.to_integral_value() and value <= 2**53 - 1:
-        return int(value)
-    return format(value, "f")
-
-
 def source_values(path: PathCode, overrides: dict[PathCode, str]) -> set[str]:
     if path in overrides:
         return {overrides[path].strip()}
     values = {path, PATH_LABELS[path]}
-    if path == "merged":
-        values.add("合产")
+    values.update(PATH_ALIASES.get(path, ()))
     return values
 
 
@@ -64,7 +36,7 @@ def classifications(paths: set[PathCode], overrides: dict[PathCode, str]) -> dic
 
 
 def production_rows(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     binding: Binding,
     requested: tuple[str, ...],
     enabled: set[PathCode],
@@ -91,7 +63,7 @@ def production_rows(
 
 
 def preview_allocations(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     bridge: Binding,
     works: list[tuple[str, tuple[object, ...]]],
     sales: Binding,

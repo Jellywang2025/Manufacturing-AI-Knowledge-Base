@@ -1,33 +1,22 @@
-from collections.abc import Collection, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from pathlib import PurePath
 
-from fastapi import HTTPException, Request
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from fastapi import HTTPException
 
-from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import date_value, decimal_value, text_value
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.mapping_schemas import Binding, Draft, SourceRef
-from app.modules.ontology.mapping_sources import Warehouse, open_warehouse
-from app.modules.ontology.ruling_schemas import BatchOption, Method
-
-DELIVERY_FIELDS = (
-    "shipment_no",
-    "shipped_date",
-    "shipped_quantity",
-    "customer_signed_at",
-    "signed_quantity",
-)
+from app.modules.ontology.mapping_sources import BatchView, CatalogView
+from app.modules.ontology.ruling_schemas import BatchOption
+from ontology_core.ports import MappingView
+from ontology_core.schema import SourceRef
+from otc_domain_pack.delivery import DELIVERY_FIELDS, Method
+from otc_domain_pack.mapping_schemas import Binding, Draft
 
 
 @dataclass(frozen=True)
 class DeliverySource:
-    batch: IngestionBatch
+    batch: BatchView
     ref: SourceRef
     columns: tuple[str, ...]
 
@@ -48,29 +37,7 @@ class DeliveryTotals:
     raw_doc_nos: list[str]
 
 
-def active_mapping(db: Session, workspace_id: int) -> MappingVersion | None:
-    return db.scalar(
-        select(MappingVersion)
-        .where(MappingVersion.workspace_id == workspace_id)
-        .order_by(MappingVersion.id.desc())
-        .limit(1)
-    )
-
-
-@contextmanager
-def ruling_warehouse(
-    request: Request, db: Session, workspace_id: int, *, source_tables: Collection[str] | None = None,
-) -> Iterator[Warehouse]:
-    try:
-        with open_warehouse(
-            db, request.app.state.storage_provider, workspace_id, source_tables=source_tables,
-        ) as warehouse:
-            yield warehouse
-    except (SQLAlchemyError, OSError, ValueError):
-        raise HTTPException(503, "暂时无法读取落仓台账，请稍后重试") from None
-
-
-def _bindings(mapping: MappingVersion) -> list[Binding]:
+def _bindings(mapping: MappingView) -> list[Binding]:
     return [
         binding
         for binding in Draft.model_validate(mapping.public_draft).bindings
@@ -79,7 +46,7 @@ def _bindings(mapping: MappingVersion) -> list[Binding]:
 
 
 def _delivery_source(
-    warehouse: Warehouse, bindings: list[Binding], batch: IngestionBatch
+    warehouse: CatalogView, bindings: list[Binding], batch: BatchView
 ) -> DeliverySource | None:
     matches = [
         binding
@@ -117,7 +84,7 @@ def _delivery_source(
 
 
 def delivery_sources(
-    warehouse: Warehouse, mapping: MappingVersion, batch_id: int | None = None
+    warehouse: CatalogView, mapping: MappingView, batch_id: int | None = None
 ) -> Iterator[DeliverySource]:
     bindings = _bindings(mapping)
     for table_name in dict.fromkeys(binding.source.table_name for binding in bindings):
@@ -139,7 +106,7 @@ def delivery_sources(
                 yield source
 
 
-def calculate_delivery(warehouse: Warehouse, source: DeliverySource) -> DeliveryTotals:
+def calculate_delivery(warehouse: CatalogView, source: DeliverySource) -> DeliveryTotals:
     shipped = signed = Decimal(0)
     documents: set[str] = set()
     row_count = 0

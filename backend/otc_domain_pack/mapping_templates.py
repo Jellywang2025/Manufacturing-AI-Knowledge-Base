@@ -1,4 +1,6 @@
-from app.modules.ontology.mapping_schemas import FieldTemplate, ObjectTemplate, Template
+from ontology_core.registry import DomainPack
+from ontology_core.schema import FieldTemplate, ObjectTemplate, Template
+from otc_domain_pack.mapping_schemas import PathCode
 
 TEMPLATE = Template(
     paths=[
@@ -150,6 +152,11 @@ TEMPLATE = Template(
         )
     ],
 )
+
+OTC_PACK = DomainPack(code="otc", version="1", template=TEMPLATE)
+CONTRACT_PATHS: set[PathCode] = {"direct", "framework"}
+PRODUCTION_PATHS: set[PathCode] = {"make_to_order", "merged"}
+PATH_ALIASES: dict[PathCode, tuple[str, ...]] = {"merged": ("合产",)}
 
 OBJECTS = {item.code: item for item in TEMPLATE.objects}
 PATH_LABELS = {item.code: item.name for item in TEMPLATE.paths}

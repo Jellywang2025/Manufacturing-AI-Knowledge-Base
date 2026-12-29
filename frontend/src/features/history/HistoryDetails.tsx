@@ -11,6 +11,7 @@ import '../knowledge/review/review.css';
 import { mappingHistoryRevision, useMappingRestoreAccess } from '../ontology/mapping/history-access';
 import { activatePermission, endpoints, type Version } from '../ontology/mapping/types';
 import { ApiError, errorMessage } from '../../lib/api';
+import { businessSourceName } from '../../lib/business-source';
 import { useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { paths } from '../../routes/registry';
@@ -56,6 +57,7 @@ function summary(kind: Kind, row: RecordData) {
 function formatted(key: string, value: unknown) {
   if (value == null || value === '') return '—';
   if (typeof value === 'string') {
+    if (key === 'target_table') return businessSourceName(value);
     if (key.endsWith('_at') && Number.isFinite(Date.parse(value))) return historyDate(value);
     if (['status', 'action', 'scene', 'method'].includes(key)) return statusLabel(value);
     return value;

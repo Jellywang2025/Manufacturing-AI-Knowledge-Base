@@ -4,8 +4,9 @@ from typing import NamedTuple
 
 import yaml
 
-from app.modules.ingestion.quality_values import text_value
-from app.modules.ontology.mapping_allocations import (
+from ontology_core.ports import BoundSources
+from ontology_core.values import text_value
+from otc_domain_pack.mapping_allocations import (
     PREVIEW_LIMIT,
     SalesOrders,
     classifications,
@@ -13,7 +14,7 @@ from app.modules.ontology.mapping_allocations import (
     production_rows,
     source_values,
 )
-from app.modules.ontology.mapping_schemas import (
+from otc_domain_pack.mapping_schemas import (
     Binding,
     Coverage,
     Draft,
@@ -23,11 +24,8 @@ from app.modules.ontology.mapping_schemas import (
     Validation,
     WorkAllocation,
 )
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_templates import BASE_FIELDS, OBJECTS
+from otc_domain_pack.mapping_templates import BASE_FIELDS, CONTRACT_PATHS, OBJECTS, PRODUCTION_PATHS
 
-CONTRACT_PATHS: set[PathCode] = {"direct", "framework"}
-PRODUCTION_PATHS: set[PathCode] = {"make_to_order", "merged"}
 PATH_DISCRIMINATORS: dict[str, tuple[str, str, set[PathCode]]] = {
     "contracts": ("contract_type", "合同类型", CONTRACT_PATHS),
     "work_orders": ("production_mode", "生产方式", PRODUCTION_PATHS),
@@ -105,7 +103,7 @@ def _requirements(
 
 
 def _binding_sources(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     bindings: list[Binding],
     paths: set[PathCode],
     issues: Findings,
@@ -242,7 +240,7 @@ def _check_reference(
         issues.append(Issue(message=f"{label}有 {ambiguous} 行匹配到多个记录，请核对主键或批次"))
 
 
-def _key_set(warehouse: Warehouse, binding: Binding, key: str) -> tuple[set[str], set[str]]:
+def _key_set(warehouse: BoundSources, binding: Binding, key: str) -> tuple[set[str], set[str]]:
     keys: set[str] = set()
     duplicates: set[str] = set()
     for (value,) in warehouse.rows(binding.source, [binding.fields[key]]):
@@ -254,7 +252,7 @@ def _key_set(warehouse: Warehouse, binding: Binding, key: str) -> tuple[set[str]
 
 
 def _manual_join_checks(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     sources: list[Resolved],
     joins: set[tuple[str, str, str, str]],
     issues: Findings,
@@ -287,7 +285,7 @@ def _manual_join_checks(
 
 
 def _check_sales(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     main: dict[str, Resolved],
     paths: set[PathCode],
     overrides: dict[PathCode, str],
@@ -384,7 +382,7 @@ def _check_work_identities(
 
 
 def _data_checks(
-    warehouse: Warehouse,
+    warehouse: BoundSources,
     main: dict[str, Resolved],
     details: list[Resolved],
     paths: set[PathCode],
@@ -430,7 +428,7 @@ def _data_checks(
     return [], 0
 
 
-def validate_mapping(warehouse: Warehouse, draft: Draft, allocation_page: int = 1) -> Validation:
+def validate_mapping(warehouse: BoundSources, draft: Draft, allocation_page: int = 1) -> Validation:
     issues = Findings()
     paths = set(draft.enabled_paths)
     if len(paths) != len(draft.enabled_paths):

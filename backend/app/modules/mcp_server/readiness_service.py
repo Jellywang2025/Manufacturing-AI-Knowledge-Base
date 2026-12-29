@@ -21,7 +21,6 @@ from app.modules.analytics.overview_service import (
     apply_receipt_supplements,
     business_date,
     business_event_date,
-    effective_ruling,
     order_views,
     shipment_view,
     warning_days,
@@ -46,14 +45,13 @@ from app.modules.mcp_server.schemas import (
     ToolStatus,
     Warning,
 )
-from app.modules.ontology.mapping_allocations import quantity
-from app.modules.ontology.mapping_schemas import Binding
-from app.modules.ontology.mapping_sources import Warehouse
-from app.modules.ontology.mapping_validation import validate_mapping
-from app.modules.ontology.ruling_models import RulingCard
-from app.modules.ontology.ruling_sources import active_mapping, ruling_warehouse
+from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.models import Workspace
 from app.web_authority import current_web_authority
+from ontology_core.values import quantity
+from otc_domain_pack.mapping_schemas import Binding
+from otc_domain_pack.mapping_validation import validate_mapping
 
 RECEIPT_GAP: GapType = "missing_receipt_date"
 ALLOCATION_GAP: GapType = "missing_production_allocation"
@@ -89,7 +87,7 @@ class Gate:
 
 
 def mapped_rows(
-    warehouse: Warehouse, binding: Binding, fields: Sequence[str]
+    warehouse: CatalogView, binding: Binding, fields: Sequence[str]
 ) -> Iterator[dict[str, object]]:
     mapped = {name: binding.fields[name] for name in fields if name in binding.fields}
     if mapped:
@@ -146,7 +144,7 @@ def evaluate(db: Session, workspace_id: int, facts: AnalyticsWarehouse, today: d
     warehouse = facts.warehouse
     draft = facts.draft
     validation = validate_mapping(warehouse, draft)
-    ruling = effective_ruling(db, workspace_id, facts.mapping.id, today)
+    ruling = ontology_queries(db, facts.context).effective_ruling(facts.mapping.id, today)
     blockers = []
     if validation.coverage.mapped < validation.coverage.required:
         blockers.append(
@@ -254,7 +252,7 @@ def evaluated_source(
         lock_publication_workspace(db, workspace)
     else:
         lock_mapping(db, workspace)
-    mapping = active_mapping(db, workspace)
+    mapping = ontology_queries(db, context).active_mapping()
     today = business_date()
     if mapping is None:
         publication = db.get(Publication, workspace)
@@ -271,13 +269,8 @@ def evaluated_source(
         return
     if write:
         # 口径确认锁定裁决卡。持有当前映射的裁决卡至放行结束，避免确认在复核后插入新版。
-        db.scalars(
-            select(RulingCard.id)
-            .where(RulingCard.workspace_id == workspace, RulingCard.mapping_version_id == mapping.id)
-            .order_by(RulingCard.id)
-            .with_for_update(read=True)
-        ).all()
-    with ruling_warehouse(request, db, workspace) as warehouse:
+        ontology_queries(db, context).lock_ruling_cards(mapping.id)
+    with read_landed_catalog(db, context) as warehouse:
         facts = AnalyticsWarehouse(warehouse, context, mapping)
         yield evaluate(db, workspace, facts, today), facts, today
 

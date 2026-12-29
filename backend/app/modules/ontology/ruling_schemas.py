@@ -6,15 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_seri
 
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
+from otc_domain_pack.delivery import Method
 
-type Method = Literal["shipped_quantity", "signed_quantity"]
 type SnapshotMode = Literal["published", "recalculated"]
-
-DEFINITIONS: dict[Method, str] = {
-    "shipped_quantity": "按发货算，合计实际出库件数",
-    "signed_quantity": "按签收算，合计已核实的客户实收件数",
-}
-
 
 class RulingInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
