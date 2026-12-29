@@ -109,3 +109,35 @@ def test_huaxing_sales_and_finance_work_from_their_own_originals(
         kpis = response.json()["kpis"]
         assert Decimal(kpis["confirmed_overdue_amount"]) == Decimal("180000.01")
         assert Decimal(kpis["insufficient_evidence_amount"]) == 1_200_000
+
+        forms = f"{API}/ontology/forms"
+        assert_status(client.get(forms, headers=sales), 403)
+        response = client.get(forms, headers=finance)
+        assert_status(response, 200)
+        (form,) = response.json()
+        assert form["code"] == "invoice_check"
+        entry = client.post(f"{forms}/{form['id']}/entries", headers=finance, json={
+            "object_version": form["version"],
+            "values": {
+                "invoice_number": "HX-INV-AC03-2", "verified_amount": "300000.00",
+                "checked_on": today.isoformat(), "result": "一致",
+            },
+        })
+        assert_status(entry, 201)
+        listing = client.get(panorama, headers=finance, params={"kind": "form_entry"})
+        assert_status(listing, 200)
+        (item,) = listing.json()["items"]
+        assert item["id"] == entry.json()["id"]
+        assert_status(client.get(item["detail_url"], headers=sales), 403)
+        assert client.get(item["detail_url"], headers=finance).json()["values"]["invoice_number"] == "HX-INV-AC03-2"
+
+        for action, label in (
+            ("ontology.form.submit", "提交业务对象补录"),
+            ("otc.commitment.reschedule", "登记客户协商改期"),
+            ("otc.bank_claim.created", "确认代付拆单认领"),
+        ):
+            audit = client.get(f"{API}/system/audit-logs", headers=headers(token, workspace), params={"action": action})
+            assert_status(audit, 200)
+            (event,) = audit.json()
+            assert event["action_label"] == label
+            assert "HX-INV-AC03-2" not in audit.text and "300000.00" not in audit.text
