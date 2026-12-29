@@ -1,0 +1,33 @@
+.rule-assets, .rule-ledger {
+  min-width: 0;
+}
+
+.rule-ledger-filters, .rule-detail-actions {
+  margin: 0 0 12px;
+}
+
+.rule-ledger-filters .ant-select {
+  min-width: 120px;
+}
+
+.rule-defaults {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+}
+
+.rule-activation-card {
+  max-width: min(100%, calc(100vw - 72px), 540px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.rule-detail-content {
+  padding-inline-start: 24px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.rule-form-list {
+  width: 100%;
+}

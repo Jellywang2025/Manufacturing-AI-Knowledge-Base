@@ -1,0 +1,248 @@
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import Select, and_, func, literal, select
+from sqlalchemy.orm import Session, aliased
+
+from app.core.pagination import HistoryFilters, counted_page
+from app.core.policy import PermissionContext
+from app.decision_ports import ActivationCard, GuideView, Risk
+from app.modules.rule_assets.access import (
+    READ,
+    asset_scope,
+    can_decide,
+    can_review,
+    draft_scope,
+    exception_scope,
+)
+from app.modules.rule_assets.exceptions import business_day, exception_status
+from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion, OrderException
+from app.modules.rule_assets.schemas import GuideContent, Kind
+from app.modules.system.models import as_utc, utc_now
+
+
+def read_page(
+    db: Session, query: Select[Any], at: str, *, limit: int, offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    rows, total = counted_page(
+        db, query.subquery(), ((at, True), ("id", True)),
+        limit=limit, offset=offset, reuse_rows=False,
+    )
+    return [with_times(row) for row in rows], total
+
+
+def with_times(row: Mapping[Any, Any]) -> dict[str, Any]:
+    return {
+        key: as_utc(value) if isinstance(value, datetime) else value
+        for key, value in row.items() if key not in {"_page_has_item", "_page_total"}
+    }
+
+
+def safe_filters(filters: HistoryFilters) -> HistoryFilters:
+    if filters.q and "\x00" in filters.q:
+        raise HTTPException(422, "筛选关键词格式不正确")
+    return filters
+
+
+def pending(
+    db: Session, context: PermissionContext, *, limit: int, offset: int, filters: HistoryFilters | None = None,
+) -> tuple[list[ActivationCard], int]:
+    context.selected_workspace()
+    if not can_decide(context) or not context.allows(READ):
+        return [], 0
+    query = select(
+        Asset.id, Asset.id.label("asset_id"), Asset.workspace_id, Asset.version, Asset.kind, Asset.object_type,
+        Asset.title, Asset.summary, Asset.status, Asset.updated_at.label("created_at"),
+    ).where(*asset_scope(context), draft_scope(context), Asset.status == "pending")
+    query = safe_filters(filters or HistoryFilters()).apply(
+        query, at=Asset.updated_at, status=Asset.status, text=(Asset.title, Asset.summary),
+    )
+    rows, total = read_page(db, query, "created_at", limit=limit, offset=offset)
+    return [ActivationCard.model_validate({key: value for key, value in row.items() if key != "id"}) for row in rows], total
+
+
+def published_version():
+    return select(AssetEvent.id).where(
+        AssetEvent.asset_id == AssetVersion.asset_id, AssetEvent.version == AssetVersion.version,
+        AssetEvent.action == "activate",
+    ).correlate(AssetVersion).exists()
+
+
+def asset_list(
+    db: Session, context: PermissionContext, kind: Kind, filters: HistoryFilters, *, limit: int, offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    reviewer = can_review(context)
+    status = Asset.status if reviewer else literal("active")
+    join_version = Asset.version if reviewer else Asset.active_version
+    updated = Asset.updated_at if reviewer else func.coalesce(Asset.activated_at, Asset.updated_at)
+    query = (
+        select(
+            Asset.id, Asset.kind, Asset.object_type, Asset.source, AssetVersion.title, AssetVersion.summary,
+            status.label("status"), AssetVersion.version, Asset.active_version,
+            updated.label("updated_at"), Asset.created_at,
+        )
+        .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == join_version))
+        .where(*asset_scope(context), Asset.kind == kind)
+    )
+    if reviewer:
+        query = query.where(draft_scope(context))
+    else:
+        query = query.where(Asset.active_version.is_not(None))
+    filtered = safe_filters(filters).apply(
+        query, at=updated,
+        status=status, text=(AssetVersion.title, AssetVersion.summary),
+    )
+    return read_page(db, filtered, "updated_at", limit=limit, offset=offset)
+
+
+def asset_record(db: Session, context: PermissionContext, identifier: int) -> dict[str, Any]:
+    reviewer = can_review(context)
+    target = Asset.version if reviewer else Asset.active_version
+    status = Asset.status if reviewer else literal("active")
+    query = (
+        select(
+            Asset.id, Asset.workspace_id, Asset.kind, Asset.object_type, Asset.source, AssetVersion.title,
+            AssetVersion.summary, AssetVersion.content, AssetVersion.version, status.label("status"),
+            Asset.active_version, Asset.created_at,
+            (Asset.updated_at if reviewer else Asset.activated_at).label("updated_at"),
+        )
+        .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == target))
+        .where(*asset_scope(context), Asset.id == identifier)
+    )
+    if reviewer:
+        query = query.where(draft_scope(context))
+    row = db.execute(query).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "未找到可访问的规则或指导书")
+    return with_times(row)
+
+
+def version_query(context: PermissionContext, identifier: int):
+    query = (
+        select(
+            AssetVersion.id, AssetVersion.asset_id, AssetVersion.version, AssetVersion.title, AssetVersion.summary,
+            AssetVersion.content, AssetVersion.actor_id, AssetVersion.created_at,
+        )
+        .join(Asset, AssetVersion.asset_id == Asset.id)
+        .where(*asset_scope(context), AssetVersion.asset_id == identifier)
+    )
+    return query.where(draft_scope(context) if can_review(context) else published_version())
+
+
+def versions(
+    db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    require_asset_history(db, context, identifier)
+    query = safe_filters(filters).apply(
+        version_query(context, identifier), at=AssetVersion.created_at, status=literal("recorded"),
+        actor=AssetVersion.actor_id, text=(AssetVersion.title, AssetVersion.summary),
+    )
+    return read_page(db, query, "created_at", limit=limit, offset=offset)
+
+
+def version_item(
+    db: Session, context: PermissionContext, identifier: int, value: int, *, by_id: bool = False,
+) -> dict[str, Any]:
+    field = AssetVersion.id if by_id else AssetVersion.version
+    row = db.execute(version_query(context, identifier).where(field == value)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "未找到可访问的资产版本")
+    return with_times(row)
+
+
+def event_visibility(context: PermissionContext):
+    if can_review(context):
+        return draft_scope(context)
+    activated = aliased(AssetEvent)
+    return AssetEvent.action.in_(("activate", "disable")) & select(activated.id).where(
+        activated.asset_id == AssetEvent.asset_id, activated.version == AssetEvent.version,
+        activated.action == "activate",
+    ).correlate(AssetEvent).exists()
+
+
+def event_query(context: PermissionContext, identifier: int):
+    return (
+        select(
+            AssetEvent.id, AssetEvent.asset_id, AssetEvent.version, AssetEvent.action, AssetEvent.status,
+            AssetEvent.title, AssetEvent.reason, AssetEvent.actor_id, AssetEvent.created_at,
+        )
+        .join(Asset, Asset.id == AssetEvent.asset_id)
+        .where(*asset_scope(context), event_visibility(context), AssetEvent.asset_id == identifier)
+    )
+
+
+def require_asset_history(db: Session, context: PermissionContext, identifier: int) -> None:
+    if db.scalar(version_query(context, identifier).with_only_columns(AssetVersion.id).limit(1)) is None:
+        raise HTTPException(404, "未找到可访问的规则或指导书")
+
+
+def events(
+    db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    require_asset_history(db, context, identifier)
+    query = safe_filters(filters).apply(
+        event_query(context, identifier), at=AssetEvent.created_at, status=AssetEvent.status,
+        actor=AssetEvent.actor_id, text=(AssetEvent.title, AssetEvent.reason),
+    )
+    return read_page(db, query, "created_at", limit=limit, offset=offset)
+
+
+def event_item(db: Session, context: PermissionContext, identifier: int, event_id: int) -> dict[str, Any]:
+    row = db.execute(event_query(context, identifier).where(AssetEvent.id == event_id)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "未找到可访问的操作记录")
+    return with_times(row)
+
+
+def exception_page(
+    db: Session, context: PermissionContext, filters: HistoryFilters, *, limit: int, offset: int, risk: Risk | None,
+) -> tuple[list[dict[str, Any]], int]:
+    today = business_day(utc_now())
+    state = exception_status(today)
+    query = select(
+        OrderException.id, OrderException.proposal_id, OrderException.risk, OrderException.object_id,
+        OrderException.expires_on, OrderException.reason, OrderException.created_at, OrderException.actor_id,
+        state.label("status"),
+    ).where(*exception_scope(context))
+    if risk is not None:
+        query = query.where(OrderException.risk == risk)
+    if filters.status == "active":
+        query = query.where(OrderException.revoked_at.is_(None), OrderException.expires_on >= today)
+    elif filters.status == "expired":
+        query = query.where(OrderException.revoked_at.is_(None), OrderException.expires_on < today)
+    elif filters.status == "revoked":
+        query = query.where(OrderException.revoked_at.is_not(None))
+    query = safe_filters(filters).apply(
+        query, at=OrderException.created_at, status=state, text=(OrderException.object_id, OrderException.reason),
+        actor=OrderException.actor_id,
+    )
+    return read_page(db, query, "created_at", limit=limit, offset=offset)
+
+
+def exception_view(row: OrderException) -> dict[str, Any]:
+    status = "expired" if row.expires_on < business_day(utc_now()) else "active"
+    return {
+        "id": row.id, "proposal_id": row.proposal_id, "risk": row.risk, "object_id": row.object_id,
+        "expires_on": row.expires_on, "status": "revoked" if row.revoked_at is not None else status,
+        "reason": row.reason, "actor_id": row.actor_id, "created_at": as_utc(row.created_at),
+        "proposed_asset_id": row.proposed_asset_id, "revoked_by": row.revoked_by,
+        "revoked_at": as_utc(row.revoked_at) if row.revoked_at is not None else None,
+    }
+
+
+def guides(db: Session, context: PermissionContext, object_type: str) -> list[GuideView]:
+    rows = db.execute(
+        select(Asset.id, AssetVersion.version, AssetVersion.title, AssetVersion.content)
+        .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == Asset.active_version))
+        .where(*asset_scope(context), Asset.kind == "guide", Asset.object_type == object_type)
+        .order_by(Asset.activated_at.desc(), Asset.id.desc()),
+    )
+    return [
+        GuideView(
+            asset_id=identifier, version=version, object_type=object_type, title=title,
+            steps=[step.model_dump(mode="json") for step in GuideContent.model_validate(content).steps],
+        )
+        for identifier, version, title, content in rows
+    ]
