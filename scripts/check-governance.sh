@@ -58,6 +58,7 @@ required_entries=(
     .github/scripts/check_pr_format.py
     .github/scripts/check_issue_format.py
     scripts/check-governance.sh
+    scripts/preflight-env.ps1
 )
 
 for entry in "${required_entries[@]}"; do
@@ -81,6 +82,7 @@ link_docs=(
     .agents/skills/pr/SKILL.md
     spec/README.md
     spec/governance/working-agreement.md
+    spec/governance/spec-template.md
     tests/README.md
     spec/implement/*.md
     spec/archived/*.md
