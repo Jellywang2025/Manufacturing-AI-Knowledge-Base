@@ -8,7 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.infra.raw_warehouse import RawFilter
 from app.modules.analytics.models import OverviewPreference, OverviewSettings, SettlementRevision
 from app.modules.analytics.schemas import (
     AllocationView,
@@ -31,7 +30,7 @@ from app.modules.analytics.warehouse import (
     AnalyticsWarehouse,
     ContractRow,
 )
-from app.modules.ingestion.data_gap_service import RECEIPT, supplement_targets
+from app.modules.ingestion.data_gap_service import receipt_supplement_dates
 from app.modules.ingestion.quality_values import (
     BUSINESS_TZ,
     business_event_date,
@@ -188,38 +187,13 @@ def reference_letters(rows: Sequence[dict[str, object]]) -> list[ReferenceLetter
     ]
 
 
-def supplemental_receipt_dates(
-    db: Session, warehouse: AnalyticsWarehouse, shipment_numbers: set[str],
-) -> dict[str, date]:
-    """按已授权且唯一关联的发货单读取各自最近一次成功补录。"""
-    catalog = warehouse.warehouse
-    if not catalog.available or not shipment_numbers:
-        return {}
-    sources: dict[str, list[int]] = defaultdict(list)
-    for batch, (kind, table) in supplement_targets(db, warehouse.context.selected_workspace()).items():
-        if kind == RECEIPT:
-            sources[table].append(batch)
-    latest: dict[str, tuple[int, date]] = {}
-    for table, batches in sources.items():
-        for batch, number, value in catalog.catalog_rows(
-            table, ("ingest_batch_id", "shipment_no", "signed_date"), batches,
-            relation=RawFilter("shipment_no", shipment_numbers),
-        ):
-            assert isinstance(batch, int)
-            number = text_value(number)
-            day = date_value(value)
-            if day is not None and (number not in latest or batch >= latest[number][0]):
-                latest[number] = batch, day
-    return {number: day for number, (_, day) in latest.items()}
-
-
 def apply_receipt_supplements(
     db: Session, warehouse: AnalyticsWarehouse, today: date,
     shipment_rows: Sequence[dict[str, object]], unique_dates: dict[str, date | None],
     receipt_details: dict[str, list[dict[str, object]]], incomplete_receipts: set[str],
 ) -> None:
     """只填入唯一发货单缺失的日期，保留原始凭据、数量及冲突。"""
-    corrections = supplemental_receipt_dates(db, warehouse, set(unique_dates))
+    corrections = receipt_supplement_dates(db, warehouse.context, set(unique_dates))
     for shipment in shipment_rows:
         number = text_value(shipment["shipment_no"])
         shipped_on = unique_dates.get(number)

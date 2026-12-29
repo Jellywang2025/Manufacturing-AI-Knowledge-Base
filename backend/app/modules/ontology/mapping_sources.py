@@ -97,9 +97,6 @@ class CatalogView:
         relation: RawFilter | None = None, organization: Sequence[RawFilter] | None = None,
     ) -> Iterator[tuple[object, ...]]:
         landed = self.tables.get(table)
-        if landed is None:
-            key = table.casefold()
-            landed = next((item for name, item in self.tables.items() if name.casefold() == key), None)
         if self._raw is not None and landed is not None:
             yield from self._raw.rows(
                 table, columns, [batch for batch in batch_ids if batch in landed.batches],

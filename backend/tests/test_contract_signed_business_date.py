@@ -330,8 +330,8 @@ def test_analysis_receipt_holds_material_locks_through_delivery(
     release = Event()
     original = contract_router.verify_mapping
 
-    def before_delivery(db: Session, workspace: int, version: int) -> None:
-        original(db, workspace, version)
+    def before_delivery(db: Session, context: PermissionContext, version: int) -> None:
+        original(db, context, version)
         reader_pid.put(backend_pid(db))
         assert release.wait(10), "回执未获释放"
 
@@ -377,15 +377,15 @@ def test_analysis_receipt_revalidates_session_inside_request(
         pytest.skip("需要真实 PostgreSQL 的并行请求")
     case = receipt_case
     entered, changed = Event(), Event()
-    active_mapping = contract_router.active_mapping
+    queries = contract_router.ontology_queries
 
-    def before_ledger(db: Session, workspace: int):
+    def before_ledger(db: Session, context: PermissionContext):
         if not entered.is_set():
             entered.set()
             assert changed.wait(10), "会话变更未完成"
-        return active_mapping(db, workspace)
+        return queries(db, context)
 
-    monkeypatch.setattr(contract_router, "active_mapping", before_ledger)
+    monkeypatch.setattr(contract_router, "ontology_queries", before_ledger)
     params = {**case.params, "contract_no": "HT-Other"} if empty else case.params
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(case.client.get, CONTRACTS, headers=case.reader.auth, params=params)
@@ -413,13 +413,13 @@ def test_analysis_receipt_rechecks_session_expiry_before_delivery(
 ) -> None:
     case = receipt_case
     short, expire = short_upload_session(case.app, case.reader.auth, monkeypatch)
-    get_mapping = contract_router.active_mapping
+    queries = contract_router.ontology_queries
 
-    def before_ledger(db: Session, workspace: int):
+    def before_ledger(db: Session, context: PermissionContext):
         expire()
-        return get_mapping(db, workspace)
+        return queries(db, context)
 
-    monkeypatch.setattr(contract_router, "active_mapping", before_ledger)
+    monkeypatch.setattr(contract_router, "ontology_queries", before_ledger)
     params = {**case.params, "contract_no": "HT-Other"} if empty else case.params
     response = case.client.get(CONTRACTS, headers=short, params=params)
     assert_status(response, 401)
