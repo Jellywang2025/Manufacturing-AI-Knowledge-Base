@@ -14,7 +14,7 @@ import { rulesRead } from '../features/rule-assets/api';
 import type { Profile } from '../features/system/types';
 import { businessRoutes, loadInbox } from './business';
 import { dataRoutes, governanceRoutes } from './data';
-import { HistoryRoute, withHistory } from './history';
+import { HistoryRoute, loadHistory, withHistory } from './history';
 import { loadIm, loadRuleAssets, officeRoutes } from './office';
 import type { PageContext } from './page';
 
@@ -92,7 +92,7 @@ const groups: Group[] = [
     { path: paths.im, name: '办公平台与账号', preload: loadIm, Page: withHistory(officeRoutes.im,
       ['im_provider', 'im_sync', 'im_binding', 'im_delivery', 'im_receipt', 'im_replay', 'im_sandbox']),
       authorize: (profile) => profile.is_fde_admin, workspaceLink: true },
-    { path: paths.history, name: '变更与追溯总览', Page: HistoryRoute,
+    { path: paths.history, name: '变更与追溯总览', preload: loadHistory, Page: HistoryRoute,
       permissions: historyPermissions, authorize: historyAllowed, workspaceLink: true },
     { path: paths.settings, name: '系统设置', Page: governanceRoutes.settings },
   ] },

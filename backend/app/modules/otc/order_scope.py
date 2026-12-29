@@ -84,7 +84,10 @@ def order_condition(facts: Facts, contract_ids: Iterable[str]):
     rows = visible_orders(facts, contract_ids)
     if rows is None:
         return false()
-    return tuple_(
+    match = tuple_(
         Commitment.contract_id, func.replace(Commitment.sales_order_no, _ESCAPE, _ESCAPE + "1"),
         Commitment.order_batch_id, Commitment.order_source_position,
     ).in_(select(rows))
+    # 原单与落仓表都还没有统计信息时，避免 PG 对每条承诺重新扫描重号窗口。
+    # 成员关系只接受明确匹配，任意原始字段缺失仍拒绝。
+    return match.is_(True) if facts.source.warehouse.postgres else match

@@ -7,6 +7,7 @@ import { assistantRoute, homeFor, pageAllows, routeAt, visibleNavigation } from 
 test('首访按当前路由复用页面加载器，登录与原卡入口不加载管理页', async () => {
   expect(await routeAt('/knowledge/rule-assets')?.preload?.()).toHaveProperty('RuleAssetsPage');
   expect(await routeAt('/business/inbox')?.preload?.()).toHaveProperty('InboxPage');
+  expect(await routeAt('/history')?.preload?.()).toHaveProperty('HistoryPage');
   expect(await routeAt('/system/im')?.preload?.()).toHaveProperty('ImPage');
   expect(routeAt('/system/organization')?.preload).toBeUndefined();
   expect(routeAt('/im/oauth/wecom/callback')?.preload).toBeUndefined();

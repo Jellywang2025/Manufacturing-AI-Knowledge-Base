@@ -7,8 +7,9 @@ import { useOptionalSearch } from '../lib/use-optional-search';
 import type { PageContext } from './page';
 
 type Props = { context: PageContext };
-const LazyPanel = lazy(async () => ({ default: (await import('../features/history/HistoryPage')).HistoryArea }));
-export const HistoryRoute = lazy(async () => ({ default: (await import('../features/history/HistoryPage')).HistoryPage }));
+export const loadHistory = () => import('../features/history/HistoryPage');
+const LazyPanel = lazy(async () => ({ default: (await loadHistory()).HistoryArea }));
+export const HistoryRoute = lazy(async () => ({ default: (await loadHistory()).HistoryPage }));
 
 export function withHistory(Page: ComponentType<Props>, pool: Kind[], auditCategory?: AuditCategory) {
   return function ModuleHistory({ context }: Props) {

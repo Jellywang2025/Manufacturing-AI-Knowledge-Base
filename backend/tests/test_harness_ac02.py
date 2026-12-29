@@ -553,16 +553,24 @@ def test_proposal_history_counts_only_current_originals_before_paging(case: Case
         db.scalars(select(Role).where(Role.workspace_id == case.workspace, Role.code == "chair")).one().data_scope = (
             DataScope.DEPT_ONLY
         )
-        # 多版历史仍指向同一原单。最晚的另一条仅有相同标题，不能占据页首或计入总数。
+        # 多版历史指向同一原单。最新两条分别错配承诺键和订单号，都不能占据页首或计入总数。
+        mismatches = []
         fields = {column.name: getattr(original, column.name) for column in Proposal.__table__.columns
                   if column.name not in ("id", "object_id", "status")}
-        for index in range(36):
+        for index in range(37):
             proposal = Proposal(**fields, object_id="2147483647" if index == 35 else original.object_id,
                                 status="approved")
+            if index == 36:
+                # 真实承诺键和历史订单号必须指向同一原单，换版批量重验也不能只匹配其中一列。
+                proposal.source_label = "SO-002-OTHER"
             db.add(proposal)
             db.flush()
-            db.add(HistoryEntry(proposal_id=proposal.id, actor_id=actor.id, action="approve", status="approved",
-                                at=case.queue.clock() + timedelta(seconds=index), after={}))
+            entry = HistoryEntry(proposal_id=proposal.id, actor_id=actor.id, action="approve", status="approved",
+                                 at=case.queue.clock() + timedelta(seconds=index), after={})
+            db.add(entry)
+            if index >= 35:
+                db.flush()
+                mismatches.append(f"{API}/harness/proposals/{proposal.id}/history/{entry.id}")
 
     path = f"{API}/workspaces/{case.workspace}/history"
     params = {"category": "business", "kind": "harness_proposal", "status": "approved", "q": "SO-002"}
@@ -578,6 +586,8 @@ def test_proposal_history_counts_only_current_originals_before_paging(case: Case
     assert len({row["id"] for row in first["items"] + last["items"]}) == 35
     detail = first["items"][0]["detail_url"]
     assert_status(case.client.get(detail, headers=case.chair), 200)
+    for mismatch in mismatches:
+        assert_status(case.client.get(mismatch, headers=case.chair), 404)
     with case.sessions.begin() as db:
         db.get_one(User, card["assignee_id"]).dept_id = original_dept
     assert page(0)["total"] == 0
@@ -1149,7 +1159,6 @@ def test_postgres_history_100000_distinct_orders(case: Case):
             FROM harness_proposal WHERE workspace_id=:workspace AND source_label LIKE 'SO-PERF-%'
         """), {"workspace": case.workspace})
         db.execute(text("ANALYZE harness_decision"))
-        db.execute(text("ANALYZE otc_commitment"))
 
     calls = 0
     queries = {}
@@ -1161,8 +1170,10 @@ def test_postgres_history_100000_distinct_orders(case: Case):
             label = "计数分页" if "_page_total" in sql else "原单范围"
             queries[label] = (sql, params)
 
-    for offset in (0, 2000):
-        if offset:
+    # 批次刚入库，原单统计信息尚未刷新时也要能查看无关键词首屏和下一页。
+    first: set[int] = set()
+    for offset, keyword in ((0, None), (20, None), (0, "SO-PERF-2"), (0, "SO-PERF-"), (2000, "SO-PERF-")):
+        if offset == 2000:
             # 来源换版但原单仍有效。即使旧证明不能复用，授权计数和深页也要准确。
             with case.sessions.begin() as db:
                 db.get_one(Publication, case.workspace).delivery_epoch += 1
@@ -1172,12 +1183,13 @@ def test_postgres_history_100000_distinct_orders(case: Case):
         try:
             start = monotonic()
             response = case.client.get(f"{API}/workspaces/{case.workspace}/history", headers=case.chair, params={
-                "category": "business", "kind": "harness_proposal", "q": "SO-PERF-", "offset": offset,
+                "category": "business", "kind": "harness_proposal", "offset": offset,
+                **({"q": keyword} if keyword else {}),
             })
             elapsed = monotonic() - start
         finally:
             event.remove(bind, "before_cursor_execute", trace)
-        print(f"历史 offset={offset} HTTP={elapsed:.3f}s SQL={calls}")
+        print(f"历史 offset={offset} q={keyword} HTTP={elapsed:.3f}s SQL={calls}")
         with bind.connect() as connection:
             for label, (sql, params) in queries.items():
                 plan = connection.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, params).scalar_one()[0]
@@ -1192,8 +1204,19 @@ def test_postgres_history_100000_distinct_orders(case: Case):
                     nodes.extend(node.get("Plans", ()))
         assert_status(response, 200)
         page = response.json()
-        assert page["total"] == 100_000 and len(page["items"]) == 20
-        assert page["items"][0]["title"] == f"SO-PERF-{offset + 1}"
+        assert len(page["items"]) == 20
+        if keyword is None:
+            assert page["total"] >= 100_000
+            if offset == 0:
+                first = {item["id"] for item in page["items"]}
+            else:
+                assert first.isdisjoint(item["id"] for item in page["items"])
+        elif keyword == "SO-PERF-2":
+            assert page["total"] == 11_111
+            assert all(item["title"].startswith(keyword) for item in page["items"])
+        else:
+            assert page["total"] == 100_000
+            assert page["items"][0]["title"] == f"SO-PERF-{offset + 1}"
         assert elapsed <= 2.0, "仅提案历史 HTTP 段已超单笔上限"
 
 

@@ -7,7 +7,7 @@ from typing import Literal, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
-from sqlalchemy import Select, Text, and_, case, false, or_, select, true
+from sqlalchemy import Select, Text, and_, case, false, or_, select, true, tuple_
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import Session
 
@@ -195,15 +195,19 @@ def original_scope(db: Session, query: Select[tuple[Proposal]], context: Permiss
     if cash:
         allowed.append((Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash))
     orders = sample("commitment")
-    if len(orders) > 30:
-        visible = select(sql_cast(Commitment.id, Text)).where(*commitment_visibility(db, context, COMMITMENT_READ))
-        # 明确以布尔成员判断核权，避免 PG 将重号窗口的低基数估计传给历史联接。
-        allowed.append((Proposal.risk == "commitment") & Proposal.object_id.in_(visible).is_(True))
+    bulk = len(orders) > 30
+    identity = tuple_(Proposal.object_id, Proposal.source_label)
+    if bulk:
+        visible = select(sql_cast(Commitment.id, Text), Commitment.sales_order_no).where(
+            *commitment_visibility(db, context, COMMITMENT_READ),
+        )
+        # 当前映射已重验全部承诺，包含证明尚未失效的订单。历史不必再次联接原单表。
+        allowed.append((Proposal.risk == "commitment") & identity.in_(visible).is_(True))
     elif orders:
-        delivery = {str(row.id) for row in facts.commitment_rows(db, context, set(orders))}
+        delivery = [(str(row.id), row.sales_order_no) for row in facts.commitment_rows(db, context, set(orders))]
         if delivery:
-            allowed.append((Proposal.risk == "commitment") & facts.text_members(db, Proposal.object_id, delivery))
-    return or_(*allowed) if allowed else None
+            allowed.append((Proposal.risk == "commitment") & identity.in_(delivery))
+    return or_(false(), *allowed), bulk
 
 
 def scope(
@@ -214,9 +218,9 @@ def scope(
         query = query.where(Proposal.id == proposal_id)
     own = Proposal.assignee_id == context.user_id
     copied = (Proposal.escalated_to_id == context.user_id) & ~own
-    copy_scope = original_scope(db, query.where(copied), context, day)
+    copy_scope, _ = original_scope(db, query.where(copied), context, day)
     direct = and_(own, *source_proof(context))
-    allowed = direct if copy_scope is None else or_(direct, copied & copy_scope)
+    allowed = or_(direct, copied & copy_scope)
     return query.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(allowed)
 
 
@@ -239,18 +243,24 @@ def history_scope(
             Proposal.source_epoch == epoch,
         ).is_(True)
         # 抄送、来源或行域变化时按当前映射重验，不因旧证明失效一律错拒。回款仍走合同权限。
-        remaining = original_scope(db, query.where(~verified), context, day)
-        query = query.outerjoin(Commitment, and_(
-            Commitment.workspace_id == Proposal.workspace_id,
-            sql_cast(Commitment.id, Text) == Proposal.object_id,
+        remaining, bulk = original_scope(db, query.where(~verified), context, day)
+        if bulk:
+            return query.where(remaining)
+        # 新批次尚无统计信息时，PG 会在每个并行进程上反复排序整张承诺表。
+        # 将本空间的窄投影保留为独立输入，按唯一的原单键精确匹配。
+        orders = select(Commitment.id, Commitment.sales_order_no).where(
+            Commitment.workspace_id == context.selected_workspace(),
+        ).offset(0).subquery()
+        identifier = sql_cast(orders.c.id, Text)
+        if db.get_bind().dialect.name == "postgresql":
+            identifier = identifier.collate("C")
+        query = query.outerjoin(orders, and_(
+            identifier == Proposal.object_id,
             Proposal.risk == "commitment",
         ))
-        return query.where(case(
-            (verified, Commitment.sales_order_no == Proposal.source_label),
-            else_=remaining if remaining is not None else false(),
-        ))
-    allowed = original_scope(db, query, context, day)
-    return query.where(false() if allowed is None else allowed)
+        return query.where(case((verified, orders.c.sales_order_no == Proposal.source_label), else_=remaining))
+    allowed, _ = original_scope(db, query, context, day)
+    return query.where(allowed)
 
 
 def visible_history(
