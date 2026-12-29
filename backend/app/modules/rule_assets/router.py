@@ -11,6 +11,7 @@ from app.infra.db import Database
 from app.modules.rule_assets import lifecycle, queries
 from app.modules.rule_assets.access import READ, Read
 from app.modules.rule_assets.exceptions import read_exception, revoke_exception
+from app.modules.rule_assets.paths import PREFIX
 from app.modules.rule_assets.rules import DEFAULTS
 from app.modules.rule_assets.schemas import (
     DisableCommand,
@@ -22,7 +23,6 @@ from app.modules.rule_assets.schemas import (
 from app.modules.system.audit import audit
 from app.modules.system.schemas import Id, Input
 
-PREFIX = "/knowledge/rule-assets"
 router = APIRouter(prefix=PREFIX, tags=["规则和场景指导书"])
 ReuseRead = Annotated[PermissionContext, Depends(require_permission(READ))]
 

@@ -14,8 +14,8 @@ from app.modules.rule_assets.access import (
 )
 from app.modules.rule_assets.exceptions import business_day, exception_status
 from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion, OrderException
+from app.modules.rule_assets.paths import PREFIX
 from app.modules.rule_assets.queries import event_visibility, published_version
-from app.modules.rule_assets.router import PREFIX
 from app.modules.rule_assets.schemas import Kind
 from app.modules.system.models import utc_now
 
