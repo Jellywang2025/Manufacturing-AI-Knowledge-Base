@@ -70,10 +70,12 @@ export function ContractPicker({ api, financial, label, selected, setSelected }:
   const [query, search] = useState('');
   const [term, setTerm] = useState('');
   const [picked, setPicked] = useState<ContractChoice>();
+  const [open, setOpen] = useState(false);
   useEffect(() => {
+    if (financial && !open) return;
     const timer = window.setTimeout(() => setTerm(query.trim()), 180);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [financial, open, query]);
   const path = financial ? '/otc/claim-contracts' : '/otc/delivery-contracts';
   const result = useResource<ContractChoice[]>(api, `${path}?q=${encodeURIComponent(term)}`);
   const rows = result.value ?? [];
@@ -82,10 +84,14 @@ export function ContractPicker({ api, financial, label, selected, setSelected }:
     <Field label={label}>
       <Select showSearch virtual={false} filterOption={false} loading={result.pending} onSearch={search} value={selected}
         aria-label={label} placeholder="输入合同编号" notFoundContent={result.pending ? <Spin size="small" /> : '无匹配合同'}
+        onOpenChange={financial ? (visible) => {
+          setOpen(visible);
+          if (!visible) search('');
+        } : undefined}
         onChange={(identifier) => {
           setPicked(choices.find((row) => row.contract_id === identifier));
           setSelected(identifier);
-          search('');
+          if (!financial) search('');
         }}
         options={choices.map((row) => ({
           value: row.contract_id,

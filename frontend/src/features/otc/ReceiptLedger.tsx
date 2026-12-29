@@ -48,13 +48,12 @@ function ReceiptMaintenance({ api, receipt, action, close, saved }: {
   </OperationDrawer>;
 }
 
-function ClaimDrawer({ api, receipt, close, committed }: {
-  api: Api; receipt: Receipt; close: () => void; committed: () => void;
+function ClaimDrawer({ api, receipt, close }: {
+  api: Api; receipt: Receipt; close: () => void;
 }) {
   const [contracts, changeContracts] = useState<(string | undefined)[]>([undefined, undefined]);
   const [success, setSuccess] = useState<{ receipt: Receipt; claim: Claim }>();
-  const [posted, setPosted] = useState<number>();
-  const [readError, setReadError] = useState(false);
+  const [failedClaimId, setFailedClaimId] = useState<number>();
   const path = `${receiptsPath}/${receipt.id}`;
 
   async function readBack(identifier: number) {
@@ -63,10 +62,8 @@ function ClaimDrawer({ api, receipt, close, committed }: {
       const claim = claims.find((entry) => entry.id === identifier);
       if (current.status !== 'claimed' || !claim) throw new Error('认领回执暂不可用');
       setSuccess({ receipt: current, claim });
-      setReadError(false);
-      committed();
     } catch {
-      setReadError(true);
+      setFailedClaimId(identifier);
     }
   }
 
@@ -74,9 +71,9 @@ function ClaimDrawer({ api, receipt, close, committed }: {
     <Alert type="success" showIcon role="status" message={success.receipt.unallocated_amount === '0.00' ? '核平成功' : '已认领，尚有未分摊余额'} />
     <ReceiptFacts receipt={success.receipt} />
     <ClaimFacts group={success.claim} />
-  </div> : posted && readError ? <div className="otc-detail" data-otc-result="readback-error">
+  </div> : failedClaimId !== undefined ? <div className="otc-detail" data-otc-result="readback-error">
     <Alert type="error" showIcon message="认领已提交，回执读取失败" />
-    <Button onClick={() => void readBack(posted)}>重读认领回执</Button>
+    <Button onClick={() => void readBack(failedClaimId)}>重读认领回执</Button>
   </div> : undefined;
   return <OperationDrawer title="第三方代付拆单认领" submitText="提交拆单认领" onClose={close}
     done={done} marker="claim" onSubmit={async (form) => {
@@ -87,7 +84,6 @@ function ClaimDrawer({ api, receipt, close, committed }: {
           contract_id: contract, amount: value(form, `amount-${index}`),
         })),
       } });
-      setPosted(result.id);
       await readBack(result.id);
     }}>
     <ReceiptFacts receipt={receipt} />
@@ -136,14 +132,16 @@ function ClaimFacts({ group }: { group: Claim }) {
 }
 
 export function ReceiptLedger({ api, write }: { api: Api; write: boolean }) {
-  const [revision, setRevision] = useState(0);
+  const [{ revision, keepPreviousDetail }, setRefresh] = useState({ revision: 0, keepPreviousDetail: true });
   const [creating, create] = useState(false);
   const [selected, select] = useState<number>();
   const [action, setAction] = useState<ReceiptAction>();
-  const refresh = () => setRevision((current) => current + 1);
+  const refresh = (keepPreviousDetail = true) => setRefresh((current) => ({
+    revision: current.revision + 1, keepPreviousDetail,
+  }));
   const ledger = useLedger<Receipt>(api, receiptsPath, revision);
   const path = selected && !ledger.result.error ? `${receiptsPath}/${selected}` : null;
-  const detail = useResource<Receipt>(api, path, revision, true, true);
+  const detail = useResource<Receipt>(api, path, revision, keepPreviousDetail, true);
   const receipt = detail.error ? undefined : detail.value;
   const groups = useResource<Claim[]>(api, receipt?.status === 'claimed' ? `${path}/claims` : null, revision);
   const columns: ProColumns<Receipt>[] = [
@@ -185,7 +183,11 @@ export function ReceiptLedger({ api, write }: { api: Api; write: boolean }) {
       </ResourceState>
     </WorkbenchDrawer>}
     {write && receipt && action === 'claim' && <ClaimDrawer api={api} receipt={receipt}
-      close={() => { setAction(undefined); refresh(); }} committed={refresh} />}
+      close={() => {
+        // 重新读取流水状态后再开放详情操作。
+        setAction(undefined);
+        refresh(false);
+      }} />}
     {write && receipt && action && action !== 'claim' && <ReceiptMaintenance api={api} receipt={receipt}
       action={action} close={() => setAction(undefined)} saved={() => { setAction(undefined); refresh(); }} />}
   </>;
