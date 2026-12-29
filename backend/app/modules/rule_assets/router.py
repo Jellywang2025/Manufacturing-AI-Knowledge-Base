@@ -12,7 +12,13 @@ from app.modules.rule_assets import lifecycle, queries
 from app.modules.rule_assets.access import READ, Read
 from app.modules.rule_assets.exceptions import read_exception, revoke_exception
 from app.modules.rule_assets.rules import DEFAULTS
-from app.modules.rule_assets.schemas import EditAsset, Kind, NewAsset, VersionCommand
+from app.modules.rule_assets.schemas import (
+    DisableCommand,
+    EditAsset,
+    Kind,
+    NewAsset,
+    VersionCommand,
+)
 from app.modules.system.audit import audit
 from app.modules.system.schemas import Id, Input
 
@@ -120,8 +126,8 @@ def decide(
 
 
 @router.post("/{asset_id}/disable")
-def disable(db: Database, context: Read, asset_id: Id, form: VersionCommand) -> ActivationCard:
-    return commit(db, context, lambda: lifecycle.disable_asset(db, context, asset_id, form.version))
+def disable(db: Database, context: Read, asset_id: Id, form: DisableCommand) -> ActivationCard:
+    return commit(db, context, lambda: lifecycle.disable_asset(db, context, asset_id, form))
 
 
 @router.get("/{asset_id}/versions")

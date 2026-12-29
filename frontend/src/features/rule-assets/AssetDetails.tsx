@@ -1,12 +1,12 @@
 import { Alert, App, Button, Card, Descriptions, Form, Input, Popconfirm, Space, Spin, Tabs, Tag } from 'antd';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { WorkbenchDrawer, GuardedDrawerForm } from '../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../lib/api';
 import { useMutation, useResource } from '../../lib/use-resource';
 import { AssetLedger } from './AssetLedger';
 import {
   actionNames, dateLabel, metricNames, operatorNames, phaseNames, riskNames, rulesPath, statusNames,
-  type Activation, type AssetDetail, type AssetEvent, type AssetVersion, type Content, type OrderException,
+  type Activation, type AssetDetail, type AssetEvent, type AssetEventDetail, type AssetVersion, type Content, type OrderException,
 } from './api';
 
 const Diff = lazy(async () => ({ default: (await import('../../components/diff/ChangeDiff')).ChangeDiff }));
@@ -48,8 +48,8 @@ function Comparison({ api, path, before, after, close }: {
   </WorkbenchDrawer>;
 }
 
-function VersionHistory({ api, path, revision, refresh }: {
-  api: Api; path: string; revision: number; refresh: () => void;
+function VersionHistory({ api, path, assetId, workspaceId, revision, refresh }: {
+  api: Api; path: string; assetId: number; workspaceId: number; revision: number; refresh: () => void;
 }) {
   const [chosen, choose] = useState<number[]>([]);
   const [compare, showCompare] = useState(false);
@@ -57,7 +57,8 @@ function VersionHistory({ api, path, revision, refresh }: {
   const detail = useResource<AssetVersion>(api, view ? `${path}/versions/${view}` : null, revision, false, true);
   const ordered = [...chosen].sort((left, right) => left - right);
   return <>
-    <AssetLedger<AssetVersion> api={api} name="rule-versions" path={`${path}/versions`} revision={revision} refresh={refresh}
+    <AssetLedger<AssetVersion> api={api} name={`asset-${assetId}-versions`} workspaceId={workspaceId}
+      path={`${path}/versions`} revision={revision} refresh={refresh} filterActor
       toolbar={[<Button key="compare" disabled={chosen.length !== 2} onClick={() => showCompare(true)}>对比所选版本</Button>]}
       selection={{
         selectedRowKeys: chosen, preserveSelectedRowKeys: true,
@@ -66,6 +67,7 @@ function VersionHistory({ api, path, revision, refresh }: {
       columns={[
         { title: '版本', render: (_, row) => <Button type="link" onClick={() => viewVersion(row.version)}>版本 {row.version}</Button> },
         { title: '名称', dataIndex: 'title' },
+        { title: '操作人', render: (_, row) => `账号 ${row.actor_id}` },
         { title: '保存时间', renderText: (value: string) => dateLabel(value), dataIndex: 'created_at' },
       ]}
       rowKey={(row) => row.version} />
@@ -79,17 +81,39 @@ function VersionHistory({ api, path, revision, refresh }: {
   </>;
 }
 
-function EventHistory({ api, path, revision, refresh }: {
-  api: Api; path: string; revision: number; refresh: () => void;
+function EventHistory({ api, path, assetId, workspaceId, revision, refresh }: {
+  api: Api; path: string; assetId: number; workspaceId: number; revision: number; refresh: () => void;
 }) {
-  return <AssetLedger<AssetEvent> api={api} name="rule-events" path={`${path}/events`} revision={revision} refresh={refresh}
-    statuses={draftStatuses} columns={[
-      { title: '操作', dataIndex: 'action', renderText: (value: string) => actionNames[value] ?? value },
-      { title: '版本', dataIndex: 'version' },
-      { title: '意见', dataIndex: 'reason', ellipsis: true },
-      { title: '操作人', render: (_, row) => `账号 ${row.actor_id}` },
-      { title: '时间', renderText: (value: string) => dateLabel(value), dataIndex: 'created_at' },
-    ]} />;
+  const [selected, select] = useState<number>();
+  const resource = useResource<AssetEventDetail>(api, selected ? `${path}/events/${selected}` : null, revision, false, true);
+  const event = resource.error ? undefined : resource.value;
+  return <>
+    <AssetLedger<AssetEvent> api={api} name={`asset-${assetId}-events`} workspaceId={workspaceId}
+      path={`${path}/events`} revision={revision} refresh={refresh} filterActor
+      statuses={draftStatuses} columns={[
+        { title: '操作', render: (_, row) => <Button type="link" onClick={() => select(row.id)}>
+          {actionNames[row.action] ?? row.action}
+        </Button> },
+        { title: '版本', dataIndex: 'version' },
+        { title: '意见', dataIndex: 'reason', ellipsis: true },
+        { title: '操作人', render: (_, row) => `账号 ${row.actor_id}` },
+        { title: '时间', renderText: (value: string) => dateLabel(value), dataIndex: 'created_at' },
+      ]} />
+    {selected !== undefined && <WorkbenchDrawer title="操作记录详情" onDismiss={() => select(undefined)}>
+      {resource.error ? <Alert type="error" showIcon message={resource.error} /> : event ? <>
+        <Descriptions size="small" column={1} items={[
+          { key: 'action', label: '操作', children: actionNames[event.action] ?? event.action },
+          { key: 'status', label: '状态', children: statusNames[event.status] ?? event.status },
+          { key: 'version', label: '版本', children: event.version },
+          { key: 'actor', label: '操作人', children: `账号 ${event.actor_id}` },
+          { key: 'time', label: '时间', children: dateLabel(event.created_at) },
+          { key: 'reason', label: '处置意见', children: <span className="rule-event-reason">{event.reason ?? '—'}</span> },
+        ]} />
+        <h3>{event.snapshot.title}</h3><p>{event.snapshot.summary}</p>
+        <ContentDetails content={event.snapshot.content} />
+      </> : <Spin aria-label="正在读取操作记录" />}
+    </WorkbenchDrawer>}
+  </>;
 }
 
 function ReturnForm({ action, close, apply }: {
@@ -110,8 +134,16 @@ function ReturnForm({ action, close, apply }: {
   </GuardedDrawerForm>;
 }
 
-export function AssetDetails({ api, id, revision, refresh, fde, canDecide, edit, close }: {
-  api: Api; id: number; revision: number; refresh: () => void; fde: boolean; canDecide: boolean;
+type AssetSnapshot = Pick<AssetDetail, 'id' | 'version' | 'status' | 'active_version'>;
+type Confirmation = { action: 'return' | 'decline'; snapshot: AssetSnapshot }
+  | { action: 'disable'; snapshot: AssetSnapshot };
+
+function capture({ id, version, status, active_version }: AssetDetail): AssetSnapshot {
+  return { id, version, status, active_version };
+}
+
+export function AssetDetails({ api, id, workspaceId, revision, refresh, fde, canDecide, edit, close }: {
+  api: Api; id: number; workspaceId: number; revision: number; refresh: () => void; fde: boolean; canDecide: boolean;
   edit: (asset: AssetDetail) => void; close: () => void;
 }) {
   const path = `${rulesPath}/${id}`;
@@ -119,17 +151,32 @@ export function AssetDetails({ api, id, revision, refresh, fde, canDecide, edit,
   const data = asset.error ? undefined : asset.value;
   const operation = useMutation();
   const { message } = App.useApp();
-  const [alternate, pickAlternate] = useState<'return' | 'decline'>();
+  const [confirmation, setConfirmation] = useState<Confirmation>();
+  const snapshot = confirmation?.snapshot;
+  const changed = Boolean(snapshot && (asset.error || (data && (
+    data.id !== snapshot.id || data.version !== snapshot.version
+    || data.status !== snapshot.status || data.active_version !== snapshot.active_version
+  ))));
+  const current = data && !changed ? confirmation : undefined;
+  const alternate = current && current.action !== 'disable' ? current : undefined;
+  const disable = current?.action === 'disable' ? current : undefined;
+  useEffect(() => {
+    if (changed) {
+      setConfirmation(undefined);
+      void message.warning('资产版本或状态已变化，请重新核对');
+    }
+  }, [changed, message]);
   const canEdit = fde && data?.source === 'factory' && data.status !== 'pending';
   const mayDisable = data?.source === 'factory' && data.status !== 'disabled'
     && ((fde && data.active_version === null) || canDecide);
   const pending = data?.status === 'pending' && canDecide;
-  async function change(action: Activation | 'submit' | 'disable', reason?: string) {
-    if (data === undefined) return;
+  async function change(target: AssetSnapshot, action: Activation | 'submit' | 'disable', reason?: string) {
     const decision = action !== 'submit' && action !== 'disable';
+    const body = decision ? { version: target.version, action, reason }
+      : action === 'disable' ? { version: target.version, expected_status: target.status } : { version: target.version };
     try {
-      await api(`${path}/${decision ? 'decisions' : action}`, {
-        method: 'POST', body: decision ? { version: data.version, action, reason } : { version: data.version },
+      await api(`${rulesPath}/${target.id}/${decision ? 'decisions' : action}`, {
+        method: 'POST', body,
       });
       refresh();
       void message.success(actionNames[action]);
@@ -151,25 +198,37 @@ export function AssetDetails({ api, id, revision, refresh, fde, canDecide, edit,
       <Space wrap className="rule-detail-actions">
         {canEdit && <Button onClick={() => edit(data)}>编辑草案</Button>}
         {fde && data.status === 'draft' && <Button type="primary" disabled={operation.pending}
-          onClick={() => void operation.run(() => change('submit'), '已提交待激活')}>提交待激活</Button>}
+          onClick={() => void operation.run(() => change(data, 'submit'), '已提交待激活')}>提交待激活</Button>}
         {pending && <>
           <Button type="primary" disabled={operation.pending}
-            onClick={() => void operation.run(() => change('activate'), '已启用')}>激活启用</Button>
-          <Button disabled={operation.pending} onClick={() => pickAlternate('decline')}>暂不启用</Button>
-          <Button disabled={operation.pending} onClick={() => pickAlternate('return')}>退回微调</Button>
+            onClick={() => void operation.run(() => change(data, 'activate'), '已启用')}>激活启用</Button>
+          <Button disabled={operation.pending}
+            onClick={() => setConfirmation({ action: 'decline', snapshot: capture(data) })}>暂不启用</Button>
+          <Button disabled={operation.pending}
+            onClick={() => setConfirmation({ action: 'return', snapshot: capture(data) })}>退回微调</Button>
         </>}
         {mayDisable && <Popconfirm title="确认停用此资产？" okText="停用" cancelText="取消"
-          onConfirm={() => operation.run(() => change('disable'), '已停用')}>
+          open={Boolean(disable)} destroyOnHidden
+          onOpenChange={(open) => setConfirmation((prior) => {
+            if (open) return { action: 'disable', snapshot: capture(data) };
+            return prior?.action === 'disable' ? undefined : prior;
+          })}
+          onConfirm={() => {
+            if (disable) return operation.run(() => change(disable.snapshot, 'disable'), '已停用');
+          }}>
           <Button danger disabled={operation.pending}>停用</Button>
         </Popconfirm>}
       </Space>
       <Tabs items={[
         { key: 'content', label: '内容', children: <ContentDetails content={data.content} /> },
-        { key: 'versions', label: '版本历史', children: <VersionHistory api={api} path={path} revision={revision} refresh={refresh} /> },
-        { key: 'events', label: '操作历史', children: <EventHistory api={api} path={path} revision={revision} refresh={refresh} /> },
+        { key: 'versions', label: '版本历史', children: <VersionHistory api={api} path={path} assetId={id}
+          workspaceId={workspaceId} revision={revision} refresh={refresh} /> },
+        { key: 'events', label: '操作历史', children: <EventHistory api={api} path={path} assetId={id}
+          workspaceId={workspaceId} revision={revision} refresh={refresh} /> },
       ]} />
-      {alternate && <ReturnForm action={alternate} apply={(reason) => change(alternate, reason)}
-        close={() => pickAlternate(undefined)} />}
+      {alternate && <ReturnForm action={alternate.action}
+        apply={(reason) => change(alternate.snapshot, alternate.action, reason)}
+        close={() => setConfirmation((prior) => prior === alternate ? undefined : prior)} />}
     </> : <Spin aria-label="正在读取详情" />}
   </WorkbenchDrawer>;
 }

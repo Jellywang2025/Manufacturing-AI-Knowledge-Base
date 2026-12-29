@@ -23,7 +23,15 @@ from app.modules.system.models import (
     Workspace,
     utc_now,
 )
-from tests.test_system_contract import API, JsonObject, assert_status, headers
+from tests.test_system_contract import (
+    API,
+    MCP_TOKENS,
+    JsonObject,
+    assert_status,
+    create_role,
+    headers,
+    role_payload,
+)
 
 ROOT = f"{API}/knowledge/rule-assets"
 
@@ -36,6 +44,9 @@ class Case:
     chair: dict[str, str] = field(repr=False)
     chair_id: int
     reader: dict[str, str] = field(repr=False)
+    reader_id: int
+    reader_role_id: int
+    other_workspace: int
 
 
 @pytest.fixture
@@ -73,7 +84,7 @@ def case(isolated_env: dict[str, str]) -> Iterator[Case]:
         def auth(user: User) -> dict[str, str]:
             return headers(app.state.session_tokens.issue(user.id, user.auth_version), workspace.id)
 
-        yield Case(client, workspace.id, auth(fde), auth(chair), chair.id, auth(reader))
+        yield Case(client, workspace.id, auth(fde), auth(chair), chair.id, auth(reader), reader.id, role.id, other.id)
 
 
 def receivable_rule(title: str = "月底回款跟进") -> JsonObject:
@@ -151,8 +162,26 @@ def test_fde_edits_and_submits_only_current_rule_chair_activates_and_versions_di
     assert client.get(target, headers=case.reader).json()["title"] == "修订后回款跟进"
     diff = client.get(f"{target}/diff", headers=case.chair, params={"before": 1, "after": 2}).json()
     assert (diff["before"]["title"], diff["after"]["title"]) == ("月底回款跟进", "修订后回款跟进")
+    events = client.get(f"{target}/events", headers=case.chair, params={
+        "status": "returned", "actor_id": case.chair_id,
+    })
+    assert_status(events, 200)
+    (returned,) = events.json()["items"]
+    detail = client.get(f"{target}/events/{returned['id']}", headers=case.chair)
+    assert_status(detail, 200)
+    assert detail.json()["reason"] == "补交口径"
+    assert detail.json()["snapshot"]["title"] == "月底回款跟进"
+    other_actor = client.get(f"{target}/events", headers=case.chair, params={
+        "status": "returned", "actor_id": case.reader_id,
+    })
+    assert_status(other_actor, 200)
+    assert other_actor.json()["total"] == 0
     assert_status(client.get(f"{target}/versions/1", headers=case.reader), 404)
     assert_status(client.post(f"{target}/disable", headers=case.fde, json={"version": 2}), 403)
+    assert_status(client.post(
+        f"{target}/disable", headers=case.chair, json={"version": 2, "expected_status": "pending"},
+    ), 409)
+    assert client.get(target, headers=case.chair).json()["status"] == "active"
     assert_status(client.post(f"{target}/disable", headers=case.chair, json={"version": 2}), 200)
     assert_status(client.get(target, headers=case.reader), 404)
     assert_status(client.get(f"{target}/versions/2", headers=case.reader), 200)
@@ -174,6 +203,70 @@ def test_guide_steps_are_reusable_only_after_activation(case: Case):
         "asset_id": asset, "version": 1, "object_type": "commitment", "title": "订单协商",
         "steps": guide["content"]["steps"],
     }]
+
+
+@pytest.mark.parametrize("binding", ["role", "user"])
+def test_mcp_binding_reuses_only_authorized_published_guides(case: Case, binding: str):
+    client = case.client
+    expires = (utc_now() + timedelta(hours=1)).isoformat()
+    source = case.reader_role_id if binding == "role" else case.reader_id
+    issued = client.post(MCP_TOKENS, headers=case.fde, json={
+        "name": "生效指导书读取", "expires_at": expires, f"bound_{binding}_id": source,
+    })
+    assert_status(issued, 201)
+    credential = issued.json()
+    auth = headers(credential["plain_token"])
+    denied_role = create_role(client, case.fde, role_payload("SELF_ONLY"))["id"]
+    denied = client.post(MCP_TOKENS, headers=case.fde, json={
+        "name": "无规则读权", "expires_at": expires, "bound_role_id": denied_role,
+    })
+    assert_status(denied, 201)
+    guide = commitment_guide()
+    created = client.post(ROOT, headers=case.fde, json=guide)
+    assert_status(created, 201)
+    asset = created.json()["asset_id"]
+    resource = f"{ROOT}/{asset}"
+    reuse = f"{ROOT}/guides?object_type=commitment"
+    assert client.get(reuse, headers=auth).json() == []
+    assert_status(client.get(reuse, headers=headers(credential["plain_token"], case.other_workspace)), 403)
+    assert_status(client.get(reuse, headers=headers(denied.json()["plain_token"])), 403)
+    assert_status(client.get(ROOT, headers=auth), 403)
+    assert_status(client.post(f"{resource}/submit", headers=case.fde, json={"version": 1}), 200)
+    assert_status(client.post(f"{resource}/decisions", headers=auth,
+                              json={"version": 1, "action": "activate"}), 403)
+    assert_status(client.post(f"{resource}/decisions", headers=case.chair,
+                              json={"version": 1, "action": "activate"}), 200)
+    edit = {**guide, "title": "未发布调整", "version": 1}
+    del edit["kind"], edit["object_type"]
+    assert_status(client.patch(resource, headers=case.fde, json=edit), 200)
+    response = client.get(reuse, headers=auth)
+    assert_status(response, 200)
+    assert response.json() == [{
+        "asset_id": asset, "version": 1, "object_type": "commitment", "title": "订单协商",
+        "steps": guide["content"]["steps"],
+    }]
+    assert_status(client.post(f"{resource}/disable", headers=case.chair, json={"version": 2}), 200)
+    assert client.get(reuse, headers=auth).json() == []
+    assert_status(client.post(f"{MCP_TOKENS}/{credential['id']}/revoke", headers=case.fde), 204)
+    assert_status(client.get(reuse, headers=auth), 401)
+
+
+def test_each_ledger_rejects_invalid_status_before_query(case: Case):
+    created = case.client.post(ROOT, headers=case.fde, json=receivable_rule())
+    assert_status(created, 201)
+    asset = created.json()["asset_id"]
+    for path, allowed in (
+        (ROOT, "draft"), (f"{ROOT}/pending", "pending"), (f"{ROOT}/exceptions", "revoked"),
+        (f"{ROOT}/{asset}/events", "draft"), (f"{ROOT}/{asset}/versions", "recorded"),
+    ):
+        ok = case.client.get(path, headers=case.chair, params={"status": allowed})
+        assert_status(ok, 200)
+        for invalid in ("bad\x00status", "invalid_state"):
+            response = case.client.get(path, headers=case.chair, params={"status": invalid})
+            assert_status(response, 422)
+            assert set(response.json()) == {"detail"}
+        invalid_q = case.client.get(path, headers=case.chair, params={"q": "bad\x00query"})
+        assert_status(invalid_q, 422)
 
 
 def test_special_approval_is_once_per_proposal_and_expires_at_business_midnight(case: Case):

@@ -11,7 +11,7 @@ from app.core.policy import (
 )
 from app.decision_ports import Risk, fresh_actor
 from app.modules.rule_assets.models import Asset, OrderException
-from app.modules.system.models import DataScope
+from app.modules.system.models import DataScope, Role, RolePermission
 
 READ = "rules:read"
 ACTIVATE = "rules:activate"
@@ -49,6 +49,21 @@ def asset_scope(context: PermissionContext, permission: str = READ) -> tuple[Col
         Asset.workspace_id == context.selected_workspace(),
         current_web_operation_condition(context, permission),
     )
+
+
+def guide_scope(context: PermissionContext) -> tuple[ColumnElement[bool], ...]:
+    if context.credential_type != "mcp" or context.user_id is not None:
+        return asset_scope(context)
+    # 角色凭据没有成员身份。只复核入口已限定的同空间角色及其现行读取权限。
+    workspace = context.selected_workspace()
+    current_role = (
+        select(Role.id).join(RolePermission, RolePermission.role_id == Role.id)
+        .where(
+            Role.workspace_id == workspace, Role.id.in_(context.role_ids), Role.is_active,
+            Role.deleted_at.is_(None), RolePermission.permission_code == READ,
+        ).exists()
+    )
+    return (Asset.workspace_id == workspace, current_role if context.allows(READ) else false())
 
 
 def draft_scope(context: PermissionContext) -> ColumnElement[bool]:

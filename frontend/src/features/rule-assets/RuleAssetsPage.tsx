@@ -7,7 +7,7 @@ import { AssetDetails, ContentDetails, ExceptionDetails, draftStatuses } from '.
 import { AssetEditor } from './AssetEditor';
 import { AssetLedger } from './AssetLedger';
 import {
-  dateLabel, riskNames, rulesActivate, rulesPath, rulesRead, statusNames,
+  dateLabel, ledgerField, riskNames, rulesActivate, rulesPath, rulesRead, statusNames,
   type ActivationCard, type Asset, type AssetDetail, type IndustryRule, type Kind, type OrderException, type Risk,
 } from './api';
 import './rule-assets.css';
@@ -30,10 +30,10 @@ export function RuleAssetsPage({ context }: { context: PageContext }) {
   if (context.wrongWorkspace || !context.workspace) return <Alert type="warning" showIcon message="请选择可访问的企业工作空间" />;
   if (!context.allows(rulesRead)) return <Alert type="warning" showIcon message="当前账号无权查看规则与指导书" />;
   return <AssetWorkbench key={`${context.workspace.id}:${context.profile.user_id}:${context.profile.data_scope}:${context.profile.permissions.join(',')}`}
-    context={context} />;
+    context={context} workspaceId={context.workspace.id} />;
 }
 
-function AssetWorkbench({ context }: { context: PageContext }) {
+function AssetWorkbench({ context, workspaceId }: { context: PageContext; workspaceId: number }) {
   const { api, profile } = context;
   const fde = profile.is_fde_admin;
   const canDecide = !fde && profile.data_scope === 'ALL' && context.allows(rulesActivate);
@@ -46,7 +46,9 @@ function AssetWorkbench({ context }: { context: PageContext }) {
   const exception = identifier(params.get('exception'));
   const [revision, setRevision] = useState(0);
   const [editing, setEditing] = useState<{ kind: Kind; asset?: AssetDetail }>();
-  const [exceptionRisk, setExceptionRisk] = useState<Risk>();
+  const riskField = ledgerField(workspaceId, 'exceptions', 'risk');
+  const riskValue = params.get(riskField);
+  const exceptionRisk = riskValue === 'receivable' || riskValue === 'commitment' ? riskValue : undefined;
   const defaults = useResource<IndustryRule[]>(api, tab === 'rule' ? `${rulesPath}/defaults` : null, revision, false, true);
   const refresh = () => setRevision((previous) => previous + 1);
   const open = (key?: 'asset' | 'exception', id?: number) => {
@@ -54,6 +56,12 @@ function AssetWorkbench({ context }: { context: PageContext }) {
     next.delete('asset');
     next.delete('exception');
     if (key && id !== undefined) next.set(key, String(id));
+    setParams(next);
+  };
+  const setExceptionRisk = (risk: Risk | undefined) => {
+    const next = new URLSearchParams(params);
+    if (risk) next.set(riskField, risk); else next.delete(riskField);
+    next.delete(ledgerField(workspaceId, 'exceptions', 'page'));
     setParams(next);
   };
 
@@ -75,6 +83,7 @@ function AssetWorkbench({ context }: { context: PageContext }) {
     }]} />}
     {(tab === 'rule' || tab === 'guide') && <AssetLedger<Asset>
       key={tab} api={api} name={`assets-${tab}`} path={`${rulesPath}?kind=${tab}`} revision={revision} refresh={refresh}
+      workspaceId={workspaceId}
       statuses={fde || canDecide ? draftStatuses : ['active']}
       toolbar={fde ? [<Button key="add" type="primary" onClick={() => setEditing({ kind: tab })}>
         {tab === 'rule' ? '新建规则' : '新建指导书'}
@@ -87,7 +96,7 @@ function AssetWorkbench({ context }: { context: PageContext }) {
         { title: '更新时间', render: (_, row) => dateLabel(row.updated_at) },
       ]} />}
     {tab === 'pending' && <AssetLedger<ActivationCard> api={api} name="rules-pending" path={`${rulesPath}/pending`}
-      rowKey={(row) => row.asset_id} revision={revision} refresh={refresh}
+      rowKey={(row) => row.asset_id} revision={revision} refresh={refresh} workspaceId={workspaceId}
       columns={[
         { title: '待我决定', render: (_, row) => <div className="rule-activation-card">
           <strong>{row.title}</strong><p>{row.summary}</p>
@@ -99,7 +108,7 @@ function AssetWorkbench({ context }: { context: PageContext }) {
         </div> },
         { title: '提交时间', render: (_, row) => dateLabel(row.created_at) },
       ]} />}
-    {tab === 'exceptions' && <AssetLedger<OrderException> key={exceptionRisk ?? 'all'} api={api} name="rules-exceptions"
+    {tab === 'exceptions' && <AssetLedger<OrderException> api={api} name="exceptions" workspaceId={workspaceId} filterActor
       path={`${rulesPath}/exceptions${exceptionRisk ? '?risk=' + exceptionRisk : ''}`} revision={revision} refresh={refresh}
       statuses={['active', 'expired', 'revoked']}
       toolbar={[<Select key="risk" aria-label="筛选特批对象" placeholder="全部对象" allowClear value={exceptionRisk}
@@ -112,7 +121,7 @@ function AssetWorkbench({ context }: { context: PageContext }) {
         { title: '状态', render: (_, row) => <Tag>{statusNames[row.status]}</Tag> },
         { title: '登记时间', render: (_, row) => dateLabel(row.created_at) },
       ]} />}
-    {asset !== undefined && !editing && <AssetDetails key={asset} api={api} id={asset} revision={revision}
+    {asset !== undefined && !editing && <AssetDetails key={asset} api={api} id={asset} revision={revision} workspaceId={workspaceId}
       refresh={refresh} fde={fde} canDecide={canDecide} close={() => open()}
       edit={(record) => setEditing({ kind: record.kind, asset: record })} />}
     {exception !== undefined && mayReadExceptions && <ExceptionDetails key={exception} api={api} id={exception}

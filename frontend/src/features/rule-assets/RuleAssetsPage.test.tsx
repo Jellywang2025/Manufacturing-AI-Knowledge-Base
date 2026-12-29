@@ -1,7 +1,11 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { focusManager, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { expect, test, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, expect, test, vi } from 'vitest';
 import { createApi } from '../../lib/api';
+import { BrowserSearchProvider } from '../../lib/use-optional-search';
+import { makeQueryClient } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { WorkbenchTheme } from '../../theme/WorkbenchTheme';
 import { createReportDownload } from '../analytics/reports/api';
@@ -20,7 +24,7 @@ const rule: AssetDetail = {
   },
 };
 
-function mount(isFde: boolean, response: (url: URL, method: string, init: RequestInit) => Response) {
+function mount(isFde: boolean, response: (url: URL, method: string, init: RequestInit) => Response, search = '') {
   const transport = vi.fn((path: string, init: RequestInit) =>
     response(new URL(path, 'https://fixture.invalid'), init.method ?? 'GET', init));
   vi.stubGlobal('fetch', transport);
@@ -38,11 +42,17 @@ function mount(isFde: boolean, response: (url: URL, method: string, init: Reques
       username: '测试账号', workspace_id: workspace.id, role_ids: [1], dept_id: null, dept_descendants: [],
     },
   };
-  render(<WorkbenchTheme><RuleAssetsPage context={context} /></WorkbenchTheme>);
+  render(<MemoryRouter initialEntries={['/knowledge/rule-assets' + search]}>
+    <BrowserSearchProvider><QueryClientProvider client={makeQueryClient()}>
+      <WorkbenchTheme><RuleAssetsPage context={context} /></WorkbenchTheme>
+    </QueryClientProvider></BrowserSearchProvider>
+  </MemoryRouter>);
   return transport;
 }
 
 const page = (items: unknown[], total = items.length) => Response.json({ items, total, limit: 20, offset: 0 });
+
+afterEach(() => focusManager.setFocused(undefined));
 
 test('企业决策者从待激活卡按原版本拍板，收到回执后读回生效版本', async () => {
   const user = userEvent.setup();
@@ -92,4 +102,94 @@ test('FDE 能打开结构化条件编辑器，详情中没有拍板按钮', asyn
   await user.click(editor.getByRole('button', { name: '添加条件组' }));
   expect(editor.getByText('条件组 2')).toBeVisible();
   await waitFor(() => expect(editor.getAllByText('阈值')).toHaveLength(2));
+});
+
+test.each([
+  ['退回微调', '退回微调', 4, 'pending'],
+  ['暂不启用', '暂不启用', 4, 'pending'],
+  ['停用', '确认停用此资产？', 3, 'active'],
+] as const)('窗口复核更新后关闭旧版「%s」确认，阻断未经确认的写入', async (action, confirmation, version, status) => {
+  const user = userEvent.setup();
+  let current = rule;
+  const calls = mount(false, (url, method) => {
+    if (url.pathname === root + '/defaults') return Response.json([]);
+    if (url.pathname === root + '/14') return Response.json(current);
+    if (url.pathname === root) return page([current]);
+    if (method === 'POST') return Response.json({}, { status: 409 });
+    throw new Error(`意外请求 ${method} ${url.pathname}`);
+  });
+  await user.click(await screen.findByRole('button', { name: rule.title }));
+  const old = within(await screen.findByRole('dialog', { name: rule.title }));
+  await user.click(old.getByRole('button', { name: action }));
+  if (action === '停用') {
+    expect(await screen.findByText(confirmation)).toBeVisible();
+  } else {
+    const dialog = within(await screen.findByRole('dialog', { name: confirmation }));
+    await user.type(dialog.getByLabelText('处置意见'), '根据我刚核过的版本');
+  }
+  current = { ...rule, version, status, title: '重新核对后的规则' };
+  await act(async () => {
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+  });
+  expect(await screen.findByRole('dialog', { name: current.title })).toBeVisible();
+  await waitFor(() => {
+    expect(screen.queryByRole('dialog', { name: confirmation })).not.toBeInTheDocument();
+    expect(screen.queryByText('确认停用此资产？')).not.toBeInTheDocument();
+  });
+  expect(await screen.findByText('资产版本或状态已变化，请重新核对')).toBeVisible();
+  expect(calls.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+});
+
+test('操作历史按操作人缩小范围，并打开完整意见和归档快照', async () => {
+  const user = userEvent.setup();
+  const event = {
+    id: 53, version: 2, title: '档案中的规则', status: 'returned', action: 'return', actor_id: 38,
+    reason: '请补充完整收款凭证及各分段原单核对结果', created_at: rule.updated_at,
+  };
+  const calls = mount(false, (url, method) => {
+    if (url.pathname === root + '/defaults') return Response.json([]);
+    if (url.pathname === root + '/14') return Response.json(rule);
+    if (url.pathname === root + '/14/events') return page([event]);
+    if (url.pathname === root + '/14/events/53') return Response.json({ ...event, snapshot: {
+      id: 39, version: 2, title: '归档前快照', summary: '当时版本的完整摘要', content: rule.content,
+      actor_id: 38, created_at: rule.updated_at,
+    } });
+    if (url.pathname === root) return page([rule]);
+    throw new Error(`意外请求 ${method} ${url.pathname}`);
+  });
+  await user.click(await screen.findByRole('button', { name: rule.title }));
+  const detail = within(await screen.findByRole('dialog', { name: rule.title }));
+  await user.click(detail.getByRole('tab', { name: '操作历史' }));
+  const history = within(detail.getByRole('tabpanel', { name: '操作历史' }));
+  await user.type(history.getByRole('textbox', { name: '操作人编号' }), '38');
+  await waitFor(() => expect(calls.mock.calls.some(([path]) => path.includes('/14/events?')
+    && new URL(path, 'https://fixture.invalid').searchParams.get('actor_id') === '38')).toBe(true));
+  await user.click(await history.findByRole('button', { name: '退回微调' }));
+  const record = within(await screen.findByRole('dialog', { name: '操作记录详情' }));
+  expect(await record.findByText(event.reason)).toBeVisible();
+  expect(record.getByText('归档前快照')).toBeVisible();
+});
+
+test('深链和页签切换保留当前工作空间的分页与筛选', async () => {
+  const user = userEvent.setup();
+  const query = '?rules.1.assets-rule.page=2&rules.1.assets-rule.q=华兴'
+    + '&rules.1.assets-rule.status=pending&rules.1.assets-rule.from=2026-12-29&rules.1.assets-rule.to=2026-12-30'
+    + '&rules.2.assets-rule.q=其他空间';
+  const calls = mount(false, (url, method) => {
+    if (url.pathname === root + '/defaults') return Response.json([]);
+    if (url.pathname === root) return page(url.searchParams.get('kind') === 'guide' ? [] : [rule], 21);
+    throw new Error(`意外请求 ${method} ${url.pathname}`);
+  }, query);
+  const ruleRequests = () => calls.mock.calls.map(([path]) => new URL(path, 'https://fixture.invalid'))
+    .filter((url) => url.pathname === root && url.searchParams.get('kind') === 'rule');
+  expect(await screen.findByRole('button', { name: rule.title })).toBeVisible();
+  expect(ruleRequests()[0].searchParams.get('offset')).toBe('20');
+  await user.click(screen.getByRole('tab', { name: '场景指导书' }));
+  await user.click(screen.getByRole('tab', { name: '业务规则' }));
+  await waitFor(() => expect(ruleRequests()).toHaveLength(2));
+  expect(Object.fromEntries(ruleRequests()[1].searchParams)).toMatchObject({
+    offset: '20', q: '华兴', status: 'pending',
+    from: '2026-12-29T00:00:00+08:00', to: '2026-12-30T23:59:59.999999+08:00',
+  });
 });

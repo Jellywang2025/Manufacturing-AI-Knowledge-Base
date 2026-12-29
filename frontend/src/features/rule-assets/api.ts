@@ -3,6 +3,7 @@ import type { Api } from '../../lib/api';
 export const rulesPath = '/knowledge/rule-assets';
 export const rulesRead = 'rules:read';
 export const rulesActivate = 'rules:activate';
+export const ledgerField = (workspace: number, name: string, field: string) => `rules.${workspace}.${name}.${field}`;
 export type Kind = 'rule' | 'guide';
 export type Risk = 'receivable' | 'commitment';
 export type Metric = 'amount_due' | 'days_overdue' | 'priority' | 'days_late' | 'promise_invalid';
@@ -29,6 +30,7 @@ export type AssetVersion = {
 export type AssetEvent = {
   id: number; version: number; title: string; status: string; action: string; reason?: string; actor_id: number; created_at: string;
 };
+export type AssetEventDetail = AssetEvent & { snapshot: AssetVersion };
 export type OrderException = {
   id: number; risk: Risk; object_id: string; expires_on: string; status: string;
   created_at: string; reason?: string; proposal_id: number; proposed_asset_id?: number;

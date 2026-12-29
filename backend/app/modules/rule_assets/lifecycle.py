@@ -14,7 +14,13 @@ from app.modules.rule_assets.access import (
     require_decider,
 )
 from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion
-from app.modules.rule_assets.schemas import AssetFields, EditAsset, NewAsset, validate_content
+from app.modules.rule_assets.schemas import (
+    AssetFields,
+    DisableCommand,
+    EditAsset,
+    NewAsset,
+    validate_content,
+)
 from app.modules.system.audit import audit
 from app.modules.system.models import as_utc, utc_now
 
@@ -150,12 +156,14 @@ def decide_asset(db: Session, context: PermissionContext, asset_id_: int, comman
     return card(asset)
 
 
-def disable_asset(db: Session, context: PermissionContext, asset_id_: int, version: int) -> ActivationCard:
+def disable_asset(db: Session, context: PermissionContext, asset_id_: int, command: DisableCommand) -> ActivationCard:
     permission = READ if context.is_fde_admin else ACTIVATE
     if not context.is_fde_admin:
         require_decider(context)
     asset = lock_asset(db, context, asset_id_, permission)
-    check_version(asset, version, {"draft", "pending", "returned", "declined", "active"})
+    check_version(asset, command.version, {"draft", "pending", "returned", "declined", "active"})
+    if command.expected_status is not None and asset.status != command.expected_status:
+        raise HTTPException(409, "资产状态或版本已变化，请刷新后重试")
     published = None
     if asset.active_version is not None:
         if context.is_fde_admin:

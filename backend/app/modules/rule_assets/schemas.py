@@ -89,6 +89,10 @@ class VersionCommand(Input):
     version: Id
 
 
+class DisableCommand(VersionCommand):
+    expected_status: Literal["draft", "pending", "returned", "declined", "active"] | None = None
+
+
 class EditAsset(AssetFields, VersionCommand):
     pass
 

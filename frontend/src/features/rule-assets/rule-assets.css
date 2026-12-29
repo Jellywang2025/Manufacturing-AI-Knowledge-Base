@@ -31,3 +31,8 @@
 .rule-form-list {
   width: 100%;
 }
+
+.rule-event-reason {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

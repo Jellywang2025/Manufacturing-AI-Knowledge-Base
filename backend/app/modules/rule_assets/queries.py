@@ -16,6 +16,7 @@ from app.modules.rule_assets.access import (
     can_review,
     draft_scope,
     exception_scope,
+    guide_scope,
 )
 from app.modules.rule_assets.exceptions import business_day, exception_status
 from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion, OrderException
@@ -40,9 +41,14 @@ def with_times(row: Mapping[Any, Any]) -> dict[str, Any]:
     }
 
 
-def safe_filters(filters: HistoryFilters) -> HistoryFilters:
+ASSET_STATES = frozenset({"draft", "pending", "returned", "declined", "active", "disabled"})
+
+
+def safe_filters(filters: HistoryFilters, statuses: frozenset[str]) -> HistoryFilters:
     if filters.q and "\x00" in filters.q:
         raise HTTPException(422, "筛选关键词格式不正确")
+    if filters.status is not None and filters.status not in statuses:
+        raise HTTPException(422, "筛选状态格式不正确")
     return filters
 
 
@@ -50,13 +56,14 @@ def pending(
     db: Session, context: PermissionContext, *, limit: int, offset: int, filters: HistoryFilters | None = None,
 ) -> tuple[list[ActivationCard], int]:
     context.selected_workspace()
+    filters = safe_filters(filters or HistoryFilters(), frozenset({"pending"}))
     if not can_decide(context) or not context.allows(READ):
         return [], 0
     query = select(
         Asset.id, Asset.id.label("asset_id"), Asset.workspace_id, Asset.version, Asset.kind, Asset.object_type,
         Asset.title, Asset.summary, Asset.status, Asset.updated_at.label("created_at"),
     ).where(*asset_scope(context), draft_scope(context), Asset.status == "pending")
-    query = safe_filters(filters or HistoryFilters()).apply(
+    query = filters.apply(
         query, at=Asset.updated_at, status=Asset.status, text=(Asset.title, Asset.summary),
     )
     rows, total = read_page(db, query, "created_at", limit=limit, offset=offset)
@@ -90,7 +97,7 @@ def asset_list(
         query = query.where(draft_scope(context))
     else:
         query = query.where(Asset.active_version.is_not(None))
-    filtered = safe_filters(filters).apply(
+    filtered = safe_filters(filters, ASSET_STATES).apply(
         query, at=updated,
         status=status, text=(AssetVersion.title, AssetVersion.summary),
     )
@@ -135,7 +142,7 @@ def versions(
     db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     require_asset_history(db, context, identifier)
-    query = safe_filters(filters).apply(
+    query = safe_filters(filters, frozenset({"recorded"})).apply(
         version_query(context, identifier), at=AssetVersion.created_at, status=literal("recorded"),
         actor=AssetVersion.actor_id, text=(AssetVersion.title, AssetVersion.summary),
     )
@@ -182,7 +189,7 @@ def events(
     db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     require_asset_history(db, context, identifier)
-    query = safe_filters(filters).apply(
+    query = safe_filters(filters, ASSET_STATES).apply(
         event_query(context, identifier), at=AssetEvent.created_at, status=AssetEvent.status,
         actor=AssetEvent.actor_id, text=(AssetEvent.title, AssetEvent.reason),
     )
@@ -199,6 +206,7 @@ def event_item(db: Session, context: PermissionContext, identifier: int, event_i
 def exception_page(
     db: Session, context: PermissionContext, filters: HistoryFilters, *, limit: int, offset: int, risk: Risk | None,
 ) -> tuple[list[dict[str, Any]], int]:
+    filters = safe_filters(filters, frozenset({"active", "expired", "revoked"}))
     today = business_day(utc_now())
     state = exception_status(today)
     query = select(
@@ -214,7 +222,7 @@ def exception_page(
         query = query.where(OrderException.revoked_at.is_(None), OrderException.expires_on < today)
     elif filters.status == "revoked":
         query = query.where(OrderException.revoked_at.is_not(None))
-    query = safe_filters(filters).apply(
+    query = filters.apply(
         query, at=OrderException.created_at, status=state, text=(OrderException.object_id, OrderException.reason),
         actor=OrderException.actor_id,
     )
@@ -236,7 +244,7 @@ def guides(db: Session, context: PermissionContext, object_type: str) -> list[Gu
     rows = db.execute(
         select(Asset.id, AssetVersion.version, AssetVersion.title, AssetVersion.content)
         .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == Asset.active_version))
-        .where(*asset_scope(context), Asset.kind == "guide", Asset.object_type == object_type)
+        .where(*guide_scope(context), Asset.kind == "guide", Asset.object_type == object_type)
         .order_by(Asset.activated_at.desc(), Asset.id.desc()),
     )
     return [
