@@ -253,7 +253,7 @@ def _lock_web_actor(db: Session, context: PermissionContext) -> None:
             db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
             if context.user_id is not None else None
         )
-        require_current_web_session(context, actor)
+        require_current_web_session(context, actor, lock_binding=True)
 
 
 def discard_revoked_archive(

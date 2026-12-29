@@ -143,7 +143,7 @@ def _authorize_write(
         )
         if context.user_id is not None else None
     )
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=lock_actor)
     current = require_web_permission(permission)(get_permission_context(request, db, credentials))
     if current.selected_workspace() != context.selected_workspace():
         raise HTTPException(403, "当前账号无权修改此工作空间的数据")

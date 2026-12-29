@@ -43,14 +43,14 @@ class WebAuthority(BaseModel):
             im_binding=context.im_binding,
         )
 
-    def recheck(self, db: Session) -> PermissionContext:
+    def recheck(self, db: Session, *, lock_binding: bool = False) -> PermissionContext:
         current = background_web_context(
             db, self.workspace_id, self.user_id, auth_version=self.auth_version, role_limit=self.role_ids,
         )
         if current.is_fde_admin != self.is_fde_admin or (self.im_binding is not None and not self.session_id):
             raise HTTPException(403, "当前账号的授权身份已变化")
         current = replace(current, web_session_id=self.session_id, im_binding=self.im_binding)
-        require_current_web_session(current, db.get(User, self.user_id))
+        require_current_web_session(current, db.get(User, self.user_id), lock_binding=lock_binding)
         return current
 
 

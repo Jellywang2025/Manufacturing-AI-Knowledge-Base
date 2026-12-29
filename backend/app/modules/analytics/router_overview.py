@@ -96,7 +96,7 @@ def update_settings(
         db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
         if context.user_id is not None else None
     )
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=True)
     current = require_configure(get_permission_context(request, db, credentials))
     if current.selected_workspace() != workspace:
         raise HTTPException(403, "无权配置当前工作空间的预警")

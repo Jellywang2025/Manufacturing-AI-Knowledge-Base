@@ -91,7 +91,7 @@ def activate_mapping(
     if not checked.valid:
         raise HTTPException(422, f"映射校验未通过。{checked.issues[0].message}")
     actor = db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=True)
     context = _authorized_mapping(request, db, workspace_id, credentials)
     return publish_validated_mapping(db, context, draft, checked.yaml, history, previous)
 

@@ -116,8 +116,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     if authority.workspace_id != workspace:
         raise service.unavailable()
 
-    def current_document(db) -> Document:
-        context = authority.recheck(db)
+    def current_document(db, *, lock_binding: bool = False) -> Document:
+        context = authority.recheck(db, lock_binding=lock_binding)
         document = review_service.writable_document(db, context, document_id, lock=False)
         if (
             document.space_id != payload["space_id"] or document.version != payload["version"]
@@ -140,7 +140,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     with queue.factory.begin() as db:
         qa_material.lock_material(db, workspace, document.space_id, {document_id})
         qa_material.lock_readers(db, workspace, {authority.user_id})
-        checked = current_document(db)
+        checked = current_document(db, lock_binding=True)
         task = queue.owned(db, claim)
         if task is None:
             return

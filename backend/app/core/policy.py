@@ -203,6 +203,10 @@ def _im_session_binding(
 ) -> ImEmployee:
     query = _im_binding_query(user_id, binding).execution_options(populate_existing=True)
     if lock:
+        # 同步和卡片回调都先锁配置、再锁成员。等锁后用新语句复核目录世代及绑定。
+        config_id = select(ImEmployee.config_id).where(ImEmployee.id == binding[0]).scalar_subquery()
+        if db.scalar(select(ImConfig.id).where(ImConfig.id == config_id).with_for_update(read=True)) is None:
+            raise _unauthorized()
         query = query.with_for_update(of=ImEmployee, read=True)
     employee = db.scalar(query)
     if employee is None or not employee.role_ids:
@@ -611,7 +615,9 @@ def background_web_context(
     )
 
 
-def require_current_web_session(context: PermissionContext, user: User | None) -> None:
+def require_current_web_session(
+    context: PermissionContext, user: User | None, *, lock_binding: bool = False,
+) -> None:
     if context.credential_type == "web" and (
         user is None
         or not user.is_active
@@ -625,7 +631,7 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
         if db is not None and db.get(WebSessionRevocation, context.web_session_id) is not None:
             raise _unauthorized()
         if db is not None and context.im_binding is not None:
-            _im_session_binding(db, user.id, context.im_binding)
+            _im_session_binding(db, user.id, context.im_binding, lock=lock_binding)
 
 
 def require_fresh_web_authority(
@@ -648,11 +654,9 @@ def require_fresh_web_authority(
         .execution_options(populate_existing=True)
     ).all()
     user = next((account for account in locked if account.id == context.user_id), None)
-    require_current_web_session(context, user)
+    require_current_web_session(context, user, lock_binding=True)
     if user is None or user.must_change_password or not active_user(db, user):
         raise _unauthorized()
-    if context.im_binding is not None:
-        _im_session_binding(db, user.id, context.im_binding, lock=True)
     if context.is_fde_admin and user.is_fde_admin:
         return user
     if (

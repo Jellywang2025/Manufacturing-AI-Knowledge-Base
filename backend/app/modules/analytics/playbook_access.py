@@ -70,7 +70,7 @@ def verify_scope(
     elif user is None:
         raise HTTPException(403, "请使用工作台账号")
     if context.credential_type == "web":
-        latest = WebAuthority.capture(context).recheck(db)
+        latest = WebAuthority.capture(context).recheck(db, lock_binding=lock)
     else:
         latest = _build_context(db, workspace, user, binding, web_auth_version=context.web_auth_version)
     if context.is_fde_admin != latest.is_fde_admin or not ScopeEnvelope.from_context(latest).covers(

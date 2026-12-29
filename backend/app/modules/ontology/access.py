@@ -60,7 +60,7 @@ def ensure_current_access(
             db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
             if context.user_id is not None else None
         )
-        require_current_web_session(context, actor)
+        require_current_web_session(context, actor, lock_binding=True)
     if authorize is not None:
         context = authorize()
     # 锁等待结束后再用新语句读取权限与范围，避免沿用等待之前的语句快照。

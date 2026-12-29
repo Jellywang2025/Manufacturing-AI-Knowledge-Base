@@ -30,6 +30,6 @@ def stage_document_acl(
             db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
             if context.user_id is not None else None
         )
-        require_current_web_session(context, user)
+        require_current_web_session(context, user, lock_binding=True)
         current = authorize()
         service.space_for(db, current, document.space_id, operation=MANAGE)
