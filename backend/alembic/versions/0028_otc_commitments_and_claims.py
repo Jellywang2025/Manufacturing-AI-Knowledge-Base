@@ -52,12 +52,15 @@ def upgrade() -> None:
         "otc_commitment", identity(), link("workspace_id", "sys_workspace"), *contract_source(),
         string("sales_order_no"), string("signing_customer_name"), string("payer_name"),
         sa.Column("order_batch_id", sa.Integer(), nullable=False), string("order_source_record_no"),
+        sa.Column("order_source_position", sa.BigInteger(), nullable=False),
         string("payer_relationship"), string("status"), timestamp(),
         sa.Column("supplier_confirmed_date", sa.Date()),
         sa.Column("factory_expected_completion_date", sa.Date()),
         sa.Column("logistics_in_transit_date", sa.Date()),
         sa.Column("customer_promised_receipt_date", sa.Date(), nullable=False),
-        sa.UniqueConstraint("workspace_id", "contract_id", "sales_order_no", "order_batch_id", "order_source_record_no"),
+        sa.UniqueConstraint(
+            "workspace_id", "contract_id", "sales_order_no", "order_batch_id", "order_source_position",
+        ),
     )
     op.create_index("ix_otc_commitment_scope", "otc_commitment", ["workspace_id", "status", "id"])
     op.create_table(

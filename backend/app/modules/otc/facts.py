@@ -33,10 +33,11 @@ class OrderFact:
     planned_quantity: Decimal | None
     source_batch_id: int
     source_record_no: str
+    source_position: int
 
     @property
-    def source_identity(self) -> tuple[int, str]:
-        return self.source_batch_id, self.source_record_no
+    def source_identity(self) -> tuple[int, int]:
+        return self.source_batch_id, self.source_position
 
 
 @dataclass(frozen=True)
@@ -112,12 +113,14 @@ class Facts:
         for binding in self._order_bindings(contract):
             physical = tuple(binding.fields[field] for field in ORDER_FIELDS)
             relation = (physical[0], (number,)) if number is not None else (physical[1], (code,))
-            for batch, raw_no, order, reference, quantity in self.source.scan(
-                binding, ("ingest_batch_id", "raw_doc_no", *physical), relation=relation,
+            for batch, raw_no, position, order, reference, quantity in self.source.scan(
+                binding, ("ingest_batch_id", "raw_doc_no", *physical), relation=relation, identity=True,
             ):
                 if text_value(reference) == code:
-                    assert isinstance(batch, int)
-                    yield OrderFact(text_value(order), code, decimal_value(quantity), batch, text_value(raw_no))
+                    assert isinstance(batch, int) and isinstance(position, int)
+                    yield OrderFact(
+                        text_value(order), code, decimal_value(quantity), batch, text_value(raw_no), position,
+                    )
 
     def _order(self, number: str, contract: ContractFact) -> OrderFact | None:
         if number not in self.source.related_keys("sales_orders", "sales_order_no", {number}):
@@ -131,7 +134,7 @@ class Facts:
         return result
 
     def delivery(
-        self, identifier: str, number: str, *, original: tuple[int, str] | None = None,
+        self, identifier: str, number: str, *, original: tuple[int, int] | None = None,
     ) -> tuple[ContractFact, OrderFact] | None:
         contract = self.contract(identifier)
         if contract is None:

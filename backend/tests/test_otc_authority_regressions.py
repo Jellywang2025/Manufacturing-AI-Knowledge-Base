@@ -32,12 +32,17 @@ from tests.test_otc_commitments_contract import commitment_form
 from tests.test_system_contract import API, assert_status
 
 
-def republish_orders(case: OtcCase, *, bulk: bool = False) -> None:
+def active_draft(case: OtcCase) -> dict:
     case_client = case.client
     prior = versions(case_client, case.admin)[0]
     response = case_client.get(f"{VERSIONS}/{prior['id']}", headers=case.admin)
     assert_status(response, 200)
-    draft = response.json()["draft"]
+    return response.json()["draft"]
+
+
+def republish_orders(case: OtcCase, *, bulk: bool = False) -> None:
+    case_client = case.client
+    draft = active_draft(case)
     rows: Rows = [
         ("AC03-ORDER-A", FRAMEWORK, "CRM-AC03", "P1", 100, case.sales),
         ("AC03-ORDER-B", FRAMEWORK, "CRM-AC03", "P2", 80, case.sales),
@@ -93,6 +98,59 @@ def test_replacing_same_number_order_does_not_reauthorize_original_commitment(
     assert adopted.json()["id"] != created.json()["id"]
     assert_status(case.client.post(COMMITMENTS, headers=sales.auth, json=form), 409)
     assert_status(case.client.get(path, headers=sales.auth), 404)
+
+
+@pytest.mark.parametrize("storage", ["sqlite", pytest.param("postgresql", marks=pytest.mark.slow)])
+def test_alternate_sales_order_field_cannot_substitute_a_row_in_the_same_batch(
+    otc_case: tuple[OtcCase, Actor], storage: str,
+) -> None:
+    case, _ = otc_case
+    client = case.client
+    assert cast(FastAPI, client.app).state.database_engine.dialect.name == storage
+    planner = case.actor("same-batch-planner", case.sales, [COMMITMENT_READ, COMMITMENT_WRITE])
+    sales = case.actor("same-batch-sales", case.sales, [COMMITMENT_READ, COMMITMENT_WRITE], scope="DEPT_ONLY")
+    draft = active_draft(case)
+    columns = [
+        "source_doc", "sales_order_no", "alternate_order_no", "contract_no", "opportunity_no",
+        "product_code", "order_quantity", "department_id",
+    ]
+    batch = land_sheet(client, case.admin, "sales_orders", columns, [
+        ("DOC-ONE", "AC03-ORDER-A", "AC03-ORDER-A", FRAMEWORK, "CRM-AC03", "P1", 100, case.sales),
+        ("DOC-TWO", "AC03-ORDER-B", "AC03-OTHER-B", FRAMEWORK, "CRM-AC03", "P2", 80, case.other_department),
+        ("DOC-TWO", "AC03-OTHER-B", "AC03-ORDER-B", FRAMEWORK, "CRM-AC03", "P2", 80, case.sales),
+    ])
+    order_binding = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+    order_binding["source"].update(batch_id=batch, sheet_name="sales_orders")
+    result = validate(client, case.admin, draft)
+    assert result["valid"], result["issues"]
+    activate(client, case.admin, draft)
+    form = {
+        **commitment_form(case), "sales_order_no": "AC03-ORDER-B",
+        "segments": [{"segment_no": "B-01", "planned_quantity": 80}],
+    }
+    created = client.post(COMMITMENTS, headers=planner.auth, json=form)
+    assert_status(created, 201)
+    path = f"{COMMITMENTS}/{created.json()['id']}"
+    first = client.get(path, headers=planner.auth)
+    assert_status(first, 200)
+    assert first.json()["order_source"] == {"batch_id": batch, "raw_doc_no": "DOC-TWO"}
+    assert_status(client.get(path, headers=sales.auth), 404)
+
+    order_binding["fields"]["sales_order_no"] = "alternate_order_no"
+    for join in draft["joins"]:
+        if join["to_table"] == "raw_sales_orders" and join["to_column"] == "sales_order_no":
+            join["to_column"] = "alternate_order_no"
+    result = validate(client, case.admin, draft)
+    assert result["valid"], result["issues"]
+    activate(client, case.admin, draft)
+    assert_status(client.get(path, headers=sales.auth), 404)
+    assert_status(client.get(path, headers=planner.auth), 404)
+    response = client.get(COMMITMENTS, headers=sales.auth)
+    assert_status(response, 200)
+    assert response.json() == []
+    replacement = client.post(COMMITMENTS, headers=sales.auth, json=form)
+    assert_status(replacement, 201)
+    assert replacement.json()["id"] != created.json()["id"]
 
 
 def test_order_picker_reaches_authorized_orders_past_first_hundred(

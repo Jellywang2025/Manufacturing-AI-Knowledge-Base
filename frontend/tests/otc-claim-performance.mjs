@@ -287,11 +287,71 @@ function summarize(records, label, sampleSize) {
   };
 }
 
+async function orderSearchDoesNotSubmit({ page }) {
+  await button(page, '登记交付承诺').click();
+  const drawer = page.getByRole('dialog', { name: '登记交付承诺', exact: true });
+  await drawer.getByRole('combobox', { name: '签约合同', exact: true }).fill('HX-HT-DELIVERY');
+  await page.getByRole('option', { name: /^HX-HT-DELIVERY · / }).click();
+  await drawer.getByLabel('销售订单', { exact: true }).selectOption('HX-SO-DELIVERY');
+  await drawer.getByLabel('客户收货承诺日', { exact: true }).fill(env('BUSINESS_DATE'));
+  await drawer.getByLabel('付款主体', { exact: true }).fill('华兴样例客户甲');
+  await drawer.getByLabel('联系人或经办人', { exact: true }).fill('华兴样例采购人');
+  await drawer.getByLabel('生效日', { exact: true }).fill(env('BUSINESS_DATE'));
+  await drawer.getByLabel('计划量 1', { exact: true }).fill('10');
+  const search = drawer.getByLabel('搜索关联订单', { exact: true });
+  await search.evaluate((input) => {
+    const observed = { submissions: 0, compositionStarts: 0, enterDuringComposition: false };
+    window.makbOrderSearchEvents = observed;
+    input.closest('form').addEventListener('submit', () => { observed.submissions += 1; });
+    input.addEventListener('compositionstart', () => { observed.compositionStarts += 1; });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && event.isComposing) observed.enterDuringComposition = true;
+    });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await search.focus();
+    await cdp.send('Input.imeSetComposition', { text: '华', selectionStart: 1, selectionEnd: 1 });
+    await search.press('Enter');
+    await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+  } finally {
+    await cdp.detach();
+  }
+  const composition = await page.evaluate(() => window.makbOrderSearchEvents);
+  report.orderSearch = { composition };
+  assert(composition.compositionStarts > 0 && composition.enterDuringComposition,
+    'Chrome 未观测到输入法组合状态下的回车');
+  assert.equal(composition.submissions, 0, '输入法确认触发了登记表单提交');
+  await search.fill('HX-SO-DELIVERY');
+  const response = page.waitForResponse((reply) => {
+    const target = new URL(reply.url());
+    return target.pathname.endsWith('/orders') && target.searchParams.get('q') === 'HX-SO-DELIVERY';
+  }, { timeout: 10_000 });
+  await search.press('Enter');
+  await checkedJson(await response, 200);
+  report.orderSearch.afterSearch = await page.evaluate(() => window.makbOrderSearchEvents.submissions);
+  assert.equal(report.orderSearch.afterSearch, 0, '订单搜索回车触发了登记表单提交');
+
+  const explicit = page.waitForResponse((reply) => reply.url() === api('/commitments')
+    && reply.request().method() === 'POST', { timeout: 10_000 });
+  const save = button(drawer, '保存承诺');
+  await save.focus();
+  await save.press('Enter');
+  assert.equal((await explicit).status(), 409, '显式保存须真实提交，并触发已有承诺的防重');
+  report.orderSearch.afterExplicitSubmit = await page.evaluate(() => window.makbOrderSearchEvents.submissions);
+  assert.equal(report.orderSearch.afterExplicitSubmit, 1, '保存按钮应响应一次键盘提交');
+  await drawer.getByRole('alert').filter({ hasText: '已有交付承诺' }).waitFor();
+  await button(drawer, '取消').click();
+  await button(page, '舍弃').click();
+  await drawer.waitFor({ state: 'hidden' });
+}
+
 async function salesJourney({ page, headers }) {
   assert.equal(await page.getByRole('tab', { name: '第三方代付认领', exact: true }).count(), 0);
   for (const title of ['供应商确认交期', '工厂预计完工日', '物流在途日', '客户收货承诺日']) {
     await page.getByRole('columnheader', { name: title, exact: true }).waitFor();
   }
+  await orderSearchDoesNotSubmit({ page });
   await button(page, 'HX-SO-DELIVERY').click();
   await button(page, '登记协商改期').click();
   const day = new Date(env('BUSINESS_DATE'));

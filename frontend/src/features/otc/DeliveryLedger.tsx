@@ -1,6 +1,6 @@
 import type { ProColumns } from '@ant-design/pro-components';
 import { Button, Descriptions, Input, Space, Table, Tag } from 'antd';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
 import { Feedback, Field, ResourceState } from '../../components/Controls';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
@@ -21,7 +21,7 @@ function Dates({ detail }: { detail?: DeliveryDetail }) {
   </div>;
 }
 
-function OrderPicker({ api, contract }: { api: Api; contract?: string }) {
+function OrderPicker({ api, contract, searchForm }: { api: Api; contract?: string; searchForm: string }) {
   const [q, search] = useState('');
   const [offset, setOffset] = useState(0);
   const [chosen, choose] = useState<OrderChoice>();
@@ -33,7 +33,7 @@ function OrderPicker({ api, contract }: { api: Api; contract?: string }) {
   const choices = chosen && !rows.some((order) => order.number === chosen.number) ? [chosen, ...rows] : rows;
   return <>
     {contract && <Field label="搜索关联订单"><Input.Search
-      placeholder="输入订单编号" enterButton="查找" maxLength={120}
+      form={searchForm} placeholder="输入订单编号" enterButton="查找" maxLength={120}
       onSearch={(term) => { setOffset(0); search(term.trim()); }} />
     </Field>}
     <Field label="销售订单"><select className="otc-native-select" name="order" required
@@ -56,7 +56,10 @@ function OrderPicker({ api, contract }: { api: Api; contract?: string }) {
 function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; saved: (id: number) => void }) {
   const [contract, selectContract] = useState<string>();
   const [count, setCount] = useState(1);
-  return <OperationDrawer title="登记交付承诺" submitText="保存承诺" onClose={close} onSubmit={async (form) => {
+  const searchForm = useId();
+  // 保留搜索框的原生输入法事件，将隐式提交留在查询表单。
+  return <><form id={searchForm} onSubmit={(event) => event.preventDefault()} /><OperationDrawer
+    title="登记交付承诺" submitText="保存承诺" onClose={close} onSubmit={async (form) => {
     if (!contract || !value(form, 'order')) throw new Error('请选择合同与关联的销售订单');
     const response = await api<{ id: number }>(deliveriesPath, { method: 'POST', body: {
       contract_id: contract, sales_order_no: value(form, 'order'),
@@ -73,7 +76,7 @@ function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; sa
     saved(response.id);
   }}>
     <ContractPicker api={api} label="签约合同" selected={contract} setSelected={selectContract} />
-    <OrderPicker key={contract} api={api} contract={contract} />
+    <OrderPicker key={contract} api={api} contract={contract} searchForm={searchForm} />
     <Dates />
     <TextField name="payer" label="付款主体" />
     <RelationshipField />
@@ -91,7 +94,7 @@ function CommitmentForm({ api, close, saved }: { api: Api; close: () => void; sa
       <Button disabled={count >= 100} onClick={() => setCount(count + 1)}>添加一段</Button>
       {count > 1 && <Button onClick={() => setCount(count - 1)}>移除末段</Button>}
     </Space>
-  </OperationDrawer>;
+  </OperationDrawer></>;
 }
 
 function DeliveryAction({ api, detail, action, close, saved }: {

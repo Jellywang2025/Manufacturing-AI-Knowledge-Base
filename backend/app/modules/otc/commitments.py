@@ -112,7 +112,7 @@ def find(
         with open_facts(db, context, orders=True) as facts:
             if facts is not None and facts.delivery(
                 row.contract_id, row.sales_order_no,
-                original=(row.order_batch_id, row.order_source_record_no),
+                original=(row.order_batch_id, row.order_source_position),
             ):
                 return row
     raise HTTPException(404, "未找到可访问的交付承诺")
@@ -133,6 +133,7 @@ def new_commitment(
     row = Commitment(
         workspace_id=workspace_id, **contract.origin(), sales_order_no=order.number,
         order_batch_id=order.source_batch_id, order_source_record_no=order.source_record_no,
+        order_source_position=order.source_position,
         signing_customer_name=contract.record.customer_name,
         payer_name=form.payer.name, payer_relationship=form.payer.relationship,
         **{field: getattr(form, field) for field in DATES},
@@ -146,7 +147,7 @@ def new_commitment(
             Commitment.workspace_id == workspace_id, Commitment.contract_id == form.contract_id,
             Commitment.sales_order_no == form.sales_order_no,
             Commitment.order_batch_id == order.source_batch_id,
-            Commitment.order_source_record_no == order.source_record_no,
+            Commitment.order_source_position == order.source_position,
         )) is not None:
             raise HTTPException(409, "该合同与销售订单原单已有交付承诺") from error
         raise

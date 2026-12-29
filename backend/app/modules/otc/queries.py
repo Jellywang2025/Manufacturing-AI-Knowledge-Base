@@ -28,14 +28,14 @@ def commitment_visibility(
         scope = (*scope, Commitment.id == identifier)
     order_key = (
         Commitment.contract_id, Commitment.sales_order_no,
-        Commitment.order_batch_id, Commitment.order_source_record_no,
+        Commitment.order_batch_id, Commitment.order_source_position,
     )
     linked = db.execute(select(*order_key).where(*scope).distinct()).tuples().all()
     with open_facts(db, context, orders=True) as facts:
         visible = [
-            (contract_id, order, batch, raw_no)
-            for contract_id, order, batch, raw_no in linked
-            if facts is not None and facts.delivery(contract_id, order, original=(batch, raw_no)) is not None
+            (contract_id, order, batch, position)
+            for contract_id, order, batch, position in linked
+            if facts is not None and facts.delivery(contract_id, order, original=(batch, position)) is not None
         ]
     return (*scope, tuple_(*order_key).in_(visible))
 

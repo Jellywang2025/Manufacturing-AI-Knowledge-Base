@@ -47,7 +47,10 @@ def delivery_orders(
     if db.scalar(select(1).where(current_web_operation_condition(context, COMMITMENT_READ))) is None:
         raise HTTPException(403, "当前账号缺少操作权限")
     response.headers["X-Total-Count"] = str(len(result))
-    return result[offset:offset + limit]
+    return [{
+        "number": order.number, "contract_no": order.contract_no, "planned_quantity": order.planned_quantity,
+        "source_batch_id": order.source_batch_id, "source_record_no": order.source_record_no,
+    } for order in result[offset:offset + limit]]
 
 
 @lookup_router.get("/claim-contracts")
