@@ -189,8 +189,8 @@ def clean_object(row: OntologyTemplate, *, dependency_review: bool = False) -> O
         "needs_local_review": True if review else None,
         "fields": tuple(field.model_copy(update={
             "name": f"字段 {index}",
-            "options": field.options if set(field.options) <= ENUM_VALUES
-            else tuple(f"本地取值待核 {slot}" for slot in range(1, len(field.options) + 1)),
+            "options": tuple(value if value in ENUM_VALUES else f"本地取值待核 {slot}"
+                             for slot, value in enumerate(field.options, start=1)),
         }) for index, field in enumerate(row.fields, start=1)),
         "relations": tuple(part.model_copy(update={"name": f"关联 {index}"})
                            for index, part in enumerate(row.relations, start=1)),

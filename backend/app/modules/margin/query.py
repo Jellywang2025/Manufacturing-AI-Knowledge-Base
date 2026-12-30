@@ -32,6 +32,7 @@ from app.modules.margin.sources import (
     period_rows,
     raw_cents,
     red_totals,
+    snapshot_access,
     totals,
     witnesses,
 )
@@ -43,11 +44,14 @@ from ontology_core.metric_evaluation import evaluate_metric
 from otc_domain_pack.mapping_schemas import Draft
 
 
+def company_finance_condition(actor: PermissionContext):
+    if actor.credential_type != "web" or actor.data_scope != DataScope.ALL or not actor.allows(DECIDE):
+        return false()
+    return current_web_operation_condition(actor, DECIDE, all_company=True)
+
+
 def company_finance(db: Session, actor: PermissionContext) -> bool:
-    return (
-        actor.credential_type == "web" and actor.data_scope == DataScope.ALL and actor.allows(DECIDE)
-        and bool(db.scalar(select(current_web_operation_condition(actor, DECIDE, all_company=True))))
-    )
+    return bool(db.scalar(select(company_finance_condition(actor))))
 
 
 def get_policy(db: Session, workspace: int) -> PolicyView:
@@ -79,6 +83,13 @@ def warehouse(db: Session, context: PermissionContext) -> Iterator[MarginWarehou
             "margin_witness", 1, lambda value: sha256(value.encode()).hexdigest() if value is not None else None,
         )
         source = MarginWarehouse(catalog, context, mapping, draft=draft)
+        # 历史保留原证明。票款行域定义重配后，局部读者须重新取得可核验的发布依据。
+        acl_schema = sorted({
+            (binding.object, binding.source.table_name, binding.fields.get("owner_user_id", ""),
+             binding.fields.get("department_id", ""))
+            for name in ("invoices", "payments") for binding in source.bindings(name)
+        })
+        source.scope_revision = sha256(dumps(acl_schema).encode()).hexdigest()
         registered = db.scalars(select(RevenueSource).where(
             RevenueSource.workspace_id == context.selected_workspace(), RevenueSource.mapping_id == mapping.id,
         )).all()
@@ -114,6 +125,38 @@ def anchor(source: str, identifier: str, field: str, **extra: Any) -> JsonObject
     return {"source": source, "record_id": identifier, "field": field, **extra}
 
 
+def month_end(day: date) -> date:
+    return day.replace(day=monthrange(day.year, day.month)[1])
+
+
+def posting_cutoff(period: date | None = None, end: date | None = None) -> date:
+    today = business_date()
+    return min(today, month_end(period) if period is not None else today, end or today)
+
+
+def normalized_period(
+    query: MarginQuery, start: date | None = None, end: date | None = None,
+) -> MarginQuery:
+    today = business_date()
+    current = today.replace(day=1)
+    month = query.period.replace(day=1) if query.period is not None else None
+    if start is not None and end is not None and end < start:
+        raise HTTPException(422, "结束日期须在开始日期之后")
+    if (month is not None and month > current) or (start is not None and start > today) or (
+        end is not None and end > month_end(current)
+    ):
+        raise HTTPException(422, "正式毛利不支持未来期间")
+    if query.metric == "margin_change":
+        month = month or current
+        if month == date.min:
+            raise HTTPException(422, "该自然月没有可比较的上月")
+    if month is not None and (month < current or query.metric == "margin_change") and (
+        (start is not None and start > month) or (end is not None and end < month_end(month))
+    ):
+        raise HTTPException(422, "封存月份只支持完整自然月，请移除月内日期筛选或改查整月")
+    return query.model_copy(update={"period": month})
+
+
 def report_rows(
     source: MarginWarehouse, original: CTE, query: MarginQuery, policy: PolicyView,
     *, search: str | None = None, start: date | None = None, end: date | None = None,
@@ -129,30 +172,33 @@ def report_rows(
     base = original.outerjoin(Cost, condition)
     period = query.period.replace(day=1) if query.period else None
     closed = period is not None and period < business_date().replace(day=1)
-    selected = original.c.contract_amount
+    day = business_day(source, original.c.signed_on)
+    cutoff = posting_cutoff(period, end)
+    selected = case((day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()), original.c.contract_amount))
     source_count, source_witness = original.c.order_rows, original.c.order_witness
     red_witness: Any = null()
     red_linked: Any = literal(True)
+    red_visible: Any = literal(True)
     invoice_table = invoices(source)
-    cutoff = period.replace(day=monthrange(period.year, period.month)[1]) if period else end
     bills = ordered_invoices(source, original, invoice_table, cutoff=cutoff) if invoice_table is not None else None
     if bills is not None:
         red = red_totals(source, bills)
         base = base.outerjoin(red, red.c.number == original.c.number)
-        red_witness, red_linked = red.c.witness, red.c.linked == 1
+        red_witness, red_linked, red_visible = red.c.witness, red.c.linked == 1, red.c.visible == 1
     if basis != "contract":
-        records = bills if basis == "invoice" else payments(source, bills) if bills is not None else None
+        records = bills
+        if basis == "received" and bills is not None and invoice_table is not None:
+            records = payments(source, original, bills, invoice_table)
         selected, source_count, source_witness = null(), literal(0), null()
         if records is not None:
-            revenue = totals(source, period_rows(source, records, period, start=start, end=end),
-                             require_date=period is not None or start is not None or end is not None)
+            revenue = totals(source, period_rows(source, records, period, start=start, end=cutoff), require_date=True)
             base = base.outerjoin(revenue, revenue.c.number == original.c.number)
             selected, source_count, source_witness = revenue.c.revenue, revenue.c.entries, revenue.c.witness
     if period is not None:
         base = base.outerjoin(Snapshot, and_(
             Snapshot.workspace_id == workspace, Snapshot.order_no == original.c.number,
             Snapshot.period == period, Snapshot.contract_key == original.c.contract,
-            original.c.coherent == 1,
+            original.c.coherent == 1, snapshot_access(source),
         ))
         archived = Snapshot.order_no.is_not(None)
     else:
@@ -190,9 +236,12 @@ def report_rows(
         case((archived, 0), else_=source_count).label("source_count"),
         case((archived, null()), else_=source_witness).label("source_witness"),
         case((archived, null()), else_=red_witness).label("red_witness"), red_linked.label("red_linked"),
+        red_visible.label("red_visible"),
         cost.label("cost"), expedite.label("expedite"), freight.label("freight"), discount.label("discount"),
         func.coalesce(aligned, false()).label("aligned"),
-        func.nullif(choose(Cost.evidence, Snapshot.evidence), "").label("basis_note"),
+        func.nullif(choose(Cost.evidence, Snapshot.witness), "").label("basis_ref"),
+        func.nullif(choose(Cost.evidence, case((company_finance_condition(source.context), Snapshot.evidence))),
+                    "").label("basis_note"),
         case((archived, 0), else_=func.coalesce(Cost.version, 0)).label("revision"),
         Cost.proposal_id, Cost.evaluated_fact, margin.label("profit"),
         (cast(margin, Numeric(38, 14)) / func.nullif(cast(revenue_amt, Numeric(38, 14)), 0)).label("rank_rate"),
@@ -238,7 +287,7 @@ def row_view(
         mapping_id, policy.version, approval_revision, item["order_witness"], item["contract_witness"],
         item["contract_position"], item["revision"], basis, include, item["revenue"],
         item["source_witness"], item["red_witness"], item["source_count"], item["cost"], item["expedite"],
-        item["freight"], item["discount"], item["aligned"], item["basis_note"],
+        item["freight"], item["discount"], item["aligned"], item["basis_ref"],
         query.period.replace(day=1).isoformat() if query.period else None,
     )
     revision = sha256(dumps(version_fields, default=str).encode()).hexdigest()
@@ -252,8 +301,8 @@ def row_view(
         evidence.append(anchor(item["contract_origin"], str(_decode(item["contract"])), "contract_no",
                                batch=item["contract_batch"], position=item["contract_position"]))
     if item["red_witness"]:
-        evidence.append(anchor("margin_red_basis", number, "red_aligned", witness=item["red_witness"],
-                               originals_matched=bool(item["red_linked"])))
+        evidence.append(anchor("margin_red_basis", number, "red_aligned", witness=item["red_witness"] if item["red_visible"] else None,
+                               originals_matched=bool(item["red_visible"] and item["red_linked"])))
     if item["archived"]:
         evidence.append(anchor("margin_snapshot", identifier, basis, period=query.period.isoformat() if query.period else None,
                                witness=item["archive_witness"], fact_version=revision))
@@ -267,12 +316,12 @@ def row_view(
         evidence.append(anchor("margin_order_basis", number, field, witness=item["source_witness"],
                                records=item["source_count"], fact_version=revision))
     return MarginRow(
-        order_no=number, status="missing_basis" if reasons else "valid", fact_version=revision,
+        order_no=number, status="missing_basis" if profit is None else "valid", fact_version=revision,
         policy_version=policy.version, basis=basis, include_expedite=include, revenue=revenue,
         cost=optional_money(item["cost"]), expedite=money(item["expedite"]),
         freight=money(item["freight"]), discount=money(item["discount"]),
         margin=profit, margin_rate=rate(profit, revenue), reasons=reasons, evidence=evidence,
-        proposal_id=item["proposal_id"] if item["evaluated_fact"] == revision and not reasons else None,
+        proposal_id=item["proposal_id"] if item["evaluated_fact"] == revision and profit is not None else None,
     )
 
 
@@ -378,6 +427,7 @@ class Margin:
         selected = next((row for row in MARGIN_COST_METRIC.candidates if row.code == candidate), None)
         if selected is None:
             raise HTTPException(422, "毛利行业包未登记该口径")
+        query = normalized_period(MarginQuery(order_no=order_no, period=period, region=region))
         period = period.replace(day=1)
         policy = get_policy(db, context.selected_workspace())
         with warehouse(db, context) as source:
@@ -388,15 +438,14 @@ class Margin:
                 return {"items": [], "missing": 0, "candidate": candidate}
             if order_no and db.scalar(select(visible.c.number).limit(1)) is None:
                 raise HTTPException(404, "没有找到可见销售订单")
-            query = MarginQuery(order_no=order_no, period=period, region=region)
             facts = report_rows(source, visible, query, policy)
             projected = select(facts.c.number, facts.c.cost, facts.c.expedite,
-                               facts.c.basis_note, facts.c.region, facts.c.aligned, facts.c.coherent).execution_options(yield_per=256)
+                               facts.c.basis_ref, facts.c.region, facts.c.aligned, facts.c.coherent).execution_options(yield_per=256)
             with db.execute(projected) as rows:
                 points, missing = evaluate_metric(
                     MARGIN_COST_METRIC, selected, ({
                         "period": period, "sales_order_no": row.number, "region": row.region,
-                        "basis_note": row.basis_note,
+                        "basis_note": row.basis_ref,
                         "cost": optional_money(row.cost) if row.aligned and row.coherent else None,
                         "expedite": money(row.expedite) if row.cost is not None and row.aligned and row.coherent else None,
                     } for row in rows),
@@ -420,17 +469,7 @@ def get_result(
     policy = get_policy(db, context.selected_workspace())
     if query.policy_version is not None and query.policy_version != policy.version:
         raise HTTPException(409, "毛利裁决已变化，请刷新后重算")
-    if query.metric == "margin_change" and query.period is None:
-        query = query.model_copy(update={"period": business_date().replace(day=1)})
-    if end is not None and start is not None and end < start:
-        raise HTTPException(422, "结束日期须在开始日期之后")
-    if query.period:
-        month = query.period.replace(day=1)
-        last = month.replace(day=monthrange(month.year, month.month)[1])
-        if (month < business_date().replace(day=1) or query.metric == "margin_change") and (
-            (start is not None and start > month) or (end is not None and end < last)
-        ):
-            raise HTTPException(422, "封存月份只支持完整自然月，请移除月内日期筛选或改查整月")
+    query = normalized_period(query, start, end)
     with warehouse(db, context) as source:
         original = orders(source, permission, number=query.order_no) if source is not None else None
         if source is not None and original is not None:
@@ -505,18 +544,20 @@ def evidence_page(
         if source is not None and root is not None:
             raw = invoices(source)
             period = query.period
-            cutoff = period.replace(day=monthrange(period.year, period.month)[1]) if period else end
+            cutoff = posting_cutoff(period, end)
             bills = ordered_invoices(source, root, raw, cutoff=cutoff) if raw is not None else None
             if kind == "red":
                 ledger = bills
             elif item.basis == "contract":
                 ledger = order_entries(source, root)
             else:
-                ledger = bills if item.basis == "invoice" else payments(source, bills) if bills is not None else None
+                ledger = bills
+                if item.basis == "received" and bills is not None and raw is not None:
+                    ledger = payments(source, root, bills, raw)
             if ledger is not None:
                 if kind == "income" and item.basis != "contract":
                     period = query.period.replace(day=1) if query.period else None
-                    ledger = period_rows(source, ledger, period, start=start, end=end)
+                    ledger = period_rows(source, ledger, period, start=start, end=cutoff)
                 allowed = ledger.c.credit == 1 if kind == "red" else ledger.c.usable == 1
                 if kind == "red":
                     allowed = and_(allowed, ledger.c.visible == 1, ledger.c.copies == 1)
@@ -550,11 +591,12 @@ def frozen_evidence(
     assert query.period is not None
     with warehouse(db, context) as source:
         root = orders(source, READ, number=query.order_no) if source is not None else None
-        if root is None:
+        if root is None or source is None:
             raise HTTPException(404, "没有找到可见封存依据")
         row = db.scalar(select(Snapshot).join(root, root.c.number == Snapshot.order_no).where(
             Snapshot.workspace_id == context.selected_workspace(), Snapshot.order_no == query.order_no,
-            Snapshot.period == query.period.replace(day=1), Snapshot.contract_key == root.c.contract, root.c.coherent == 1,
+            Snapshot.period == query.period.replace(day=1), Snapshot.contract_key == root.c.contract,
+            root.c.coherent == 1, snapshot_access(source),
         ))
     proof = next((point.get("witness") for point in item.evidence if point["source"] == "margin_snapshot"
                   and "witness" in point), None)

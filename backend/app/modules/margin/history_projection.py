@@ -5,10 +5,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
-from app.modules.margin.models import History
+from app.modules.margin.models import History, Snapshot
 from app.modules.margin.query import warehouse
 from app.modules.margin.schemas import DECIDE, READ
-from app.modules.margin.sources import authority, orders
+from app.modules.margin.sources import authority, orders, snapshot_access
 from app.modules.system.models import DataScope
 
 HISTORY_DETAILS = {"margin_change": "/margin/history/{id}"}
@@ -25,6 +25,13 @@ def history_rows(db: Session, context: PermissionContext, *, order_no: str | Non
                                and_(authority(context, DECIDE), current_web_operation_condition(context, DECIDE, all_company=True))))
     else:
         base = base.where(History.status != "revenue_source")
+    if visible is not None and source is not None:
+        allowed_snapshot = select(Snapshot.order_no).join(visible, visible.c.number == Snapshot.order_no).where(
+            Snapshot.workspace_id == History.workspace_id, Snapshot.order_no == History.order_no,
+            Snapshot.period == History.snapshot_period, Snapshot.contract_key == visible.c.contract,
+            visible.c.coherent == 1, snapshot_access(source),
+        ).correlate(History).exists()
+        base = base.where(or_(History.status != "snapshot", allowed_snapshot))
     if order_no is not None:
         base = base.where(History.order_no == order_no)
     return base.where(History.order_no.is_(None) if visible is None else or_(

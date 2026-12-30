@@ -20,6 +20,7 @@ from sqlalchemy import (
     true,
     tuple_,
     union,
+    union_all,
 )
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.compiler import compiles
@@ -35,10 +36,9 @@ from app.core.policy import (
     current_web_operation_condition,
 )
 from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace, _encode
-from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.contract_list_queries import mapped_source, signed_day, trim
-from app.modules.margin.models import RevenueSource
+from app.modules.margin.models import RevenueSource, Snapshot, SnapshotAccess
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.system.models import DataScope, Department, Role, RoleDepartment, User, UserRole
 from app.spec07_ports import JsonObject, Revenue
@@ -53,6 +53,7 @@ class MarginWarehouse(AnalyticsWarehouse):
     approval_revision: str
     invoice_revision: str
     approvals: dict[tuple[Revenue, str], JsonObject]
+    scope_revision: str
 
 
 def cents(value: Decimal) -> int:
@@ -98,6 +99,9 @@ def projection(
         return None
     values = {key: trim(raw.c[RawWorkspace.quality_field(name)], catalog.postgres, matching=True)
               for key, name in fields.items()}
+    # 声明过行域字段的表若缺列，仍按显式行域处理，禁止退回继承。
+    for key in {"department_id", "owner_user_id"} & binding.fields.keys() - values.keys():
+        values[key] = cast(null(), String)
     return raw, values
 
 
@@ -109,21 +113,43 @@ def authority(context: PermissionContext, permission: str):
     return current_operation_condition(context, permission)
 
 
+def scope_access(context: PermissionContext, scoped: Any, owner: Any, department: Any):
+    inherited = scoped == 0
+    unrestricted = context.data_scope == DataScope.ALL
+    checks = [literal(unrestricted)]
+    if context.allowed_dept_ids and not unrestricted:
+        checks.append(department.in_(sorted(map(str, context.allowed_dept_ids))))
+    if context.include_self and context.user_id is not None and not unrestricted:
+        checks.append(owner == str(context.user_id))
+    upper = or_(*checks)
+    if context.credential_type != "web" and context.user_id is None:
+        custom = select(RoleDepartment.role_id).where(
+            RoleDepartment.role_id == Role.id, cast(RoleDepartment.dept_id, String) == department,
+            active_department_condition(context.selected_workspace(), RoleDepartment.dept_id),
+        ).correlate_except(RoleDepartment).exists()
+        current = select(Role.id).where(
+            Role.workspace_id == context.selected_workspace(), Role.id.in_(context.role_ids),
+            Role.is_active, Role.deleted_at.is_(None),
+            or_(Role.data_scope == DataScope.ALL, and_(Role.data_scope == DataScope.CUSTOM_DEPT, custom)),
+        ).correlate_except(Role).exists()
+        return inherited | and_(upper, current)
+    live = live_scope(context, owner, department)
+    return inherited | and_(upper, live)
+
+
+def acl(fields: dict[str, Any], *, inherited: bool):
+    owner = fields.get("owner_user_id", cast(null(), String))
+    department = fields.get("department_id", cast(null(), String))
+    scoped = literal(0 if inherited and not {"department_id", "owner_user_id"} & fields.keys() else 1)
+    return scoped, owner, department
+
+
 def scope(source: AnalyticsWarehouse, fields: dict[str, Any], *, inherited: bool = False):
-    if inherited and not {"department_id", "owner_user_id"} & fields.keys():
-        return literal(True)
-    allowed = organization_filters(
-        source.context, "department_id" if "department_id" in fields else None,
-        "owner_user_id" if "owner_user_id" in fields else None,
-    )
-    upper = literal(True) if allowed is None else or_(false(), *(
-        fields[item.field].in_(sorted(item.values)) for item in allowed
-    ))
-    if source.context.credential_type != "web":
-        return upper
-    return and_(upper, live_web_scope(
-        source.context, fields.get("owner_user_id", null()), fields.get("department_id", null()),
-    ))
+    return scope_access(source.context, *acl(fields, inherited=inherited))
+
+
+def access_columns(fields: dict[str, Any], *, inherited: bool = False):
+    return tuple(expr.label(key) for expr, key in zip(acl(fields, inherited=inherited), ("scoped", "owner", "department"), strict=True))
 
 
 def current_mapping(source: MarginWarehouse):
@@ -170,13 +196,26 @@ def role_scope(workspace: int, user: Any, role: Any, owner: Any, department: Any
     )
 
 
-def live_web_scope(context: PermissionContext, owner: Any, department: Any):
+def live_scope(context: PermissionContext, owner: Any, department: Any):
     workspace = context.selected_workspace()
     return select(Role.id).join(UserRole, UserRole.role_id == Role.id).join(User).where(
         User.id == context.user_id, User.workspace_id == workspace, active_user_condition(),
         Role.id.in_(context.role_ids), Role.workspace_id == workspace, Role.is_active, Role.deleted_at.is_(None),
         role_scope(workspace, User, Role, owner, department),
     ).correlate_except(Role, UserRole, User).exists()
+
+
+def snapshot_access(source: MarginWarehouse):
+    context = source.context
+    denied = select(SnapshotAccess.order_no).where(
+        SnapshotAccess.workspace_id == Snapshot.workspace_id,
+        SnapshotAccess.order_no == Snapshot.order_no, SnapshotAccess.period == Snapshot.period,
+        ~scope_access(context, literal(1), SnapshotAccess.owner, SnapshotAccess.department),
+    ).correlate(Snapshot).exists()
+    return or_(
+        scope_access(context, literal(1), cast(null(), String), cast(null(), String)),
+        and_(Snapshot.scope_complete, Snapshot.scope_revision == source.scope_revision, ~denied),
+    )
 
 
 def business_day(source: AnalyticsWarehouse, value: Any):
@@ -220,7 +259,7 @@ def linked_table(source: MarginWarehouse, names: Any, origin: Any):
 
 
 def order_inputs(
-    source: MarginWarehouse, *, number: str | None = None, candidates: Select[tuple[str]] | None = None,
+    source: MarginWarehouse, *, number: str | None = None, candidates: Select[tuple[str]] | None = None, scoped: bool = True,
 ) -> tuple[CTE | None, CTE | None]:
     paths = CONTRACT_PATHS.intersection(source.draft.enabled_paths)
     if not paths:
@@ -241,9 +280,9 @@ def order_inputs(
             amount(source, field["net"]).label("contract_amount") if "net" in field else null().label("contract_amount"),
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             raw.c[RawWorkspace.quality_field("raw_doc_no")].label("raw_no"),
-            field.get("owner_user_id", null()).label("owner"), field.get("department_id", null()).label("department"),
+            *access_columns(field),
             field.get("line_no", null()).label("line_no"),
-            case((scope(source, field), 1), else_=0).label("visible"),
+            case((scope(source, field), 1), else_=0).label("visible") if scoped else literal(1).label("visible"),
             literal(origin).label("origin"), line_witness(raw, origin).label("witness"),
         ).where(key != "")
         if number is not None:
@@ -275,7 +314,14 @@ def orders(
     source: MarginWarehouse, permission: str, *, number: str | None = None,
     candidates: Select[tuple[str]] | None = None,
 ) -> CTE | None:
-    raw_orders, parents = order_inputs(source, number=number, candidates=candidates)
+    return order_scope(source, permission, number=number, candidates=candidates)
+
+
+def order_scope(
+    source: MarginWarehouse, permission: str | None, *,
+    number: str | None = None, candidates: Select[tuple[str]] | None = None,
+) -> CTE | None:
+    raw_orders, parents = order_inputs(source, number=number, candidates=candidates, scoped=permission is not None)
     if raw_orders is None or parents is None:
         return None
     physical = select(
@@ -320,10 +366,11 @@ def orders(
         case((and_(grouped.c.coherent == 1, unique.c.contract.is_not(None)), 1), else_=0).label("coherent"),
     ).join(physical, and_(physical.c.number == grouped.c.number, physical.c.first == 1)).outerjoin(
         unique, and_(unique.c.order_origin == grouped.c.origin, unique.c.contract == grouped.c.contract),
-    ).where(authority(source.context, permission), current_mapping(source), current_approvals(source)).cte()
+    ).where(current_mapping(source), current_approvals(source),
+            authority(source.context, permission) if permission is not None else true()).cte()
 
 
-def invoices(source: MarginWarehouse) -> CTE | None:
+def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
     branches = []
     for binding in source.bindings("invoices"):
         origin = binding.source.table_name
@@ -348,7 +395,8 @@ def invoices(source: MarginWarehouse) -> CTE | None:
             amount(source, value.get("invoice_amount", null())).label("posted"),
             value.get("invoice_date", null()).label("posted_on"),
             value.get("red_ref", null()).label("red_ref"), line_witness(raw, origin).label("witness"),
-            case((scope(source, value, inherited=True), 1), else_=0).label("visible"),
+            *access_columns(value, inherited=True),
+            case((scope(source, value, inherited=True), 1), else_=0).label("visible") if scoped else literal(1).label("visible"),
             literal("," + ",".join(sorted({item.source.table_name for item in sales})) + ",").label("links"),
         )
         branches.append(branch)
@@ -397,6 +445,7 @@ def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff
     linked = select(
         original.c.entry, original.c.number, original.c.contract, original.c.witness,
         original.c.origin, original.c.batch, original.c.position, original.c.cents, blue_day.label("day"),
+        original.c.scoped, original.c.owner, original.c.department,
     ).join(credits, and_(
         original.c.entry == credits.c.red_ref, original.c.number == credits.c.number,
         original.c.contract == credits.c.contract, -credits.c.total <= original.c.cents,
@@ -412,7 +461,8 @@ def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff
         linked.c.witness.label("red_link"), linked.c.entry.label("original_entry"),
         linked.c.origin.label("original_origin"), linked.c.batch.label("original_batch"),
         linked.c.position.label("original_position"), linked.c.cents.label("original_cents"),
-        linked.c.day.label("original_day"),
+        linked.c.day.label("original_day"), linked.c.scoped.label("original_scoped"),
+        linked.c.owner.label("original_owner"), linked.c.department.label("original_department"),
         case((and_(~unresolved, linked.c.witness.is_not(None)), 1), else_=0).label("red_linked"),
         case((and_(known_number, bills.c.copies == 1, bills.c.visible == 1, ~unresolved), 1), else_=0).label("usable"),
     ).outerjoin(linked, and_(
@@ -434,7 +484,7 @@ def order_entries(source: MarginWarehouse, parent: CTE) -> CTE | None:
             literal(origin).label("origin"), raw.c.ingest_batch_id.label("batch"),
             raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
-            parent.c.signed_on.label("posted_on"),
+            parent.c.signed_on.label("posted_on"), *access_columns(value),
             line_witness(raw, origin).label("witness"), parent.c.number,
             literal(1).label("usable"),
         ).join(parent, and_(
@@ -444,7 +494,9 @@ def order_entries(source: MarginWarehouse, parent: CTE) -> CTE | None:
     return combine(branches)
 
 
-def payments(source: MarginWarehouse, invoice_table: CTE) -> CTE | None:
+def payments(
+    source: MarginWarehouse, parent: CTE, invoice_table: CTE, raw_invoices: CTE, *, scoped: bool = True,
+) -> CTE | None:
     branches = []
     for binding in source.bindings("payments"):
         origin = binding.source.table_name
@@ -463,26 +515,74 @@ def payments(source: MarginWarehouse, invoice_table: CTE) -> CTE | None:
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
             value.get("payment_date", null()).label("posted_on"), line_witness(raw, origin).label("witness"),
-            case((scope(source, value, inherited=True), 1), else_=0).label("visible"),
+            *access_columns(value, inherited=True),
+            case((scope(source, value, inherited=True), 1), else_=0).label("visible") if scoped else literal(1).label("visible"),
             literal("," + ",".join(sorted({item.source.table_name for item in related})) + ",").label("links"),
         ))
     original = combine(branches)
     if original is None:
         return None
     ranked = select(*original.c, func.count().over(partition_by=original.c.entry).label("copies")).cte()
+    # 先在相关合同的完整台账确定付款归属。看不到的其它订单也能证明付款确属其它订单。
+    # 空号、找不到发票或原单歧义时，只向同合同相关单传播缺据，不传播金额或流水标识。
+    related_bills = select(
+        raw_invoices.c.entry, raw_invoices.c.contract, raw_invoices.c.number, raw_invoices.c.origin, raw_invoices.c.links,
+    ).where(raw_invoices.c.copies == 1, func.nullif(raw_invoices.c.entry, "").is_not(None),
+            raw_invoices.c.contract.in_(select(parent.c.contract))).cte()
+    complete_orders = order_scope(source, None, candidates=select(related_bills.c.number))
+    if complete_orders is None:
+        return None
+    recipients = select(
+        ranked.c.origin, ranked.c.batch, ranked.c.position, ranked.c.contract,
+        complete_orders.c.number.label("number"),
+    ).join(related_bills, and_(
+        related_bills.c.entry == ranked.c.invoice, related_bills.c.contract == ranked.c.contract,
+        linked_table(source, ranked.c.links, related_bills.c.origin),
+    )).join(complete_orders, and_(
+        complete_orders.c.number == related_bills.c.number, complete_orders.c.contract == related_bills.c.contract,
+        complete_orders.c.coherent == 1, linked_table(source, related_bills.c.links, complete_orders.c.origin),
+    )).cte()
+    recipient_key = and_(recipients.c.origin == ranked.c.origin, recipients.c.batch == ranked.c.batch,
+                         recipients.c.position == ranked.c.position, recipients.c.contract == ranked.c.contract)
     return select(
-        ranked.c.entry, ranked.c.origin, ranked.c.batch, ranked.c.position,
-        ranked.c.cents, ranked.c.posted_on, invoice_table.c.number, invoice_table.c.entry.label("invoice"),
+        ranked.c.entry, ranked.c.origin, ranked.c.batch, ranked.c.position, ranked.c.cents, ranked.c.posted_on,
+        ranked.c.owner, ranked.c.department, ranked.c.scoped, parent.c.number, invoice_table.c.entry.label("invoice"),
         invoice_table.c.origin.label("invoice_origin"), invoice_table.c.batch.label("invoice_batch"),
-        invoice_table.c.position.label("invoice_position"),
+        invoice_table.c.position.label("invoice_position"), invoice_table.c.scoped.label("invoice_scoped"),
+        invoice_table.c.owner.label("invoice_owner"), invoice_table.c.department.label("invoice_department"),
         func.concat(ranked.c.witness, ":", invoice_table.c.witness).label("witness"),
         case((and_(ranked.c.copies == 1, ranked.c.visible == 1,
                     func.nullif(ranked.c.entry, "").is_not(None), invoice_table.c.usable == 1), 1), else_=0)
         .label("usable"),
-    ).join(invoice_table, and_(
+    ).select_from(ranked.outerjoin(recipients, recipient_key)).join(parent, and_(
+        parent.c.contract == ranked.c.contract,
+        or_(recipients.c.number == parent.c.number, recipients.c.number.is_(None)),
+    )).outerjoin(invoice_table, and_(
+        recipients.c.number == parent.c.number, invoice_table.c.number == parent.c.number,
         ranked.c.invoice == invoice_table.c.entry, ranked.c.contract == invoice_table.c.contract,
         linked_table(source, ranked.c.links, invoice_table.c.origin),
     )).cte()
+
+
+def required_access(
+    physical: CTE, bills: CTE | None, ledger: CTE | None,
+) -> CTE:
+    """与实时账本使用同一 ACL 选择器，收集全部参与分母和红字核验的物理行。"""
+    parts = [select(physical.c.scoped, physical.c.owner, physical.c.department)]
+    if bills is not None:
+        parts.extend((
+            select(bills.c.scoped, bills.c.owner, bills.c.department).where(bills.c.credit == 1),
+            select(bills.c.original_scoped, bills.c.original_owner, bills.c.original_department).where(
+                bills.c.credit == 1, bills.c.original_scoped.is_not(None),
+            ),
+        ))
+    if ledger is not None:
+        parts.append(select(ledger.c.scoped, ledger.c.owner, ledger.c.department))
+        if "invoice_scoped" in ledger.c:
+            parts.append(select(ledger.c.invoice_scoped, ledger.c.invoice_owner, ledger.c.invoice_department).where(
+                ledger.c.invoice_scoped.is_not(None),
+            ))
+    return (parts[0] if len(parts) == 1 else union_all(*parts)).cte()
 
 
 def period_rows(
@@ -521,4 +621,5 @@ def red_totals(source: MarginWarehouse, rows: CTE) -> CTE:
         witnesses(source, func.concat(rows.c.witness, ":", rows.c.red_link, ":", source.invoice_revision),
                   rows.c.origin, rows.c.batch, rows.c.position).label("witness"),
         func.min(case((and_(rows.c.usable == 1, rows.c.red_linked == 1), 1), else_=0)).label("linked"),
+        func.min(rows.c.visible).label("visible"),
     ).where(rows.c.credit == 1).group_by(rows.c.number).cte()

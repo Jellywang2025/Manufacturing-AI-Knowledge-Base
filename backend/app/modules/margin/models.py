@@ -1,7 +1,7 @@
 from datetime import date, datetime
 
 from pydantic import JsonValue
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, ForeignKeyConstraint, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -82,6 +82,8 @@ class Snapshot(Base):
     sealed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     witness: Mapped[str] = mapped_column(String(64))
     evidence_rows: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    scope_complete: Mapped[bool]
+    scope_revision: Mapped[str | None] = mapped_column(String(64))
     region: Mapped[str | None] = mapped_column(String(120))
     contract: Mapped[int | None] = mapped_column(BigInteger)
     invoice: Mapped[int | None] = mapped_column(BigInteger)
@@ -96,6 +98,21 @@ class Snapshot(Base):
     source_position: Mapped[int]
 
 
+class SnapshotAccess(Base):
+    __tablename__ = "margin_snapshot_access"
+    __table_args__ = (ForeignKeyConstraint(
+        ("workspace_id", "order_no", "period"),
+        ("margin_snapshot.workspace_id", "margin_snapshot.order_no", "margin_snapshot.period"),
+        ondelete="CASCADE",
+    ),)
+
+    workspace_id: Mapped[int] = mapped_column(primary_key=True)
+    order_no: Mapped[str] = mapped_column(String(120), primary_key=True)
+    period: Mapped[date] = mapped_column(primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
+    department: Mapped[str] = mapped_column(String(128), primary_key=True)
+
+
 class History(Base):
     __tablename__ = "margin_history"
     __table_args__ = (
@@ -107,6 +124,7 @@ class History(Base):
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
     order_no: Mapped[str | None] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(24))
+    snapshot_period: Mapped[date | None]
     actor_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     before: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON)
     after: Mapped[dict[str, JsonValue]] = mapped_column(JSON)

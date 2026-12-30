@@ -13,7 +13,7 @@ from app.modules.system.models import utc_now
 from app.modules.system.schemas import Id, Label
 from app.modules.system.service import audit
 from app.modules.transfer_pack.history_projection import title
-from app.modules.transfer_pack.local_review import bind_review, review_page
+from app.modules.transfer_pack.local_review import bind_review, review_detail, review_page
 from app.modules.transfer_pack.models import Transfer
 from app.modules.transfer_pack.schemas import (
     ApplyCommand,
@@ -137,12 +137,33 @@ def list_review(context: WebContext, db: Database, limit: Limit = 20, offset: Of
     return review_page(db, context, limit=limit, offset=offset)
 
 
+@router.get("/local-review/{section}/{code}")
+def local_review_detail(
+    section: ReviewSection, code: Label, context: WebContext, db: Database,
+    q: Annotated[str, Query(max_length=120)] = "", limit: Limit = 20, offset: Offset = 0,
+) -> JsonObject:
+    return review_detail(db, context, section, code, limit=limit, offset=offset, search=q.strip())
+
+
+@router.delete("/local-review/{section}/{code}/binding")
+def clear_local_review_binding(
+    section: ReviewSection, code: Label, context: WebContext, db: Database, version: Id,
+) -> JsonObject:
+    try:
+        item = bind_review(db, context, section, code, None, expected_version=version)
+        db.commit()
+    except HTTPException as error:
+        deny(db, context, error.status_code)
+        raise
+    return item
+
+
 @router.put("/local-review/{section}/{code}/binding")
 def bind_local_review(
     section: ReviewSection, code: Label, form: ReviewBind, context: WebContext, db: Database,
 ) -> JsonObject:
     try:
-        item = bind_review(db, context, section, code, form.target_id)
+        item = bind_review(db, context, section, code, form)
         db.commit()
     except HTTPException as error:
         deny(db, context, error.status_code)

@@ -10,7 +10,7 @@ branch_labels = None
 depends_on = None
 
 _TABLES = (
-    "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_history",
+    "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_snapshot_access", "margin_history",
     "transfer_pack_record", "transfer_connector_template", "transfer_portable_key",
     "transfer_portable_alias", "transfer_local_review",
 )
@@ -90,14 +90,28 @@ def upgrade() -> None:
         sa.Column("sealed_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("witness", sa.String(64), nullable=False),
         sa.Column("evidence_rows", sa.JSON(), nullable=False),
+        sa.Column("scope_complete", sa.Boolean(), nullable=False),
+        sa.Column("scope_revision", sa.String(64)),
         sa.Column("contract", sa.BigInteger()),
         sa.Column("invoice", sa.BigInteger()),
         sa.Column("received", sa.BigInteger()),
     )
     op.create_index("ix_margin_snapshot_period", "margin_snapshot", ["workspace_id", "period", "region"])
     op.create_table(
+        "margin_snapshot_access",
+        sa.Column("workspace_id", sa.Integer(), primary_key=True), _order(primary_key=True),
+        sa.Column("period", sa.Date(), primary_key=True),
+        sa.Column("owner", sa.String(128), primary_key=True),
+        sa.Column("department", sa.String(128), primary_key=True),
+        sa.ForeignKeyConstraint(
+            ("workspace_id", "order_no", "period"),
+            ("margin_snapshot.workspace_id", "margin_snapshot.order_no", "margin_snapshot.period"),
+            ondelete="CASCADE",
+        ),
+    )
+    op.create_table(
         "margin_history", sa.Column("id", sa.Integer(), primary_key=True), _workspace(), _order(),
-        sa.Column("status", sa.String(24), nullable=False), _actor(nullable=True),
+        sa.Column("status", sa.String(24), nullable=False), sa.Column("snapshot_period", sa.Date()), _actor(nullable=True),
         sa.Column("before", sa.JSON()), sa.Column("after", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     )
@@ -145,6 +159,8 @@ def upgrade() -> None:
         sa.Column("definition", sa.JSON(), nullable=False),
         sa.Column("bound_id", sa.Integer()),
         sa.Column("bound_witness", sa.String(64)),
+        sa.Column("binding", sa.JSON()),
+        sa.Column("version", sa.Integer(), nullable=False, server_default="1"),
         sa.UniqueConstraint("workspace_id", "section", "bound_id"),
     )
 

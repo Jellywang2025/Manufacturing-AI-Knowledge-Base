@@ -45,6 +45,7 @@ ACTIONS = {
     "transfer.apply": "应用迁厂配置", "transfer.denied": "拒绝迁厂请求",
     "transfer.connector_bind": "绑定迁厂连接器字段模板",
     "transfer.local_review_bound": "关联已就绪的本地配置",
+    "transfer.local_review_unbound": "解除本地配置关联",
 }
 
 

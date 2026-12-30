@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from pydantic import JsonValue
-from sqlalchemy import case, false, func, select
+from sqlalchemy import and_, case, false, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -21,7 +21,7 @@ from app.decision_ports import fresh_actor
 from app.infra.worker_queue import enqueue
 from app.modules.analytics.overview_service import business_date
 from app.modules.margin.models import Cost, History, Policy, PolicyDraft, RevenueSource, Snapshot
-from app.modules.margin.query import company_finance, get_policy, one, report_rows, warehouse
+from app.modules.margin.query import company_finance, get_policy, one, posting_cutoff, report_rows, warehouse
 from app.modules.margin.schemas import (
     DECIDE,
     READ,
@@ -32,13 +32,20 @@ from app.modules.margin.schemas import (
     RevenueSourceCommand,
     SnapshotCommand,
 )
-from app.modules.margin.snapshots import BASES, book_digest, closing_book, closing_version
+from app.modules.margin.snapshots import BASES, book_digest, closing_book, closing_version, save_domains
 from app.modules.margin.sources import (
     authority,
     cents,
+    current_approvals,
     current_mapping,
+    invoices,
     order_inputs,
+    order_scope,
+    ordered_invoices,
     orders,
+    payments,
+    period_rows,
+    required_access,
     role_scope,
 )
 from app.modules.ontology.locks import lock_sqlite
@@ -96,11 +103,11 @@ def workspace_guard(db: Session, workspace: int, *, read: bool) -> None:
 
 def record(
     db: Session, context: PermissionContext, kind: str, number: str | None,
-    before: JsonObject | None, after: JsonObject,
+    before: JsonObject | None, after: JsonObject, *, snapshot_period: date | None = None,
 ) -> None:
     workspace = context.selected_workspace()
     db.add(History(workspace_id=workspace, order_no=number, status=kind,
-                   actor_id=context.user_id, before=before, after=after))
+                   actor_id=context.user_id, before=before, after=after, snapshot_period=snapshot_period))
     audit(db, context.user_id, workspace,
           f"margin.{kind}",
           after={"order_no": number, "status": kind})
@@ -131,21 +138,45 @@ def save_policy(db: Session, initial: PermissionContext, form: PolicyCommand) ->
     return saved
 
 
+STOP_OPERATIONS = (READ, DECIDE, "harness:read", "harness:decide")
+STOP_DUTIES = ("finance-director", "chair")
+
+
+def current_stop_actor(context: PermissionContext):
+    duty = select(UserRole.role_id).join(Role).where(
+        UserRole.user_id == context.user_id, Role.id.in_(context.role_ids),
+        Role.workspace_id == context.selected_workspace(), Role.code.in_(STOP_DUTIES),
+        Role.is_active, Role.deleted_at.is_(None),
+    ).exists()
+    return and_(duty, *(authority(context, code) for code in STOP_OPERATIONS))
+
+
 def recipient_context(db: Session, initial: PermissionContext, number: str) -> PermissionContext | None:
     workspace = initial.selected_workspace()
     with warehouse(db, initial) as source:
         if source is None:
             return None
-        physical, _ = order_inputs(source, number=number)
-        if physical is None:
+        physical, _ = order_inputs(source, number=number, scoped=False)
+        root = order_scope(source, None, number=number)
+        if physical is None or root is None:
             return None
-        required = {READ, DECIDE, "harness:read", "harness:decide"}
+        policy = get_policy(db, workspace)
+        cutoff = posting_cutoff()
+        raw = invoices(source, scoped=False)
+        bills = ordered_invoices(source, root, raw, cutoff=cutoff) if raw is not None else None
+        ledger = bills if policy.basis == "invoice" else None
+        if policy.basis == "received" and bills is not None and raw is not None:
+            ledger = payments(source, root, bills, raw, scoped=False)
+        if ledger is not None:
+            ledger = period_rows(source, ledger, None, end=cutoff)
+        contributions = required_access(physical, bills, ledger)
+        required = STOP_OPERATIONS
         duties = select(
             UserRole.user_id.label("user_id"),
             func.min(case((Role.code == "finance-director", 0), else_=1)).label("priority"),
         ).join(Role, Role.id == UserRole.role_id).where(
             Role.workspace_id == workspace, Role.is_active, Role.deleted_at.is_(None),
-            Role.code.in_(("finance-director", "chair")),
+            Role.code.in_(STOP_DUTIES),
         ).group_by(UserRole.user_id).cte()
         roles = select(UserRole.user_id, Role.id, Role.data_scope).join(Role, Role.id == UserRole.role_id).where(
             Role.workspace_id == workspace, Role.is_active, Role.deleted_at.is_(None),
@@ -154,12 +185,14 @@ def recipient_context(db: Session, initial: PermissionContext, number: str) -> P
             RolePermission.permission_code.in_(required),
         ).group_by(roles.c.user_id).having(func.count(func.distinct(RolePermission.permission_code)) == len(required))
         line_access = select(roles.c.id).where(
-            roles.c.user_id == User.id, role_scope(workspace, User, roles.c, physical.c.owner, physical.c.department),
-        ).correlate(User, physical).exists()
-        denied = select(physical.c.number).where(~line_access).correlate(User).exists()
+            roles.c.user_id == User.id,
+            role_scope(workspace, User, roles.c, contributions.c.owner, contributions.c.department),
+        ).correlate(User, contributions).exists()
+        denied = select(contributions.c.scoped).where(contributions.c.scoped == 1, ~line_access).correlate(User).exists()
         winner = db.scalar(select(User.id).join(duties, duties.c.user_id == User.id).where(
-            current_mapping(source), User.workspace_id == workspace, ~User.is_fde_admin, active_user_condition(),
-            User.id.in_(entitled), select(physical.c.number).exists(), ~denied,
+            current_mapping(source), current_approvals(source), User.workspace_id == workspace,
+            ~User.is_fde_admin, active_user_condition(), User.id.in_(entitled),
+            select(root.c.number).where(root.c.coherent == 1).exists(), ~denied,
         ).order_by(duties.c.priority, User.id).limit(1))
     if winner is None:
         return None
@@ -212,7 +245,7 @@ def selected_recipient(
 
         context = warehouse_context(cost.workspace_id)
     actor = recipient_context(db, context, cost.order_no)
-    if actor is None or not all(actor.allows(code) for code in (READ, DECIDE, "harness:read", "harness:decide")):
+    if actor is None or not all(actor.allows(code) for code in STOP_OPERATIONS):
         return None
     try:
         return actor, one(db, actor, cost.order_no)
@@ -301,7 +334,9 @@ def save_cost(
     refresh(db, stops, cost, recheck=recheck)
     db.flush()
     after = one(db, actor, number)
-    record(db, actor, "costs", number, before.model_dump(mode="json"), after.model_dump(mode="json"))
+    edited = {"cost", "expedite", "freight", "discount"}
+    record(db, actor, "costs", number,
+           before.model_dump(mode="json", include=edited), after.model_dump(mode="json", include=edited))
     return after
 
 
@@ -431,21 +466,26 @@ def seal_month(
         raise HTTPException(403, "月末封存需要全厂数据范围")
     assert actor.user_id is not None
     now = utc_now()
-    values = form.model_dump(mode="json", exclude={"fact_version", "book_version"})
+    values = form.model_dump(mode="json", exclude={"fact_version", "book_version", "evidence"})
     witness = book_digest({
         "order": number, "mapping": origin["order_witness"], "contract": origin["contract_witness"],
         "signed_by": actor.user_id, "sealed_at": now.isoformat(), "red_witness": red_witness,
-        "values": values, "book": book,
+        "values": values, "note": form.evidence, "book": book,
     })
     monetary = {key: None if value is None else cents(value) for key, value in (
         ("cost", form.cost), ("expedite", form.expedite), ("freight", form.freight), ("discount", form.discount),
     )}
+    scope_revision = book["scope_revision"]
+    assert isinstance(scope_revision, str)
     db.add(Snapshot(workspace_id=workspace, order_no=number, period=form.period, region=form.region,
+                    scope_revision=scope_revision,
                     red_aligned=form.red_aligned, evidence=form.evidence, contract_key=origin["contract"],
-                    signer_id=actor.user_id, sealed_at=now, witness=witness, evidence_rows=book,
+                    signer_id=actor.user_id, sealed_at=now, witness=witness, evidence_rows=book, scope_complete=True,
                     source_batch=origin["batch"], source_position=origin["position"], **amounts, **monetary))
+    db.flush()
+    save_domains(db, workspace, number, form.period, book)
     after = {**values, "witness": witness, "book_version": proof_version, "sealed_at": now.isoformat()}
-    record(db, actor, "snapshot", number, None, after)
+    record(db, actor, "snapshot", number, None, after, snapshot_period=form.period)
     return after
 
 
@@ -469,16 +509,11 @@ class MarginStopSource:
             policy = get_policy(db, workspace)
             facts = report_rows(source, visible, MarginQuery(), policy)
             live_policy = select(Policy.version).where(Policy.workspace_id == workspace).scalar_subquery()
-            duty = select(UserRole.role_id).join(Role).where(
-                UserRole.user_id == context.user_id, Role.id.in_(context.role_ids), Role.workspace_id == workspace,
-                Role.code.in_(("finance-director", "chair")), Role.is_active, Role.deleted_at.is_(None),
-            ).exists()
             return select(Cost.order_no).join(facts, facts.c.number == Cost.order_no).where(
-                Cost.workspace_id == workspace, Cost.order_no == object_id, duty,
+                Cost.workspace_id == workspace, Cost.order_no == object_id, current_stop_actor(context),
                 Cost.evaluated_fact.is_not(None), Cost.mapping_id == source.mapping.id,
                 func.coalesce(live_policy, 1) == policy.version, Cost.source_witness == facts.c.order_witness, facts.c.rank_rate < policy.redline,
-                Cost.assignee_id == context.user_id, authority(context, DECIDE),
-                authority(context, "harness:read"), authority(context, "harness:decide"),
+                Cost.assignee_id == context.user_id,
             ).exists()
 
     def load(self, db: Session, context: PermissionContext, object_id: str, *, lock: bool) -> StopFacts | None:
@@ -488,7 +523,7 @@ class MarginStopSource:
         if lock:
             workspace_guard(db, workspace, read=True)
         cost = lock_cost(db, workspace, object_id) if lock else db.get(Cost, (workspace, object_id))
-        if cost is None or cost.evaluated_fact is None:
+        if cost is None or cost.evaluated_fact is None or not db.scalar(select(current_stop_actor(context))):
             return None
         try:
             row = one(db, context, object_id)

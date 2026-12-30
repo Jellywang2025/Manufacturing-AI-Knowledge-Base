@@ -70,3 +70,5 @@ class LocalReview(Base):
     definition: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
     bound_id: Mapped[int | None]
     bound_witness: Mapped[str | None] = mapped_column(String(64))
+    binding: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON)
+    version: Mapped[int] = mapped_column(default=1)
