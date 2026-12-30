@@ -1,5 +1,6 @@
 """订单毛利行业包，复用 OTC 客户、合同及销售订单。"""
 
+from ontology_core.metrics import MetricCandidate, MetricSpec
 from ontology_core.objects import Attribute, ObjectDefinition, Relation
 from ontology_core.registry import Capability, DomainPack
 from ontology_core.schema import FieldTemplate, ObjectTemplate, Template
@@ -19,6 +20,7 @@ COST = ObjectDefinition(
     ),
     relations=(Relation(code="order", name="原销售订单", target="sales_orders"),),
     capabilities=(Capability.RulableMetric, Capability.Supplementable, Capability.EvidenceLinkable),
+    form_fields=("sales_order_no", "cost", "expedite", "freight", "discount", "region", "period", "basis_note"),
 )
 MARGIN_PACK = DomainPack(
     "margin", "1",
@@ -27,6 +29,13 @@ MARGIN_PACK = DomainPack(
         fields=[FieldTemplate(code=field.code, name=field.name) for field in COST.fields],
     )]),
     {COST_CODE: COST.capabilities},
+)
+MARGIN_COST_METRIC = MetricSpec(
+    code="margin_verified_cost", version=1, label="已核生产成本", object_code=COST_CODE, unit="元",
+    tax_basis="tax_exclusive", candidates=(
+        MetricCandidate(code="verified_cost", label="已核生产成本", expression="sum(cost,period)"),
+        MetricCandidate(code="expedite_cost", label="已核加急费", expression="sum(expedite,period)"),
+    ), deduplicate_by=("sales_order_no",), evidence_fields=("basis_note",), dimensions=("region",),
 )
 
 REVENUE_LABELS = {"contract": "签约收入", "invoice": "开票收入", "received": "实收收入"}

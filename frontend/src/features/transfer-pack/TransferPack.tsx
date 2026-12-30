@@ -1,14 +1,16 @@
 import type { ProColumns } from '@ant-design/pro-components';
 import { Alert, Button, Card, Checkbox, Descriptions, Result, Space, Spin, Tag, Upload } from 'antd';
-import { useState } from 'react';
+import { useImperativeHandle, useState, type Ref } from 'react';
 import ReactDiffViewer from 'react-diff-viewer-continued';
 import { BusinessTable } from '../../components/BusinessTable';
 import { WorkbenchDrawer, useDiscardChanges } from '../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../lib/api';
 import { useOptionalSearch } from '../../lib/use-optional-search';
 import { useMutation, useResource } from '../../lib/use-resource';
+import { useWorkbenchLeaveGuard } from '../../lib/workbench-navigation';
 import { AssetLedger } from '../rule-assets/AssetLedger';
 import { root, sections, statuses, type Change, type Detail, type History, type Preview, type Receipt, type Section } from './api';
+import { TransferConnectors } from './TransferConnectors';
 
 const sectionKeys = Object.keys(sections) as Section[];
 const options = sectionKeys.map((value) => ({ value, label: sections[value] }));
@@ -32,13 +34,15 @@ async function download(api: Api, id: number) {
   window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: number }) {
-  const [params, setQuery] = useOptionalSearch();
+export type TransferHandle = { requestLeave: (action: () => void, stay?: () => void) => void };
+
+export function TransferPack({ api, workspaceId, ref }: { api: Api; workspaceId: number; ref?: Ref<TransferHandle> }) {
+  const [params, setQuery, write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
   const [prepare, setPrepare] = useState(false);
   const [selection, setSelection] = useState<Section[]>(sectionKeys);
   const [file, setFile] = useState<File>();
-  const [staged, setStaged] = useState<Preview>();
+  const [local, setStaged] = useState<Preview>();
   const [expired, setExpired] = useState(false);
   const [verified, setVerified] = useState(false);
   const [error, setError] = useState<string>();
@@ -46,17 +50,38 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
   const exportAction = useMutation();
   const importAction = useMutation();
   const discard = useDiscardChanges();
-  const active = Number(params.get('transfer.record'));
+  const previewKey = 'transfer.preview.' + workspaceId;
+  const historyKey = 'transfer.record.' + workspaceId;
+  const active = Number(params.get(historyKey));
+  const resumeId = Number(params.get(previewKey));
+  const resume = useResource<Preview>(api, !local && resumeId > 0 ? root + '/previews/' + resumeId : null, revision);
+  const staged = local ?? resume.value;
   const history = useResource<Detail>(api, active > 0 ? root + '/history/' + active : null, revision);
   const previewDetails = useResource<Detail>(api, difference && staged
     ? root + '/history/' + staged.id : null, revision);
   const refresh = () => setRevision((current) => current + 1);
 
+  function restore(id: number, record: boolean) {
+    const next = new URLSearchParams(params);
+    next.delete(previewKey);
+    next.delete(historyKey);
+    next.set(record ? historyKey : previewKey, String(id));
+    write(next);
+  }
+
+  const unsaved = Boolean(file && !staged);
+  function requestLeave(action: () => void, stay?: () => void) {
+    if (importAction.pending) stay?.();
+    else discard(unsaved, action, stay);
+  }
+  useWorkbenchLeaveGuard(unsaved || importAction.pending, requestLeave);
+  useImperativeHandle(ref, () => ({ requestLeave }));
+
   function close() {
-    if (importAction.pending) return;
-    discard(Boolean(file && staged?.status !== 'applied' && staged?.status !== 'unchanged'), () => {
+    requestLeave(() => {
       setPrepare(false); setStaged(undefined); setFile(undefined); setVerified(false); setExpired(false);
       setError(undefined); setDifference(undefined);
+      setQuery(previewKey);
     });
   }
 
@@ -74,7 +99,9 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
     await importAction.run(async () => {
       const body = new FormData();
       body.append('file', file, file.name);
-      setStaged(await api<Preview>(root + '/previews', { method: 'POST', body }));
+      const saved = await api<Preview>(root + '/previews', { method: 'POST', body });
+      setStaged(saved);
+      restore(saved.id, false);
       setExpired(false);
       setVerified(false);
       setDifference(undefined);
@@ -83,7 +110,7 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
   }
 
   async function apply() {
-    if (!staged || !verified || expired) return;
+    if (!staged || !verified || expired || staged.status !== 'preview') return;
     setError(undefined);
     await importAction.run(async () => {
       try {
@@ -109,24 +136,25 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
         <Checkbox.Group options={options} value={selection} onChange={setSelection} />
         <Space wrap>
           <Button type="primary" loading={exportAction.pending} disabled={!selection.length} onClick={() => void exportFile()}>下载脱敏配置包</Button>
-          <Button onClick={() => setPrepare(true)}>导入到当前工厂</Button>
+          <Button onClick={() => { setQuery(historyKey); setPrepare(true); }}>导入到当前工厂</Button>
         </Space>
         {exportAction.result.error && <Alert type="error" showIcon message={exportAction.result.error} />}
         {exportAction.result.message && <Alert type="success" showIcon message={exportAction.result.message} />}
       </Space>
     </Card>
+    <TransferConnectors api={api} workspaceId={workspaceId} revision={revision} refresh={refresh} />
     <Card size="small" title="迁厂历史">
       <AssetLedger<History> api={api} name="transfer-history" path={root + '/history'} workspaceId={workspaceId}
         revision={revision} refresh={refresh} statuses={Object.keys(statuses)} columns={[
-          { title: '类型', render: (_, row) => <Button type="link" onClick={() => setQuery('transfer.record', String(row.id))}>
+          { title: '类型', render: (_, row) => <Button type="link" onClick={() => restore(row.id, true)}>
             {row.kind === 'export' ? '导出' : '导入'}配置
           </Button> },
           { title: '状态', render: (_, row) => <Tag>{statuses[row.status]}</Tag> },
           { title: '配置段', render: (_, row) => row.sections.map((key) => sections[key]).join('、') },
-          { title: '时间', render: (_, row) => new Date(row.created_at).toLocaleString('zh-CN') },
+          { title: '更新时间', render: (_, row) => new Date(row.updated_at || row.created_at).toLocaleString('zh-CN') },
         ]} />
     </Card>
-    {active > 0 && <WorkbenchDrawer title="迁厂详情" size="compare" onDismiss={() => setQuery('transfer.record')}>
+    {active > 0 && <WorkbenchDrawer title="迁厂详情" size="compare" onDismiss={() => setQuery(historyKey)}>
       {history.error ? <Alert type="error" showIcon message={history.error} /> : history.value ? <Space direction="vertical" style={{ width: '100%' }}>
         <Descriptions column={2} items={[
           { key: 'status', label: '状态', children: statuses[history.value.status] },
@@ -135,20 +163,25 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
         {history.value.kind === 'export' && <Button loading={exportAction.pending} onClick={() => {
           void exportAction.run(() => download(api, active), '配置包已下载');
         }}>重新下载</Button>}
+        {history.value.status === 'preview' && <Button type="primary" onClick={() => {
+          setStaged(undefined); setVerified(false); setExpired(false); restore(active, false);
+        }}>继续预览</Button>}
         {exportAction.result.error && <Alert type="error" message={exportAction.result.error} />}
         {history.value.diff.length > 0 && <DifferenceTable id="transfer-history-changes" rows={history.value.diff} />}
       </Space> : <Spin />}
     </WorkbenchDrawer>}
-    {prepare && <WorkbenchDrawer title="导入到当前工厂" size="compare" onDismiss={close}>
+    {(prepare || resumeId > 0) && <WorkbenchDrawer title="导入到当前工厂" size="compare" onDismiss={close}>
       {finished ? <Result status="success" title={staged.status === 'applied' ? '配置已应用' : '配置一致'}
         extra={<Button type="primary" onClick={close}>完成</Button>} /> : <Space direction="vertical" style={{ width: '100%' }}>
         <Upload accept=".json,application/json" maxCount={1} disabled={importAction.pending}
           onRemove={() => {
             setFile(undefined); setStaged(undefined); setError(undefined); setVerified(false);
             setExpired(false); setDifference(undefined);
+            setQuery(previewKey);
           }}
           beforeUpload={(chosen) => {
-            setFile(chosen); setStaged(undefined); setError(undefined); setVerified(false);
+            setPrepare(true); setFile(chosen); setStaged(undefined); setError(undefined); setVerified(false);
+            setQuery(previewKey);
             setDifference(undefined); return false;
           }}>
           <Button>选择配置包</Button>
@@ -156,6 +189,8 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
         <Button type={staged ? 'default' : 'primary'} disabled={!file} loading={importAction.pending && !staged}
           onClick={() => void upload()}>{staged ? '重新预览' : '预览差异'}</Button>
         {(error || importAction.result.error) && <Alert type="error" showIcon message={error || importAction.result.error} />}
+        {resume.error && <Alert type="error" showIcon message={resume.error} />}
+        {staged?.status === 'expired' && <Alert type="warning" showIcon message="预览已过期，请重新上传并核对差异" />}
         {staged && <>
           <Alert type={staged.conflicts.length ? 'warning' : 'info'} showIcon
             message={staged.conflicts.length ? '目标厂已有同编号配置，请先核对冲突' : '已生成差异预览'}
@@ -166,7 +201,7 @@ export function TransferPack({ api, workspaceId }: { api: Api; workspaceId: numb
             ]} compact />
           {difference && (previewDetails.error ? <Alert type="error" showIcon message={previewDetails.error} />
             : previewDetails.value ? <Difference selected={difference} rows={previewDetails.value.diff} /> : <Spin />)}
-          {!staged.conflicts.length && !expired && <>
+          {!staged.conflicts.length && !expired && staged.status === 'preview' && <>
             <Checkbox checked={verified} onChange={(event) => setVerified(event.target.checked)}>我已核对目标工厂与配置差异</Checkbox>
             <Button type="primary" loading={importAction.pending} disabled={!verified} onClick={() => void apply()}>确认应用配置</Button>
           </>}

@@ -10,12 +10,13 @@ from app.core.policy import WebContext
 from app.infra.db import Database
 from app.infra.model_gateway import ModelInvocation
 from app.modules.system.models import utc_now
-from app.modules.system.schemas import Id
+from app.modules.system.schemas import Id, Label
 from app.modules.system.service import audit
 from app.modules.transfer_pack.history_projection import title
 from app.modules.transfer_pack.models import Transfer
 from app.modules.transfer_pack.schemas import (
     ApplyCommand,
+    ConnectorBind,
     ExportCommand,
     HistoryDetail,
     Preview,
@@ -23,8 +24,11 @@ from app.modules.transfer_pack.schemas import (
 )
 from app.modules.transfer_pack.service import (
     MAX_BYTES,
+    active_preview,
     apply_preview,
+    bind_connector,
     canonical,
+    connector_views,
     create_export,
     create_preview,
     detail,
@@ -32,7 +36,8 @@ from app.modules.transfer_pack.service import (
     history_entry,
     workspace_for,
 )
-from app.spec07_ports import ActionsPort
+from app.spec07_ports import ActionsPort, JsonObject
+from app.web_authority import WebAuthority
 
 router = APIRouter(prefix="/transfer-pack", tags=["脱敏迁厂"])
 type Limit = Annotated[int, Query(ge=1, le=100)]
@@ -63,7 +68,7 @@ def export(command: ExportCommand, context: WebContext, db: Database, request: R
 
 @router.get("/exports/{identifier}/download")
 def download(identifier: Id, context: WebContext, db: Database) -> Response:
-    result = find(db, context, identifier, kind="export")
+    result = find(db, WebAuthority.capture(context).recheck(db), identifier, kind="export")
     return Response(canonical(result.package), media_type="application/json; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="factory-config-{identifier}.json"',
         "Cache-Control": "private, no-store",
@@ -100,13 +105,38 @@ def apply(
     return result
 
 
+@router.get("/previews/{identifier}")
+def read_preview(identifier: Id, context: WebContext, db: Database) -> Preview:
+    return active_preview(db, context, identifier)
+
+
+@router.get("/connector-templates")
+def connector_templates(context: WebContext, db: Database, request: Request) -> list[JsonObject]:
+    return connector_views(db, context, actions_for(request))
+
+
+@router.put("/connector-templates/{code}/binding")
+def update_connector_binding(
+    code: Label, form: ConnectorBind,
+    context: WebContext, db: Database, request: Request,
+) -> JsonObject:
+    try:
+        result = bind_connector(db, context, actions_for(request), code, form.target_code)
+        db.commit()
+    except HTTPException as error:
+        deny(db, context, error.status_code)
+        raise
+    return result
+
+
 @router.get("/history")
 def history(
     context: WebContext, db: Database, q: Annotated[str | None, Query(max_length=120)] = None,
     status: Status | None = None, start: Annotated[AwareDatetime | None, Query(alias="from")] = None,
     end: Annotated[AwareDatetime | None, Query(alias="to")] = None, limit: Limit = 20, offset: Offset = 0,
 ):
-    query = select(Transfer).where(Transfer.workspace_id == workspace_for(context))
+    actor = WebAuthority.capture(context).recheck(db)
+    query = select(Transfer).where(Transfer.workspace_id == workspace_for(actor))
     if q:
         query = query.where(title().contains(q, autoescape=True))
     if status:
@@ -125,11 +155,11 @@ def history(
 
 @router.get("/history/{identifier}")
 def history_detail(identifier: Id, context: WebContext, db: Database) -> HistoryDetail:
-    return detail(find(db, context, identifier))
+    return detail(find(db, WebAuthority.capture(context).recheck(db), identifier))
 
 
 @router.get("/model-observation")
-def observe_models(context: WebContext, db: Database):
+def observe_models(context: WebContext, db: Database, request: Request):
     # 既有 SDK 观测为部署级。仅 FDE 可看分路汇总，不返回模型名称、端点或逐请求日志。
     workspace_for(context)
     cutoff = utc_now() - timedelta(days=7)
@@ -153,4 +183,7 @@ def observe_models(context: WebContext, db: Database):
     for slot, latency in counts.items():
         if result[slot]["calls"]:
             result[slot]["latency_ms"] = round(latency / result[slot]["calls"])
+    has_vision = bool(getattr(request.app.state, "vision_observation_enabled", False) or result["vision"]["calls"])
+    for slot, value in result.items():
+        value["available"] = slot != "vision" or has_vision
     return {"days": 7, "scope": "deployment", "items": list(result.values())}

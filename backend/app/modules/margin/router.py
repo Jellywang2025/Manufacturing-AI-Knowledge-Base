@@ -10,7 +10,7 @@ from app.core.policy import WebContext
 from app.infra.db import Database
 from app.modules.margin.history_projection import history_rows
 from app.modules.margin.models import History, PolicyDraft
-from app.modules.margin.query import get_policy, get_result, one
+from app.modules.margin.query import Margin, evidence_page, get_policy, get_result, one
 from app.modules.margin.schemas import (
     DECIDE,
     READ,
@@ -18,18 +18,27 @@ from app.modules.margin.schemas import (
     HistoryView,
     PolicyCommand,
     PolicyView,
+    RevenueSourceCommand,
+    SnapshotCommand,
 )
-from app.modules.margin.service import require, save_cost, save_policy
+from app.modules.margin.service import (
+    configure_revenue,
+    require,
+    save_cost,
+    save_policy,
+    seal_month,
+    source_options,
+)
 from app.modules.system.schemas import Id, Label
 from app.modules.system.service import audit
-from app.spec07_ports import MarginQuery, MarginResult, MarginRow, StopPort
+from app.spec07_ports import JsonObject, MarginQuery, MarginResult, MarginRow, Revenue, StopPort
 
 router = APIRouter(prefix="/margin", tags=["订单毛利"])
 type Limit = Annotated[int, Query(ge=1, le=100)]
 type Offset = Annotated[int, Query(ge=0)]
 type Search = Annotated[str | None, Query(max_length=120)]
 type OrderStatus = Literal["valid", "missing_basis"]
-type HistoryStatus = Literal["costs", "policy", "decided"]
+type HistoryStatus = Literal["costs", "policy", "decided", "snapshot", "revenue_source"]
 
 
 class OrderFilters(MarginQuery):
@@ -56,6 +65,56 @@ def get_order(order_no: Label, context: WebContext, db: Database) -> MarginRow:
 @router.post("/query")
 def query_orders(form: MarginQuery, context: WebContext, db: Database) -> MarginResult:
     return get_result(db, context, form)
+
+
+@router.get("/orders/{order_no}/evidence")
+def order_evidence(
+    order_no: Label, context: WebContext, db: Database, fact_version: Label,
+    basis: Revenue | None = None, period: date | None = None, include_expedite: bool | None = None,
+    policy_version: Id | None = None, limit: Limit = 20, offset: Offset = 0,
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+) -> JsonObject:
+    return evidence_page(db, context, MarginQuery(
+        order_no=order_no, basis=basis, period=period, include_expedite=include_expedite,
+        policy_version=policy_version, limit=limit, offset=offset,
+    ), fact_version, start=start, end=end)
+
+
+@router.get("/revenue-sources")
+def revenue_sources(context: WebContext, db: Database) -> JsonObject:
+    return source_options(db, context)
+
+
+@router.get("/cost-metric")
+def metric(
+    context: WebContext, db: Database, request: Request, period: date,
+    candidate: Literal["verified_cost", "expedite_cost"], order_no: Label | None = None, region: Label | None = None,
+) -> JsonObject:
+    service: Margin = request.app.state.margin
+    return service.cost_metric(db, context, period, candidate, order_no=order_no, region=region)
+
+
+@router.put("/revenue-sources")
+def write_revenue_source(form: RevenueSourceCommand, context: WebContext, db: Database) -> JsonObject:
+    try:
+        result = configure_revenue(db, context, form)
+        db.commit()
+    except HTTPException as error:
+        log_rejected(db, context, error.status_code)
+        raise
+    return result
+
+
+@router.post("/orders/{order_no}/snapshots", status_code=201)
+def create_snapshot(order_no: Label, form: SnapshotCommand, context: WebContext, db: Database) -> JsonObject:
+    try:
+        result = seal_month(db, context, order_no, form)
+        db.commit()
+    except HTTPException as error:
+        log_rejected(db, context, error.status_code)
+        raise
+    return result
 
 
 @router.get("/policy")

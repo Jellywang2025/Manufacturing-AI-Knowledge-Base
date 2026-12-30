@@ -25,6 +25,7 @@ class RoleTemplate(Input):
     name: RoleName
     data_scope: DataScope
     permissions: list[Annotated[str, StringConstraints(min_length=1, max_length=120)]] = Field(max_length=200)
+    active: StrictBool = True
 
 
 class Industry(Input):
@@ -50,7 +51,7 @@ class Milestone(Input):
     code: Code
     stage: Stage
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
-    guide: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
+    guide: Annotated[str, StringConstraints(strip_whitespace=True, max_length=10000)] = ""
     tool: ToolPath | None
     sort_order: int = Field(ge=0, le=2_147_483_647)
 
@@ -92,6 +93,10 @@ class ExportCommand(Input):
 
 class ApplyCommand(Input):
     version: Id
+
+
+class ConnectorBind(Input):
+    target_code: Code
 
 
 class Change(Input):

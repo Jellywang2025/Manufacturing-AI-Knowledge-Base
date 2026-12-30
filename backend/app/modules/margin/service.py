@@ -1,4 +1,5 @@
 from decimal import Decimal
+from hashlib import sha256
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,11 +14,21 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.core.policy import PermissionContext, active_user_condition, background_web_context
 from app.decision_ports import fresh_actor
 from app.infra.worker_queue import enqueue
-from app.modules.margin.models import Cost, History, Policy, PolicyDraft
+from app.modules.analytics.overview_service import business_date
+from app.modules.margin.models import Cost, History, Policy, PolicyDraft, RevenueSource, Snapshot
 from app.modules.margin.query import get_policy, one, warehouse
-from app.modules.margin.schemas import DECIDE, READ, WRITE, CostCommand, PolicyCommand, PolicyView
+from app.modules.margin.schemas import (
+    DECIDE,
+    READ,
+    WRITE,
+    CostCommand,
+    PolicyCommand,
+    PolicyView,
+    RevenueSourceCommand,
+    SnapshotCommand,
+)
 from app.modules.margin.sources import authority, cents, orders
-from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.locks import lock_sqlite
 from app.modules.system.models import (
     DataScope,
     Department,
@@ -31,11 +42,14 @@ from app.modules.system.models import (
 from app.modules.system.service import audit
 from app.spec07_ports import JsonObject, MarginRow, Recheck, StopFacts, StopPort
 from app.web_authority import WebAuthority
+from margin_domain_pack import COST
 
 ACTIONS = {
     "margin.costs": "补录订单毛利依据", "margin.policy": "确认毛利口径",
     "margin.decided": "毛利 STOP 处置", "margin.recheck_denied": "拒绝无效毛利重评",
     "margin.write_denied": "拒绝毛利变更",
+    "margin.revenue_source": "确认不含税收入来源",
+    "margin.snapshot": "封存月度毛利依据",
 }
 
 
@@ -53,6 +67,9 @@ def current(db: Session, initial: PermissionContext, permission: str) -> Permiss
 
 
 def workspace_guard(db: Session, workspace: int, *, read: bool) -> None:
+    if db.get_bind().dialect.name == "sqlite" and not read:
+        lock_sqlite(db, Workspace, (Workspace.id == workspace,))
+        return
     db.execute(select(Workspace.id).where(Workspace.id == workspace)
                .with_for_update(read=read, key_share=not read))
 
@@ -65,7 +82,7 @@ def record(
     db.add(History(workspace_id=workspace, order_no=number, status=kind,
                    actor_id=context.user_id, before=before, after=after))
     audit(db, context.user_id, workspace,
-          {"costs": "margin.costs", "policy": "margin.policy", "decided": "margin.decided"}[kind],
+          f"margin.{kind}",
           after={"order_no": number, "status": kind})
 
 
@@ -160,6 +177,7 @@ def lock_cost(db: Session, workspace: int, number: str) -> Cost | None:
 
 def update_origin(cost: Cost, mapping_id: int, row: Any) -> None:
     cost.mapping_id = mapping_id
+    cost.source_witness = row["order_witness"]
     cost.source_batch, cost.source_position, cost.source_table = row["batch"], row["position"], row["origin"]
     cost.owner_id = int(row["owner"]) if str(row["owner"]).isdigit() else None
     cost.department_id = int(row["department"]) if str(row["department"]).isdigit() else None
@@ -169,38 +187,44 @@ def risk(row: MarginRow, redline: Decimal) -> bool:
     return row.margin_rate is not None and row.margin_rate < redline
 
 
+def stop_version(fact: str, actor: PermissionContext) -> str:
+    return sha256(f"{fact}:{actor.user_id}:{actor.role_ids}".encode()).hexdigest()
+
+
+def selected_recipient(db: Session, cost: Cost) -> tuple[PermissionContext, MarginRow] | None:
+    for actor in recipient_contexts(db, cost):
+        try:
+            return actor, one(db, actor, cost.order_no)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+    return None
+
+
 def refresh(
     db: Session, stops: StopPort, cost: Cost, *, recheck: Recheck | None = None,
 ) -> None:
     workspace, number = cost.workspace_id, cost.order_no
     threshold = get_policy(db, workspace).redline
-    eligible = None
-    for actor in recipient_contexts(db, cost):
-        try:
-            row = one(db, actor, number)
-            mapping_id, origin = original_one(db, actor, number, READ)
-        except HTTPException as error:
-            if error.status_code != 404:
-                raise
-            continue
-        if risk(row, threshold):
-            eligible = row
-            update_origin(cost, mapping_id, origin)
-            break
-    if eligible is None:
+    recipient = selected_recipient(db, cost)
+    if recipient is None or not risk(recipient[1], threshold):
         if cost.proposal_id is not None:
             stops.retire(db, workspace, "margin", number)
         cost.proposal_id = None
         cost.evaluated_fact = None
+        cost.assignee_id = None
         cost.follow_up = None
         return
-    if cost.evaluated_fact == eligible.fact_version and cost.proposal_id is not None:
-        return
+    actor, eligible = recipient
+    # 事实与岗位都仍有效时 open 由共享提案端口幂等；换人进入同一业务键的新版本。
     cost.evaluated_fact = eligible.fact_version
-    cost.follow_up = "pending"
+    if cost.assignee_id != actor.user_id or cost.proposal_id is None:
+        cost.follow_up = "pending"
+    cost.assignee_id = actor.user_id
     db.flush()
-    ref = stops.open(db, workspace, "margin", number, fact_version=eligible.fact_version, recheck=recheck)
+    ref = stops.open(db, workspace, "margin", number, fact_version=stop_version(eligible.fact_version, actor), recheck=recheck)
     cost.proposal_id = ref.proposal_id
+    cost.follow_up = ref.status
 
 
 def save_cost(
@@ -232,11 +256,24 @@ def save_cost(
     # 刚插入的锁位不代表业务依据。读投影将第 0 版与未登记视作同一版本。
     if before.fact_version != form.fact_version:
         raise HTTPException(409, "订单事实已变化，请刷新后重取")
+    if not origin["coherent"]:
+        raise HTTPException(409, "订单或合同归属待核，暂不能补录毛利")
+    red = next((point for point in before.evidence if point["source"] == "margin_red_basis"), None)
+    if form.red_aligned and red is not None and red.get("originals_matched") is not True:
+        raise HTTPException(422, "红字必须先通过来源映射关联当前订单的唯一原票")
+    facts = COST.validate_form({
+        "sales_order_no": number, "cost": str(form.cost) if form.cost is not None else None,
+        "expedite": str(form.expedite), "discount": str(form.discount), "freight": str(form.freight),
+        "region": form.region or cost.region, "basis_note": form.evidence,
+    })
     update_origin(cost, version, origin)
     cost.version += 1
-    cost.cost = None if form.cost is None else cents(form.cost)
+    cost.region = facts["region"]
+    cost.cost = None if facts["cost"] is None else cents(Decimal(facts["cost"]))
     cost.expedite, cost.freight, cost.discount = map(cents, (form.expedite, form.freight, form.discount))
     cost.red_aligned, cost.evidence = form.red_aligned, form.evidence
+    witness = red.get("witness") if red else None
+    cost.red_witness = witness if form.red_aligned and isinstance(witness, str) else None
     db.flush()
     refresh(db, stops, cost, recheck=recheck)
     db.flush()
@@ -245,27 +282,125 @@ def save_cost(
     return after
 
 
-def stored_scope(context: PermissionContext):
-    if context.data_scope == DataScope.ALL:
-        return Cost.workspace_id == context.selected_workspace()
-    scopes: list[ColumnElement[bool]] = [Cost.department_id.in_(context.allowed_dept_ids)]
-    if context.include_self and context.user_id is not None:
-        scopes.append(Cost.owner_id == context.user_id)
-    return and_(Cost.workspace_id == context.selected_workspace(), or_(false(), *scopes))
+SOURCE_OBJECTS = {"contract": "sales_orders", "invoice": "invoices", "received": "payments"}
+
+
+def source_options(db: Session, actor: PermissionContext) -> JsonObject:
+    require(actor, DECIDE)
+    if actor.data_scope != DataScope.ALL:
+        raise HTTPException(403, "收入来源签认需要全厂数据范围")
+    with warehouse(db, actor) as source:
+        if source is None:
+            return {"mapping_id": None, "items": []}
+        options: list[JsonValue] = []
+        registered = {(row.basis, row.table_name): row for row in db.scalars(select(RevenueSource).where(
+            RevenueSource.workspace_id == actor.selected_workspace(), RevenueSource.mapping_id == source.mapping.id,
+        ))}
+        seen: set[tuple[str, str]] = set()
+        for basis, object_code in SOURCE_OBJECTS.items():
+            for binding in source.bindings(object_code):
+                name = binding.source.table_name
+                table = source.warehouse.tables.get(name)
+                if table is None or (basis, name) in seen:
+                    continue
+                seen.add((basis, name))
+                existing = registered.get((basis, name))
+                fields: list[JsonValue] = [*sorted(table.columns)]
+                options.append({"basis": basis, "table_name": name, "fields": fields,
+                                "revision": existing.revision if existing else 0,
+                                "amount_field": existing.amount_field if existing else None,
+                                "red_reference_field": existing.red_reference_field if existing else None})
+        return {"mapping_id": source.mapping.id, "items": options}
+
+
+def configure_revenue(db: Session, initial: PermissionContext, form: RevenueSourceCommand) -> JsonObject:
+    workspace = require(initial, DECIDE)
+    workspace_guard(db, workspace, read=False)
+    actor = current(db, initial, DECIDE)
+    if actor.data_scope != DataScope.ALL:
+        raise HTTPException(403, "收入来源签认需要全厂数据范围")
+    with warehouse(db, actor) as source:
+        if source is None or source.mapping.id != form.mapping_id:
+            raise HTTPException(409, "数据映射已变，请重取可签认来源")
+        table = source.warehouse.tables.get(form.table_name)
+        if table is None or not any(binding.source.table_name == form.table_name
+                                    for binding in source.bindings(SOURCE_OBJECTS[form.basis])):
+            raise HTTPException(422, "来源须属于所选口径的生效映射")
+        fields = {form.amount_field}
+        if form.red_reference_field is not None:
+            fields.add(form.red_reference_field)
+            if form.basis != "invoice" or len(fields) != 2:
+                raise HTTPException(422, "红字关联须使用独立的原票号字段")
+        if not fields <= set(table.columns):
+            raise HTTPException(422, "来源字段不在当前已落仓台账")
+    key = (workspace, form.mapping_id, form.basis, form.table_name)
+    row = db.get(RevenueSource, key, populate_existing=True)
+    before = {"revision": row.revision, "amount_field": row.amount_field} if row else None
+    if (row.revision if row else 0) != form.revision:
+        raise HTTPException(409, "收入来源已变，请重取")
+    if row is None:
+        row = RevenueSource(workspace_id=workspace, mapping_id=form.mapping_id, basis=form.basis,
+                            table_name=form.table_name)
+        db.add(row)
+    row.amount_field = form.amount_field
+    row.red_reference_field = form.red_reference_field
+    row.revision = form.revision + 1
+    row.reference = form.reference
+    assert actor.user_id is not None
+    row.actor_id = actor.user_id
+    after = form.model_dump(mode="json")
+    after["revision"] = row.revision
+    record(db, actor, "revenue_source", None, before, after)
+    enqueue(db, workspace, "margin_policy_recheck", {"policy_version": get_policy(db, workspace).version})
+    return after
+
+
+def seal_month(
+    db: Session, initial: PermissionContext, number: str, form: SnapshotCommand,
+) -> JsonObject:
+    workspace = require(initial, DECIDE)
+    if form.period.day != 1 or form.period >= business_date().replace(day=1):
+        raise HTTPException(422, "请选择已经结束的自然月")
+    workspace_guard(db, workspace, read=False)
+    actor = current(db, initial, DECIDE)
+    if actor.data_scope != DataScope.ALL:
+        raise HTTPException(403, "月末封存需要全厂数据范围")
+    _, origin = original_one(db, actor, number, READ)
+    if not origin["coherent"] or one(db, actor, number).fact_version != form.fact_version:
+        raise HTTPException(409, "订单事实已变，请重取")
+    if db.get(Snapshot, (workspace, number, form.period)) is not None:
+        raise HTTPException(409, "该月已有封存依据")
+    monetary = {key: (None if value is None else cents(value)) for key, value in (
+        ("contract", form.contract), ("invoice", form.invoice), ("received", form.received),
+        ("cost", form.cost), ("expedite", form.expedite), ("freight", form.freight), ("discount", form.discount),
+    )}
+    db.add(Snapshot(workspace_id=workspace, order_no=number, period=form.period, region=form.region,
+                    red_aligned=form.red_aligned, evidence=form.evidence,
+                    source_batch=origin["batch"], source_position=origin["position"], **monetary))
+    after = form.model_dump(mode="json", exclude={"fact_version"})
+    record(db, actor, "snapshot", number, None, after)
+    return after
 
 
 class MarginStopSource:
-    def visible(self, context: PermissionContext, object_id: ColumnElement[str]) -> ColumnElement[bool]:
+    def visible(
+        self, context: PermissionContext, object_id: ColumnElement[str], *, db: Session | None = None,
+    ) -> ColumnElement[bool]:
         if context.is_fde_admin or not context.allows(DECIDE) or not context.allows(READ):
             return false()
-        # 收件箱 SQL 使用已核对的原单行域。映射改变期间先隐藏旧卡，详情再次查实时原单。
-        current_mapping = select(func.max(MappingVersion.id)).where(
-            MappingVersion.workspace_id == context.selected_workspace(),
-        ).scalar_subquery()
-        return select(Cost.order_no).where(
-            stored_scope(context), Cost.order_no == object_id, Cost.evaluated_fact.is_not(None),
-            Cost.mapping_id == current_mapping, authority(context, DECIDE),
-        ).exists()
+        if db is None:
+            # 没有原始仓连接时无法安全作出当前原单可见结论。
+            return false()
+        with warehouse(db, context) as source:
+            visible = orders(source, READ) if source is not None else None
+            if visible is None or source is None:
+                return false()
+            return select(Cost.order_no).join(visible, visible.c.number == Cost.order_no).where(
+                Cost.workspace_id == context.selected_workspace(), Cost.order_no == object_id,
+                Cost.evaluated_fact.is_not(None), Cost.mapping_id == source.mapping.id,
+                Cost.source_witness == visible.c.order_witness, visible.c.coherent == 1,
+                Cost.assignee_id == context.user_id, authority(context, DECIDE),
+            ).exists()
 
     def load(self, db: Session, context: PermissionContext, object_id: str, *, lock: bool) -> StopFacts | None:
         if context.is_fde_admin or not context.allows(DECIDE) or not context.allows(READ):
@@ -285,9 +420,12 @@ class MarginStopSource:
         redline = get_policy(db, workspace).redline
         if not risk(row, redline):
             return None
+        recipient = selected_recipient(db, cost)
+        if recipient is None or recipient[0].user_id != context.user_id or recipient[0].user_id != cost.assignee_id:
+            return None
         evidence: list[JsonValue] = list(row.evidence)
         return StopFacts(
-            row.fact_version, f"{object_id} 低毛利复核",
+            stop_version(row.fact_version, recipient[0]), f"{object_id} 低毛利复核",
             {
                 "summary": "不含税毛利率跌破企业红线，需要财务核对原单依据",
                 "原单": "/business/margin?" + urlencode({"workspace": workspace, "order_no": object_id}),

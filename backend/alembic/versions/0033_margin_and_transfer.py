@@ -10,8 +10,8 @@ branch_labels = None
 depends_on = None
 
 _TABLES = (
-    "margin_policy", "margin_policy_draft", "margin_cost", "margin_snapshot", "margin_history",
-    "transfer_pack_record", "transfer_connector_template",
+    "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_history",
+    "transfer_pack_record", "transfer_connector_template", "transfer_portable_key",
 )
 
 
@@ -57,13 +57,26 @@ def upgrade() -> None:
         sa.Column("redline", sa.String(32), nullable=False),
     )
     op.create_table(
+        "margin_revenue_source", _workspace(primary_key=True),
+        sa.Column("mapping_id", sa.Integer(), primary_key=True),
+        sa.Column("basis", sa.String(16), primary_key=True),
+        sa.Column("table_name", sa.String(120), primary_key=True),
+        sa.Column("amount_field", sa.String(120), nullable=False),
+        sa.Column("red_reference_field", sa.String(120)),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("reference", sa.String(), nullable=False), _actor(),
+    )
+    op.create_table(
         "margin_cost", _workspace(primary_key=True), _order(primary_key=True), *_components(),
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("source_table", sa.String(120), nullable=False),
         sa.Column("mapping_id", sa.Integer(), nullable=False),
+        sa.Column("source_witness", sa.String(64)),
         sa.Column("owner_id", sa.Integer()),
         sa.Column("department_id", sa.Integer()),
         sa.Column("proposal_id", sa.Integer()),
+        sa.Column("assignee_id", sa.Integer()),
+        sa.Column("red_witness", sa.String(64)),
         sa.Column("evaluated_fact", sa.String(64)),
         sa.Column("follow_up", sa.String(24)),
     )
@@ -102,6 +115,14 @@ def upgrade() -> None:
         "transfer_connector_template", _workspace(primary_key=True),
         sa.Column("code", sa.String(120), primary_key=True),
         sa.Column("definition", sa.JSON(), nullable=False),
+        sa.Column("bound_code", sa.String(120)),
+    )
+    op.create_table(
+        "transfer_portable_key", _workspace(primary_key=True),
+        sa.Column("kind", sa.String(16), primary_key=True),
+        sa.Column("native_id", sa.Integer(), primary_key=True),
+        sa.Column("code", sa.String(80), nullable=False),
+        sa.UniqueConstraint("workspace_id", "kind", "code"),
     )
 
 

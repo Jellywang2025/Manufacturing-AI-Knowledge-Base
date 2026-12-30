@@ -1,7 +1,7 @@
 from datetime import timedelta
 from hashlib import sha256
 from json import dumps, loads
-from typing import Any
+from typing import Any, cast
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -19,9 +19,11 @@ from app.modules.transfer_pack.configuration import (
     changes_for,
     configuration,
     encode,
+    native_revision,
+    portable,
     validate_references,
 )
-from app.modules.transfer_pack.models import Transfer
+from app.modules.transfer_pack.models import ConnectorTemplate, Transfer
 from app.modules.transfer_pack.schemas import (
     PERMISSION,
     ApplyCommand,
@@ -32,7 +34,7 @@ from app.modules.transfer_pack.schemas import (
     Preview,
     Receipt,
 )
-from app.spec07_ports import ActionsPort, JsonObject
+from app.spec07_ports import ActionsPort, ConnectorDefinition, JsonObject
 from app.web_authority import WebAuthority
 
 TTL = timedelta(minutes=30)
@@ -40,6 +42,7 @@ MAX_BYTES = 32 * 1024 * 1024
 ACTIONS = {
     "transfer.export": "导出脱敏配置", "transfer.preview": "预览脱敏配置",
     "transfer.apply": "应用迁厂配置", "transfer.denied": "拒绝迁厂请求",
+    "transfer.connector_bind": "绑定迁厂连接器字段模板",
 }
 
 
@@ -127,9 +130,13 @@ def find(
 def create_export(
     db: Session, initial: PermissionContext, command: ExportCommand, actions: ActionsPort,
 ) -> Receipt:
+    workspace = workspace_for(initial)
+    configuration_lock(db, workspace)
     actor = fresh(db, initial)
-    workspace = workspace_for(actor)
-    package = Package(schema_version=1, sections=configuration(db, actor, set(command.sections), actions))
+    try:
+        package = Package(schema_version=1, sections=configuration(db, actor, set(command.sections), actions))
+    except (ValueError, ValidationError):
+        raise HTTPException(422, "存在无法投影的旧配置，请先在源厂核对所选配置段") from None
     row = Transfer(workspace_id=workspace, actor_id=actor.user_id, kind="export", status="exported",
                    version=1, package=snapshot(package), section_codes=sorted(package.sections.model_fields_set),
                    changes=[], conflicts=[], diff=[])
@@ -149,9 +156,19 @@ def target_plan(db: Session, actor: PermissionContext, package: Package, actions
     workspace = workspace_for(actor)
     base = configuration(db, actor, set(package.sections.model_fields_set), actions)
     incoming, existing = encode(package.sections), encode(base)
-    validate_references(db, workspace, incoming, existing)
+    catalog = {}
+    if any(isinstance(item, ConnectorDefinition) for item in incoming.values()):
+        template_fields = getattr(actions, "template_fields", None)
+        if callable(template_fields):
+            catalog = cast(dict[str, dict], template_fields(db, actor))
+        else:
+            catalog = {item.kind: item.fields for item in actions.definitions(db, actor)}
+    validate_references(db, workspace, incoming, existing, catalog)
     changes, conflicts, diff = changes_for(db, workspace, incoming, existing)
-    return incoming, digest(existing), changes, conflicts, diff
+    baseline = sha256((digest(existing) + native_revision(
+        db, workspace, package.sections.model_fields_set,
+    )).encode()).hexdigest()
+    return incoming, baseline, changes, conflicts, diff
 
 
 def create_preview(
@@ -159,6 +176,8 @@ def create_preview(
 ) -> Preview:
     workspace = workspace_for(initial)
     package = parse_package(contents)
+    package = package.model_copy(update={"sections": portable(package.sections)})
+    configuration_lock(db, workspace)
     actor = fresh(db, initial)
     try:
         _, baseline, changes, conflicts, diff = target_plan(db, actor, package, actions)
@@ -180,12 +199,11 @@ def apply_preview(
     db: Session, initial: PermissionContext, identifier: int, command: ApplyCommand, actions: ActionsPort,
 ) -> Preview:
     workspace = workspace_for(initial)
-    lock_organization(db, workspace)
+    configuration_lock(db, workspace)
     record = find(db, initial, identifier, kind="preview", lock=True)
     if record.actor_id != initial.user_id:
         raise HTTPException(404, "没有找到当前空间的迁厂预览")
-    if "metrics" in record.section_codes:
-        workspace_guard(db, workspace, read=False)
+    guard_native_writers(db, set(record.section_codes))
     actor = fresh(db, initial)
     if record.version != command.version or record.status != "preview":
         raise HTTPException(409, "迁厂预览已应用或版本已变化")
@@ -209,3 +227,63 @@ def apply_preview(
     audit(db, actor.user_id, workspace, "transfer.apply", record.id,
           after={"status": record.status, "changes": len(changes)})
     return preview_view(record)
+
+
+def configuration_lock(db: Session, workspace: int) -> None:
+    # 与本体写入口保持工作空间 → 组织顺序。
+    workspace_guard(db, workspace, read=False)
+    lock_organization(db, workspace)
+
+
+def guard_native_writers(db: Session, sections: set[str]) -> None:
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    # 规则和里程碑的普通入口尚无共同作用域锁。用原有表的 DML 锁覆盖重读至提交的插入窗口。
+    if sections.intersection({"rules", "guides"}):
+        db.connection().exec_driver_sql("LOCK TABLE rule_asset, rule_asset_version IN SHARE ROW EXCLUSIVE MODE")
+    if "milestones" in sections:
+        db.connection().exec_driver_sql("LOCK TABLE fde_checklist_item IN SHARE ROW EXCLUSIVE MODE")
+
+
+def active_preview(db: Session, initial: PermissionContext, identifier: int) -> Preview:
+    actor = WebAuthority.capture(initial).recheck(db)
+    row = find(db, actor, identifier, kind="preview")
+    if row.actor_id != actor.user_id:
+        raise HTTPException(404, "没有找到当前空间的迁厂预览")
+    view = preview_view(row)
+    if row.status == "preview" and utc_now() - as_utc(row.created_at) > TTL:
+        return view.model_copy(update={"status": "expired"})
+    return view
+
+
+def connector_views(db: Session, initial: PermissionContext, actions: ActionsPort) -> list[JsonObject]:
+    actor = WebAuthority.capture(initial).recheck(db)
+    workspace = workspace_for(actor)
+    installed = {item.code: item for item in actions.definitions(db, actor)}
+    output = []
+    for row in db.scalars(select(ConnectorTemplate).where(ConnectorTemplate.workspace_id == workspace)
+                          .order_by(ConnectorTemplate.code)):
+        value = ConnectorDefinition.model_validate(row.definition)
+        bound = installed.get(row.bound_code) if row.bound_code else None
+        valid = bound is not None and bound.kind == value.kind and bound.fields == value.fields
+        output.append({**value.model_dump(mode="json"), "bound_code": row.bound_code if valid else None,
+                       "status": "configured" if valid else "pending_binding"})
+    return output
+
+
+def bind_connector(
+    db: Session, initial: PermissionContext, actions: ActionsPort, code: str, target_code: str,
+) -> JsonObject:
+    workspace = workspace_for(initial)
+    configuration_lock(db, workspace)
+    row = db.get(ConnectorTemplate, (workspace, code), populate_existing=True, with_for_update=True)
+    if row is None:
+        raise HTTPException(404, "没有找到可绑定的迁厂字段模板")
+    actor = fresh(db, initial)
+    definition = ConnectorDefinition.model_validate(row.definition)
+    existing = next((item for item in actions.definitions(db, actor) if item.code == target_code), None)
+    if existing is None or existing.kind != definition.kind or existing.fields != definition.fields:
+        raise HTTPException(422, "请选择当前工厂已配置且字段匹配的连接器")
+    row.bound_code = target_code
+    audit(db, actor.user_id, workspace, "transfer.connector_bind", after={"template": code, "target": target_code})
+    return {"code": code, "bound_code": target_code, "status": "configured"}

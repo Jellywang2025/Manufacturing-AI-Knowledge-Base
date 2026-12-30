@@ -1,2 +1,2 @@
 export { ModelObservation } from './ModelObservation';
-export { TransferPack } from './TransferPack';
+export { TransferPack, type TransferHandle } from './TransferPack';

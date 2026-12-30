@@ -8,28 +8,241 @@ from time import perf_counter
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import event, insert, text
+from sqlalchemy import delete, event, insert, literal, select, text
 from sqlalchemy.orm import Session
 
 from app.core.policy import background_web_context
 from app.infra.raw_warehouse import RawWorkspace
+from app.infra.worker_queue import Queue
 from app.modules.ingestion.models import IngestionBatch
-from app.modules.margin.models import Cost
-from app.modules.system.models import User, utc_now
+from app.modules.margin.models import Cost, RevenueSource
+from app.modules.margin.service import MarginStopSource
+from app.modules.margin.worker import execute as execute_margin
+from app.modules.margin.worker import schedule_assignee_changes
+from app.modules.system.models import User, UserRole, utc_now
 from app.spec07_ports import MarginPort, MarginQuery
 from margin_domain_pack import COST_CODE, MARGIN_PACK
 from ontology_core.registry import Capability, CapabilityRegistry
 from otc_domain_pack.mapping_templates import OTC_PACK
+from tests.test_ontology_mapping_contract import VERSIONS, activate, land_sheet
 from tests.test_spec07_margin_protected import (  # noqa: F401
+    CHAIR,
     CLERK,
     DIRECTOR,
     EXPEDITE,
     ORDERS,
+    QUERY,
     Huaxing,
     create_huaxing,
     huaxing_fixture,
 )
 from tests.test_system_contract import assert_status
+
+
+def add_invoice(case: Huaxing, number: str, order: str, contract: str, value: str) -> None:
+    land_sheet(case.client, case.admin, "invoices", [
+        "invoice_no", "contract_no", "sales_order_no", "invoice_date", "invoice_amount",
+    ], [(number, contract, order, case.seed["business_date"], value)])
+
+
+def test_receipt_ownership_is_independent_of_requested_order(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    add_invoice(huaxing, "HX-INV-AC03-2", "HX-SO-CASH-B", "HX-HT-CASH-A", "500")
+    response = huaxing.client.post(QUERY, headers=clerk, json={"order_no": EXPEDITE, "basis": "received"})
+    assert_status(response, 200)
+    assert response.json()["items"][0]["status"] == "missing_basis"
+    assert response.json()["items"][0]["revenue"] is None
+
+
+def test_new_negative_invoice_invalidates_saved_red_alignment(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    initial = huaxing.client.get(f"{ORDERS}/{EXPEDITE}", headers=clerk).json()
+    assert initial["status"] == "valid"
+    add_invoice(huaxing, "NEW-CREDIT-REPAIR1", EXPEDITE, "HX-HT-CASH-A", "-10000")
+    response = huaxing.client.get(f"{ORDERS}/{EXPEDITE}", headers=clerk)
+    assert_status(response, 200)
+    assert response.json()["status"] == "missing_basis"
+    assert response.json()["fact_version"] != initial["fact_version"]
+    assert response.json()["proposal_id"] is None
+
+
+def test_form_can_confirm_credit_only_after_current_original_invoice_is_linked(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    director = huaxing.sign_in(DIRECTOR)
+    land_sheet(huaxing.client, huaxing.admin, "invoices", [
+        "invoice_no", "contract_no", "sales_order_no", "invoice_date", "invoice_amount", "original_invoice",
+    ], [("LINKED-CREDIT-71", "HX-HT-CASH-A", EXPEDITE, huaxing.seed["business_date"], "-1000", "HX-INV-AC03-2")])
+    path = ORDERS.removesuffix("/orders") + "/revenue-sources"
+    sources = huaxing.client.get(path, headers=director).json()
+    assert_status(huaxing.client.put(path, headers=director, json={
+        "mapping_id": sources["mapping_id"], "basis": "invoice", "table_name": "raw_invoices", "revision": 1,
+        "amount_field": "invoice_amount", "red_reference_field": "original_invoice", "reference": "原票字段财务核查",
+    }), 200)
+    row_path = f"{ORDERS}/{EXPEDITE}"
+    pending = huaxing.client.get(row_path, headers=clerk).json()
+    assert pending["status"] == "missing_basis"
+    repaired = huaxing.client.put(row_path + "/costs", headers=clerk, json={
+        "fact_version": pending["fact_version"], "cost": "240000", "expedite": "48000", "freight": "9135.27",
+        "discount": "6000", "red_aligned": True, "evidence": "核平当前红字及原票",
+    })
+    assert_status(repaired, 200)
+    assert repaired.json()["status"] == "valid"
+    scoped = huaxing.client.post(QUERY, headers=clerk, json={"order_no": EXPEDITE, "basis": "invoice"}).json()
+    assert Decimal(scoped["items"][0]["revenue"]) == Decimal(299000)
+    add_invoice(huaxing, "NEW-UNLINKED-CREDIT-71", EXPEDITE, "HX-HT-CASH-A", "-20")
+    assert huaxing.client.get(row_path, headers=clerk).json()["status"] == "missing_basis"
+
+
+def test_invoice_detail_evidence_can_recover_all_contributing_entries(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    add_invoice(huaxing, "EXTRA-INVOICE-REPAIR1", EXPEDITE, "HX-HT-CASH-A", "540.00")
+    result = huaxing.client.post(QUERY, headers=clerk, json={"basis": "invoice", "order_no": EXPEDITE})
+    assert_status(result, 200)
+    item = result.json()["items"][0]
+    evidence = huaxing.client.get(f"{ORDERS}/{EXPEDITE}/evidence", headers=clerk, params={
+        "basis": "invoice", "fact_version": item["fact_version"], "limit": 1,
+    })
+    assert_status(evidence, 200)
+    assert evidence.json()["total"] == 2
+
+
+def test_generic_amount_needs_an_authorized_tax_basis(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    director = huaxing.sign_in(DIRECTOR)
+    path = ORDERS.removesuffix("/orders") + "/revenue-sources"
+    with huaxing.sessions.begin() as db:
+        db.execute(delete(RevenueSource).where(
+            RevenueSource.workspace_id == huaxing.workspace, RevenueSource.basis == "contract",
+        ))
+    before = huaxing.client.get(f"{ORDERS}/{EXPEDITE}", headers=clerk)
+    assert_status(before, 200)
+    assert before.json()["revenue"] is None and before.json()["margin"] is None
+    registry = huaxing.client.get(path, headers=director).json()
+    command = {"mapping_id": registry["mapping_id"], "basis": "contract", "table_name": "raw_sales_orders",
+               "amount_field": "order_amount", "revision": 0, "reference": "独立核对销售单价为不含税金额"}
+    assert_status(huaxing.client.put(path, headers=clerk, json=command), 403)
+    assert_status(huaxing.client.put(path, headers=director, json=command), 200)
+    after = huaxing.client.get(f"{ORDERS}/{EXPEDITE}", headers=clerk).json()
+    assert Decimal(after["margin"]) == Decimal(6000)
+    assert after["fact_version"] != before.json()["fact_version"]
+
+
+def test_nonseed_order_cost_uses_ordinary_form_and_explicit_region(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    owner = huaxing.account(CLERK)["user_id"]
+    profile = huaxing.client.get("/api/v1/auth/me", headers=clerk).json()
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", [
+        "sales_order_no", "contract_no", "order_quantity", "order_amount", "owner_user_id", "department_id",
+    ], [("REPAIR-NONSEED-71", "HX-HT-CASH-A", 4, "1800.45", owner, profile["dept_id"])])
+    path = f"{ORDERS}/REPAIR-NONSEED-71"
+    missing = huaxing.client.get(path, headers=clerk)
+    assert_status(missing, 200)
+    assert missing.json()["status"] == "missing_basis"
+    written = huaxing.client.put(path + "/costs", headers=clerk, json={
+        "fact_version": missing.json()["fact_version"], "cost": "1000.40", "expedite": "200.01",
+        "freight": "190.00", "discount": "99.04", "red_aligned": True,
+        "region": "西南", "evidence": "新增非种子订单的分摊登记",
+    })
+    assert_status(written, 200)
+    assert Decimal(written.json()["margin"]) == Decimal("501.00")
+    report = huaxing.client.post(QUERY, headers=clerk, json={"region": "西南"}).json()
+    assert [item["order_no"] for item in report["items"]] == ["REPAIR-NONSEED-71"]
+
+
+def test_mapped_order_lines_sum_once_until_a_line_key_is_duplicated(huaxing: Huaxing) -> None:
+    clerk = huaxing.sign_in(CLERK)
+    director = huaxing.sign_in(DIRECTOR)
+    owner = huaxing.account(CLERK)["user_id"]
+    profile = huaxing.client.get("/api/v1/auth/me", headers=clerk).json()
+    department = profile["dept_id"]
+    number = "REPAIR-MULTILINE-71"
+    columns = ["sales_order_no", "line_no", "contract_no", "order_quantity", "order_amount",
+               "owner_user_id", "department_id"]
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", columns, [
+        (number, "LINE-1", "HX-HT-CASH-A", 1, "1000", owner, department),
+    ])
+    previous = huaxing.client.get(f"{VERSIONS}/{huaxing.seed['mapping_version_id']}", headers=huaxing.admin)
+    assert_status(previous, 200)
+    draft = previous.json()["draft"]
+    sale = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+    sale["fields"]["line_no"] = "line_no"
+    mapping = activate(huaxing.client, huaxing.admin, draft)
+    source = ORDERS.removesuffix("/orders") + "/revenue-sources"
+    assert_status(huaxing.client.put(source, headers=director, json={
+        "mapping_id": mapping["id"], "basis": "contract", "table_name": "raw_sales_orders",
+        "amount_field": "order_amount", "revision": 0, "reference": "多明细分摊金额已核",
+    }), 200)
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", columns, [
+        (number, "LINE-2", "HX-HT-CASH-A", 1, "25.45", owner, department),
+    ])
+    path = ORDERS + "/" + number
+    order = huaxing.client.get(path, headers=clerk).json()
+    assert Decimal(order["revenue"]) == Decimal("1025.45")
+    assert_status(huaxing.client.put(path + "/costs", headers=clerk, json={
+        "fact_version": order["fact_version"], "cost": "500.45", "expedite": "0", "freight": "100",
+        "discount": "25", "red_aligned": True, "evidence": "两条明细成本合计",
+    }), 200)
+    assert Decimal(huaxing.client.get(path, headers=clerk).json()["margin"]) == 500
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", columns, [
+        (number, "LINE-2", "HX-HT-CASH-A", 1, "8.90", owner, department),
+    ])
+    ambiguous = huaxing.client.get(path, headers=clerk).json()
+    assert ambiguous["margin"] is None and "销售订单、明细或合同归属有歧义" in ambiguous["reasons"]
+
+
+def test_closed_month_uses_its_attested_amount_after_late_posting(huaxing: Huaxing) -> None:
+    director = huaxing.sign_in(DIRECTOR)
+    path = ORDERS + "/SO-001"
+    month = date.fromisoformat(huaxing.seed["business_date"]).replace(day=1)
+    previous = date(month.year - (month.month == 1), (month.month - 2) % 12 + 1, 1)
+    current = huaxing.client.get(path, headers=director).json()
+    response = huaxing.client.post(path + "/snapshots", headers=director, json={
+        "period": previous.isoformat(), "fact_version": current["fact_version"],
+        "contract": "1200000", "invoice": "750000", "received": "0", "cost": "500000",
+        "expedite": "10000", "freight": "540", "discount": "40000", "red_aligned": True,
+        "region": "华北", "evidence": "隔离月末财务对账表",
+    })
+    assert_status(response, 201)
+    query = {"order_no": "SO-001", "basis": "invoice", "period": previous.isoformat()}
+    before = huaxing.client.post(QUERY, headers=director, json=query).json()["items"][0]
+    add_invoice(huaxing, "REPAIR-LATE-PAYMENT", "SO-001", "HX-HT001", "125000")
+    after = huaxing.client.post(QUERY, headers=director, json=query).json()["items"][0]
+    assert before == after
+    assert Decimal(after["margin"]) == Decimal(200000)
+
+
+def test_stop_source_reselects_after_role_removal_and_hides_ambiguous_original(huaxing: Huaxing) -> None:
+    app = huaxing.client.app
+    assert isinstance(app, FastAPI)
+    director = huaxing.account(DIRECTOR)["user_id"]
+    chair = huaxing.account(CHAIR)["user_id"]
+    stop: MarginStopSource = app.state.stop_sources["margin"]
+    with huaxing.sessions.begin() as db:
+        user = background_web_context(db, huaxing.workspace, director)
+        before = stop.load(db, user, EXPEDITE, lock=False)
+        assert before is not None
+        assert db.scalar(select(stop.visible(user, literal(EXPEDITE), db=db))) is True
+        db.execute(delete(UserRole).where(UserRole.user_id == director))
+        assert schedule_assignee_changes(db, huaxing.workspace, {director}) == 1
+    queue = Queue(huaxing.sessions)
+    claim = queue.claim(kinds=("margin_recheck",))
+    assert claim is not None
+    execute_margin(app, queue, claim)
+    with huaxing.sessions.begin() as db:
+        user = background_web_context(db, huaxing.workspace, chair)
+        after = stop.load(db, user, EXPEDITE, lock=False)
+        assert after is not None and before.fact_version != after.fact_version
+        assert db.scalar(select(stop.visible(user, literal(EXPEDITE), db=db))) is True
+    owner_id = huaxing.account(CLERK)["user_id"]
+    with huaxing.sessions() as db:
+        department = db.get_one(User, owner_id).dept_id
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", [
+        "sales_order_no", "contract_no", "order_quantity", "order_amount", "owner_user_id", "department_id",
+    ], [(EXPEDITE, "HX-HT-CASH-A", 1, "2700", owner_id, department)])
+    with huaxing.sessions() as db:
+        user = background_web_context(db, huaxing.workspace, chair)
+        assert db.scalar(select(stop.visible(user, literal(EXPEDITE), db=db))) is False
+        assert stop.load(db, user, EXPEDITE, lock=False) is None
 
 
 def test_two_industry_packs_register_distinct_objects_and_capabilities() -> None:
@@ -63,6 +276,11 @@ def test_ac04_list_orders_has_filters_and_complete_previous_period_evidence(huax
     assert {point["record_id"] for point in history["evidence"] if point["source"] == "margin_snapshot"} == {
         f"{EXPEDITE}@{last:%Y-%m}", f"{EXPEDITE}@{date(last.year - (last.month == 1), (last.month - 2) % 12 + 1, 1):%Y-%m}",
     }
+    for candidate, expected in (("verified_cost", "240000.00"), ("expedite_cost", "48000.00")):
+        result = huaxing.client.get(ORDERS.removesuffix("/orders") + "/cost-metric", headers=finance,
+                                   params={"period": last.isoformat(), "candidate": candidate, "order_no": EXPEDITE})
+        assert_status(result, 200)
+        assert result.json()["items"] == [{"period": last.isoformat(), "value": expected, "evidence_count": 1}]
 
 
 @pytest.mark.slow
@@ -121,10 +339,14 @@ def land_margin_sample(
     ])
 
 
-def sampling_log(label: str, values: Iterable[float]) -> None:
+def sampling_log(
+    label: str, values: Iterable[float], *, budgets: tuple[float, float, float] | None = None,
+) -> None:
     samples = sorted(values)
-    print(f"{label} n={len(samples)} p95={samples[ceil(len(samples) * 0.95) - 1]:.4f}s "
-          f"p99={samples[ceil(len(samples) * 0.99) - 1]:.4f}s max={samples[-1]:.4f}s")
+    p95, p99, maximum = samples[ceil(len(samples) * .95) - 1], samples[ceil(len(samples) * .99) - 1], samples[-1]
+    print(f"{label} n={len(samples)} p95={p95:.4f}s p99={p99:.4f}s max={maximum:.4f}s")
+    if budgets:
+        assert all(value <= upper for value, upper in zip((p95, p99, maximum), budgets, strict=True))
 
 
 @pytest.mark.slow
@@ -171,6 +393,6 @@ def test_ac04_pg_margin_list_sample(huaxing: Huaxing) -> None:
                     times.append(elapsed)
                     complexity.append(len(calls))
             assert max(complexity) <= 25
-            sampling_log(label + f" SQL={min(complexity)}..{max(complexity)}", times)
+            sampling_log(label + f" SQL={min(complexity)}..{max(complexity)}", times, budgets=(0.8, 0.95, 1))
     finally:
         event.remove(engine, "before_cursor_execute", observed)

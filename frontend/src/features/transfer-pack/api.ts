@@ -8,6 +8,8 @@ export const statuses = { exported: '已导出', preview: '待应用', applied: 
 export type Status = keyof typeof statuses;
 export type Receipt = { id: number; version: number; status: Status };
 export type Change = { section: Section; code: string; action: 'add' | 'conflict' };
-export type Preview = Receipt & { changes: Change[]; conflicts: Change[] };
-export type History = Receipt & { kind: 'export' | 'preview'; sections: Section[]; actor_id: number; created_at: string };
+export type Preview = Omit<Receipt, 'status'> & { status: Status | 'expired'; changes: Change[]; conflicts: Change[] };
+export type History = Receipt & {
+  kind: 'export' | 'preview'; sections: Section[]; actor_id: number; created_at: string; updated_at: string;
+};
 export type Detail = History & Preview & { diff: (Change & { before: unknown; after: unknown })[] };

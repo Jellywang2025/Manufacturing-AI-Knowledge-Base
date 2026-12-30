@@ -20,7 +20,18 @@ from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset, AssetVersion
 from app.modules.rule_assets.schemas import NewAsset
 from app.modules.system.models import DataScope, Permission, Role, RolePermission, utc_now
-from app.modules.transfer_pack.models import ConnectorTemplate
+from app.modules.transfer_pack.models import ConnectorTemplate, PortableKey
+from app.modules.transfer_pack.portable import (
+    builtin_asset,
+    builtin_milestone,
+    clean_asset,
+    clean_metric,
+    clean_milestone,
+    clean_object,
+    keys,
+    role_display,
+    role_template,
+)
 from app.modules.transfer_pack.schemas import (
     Change,
     Industry,
@@ -34,7 +45,7 @@ from app.modules.transfer_pack.schemas import (
     Sections,
 )
 from app.spec07_ports import ActionsPort, ConnectorDefinition, JsonObject
-from margin_domain_pack import COST, COST_CODE
+from margin_domain_pack import COST, COST_CODE, MARGIN_COST_METRIC
 from ontology_core.metric_evaluation import (
     MetricFormula,
     metric_columns,
@@ -62,9 +73,32 @@ type Config = (
 type Key = tuple[Section, str]
 
 
-def stable(kind: str, *parts: str) -> str:
-    digest = sha256(dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
-    return f"{kind}-{digest[:32]}"
+BUILTIN_METRICS = [*OTC_METRIC_SPECS.values(), MARGIN_COST_METRIC]
+
+
+def portable(sections: Sections) -> Sections:
+    data: dict[str, Any] = {}
+    if sections.ontology is not None:
+        built = {row.code: row for row in BUILTIN_OBJECTS}
+        data["ontology"] = [row if built.get(row.code) == row else clean_object(row) for row in sections.ontology]
+    if sections.metrics is not None:
+        data["metrics"] = [clean_metric(row) if isinstance(row, MetricSpec) and row not in BUILTIN_METRICS
+                           else row for row in sections.metrics]
+    for name in ("rules", "guides"):
+        group = getattr(sections, name)
+        if group is not None:
+            data[name] = [clean_asset(row) for row in group]
+    if sections.milestones is not None:
+        data["milestones"] = [clean_milestone(row) for row in sections.milestones]
+    if sections.roles is not None:
+        data["roles"] = [row.model_copy(update={
+            "name": role_display(row.name), "active": row.active and row.data_scope != DataScope.CUSTOM_DEPT,
+        }) for row in sections.roles]
+    if sections.industry is not None:
+        data["industry"] = sections.industry.model_copy(update={
+            "connectors": [row.model_copy(update={"version": 1}) for row in sections.industry.connectors],
+        })
+    return sections.model_copy(update=data)
 
 
 def encode(sections: Sections) -> dict[Key, Config]:
@@ -105,8 +139,7 @@ def role_templates(db: Session, workspace: int) -> list[RoleTemplate]:
         roles[role.code] = role
         if code is not None:
             grants[role.code].append(code)
-    return [RoleTemplate(code=role.code, name=role.name, data_scope=DataScope(role.data_scope),
-                         permissions=grants[role.code]) for role in roles.values()]
+    return [role_template(role, grants[role.code]) for role in roles.values()]
 
 
 def ontology_templates(db: Session, workspace: int) -> list[OntologyTemplate]:
@@ -127,26 +160,34 @@ def asset_templates(db: Session, workspace: int, sections: AbstractSet[str]) -> 
     rows = db.execute(select(Asset, AssetVersion).join(AssetVersion).where(
         Asset.workspace_id == workspace, Asset.kind.in_(kinds), Asset.version == AssetVersion.version,
         Asset.status != "disabled",
-    ).order_by(Asset.kind, Asset.object_type, Asset.title, Asset.id))
+    ).order_by(Asset.kind, Asset.object_type, Asset.id)).all()
     projected: dict[str, list[RuleTemplate]] = {"rules": [], "guides": []}
+    standard = {asset.id: value for asset, version in rows if (value := builtin_asset(asset, version)) is not None}
+    identities = {kind: keys(db, workspace, kind, {asset.id for asset, _ in rows
+                                                   if asset.kind == kind and asset.id not in standard})
+                  for kind in kinds}
     for asset, version in rows:
         key = "rules" if asset.kind == "rule" else "guides"
-        projected[key].append(RuleTemplate.model_validate({
-            "code": stable(asset.kind, asset.object_type, asset.title), "kind": asset.kind,
+        value = standard.get(asset.id)
+        projected[key].append(value or RuleTemplate.model_validate({
+            "code": identities[asset.kind][asset.id], "kind": asset.kind,
             "object_type": asset.object_type, "title": asset.title,
             "summary": asset.summary, "content": version.content,
         }))
-    return projected
+    return {key: sorted(items, key=lambda item: item.code) for key, items in projected.items()}
 
 
 def milestone_templates(db: Session, workspace: int) -> list[Milestone]:
     rows = db.scalars(select(ChecklistItem).where(
         ChecklistItem.workspace_id == workspace, ~ChecklistItem.deletion_pending,
-    ).order_by(ChecklistItem.sort_order, ChecklistItem.id))
-    return [Milestone.model_validate({
-        "code": stable("milestone", row.stage_code, row.title), "stage": row.stage_code,
+    ).order_by(ChecklistItem.sort_order, ChecklistItem.id)).all()
+    standard = {row.id: value for row in rows if (value := builtin_milestone(row)) is not None}
+    identities = keys(db, workspace, "milestone", {row.id for row in rows if row.id not in standard})
+    projected = [standard.get(row.id) or Milestone.model_validate({
+        "code": identities[row.id], "stage": row.stage_code,
         "title": row.title, "guide": row.guide, "tool": row.tool_path, "sort_order": row.sort_order,
     }) for row in rows]
+    return sorted(projected, key=lambda row: (row.sort_order, row.code))
 
 
 def configuration(
@@ -167,7 +208,7 @@ def configuration(
         records = db.scalars(select(MetricDefinition).where(
             MetricDefinition.workspace_id == workspace,
         ).order_by(MetricDefinition.code, MetricDefinition.version))
-        metrics = {(row.code, row.version): row for row in OTC_METRIC_SPECS.values()}
+        metrics = {(row.code, row.version): row for row in BUILTIN_METRICS}
         for row in records:
             metrics[(row.code, row.version)] = MetricSpec.model_validate(row.definition)
         definitions = sorted(metrics.values(), key=lambda item: (item.code, item.version))
@@ -184,11 +225,34 @@ def configuration(
         config["milestones"] = milestone_templates(db, workspace)
     if "roles" in sections:
         config["roles"] = role_templates(db, workspace)
-    return Sections.model_validate(config)
+    return portable(Sections.model_validate(config))
+
+
+def native_revision(db: Session, workspace: int, sections: AbstractSet[str]) -> str:
+    """只供预览基准比对使用，遮盖后的文本变化仍使旧预览失效。"""
+    queries = []
+    if "roles" in sections:
+        queries.append(select(Role.id, Role.name, Role.is_active, Role.deleted_at)
+                       .where(Role.workspace_id == workspace).order_by(Role.id))
+    if "ontology" in sections:
+        queries.append(select(BusinessObject.id, BusinessObject.version)
+                       .where(BusinessObject.workspace_id == workspace).order_by(BusinessObject.id))
+    if sections & {"rules", "guides"}:
+        queries.append(select(Asset.id, Asset.version, Asset.updated_at)
+                       .where(Asset.workspace_id == workspace).order_by(Asset.id))
+    if "milestones" in sections:
+        queries.append(select(ChecklistItem.id, ChecklistItem.title, ChecklistItem.guide, ChecklistItem.deletion_pending)
+                       .where(ChecklistItem.workspace_id == workspace).order_by(ChecklistItem.id))
+    witness = sha256()
+    for statement in queries:
+        for row in db.execute(statement):
+            witness.update(dumps(tuple(row), default=str, ensure_ascii=False).encode())
+    return witness.hexdigest()
 
 
 def validate_references(
     db: Session, workspace: int, incoming: dict[Key, Config], existing: dict[Key, Config],
+    connector_fields: dict[str, dict],
 ) -> None:
     codes = {code for value in incoming.values() if isinstance(value, RoleTemplate)
              for code in value.permissions}
@@ -216,12 +280,10 @@ def validate_references(
                     raise ValueError("指标引用未登记配置")
             except (KeyError, ValueError):
                 raise HTTPException(422, "指标引用了不可用对象、属性或口径表达式") from None
-        elif isinstance(value, RuleTemplate) and value.code != stable(value.kind, value.object_type, value.title):
-            raise HTTPException(422, "规则或指导书编号不匹配")
-        elif isinstance(value, Milestone) and value.code != stable("milestone", value.stage, value.title):
-            raise HTTPException(422, "里程碑编号不匹配")
         elif isinstance(value, Industry) and value not in BUILTIN_PACKS:
             raise HTTPException(422, "目标系统未安装对应的行业包版本")
+        elif isinstance(value, ConnectorDefinition) and connector_fields.get(value.kind) != value.fields:
+            raise HTTPException(422, "目标系统没有匹配的连接器类型及字段模板")
 
 
 def changes_for(
@@ -260,7 +322,7 @@ def add_configuration(
     if roles:
         role_ids = dict(db.execute(insert(Role).returning(Role.code, Role.id), [
             {"workspace_id": workspace, "code": role.code, "name": role.name,
-             "data_scope": role.data_scope.value, "is_active": role.data_scope != DataScope.CUSTOM_DEPT}
+             "data_scope": role.data_scope.value, "is_active": role.active}
             for role in roles
         ]).tuples().all())
         grants = [{"role_id": role_ids[role.code], "permission_code": code}
@@ -287,13 +349,22 @@ def add_configuration(
              "actor_id": actor, "definition": item.model_dump(mode="json")}
             for item in metrics
         ])
+    milestones = [item for item in selected if isinstance(item, Milestone)]
+    if milestones:
+        ids = db.scalars(insert(ChecklistItem).returning(ChecklistItem.id, sort_by_parameter_order=True), [
+            {"workspace_id": workspace, "stage_code": item.stage.value, "title": item.title,
+             "guide": item.guide, "tool_path": item.tool, "status": ItemStatus.PENDING,
+             "sort_order": item.sort_order}
+            for item in milestones
+        ]).all()
+        db.execute(insert(PortableKey), [
+            {"workspace_id": workspace, "kind": "milestone", "native_id": identifier, "code": item.code}
+            for identifier, item in zip(ids, milestones, strict=True)
+        ])
     for value in selected:
         if isinstance(value, RuleTemplate):
-            stage_asset(db, workspace, actor, NewAsset.model_validate(value.model_dump(exclude={"code"})), utc_now())
-        elif isinstance(value, Milestone):
-            db.add(ChecklistItem(workspace_id=workspace, stage_code=value.stage.value,
-                                 title=value.title, guide=value.guide, tool_path=value.tool,
-                                 status=ItemStatus.PENDING, sort_order=value.sort_order))
+            asset = stage_asset(db, workspace, actor, NewAsset.model_validate(value.model_dump(exclude={"code"})), utc_now())
+            db.add(PortableKey(workspace_id=workspace, kind=value.kind, native_id=asset.id, code=value.code))
         elif isinstance(value, ConnectorDefinition):
             db.add(ConnectorTemplate(workspace_id=workspace, code=value.code,
                                      definition=value.model_dump(mode="json")))

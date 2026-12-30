@@ -4,9 +4,10 @@ from datetime import date, timedelta
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, background_web_context
-from app.modules.margin.models import Cost, Snapshot
+from app.modules.margin.models import Cost, RevenueSource, Snapshot
 from app.modules.margin.schemas import READ
 from app.modules.margin.service import original_one, refresh, update_origin
+from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import User
 from app.spec07_ports import StopPort
 
@@ -17,6 +18,20 @@ def stage(
 ) -> None:
     workspace = context.selected_workspace()
     finance = background_web_context(db, workspace, users["finance-director"].id)
+    mapping = ontology_queries(db, finance).active_mapping()
+    if mapping is None:
+        raise ValueError("演示台账没有生效映射")
+    db.add_all([
+        RevenueSource(workspace_id=workspace, mapping_id=mapping.id, basis=basis, table_name=table,
+                      amount_field=column, revision=1, actor_id=users["finance-director"].id,
+                      reference="华兴合成演示台账金额按不含税元生成")
+        for basis, table, column in (
+            ("contract", "raw_sales_orders", "order_amount"),
+            ("invoice", "raw_invoices", "invoice_amount"),
+            ("received", "raw_payments", "payment_amount"),
+        )
+    ])
+    db.flush()
     # 金额以分写入。订单身份、客户及合同沿用已落仓华兴台账。
     data = (
         ("SO-001", "华北", 84_000_000, 1_200_000, 790_017, 1_200_000, True, "华兴生产成本核对单"),

@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pydantic import JsonValue
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -37,3 +37,14 @@ class ConnectorTemplate(Base):
     workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
     code: Mapped[str] = mapped_column(String(120), primary_key=True)
     definition: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    bound_code: Mapped[str | None] = mapped_column(String(120))
+
+
+class PortableKey(Base):
+    __tablename__ = "transfer_portable_key"
+    __table_args__ = (UniqueConstraint("workspace_id", "kind", "code"),)
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    native_id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(80))

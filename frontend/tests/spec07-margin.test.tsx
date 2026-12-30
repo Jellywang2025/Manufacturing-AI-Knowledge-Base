@@ -38,7 +38,7 @@ test('加急费对照同屏展示企业口径，成本抽屉从正式依据重�
     if (path.endsWith('/policy')) return policy;
     if (path.endsWith('/' + urgent.order_no)) return urgent;
     const compare = path.includes('include_expedite=false');
-    const row = compare ? { ...urgent, margin: '54000', margin_rate: '0.18' } : urgent;
+    const row = compare ? { ...urgent, include_expedite: false, margin: '54000', margin_rate: '0.18' } : urgent;
     const page: Result = { items: [row], total: 1, valid_count: 1, missing_count: 0, limit: 20, offset: 0,
       margin: row.margin, margin_rate: row.margin_rate, policy_version: 1, breakdown: [] };
     return page;
@@ -52,11 +52,14 @@ test('加急费对照同屏展示企业口径，成本抽屉从正式依据重�
   await user.click(screen.getByRole('button', { name: urgent.order_no }));
   const drawer = await screen.findByRole('dialog');
   expect(await within(drawer).findByText('本地加班结算依据')).toBeVisible();
+  expect(within(drawer).getByText('不分摊加急费')).toBeVisible();
   expect(within(drawer).getByRole('button', { name: '补录成本' })).toBeVisible();
   expect(within(drawer).getByRole('link', { name: '查看经营原单' })).toHaveAttribute(
     'href', '/analysis/overview?sales_order_no=PERF-CASH-7&workspace=12',
   );
   expect(requested.mock.calls.some(([path]) => /include_expedite=false/.test(path))).toBe(true);
+  expect(requested.mock.calls.some(([path]) => path.includes('order_no=PERF-CASH-7')
+    && path.includes('policy_version=1') && path.includes('include_expedite=false'))).toBe(true);
 });
 
 test('未授毛利权限时不发送读请求', () => {

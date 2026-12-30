@@ -6,7 +6,8 @@ import { useDiscardChanges } from '../../components/WorkbenchDrawer';
 import { type Api, errorMessage } from '../../lib/api';
 import { useOptionalSearch } from '../../lib/use-optional-search';
 import { useResource } from '../../lib/use-resource';
-import { ModelObservation, TransferPack } from '../transfer-pack';
+import { useWorkbenchLeaveGuard } from '../../lib/workbench-navigation';
+import { ModelObservation, TransferPack, type TransferHandle } from '../transfer-pack';
 import type { ModelSettings, Workspace } from './types';
 
 const resource = '/system/settings/model';
@@ -25,23 +26,26 @@ export function SystemSettings({ api, workspace }: { api: Api; workspace?: Works
 
 function SettingsBody({ api, workspace }: { api: Api; workspace?: Workspace }) {
   const [search, setSearch] = useOptionalSearch();
-  const dirty = useRef(false);
-  const pending = useRef(false);
+  const [dirty, setDirty] = useState(false);
+  const [pending, setPending] = useState(false);
+  const transfer = useRef<TransferHandle>(null);
   const discard = useDiscardChanges();
   const active = modelTabs.find((tab) => tab.key === search.get('settings.tab'))?.key ?? 'chat';
   return <div className="page-stack">
     <div className="page-heading"><h1>系统设置</h1>{workspace && <p>{workspace.name}</p>}</div>
     {workspace ? <>
       <Tabs activeKey={active} items={modelTabs} onChange={(key) => {
-        if (!pending.current) discard(dirty.current, () => {
-          dirty.current = false;
+        const next = () => {
+          setDirty(false);
           setSearch('settings.tab', key === 'chat' ? undefined : key);
-        });
+        };
+        if (active === 'transfer' && transfer.current) transfer.current.requestLeave(next);
+        else if (!pending) discard(dirty, next);
       }} />
-      {active === 'transfer' ? <TransferPack api={api} workspaceId={workspace.id} />
+      {active === 'transfer' ? <TransferPack ref={transfer} api={api} workspaceId={workspace.id} />
         : active === 'observation' ? <ModelObservation api={api} />
           : <ModelPanel key={active} api={api} slot={active as Slot}
-            dirty={(value) => { dirty.current = value; }} busy={(value) => { pending.current = value; }} />}
+            dirty={setDirty} busy={setPending} />}
     </> : <Panel title="大模型服务"><p className="muted">请先在「组织与权限」建立企业工作空间。</p></Panel>}
   </div>;
 }
@@ -54,6 +58,12 @@ function ModelPanel({ api, slot, dirty, busy }: {
   const [result, setResult] = useState<{ error?: string; message?: string }>({});
   const [replaceKey, setReplaceKey] = useState(false);
   const [clearKey, setClearKey] = useState(false);
+  const [unsaved, setUnsaved] = useState(false);
+  const discard = useDiscardChanges();
+  useWorkbenchLeaveGuard(unsaved || Boolean(pending), (proceed, stay) => {
+    if (pending) stay?.();
+    else discard(unsaved, proceed, stay);
+  });
   const query = slot === 'chat' ? '' : '?kind=' + slot;
   const settings = useResource<ModelSettings>(api, resource + query, revision);
 
@@ -70,6 +80,7 @@ function ModelPanel({ api, slot, dirty, busy }: {
     try {
       await api<void>(resource + query, { method: 'PUT', body });
       dirty(false);
+      setUnsaved(false);
       setReplaceKey(false);
       setClearKey(false);
       setRevision((value) => value + 1);
@@ -103,7 +114,8 @@ function ModelPanel({ api, slot, dirty, busy }: {
           <div><dt>配置来源</dt><dd>{current.source === 'workspace' ? '工作空间配置' : '部署默认配置'}</dd></div>
           <div><dt>当前 API Key</dt><dd className="code-text">{current.api_key_masked || '未设置'}</dd></div>
         </dl>
-        <form key={revision} className="form-stack settings-form" onSubmit={save} onChange={() => dirty(true)}>
+        <form key={revision} className="form-stack settings-form" onSubmit={save}
+          onChange={() => { dirty(true); setUnsaved(true); }}>
           <Field label="服务地址"><input name="base_url" type="url" required defaultValue={current.base_url} placeholder="https://模型服务地址/v1" maxLength={2048} /></Field>
           <Field label="模型名称"><input name="model_name" required defaultValue={current.model_name} maxLength={160} /></Field>
           <Field label="更新 API Key" hint="留空保留当前凭据"><input type="password" name="api_key" autoComplete="off" maxLength={4096}

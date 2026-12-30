@@ -28,6 +28,20 @@ class PolicyDraft(Base):
     redline: Mapped[str] = mapped_column(String(32))
 
 
+class RevenueSource(Base):
+    __tablename__ = "margin_revenue_source"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
+    mapping_id: Mapped[int] = mapped_column(primary_key=True)
+    basis: Mapped[Revenue] = mapped_column(String(16), primary_key=True)
+    table_name: Mapped[str] = mapped_column(String(120), primary_key=True)
+    amount_field: Mapped[str] = mapped_column(String(120))
+    red_reference_field: Mapped[str | None] = mapped_column(String(120))
+    revision: Mapped[int]
+    reference: Mapped[str]
+    actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+
+
 class Cost(Base):
     __tablename__ = "margin_cost"
     __table_args__ = (Index("ix_margin_cost_region", "workspace_id", "region", "order_no"),)
@@ -39,6 +53,7 @@ class Cost(Base):
     source_position: Mapped[int]
     source_table: Mapped[str] = mapped_column(String(120))
     mapping_id: Mapped[int]
+    source_witness: Mapped[str | None] = mapped_column(String(64))
     owner_id: Mapped[int | None]
     department_id: Mapped[int | None]
     region: Mapped[str | None] = mapped_column(String(120))
@@ -47,8 +62,10 @@ class Cost(Base):
     freight: Mapped[int] = mapped_column(BigInteger)
     discount: Mapped[int] = mapped_column(BigInteger)
     red_aligned: Mapped[bool]
+    red_witness: Mapped[str | None] = mapped_column(String(64))
     evidence: Mapped[str]
     proposal_id: Mapped[int | None]
+    assignee_id: Mapped[int | None]
     evaluated_fact: Mapped[str | None] = mapped_column(String(64))
     follow_up: Mapped[str | None] = mapped_column(String(24))
 

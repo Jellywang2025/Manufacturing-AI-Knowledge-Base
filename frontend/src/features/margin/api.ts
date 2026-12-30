@@ -2,7 +2,7 @@ export type Basis = 'contract' | 'invoice' | 'received';
 export const basisNames: Record<Basis, string> = { contract: '签约收入', invoice: '开票收入', received: '实收收入' };
 
 export type Policy = { version: number; basis: Basis; include_expedite: boolean; redline: string };
-export type Evidence = { source: string; record_id: string; field: string; batch?: number; reference?: string };
+export type Evidence = { source: string; record_id: string; field: string; batch?: number; reference?: string; value?: string | null };
 export type Row = {
   order_no: string; status: 'valid' | 'missing_basis'; fact_version: string; policy_version: number;
   basis: Basis; include_expedite: boolean; revenue: string | null; cost: string | null;
@@ -20,7 +20,12 @@ export type Change = {
 };
 export const marginPath = '/margin';
 export const orderPath = (number: string) => marginPath + '/orders/' + encodeURIComponent(number);
-const decimal = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const whole = new Intl.NumberFormat('zh-CN');
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 });
-export const amount = (value: string | null | undefined) => value == null ? '—' : decimal.format(Number(value));
+export const amount = (value: string | null | undefined) => {
+  if (value == null) return '—';
+  const parts = /^(-?)(\d+)(?:\.(\d+))?$/.exec(value);
+  if (!parts) return value;
+  return parts[1] + whole.format(BigInt(parts[2])) + '.' + (parts[3] ?? '').padEnd(2, '0').slice(0, 2);
+};
 export const rate = (value: string | null | undefined) => value == null ? '—' : percent.format(Number(value));

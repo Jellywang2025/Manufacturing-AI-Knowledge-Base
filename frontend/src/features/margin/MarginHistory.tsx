@@ -6,7 +6,10 @@ import type { Api } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import { marginPath, type Change } from './api';
 
-const labels: Record<string, string> = { costs: '补录依据', policy: '裁决口径', decided: '处置低毛利提案' };
+const labels: Record<string, string> = {
+  costs: '补录依据', policy: '裁决口径', decided: '处置低毛利提案',
+  revenue_source: '签认收入来源', snapshot: '封存月度依据',
+};
 
 export function MarginHistory({ api, workspaceId, revision, refresh, selected, open }: {
   api: Api; workspaceId: number; revision: number; refresh: () => void; selected?: number;

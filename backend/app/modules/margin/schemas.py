@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
 
@@ -13,6 +13,7 @@ WRITE = "margin:write"
 DECIDE = "margin:decide"
 
 type Money = Annotated[Decimal, Field(ge=0, max_digits=14, decimal_places=2)]
+type SignedMoney = Annotated[Decimal, Field(max_digits=14, decimal_places=2)]
 type Rate = Annotated[Decimal, Field(ge=0, le=1, max_digits=7, decimal_places=6)]
 
 
@@ -45,9 +46,40 @@ class CostCommand(Input):
     freight: Money
     discount: Money
     red_aligned: StrictBool
+    region: Label | None = None
     evidence: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
     @field_validator("cost", "expedite", "freight", "discount", mode="before")
+    @classmethod
+    def money_text(cls, value: object) -> object:
+        return None if value is None else decimal_text(value)
+
+
+class RevenueSourceCommand(Input):
+    mapping_id: Id
+    basis: Revenue
+    table_name: Label
+    amount_field: Label
+    red_reference_field: Label | None = None
+    revision: int = Field(ge=0, le=2_147_483_647)
+    reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class SnapshotCommand(Input):
+    period: date
+    fact_version: Label
+    contract: SignedMoney | None
+    invoice: SignedMoney | None
+    received: SignedMoney | None
+    cost: Money | None
+    expedite: Money
+    freight: Money
+    discount: Money
+    red_aligned: StrictBool
+    region: Label | None = None
+    evidence: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+    @field_validator("contract", "invoice", "received", "cost", "expedite", "freight", "discount", mode="before")
     @classmethod
     def money_text(cls, value: object) -> object:
         return None if value is None else decimal_text(value)

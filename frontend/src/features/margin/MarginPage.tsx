@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Col, Descriptions, Input, Row as GridRow, Select, Space, Spin, Statistic, Switch, Tabs, Tag } from 'antd';
+import { Alert, Button, Card, Col, Descriptions, Input, Pagination, Row as GridRow, Select, Space, Spin, Statistic, Switch, Tabs, Tag } from 'antd';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BusinessTable } from '../../components/BusinessTable';
@@ -9,8 +9,9 @@ import type { PageContext } from '../../routes/page';
 import { scopedBusinessLink } from '../analytics/playbook/analysis-target';
 import { StopCard } from '../harness/StopCard';
 import type { Proposal } from '../harness/api';
-import { amount, basisNames, marginPath, orderPath, rate, type Basis, type Policy, type Result, type Row } from './api';
-import { CostEditor, PolicyEditor } from './MarginEditor';
+import { amount, basisNames, marginPath, orderPath, rate, type Basis, type Evidence, type Page, type Policy, type Result, type Row } from './api';
+import { CostEditor, PolicyEditor, SnapshotEditor } from './MarginEditor';
+import { MarginSources } from './MarginSources';
 import { MarginHistory } from './MarginHistory';
 
 const options = Object.entries(basisNames).map(([value, label]) => ({ value, label }));
@@ -31,7 +32,7 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   const { api } = context;
   const [search, , write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
-  const [editing, edit] = useState<'policy' | 'cost'>();
+  const [editing, edit] = useState<'policy' | 'cost' | 'sources' | 'snapshot'>();
   const [feedback, setFeedback] = useState('');
   const read = (key: string) => search.get('margin.' + key) ?? '';
   const set = (updates: Record<string, string | undefined>) => {
@@ -49,21 +50,37 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   const basis = (options.some((option) => option.value === read('basis')) ? read('basis') : undefined) as Basis | undefined;
   const include = read('expedite') ? read('expedite') === 'true' : undefined;
   const params = new URLSearchParams({ limit: String(size), offset: String((page - 1) * size) });
-  for (const field of ['q', 'region', 'status', 'metric'] as const) if (read(field)) params.set(field, read(field));
+  for (const field of ['q', 'region', 'status', 'metric', 'from', 'to'] as const) if (read(field)) params.set(field, read(field));
   if (/^\d{4}-\d{2}$/u.test(read('period'))) params.set('period', read('period') + '-01');
-  const baseline = useResource<Result>(api, history ? null : marginPath + '/orders?' + params, revision, false, true);
-  if (basis) params.set('basis', basis);
-  if (include !== undefined) params.set('include_expedite', String(include));
+  if (!params.has('period') && read('metric') === 'margin_change') {
+    const parts = new Intl.DateTimeFormat('en', { year: 'numeric', month: '2-digit', timeZone: 'Asia/Shanghai' })
+      .formatToParts(new Date());
+    const year = parts.find((part) => part.type === 'year')?.value;
+    const month = parts.find((part) => part.type === 'month')?.value;
+    if (year && month) params.set('period', year + '-' + month + '-01');
+  }
+  const formal = policy.error ? undefined : policy.value;
+  if (formal) params.set('policy_version', String(formal.version));
+  const baseline = useResource<Result>(api, history || !formal ? null : marginPath + '/orders?' + params, revision, false, true);
+  const compareParams = new URLSearchParams(params);
+  if (basis) compareParams.set('basis', basis);
+  if (include !== undefined) compareParams.set('include_expedite', String(include));
   const comparing = basis !== undefined || include !== undefined;
-  const comparison = useResource<Result>(api, history || !comparing ? null : marginPath + '/orders?' + params, revision, false, true);
+  const comparison = useResource<Result>(api, history || !comparing || !formal ? null
+    : marginPath + '/orders?' + compareParams, revision, false, true);
   const list = comparing ? comparison : baseline;
   const historical = params.get('period');
-  const detail = useResource<Row>(api, history || !selected || historical ? null : orderPath(selected), revision, false, true);
-  const snapshot = useResource<Result>(api, history || !selected || !historical ? null
-    : marginPath + '/orders?' + new URLSearchParams({ period: historical, order_no: selected, limit: '1' }),
-  revision, false, true);
-  const detailValue = historical ? snapshot.value?.items[0] : detail.value;
-  const detailError = historical ? snapshot.error : detail.error;
+  const detailParams = new URLSearchParams({ order_no: selected, limit: '1' });
+  for (const field of ['policy_version', 'period', 'basis', 'include_expedite', 'metric', 'from', 'to']) {
+    const value = compareParams.get(field);
+    if (value !== null) detailParams.set(field, value);
+  }
+  const detail = useResource<Result>(api, history || !selected || !formal ? null
+    : marginPath + '/orders?' + detailParams, revision, false, true);
+  const writable = useResource<Row>(api, !selected || (editing !== 'cost' && editing !== 'snapshot') ? null
+    : orderPath(selected), revision, false, true);
+  const detailValue = detail.value?.items[0];
+  const detailError = detail.error;
   const proposal = useResource<Proposal>(api, detailValue?.proposal_id && context.allows('margin:decide')
     ? '/harness/proposals/' + detailValue.proposal_id : null, revision, false, true);
   const canEditPolicy = context.profile.data_scope === 'ALL' && context.allows('margin:decide');
@@ -92,7 +109,8 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
         </Card></Col>
       </GridRow>
       {policy.value && <Card size="small" title="收入与加急费口径" extra={canEditPolicy
-        && <Button onClick={() => edit('policy')}>确认企业口径</Button>}>
+        && <Space wrap><Button onClick={() => edit('sources')}>签认收入来源</Button>
+          <Button onClick={() => edit('policy')}>确认企业口径</Button></Space>}>
         <Space wrap>
           <span>企业生效口径 {basisNames[policy.value.basis]} · {policy.value.include_expedite ? '分摊加急费' : '不分摊加急费'} · 红线 {rate(policy.value.redline)}</span>
           <Select aria-label="对照收入" placeholder="选择对照收入" allowClear value={basis} options={options}
@@ -101,7 +119,9 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
             onChange={(value) => set({ expedite: String(value), page: undefined })} /></label>
           {comparing && <Button onClick={() => set({ basis: undefined, expedite: undefined, page: undefined })}>清除对照</Button>}
         </Space>
-        {comparing && baseline.value && comparison.value && <Descriptions size="small" column={{ xs: 1, sm: 2 }} items={[
+        {comparing && baseline.value && comparison.value && !baseline.error && !comparison.error
+          && baseline.value.policy_version === formal?.version && comparison.value.policy_version === formal.version
+          && <Descriptions size="small" column={{ xs: 1, sm: 2 }} items={[
           { key: 'official', label: '企业口径毛利', children: amount(baseline.value.margin) + ' 元 · ' + rate(baseline.value.margin_rate) },
           { key: 'compared', label: '对照口径毛利', children: amount(comparison.value.margin) + ' 元 · ' + rate(comparison.value.margin_rate) },
         ]} />}
@@ -111,6 +131,10 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
           onChange={(event) => set({ region: event.target.value, page: undefined })} />
         <Input type="month" aria-label="归属月份" value={read('period')}
           onChange={(event) => set({ period: event.target.value, page: undefined })} />
+        <Input type="date" aria-label="业务开始日期" value={read('from')} max={read('to') || undefined}
+          onChange={(event) => set({ from: event.target.value, page: undefined })} />
+        <Input type="date" aria-label="业务结束日期" value={read('to')} min={read('from') || undefined}
+          onChange={(event) => set({ to: event.target.value, page: undefined })} />
         <Select aria-label="筛选依据状态" placeholder="全部状态" allowClear value={read('status') || undefined}
           options={statuses} onChange={(value) => set({ status: value, page: undefined })} style={{ minWidth: 170 }} />
         <Select aria-label="毛利指标" value={read('metric') || 'margin'}
@@ -119,6 +143,8 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
           onChange={(value) => set({ metric: value, page: undefined })} />
       </Space>
       {list.error && <Alert type="error" showIcon message={list.error} />}
+      {(baseline.errorStatus === 409 || comparison.errorStatus === 409 || detail.errorStatus === 409)
+        && <Button onClick={refresh}>重取生效口径与订单</Button>}
       {read('metric') === 'margin_change' && list.value && <Descriptions size="small" title="与上期对照"
         items={list.value.breakdown.filter((item) => item.code.endsWith('_change')).map((item) => ({
           key: item.code, label: item.label,
@@ -137,13 +163,14 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
           onPage: (next, limit) => set({ page: String(next), size: String(limit) }),
         }} />
     </>}
-    {!history && selected && editing !== 'cost' && <WorkbenchDrawer title={'毛利依据 · ' + selected} onDismiss={() => chooseOrder()}>
+    {!history && selected && !editing && <WorkbenchDrawer title={'毛利依据 · ' + selected} onDismiss={() => chooseOrder()}>
       {detailError ? <Alert type="error" showIcon message={detailError} /> : detailValue ? <>
         <Space wrap>
           <Tag>{basisNames[detailValue.basis]}</Tag>
           <Tag>{detailValue.include_expedite ? '分摊加急费' : '不分摊加急费'}</Tag>
           <Link to={scopedBusinessLink('/analysis/overview', new URLSearchParams({ sales_order_no: selected }), workspaceId)}>查看经营原单</Link>
           {!historical && context.allows('margin:write') && <Button type="primary" onClick={() => edit('cost')}>补录成本</Button>}
+          {canEditPolicy && <Button onClick={() => edit('snapshot')}>封存月度依据</Button>}
         </Space>
         {detailValue.reasons.length > 0 && <Alert type="warning" showIcon message={detailValue.reasons.join('、')} />}
         <Descriptions size="small" column={2} items={Object.entries(basisComponents).map(([key, label]) => ({
@@ -154,17 +181,49 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
           {fieldLabels[item.field] ?? item.field} · {item.record_id}{item.batch ? ' · 批次 ' + item.batch : ''}
           {item.reference && <div>{item.reference}</div>}
         </li>)}</ul>
+        {detailValue.status === 'valid' && <RevenueEvidence key={detailValue.fact_version}
+          api={api} row={detailValue} query={detailParams} />}
         {detailValue.proposal_id && context.allows('margin:decide') && <Space direction="vertical" style={{ width: '100%' }}>
           <Link to={scopedBusinessLink('/business/inbox', new URLSearchParams({ kind: 'proposal' }), workspaceId)}>查看待我拍板</Link>
           {proposal.error && <Alert type="error" message={proposal.error} />}
           {proposal.value && <StopCard key={proposal.value.version} card={proposal.value} api={api} channel="web"
             onReceipt={saved} onRefresh={refresh} />}
         </Space>}
-      </> : historical && snapshot.value ? <Alert type="info" message="该月无此订单的毛利依据" /> : <Spin />}
+      </> : detail.value ? <Alert type="info" message="该月无此订单的毛利依据" /> : <Spin />}
     </WorkbenchDrawer>}
-    {!history && editing === 'cost' && detail.value && context.allows('margin:write') && <CostEditor api={api}
-      row={detail.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('毛利依据已保存')} />}
+    {(editing === 'cost' || editing === 'snapshot') && !writable.value && <WorkbenchDrawer title="读取企业生效事实"
+      onDismiss={() => edit(undefined)}>{writable.error ? <Alert type="error" message={writable.error} showIcon /> : <Spin />}</WorkbenchDrawer>}
+    {!history && editing === 'cost' && writable.value && context.allows('margin:write') && <CostEditor api={api}
+      row={writable.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('毛利依据已保存')} />}
+    {!history && editing === 'snapshot' && writable.value && canEditPolicy && <SnapshotEditor api={api}
+      row={writable.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('月度依据已封存')} />}
     {!history && editing === 'policy' && policy.value && canEditPolicy && <PolicyEditor api={api}
       policy={policy.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('企业毛利口径已确认')} />}
+    {!history && editing === 'sources' && canEditPolicy && <MarginSources api={api}
+      close={() => { edit(undefined); refresh(); }} />}
   </div>;
+}
+
+function RevenueEvidence({ api, row, query }: { api: PageContext['api']; row: Row; query: URLSearchParams }) {
+  const [page, setPage] = useState(0);
+  const params = new URLSearchParams({
+    basis: row.basis, include_expedite: String(row.include_expedite), policy_version: String(row.policy_version),
+    fact_version: row.fact_version, limit: '20', offset: String(Math.max(0, page - 1) * 20),
+  });
+  for (const field of ['period', 'from', 'to']) {
+    const value = query.get(field);
+    if (value) params.set(field, value);
+  }
+  const result = useResource<Page<Evidence>>(api, page ? orderPath(row.order_no) + '/evidence?' + params : null);
+  return <section aria-label="收入分录">
+    {!page && <Button onClick={() => setPage(1)}>查看收入分录索引</Button>}
+    {result.error && <Alert type="error" showIcon message={result.error} />}
+    {page > 0 && result.pending && <Spin />}
+    {result.value && <>
+      <ul>{result.value.items.map((point, index) => <li key={point.record_id + ':' + index}>
+        {point.record_id} · {point.source} · {amount(point.value)} 元
+      </li>)}</ul>
+      <Pagination current={page} pageSize={20} total={result.value.total} onChange={setPage} showSizeChanger={false} />
+    </>}
+  </section>;
 }

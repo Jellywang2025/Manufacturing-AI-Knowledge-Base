@@ -1,24 +1,32 @@
 """全选段回读及迁厂容量取样夹具。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from json import dumps
 from time import perf_counter
 
 import pytest
-from sqlalchemy import insert, text
+from fastapi import FastAPI
+from sqlalchemy import insert, text, update
 from sqlalchemy.orm import Session
 
 from app.modules.fde_checklist.models import ChecklistItem
 from app.modules.system.models import Role, RolePermission
+from app.spec07_ports import ConnectorDefinition
+from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_spec07_margin_behavior import sampling_log
 from tests.test_spec07_margin_protected import DIRECTOR, POLICY
 from tests.test_spec07_transfer_protected import (  # noqa: F401
     EXPORTS,
+    HISTORY,
     SECTIONS,
     TransferCase,
     apply,
     exported,
     huaxing_fixture,
     preview,
+    race_commits,
     transfer,
+    upload,
 )
 from tests.test_system_contract import (
     EMPLOYEE_PASSWORD,
@@ -26,10 +34,72 @@ from tests.test_system_contract import (
     create_department,
     create_employee,
     create_role,
+    create_workspace,
     employee_payload,
     headers,
     login,
 )
+
+
+def test_ac05_freely_named_config_and_empty_guide_are_safe_to_export(transfer: TransferCase) -> None:  # noqa: F811
+    probe = "REPAIR-TRANSFER-INTERNAL-QUOTE-CANARY"
+    with transfer.source.sessions.begin() as db:
+        db.add_all([
+            ChecklistItem(workspace_id=transfer.source.workspace, title=probe, guide="", stage_code="quality"),
+            ChecklistItem(workspace_id=transfer.source.workspace, title=probe, guide=probe, stage_code="quality"),
+        ])
+    content, response = exported(transfer.client, transfer.source.admin, ["milestones"])
+    assert probe not in response.text
+    definitions = content["sections"]["milestones"]
+    assert len({item["code"] for item in definitions}) == len(definitions)
+
+
+def test_ac05_uninstalled_connector_definition_is_refused_at_preview(transfer: TransferCase) -> None:  # noqa: F811
+    data = (b'{"schema_version":1,"sections":{"industry":{"packs":[],"connectors":'
+            b'[{"code":"other","kind":"unsupported-vendor","version":1,"fields":{"amount":"number"}}]}}}')
+    response = upload(transfer.client, transfer.target, data)
+    assert_status(response, 422)
+    assert "unsupported-vendor" not in response.text
+
+
+def test_ac05_preview_can_resume_in_its_target_workspace(transfer: TransferCase) -> None:  # noqa: F811
+    _, package = exported(transfer.client, transfer.source.admin, ["roles"])
+    staged = preview(transfer.client, transfer.target, package.content)
+    path = "/api/v1/transfer-pack/previews/" + str(staged["id"])
+    resumed = transfer.client.get(path, headers=transfer.target)
+    assert_status(resumed, 200)
+    assert resumed.json() == staged
+    assert_status(transfer.client.get(path, headers=transfer.source.admin), 404)
+
+
+def test_ac05_connectors_can_bind_only_matching_target_configuration(
+    transfer: TransferCase, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    app = transfer.client.app
+    assert isinstance(app, FastAPI)
+
+    class ConfiguredPort:
+        def template_fields(self, db, context):
+            return {"feishu_bitable": {"amount": "number"}}
+
+        def definitions(self, db, context):
+            return [ConnectorDefinition(code="local-ledger", kind="feishu_bitable",
+                                        version=13, fields={"amount": "number"})]
+
+    monkeypatch.setattr(app.state, "external_actions", ConfiguredPort())
+    data = (b'{"schema_version":1,"sections":{"industry":{"packs":[],"connectors":'
+            b'[{"code":"exported-ledger","kind":"feishu_bitable","version":1,"fields":{"amount":"number"}}]}}}')
+    staged = preview(transfer.client, transfer.target, data)
+    assert_status(apply(transfer.client, transfer.target, staged), 200)
+    root = "/api/v1/transfer-pack/connector-templates"
+    template = transfer.client.get(root, headers=transfer.target).json()[0]
+    assert template["status"] == "pending_binding" and template["bound_code"] is None
+    path = root + "/exported-ledger/binding"
+    assert_status(transfer.client.put(path, headers=transfer.source.admin, json={"target_code": "local-ledger"}), 404)
+    assert_status(transfer.client.put(path, headers=transfer.target, json={"target_code": "unknown"}), 422)
+    accepted = transfer.client.put(path, headers=transfer.target, json={"target_code": "local-ledger"})
+    assert_status(accepted, 200)
+    assert accepted.json() == {"code": "exported-ledger", "bound_code": "local-ledger", "status": "configured"}
 
 
 def test_ac05_native_configuration_sections_import_as_local_config(transfer: TransferCase) -> None:  # noqa: F811
@@ -80,7 +150,7 @@ def test_ac05_margin_policy_is_portable_as_a_draft_until_local_signoff(transfer:
 
 
 def stage_transfer_sample(db: Session, workspace: int) -> None:
-    """加入 1,000 项稳定业务编号配置，接近 10 MiB，保留已有沙箱资料探针。"""
+    """加入 1,000 项配置及不可迁出的自由文本探针。"""
     role_ids = db.scalars(insert(Role).returning(Role.id), [
         {"workspace_id": workspace, "code": f"perf-role-{index:04}", "name": f"质检权限模板 {index}",
          "data_scope": "DEPT_ONLY"}
@@ -91,7 +161,8 @@ def stage_transfer_sample(db: Session, workspace: int) -> None:
     ])
     db.execute(insert(ChecklistItem), [
         {"workspace_id": workspace, "stage_code": "quality", "title": f"质检实施节点 {index}",
-         "guide": "请核对投产条件。" * 600, "tool_path": "/data/quality", "sort_order": 1000 + index}
+         "guide": "PERF-PRIVATE-NOTE-REPAIR1 " + "请核对投产条件。" * 600,
+         "tool_path": "/data/quality", "sort_order": 1000 + index}
         for index in range(700)
     ])
 
@@ -118,23 +189,130 @@ def test_ac05_pg_transfer_sample(transfer: TransferCase) -> None:  # noqa: F811
             pytest.skip("通过仓库独占 PostgreSQL 插件运行")
         stage_transfer_sample(db, transfer.source.workspace)
     client = transfer.client
-    began = perf_counter()
-    result = client.post(EXPORTS, headers=transfer.source.admin, json={"sections": ["roles", "milestones"]})
-    assert_status(result, 201)
-    download = client.get(f"{EXPORTS}/{result.json()['id']}/download", headers=transfer.source.admin)
-    assert_status(download, 200)
-    sampling_log("导出首次取样", [perf_counter() - began])
-    assert 9 * 1024 * 1024 < len(download.content) <= 10 * 1024 * 1024
-    data = download.json()["sections"]
-    assert sum(row["code"].startswith("perf-role-") for row in data["roles"]) == 300
-    assert sum(row["title"].startswith("质检实施节点") for row in data["milestones"]) == 700
-    began = perf_counter()
-    change = preview(client, transfer.target, download.content)
-    sampling_log("预览首次取样", [perf_counter() - began])
-    began = perf_counter()
-    result = apply(client, transfer.target, change)
-    assert_status(result, 200)
-    sampling_log("应用首次取样", [perf_counter() - began])
-    assert result.json()["status"] == "applied"
-    target, _ = exported(client, transfer.target, ["roles", "milestones"])
-    assert target["sections"] == data
+    samples: dict[str, list[float]] = {key: [] for key in (
+        "导出", "首次预览", "首次应用及回读", "重导预览", "重导应用", "冲突预览", "冲突拒绝",
+    )}
+    for index in range(105):
+        elapsed: dict[str, float] = {}
+        start = perf_counter()
+        package, download = exported(client, transfer.source.admin, ["roles", "milestones"])
+        elapsed["导出"] = perf_counter() - start
+        data = package["sections"]
+        assert len(download.content) <= 10 * 1024 * 1024 and "PERF-PRIVATE-NOTE-REPAIR1" not in download.text
+        assert sum(row["code"].startswith("perf-role-") for row in data["roles"]) == 300
+        assert sum(1000 <= row["sort_order"] < 1700 for row in data["milestones"]) == 700
+        # 空白是标准 JSON 文件格式的合法输入。探测 10 MiB 解析上界，不把空白计作业务配置。
+        payload = download.content.ljust(10 * 1024 * 1024, b" ")
+        workspace = create_workspace(client, transfer.source.token, f"transfer-perf-{index}", "迁厂性能目标")["id"]
+        target = headers(transfer.source.token, workspace)
+        start = perf_counter()
+        change = preview(client, target, payload)
+        elapsed["首次预览"] = perf_counter() - start
+        start = perf_counter()
+        result = apply(client, target, change)
+        assert_status(result, 200)
+        assert result.json()["status"] == "applied"
+        assert exported(client, target, ["roles", "milestones"])[0]["sections"] == data
+        elapsed["首次应用及回读"] = perf_counter() - start
+        start = perf_counter()
+        repeated = preview(client, target, download.content)
+        elapsed["重导预览"] = perf_counter() - start
+        start = perf_counter()
+        unchanged = apply(client, target, repeated)
+        assert_status(unchanged, 200)
+        assert unchanged.json()["status"] == "unchanged"
+        elapsed["重导应用"] = perf_counter() - start
+        data["roles"][0]["name"] = "财务查阅模板"
+        altered = dumps(package, ensure_ascii=False).encode()
+        start = perf_counter()
+        conflict = preview(client, target, altered)
+        elapsed["冲突预览"] = perf_counter() - start
+        assert conflict["conflicts"]
+        start = perf_counter()
+        assert_status(apply(client, target, conflict), 409)
+        elapsed["冲突拒绝"] = perf_counter() - start
+        if index >= 5:
+            for label, seconds in elapsed.items():
+                samples[label].append(seconds)
+    for key, values in samples.items():
+        sampling_log(key, values, budgets=(8, 12, 15) if "应用" in key else (3, 4, 5))
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_ac05_pg_transfer_history_pages_sample(transfer: TransferCase) -> None:  # noqa: F811
+    with transfer.source.sessions.begin() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("通过仓库独占 PostgreSQL 插件运行")
+        actor = transfer.source.seed["accounts"][0]["user_id"]
+        stage_transfer_history_sample(db, transfer.source.workspace, actor)
+        stage_transfer_history_sample(db, int(transfer.target["X-Workspace-Id"]), actor)
+    for label, filters in (
+        ("历史首屏", {"limit": 20}),
+        ("历史状态时间筛选", {"limit": 20, "status": "exported",
+          "from": "2026-01-01T00:00:00Z", "to": "2026-01-03T00:00:00Z"}),
+        ("历史翻页", {"limit": 20, "offset": 20000}),
+    ):
+        measured = []
+        for index in range(105):
+            start = perf_counter()
+            response = transfer.client.get(HISTORY, headers=transfer.source.admin, params=filters)
+            elapsed = perf_counter() - start
+            assert_status(response, 200)
+            page = response.json()
+            assert page["total"] == 100_000 and len(page["items"]) == 20
+            assert page["items"][0]["id"] == 100_000 - int(filters.get("offset", 0))
+            if index >= 5:
+                measured.append(elapsed)
+        sampling_log(label, measured, budgets=(0.8, 0.95, 1))
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_ac05_pg_ordinary_milestone_edit_invalidates_waiting_apply(transfer: TransferCase) -> None:  # noqa: F811
+    sessions = transfer.source.sessions
+    if sessions.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("通过仓库独占 PostgreSQL 插件运行")
+    _, package = exported(transfer.client, transfer.source.admin, ["milestones", "roles"])
+    staged = preview(transfer.client, transfer.target, package.content)
+    workspace = int(transfer.target["X-Workspace-Id"])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with sessions.begin() as holder:
+            holder.execute(update(ChecklistItem).where(ChecklistItem.workspace_id == workspace)
+                           .values(guide="正在由普通写入者维护的目标厂指引"))
+            waiting = pool.submit(apply, transfer.client, transfer.target, staged)
+            wait_for_blocked_session(sessions, backend_pid(holder))
+        assert_status(waiting.result(timeout=10), 409)
+    roles, _ = exported(transfer.client, transfer.target, ["roles"])
+    assert roles["sections"]["roles"] == []
+
+
+@pytest.mark.slow
+@pytest.mark.system_postgres
+def test_ac05_pg_same_preview_100_concurrent_pairs(transfer: TransferCase) -> None:  # noqa: F811
+    if transfer.source.sessions.kw["bind"].dialect.name != "postgresql":
+        pytest.skip("通过仓库独占 PostgreSQL 插件运行")
+    samples: dict[int, list[float]] = {200: [], 409: []}
+    for number in range(105):
+        config = {"schema_version": 1, "sections": {"roles": [{
+            "code": f"race-role-{number:03}", "name": "质检查阅模板",
+            "data_scope": "DEPT_ONLY", "permissions": ["knowledge:read"],
+        }]}}
+        sheet = preview(transfer.client, transfer.target, dumps(config).encode())
+
+        def submit(form=sheet, measured=number >= 5):
+            start = perf_counter()
+            response = apply(transfer.client, transfer.target, form)
+            if measured and response.status_code in samples:
+                samples[response.status_code].append(perf_counter() - start)
+            return response
+
+        first, second = race_commits(transfer.source.sessions, submit)
+        assert_status(first, 200)
+        assert first.json()["status"] == "applied"
+        assert_status(second, 409)
+    assert len(samples[200]) == len(samples[409]) == 100
+    roles, _ = exported(transfer.client, transfer.target, ["roles"])
+    assert sum(item["code"].startswith("race-role-") for item in roles["sections"]["roles"]) == 105
+    for status, values in samples.items():
+        sampling_log(f"迁厂预览并发 HTTP {status}", values, budgets=(1, 1.5, 2))
