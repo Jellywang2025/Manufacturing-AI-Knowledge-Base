@@ -65,36 +65,44 @@ def original(
         return None
     with read_landed_catalog(db, context) as landed:
         source = AnalyticsWarehouse(landed, context, mapping)
-        key = "sales_order_no"
-        values = {number} if number else set()
-        if customer and not number:
-            key = "customer_no"
+        selectors: list[tuple[str, set[str]]] = []
+        if number:
+            selectors.append(("sales_order_no", {number}))
+        elif customer:
+            customer_keys = set()
             for binding in source.bindings("customers"):
                 if source.usable(binding, {"customer_no", "customer_name"}):
                     no, name = (binding.fields[field] for field in ("customer_no", "customer_name"))
-                    values.update(text_value(row[0]) for row in source.scan(
+                    customer_keys.update(text_value(row[0]) for row in source.scan(
                         binding, (no,), relation=(name, {customer}), within_scope=False,
                     ))
-        if not values:
-            return None
-        matched = []
+            customer_keys.discard("")
+            if customer_keys:
+                selectors.append(("customer_no", customer_keys))
+            selectors.append(("consignee_name", {customer}))
+        matched = {}
         for binding in source.bindings("sales_orders"):
-            if not source.usable(binding, {key, "sales_order_no", "contract_no"}):
+            if not source.usable(binding, {"sales_order_no", "contract_no"}):
                 continue
             fields = binding.fields
             source_table = landed.tables[binding.source.table_name]
             names = ("sales_order_no", "contract_no", "owner_user_id", "department_id")
             available = [name for name in names if fields.get(name) in source_table.columns]
-            for batch, record, position, proof, *items in source.scan(
-                binding, ("ingest_batch_id", "raw_doc_no", *(fields[name] for name in available)),
-                relation=(fields[key], values), identity=True, fingerprint=True,
-            ):
-                matched.append((batch, record, position, proof, dict(zip(available, items, strict=True))))
-                if len(matched) > 1:
-                    return None
+            columns = ("ingest_batch_id", "raw_doc_no", *(fields[name] for name in available))
+            for key, values in selectors:
+                if fields.get(key) not in source_table.columns:
+                    continue
+                for batch, record, position, proof, *items in source.scan(
+                    binding, columns, relation=(fields[key], values), identity=True, fingerprint=True,
+                ):
+                    data = dict(zip(available, items, strict=True))
+                    identity = (binding.source.table_name, batch, position, data["sales_order_no"], data["contract_no"])
+                    matched[identity] = batch, record, position, proof, data
+                    if len(matched) > 1:
+                        return None
         if not matched:
             return None
-        batch, record, position, proof, values_by_name = matched[0]
+        batch, record, position, proof, values_by_name = next(iter(matched.values()))
         order = text_value(values_by_name["sales_order_no"])
         contract = text_value(values_by_name["contract_no"])
         if (

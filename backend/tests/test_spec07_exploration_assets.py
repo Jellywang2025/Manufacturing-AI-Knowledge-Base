@@ -194,3 +194,40 @@ def test_release_rejects_changed_landed_batch_after_verified_read(site: Site) ->
     with site.app.state.session_factory() as db, pytest.raises(HTTPException) as blocked:
         deliver(db)
     assert blocked.value.status_code == 409
+
+
+def test_draft_resolves_exact_consignee_with_order_scope_and_deduplication(site: Site) -> None:
+    order = "TEST-CONSIGNEE-01"
+    consignee = "样例华南设备"
+    chair = site.sign_in("老板")
+    sales = site.sign_in("销售专员")
+    columns = ["sales_order_no", "contract_no", "customer_no", "consignee_name"]
+    land_sheet(site.client, site.admin, "sales_orders", columns, [(order, "HX-HT001", "HX-C01", consignee)])
+    with site.app.state.session_factory.begin() as db:
+        mapping = active_mapping_record(db, site.id)
+        assert mapping is not None
+        draft = deepcopy(mapping.draft)
+        bindings = draft["bindings"]
+        assert isinstance(bindings, list)
+        for binding in bindings:
+            if binding["object"] == "sales_orders":
+                binding["fields"]["consignee_name"] = "consignee_name"
+        mapping.draft = draft
+
+    def lookup(auth, name):
+        form = site.question(f"请起草{name}的暂停发货提案")
+        response = site.client.post(QUERY, headers=auth, json=form)
+        assert_status(response, 200)
+        return response.json()["draft"]
+
+    assert lookup(chair, consignee)["order_no"] == order
+    assert lookup(chair, "样例华南") is None
+    assert lookup(sales, consignee) is None
+    # 客户与收货人命中同一物理原单时只算一次，签约方及合同编号保持原值。
+    land_sheet(site.client, site.admin, "customers", ["customer_no", "customer_name"], [("TEST-C-01", "样例物流收货")])
+    land_sheet(site.client, site.admin, "sales_orders", columns,
+               [("TEST-CONSIGNEE-02", "HX-HT001", "TEST-C-01", "样例物流收货")])
+    assert lookup(chair, "样例物流收货")["order_no"] == "TEST-CONSIGNEE-02"
+    land_sheet(site.client, site.admin, "sales_orders", columns,
+               [("TEST-CONSIGNEE-03", "HX-HT001", "HX-C01", "样例物流收货")])
+    assert lookup(chair, "样例物流收货") is None
