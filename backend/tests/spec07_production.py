@@ -177,7 +177,8 @@ def journey(client: Client, admin: str, folder: Path, record: Case) -> None:
     assert not scoped["work_orders"] and Decimal(scoped["kpis"]["unallocated_production_quantity"]) == 0
     mark("C")
     status = read(client, fde, "/services/mcp/readiness")
-    assert status["status"] == "yellow" and "HX-SH002" in str(status)
+    assert status["status"] == "yellow"
+    assert any(w["code"] == "missing_receipt_date" and "HX-SH002" in w["message"] for w in status["warnings"])
     check_published_margin(client, fde, chair, accounts["老板"]["user_id"], status)
     settlement(client, chair, finance, details, day)
     drafts = read(client, fde, f"/workspaces/{workspace}/history?category=governance_drafts")
@@ -185,7 +186,10 @@ def journey(client: Client, admin: str, folder: Path, record: Case) -> None:
     mark("F")
     repair_signoff(client, sales, fde, day)
     status = read(client, fde, "/services/mcp/readiness")
-    assert status["status"] == "yellow" and "MO-088" in str(status) and "HX-SH002" not in str(status)
+    assert status["status"] == "yellow"
+    warnings = {item["code"]: item["message"] for item in status["warnings"]}
+    assert "MO-088" in warnings["missing_production_allocation"]
+    assert "未结案" in warnings["missing_receipt_date"] and "HX-SH002" not in warnings["missing_receipt_date"]
     mark("B")
     activate_ruling(client, chair, seed["ruling_card_id"], day)
     report = assert_case_export(client, chair, day)

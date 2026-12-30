@@ -172,11 +172,11 @@ def test_transfer_apply(lab: Lab) -> None:
     pairs.check()
 
 
-def sample_orders(lab: Lab, seed: Case, count: int) -> list[str]:
+def sample_orders(lab: Lab, seed: Case, count: int, prefix: str = "TEST") -> list[str]:
     workspace = seed["workspace"]["id"]
     origin = lab.as_role(seed, "销售专员")
     profile = lab.get(f"{API}/auth/me", origin)
-    numbers = [f"SO-TEST-{i:04}" for i in range(count)]
+    numbers = [f"SO-{prefix}-{i:04}" for i in range(count)]
     land_sheet(lab.client, headers(lab.admin, workspace), "sales_orders", [
         "sales_order_no", "contract_no", "opportunity_no", "customer_no", "product_code",
         "order_quantity", "order_amount", "promised_date", "owner_user_id", "department_id",
