@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
@@ -19,6 +19,8 @@ class DraftSource(Base):
     actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     mapping_id: Mapped[int] = mapped_column(ForeignKey("ontology_mapping_version.id"))
     batch_id: Mapped[int] = mapped_column(ForeignKey("ingestion_batch.id"))
+    source_position: Mapped[int] = mapped_column(BigInteger)
+    source_proof: Mapped[str] = mapped_column(String(64))
     owner_id: Mapped[int | None]
     dept_id: Mapped[int | None]
     order_no: Mapped[str] = mapped_column(String(120))
@@ -37,6 +39,7 @@ class ExplorationAsset(Base):
     __table_args__ = (
         Index("ix_exploration_asset_page", "workspace_id", "actor_id", "updated_at", "id"),
         Index("ix_exploration_asset_status", "workspace_id", "actor_id", "status", "updated_at", "id"),
+        Index("ix_exploration_monitor_due", "kind", "status", "next_run_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -50,6 +53,9 @@ class ExplorationAsset(Base):
     path: Mapped[JsonObject] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_run_status: Mapped[str | None] = mapped_column(String(16))
 
 
 class AssetEvent(Base):

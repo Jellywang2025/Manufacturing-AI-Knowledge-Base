@@ -10,6 +10,7 @@ from app.decision_ports import fresh_actor
 from app.infra.db import db_session
 from app.modules.exploration.authority import DENIED, ExploreContext
 from app.modules.exploration.planning import DRAFT, READ
+from app.modules.exploration.reads import ROUND_SECONDS, TIMEOUT, expired, statement_budget
 from app.modules.exploration.service import Complete, Exploration
 from app.modules.system.audit import audit
 from app.spec07_ports import DraftInput, ExploreInput, JsonObject
@@ -40,7 +41,9 @@ async def plan(
     response.headers["Cache-Control"] = "private, no-store"
     require(context, READ)
     authority = WebAuthority.capture(context)
-    return await runtime(request).plan(context, form, authority.recheck)
+    return await runtime(request).plan(
+        context, form, authority.recheck, deadline=request.state.exploration_started + 3,
+    )
 
 
 @router.post("/query")
@@ -50,9 +53,22 @@ async def query(
     response.headers["Cache-Control"] = "private, no-store"
     require(context, READ)
     authority = WebAuthority.capture(context)
-    callback = await runtime(request).prepare(context, form, recheck=authority.recheck)
+    deadline = request.state.exploration_started + ROUND_SECONDS
+    callback = await runtime(request).prepare(context, form, recheck=authority.recheck, deadline=deadline)
+
+    def release(db: Session) -> JsonObject:
+        try:
+            with statement_budget(db, deadline):
+                return finalize(db, callback)
+        except Exception as error:
+            if not expired(error):
+                raise
+            db.rollback()
+            return {"status": "timeout", "plan": [], "answer": TIMEOUT, "metrics": [],
+                    "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
+
     async with db_session(request) as db:
-        return await run_in_threadpool(finalize, db, callback)
+        return await run_in_threadpool(release, db)
 
 
 @router.post("/drafts", status_code=201)
@@ -60,20 +76,27 @@ async def draft(
     request: Request, response: Response, context: ExploreContext, form: DraftInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
+    deadline = request.state.exploration_started + 1
 
     def write(db: Session, callback: Complete) -> JsonObject:
         try:
-            return finalize(db, callback)
+            with statement_budget(db, deadline):
+                return finalize(db, callback)
         except DBAPIError as error:
             db.rollback()
+            if expired(error):
+                raise HTTPException(503, TIMEOUT) from None
             if not isinstance(error, IntegrityError) and getattr(error.orig, "sqlite_errorcode", 0) not in {5, 517}:
                 raise
             raise HTTPException(409, "草稿正在处理，请重新核对状态") from None
+        except TimeoutError:
+            db.rollback()
+            raise HTTPException(503, TIMEOUT) from None
 
     try:
         require(context, DRAFT)
         check = partial(fresh_actor, initial=context, permission=DRAFT, enterprise_only=True)
-        callback = await runtime(request).prepare(context, form, recheck=check)
+        callback = await runtime(request).prepare(context, form, recheck=check, deadline=deadline)
         async with db_session(request) as db:
             return await run_in_threadpool(write, db, callback)
     except HTTPException:

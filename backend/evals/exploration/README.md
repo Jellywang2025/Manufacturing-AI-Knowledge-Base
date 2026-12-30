@@ -6,15 +6,15 @@
 
 ## 受控协议组
 
-从集成后的 `backend` 执行，产物指向本次独占目录。命令使用当前已锁定的虚拟环境。
+从集成后的 `backend` 执行，产物指向本次独占目录。命令使用当前已锁定的虚拟环境和父会话调度的独占 PG16。
 
 ```powershell
 $env:MAKB_EXPLORATION_REPORT_DIR = 'E:\Temp\ai-coding\Manufacturing-AI-Knowledge-Base-0.0.7\eval-controlled'
 $env:MAKB_EXPLORATION_MODEL_MODE = 'controlled'
-uv run --frozen --no-sync pytest -p no:cacheprovider tests/test_spec07_exploration_golden.py -q --tb=short
+uv run --frozen --no-sync pytest -p no:cacheprovider -p tests.test_system_04a_postgres tests/test_spec07_exploration_golden.py -q --tb=short
 ```
 
-要复验单组，可在节点后缀指定 `[phase1]` 或 `[formal]`。需要真实 PostgreSQL 时使用仓库 `-p tests.test_system_04a_postgres` 及已调度的隔离 `MAKB_SYSTEM_TEST_POSTGRES_URL`，在同一命令指定全部测试节点。发布前应另按规格统计生产常驻栈分位数、用安装版浏览器跑同案，并在实际 MCP 客户端重放受控协议。
+要复验单组，可在节点后缀指定 `[phase1]` 或 `[formal]`。使用已调度的隔离 `MAKB_SYSTEM_TEST_POSTGRES_URL`。用例检查 PostgreSQL 主版本为 16。补充旅程单列五道用例，覆盖跨月差额、继承口径、待办与 STOP 预览混问，以及同一机密原件对财务可读、对销售不可读。补充旅程保留自身回执，阶段一和正式组仍使用原分母。发布前另按规格统计生产常驻栈分位数、用安装版浏览器跑同案，并在实际 MCP 客户端重放受控协议。
 
 ## 真实模型
 

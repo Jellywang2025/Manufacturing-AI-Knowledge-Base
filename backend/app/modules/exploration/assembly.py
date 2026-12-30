@@ -6,6 +6,7 @@ from app.modules.exploration.orders import DRAFT_CREATED, AssistantStopSource
 from app.modules.exploration.planning import DRAFT, READ, SAVE
 from app.modules.exploration.router import router
 from app.modules.exploration.service import Exploration
+from app.modules.exploration.worker import AUDIT_ACTION as MONITOR_RUN
 
 ROUTERS = (router, assets_router)
 PERMISSIONS = {
@@ -18,6 +19,7 @@ AUDIT_ACTIONS = {
     DENIED: "拒绝经营查证写入",
     ASSET_CREATED: "保存经营查证路径",
     ASSET_UPDATED: "修改经营监控卡片",
+    MONITOR_RUN: "定期重查经营监控卡片",
 }
 
 

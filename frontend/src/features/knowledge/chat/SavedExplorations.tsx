@@ -1,39 +1,62 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
 import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { assetsPath, post, workspaceUrl, type Asset, type Entry, type Page, type Result } from './exploration-api';
 
-const statusNames: Record<string, string> = { active: '启用', disabled: '停用', pending: '待启用' };
+const statusNames: Record<string, string> = {
+  active: '启用', disabled: '停用', pending: '待启用', returned: '已退回', declined: '未启用',
+};
 const pageSize = 10;
+const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+function calendarEdge(value: string, end = false) {
+  if (!datePattern.test(value)) return undefined;
+  const time = new Date(value + (end ? 'T23:59:59.999+08:00' : 'T00:00:00+08:00'));
+  return Number.isFinite(time.getTime()) ? time.toISOString() : undefined;
+}
+
+function positive(raw: string | null) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
 
 export function SavedExplorations({ api, workspace, revision, onRun }: {
   api: Api; workspace?: number; revision: number; onRun: (result: Result) => void;
 }) {
-  const [filter, setFilter] = useState({ q: '', status: '', from: '', to: '' });
-  const [active, setActive] = useState(filter);
-  const [offset, setOffset] = useState(0);
+  const [route, setRoute] = useSearchParams();
+  function change(values: Record<string, string | undefined>) {
+    setRoute((value) => {
+      const next = new URLSearchParams(value);
+      for (const [key, item] of Object.entries(values)) {
+        if (item) next.set('explore.' + key, item);
+        else next.delete('explore.' + key);
+      }
+      return next;
+    }, { replace: true });
+  }
+  const active = Object.fromEntries(['q', 'status', 'from', 'to'].map((key) => [key, route.get('explore.' + key) ?? '']));
+  const [filter, setFilter] = useState(active);
+  const offset = positive(route.get('explore.offset')) ?? 0;
   const [refresh, setRefresh] = useState(0);
   const [edit, setEdit] = useState<number>();
-  const [history, setHistory] = useState<number>();
+  const history = positive(route.get('explore.history'));
   const [pending, setPending] = useState<number>();
   const [error, setError] = useState('');
   const controller = useRef<AbortController>(null);
   useEffect(() => () => controller.current?.abort(), []);
-  const entries = Object.entries(active).filter(([, value]) => Boolean(value)).map(([key, value]) => [
-    key, key === 'from' || key === 'to'
-      ? new Date(value + (key === 'from' ? 'T00:00:00+08:00' : 'T23:59:59.999+08:00')).toISOString()
-      : value,
-  ]);
+  const entries = Object.entries(active).flatMap(([key, value]) => {
+    const parameter = key === 'from' || key === 'to' ? calendarEdge(value, key === 'to') : value;
+    return parameter ? [[key, parameter]] : [];
+  });
   const query = new URLSearchParams([...entries, ['offset', String(offset)], ['limit', String(pageSize)]]);
   const list = useResource<Page<Asset>>(api, assetsPath + '?' + query, revision + refresh);
 
   function apply(event: FormEvent) {
     event.preventDefault();
-    setOffset(0);
-    setActive(filter);
+    change({ ...filter, offset: undefined });
   }
 
   function run(id: number) {
@@ -64,6 +87,10 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
     <ResourceState state={list}>{(value) => <>
       {value.items.length ? <ul className="exploration-assets">{value.items.map((item) => <li key={item.id}>
         <span>{item.title} · {item.kind === 'guide' ? '指导书' : '监控卡片'} · {statusNames[item.status] ?? item.status}</span>
+        {item.last_run_at && <span>最近查证 <time dateTime={item.last_run_at}>
+          {new Date(item.last_run_at).toLocaleString('zh-CN')}</time>
+          {(['ok', 'partial'].includes(item.last_run_status ?? '')) ? ' · 已完成' : ' · 待重新查证'}
+        </span>}
         <div className="knowledge-actions">
           {item.kind === 'monitor' && <>
             {item.status === 'active' && <Button disabled={pending !== undefined} onClick={() => run(item.id)}>
@@ -73,15 +100,15 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
           {item.guide_id && <Link to={workspaceUrl('/knowledge/rule-assets', workspace, {
             ruleTab: 'guide', asset: String(item.guide_id),
           })}>指导书详情</Link>}
-          <Button onClick={() => setHistory(item.id)}>历史</Button>
+          <Button onClick={() => change({ history: String(item.id) })}>历史</Button>
         </div>
       </li>)}</ul> : <p className="muted">当前筛选下没有保存的查证路径。</p>}
-      <Pager offset={offset} total={value.total} change={setOffset} />
+      <Pager offset={offset} total={value.total} change={(next) => change({ offset: next ? String(next) : undefined })} />
     </>}</ResourceState>
     {edit !== undefined && <AssetEditor key={edit} api={api} id={edit} close={() => setEdit(undefined)} changed={() => {
       setEdit(undefined); setRefresh((value) => value + 1);
     }} />}
-    {history !== undefined && <AssetHistory key={history} api={api} id={history} close={() => setHistory(undefined)} />}
+    {history !== undefined && <AssetHistory key={history} api={api} id={history} close={() => change({ history: undefined })} />}
   </Panel>;
 }
 
@@ -140,9 +167,16 @@ function AssetForm({ api, row, close, changed }: {
 function AssetHistory({ api, id, close }: { api: Api; id: number; close: () => void }) {
   const [offset, setOffset] = useState(0);
   const [status, setStatus] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [entry, setEntry] = useState<number>();
   const url = `${assetsPath}/${id}/history`;
-  const records = useResource<Page<Entry>>(api, `${url}?limit=${pageSize}&offset=${offset}${status ? '&status=' + status : ''}`);
+  const filters = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
+  if (status) filters.set('status', status);
+  const start = calendarEdge(from), end = calendarEdge(to, true);
+  if (start) filters.set('from', start);
+  if (end) filters.set('to', end);
+  const records = useResource<Page<Entry>>(api, `${url}?${filters}`);
   const detail = useResource<Entry>(api, entry === undefined ? null : `${url}/${entry}`);
   return <WorkbenchDrawer title="查证资产历史" onDismiss={close}>
     <Field label="状态"><select value={status} onChange={(event) => {
@@ -151,6 +185,10 @@ function AssetHistory({ api, id, close }: { api: Api; id: number; close: () => v
       <option value="">全部</option>
       {Object.entries(statusNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
     </select></Field>
+    <Field label="开始时间"><input type="date" value={from} max={to || undefined}
+      onChange={(event) => { setFrom(event.target.value); setOffset(0); setEntry(undefined); }} /></Field>
+    <Field label="结束时间"><input type="date" value={to} min={from || undefined}
+      onChange={(event) => { setTo(event.target.value); setOffset(0); setEntry(undefined); }} /></Field>
     <ResourceState state={records}>{(data) => <>
       {data.items.length ? <ul>{data.items.map((row) => <li key={row.id}>
         <Button onClick={() => setEntry(row.id)} aria-pressed={row.id === entry}>

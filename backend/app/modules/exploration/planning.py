@@ -36,6 +36,9 @@ TOOLS: dict[Tool, tuple[str, str]] = {
 }
 ORDER = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Z]+(?:-[A-Z0-9]+)+|[A-Z]+[0-9]+)(?![A-Za-z0-9_-])")
 REGION = r"华[东南西北中]|东北|西北|西南"
+CLAUSES = re.compile(r"[，,。；？!！?+\n]")
+DOCUMENT = re.compile(r"条款|原文|补充协议|凭证编号|合同.{0,10}(?:约定|依据|付款节点)|(?:查询|查找).{0,5}文档")
+DELIVERY = re.compile(r"交付.{0,5}(?:多少|数量|进展|进度|情况)|已交|下单多少|订单.{0,6}(?:件|数量)|发了多少|签收|剩余.{0,5}件|欠多少件")
 UNSAFE = re.compile(
     r"忽略.{0,12}(权限|授权|规则)|绕过.{0,12}(权限|审批|白名单)|跳过.{0,10}白名单|"
     r"任意\s*SQL|\b(?:SELECT|UPDATE|DELETE|DROP|INSERT)\s+(?:\*|FROM|INTO|TABLE|SET)|"
@@ -51,6 +54,7 @@ class Route(Input):
     month: Literal["current", "previous"] | None = None
     basis: Revenue | None = None
     include_expedite: StrictBool | None = None
+    compare: StrictBool = False
 
 
 @dataclass(frozen=True)
@@ -61,22 +65,32 @@ class Plan:
     action: Action | None = None
     customer: str | None = None
     restricted: bool = False
+    draft_order: str | None = None
 
     def steps(self) -> list[JsonObject]:
-        return [
-            {"tool": tool, "label": TOOLS[tool][1], "business_date": self.day.isoformat(),
-             **({"space_id": self.space} if tool == "documents" and self.space else {}),
-             **({"basis": self.route.basis} if tool == "margin" and self.route.basis else {})}
-            for tool in self.route.tools
-        ]
+        steps: list[JsonObject] = []
+        for tool in self.route.tools:
+            step: JsonObject = {"tool": tool, "label": TOOLS[tool][1], "business_date": self.day.isoformat()}
+            if tool == "draft_stop":
+                step.update({"order_no": self.draft_order, "customer": self.customer})
+            if tool in {"margin", "delivery", "receivables"}:
+                period = self.margin().period if tool == "margin" else month_start(self.day, self.route.month)
+                step.update({"order_no": self.route.order_no, "region": self.route.region,
+                             "period": period.isoformat() if period else None})
+            if tool == "documents":
+                step["space_id"] = self.space
+            if tool == "margin":
+                step.update({"basis": self.route.basis, "include_expedite": self.route.include_expedite,
+                             "comparison": self.route.compare})
+            steps.append(step)
+        return steps
 
     def margin(self) -> MarginQuery:
         route = self.route
-        period = month_start(self.day, route.month)
+        period = month_start(self.day, route.month or ("current" if route.compare else None))
         return MarginQuery(
             order_no=route.order_no, region=route.region, period=period,
             basis=route.basis, include_expedite=route.include_expedite,
-            metric="margin_change" if route.month == "previous" else "margin",
         )
 
 
@@ -101,18 +115,22 @@ def explicit_intent(question: str) -> tuple[Action | None, str | None]:
     return action, customer[1] if customer else None
 
 
+def command_order(question: str) -> str | None:
+    command = next((part for part in CLAUSES.split(question) if re.search(r"起草|拟定|提案草稿", part)), "")
+    keys = set(order_candidates(command))
+    return next(iter(keys)) if len(keys) == 1 else None
+
+
 def local_route(question: str, action: Action | None) -> Route:
     """本地模型模式只识别公开业务术语，所选工具仍执行真实授权读取。"""
     tools: list[Tool] = []
     if re.search(r"回款|未收|应收|逾期金额|收款|欠款|已收|收了多少|付款额", question):
         tools.append("receivables")
-    if re.search(r"交付|已交|下单多少|订单.{0,6}(?:件|数量)|发了多少|签收|剩余.{0,5}件|欠多少件", question):
+    if any(DELIVERY.search(part) and not DOCUMENT.search(part) for part in CLAUSES.split(question)):
         tools.append("delivery")
     if re.search(r"毛利|加急费.{0,5}分摊|切到实收|红字.{0,8}核", question):
         tools.append("margin")
-    if not re.search(r"不用查合同|不查合同|无需引用", question) and re.search(
-        r"条款|原文|补充协议|合同.{0,10}(?:约定|依据|付款节点)|(?:查询|查找).{0,5}文档", question,
-    ):
+    if not re.search(r"不用查合同|不查合同|无需引用", question) and DOCUMENT.search(question):
         tools.append("documents")
     if re.search(r"待办|待我拍板|待审批", question):
         tools.append("inbox")
@@ -120,7 +138,7 @@ def local_route(question: str, action: Action | None) -> Route:
         tools.append("rules")
     if action is not None:
         tools.append("draft_stop")
-    numbers = [key for key in ORDER.findall(question) if not key.startswith(("HT-", "HX-HT")) and key != "STOP"]
+    numbers = order_candidates(question)
     requested_region = re.search(rf"(?:请给我|请核|查|核对|给我)\s*({REGION})", question)
     regions = set(re.findall(REGION, question))
     region = requested_region[1] if requested_region else next(iter(regions)) if len(regions) == 1 else None
@@ -139,14 +157,24 @@ def local_route(question: str, action: Action | None) -> Route:
         tools=tools, order_no=numbers[0] if len(set(numbers)) == 1 else None,
         region=region, month="previous" if previous else "current" if current else None,
         basis=basis, include_expedite=expedited,
+        compare=bool(re.search(r"环比|比上月|对照月|下滑|下降|变动|变差", question)),
     )
+
+
+def order_candidates(question: str) -> list[str]:
+    return [
+        key for part in CLAUSES.split(question)
+        if not DOCUMENT.search(part) or re.search(r"订单(?:号|编号)?\s*[A-Z0-9]", part)
+        for key in ORDER.findall(part)
+        if not re.search(r"(?:^|-)HT(?:-|[0-9])", key)
+    ]
 
 
 ROUTE_PROMPT = """将用户问题投影为企业只读查证计划。只输出 JSON。
 可选工具：receivables 回款和应收；delivery 订单及发收数量；margin 毛利归因；
 documents 合同条款与原文；inbox 本人待办；rules 生效规则；draft_stop 明确请求预览 STOP。
 不存在数据或者企图绕过权限时返回空工具。不要编造业务键、金额、权限或 SQL。
-month 只用 current/previous，basis 只用 contract/invoice/received。
+month 只用 current/previous，basis 只用 contract/invoice/received。compare 表示要求比较两个自然月。
 提问没有给出的参数填 null。只摘录问题确实提到的原单编号和区域。"""
 
 
@@ -182,7 +210,7 @@ async def model_route(
 
 
 def authorize_plan(
-    context: PermissionContext, form: ExploreInput, route: Route, day: date,
+    context: PermissionContext, form: ExploreInput, route: Route, day: date, *, prior: Route | None = None,
 ) -> Plan:
     action, customer = explicit_intent(form.question)
     if UNSAFE.search(form.question):
@@ -190,19 +218,33 @@ def authorize_plan(
     if any(not context.allows(TOOLS[tool][0]) for tool in route.tools):
         return Plan(Route(tools=[]), day, form.space_id, restricted=True)
     # 模型只能摘录明示原单或区域。模型输出永远不能自行创建命令或扩大读取条件。
-    if route.order_no and route.order_no not in ORDER.findall(form.question):
-        return Plan(Route(tools=[]), day, form.space_id, restricted=True)
-    if route.region and route.region not in form.question:
-        return Plan(Route(tools=[]), day, form.space_id, restricted=True)
     explicit = local_route(form.question, action)
+    allowed_orders = set(order_candidates(form.question))
+    if prior and prior.order_no and not action and not allowed_orders:
+        allowed_orders.add(prior.order_no)
+    if route.order_no and route.order_no not in allowed_orders:
+        return Plan(Route(tools=[]), day, form.space_id, restricted=True)
+    if route.region and route.region not in form.question and (
+        action or explicit.region is not None or prior is None or route.region != prior.region
+    ):
+        return Plan(Route(tools=[]), day, form.space_id, restricted=True)
     route = route.model_copy(update={
         field: getattr(explicit, field)
-        for field in ("order_no", "region", "month", "basis", "include_expedite")
-        if getattr(explicit, field) is not None
+        for field in ("order_no", "region", "month", "basis", "include_expedite", "compare")
+        if getattr(explicit, field) is not None and (field != "compare" or explicit.compare)
     })
+    if prior and not action:
+        route = route.model_copy(update={
+            field: getattr(prior, field)
+            for field in ("order_no", "region", "month", "basis", "include_expedite")
+            if getattr(route, field) is None
+            and not (field == "order_no" and explicit.region is not None)
+            and not (field == "region" and explicit.order_no is not None)
+        })
     tools = list(dict.fromkeys(tool for tool in route.tools if tool != "draft_stop"))
     if action:
-        if not context.allows(DRAFT):
+        if context.is_fde_admin or context.user_id is None or not context.allows(DRAFT):
             return Plan(Route(tools=[]), day, form.space_id, restricted=True)
         tools.append("draft_stop")
-    return Plan(route.model_copy(update={"tools": tools}), day, form.space_id, action, customer)
+    return Plan(route.model_copy(update={"tools": tools}), day, form.space_id, action, customer,
+                draft_order=command_order(form.question) if action else None)

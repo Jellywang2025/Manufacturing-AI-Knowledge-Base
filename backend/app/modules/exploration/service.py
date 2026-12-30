@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from secrets import token_urlsafe
@@ -20,6 +20,7 @@ from app.modules.exploration.orders import open_draft, require_draft
 from app.modules.exploration.planning import (
     MARGIN_READ,
     READ,
+    TOOLS,
     UNSAFE,
     Plan,
     Route,
@@ -33,13 +34,20 @@ from app.modules.exploration.reads import (
     TIMEOUT,
     Verified,
     business_read,
+    data_stamp,
     expired,
+    proposal_versions,
     read_session,
+    rule_versions,
     shell,
+    statement_budget,
 )
 from app.modules.knowledge import qa_index, qa_material
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.knowledge.contract_projection_service import (
+    lock_contract_confirmation,
+    lock_mapping,
+)
 from app.modules.ontology.facade import ontology_queries
 from app.modules.system.service import effective_model
 from app.spec07_ports import (
@@ -54,6 +62,13 @@ from app.spec07_ports import (
 
 type Command = ExploreInput | MarginQuery | DraftInput
 type Complete = Callable[[Session], JsonObject]
+
+
+def left(deadline: float, *, reserve: float = 0) -> float:
+    remaining = deadline - perf_counter() - reserve
+    if remaining <= 0:
+        raise TimeoutError(TIMEOUT)
+    return remaining
 
 
 @dataclass(frozen=True)
@@ -105,9 +120,9 @@ class Exploration:
         return context
 
     def model_config(
-        self, context: PermissionContext, form: ExploreInput, recheck: Recheck,
+        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, deadline: float,
     ) -> ModelConfig:
-        with self.factory() as db:
+        with self.factory() as db, statement_budget(db, deadline):
             self.check(db, context, recheck, READ)
             if form.space_id is not None:
                 knowledge.space_for(db, context, form.space_id)
@@ -117,66 +132,68 @@ class Exploration:
 
     @contextmanager
     def outbound(
-        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, config: ModelConfig,
+        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, config: ModelConfig, deadline: float,
     ) -> Iterator[None]:
-        if self.model_config(context, form, recheck) != config:
+        if self.model_config(context, form, recheck, deadline) != config:
             raise HTTPException(409, "模型设置已更新，请重新查证")
         yield
 
     async def planning(
-        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, *, seconds: float,
+        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, *, deadline: float,
     ) -> tuple[Plan, ModelConfig, str | None]:
         config = await anyio.to_thread.run_sync(
-            self.model_config, context, form, recheck, abandon_on_cancel=True,
+            self.model_config, context, form, recheck, deadline, abandon_on_cancel=True,
         )
         day = form.business_date or business_date()
         route = local_route(form.question, explicit_intent(form.question)[0])
         limitation = None
         previous = self.path(context, form.follow_up, verified=False) if form.follow_up else None
-        if previous and previous.form.question == form.question:
+        if previous and not previous.verified:
+            if previous.form.question != form.question:
+                raise HTTPException(409, "已展示的查证问题已变化，请重新生成计划")
             if previous.form.space_id != form.space_id or previous.form.business_date != form.business_date:
                 raise HTTPException(409, "问题范围已变化，请重新生成查证计划")
             return previous.plan, config, None
         if not (UNSAFE.search(form.question) or self.gateway.mock_mode or not self.gateway.available(config)):
             try:
-                route = await model_route(
-                    self.gateway, config, form.question, partial(self.outbound, context, form, recheck, config),
-                    seconds=seconds,
-                )
+                # SDK 取消后的观测写入也留在同一轮的时间预算内。
+                with anyio.fail_after(left(deadline, reserve=1.2)):
+                    route = await model_route(
+                        self.gateway, config, form.question,
+                        partial(self.outbound, context, form, recheck, config, deadline),
+                        seconds=left(deadline, reserve=1.1),
+                    )
             except ModelUnavailable:
                 limitation = "模型规划未返回可验证结构，本轮采用可识别的固定业务术语。"
+        prior = None
         if previous and previous.verified and previous.form.space_id == form.space_id:
             # 延续先前明示的原单、地区和口径。高敏意图每次单独确认。
             prior = previous.plan.route
             if not route.tools and explicit_intent(form.question)[0] is None:
                 route = route.model_copy(update={"tools": [tool for tool in prior.tools if tool != "draft_stop"]})
-            route = route.model_copy(update={
-                field: getattr(prior, field)
-                for field in ("region", "month", "basis", "include_expedite")
-                if getattr(route, field) is None
-            })
-            if route.order_no is None and prior.order_no and not route.region:
-                route = route.model_copy(update={"order_no": prior.order_no})
-            # 仅本主体之前核过的作用域可带入，以同一守卫再查。
-            authorized_form = form.model_copy(update={
-                "question": form.question + " " + " ".join(filter(None, (route.order_no, route.region))),
-            })
-        else:
-            authorized_form = form
-        return authorize_plan(context, authorized_form, route, day), config, limitation
+        return authorize_plan(context, form, route, day, prior=prior), config, limitation
 
-    async def plan(self, context: PermissionContext, form: ExploreInput, recheck: Recheck) -> JsonObject:
+    async def plan(
+        self, context: PermissionContext, form: ExploreInput, recheck: Recheck, *, deadline: float | None = None,
+    ) -> JsonObject:
+        deadline = deadline if deadline is not None else perf_counter() + 3
         try:
-            with anyio.fail_after(2.6):
-                plan, _, limitation = await self.planning(context, form, recheck, seconds=3)
-        except TimeoutError:
+            with anyio.fail_after(left(deadline)):
+                plan, _, limitation = await self.planning(context, form, recheck, deadline=deadline)
+        except Exception as error:
+            if not expired(error):
+                raise
             return {"plan": [], "limitations": [TIMEOUT], "follow_up": None}
         if plan.restricted:
             return {"plan": [], "limitations": ["当前权限不能查证所问范围。"], "follow_up": None}
         return {
             "plan": list(plan.steps()),
             "limitations": [limitation] if limitation else [],
-            "follow_up": self.remember(context, form, plan, verified=False),
+            "follow_up": self.remember(context, form, plan, verified=False) if plan.route.tools else None,
+            "guidance": None if plan.route.tools else {
+                "type": "data_gap", "label": "前往登记 Data Gap",
+                "needed": [f"与「{form.question[:120]}」对应的业务台账和来源凭据"],
+            },
         }
 
     def read(self, context: PermissionContext, form: ExploreInput, plan: Plan, config: ModelConfig, deadline: float):
@@ -187,21 +204,37 @@ class Exploration:
                 self.gateway.embedding_revision(config), deadline,
             )
 
-    async def prepare(self, context: PermissionContext, form: Command, *, recheck: Recheck) -> Complete:
+    async def prepare(
+        self, context: PermissionContext, form: Command, *, recheck: Recheck,
+        deadline: float | None = None, saved_plan: Plan | None = None,
+    ) -> Complete:
+        budget = 3 if context.credential_type == "mcp" or isinstance(form, MarginQuery) else ROUND_SECONDS
+        deadline = deadline if deadline is not None else perf_counter() + budget
         permission = READ
         if isinstance(form, DraftInput):
             require_draft(context)
             stops: StopPort = self.app.state.stops
-            return lambda db: open_draft(db, context, form, recheck, stops)
+            def submit(db: Session) -> JsonObject:
+                with statement_budget(db, deadline):
+                    return open_draft(db, context, form, recheck, stops)
+            return submit
         if isinstance(form, MarginQuery):
-            return await self.prepare_margin(context, form, recheck)
+            return await self.prepare_margin(context, form, recheck, deadline)
         if context.is_fde_admin or not context.allows(permission):
             raise HTTPException(403, "当前账号没有经营查证权限")
         plan = Plan(Route(tools=[]), form.business_date or business_date(), form.space_id)
+        config = None
         try:
-            deadline = perf_counter() + ROUND_SECONDS
-            with anyio.fail_after(ROUND_SECONDS):
-                plan, config, limitation = await self.planning(context, form, recheck, seconds=ROUND_SECONDS + 1)
+            with anyio.fail_after(left(deadline)):
+                if saved_plan is None:
+                    plan, config, limitation = await self.planning(context, form, recheck, deadline=deadline)
+                else:
+                    if any(not context.allows(TOOLS[tool][0]) for tool in saved_plan.route.tools):
+                        raise HTTPException(403, "保存路径的工具授权已变化")
+                    config = await anyio.to_thread.run_sync(
+                        self.model_config, context, form, recheck, deadline, abandon_on_cancel=True,
+                    )
+                    plan, limitation = saved_plan, None
                 result = await anyio.to_thread.run_sync(
                     self.read, context, form, plan, config, deadline, abandon_on_cancel=True,
                 )
@@ -209,30 +242,37 @@ class Exploration:
                     result.limitations.append(limitation)
         except HTTPException as error:
             if expired(error):
-                return lambda db: self.timed_out(db, context, plan, recheck)
+                return lambda db: shell("timeout", plan, TIMEOUT)
             if error.status_code not in {403, 404}:
                 raise
             result = Verified(restricted=True)
         except Exception as error:
             if not expired(error):
                 raise
-            return lambda db: self.timed_out(db, context, plan, recheck)
-        return partial(self.release, context=context, form=form, plan=plan, result=result, recheck=recheck)
+            return lambda db: shell("timeout", plan, TIMEOUT)
 
-    async def prepare_margin(self, context: PermissionContext, form: MarginQuery, recheck: Recheck) -> Complete:
+        def deliver(db: Session) -> JsonObject:
+            left(deadline)
+            with statement_budget(db, deadline):
+                return self.release(db, context=context, form=form, plan=plan, result=result,
+                                    recheck=recheck, deadline=deadline, config=config if not result.restricted else None)
+        return deliver
+
+    async def prepare_margin(
+        self, context: PermissionContext, form: MarginQuery, recheck: Recheck, deadline: float,
+    ) -> Complete:
         if context.is_fde_admin or not context.allows(MARGIN_READ):
             raise HTTPException(403, "当前账号没有毛利查询权限")
         margin: MarginPort = self.app.state.margin
-        deadline = perf_counter() + 2.9
 
         def load():
-            with self.factory() as db:
+            with self.factory() as db, statement_budget(db, deadline):
                 self.check(db, context, recheck, MARGIN_READ)
             with read_session(self.factory, deadline) as db:
                 return margin.query(db, context, form)
 
         try:
-            with anyio.fail_after(2.9):
+            with anyio.fail_after(left(deadline)):
                 result = await anyio.to_thread.run_sync(load, abandon_on_cancel=True)
         except Exception as error:
             if not expired(error):
@@ -240,34 +280,65 @@ class Exploration:
             raise HTTPException(503, TIMEOUT) from None
 
         def deliver(db: Session) -> JsonObject:
-            self.check(db, context, recheck, MARGIN_READ)
-            return result.model_dump(mode="json")
+            with statement_budget(db, deadline):
+                current = self.check(db, context, recheck, MARGIN_READ)
+                lock_contract_confirmation(db, current.selected_workspace())
+                self.verify_margin(db, current, [(form, result)], deadline)
+                left(deadline)
+                return result.model_dump(mode="json")
 
         return deliver
 
-    def timed_out(self, db: Session, context: PermissionContext, plan: Plan, recheck: Recheck) -> JsonObject:
-        self.check(db, context, recheck, READ)
-        return shell("timeout", plan, TIMEOUT)
+    def verify_margin(self, transaction: Session, current: PermissionContext, reads, deadline: float) -> None:
+        if reads:
+            with (read_session(self.factory, deadline) if transaction.get_bind().dialect.name == "postgresql"
+                  else nullcontext(transaction)) as db:
+                for query, result in reads:
+                    latest = self.app.state.margin.query(
+                        db, current, query.model_copy(update={"policy_version": result.policy_version}),
+                    )
+                    if latest != result:
+                        raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
 
     def release(
         self, db: Session, *, context: PermissionContext, form: ExploreInput,
-        plan: Plan, result: Verified, recheck: Recheck,
+        plan: Plan, result: Verified, recheck: Recheck, deadline: float, config: ModelConfig | None,
     ) -> JsonObject:
         current = self.check(db, context, recheck, READ)
         workspace = current.selected_workspace()
         if plan.space is not None and not (plan.restricted or result.restricted):
             knowledge.space_for(db, current, plan.space)
-        if result.mapping_id is not None:
+        if result.data_stamp is not None or result.margin_reads:
+            lock_contract_confirmation(db, workspace)
+        elif result.mapping_id is not None:
             lock_mapping(db, workspace)
+        if result.data_stamp is not None and result.data_stamp != data_stamp(db, workspace):
+            raise HTTPException(409, "原单批次或结算依据已更新，请重新查证")
+        if result.mapping_id is not None:
             mapping = ontology_queries(db, current).active_mapping()
             if mapping is None or mapping.id != result.mapping_id:
                 raise HTTPException(409, "业务映射已更新，请重新查证")
+            if result.ruling_day is not None:
+                ruling = ontology_queries(db, current).effective_ruling(mapping.id, result.ruling_day)
+                if (ruling.id if ruling else None) != result.ruling_id:
+                    raise HTTPException(409, "交付裁决已更新，请重新查证")
+        self.verify_margin(db, current, result.margin_reads, deadline)
+        if (
+            result.proposals is not None and result.proposals != proposal_versions(db, current, plan.day)
+            or result.rules is not None and result.rules != rule_versions(db, current)
+        ):
+            raise HTTPException(409, "待办或生效规则已更新，请重新查证")
+        if result.anchors and config != effective_model(
+            db, workspace, self.app.state.credential_cipher, self.gateway,
+        )[0]:
+            raise HTTPException(409, "资料索引模型已更新，请重新查证")
         for space, stamps in sorted(result.anchors.items()):
             qa_material.lock_material(db, workspace, space, set(stamps))
             if qa_index.source_stamps(db, workspace, set(stamps), current, space) != stamps:
                 raise HTTPException(409, "资料原文或授权已更新，请重新查证")
         if result.draft is not None:
             require_draft(current)
+        left(deadline)
         follow_up = None
         if (
             not plan.restricted and not result.restricted and plan.route.tools

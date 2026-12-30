@@ -48,9 +48,9 @@ export function KnowledgeChat({
       {active && !canExplore && <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
         transfer={transfer} stream={stream} canUseInbox={canUseInbox} canUseGuides={canUseGuides} />}
       {active && canExplore && <details>
-        <summary>知识空间问答历史</summary>
+        <summary>知识空间原文问答与历史</summary>
         <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
-          transfer={transfer} stream={stream} canUseInbox={false} canUseGuides={false} historyOnly />
+          transfer={transfer} stream={stream} canUseInbox={false} canUseGuides={false} />
       </details>}
     </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
     {hasWorkspace && canExplore && <Exploration key={`${workspaceId ?? 'selected'}/${active ? spaceId : ''}`}

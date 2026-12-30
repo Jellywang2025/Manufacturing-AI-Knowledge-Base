@@ -5,8 +5,12 @@ export const exploration = '/exploration';
 export const assetsPath = exploration + '/assets';
 
 export type Ask = { question: string; space_id?: number; follow_up?: string };
-export type Step = { tool: string; label: string };
-export type Plan = { plan: Step[]; limitations: string[]; follow_up: string | null };
+export type Step = {
+  tool: string; label: string; business_date?: string; order_no?: string; region?: string; customer?: string;
+  period?: string; basis?: string; include_expedite?: boolean | null; comparison?: boolean; space_id?: number;
+};
+export type Gap = { type: 'data_gap'; label: string; needed?: string[] };
+export type Plan = { plan: Step[]; limitations: string[]; follow_up: string | null; guidance?: Gap | null };
 export type Draft = {
   order_no: string;
   action: 'pause_shipment' | 'mark_high_risk';
@@ -36,11 +40,11 @@ export type Result = Plan & {
   evidence: Evidence[];
   chart?: ChartItem[];
   draft: Draft | null;
-  guidance?: { type: 'data_gap'; label: string } | null;
 };
 export type Asset = {
   id: number; kind: 'guide' | 'monitor'; title: string; status: string; version: number;
   guide_id: number | null; created_at: string; updated_at: string;
+  next_run_at?: string | null; last_run_at?: string | null; last_run_status?: string | null;
 };
 export type Entry = {
   id: number; version: number; status: string; at: string;

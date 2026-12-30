@@ -2,7 +2,7 @@ from dataclasses import replace
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
 
 from app.core.pagination import Filters, ListPage, Page
@@ -10,6 +10,7 @@ from app.core.policy import PermissionContext, WebContext
 from app.decision_ports import fresh_actor
 from app.infra.db import Database, db_session
 from app.modules.analytics.overview_service import business_date
+from app.modules.exploration.asset_paths import next_business_day, saved_input
 from app.modules.exploration.authority import (
     ASSET_CREATED,
     ASSET_UPDATED,
@@ -17,14 +18,16 @@ from app.modules.exploration.authority import (
     asset_scope,
 )
 from app.modules.exploration.models import AssetEvent, ExplorationAsset
-from app.modules.exploration.planning import SAVE, TOOLS, Plan, Route, authorize_plan
+from app.modules.exploration.planning import READ, SAVE, TOOLS, Plan
+from app.modules.exploration.reads import METRICS
 from app.modules.exploration.service import Exploration
 from app.modules.rule_assets.lifecycle import stage_asset
+from app.modules.rule_assets.models import Asset as RuleAsset
 from app.modules.rule_assets.schemas import GuideContent, GuideStep, NewAsset
 from app.modules.system.audit import audit
 from app.modules.system.models import as_utc, utc_now
 from app.modules.system.schemas import Id, Input, Label
-from app.spec07_ports import ExploreInput, JsonObject
+from app.spec07_ports import JsonObject
 from app.web_authority import WebAuthority
 
 router = APIRouter(prefix="/exploration/assets", tags=["经营查证资产"])
@@ -56,11 +59,14 @@ def lookup(db: Database, context: PermissionContext, asset_id: int, *, lock: boo
     return row
 
 
-def view(row: ExplorationAsset) -> JsonObject:
+def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
     return {
-        "id": row.id, "kind": row.kind, "title": row.title, "status": row.status, "version": row.version,
+        "id": row.id, "kind": row.kind, "title": row.title, "status": status or row.status, "version": row.version,
         "guide_id": row.guide_id, "created_at": as_utc(row.created_at).isoformat(),
         "updated_at": as_utc(row.updated_at).isoformat(),
+        "next_run_at": as_utc(row.next_run_at).isoformat() if row.next_run_at else None,
+        "last_run_at": as_utc(row.last_run_at).isoformat() if row.last_run_at else None,
+        "last_run_status": row.last_run_status,
     }
 
 
@@ -80,19 +86,34 @@ def result_page(response: Response, page: Page, items: list[JsonObject]) -> Json
             "limit": page.limit or 20, "offset": page.offset}
 
 
-def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan) -> int:
+def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan, checked: JsonObject) -> int:
     workspace = context.selected_workspace()
     if context.user_id is None or not context.allows("rules:read"):
         raise HTTPException(403, "当前账号没有场景指导书权限")
     risk = "receivable" if "receivables" in plan.route.tools else "commitment"
     # M4 可共享的模板只保留工具任务，不带私有原单键、金额、原文或模型内容。
     terms = "，".join(TOOLS[tool][1] for tool in plan.route.tools)
+    route = plan.route
+    period = {"current": "本月", "previous": "上月"}.get(route.month or "", "当前业务日")
+    basis = {"contract": "签约收入", "invoice": "开票收入", "received": "实收"}.get(route.basis or "", "当前生效口径")
+    allocation = "按生效配置处理加急费"
+    if route.include_expedite is not None:
+        allocation = "分摊加急费" if route.include_expedite else "不分摊加急费"
+    scope = "，限本轮明确输入、当前可访问的原单号" if route.order_no else ""
+    scope += "，请重选当前被授权的地区" if route.region else ""
+    if route.compare:
+        scope += "，使用同一口径比较前一自然月与当期"
+    terms += f"。期间为{period}，{basis}，{allocation}{scope}。"
+    metrics = checked.get("metrics")
+    missing = [METRICS.get(str(item.get("code")), "未核指标") for item in metrics
+               if isinstance(item, dict) and item.get("value") is None] if isinstance(metrics, list) else []
+    gaps = "需重核 " + "、".join(missing) + " 的依据。" if missing else "记录本轮不能核实的资料。"
     steps = [
         GuideStep(phase="query", title="核对数据与原文", instruction=terms, skill_template=terms),
         GuideStep(phase="diagnose", title="核对差异", instruction="按可验证的口径核对差异和限制。",
                   skill_template="列出经营差异、涉及指标及可核验出处。"),
-        GuideStep(phase="advise", title="准备跟进", instruction="列出需补依据和需要责任人核准的事项。",
-                  skill_template="按待补依据、责任岗位和人工确认事项组织建议。"),
+        GuideStep(phase="advise", title="准备跟进", instruction=gaps,
+                  skill_template=gaps + "按待补依据、责任岗位和人工确认事项组织建议。"),
     ]
     return stage_asset(db, workspace, context.user_id, NewAsset(
         kind="guide", object_type=risk, title=title,
@@ -106,7 +127,7 @@ async def create(
     request: Request, response: Response, context: ExploreContext, form: SaveInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
-    if context.is_fde_admin or not context.allows(SAVE) or context.user_id is None:
+    if context.is_fde_admin or not context.allows(SAVE) or not context.allows(READ) or context.user_id is None:
         raise HTTPException(403, "当前账号不能保存查证路径")
     actor = context.user_id
     exploration = service(request)
@@ -116,25 +137,28 @@ async def create(
     if not tools:
         raise HTTPException(409, "此结果没有可保存的只读查证路径")
     route = plan.route.model_copy(update={"tools": tools})
-    plan = replace(plan, route=route, action=None, customer=None)
+    plan = replace(plan, route=route, action=None, customer=None, draft_order=None)
     authority = WebAuthority.capture(context)
-    form_for_read = saved.form.model_copy(update={"follow_up": form.follow_up})
-    callback = await exploration.prepare(context, form_for_read, recheck=authority.recheck)
+    form_for_read = saved.form.model_copy(update={"follow_up": None})
+    callback = await exploration.prepare(context, form_for_read, recheck=authority.recheck, saved_plan=plan)
 
     def write(db: Database) -> JsonObject:
         check = callback(db)
-        if check["status"] not in {"ok", "partial"}:
+        if check["status"] not in {"ok", "partial"} or not check["evidence"]:
             raise HTTPException(409, "查证路径未能重新通过授权，请再试")
         current = fresh_actor(db, context, SAVE, enterprise_only=True)
         workspace = current.selected_workspace()
-        guide = stage_guide(db, current, form.title, plan) if form.kind == "guide" else None
+        if not current.allows(READ):
+            raise HTTPException(403, "当前账号没有经营查证权限")
+        guide = stage_guide(db, current, form.title, plan, check) if form.kind == "guide" else None
         now = utc_now()
         row = ExplorationAsset(
             workspace_id=workspace, actor_id=actor, guide_id=guide,
             title=form.title, kind=form.kind, status="pending" if guide else "active", version=1,
             path={"route": route.model_dump(mode="json"), "space_id": plan.space,
-                  "question": saved.form.question},
+                  "question": saved.form.question, "authority": authority.model_dump(mode="json")},
             created_at=now, updated_at=now,
+            next_run_at=next_business_day(now) if form.kind == "monitor" else None,
         )
         db.add(row)
         db.flush()
@@ -150,20 +174,27 @@ async def create(
 def list_assets(
     db: Database, response: Response, context: WebContext, filters: Filters, page: ListPage, kind: Kind | None = None,
 ) -> JsonObject:
-    statement = select(ExplorationAsset).where(*asset_scope(context))
+    status = func.coalesce(RuleAsset.status, ExplorationAsset.status).label("current_status")
+    statement = select(ExplorationAsset, status).outerjoin(RuleAsset, (
+        RuleAsset.id == ExplorationAsset.guide_id
+    ) & (RuleAsset.workspace_id == ExplorationAsset.workspace_id)).where(*asset_scope(context))
     if kind is not None:
         statement = statement.where(ExplorationAsset.kind == kind)
-    statement = filters.apply(statement, at=ExplorationAsset.updated_at, status=ExplorationAsset.status,
+    statement = filters.apply(statement, at=ExplorationAsset.updated_at, status=status,
                               actor=ExplorationAsset.actor_id, text=(ExplorationAsset.title,))
-    rows = page.scalars(db, statement, response, ExplorationAsset.updated_at.desc(),
+    rows = page.rows(db, statement, response, ExplorationAsset.updated_at.desc(),
                         ExplorationAsset.id.desc(), default_limit=20)
-    return result_page(response, page, [view(row) for row in rows])
+    return result_page(response, page, [view(row, current_status) for row, current_status in rows])
 
 
 @router.get("/{asset_id}")
 def detail(db: Database, response: Response, context: WebContext, asset_id: Id) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
-    return view(lookup(db, context, asset_id))
+    row = lookup(db, context, asset_id)
+    status = db.scalar(select(RuleAsset.status).where(
+        RuleAsset.id == row.guide_id, RuleAsset.workspace_id == row.workspace_id,
+    )) if row.guide_id else None
+    return view(row, status)
 
 
 @router.put("/{asset_id}")
@@ -171,7 +202,7 @@ def update(db: Database, response: Response, context: WebContext, asset_id: Id, 
     response.headers["Cache-Control"] = "private, no-store"
     row = lookup(db, context, asset_id, lock=True)
     current = fresh_actor(db, context, SAVE, enterprise_only=True)
-    if current.user_id != row.actor_id:
+    if current.user_id != row.actor_id or not current.allows(READ):
         raise HTTPException(404, "未找到可访问的查证资产")
     if row.version != form.version:
         raise HTTPException(409, "资产版本已变化，请刷新后重试")
@@ -179,6 +210,7 @@ def update(db: Database, response: Response, context: WebContext, asset_id: Id, 
         raise HTTPException(409, "请在场景指导书库管理指导书")
     before = view(row)
     row.title, row.status, row.updated_at = form.title, form.status, utc_now()
+    row.next_run_at = next_business_day(row.updated_at) if row.status == "active" else None
     row.version += 1
     event(db, row, before)
     db.commit()
@@ -195,22 +227,20 @@ async def run_monitor(
     if row.kind != "monitor" or row.status != "active":
         raise HTTPException(409, "监控卡片当前未启用")
     # 时间筛选按本次业务日更新，固定参数仍须经过原授权。
-    route = Route.model_validate(row.path["route"])
-    form = ExploreInput.model_validate({"question": row.path["question"], "space_id": row.path["space_id"]})
+    form, plan = saved_input(row, business_date())
     exploration = service(request)
     # 已保存路径内没有命令工具，重跑也不能恢复被剔除的草案或待办。
-    plan = replace(authorize_plan(context, form, route, business_date()), action=None, customer=None)
-    plan = replace(plan, route=route) if not plan.restricted else plan
-    token = exploration.remember(context, form, plan, verified=False)
     authority = WebAuthority.capture(context)
     version = row.version
-    callback = await exploration.prepare(context, form.model_copy(update={"follow_up": token}), recheck=authority.recheck)
+    callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan)
 
     def deliver(db: Database) -> JsonObject:
         latest = lookup(db, context, asset_id, lock=True)
         if latest.version != version or latest.status != "active":
             raise HTTPException(409, "监控卡片已更新，请重新读取")
         value = callback(db)
+        latest.last_run_at = utc_now()
+        latest.last_run_status = str(value["status"])
         db.commit()
         return value
 

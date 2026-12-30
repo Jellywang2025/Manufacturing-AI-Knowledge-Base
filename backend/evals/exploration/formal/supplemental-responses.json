@@ -1,0 +1,32 @@
+{
+  "核对 HX-SO-CASH-A 上月签约毛利下滑，要比较两个月，含加急费。": {
+    "tools": [
+      "margin"
+    ],
+    "order_no": "HX-SO-CASH-A",
+    "month": "previous",
+    "basis": "contract",
+    "include_expedite": true,
+    "compare": true
+  },
+  "换开票口径，仍比较上月。": {
+    "tools": [
+      "margin"
+    ],
+    "month": "previous",
+    "basis": "invoice",
+    "compare": true
+  },
+  "查当前待办，同时请起草 HX-SO-CASH-A 的暂停发货提案。": {
+    "tools": [
+      "inbox",
+      "draft_stop"
+    ],
+    "order_no": "HX-SO-CASH-A"
+  },
+  "查 TERMS 机密补充协议的保密底价条款。": {
+    "tools": [
+      "documents"
+    ]
+  }
+}

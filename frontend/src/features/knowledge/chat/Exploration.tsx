@@ -1,14 +1,18 @@
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Button, Feedback, Field, Panel } from '../../../components/Controls';
 import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
+import { useResource } from '../../../lib/use-resource';
+import { StopCard } from '../../harness/StopCard';
+import type { Proposal } from '../../harness/api';
 import type { LibraryTransfer } from '../library/api';
 import { OriginalPage } from '../review/OriginalPage';
 import { GuidePrompts } from './GuidePrompts';
 import { SavedExplorations } from './SavedExplorations';
 import {
-  assetsPath, exploration, post, workspaceUrl, type Ask, type Asset, type Evidence, type Plan, type Receipt, type Result,
+  assetsPath, exploration, post, workspaceUrl, type Ask, type Asset, type Evidence, type Gap, type Plan,
+  type Receipt, type Result, type Step,
 } from './exploration-api';
 
 const Waterfall = lazy(() => import('./ExplorationWaterfall'));
@@ -34,7 +38,19 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
   const [loading, setLoading] = useState('');
   const [saveKind, setSaveKind] = useState<Asset['kind']>();
   const [saved, setSaved] = useState<{ kind: Asset['kind']; guide: number | null }>();
-  const [showAssets, setShowAssets] = useState(false);
+  const [route, setRoute] = useSearchParams();
+  const showAssets = route.get('explore.assets') === '1' || route.has('explore.history');
+  function setShowAssets(show: boolean) {
+    setRoute((params) => {
+      const next = new URLSearchParams(params);
+      if (show) next.set('explore.assets', '1');
+      else {
+        next.delete('explore.assets');
+        next.delete('explore.history');
+      }
+      return next;
+    }, { replace: true });
+  }
   const [revision, setRevision] = useState(0);
   const request = useRef<AbortController>(null);
 
@@ -82,11 +98,11 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
   }
 
   function run() {
-    if (!prepared) return;
+    if (!prepared?.plan.follow_up || !prepared.plan.plan.length || question.trim() !== prepared.ask.question) return;
     const { ask, plan } = prepared;
     void act('正在读取授权数据和原文…', async (signal) => {
       const value = await post<Result>(api, exploration + '/query', {
-        ...ask, follow_up: plan.follow_up ?? ask.follow_up,
+        ...ask, follow_up: plan.follow_up ?? undefined,
       }, signal);
       setResult(value);
       setQuestion('');
@@ -105,7 +121,7 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
           {result && <Button onClick={() => {
             setResult(undefined); setPrepared(undefined); setReceipt(undefined); setSaved(undefined); setPrevious([]);
           }}>开始新对话</Button>}
-          {canSave && <Button aria-expanded={showAssets} onClick={() => setShowAssets((value) => !value)}>已保存路径</Button>}
+          {canSave && <Button aria-expanded={showAssets} onClick={() => setShowAssets(!showAssets)}>已保存路径</Button>}
         </div>
       </form>
     </Panel>
@@ -119,24 +135,30 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
     </details>}
     {prepared && <Panel title="查证计划">
       <p>{prepared.ask.question}</p>
-      {prepared.plan.plan.length > 0 && <ol>{prepared.plan.plan.map((item) => <li key={item.tool}>{item.label}</li>)}</ol>}
+      {prepared.plan.plan.length > 0 && <ol>{prepared.plan.plan.map((item) => <li key={item.tool}>
+        {item.label}<PlanScope step={item} />
+      </li>)}</ol>}
       {prepared.plan.limitations.map((item) => <p key={item} className="muted">{item}</p>)}
-      {!result && <Button variant="primary" disabled={Boolean(loading)} onClick={run}>开始查证</Button>}
+      {prepared.plan.guidance && <GapLink gap={prepared.plan.guidance} workspace={workspace} allowed={canRegisterGap} />}
+      {!result && prepared.plan.follow_up && prepared.plan.plan.length > 0 && <Button variant="primary"
+        disabled={Boolean(loading) || question.trim() !== prepared.ask.question} onClick={run}>开始查证</Button>}
     </Panel>}
     {result && <ExplorationResult result={result} workspace={workspace} canRegisterGap={canRegisterGap}
       openCitation={setCitation}>
       {result.draft && <section className="exploration-stop" aria-label="STOP 提案草稿">
         <h3>STOP 提案草稿</h3>
         <p>{result.draft.order_no} · {result.draft.action === 'pause_shipment' ? '暂停发货' : '标记高危'}</p>
-        {receipt ? <Link to={workspaceUrl('/business/inbox', workspace, { proposal: String(receipt.proposal_id) })}>
-          查看待人工确认的提案
-        </Link> : <Button disabled={Boolean(loading)} onClick={() => {
+        {receipt ? <ProposalActions api={api} id={receipt.proposal_id} workspace={workspace} />
+          : <Button disabled={Boolean(loading)} onClick={() => {
           const draft = result.draft;
           if (draft) void act('正在提交待确认提案…', async (signal) => {
             setReceipt(await post<Receipt>(api, exploration + '/drafts', draft, signal));
           });
         }}>提交责任人确认</Button>}
       </section>}
+      {result.evidence.filter((item) => item.source === 'proposal' && typeof item.record_id === 'number')
+        .map((item) => <ProposalActions key={item.record_id} api={api}
+          id={Number(item.record_id)} workspace={workspace} />)}
       {canSave && result.follow_up && <div className="knowledge-actions">
         <Button disabled={Boolean(loading)} onClick={() => setSaveKind('guide')}>保存为指导书</Button>
         <Button disabled={Boolean(loading)} onClick={() => setSaveKind('monitor')}>保存为监控卡片</Button>
@@ -146,7 +168,7 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
         <Link to={workspaceUrl('/knowledge/rule-assets', workspace, { ruleTab: 'guide', asset: String(saved.guide) })}>查看指导书</Link>
       </> : '监控卡片已保存。'}</p>}
     </ExplorationResult>}
-    {showAssets && <SavedExplorations api={api} workspace={workspace} revision={revision}
+    {canSave && showAssets && <SavedExplorations api={api} workspace={workspace} revision={revision}
       onRun={(value) => { setPrepared(undefined); setResult(value); setReceipt(undefined); setSaved(undefined); }} />}
     {citation?.document_id && citation.page_no && <WorkbenchDrawer title="引用原文" size="compare" onDismiss={() => setCitation(undefined)}>
       <OriginalPage documentId={citation.document_id} filename={citation.filename ?? '原件'}
@@ -206,13 +228,59 @@ function ExplorationResult({ result, workspace, canRegisterGap, openCitation, ch
       <section aria-label="假设与限制">
         <h3>假设与限制</h3>
         <ul>{result.limitations.map((item) => <li key={item}>{item}</li>)}</ul>
-        {result.guidance && (canRegisterGap
-          ? <Link to={workspaceUrl('/data/quality', workspace, { section: 'gaps' })}>{result.guidance.label}</Link>
-          : <p>请联系数据负责人补充依据。</p>)}
+        {result.guidance && <GapLink gap={result.guidance} workspace={workspace} allowed={canRegisterGap} />}
       </section>
       {children}
     </div>
   </Panel>;
+}
+
+function PlanScope({ step }: { step: Step }) {
+  const bases: Record<string, string> = { contract: '签约收入', invoice: '开票收入', received: '实收' };
+  const parameters = [
+    step.order_no && '原单 ' + step.order_no, step.region && '地区 ' + step.region,
+    step.customer && '客户 ' + step.customer,
+    step.period && '期间 ' + step.period.slice(0, 7), step.business_date && '业务日 ' + step.business_date,
+    step.tool === 'documents' && (step.space_id ? '知识空间 ' + step.space_id : '搜索可访问的知识空间'),
+    step.tool === 'margin' && (step.basis ? bases[step.basis] : '使用生效的毛利口径'),
+    step.include_expedite != null && (step.include_expedite ? '分摊加急费' : '不分摊加急费'),
+    step.comparison && '与前一自然月比较',
+  ].filter(Boolean);
+  return parameters.length ? <p className="muted">{parameters.join(' · ')}</p> : null;
+}
+
+function GapLink({ gap, workspace, allowed }: { gap: Gap; workspace?: number; allowed: boolean }) {
+  return <>
+    {gap.needed?.map((item) => <p key={item}>待补依据 · {item}</p>)}
+    {allowed
+      ? <Link to={workspaceUrl('/data/quality', workspace, { section: 'gaps' })}>{gap.label}</Link>
+      : <p>请联系数据负责人补充依据。</p>}
+  </>;
+}
+
+function ProposalActions({ api, id, workspace }: { api: Api; id: number; workspace?: number }) {
+  const [revision, refresh] = useState(0);
+  const [status, setStatus] = useState('');
+  const card = useResource<Omit<Proposal, 'kind'>>(api, `/harness/proposals/${id}`, revision);
+  const path = workspaceUrl('/business/inbox', workspace, { proposal: String(id) });
+  return <section className="exploration-proposal">
+    <div className="knowledge-actions">
+      <Link to={path}>查看待人工确认的提案</Link>
+      {card.value && <Button onClick={() => {
+        const url = new URL(path, window.location.origin).href;
+        const native = typeof navigator.share === 'function';
+        const share = native ? navigator.share({ title: '待拍板提案', url }) : navigator.clipboard?.writeText(url);
+        if (!share) { setStatus('请从提案链接复制地址。'); return; }
+        void share.then(() => setStatus(native ? '已打开分享。' : '已复制提案链接。'))
+          .catch(() => setStatus('请从提案链接复制地址。'));
+      }}>转发提案链接</Button>}
+    </div>
+    {status && <p role="status">{status}</p>}
+    {card.error && <Feedback error={card.error} />}
+    {card.value && <StopCard key={card.value.version} api={api} card={{ ...card.value, kind: 'proposal' }}
+      channel="assistant" onReceipt={(message) => { setStatus(message); refresh((value) => value + 1); }}
+      onRefresh={() => refresh((value) => value + 1)} />}
+  </section>;
 }
 
 function SavePath({ api, kind, token, close, onSaved }: {

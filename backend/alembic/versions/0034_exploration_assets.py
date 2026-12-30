@@ -20,6 +20,8 @@ def upgrade() -> None:
         sa.Column("actor_id", sa.Integer, sa.ForeignKey("sys_user.id"), nullable=False),
         sa.Column("mapping_id", sa.Integer, sa.ForeignKey("ontology_mapping_version.id"), nullable=False),
         sa.Column("batch_id", sa.Integer, sa.ForeignKey("ingestion_batch.id"), nullable=False),
+        sa.Column("source_position", sa.BigInteger, nullable=False),
+        sa.Column("source_proof", sa.String(64), nullable=False),
         sa.Column("owner_id", sa.Integer),
         sa.Column("dept_id", sa.Integer),
         sa.Column("order_no", sa.String(120), nullable=False),
@@ -47,10 +49,14 @@ def upgrade() -> None:
         sa.Column("path", sa.JSON, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("next_run_at", sa.DateTime(timezone=True)),
+        sa.Column("last_run_at", sa.DateTime(timezone=True)),
+        sa.Column("last_run_status", sa.String(16)),
     )
     op.create_index("ix_exploration_asset_page", "exploration_asset", ["workspace_id", "actor_id", "updated_at", "id"])
     op.create_index("ix_exploration_asset_status", "exploration_asset",
                     ["workspace_id", "actor_id", "status", "updated_at", "id"])
+    op.create_index("ix_exploration_monitor_due", "exploration_asset", ["kind", "status", "next_run_at", "id"])
     op.create_table(
         "exploration_asset_event",
         sa.Column("id", sa.Integer, primary_key=True),

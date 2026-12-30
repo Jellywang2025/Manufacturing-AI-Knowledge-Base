@@ -53,23 +53,15 @@ TOOL_ACCESS: dict[str, tuple[str, type[BaseModel]]] = {
     "draft_stop": ("exploration:draft", DraftInput),
 }
 
-EXPLORATION_LABELS = {
-    "explore_business": "经营查证",
-    "query_margin": "授权订单毛利",
-    "draft_stop": "创建待人工确认的 STOP 提案",
-}
-
-
 def list_tools(context: PermissionContext) -> list[Tool]:
-    labels = TOOL_LABELS | EXPLORATION_LABELS
     return [
         Tool(
             name=name,
-            title=labels[name],
+            title=TOOL_LABELS.get(name, name),
             description=(
                 "显式创建待人工确认的 STOP 提案。只接收已核验的原单及事实版本。"
                 if name == "draft_stop"
-                else f"按当前企业工作空间和已授权范围查看{labels[name]}。"
+                else f"按当前企业工作空间和已授权范围查看{TOOL_LABELS.get(name, name)}。"
             ),
             inputSchema=form.model_json_schema(),
             annotations=ToolAnnotations(
@@ -78,7 +70,9 @@ def list_tools(context: PermissionContext) -> list[Tool]:
             ),
         )
         for name, (permission, form) in TOOL_ACCESS.items()
-        if context.allows(permission)
+        if context.allows(permission) and (
+            name != "draft_stop" or (context.user_id is not None and not context.is_fde_admin)
+        )
     ]
 
 
@@ -359,6 +353,12 @@ class DocumentSearch:
 
 
 def unlocated_gap_limit(tool: str, result: dict[str, Any]) -> str:
+    if tool == "explore_business":
+        return "按本轮查证计划和可核验依据解释结果。未定位的缺口暂不计入结论。"
+    if tool == "query_margin":
+        return "有完整收入及成本依据的订单才纳入毛利计算，缺依据项保持待补。"
+    if tool == "draft_stop":
+        return "草稿等待责任人核对原单和业务依据。本回执仅确认草稿状态。"
     if tool == "query_orders":
         orders = result["rows"]
         verified = sum(row["unshipped_quantity"] is not None for row in orders)

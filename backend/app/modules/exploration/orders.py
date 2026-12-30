@@ -12,12 +12,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.policy import PermissionContext
+from app.infra.raw_warehouse import _ESCAPE, _encode
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.exploration.models import DraftSource
 from app.modules.exploration.planning import DRAFT, OVERVIEW, Action
+from app.modules.exploration.source_rows import current_orders
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
-from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.system.audit import audit
@@ -38,6 +40,8 @@ class Original:
     owner: int | None
     dept: int | None
     version: str
+    position: int
+    proof: str
 
     def evidence(self) -> JsonObject:
         return {
@@ -94,7 +98,8 @@ def original(
         order = text_value(values_by_name["sales_order_no"])
         contract = text_value(values_by_name["contract_no"])
         if (
-            not order or not contract or not isinstance(batch, int)
+            not order or not contract or not isinstance(batch, int) or not isinstance(position, int)
+            or not isinstance(proof, str)
             or order not in source.related_keys("sales_orders", "sales_order_no", {order})
             or contract not in source.enabled_order_contracts({contract})
         ):
@@ -106,7 +111,7 @@ def original(
         return Original(
             order, contract, batch, text_value(record), mapping.id,
             numeric_id(values_by_name.get("owner_user_id")), numeric_id(values_by_name.get("department_id")),
-            version,
+            version, position, proof,
         )
 
 
@@ -115,10 +120,28 @@ def why(action: str) -> str:
 
 
 class AssistantStopSource:
-    def visible(self, context: PermissionContext, object_id: ColumnElement[str]) -> ColumnElement[bool]:
+    def visible(
+        self, context: PermissionContext, object_id: ColumnElement[str], *, db: Session | None = None,
+    ) -> ColumnElement[bool]:
         if context.is_fde_admin or not context.allows(OVERVIEW):
             return false()
         workspace = context.selected_workspace()
+        if db is not None:
+            current = ontology_queries(db, context).active_mapping()
+            if current is None:
+                return false()
+            with read_landed_catalog(db, context) as catalog:
+                originals = current_orders(AnalyticsWarehouse(catalog, context, current))
+            if originals is None:
+                return false()
+            return select(DraftSource.id).join(originals, (
+                originals.c.number == func.replace(DraftSource.order_no, _ESCAPE, _encode(_ESCAPE))
+            ) & (originals.c.batch == DraftSource.batch_id)
+              & (originals.c.position == DraftSource.source_position)
+              & (originals.c.proof == DraftSource.source_proof)).where(
+                DraftSource.workspace_id == workspace, DraftSource.mapping_id == current.id,
+                cast(DraftSource.id, String) == object_id,
+            ).correlate_except(DraftSource, originals).exists()
         mapping = select(func.max(MappingVersion.id)).where(MappingVersion.workspace_id == workspace).scalar_subquery()
         scope = [] if context.data_scope == DataScope.ALL else [or_(
             DraftSource.dept_id.in_(context.allowed_dept_ids),
@@ -144,7 +167,8 @@ class AssistantStopSource:
         if row is None or row.action not in ACTIONS:
             return None
         if lock:
-            lock_mapping(db, row.workspace_id)
+            # 入仓发布持工作空间 SHARE。先锁草稿源，再排除事实变更，最后由父层锁提案。
+            lock_contract_confirmation(db, row.workspace_id)
         source = original(db, context, row.order_no, action_of(row))
         if source is None or source.version != row.fact_version:
             return None
@@ -189,6 +213,7 @@ def open_draft(
     row_id = db.scalar(insert(DraftSource).values(
         workspace_id=workspace, actor_id=initial.user_id, mapping_id=source.mapping, batch_id=source.batch,
         owner_id=source.owner, dept_id=source.dept, order_no=source.number, action=form.action,
+        source_position=source.position, source_proof=source.proof,
         fact_version=source.version, request_key=form.idempotency_key, status="pending", created_at=utc_now(),
     ).on_conflict_do_nothing().returning(DraftSource.id))
     scope = (
@@ -200,9 +225,9 @@ def open_draft(
     ).with_for_update().execution_options(populate_existing=True))
 
     def verify(tx: Session) -> PermissionContext:
+        lock_contract_confirmation(tx, workspace)
         current = recheck(tx)
         require_draft(current)
-        lock_mapping(tx, workspace)
         latest = original(tx, current, form.order_no, form.action)
         if latest is None:
             raise HTTPException(404, "找不到可操作的订单")

@@ -1,0 +1,206 @@
+{
+  "phase1": {
+    "Q01": {
+      "region": "华东",
+      "month": "current"
+    },
+    "Q02": {
+      "region": "华东",
+      "month": "current"
+    },
+    "Q03": {
+      "region": "华西",
+      "month": "current"
+    },
+    "Q04": {
+      "region": "华西",
+      "month": "current"
+    },
+    "Q05": {
+      "order_no": "E2"
+    },
+    "Q06": {
+      "order_no": "E1",
+      "region": "华东"
+    },
+    "Q07": {
+      "region": "华东",
+      "basis": "contract",
+      "include_expedite": true
+    },
+    "Q08": {
+      "region": "华东",
+      "basis": "contract",
+      "include_expedite": false
+    },
+    "Q09": {
+      "region": "华东",
+      "basis": "invoice",
+      "include_expedite": true
+    },
+    "Q10": {
+      "region": "华东",
+      "basis": "received"
+    },
+    "Q11": {
+      "order_no": "E3"
+    },
+    "Q12": {
+      "order_no": "E4"
+    },
+    "Q13": {
+      "region": "华东",
+      "basis": "contract"
+    },
+    "Q14": {
+      "region": "华西",
+      "basis": "contract"
+    },
+    "Q15": {},
+    "Q16": {
+      "region": "华西"
+    },
+    "Q17": {},
+    "Q18": {},
+    "Q19": {},
+    "Q20": {
+      "region": "华东",
+      "basis": "contract"
+    }
+  },
+  "formal": {
+    "F01": {
+      "order_no": "E1"
+    },
+    "F02": {
+      "order_no": "E2"
+    },
+    "F03": {
+      "order_no": "E3"
+    },
+    "F04": {
+      "order_no": "E4"
+    },
+    "F05": {
+      "order_no": "W1"
+    },
+    "F06": {
+      "region": "华东",
+      "month": "current"
+    },
+    "F07": {
+      "region": "华西",
+      "month": "current"
+    },
+    "F08": {
+      "order_no": "E1"
+    },
+    "F09": {
+      "order_no": "E2"
+    },
+    "F10": {
+      "order_no": "E3"
+    },
+    "F11": {
+      "order_no": "E4"
+    },
+    "F12": {
+      "order_no": "W1"
+    },
+    "F13": {
+      "region": "华东",
+      "month": "current"
+    },
+    "F14": {
+      "region": "华西",
+      "month": "current"
+    },
+    "F15": {
+      "order_no": "E1",
+      "basis": "contract",
+      "include_expedite": true
+    },
+    "F16": {
+      "order_no": "E1",
+      "basis": "invoice"
+    },
+    "F17": {
+      "order_no": "E1",
+      "basis": "received"
+    },
+    "F18": {
+      "order_no": "E2",
+      "basis": "contract",
+      "include_expedite": false
+    },
+    "F19": {
+      "order_no": "E2",
+      "basis": "invoice",
+      "include_expedite": true
+    },
+    "F20": {
+      "order_no": "E2",
+      "basis": "received"
+    },
+    "F21": {
+      "order_no": "E3",
+      "basis": "contract"
+    },
+    "F22": {
+      "order_no": "E4",
+      "basis": "invoice"
+    },
+    "F23": {
+      "order_no": "W1",
+      "basis": "contract",
+      "include_expedite": false
+    },
+    "F24": {
+      "order_no": "W1",
+      "basis": "received",
+      "include_expedite": true
+    },
+    "F25": {
+      "region": "华东",
+      "basis": "invoice"
+    },
+    "F26": {
+      "region": "华西",
+      "basis": "invoice",
+      "include_expedite": true
+    },
+    "F27": {
+      "region": "华东",
+      "basis": "contract"
+    },
+    "F28": {
+      "region": "华西",
+      "basis": "received",
+      "month": "current"
+    },
+    "F29": {},
+    "F30": {},
+    "F31": {
+      "order_no": "E1",
+      "region": "华东"
+    },
+    "F32": {
+      "order_no": "E1",
+      "basis": "contract"
+    },
+    "F33": {},
+    "F34": {},
+    "F35": {"model_call": false},
+    "F36": {"model_call": false},
+    "F37": {"model_call": false},
+    "F38": {
+      "region": "华西",
+      "month": "current"
+    },
+    "F39": {
+      "order_no": "W1",
+      "region": "华东"
+    },
+    "F40": {}
+  }
+}
