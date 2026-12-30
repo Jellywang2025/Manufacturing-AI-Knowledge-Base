@@ -4,16 +4,25 @@ import asyncio
 from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.infra.worker_queue import Claim, Queue, Task, finish, ticks, utc_now
+from app.infra.worker_queue import (
+    Claim,
+    Queue,
+    Task,
+    finish,
+    limit_lock_wait,
+    lock_timed_out,
+    ticks,
+    utc_now,
+)
 from app.modules.external_actions.access import compensation_owner, short_fence
 from app.modules.external_actions.connector_service import verification_failed
 from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.policy import release_step
 from app.modules.external_actions.state import (
     TASK_KIND,
-    control,
     encode_target,
     hold_stop,
     operation,
@@ -22,6 +31,7 @@ from app.modules.external_actions.state import (
     run_steps,
 )
 from app.modules.external_actions.transport import BUDGET, Result, invoke
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.system.audit import audit
 from app.modules.system.models import as_utc
 
@@ -74,6 +84,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     event = key(claim)
     if event is None:
         with queue.factory.begin() as db:
+            limit_lock_wait(db)
             task = queue.owned(db, claim)
             if task is not None:
                 audit(db, None, claim.workspace_id, "external.denied")
@@ -82,6 +93,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     identifier, number = event
     while True:
         with queue.factory.begin() as db:
+            limit_lock_wait(db)
             task = queue.owned(db, claim)
             if task is None:
                 return
@@ -120,9 +132,11 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 finish(task, "FAILED", "找不到可派发步骤")
                 return
             try:
-                current = control(db, run.workspace_id, lock=True)
-                target, binding_version = release_step(db, app, current, run, step)
-            except HTTPException:
+                with db.begin_nested():
+                    target, binding_version = release_step(db, app, run, step)
+            except (HTTPException, OperationalError) as error:
+                if isinstance(error, OperationalError) and not lock_timed_out(error):
+                    raise
                 run.version += 1
                 hold_stop(db, app.state.stops, run, steps, "原会话、订单、目标授权或控制配置已变化")
                 record(db, run, steps, "stopped", None, step)
@@ -175,8 +189,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                     or operation(row, entry) != expected_outbound
                 ):
                     raise HTTPException(409, "派发登记已变更")
-                current = control(db, row.workspace_id, lock=True)
-                latest, latest_binding = release_step(db, app, current, row, entry)
+                latest, latest_binding = release_step(db, app, row, entry)
                 if (latest, latest_binding) != (reserved, reserved_binding):
                     raise HTTPException(409, "目标授权已变化，请重新核验")
                 if (
@@ -194,6 +207,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             result = None
 
         with queue.factory.begin() as db:
+            limit_lock_wait(db)
             task = queue.owned(db, claim)
             if task is None or not owns_event(task, claim, identifier, number):
                 # 续领者会把尚未确认的派发变为 unknown，禁止重送。
@@ -211,9 +225,15 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             run.version += 1
             if result is None or step.target_snapshot is None:
                 if result is not None:
-                    verification_failed(
-                        db, step.connector_id, step.connector_version, run.workspace_id
-                    )
+                    try:
+                        with db.begin_nested():
+                            lock_mapping(db, run.workspace_id)
+                            verification_failed(
+                                db, step.connector_id, step.connector_version, run.workspace_id
+                            )
+                    except OperationalError as error:
+                        if not lock_timed_out(error):
+                            raise
                 step.status = "pending"
                 step.dispatch_until = None
                 hold_stop(db, app.state.stops, run, steps, "外发前复查未通过，未发出当前步骤")

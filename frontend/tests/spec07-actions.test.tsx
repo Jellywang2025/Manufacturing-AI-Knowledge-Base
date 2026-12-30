@@ -89,6 +89,24 @@ describe('Spec-07 受控外部动作工作台', () => {
     expect(screen.queryByRole('button', { name: '按单号查证' })).not.toBeInTheDocument();
   });
 
+  it('确认无效果的步骤待重新拍板时显示撤回查证，隐藏补办', async () => {
+    const review: Run = {
+      ...draft, status: 'stop', can_recover: true, proposal_id: 31, stop_reason: '待重新拍板',
+      steps: [draft.steps[0], { ...draft.steps[1], reviewing_absence: true, can_retry: false }],
+    };
+    const request = vi.fn(async (path: string) => {
+      if (path.endsWith('/control')) return { version: 2, mode: 'controlled', halted: false };
+      if (path.endsWith('/templates')) return { items: [] };
+      if (path.endsWith('/runs/10')) return review;
+      return { items: [review], total: 1 };
+    });
+    render(panel(request as unknown as Api, ['external:read', 'external:submit', 'external:reconcile'],
+      '/business/external-actions?externalTab=runs&externalRun=10'));
+    expect(await screen.findByRole('button', { name: '撤回拍板并重新查证' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '重新核算待派发步骤' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: '补办此步骤' })).not.toBeInTheDocument();
+  });
+
   it('老板一键熔断提交当前版本并重取状态', async () => {
     let halted = false;
     const request = vi.fn(async (path: string, input?: Parameters<Api>[1]) => {

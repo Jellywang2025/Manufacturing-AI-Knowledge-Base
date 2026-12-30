@@ -40,11 +40,13 @@ export type Step = {
   id: number; status: keyof typeof stepStatus; action: string; connector_id: number; connector_version: number;
   external_no: string | null; receipt_no: string | null; error: string | null; owner_id: number | null; owner_name?: string | null;
   can_retry?: boolean;
+  reviewing_absence?: boolean;
 };
 export type Run = {
   id: number; version: number; amount: string | null; mode: Mode; status: keyof typeof runStatus;
   order_no: string; contract_no: string | null; proposal_id: number | null; stop_reason: string | null;
   created_at: string; steps: Step[];
+  can_recover?: boolean;
   evaluation?: { as_of?: string; message?: string; reason?: string; decision?: 'review' | 'eligible';
     facts?: { contract_no: string; amount: string }; comparison?: { status: 'pending' | 'compared'; decision?: 'approved' | 'rejected' } };
 };

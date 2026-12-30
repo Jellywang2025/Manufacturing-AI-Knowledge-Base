@@ -7,20 +7,24 @@ from sqlalchemy.sql import ColumnElement
 
 from app.core.policy import PermissionContext, current_web_operation_condition
 from app.modules.external_actions.access import APPROVE, SUBMIT, actor
-from app.modules.external_actions.models import Run
+from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.orders import order_scope
-from app.modules.external_actions.policy import step_target
+from app.modules.external_actions.policy import controlled_gate, step_target
 from app.modules.external_actions.state import (
     control,
+    decode_target,
+    encode_target,
     protect,
     queue_run,
     record,
     restore,
+    reviewing_absence,
     run_order,
     run_row,
     run_steps,
     stop_version,
 )
+from app.modules.external_actions.transport import Target, same_absence_destination
 from app.spec07_ports import StopFacts
 
 
@@ -76,12 +80,11 @@ class ExternalStops:
                 run = run_row(db, workspace, identifier, lock=True)
                 if run.status != "stop":
                     return None
-                control(db, workspace, lock=True)
                 run_order(db, run, context)
             steps = run_steps(db, run)
             if lock:
                 for step in sorted(steps, key=lambda item: item.connector_id):
-                    if step.status == "pending":
+                    if step.status == "pending" or reviewing_absence(step):
                         try:
                             step_target(db, self.app.state.credential_cipher, run, step)
                         except HTTPException:
@@ -96,10 +99,14 @@ class ExternalStops:
                 "order_no": run.order_no,
                 "amount": format(run.amount, "f"),
                 "reason": run.stop_reason,
-                "actions": [step.action for step in steps if step.status == "pending"],
+                "actions": [step.action for step in steps if step.status == "pending" or reviewing_absence(step)],
             },
             impact={"amount": format(run.amount, "f"), "order_no": run.order_no},
-            suggestion="批准只会将本单未派发步骤入队。已完成步骤保留原回执。",
+            suggestion=(
+                "批准后由财务重新查证并按原外部号单步补办，已完成步骤保留原回执。"
+                if run.m6_review_required
+                else "批准只会将本单未派发步骤入队。已完成步骤保留原回执。"
+            ),
         )
 
     def decided(
@@ -119,24 +126,43 @@ class ExternalStops:
         if run.proposal_id != proposal_id:
             raise HTTPException(409, "该动作的拍板记录已变化")
         steps = run_steps(db, run)
+        expected_control = None
         if approved:
-            current = control(db, run.workspace_id, lock=True)
-            if current.halted or current.mode != "controlled":
-                raise HTTPException(409, "请先解除熔断并进入受控档")
             cipher = self.app.state.credential_cipher
+            retries: list[tuple[Step, Target]] = []
             for step in sorted(steps, key=lambda item: item.connector_id):
                 if step.status == "pending":
                     step_target(db, cipher, run, step)
+                elif reviewing_absence(step):
+                    target, _ = step_target(db, cipher, run, step)
+                    if step.target_snapshot is None or not same_absence_destination(
+                        decode_target(cipher, step.target_snapshot), target
+                    ):
+                        raise HTTPException(409, "目标已变化，不能批准同键补办")
+                    retries.append((step, target))
             owner = restore(cipher, run.authority, db, SUBMIT)
             approver = actor(db, context, APPROVE)
             run_order(db, run, owner, lock_source=False)
             run_order(db, run, approver, lock_source=False)
-            run.control_version = current.version
+            expected_control = control(db, run.workspace_id).version
+            run.control_version = expected_control
             run.approval = protect(cipher, approver)
-            queue_run(db, run)
+            if run.m6_review_required:
+                if not retries:
+                    raise HTTPException(409, "缺少补办所引用的无效果证据")
+                for step, target in retries:
+                    step.target_snapshot = encode_target(cipher, target)
+                    step.absence_confirmed_at = None
+                    step.error = "已重新拍板，请按原外部号查证后单步补办"
+                run.status, run.stop_reason = "compensation", None
+                run.m6_review_required = False
+            else:
+                queue_run(db, run)
         else:
             approver = actor(db, context, APPROVE)
             run_order(db, run, approver, lock_source=False)
             run.status = "rejected"
         run.version += 1
         record(db, run, steps, "approved" if approved else "rejected", approver.user_id)
+        if expected_control is not None:
+            controlled_gate(db, run.workspace_id, expected_control)

@@ -4,9 +4,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from itertools import islice
+from re import fullmatch
 
 from fastapi import HTTPException
-from sqlalchemy import BigInteger, case, cast, false, func, null, or_, select, true, union_all
+from sqlalchemy import (
+    BigInteger,
+    Integer,
+    and_,
+    case,
+    cast,
+    false,
+    func,
+    null,
+    or_,
+    select,
+    true,
+    union_all,
+)
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CTE
@@ -29,6 +43,9 @@ from app.modules.otc.facts import decimal_value
 from app.modules.system.models import AuditLog, as_utc
 from otc_domain_pack.mapping_schemas import Draft
 
+IDENTITY_DIGITS = "^[0-9]{1,10}$"
+MAX_SOURCE_ID = 2_147_483_647
+
 
 @dataclass(frozen=True)
 class Order:
@@ -46,16 +63,21 @@ class Order:
 
 def _identity(value: object) -> int | None:
     cleaned = text_value(value)
-    return (
-        int(cleaned) if len(cleaned) <= 10 and cleaned.isascii() and cleaned.isdecimal() else None
-    )
+    if not cleaned:
+        return None
+    if fullmatch(IDENTITY_DIGITS, cleaned) and 1 <= (number := int(cleaned)) <= MAX_SOURCE_ID:
+        return number
+    raise HTTPException(409, "销售订单原单的部门或负责人编号无效，请核对源数据")
 
 
 def _project_identity(raw: CTE, field: str | None, columns: set[str], postgres: bool):
     if field is None or field not in columns:
-        return null()
+        return null(), true()
     value = trim(raw.c[RawWorkspace.quality_field(field)], postgres)
-    return case((value.regexp_match("^[0-9]{1,10}$"), cast(value, BigInteger)))
+    # 先限制输入形状，再比较完整列宽。无效值和合法空值在行域中有不同含义。
+    number = case((value.regexp_match(IDENTITY_DIGITS), cast(value, BigInteger)))
+    valid_id = number.between(1, MAX_SOURCE_ID)
+    return case((valid_id, cast(number, Integer))), or_(value.is_(None), value == "", valid_id)
 
 
 def find_order(
@@ -166,6 +188,9 @@ def find_order(
                     or amount != amount.quantize(Decimal("0.000001"))
                 ):
                     continue
+                if not 1 <= batch <= MAX_SOURCE_ID or not 1 <= position <= MAX_SOURCE_ID:
+                    raise HTTPException(409, "销售订单原单的批次或行号无效，请核对源数据")
+                identities = dict(zip(optional, map(_identity, extra), strict=True))
                 if (
                     lock
                     and db.scalar(
@@ -179,7 +204,6 @@ def find_order(
                     is None
                 ):
                     return None
-                identities = dict(zip(optional, map(_identity, extra), strict=True))
                 version = stamp(
                     [mapping.id, batch, position, witness, order, contract, raw_amount, extra]
                 )
@@ -268,13 +292,24 @@ def order_scope(
                     ),
                 )
             )
+            department, department_valid = _project_identity(
+                raw, fields.get("department_id"), columns, catalog.postgres
+            )
+            owner, owner_valid = _project_identity(
+                raw, fields.get("owner_user_id"), columns, catalog.postgres
+            )
+            visible = and_(
+                visible, department_valid, owner_valid,
+                raw.c.ingest_batch_id.between(1, MAX_SOURCE_ID),
+                raw.c[ROW_NUMBER.value].between(1, MAX_SOURCE_ID),
+            )
             # 每个有效绑定都贡献同号行，缺金额/合同投影的绑定也参与批准判重。
             original = select(
                 raw.c.ingest_batch_id.label("batch"),
                 raw.c[ROW_NUMBER.value].label("position"),
                 number.label("number"),
-                _project_identity(raw, fields.get("department_id"), columns, catalog.postgres).label("department"),
-                _project_identity(raw, fields.get("owner_user_id"), columns, catalog.postgres).label("owner"),
+                department.label("department"),
+                owner.label("owner"),
             )
             projections.append(
                 original.add_columns(

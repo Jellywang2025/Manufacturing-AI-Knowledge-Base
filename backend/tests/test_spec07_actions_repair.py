@@ -20,7 +20,6 @@ from app.modules.external_actions.evaluation import replay_snapshot
 from app.modules.external_actions.models import (
     Connector,
     ConnectorHistory,
-    Control,
     Grant,
     Run,
     Step,
@@ -209,9 +208,8 @@ def test_ac01_final_identity_recheck_follows_target_lock(monkeypatch: pytest.Mon
     app = FastAPI()
     app.state.credential_cipher = object()
     action = Run(workspace_id=1, authority="staged", approval="staged", control_version=1)
-    settings = Control(workspace_id=1, version=1, mode="controlled", halted=False)
     with Session() as db, pytest.raises(HTTPException, match="模拟等锁期间撤权"):
-        policy.release_step(db, app, settings, action, Step())
+        policy.release_step(db, app, action, Step())
 
 
 def test_ac01_short_db_phase_does_not_block_other_async_requests() -> None:

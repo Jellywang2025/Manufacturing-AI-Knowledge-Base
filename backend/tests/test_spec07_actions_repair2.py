@@ -1,7 +1,7 @@
 """在真实 SQLite 业务表与 HTTP 入口复验来源、回放和 M6。共享身份端口用替身。"""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from json import dumps, loads
@@ -11,7 +11,7 @@ from shutil import copyfile
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, literal, select, true
 from sqlalchemy.orm import Session, sessionmaker
@@ -20,12 +20,13 @@ from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext, get_web_context
 from app.infra.raw_warehouse import RawWorkspace
 from app.infra.worker_queue import utc_now
-from app.modules.external_actions import access, connectors, reconcile, runs, state, stops
+from app.modules.external_actions import access, connectors, policy, reconcile, runs, state, stops
 from app.modules.external_actions.connector_service import target_identity
 from app.modules.external_actions.models import (
     Connector,
     ConnectorHistory,
     Control,
+    ControlHistory,
     Grant,
     Run,
     Step,
@@ -55,7 +56,7 @@ def operator(department: int) -> PermissionContext:
     return PermissionContext(
         workspace_id=1, user_id=department, is_fde_admin=False, role_ids=(department,),
         dept_id=department, dept_descendants=frozenset(), data_scope=DataScope.DEPT_ONLY,
-        permissions=frozenset({access.READ, access.SUBMIT, access.APPROVE, access.RECONCILE}),
+        permissions=frozenset({access.READ, access.SUBMIT, access.APPROVE, access.RECONCILE, access.BREAKER}),
         allowed_dept_ids=frozenset({department}), include_self=False, credential_type="web",
         web_auth_version=1,
     )
@@ -148,6 +149,7 @@ def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPa
         step = Step(
             run_id=row.id, workspace_id=1, connector_id=1, connector_version=1, position=1,
             action="webhook_notify", external_no=KEY, status="unknown", attempt=1,
+            business_key=stamp([ORDER, ("gateway_notice", "https://evidence.invalid", "sales"), "gateway_notify"]),
             target_snapshot=state.encode_target(secret, Target("webhook", SETTINGS, {"token": "synthetic"})),
         )
         db.add(step)
@@ -273,6 +275,139 @@ def test_ac01_submit_reloads_breaker_after_business_key_reservation(
         assert db.get_one(Control, 1).halted
 
 
+def test_ac01_submit_locks_control_after_target_and_authority(
+    case: Case, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sequence = []
+    use_control, use_target, use_actor = runs.control, runs.target_for, runs.actor
+
+    def control(db, workspace, *, lock=False, write=False):
+        if lock:
+            sequence.append("control")
+        return use_control(db, workspace, lock=lock, write=write)
+
+    def target(*args, **kwargs):
+        sequence.append("target")
+        return use_target(*args, **kwargs)
+
+    def actor(*args, **kwargs):
+        sequence.append("authority")
+        return use_actor(*args, **kwargs)
+
+    class ApprovalPort:
+        def open(self, *args, **kwargs):
+            return StopRef(99, 1, kwargs["fact_version"], "open")
+
+    case.app.state.stops = ApprovalPort()
+    monkeypatch.setattr(runs, "control", control)
+    monkeypatch.setattr(runs, "target_for", target)
+    monkeypatch.setattr(runs, "actor", actor)
+    with case.factory.begin() as db:
+        db.get_one(Step, case.step_id).business_key = "sample-only"
+    reply = case.client.post(f"{ROOT}/runs", json={
+        "order_no": ORDER, "idempotency_key": "new-order-key",
+        "steps": [{"connector_id": 1, "connector_version": 1, "action": "webhook_notify"}],
+    })
+    assert reply.status_code == 202, reply.text
+    assert sequence == ["target", "authority", "control"]
+
+
+@pytest.mark.parametrize("department", [2147483648, 9999999999])
+def test_ac01_source_identity_outside_database_width_cannot_be_submitted(
+    case: Case, department: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case.caller = replace(case.caller, data_scope=DataScope.ALL)
+    monkeypatch.setattr(WebAuthority, "recheck", lambda *args, **kwargs: case.caller)
+
+    class ApprovalPort:
+        def open(self, *args, **kwargs):
+            return StopRef(99, 1, kwargs["fact_version"], "open")
+
+    case.app.state.stops = ApprovalPort()
+    with case.factory.begin() as db:
+        db.get_one(Step, case.step_id).business_key = "sample-only"
+        original = land(db, "raw_new_mapping", department, utc_now())
+        publish(db, [original], utc_now())
+        row = db.get_one(Run, case.run_id)
+        row.source_batch = db.scalars(
+            select(IngestionBatch.id).where(IngestionBatch.target_table == "raw_new_mapping")
+        ).one()
+        row.source_department = row.source_owner = None
+        db.flush()
+        assert db.scalars(select(Run.id).where(order_scope(db, case.caller))).all() == []
+    response = case.client.post(f"{ROOT}/runs", json={
+        "order_no": ORDER, "idempotency_key": "bad-organization",
+        "steps": [{"connector_id": 1, "connector_version": 1, "action": "webhook_notify"}],
+    })
+    assert response.status_code == 409
+    assert "原单的部门或负责人" in response.json()["detail"]
+    with case.factory() as db:
+        assert db.scalar(select(Run.id).where(Run.idempotency_key == "bad-organization")) is None
+
+
+def test_ac01_largest_supported_organization_id_matches_single_and_batch_scope(case: Case) -> None:
+    caller = replace(case.caller, data_scope=DataScope.ALL)
+    with case.factory.begin() as db:
+        original = land(db, "raw_largest_organization", 2_147_483_647, utc_now())
+        publish(db, [original], utc_now())
+        found = find_order(db, caller, ORDER, lock=False)
+        assert found is not None and found.department == found.owner == 2_147_483_647
+        row = db.get_one(Run, case.run_id)
+        row.source_batch, row.source_position = found.batch, found.position
+        row.source_department, row.source_owner = found.department, found.owner
+        row.source_mapping_id, row.source_witness = found.mapping_id, found.witness
+        db.flush()
+        assert db.scalars(select(Run.id).where(order_scope(db, caller, require_unique=True))).all() == [row.id]
+
+
+@pytest.mark.parametrize("occupied", ["source", "target"])
+def test_ac01_dispatch_policy_checks_control_after_business_lock_window(
+    case: Case, occupied: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sequence = []
+    source, target, control = policy.run_order, policy.step_target, policy.control
+
+    def switched(db):
+        if not sequence:
+            row = db.get_one(Control, 1)
+            row.version += 1
+            row.halted = True
+        sequence.append(occupied)
+
+    def source_gate(db, *args, **kwargs):
+        if occupied == "source" and kwargs.get("lock_source", True):
+            switched(db)
+        return source(db, *args, **kwargs)
+
+    def target_gate(db, *args, **kwargs):
+        if occupied == "target":
+            switched(db)
+        return target(db, *args, **kwargs)
+
+    def control_gate(db, *args, **kwargs):
+        if kwargs.get("lock"):
+            sequence.append("control")
+        return control(db, *args, **kwargs)
+
+    monkeypatch.setattr(policy, "run_order", source_gate)
+    monkeypatch.setattr(policy, "step_target", target_gate)
+    monkeypatch.setattr(policy, "control", control_gate)
+    with case.factory() as db, pytest.raises(HTTPException, match="全局熔断或放权配置已变更"):
+        policy.release_step(db, case.app, db.get_one(Run, case.run_id), db.get_one(Step, case.step_id))
+    assert sequence == [occupied, "control"]
+
+
+def test_ac01_breaker_commits_workspace_history_in_its_own_transaction(case: Case) -> None:
+    result = case.client.put(f"{ROOT}/control", json={"version": 1, "mode": "controlled", "halted": True})
+    assert result.status_code == 200 and result.json()["halted"]
+    with case.factory() as db:
+        snapshot = db.scalars(select(ControlHistory)).one()
+        assert snapshot.workspace_id == 1 and snapshot.actor_id == case.caller.user_id
+        assert snapshot.before["halted"] is False and snapshot.after["halted"] is True
+    workspace_fk = next(iter(ControlHistory.workspace_id.property.columns[0].foreign_keys))
+    assert workspace_fk.target_fullname == "external_control.workspace_id"
+
+
 def test_ac01_two_replay_times_use_public_historical_target_selection(case: Case) -> None:
     disabled_at = case.first + timedelta(days=1)
     with case.factory.begin() as db:
@@ -322,17 +457,19 @@ def test_ac01_grant_end_date_includes_entire_last_second(case: Case) -> None:
         assert [Decimal(row["max_amount"]) for row in grants.json()["items"]] == [Decimal(100)]
 
 
-@pytest.mark.parametrize("switch_before_post", [False, True])
+@pytest.mark.parametrize(("switch_before_post", "rotate"), [(False, False), (True, False), (True, True)])
 def test_ac01_unknown_retry_after_fresh_authoritative_absence_reuses_only_its_key(
-    case: Case, switch_before_post: bool,
+    case: Case, switch_before_post: bool, rotate: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     final_absence = False
     sent: list[dict] = []
     last_request = False
     capability_reads = 0
+    rotated = False
 
     def external(request: httpx.Request) -> httpx.Response:
         nonlocal capability_reads
+        assert request.headers["Authorization"] == ("Bearer rotated" if rotated else "Bearer synthetic")
         if request.url.path == "/makb/capabilities":
             if last_request:
                 capability_reads += 1
@@ -376,6 +513,62 @@ def test_ac01_unknown_retry_after_fresh_authoritative_absence_reuses_only_its_ke
     if switch_before_post:
         assert retried.json()["status"] == "compensation" and not sent
         assert [step["receipt_no"] for step in retried.json()["steps"]] == ["receipt-A", None]
+        with case.factory.begin() as db:
+            control = db.get_one(Control, 1)
+            control.halted = False
+            control.version += 1
+            if rotate:
+                connector = db.get_one(Connector, 1)
+                connector.version = 2
+                connector.credentials = case.app.state.credential_cipher.encrypt(dumps({"token": "rotated"}))
+        if rotate:
+            rotated = True
+            case.caller = replace(case.caller, web_auth_version=2)
+
+            def fresh_only(self: WebAuthority, *args, **kwargs):
+                if self.auth_version != 2:
+                    raise HTTPException(403, "原审批会话已撤回")
+                return case.caller
+
+            monkeypatch.setattr(WebAuthority, "recheck", fresh_only)
+        refreshed = case.client.post(path, json={"version": retried.json()["version"], "action": "check"})
+        assert refreshed.status_code == 200, refreshed.text
+        assert not sent
+
+        class ApprovalPort:
+            def retire(self, *args):
+                pass
+
+            def open(self, *args, **kwargs):
+                return StopRef(131, 1, kwargs["fact_version"], "open")
+
+        case.app.state.stops = ApprovalPort()
+        recovery = case.client.post(f"{ROOT}/runs/{case.run_id}/recover", json={
+            "version": refreshed.json()["version"],
+            "steps": [{"connector_id": 1, "connector_version": 2 if rotate else 1, "action": "webhook_notify"}],
+        })
+        assert recovery.status_code == 202, recovery.text
+        assert refreshed.json()["can_recover"]
+        source = stops.ExternalStops(case.app)
+        with case.factory.begin() as db:
+            facts = source.load(db, case.caller, str(case.run_id), lock=True)
+            assert facts is not None
+            source.decided(db, case.caller, str(case.run_id), 131, approved=True, fact_version=facts.fact_version)
+        with case.factory() as db:
+            row = db.get_one(Run, case.run_id)
+            assert row.task_id is None and row.status == "compensation"
+            assert db.get_one(Step, case.step_id).absence_confirmed_at is None
+            version = row.version
+        assert not sent
+        checked = case.client.post(path, json={"version": version, "action": "check"})
+        assert checked.status_code == 200 and checked.json()["steps"][1]["can_retry"]
+        retried = case.client.post(path, json={"version": checked.json()["version"], "action": "retry"})
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["status"] == "completed"
+        assert [step["receipt_no"] for step in retried.json()["steps"]] == ["receipt-A", "receipt-B"]
+        assert len(sent) == 1 and sent[0]["external_no"] == KEY
+        assert case.client.post(path, json={"version": checked.json()["version"], "action": "retry"}).status_code == 409
+        assert len(sent) == 1
         return
     assert retried.json()["status"] == "completed"
     assert [step["receipt_no"] for step in retried.json()["steps"]] == ["receipt-A", "receipt-B"]

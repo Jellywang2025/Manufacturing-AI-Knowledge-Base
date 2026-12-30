@@ -11,17 +11,6 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "external_control_history",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("sys_workspace.id"), nullable=False),
-        sa.Column("version", sa.Integer(), nullable=False),
-        sa.Column("actor_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=True),
-        sa.Column("before", sa.JSON(), nullable=False),
-        sa.Column("after", sa.JSON(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("workspace_id", "version", name="uq_external_control_history_version"),
-    )
 
     op.create_table(
         "external_control",
@@ -34,6 +23,17 @@ def upgrade() -> None:
             ["sys_workspace.id"],
         ),
         sa.PrimaryKeyConstraint("workspace_id"),
+    )
+    op.create_table(
+        "external_control_history",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("workspace_id", sa.Integer(), sa.ForeignKey("external_control.workspace_id"), nullable=False),
+        sa.Column("version", sa.Integer(), nullable=False),
+        sa.Column("actor_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=True),
+        sa.Column("before", sa.JSON(), nullable=False),
+        sa.Column("after", sa.JSON(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint("workspace_id", "version", name="uq_external_control_history_version"),
     )
     op.create_table(
         "external_connector",
@@ -135,6 +135,7 @@ def upgrade() -> None:
         sa.Column("operator_id", sa.Integer(), nullable=False),
         sa.Column("authority", sa.Text(), nullable=False),
         sa.Column("approval", sa.Text(), nullable=True),
+        sa.Column("m6_review_required", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("proposal_id", sa.Integer(), nullable=True),
         sa.Column("task_id", sa.Integer(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

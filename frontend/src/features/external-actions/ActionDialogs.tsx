@@ -110,7 +110,7 @@ export function RunEditor({ api, templates, close, orderNo, control, recovery, s
   const cutoff = Form.useWatch('as_of', form) as string | undefined;
   const asOf = replay ? replayTime(cutoff) : undefined;
   const changed = Boolean(!recovery && policy && control?.version !== policy.version);
-  const outstanding = recovery?.steps.filter((step) => step.status === 'pending' || step.status === 'failed') ?? [];
+  const outstanding = recovery?.steps.filter((step) => step.status !== 'succeeded') ?? [];
   return <GuardedDrawerForm<Submit> title={recovery ? '重新核算待派发步骤' : '提交外部动作'} form={form} onClosed={close}
     initialValues={{ order_no: recovery?.order_no ?? orderNo ?? '', steps: recovery ? outstanding.map(() => ({} as Choice)) : [{} as Choice] }}
     onFinish={async (values) => {

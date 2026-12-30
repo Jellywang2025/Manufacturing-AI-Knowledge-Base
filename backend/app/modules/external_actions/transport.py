@@ -42,6 +42,22 @@ class Target:
     fingerprint: str | None = None
 
 
+ABSENCE_TARGETS = frozenset({
+    "wecom", "dingtalk", "feishu_approval", "openapi", "webhook", "kingdee_notice",
+})
+
+
+def same_absence_destination(original: Target, chosen: Target) -> bool:
+    """凭据可换代，外部号命名空间和业务字段映射仍须一致。"""
+    return (
+        original.kind in ABSENCE_TARGETS
+        and original.kind == chosen.kind
+        and original.fingerprint == chosen.fingerprint
+        and {k: v for k, v in original.settings.items() if k != "evidence_url"}
+        == {k: v for k, v in chosen.settings.items() if k != "evidence_url"}
+    )
+
+
 @dataclass(frozen=True)
 class Result:
     status: str

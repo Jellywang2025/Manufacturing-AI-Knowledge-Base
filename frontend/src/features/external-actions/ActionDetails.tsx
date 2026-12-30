@@ -135,8 +135,8 @@ export function RunDetails({ api, id, workspace, revision, mayReconcile, recover
       <Space>
         <Button type={showHistory ? 'default' : 'primary'} onClick={() => write('externalRunTab')}>步骤回执</Button>
         <Button type={showHistory ? 'primary' : 'default'} onClick={() => write('externalRunTab', 'history')}>动作历史</Button>
-        {recover && ['stop', 'compensation'].includes(row.status) && outstanding.length > 0
-          && outstanding.every((step) => ['pending', 'failed'].includes(step.status) && !step.receipt_no)
+        {recover && (row.can_recover ?? (['stop', 'compensation'].includes(row.status) && outstanding.length > 0
+          && outstanding.every((step) => ['pending', 'failed'].includes(step.status) && !step.receipt_no)))
           && <Button onClick={() => recover(row)}>重新核算待派发步骤</Button>}
       </Space>
       {showHistory ? <VersionHistory<Run> api={api} path={`${root}/runs/${id}/history`} revision={revision}
@@ -152,11 +152,12 @@ export function RunDetails({ api, id, workspace, revision, mayReconcile, recover
               ...(step.owner_id ? [{ key: 'owner', label: '责任人', children: step.owner_name ?? String(step.owner_id) }] : []),
             ]} />
             {step.error && <Alert showIcon type="warning" message={step.error} />}
-            {mayReconcile && row.status === 'compensation' && ['failed', 'unknown'].includes(step.status) && <Space>
+            {mayReconcile && (row.status === 'compensation' || (row.status === 'stop' && step.reviewing_absence))
+              && ['failed', 'unknown'].includes(step.status) && <Space>
               <Button type="primary" loading={commands.pending} onClick={() => {
                 void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'check' });
-              }}>按单号查证</Button>
-              {(step.can_retry ?? step.status === 'failed') &&
+              }}>{row.status === 'stop' ? '撤回拍板并重新查证' : '按单号查证'}</Button>
+              {row.status === 'compensation' && (step.can_retry ?? step.status === 'failed') &&
                 <Button disabled={commands.pending} onClick={() => {
                   void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'retry' });
                 }}>补办此步骤</Button>}

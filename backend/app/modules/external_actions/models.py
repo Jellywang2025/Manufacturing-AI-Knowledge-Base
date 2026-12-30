@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -38,7 +39,7 @@ class ControlHistory(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("external_control.workspace_id"))
     version: Mapped[int]
     actor_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     before: Mapped[JsonObject] = mapped_column(JSON)
@@ -143,6 +144,7 @@ class Run(Base):
     operator_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
     authority: Mapped[str] = mapped_column(Text)
     approval: Mapped[str | None] = mapped_column(Text)
+    m6_review_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     proposal_id: Mapped[int | None]
     task_id: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

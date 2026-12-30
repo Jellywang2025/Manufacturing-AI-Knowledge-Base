@@ -51,7 +51,7 @@ from app.modules.external_actions.models import (
 from app.modules.external_actions.orders import action_scope, find_order, require_order
 from app.modules.external_actions.policy import (
     connectors_for,
-    grant_covers,
+    covering_grant,
     lock_grants,
     valid_connector,
 )
@@ -68,6 +68,8 @@ from app.modules.external_actions.schemas import (
 from app.modules.external_actions.state import (
     control,
     control_view,
+    decode_target,
+    fresh_absence,
     initialize,
     lock_submission_keys,
     open_stop,
@@ -75,11 +77,14 @@ from app.modules.external_actions.state import (
     protect,
     queue_run,
     record,
+    recoverable_steps,
+    reviewing_absence,
     run_order,
     run_steps,
     run_view,
     scoped_run,
 )
+from app.modules.external_actions.transport import same_absence_destination
 from app.modules.external_actions.versions import stamp
 from app.modules.system.audit import audit
 from app.modules.system.models import as_utc
@@ -103,14 +108,15 @@ def change_control(
     form: ControlInput, request: Request, db: Database, context: Breaker
 ) -> JsonObject:
     try:
-        row = control(db, context.selected_workspace(), lock=True, write=True)
+        limit_lock_wait(db)
         actual = actor(db, context, BREAKER)
+        row = control(db, context.selected_workspace(), lock=True, write=True)
         version_is(row.version, form.version)
         before = control_view(row)
         row.mode, row.halted = form.mode, form.halted
         row.version += 1
-        audit(db, actual.user_id, row.workspace_id, "external.control.updated", row.workspace_id)
         result = control_view(row)
+        # 控制历史进入全站历史。避免重复写审计表时经工作空间外键等待原单映射锁。
         db.add(
             ControlHistory(
                 workspace_id=row.workspace_id,
@@ -125,6 +131,11 @@ def change_control(
     except HTTPException:
         denied(request, db, context)
         raise
+    except OperationalError as error:
+        if not lock_timed_out(error):
+            raise
+        denied(request, db, context)
+        raise HTTPException(409, "放权控制正在提交，请刷新后重试") from None
 
 
 def control_history_view(row: ControlHistory) -> JsonObject:
@@ -395,7 +406,7 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
             step_keys if current.mode == "controlled" else [],
         )
         # 业务键排队时，熔断、映射发布和目标编辑仍可提交。
-        current = control(db, workspace, lock=True)
+        current = control(db, workspace)
         if control_view(current) != policy_at_entry:
             raise HTTPException(409, "放权配置已变更，请重新确认")
         if require_order(db, context, form.order_no).version != source.version:
@@ -438,12 +449,11 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
                 .limit(1)
             ) is not None:
                 raise HTTPException(409, "外部动作的请求键或业务意图已登记")
-        if (
-            current.mode != "replay"
-            and reason is None
-            and not all(grant_covers(db, secret, source, group) for group in candidates)
-        ):
-            reason = "动作超出可自动放行的额度、有效期或原单范围"
+        grants: list[Grant | None] = []
+        if current.mode != "replay" and reason is None:
+            grants = [covering_grant(db, secret, source, group) for group in candidates]
+            if any(grant is None for grant in grants):
+                reason = "动作超出可自动放行的额度、有效期或原单范围"
         run, steps = initialize(db, secret, actual, current, source, form, step_keys, intent)
         if current.mode == "controlled":
             if reason is None:
@@ -472,6 +482,12 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
         if evaluation is not None:
             result["evaluation"] = evaluation
         record(db, run, steps, "submitted", actual.user_id, evaluation=evaluation)
+        if control_view(control(db, workspace, lock=True)) != policy_at_entry:
+            raise HTTPException(409, "放权配置已变更，请重新确认")
+        if current.mode == "controlled" and reason is None and any(
+            grant is None or as_utc(grant.expires_at) <= utc_now() for grant in grants
+        ):
+            raise HTTPException(409, "动作额度已到期，请重新提交拍板")
         db.commit()
         return result
     except IntegrityError:
@@ -487,20 +503,6 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
         raise
 
 
-def recoverable_steps(run: Run, steps: list[Step]) -> list[Step]:
-    outstanding = [step for step in steps if step.status != "succeeded"]
-    if run.status not in {"stop", "compensation"} or run.task_id is not None:
-        return []
-    if any(
-        step.status not in {"pending", "failed"}
-        or step.dispatch_until is not None
-        or step.receipt_no is not None
-        for step in outstanding
-    ):
-        return []
-    return outstanding
-
-
 @router.post("/runs/{run_id}/recover", status_code=202)
 def recover(
     run_id: Id,
@@ -514,7 +516,8 @@ def recover(
         limit_lock_wait(db)
         workspace = context.selected_workspace()
         run = scoped_run(db, context, SUBMIT, run_id, lock=True)
-        current = control(db, workspace, lock=True)
+        current = control(db, workspace)
+        expected_control = control_view(current)
         source = run_order(db, run, context, same_fact=False)
         version_is(run.version, form.version)
         if current.mode != "controlled":
@@ -523,7 +526,8 @@ def recover(
         outstanding = recoverable_steps(run, steps)
         if not outstanding or len(form.steps) != len(outstanding):
             raise HTTPException(409, "只能重算全部已确认尚未发出的步骤")
-        if any(step.status == "succeeded" for step in steps) and (
+        absence_review = [step for step in outstanding if reviewing_absence(step)]
+        if (absence_review or any(step.status == "succeeded" for step in steps)) and (
             source.contract != run.contract_no or source.amount != run.amount
         ):
             raise HTTPException(409, "原单合同或金额已变更，已完成回执须先人工核对")
@@ -543,14 +547,24 @@ def recover(
                 chosen.action
             ):
                 raise HTTPException(409, "重算必须保留原单、实际目标和业务操作")
-            target_for(db, secret, connector, established=True)
+            target, _ = target_for(db, secret, connector, established=True)
+            if reviewing_absence(step) and (
+                step.target_snapshot is None
+                or not same_absence_destination(decode_target(secret, step.target_snapshot), target)
+            ):
+                raise HTTPException(409, "重算须保留原外部号的查证目标与字段映射")
         actual = actor(db, context, SUBMIT)
         if run_order(db, run, actual, same_fact=False, lock_source=False).version != source.version:
             raise HTTPException(409, "订单已变化，请重新核算")
+        if any(not fresh_absence(step) for step in absence_review):
+            raise HTTPException(409, "目标无效果证据已过期，请重新查证")
         for step, chosen in zip(outstanding, form.steps, strict=True):
             step.connector_id = chosen.connector_id
             step.connector_version = chosen.connector_version
             step.action = chosen.action
+            if step in absence_review:
+                step.status = "unknown"
+                continue
             step.status = "pending"
             step.error = step.owner_id = step.owner_name = step.target_snapshot = None
             step.datasource_id = step.datasource_version = step.fingerprint = None
@@ -561,6 +575,8 @@ def recover(
             source.amount,
             source.contract,
         )
+        if absence_review:
+            run.m6_review_required = True
         assert actual.user_id is not None
         run.authority, run.operator_id = protect(secret, actual), actual.user_id
         run.version += 1
@@ -572,10 +588,12 @@ def recover(
             stops,
             run,
             steps,
-            "已按当前事实和连接器版本重算，待重新拍板",
+            "已确认目标无效果，待重新拍板后按单核平" if absence_review else "已按当前事实和连接器版本重算，待重新拍板",
             recheck=lambda session: actor(session, context, SUBMIT),
         )
         record(db, run, steps, "recovered", actual.user_id)
+        if control_view(control(db, workspace, lock=True)) != expected_control:
+            raise HTTPException(409, "放权配置已变更，请重新确认")
         response = run_view(run, steps)
         db.commit()
         return response

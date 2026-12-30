@@ -1,5 +1,6 @@
 """逐步放行时重读有效授权、目标版本及工作空间熔断。"""
 
+from collections.abc import Callable
 from decimal import Decimal
 
 from fastapi import FastAPI, HTTPException
@@ -14,8 +15,9 @@ from app.modules.external_actions.connector_service import has_evidence_settings
 from app.modules.external_actions.models import Connector, Control, Grant, Run, Step
 from app.modules.external_actions.orders import Order, require_order
 from app.modules.external_actions.schemas import TEMPLATES, StepInput
-from app.modules.external_actions.state import restore, run_order
+from app.modules.external_actions.state import control, restore, run_order
 from app.modules.external_actions.transport import Target
+from app.modules.system.models import as_utc
 
 
 def valid_connector(row: Connector | None, version: int, action: str) -> bool:
@@ -70,9 +72,7 @@ def lock_grants(
     )
 
 
-def grant_covers(db: Session, cipher: CredentialCipher, order: Order, rows: list[Grant]) -> bool:
-    from app.modules.system.models import as_utc
-
+def covering_grant(db: Session, cipher: CredentialCipher, order: Order, rows: list[Grant]) -> Grant | None:
     for grant in rows:
         if grant.revoked_at is not None or as_utc(grant.expires_at) <= utc_now():
             continue
@@ -83,10 +83,19 @@ def grant_covers(db: Session, cipher: CredentialCipher, order: Order, rows: list
                 and require_order(db, authority, order.number, lock=False).version == order.version
                 and as_utc(grant.expires_at) > utc_now()
             ):
-                return True
+                return grant
         except HTTPException:
             continue
-    return False
+    return None
+
+
+def controlled_gate(db: Session, workspace: int, version: int | None = None) -> Control:
+    current = control(db, workspace, lock=True)
+    if current.halted or current.mode != "controlled" or (
+        version is not None and current.version != version
+    ):
+        raise HTTPException(409, "全局熔断或放权配置已变更，未派发步骤须重新拍板")
+    return current
 
 
 def step_target(
@@ -112,12 +121,11 @@ def step_target(
 def release_step(
     db: Session,
     app: FastAPI,
-    current: Control,
     run: Run,
     step: Step,
+    *,
+    before_control: Callable[[], object] | None = None,
 ) -> tuple[Target, int | None]:
-    if current.halted or current.mode != "controlled" or current.version != run.control_version:
-        raise HTTPException(409, "全局熔断或放权配置已变更，未派发步骤须重新拍板")
     cipher: CredentialCipher = app.state.credential_cipher
     initial = restore(cipher, run.authority, db, SUBMIT, lock=False)
     order = run_order(db, run, initial)
@@ -126,9 +134,20 @@ def release_step(
     # 在原单、连接器、绑定数据源及额度行锁全到位后取得身份锁。
     submitter = restore(cipher, run.authority, db, SUBMIT)
     run_order(db, run, submitter, lock_source=False)
+    if run.m6_review_required:
+        raise HTTPException(409, "M6 单步补办须重新人工拍板")
+    grant = None
     if run.approval is not None:
         approver = restore(cipher, run.approval, db, APPROVE)
         run_order(db, run, approver, lock_source=False)
-    elif not grant_covers(db, cipher, order, grants):
-        raise HTTPException(409, "动作额度、有效期或授权范围不足，须人工拍板")
+    else:
+        grant = covering_grant(db, cipher, order, grants)
+        if grant is None:
+            raise HTTPException(409, "动作额度、有效期或授权范围不足，须人工拍板")
+    if before_control is not None:
+        before_control()
+    # 可能排队的原单、目标、额度、身份都已核验。控制行锁只覆盖最后登记。
+    controlled_gate(db, run.workspace_id, run.control_version)
+    if grant is not None and as_utc(grant.expires_at) <= utc_now():
+        raise HTTPException(409, "动作额度已到期，须重新拍板")
     return target

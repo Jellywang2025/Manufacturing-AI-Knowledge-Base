@@ -8,11 +8,12 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext, require_fresh_web_authority
-from app.infra.worker_queue import enqueue, utc_now
+from app.infra.worker_queue import enqueue, lock_timed_out, utc_now
 from app.modules.external_actions.models import Control, Run, RunEvent, Step
 from app.modules.external_actions.orders import Order, find_order
 from app.modules.external_actions.schemas import RunInput
@@ -86,7 +87,7 @@ def run_steps(db: Session, run: Run) -> list[Step]:
     return list(db.scalars(select(Step).where(Step.run_id == run.id).order_by(*position_order())))
 
 
-def step_view(step: Step) -> JsonObject:
+def step_view(step: Step, *, review_required: bool = False) -> JsonObject:
     return {
         "id": step.id,
         "status": step.status,
@@ -98,9 +99,10 @@ def step_view(step: Step) -> JsonObject:
         "action": step.action,
         "connector_id": step.connector_id,
         "connector_version": step.connector_version,
-        "can_retry": bool(step.target_snapshot) and step.dispatch_until is None and (
+        "can_retry": not review_required and bool(step.target_snapshot) and step.dispatch_until is None and (
             step.status == "failed" or (step.status == "unknown" and fresh_absence(step))
         ),
+        "reviewing_absence": reviewing_absence(step),
     }
 
 
@@ -109,6 +111,31 @@ def fresh_absence(step: Step) -> bool:
         step.absence_confirmed_at is not None
         and as_utc(step.absence_confirmed_at) + ABSENCE_WINDOW > utc_now()
     )
+
+
+def reviewing_absence(step: Step) -> bool:
+    return (
+        step.status in {"failed", "unknown"}
+        and step.target_snapshot is not None
+        and step.absence_confirmed_at is not None
+        and step.receipt_no is None
+    )
+
+
+def recoverable_steps(run: Run, steps: list[Step]) -> list[Step]:
+    if run.status not in {"stop", "compensation"} or run.task_id is not None:
+        return []
+    outstanding = [step for step in steps if step.status != "succeeded"]
+    if any(
+        step.dispatch_until is not None
+        or step.receipt_no is not None
+        or not (
+            fresh_absence(step) if reviewing_absence(step) else step.status in {"pending", "failed"}
+        )
+        for step in outstanding
+    ):
+        return []
+    return outstanding
 
 
 def run_view(run: Run, steps: list[Step]) -> JsonObject:
@@ -124,7 +151,8 @@ def run_view(run: Run, steps: list[Step]) -> JsonObject:
         "stop_reason": run.stop_reason,
         "operator_id": run.operator_id,
         "created_at": as_utc(run.created_at).isoformat(),
-        "steps": [step_view(step) for step in steps],
+        "steps": [step_view(step, review_required=run.m6_review_required) for step in steps],
+        "can_recover": bool(recoverable_steps(run, steps)),
     }
 
 
@@ -333,6 +361,9 @@ def hold_stop(db: Session, stops: StopPort, run: Run, steps: list[Step], reason:
             open_stop(db, stops, run, steps, reason)
     except HTTPException as error:
         if error.status_code not in {403, 404, 409}:
+            raise
+    except OperationalError as error:
+        if not lock_timed_out(error):
             raise
 
 

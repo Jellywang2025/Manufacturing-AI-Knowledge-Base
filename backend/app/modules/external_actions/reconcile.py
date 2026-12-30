@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -18,23 +19,31 @@ from app.modules.external_actions.access import (
     short_fence,
     threaded_db,
 )
-from app.modules.external_actions.connector_service import version_is
-from app.modules.external_actions.models import Run, Step
-from app.modules.external_actions.policy import release_step
+from app.modules.external_actions.connector_service import target_for, version_is
+from app.modules.external_actions.models import Connector, Run, Step
+from app.modules.external_actions.policy import release_step, valid_connector
 from app.modules.external_actions.schemas import ReconcileInput
 from app.modules.external_actions.state import (
-    control,
     decode_target,
     fresh_absence,
     hold_stop,
     operation,
     record,
+    reviewing_absence,
     run_order,
     run_steps,
     run_view,
     scoped_run,
 )
-from app.modules.external_actions.transport import BUDGET, Outbound, Result, Target, invoke
+from app.modules.external_actions.transport import (
+    ABSENCE_TARGETS,
+    BUDGET,
+    Outbound,
+    Result,
+    Target,
+    invoke,
+    same_absence_destination,
+)
 from app.modules.external_actions.worker import apply_receipt
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
@@ -46,6 +55,7 @@ router = APIRouter(prefix="/external-actions", tags=["受控外部动作"])
 @dataclass(frozen=True)
 class Reservation:
     target: Target
+    read_target: Target
     outbound: Outbound
     version: int
     attempt: int
@@ -89,8 +99,14 @@ async def reconcile(
         limit_lock_wait(db)
         run, steps, step = locked_step(db, context, run_id, step_id)
         version_is(run.version, form.version)
+        refresh_review = (
+            run.status == "stop"
+            and run.m6_review_required
+            and form.action == "check"
+            and reviewing_absence(step)
+        )
         if (
-            run.status != "compensation"
+            (run.status != "compensation" and not refresh_review)
             or step.status not in {"failed", "unknown"}
             or not step.target_snapshot
         ):
@@ -99,17 +115,18 @@ async def reconcile(
             raise HTTPException(409, "此步骤正在核查，请刷新后重试")
         target = decode_target(app.state.credential_cipher, step.target_snapshot)
         known_unsent = step.status == "failed" and step.dispatch_until is None
-        retryable = form.action == "retry" and (
+        read_target = lookup_target(db, run, step, target)
+        retryable = form.action == "retry" and not run.m6_review_required and read_target == target and (
             known_unsent
             or (step.status == "unknown" and step.dispatch_until is None and fresh_absence(step))
         )
-        if retryable:
-            current_control = control(db, run.workspace_id, lock=True)
-            latest, _ = release_step(db, app, current_control, run, step)
-            if latest != target:
-                raise HTTPException(409, "目标凭据已变更，请重算确认后再派发")
         run_order(db, run, context, same_fact=False)
         current = check_actor(db, run, context)
+        if refresh_review:
+            app.state.stops.retire(db, run.workspace_id, "external", str(run.id))
+            run.status = "compensation"
+            run.proposal_id = run.approval = run.stop_reason = None
+            step.absence_confirmed_at = None
         if step.dispatch_until is not None:
             step.status = "unknown"
             step.absence_confirmed_at = None
@@ -117,10 +134,28 @@ async def reconcile(
         run.version += 1
         record(db, run, steps, "rechecking", current.user_id, step)
         reserved = Reservation(
-            target, operation(run, step), run.version, step.attempt, retryable, known_unsent
+            target, read_target, operation(run, step), run.version, step.attempt,
+            retryable, known_unsent,
         )
         db.commit()
         return reserved
+
+    def lookup_target(db: Session, run: Run, step: Step, original: Target) -> Target:
+        if original.kind not in ABSENCE_TARGETS:
+            return original
+        connector = db.scalar(
+            select(Connector)
+            .where(Connector.workspace_id == run.workspace_id, Connector.id == step.connector_id)
+            .execution_options(populate_existing=True)
+        )
+        if connector is not None and valid_connector(connector, connector.version, step.action):
+            try:
+                target, _ = target_for(db, app.state.credential_cipher, connector, established=True)
+                if same_absence_destination(original, target):
+                    return target
+            except (HTTPException, ValueError):
+                pass
+        return original
 
     def fenced(
         db: Session, reservation: Reservation, *, absence: str | None = None,
@@ -138,12 +173,16 @@ async def reconcile(
         ):
             raise HTTPException(409, "核查登记已过期")
         if absence is not None:
-            current_control = control(db, run.workspace_id, lock=True)
-            latest, _ = release_step(db, app, current_control, run, step)
+            latest, _ = release_step(
+                db, app, run, step, before_control=lambda: check_actor(db, run, context)
+            )
             if latest != reservation.target:
                 raise HTTPException(409, "外部目标已变化")
-        run_order(db, run, context, same_fact=False)
-        current = check_actor(db, run, context)
+        else:
+            if lookup_target(db, run, step, reservation.target) != reservation.read_target:
+                raise HTTPException(409, "查证配置已变化，请重新核对")
+            run_order(db, run, context, same_fact=False)
+            check_actor(db, run, context)
         if as_utc(step.dispatch_until) <= utc_now():
             raise HTTPException(409, "等待授权期间核查登记已过期")
         if absence is not None:
@@ -160,7 +199,7 @@ async def reconcile(
             step.absence_confirmed_at = None
             step.attempt += 1
             run.version += 1
-            record(db, run, run_steps(db, run), "retrying", current.user_id, step)
+            record(db, run, run_steps(db, run), "retrying", context.user_id, step)
 
     def settle(
         db: Session, reservation: Reservation, result: Result, *, resend: bool
@@ -171,6 +210,8 @@ async def reconcile(
         version_is(run.version, reservation.version + int(dispatched))
         if step.attempt != reservation.attempt + int(dispatched):
             raise HTTPException(409, "核查或补办登记已变化")
+        if dispatched and result.status in {"absent", "empty"}:
+            result = Result("unknown", error="补办已登记，待重新查证回执")
         run_order(db, run, context, same_fact=False)
         current = check_actor(db, run, context)
         if result.status == "succeeded" or dispatched:
@@ -206,7 +247,7 @@ async def reconcile(
         try:
             async with timeout(BUDGET):
                 result = await invoke(
-                    app, reservation.target, "check", reservation.outbound, before_check=read_fence
+                    app, reservation.read_target, "check", reservation.outbound, before_check=read_fence
                 )
                 evidence = result.status
                 resend = reservation.retryable and (
@@ -226,7 +267,7 @@ async def reconcile(
                             before_send=write_fence,
                         )
                     except HTTPException:
-                        result = Result("unknown", error="核查后授权已变化，未安排补发")
+                        result = Result(evidence, error="核查后授权已变化，未安排补发")
         except TimeoutError:
             result = Result("unknown", error="核查超时取消，待按单核对")
         return await threaded_db(request, lambda db: settle(db, reservation, result, resend=resend))
