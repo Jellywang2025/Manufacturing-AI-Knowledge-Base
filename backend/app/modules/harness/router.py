@@ -11,7 +11,7 @@ from app.decision_ports import (
     DecisionCommand,
     DecisionReceipt,
     ProposalCard,
-    Risk,
+    ProposalKind,
     fresh_actor,
 )
 from app.infra.db import Database
@@ -50,7 +50,7 @@ def require(context: PermissionContext, permission: str) -> None:
 @router.get("/inbox")
 def read_inbox(
     request: Request, response: Response, db: Database, context: WebContext,
-    page: ListPage, filters: Filters, kind: inbox.Kind | None = None, risk: Risk | None = None,
+    page: ListPage, filters: Filters, kind: inbox.Kind | None = None, risk: ProposalKind | None = None,
     level: Literal["normal", "high"] | None = None,
 ):
     response.headers["Cache-Control"] = "no-store"
@@ -105,7 +105,7 @@ def recipients(
     require(context, DECIDE)
     decisions = service(request)
     card = decisions.get(db, context, proposal_id)
-    if "transfer" not in card.actions:
+    if "transfer" not in card.actions or card.risk not in ("receivable", "commitment"):
         raise HTTPException(409, "当前提案不可转交")
     now = decisions.clock().astimezone(BUSINESS_TZ).date()
     eligible = []
@@ -139,10 +139,10 @@ def detail(proposal_id: Id, entry_id: Id, request: Request, response: Response, 
         "id": entry.id, "proposal_id": proposal_id, "action": entry.action, "actor_id": entry.actor_id,
         "at": utc(entry.at), "status": entry.status,
         "before": visible_history(
-            db, context, cast(Risk, risk), entry.before, current_cash_visible=current_cash_visible, copied=copied,
+            db, context, cast(ProposalKind, risk), entry.before, current_cash_visible=current_cash_visible, copied=copied,
         ),
         "after": visible_history(
-            db, context, cast(Risk, risk), entry.after, current_cash_visible=current_cash_visible, copied=copied,
+            db, context, cast(ProposalKind, risk), entry.after, current_cash_visible=current_cash_visible, copied=copied,
         ),
     }
 

@@ -50,7 +50,11 @@ def _source_url(db: Session, visible: ProposalCard, document_allowed: bool) -> s
     if (
         parts.scheme
         or parts.netloc
-        or parts.path not in {"/knowledge/contracts", "/analysis/commitments"}
+        or parts.path != {
+            "receivable": "/knowledge/contracts", "commitment": "/analysis/commitments",
+            "margin": "/business/margin", "external": "/business/external-actions",
+            "assistant": "/analysis/overview",
+        }[visible.risk]
     ):
         raise HTTPException(404, "提案没有可访问的原单")
     if visible.risk == "commitment" and document_allowed:

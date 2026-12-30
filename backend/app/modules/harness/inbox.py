@@ -15,7 +15,7 @@ from app.core.policy import (
     current_web_credential_condition,
     current_web_operation_condition,
 )
-from app.decision_ports import Risk
+from app.decision_ports import ProposalKind
 from app.modules.harness import followups
 from app.modules.harness.events import utc
 from app.modules.harness.models import Proposal
@@ -117,7 +117,7 @@ def search_legacy(row: dict[str, JsonValue], filters: HistoryFilters) -> bool:
 
 def inbox(
     db: Session, service: Decisions, context: PermissionContext, filters: HistoryFilters, page: Page,
-    kind: Kind | None, risk: Risk | None, level: str | None = None,
+    kind: Kind | None, risk: ProposalKind | None, level: str | None = None,
 ) -> dict[str, JsonValue]:
     size = page.limit or 20
     total = 0

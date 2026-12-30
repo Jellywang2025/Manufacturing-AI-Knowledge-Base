@@ -116,7 +116,7 @@ class StopFacts:
 
 class StopSource(Protocol):
     def visible(
-        self, context: PermissionContext, object_id: ColumnElement[str],
+        self, context: PermissionContext, object_id: ColumnElement[str], *, db: Session | None = None,
     ) -> ColumnElement[bool]: ...
 
     def load(

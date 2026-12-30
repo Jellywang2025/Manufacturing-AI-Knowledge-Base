@@ -12,9 +12,11 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, require_fresh_web_authority
 from app.modules.system.schemas import Id, Input, Label
+from app.spec07_ports import StopKind
 from app.web_authority import WebAuthority
 
 type Risk = Literal["receivable", "commitment"]
+type ProposalKind = Risk | StopKind
 type Provider = Literal["feishu", "dingtalk", "wecom"]
 type Activation = Literal["activate", "decline", "return"]
 type BindingCheck = Callable[[Session, PermissionContext], None]
@@ -126,7 +128,7 @@ class ProposalCard(Input):
     workspace_id: Id
     proposal_id: Id
     version: Id
-    risk: Risk
+    risk: ProposalKind
     object_id: str
     fact_version: Label
     assignee_id: Id

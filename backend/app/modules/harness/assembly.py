@@ -38,6 +38,12 @@ def install(app: FastAPI) -> None:
     app.state.harness_transport = configured_transport()
     app.state.harness_clock = utc_now
     app.state.harness = Decisions(app, bus)
+    app.state.stop_sources = {}
+    app.state.stops = app.state.harness
+    factory.configure(info={
+        **(factory.kw.get("info") or {}),
+        "spec07_stops": app.state.stops, "stop_sources": app.state.stop_sources,
+    })
     source_events.install(factory, bus, app.state.harness.clock)
 
     def denied(db: Session, transaction: SessionTransaction) -> None:

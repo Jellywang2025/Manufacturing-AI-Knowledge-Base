@@ -15,6 +15,9 @@ TOOL_LABELS = {
     "query_metrics": "经营指标",
     "search_documents": "企业资料检索",
     "analyze_otc": "场景归因",
+    "explore_business": "经营查证",
+    "query_margin": "授权订单毛利",
+    "draft_stop": "创建待人工确认的 STOP 提案",
 }
 REFUSED_TOOLS = frozenset({"fde_checklist_update", "supplement_settlement"})
 TOOL_AUDIT_ACTIONS = tuple(

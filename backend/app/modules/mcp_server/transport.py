@@ -57,6 +57,7 @@ from app.modules.mcp_server.schemas import REFUSED_TOOLS, AnalysisInput, SearchI
 from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
 from app.modules.system.service import effective_model
+from app.spec07_ports import DraftInput, ExplorationPort, ExploreInput, MarginQuery
 
 SSE_PREFIX = "/mcp/enterprise"
 MESSAGE_PATH = "/messages"
@@ -478,6 +479,26 @@ class EnterpriseRequest:
                 expected = await run_in_threadpool(self.context, db, permission)
                 return partial(self.operate, name=tool, permission=permission, expected=expected)
             scope = await run_in_threadpool(self.snapshot, db, permission)
+
+        if isinstance(form, (ExploreInput, MarginQuery, DraftInput)):
+            exploration: ExplorationPort = self.request.app.state.exploration
+
+            def recheck(tx: Session) -> PermissionContext:
+                operation.require_running()
+                with self.confirmed_source(tx, permission, scope):
+                    return scope.context
+
+            # 准备阶段自持短会话，模型出站前释放。草稿与最终审计沿用同一交付事务。
+            complete = await exploration.prepare(scope.context, form, recheck=recheck)
+
+            def deliver(tx: Session) -> dict[str, Any]:
+                operation.require_running()
+                result = complete(tx)
+                # 超时或受限结果也不得绕过令牌、发布状态与警告依据校验。
+                recheck(tx)
+                return tools.response_with_warnings(tool, result, scope.warnings)
+
+            return deliver
 
         if isinstance(form, SearchInput):
             service = tools.DocumentSearch(

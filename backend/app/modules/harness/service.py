@@ -4,12 +4,14 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from os import getenv
 from typing import Literal, cast
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
 from sqlalchemy import Select, Text, and_, case, false, or_, select, true, tuple_
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 
 from app.core.policy import (
     PermissionContext,
@@ -21,6 +23,7 @@ from app.decision_ports import (
     DecisionCommand,
     DecisionReceipt,
     ProposalCard,
+    ProposalKind,
     Risk,
     RuleAssetsPort,
     RuleResult,
@@ -36,6 +39,7 @@ from app.modules.otc.models import Commitment
 from app.modules.otc.queries import commitment_visibility
 from app.modules.system.audit import audit
 from app.modules.system.models import DataScope, Role, RolePermission, User, UserRole
+from app.spec07_ports import Recheck, StopKind, StopRef, StopSource
 
 READ = "harness:read"
 DECIDE = "harness:decide"
@@ -53,7 +57,18 @@ EVENT_TYPES = {
     "approve": "proposal.approved", "reject": "proposal.recalculate",
     "exception": "proposal.exception", "transfer": "proposal.transferred", "snooze": "proposal.snoozed",
 }
-PRIMARY_ROLES = {"receivable": ("finance-director", "chair"), "commitment": ("chair", "sales-director")}
+PRIMARY_ROLES = {
+    "receivable": ("finance-director", "chair"), "commitment": ("chair", "sales-director"),
+    "external": ("chair",), "margin": ("finance-director", "chair"), "assistant": ("chair",),
+}
+STOP_ACCESS: dict[StopKind, tuple[str, ...]] = {
+    "external": ("external:approve",), "margin": ("margin:read", "margin:decide"),
+    "assistant": ("analytics:overview:read", "exploration:draft"),
+}
+
+
+def sources(db: Session) -> dict[StopKind, StopSource]:
+    return db.info.get("stop_sources", {})
 
 
 def rule_stamp(rule: RuleResult) -> list[JsonValue]:
@@ -61,19 +76,20 @@ def rule_stamp(rule: RuleResult) -> list[JsonValue]:
 
 
 def card(row: Proposal, context: PermissionContext) -> ProposalCard:
+    actions = ["approve", "reject"] if row.risk in STOP_ACCESS else ACTIONS
     return ProposalCard(
         workspace_id=row.workspace_id, proposal_id=row.id, version=row.version,
-        risk=cast(Risk, row.risk), object_id=row.object_id, fact_version=row.fact_version,
+        risk=cast(ProposalKind, row.risk), object_id=row.object_id, fact_version=row.fact_version,
         assignee_id=row.assignee_id, status=row.status, level=row.level,
         facts=row.facts, impact=row.impact, options=row.options,
-        actions=ACTIONS if row.is_open and row.assignee_id == context.user_id and context.allows(DECIDE) else [],
+        actions=actions if row.is_open and row.assignee_id == context.user_id and context.allows(DECIDE) else [],
     )
 
 
 def project_card(db: Session, row: Proposal, context: PermissionContext, today: date) -> ProposalCard | None:
     if row.assignee_id == context.user_id:
         return card(row, context)
-    if row.escalated_to_id != context.user_id:
+    if row.escalated_to_id != context.user_id or row.risk in STOP_ACCESS:
         return None
     risk = cast(Risk, row.risk)
     source = facts.read(db, context, risk, today, {row.object_id}).get(row.object_id)
@@ -120,7 +136,7 @@ def record(
     ))
 
 
-def candidates(db: Session, workspace: int, risk: Risk) -> list[tuple[int, tuple[str, ...]]]:
+def candidates(db: Session, workspace: int, risk: ProposalKind) -> list[tuple[int, tuple[str, ...]]]:
     rows = db.execute(
         select(User.id, Role.code)
         .join(UserRole, UserRole.user_id == User.id)
@@ -141,14 +157,15 @@ def candidates(db: Session, workspace: int, risk: Risk) -> list[tuple[int, tuple
     )
 
 
-def recipient_context(db: Session, workspace: int, user_id: int, risk: Risk) -> PermissionContext | None:
+def recipient_context(db: Session, workspace: int, user_id: int, risk: ProposalKind) -> PermissionContext | None:
     try:
         current = background_web_context(db, workspace, user_id)
     except HTTPException as error:
         if error.status_code not in (401, 403):
             raise
         return None
-    if current.is_fde_admin or not all(current.allows(p) for p in (READ, DECIDE, facts.SOURCE_PERMISSIONS[risk])):
+    operations = (facts.SOURCE_PERMISSIONS[risk],) if risk in ("receivable", "commitment") else STOP_ACCESS[risk]
+    if current.is_fde_admin or not all(current.allows(p) for p in (READ, DECIDE, *operations)):
         return None
     return current
 
@@ -165,16 +182,24 @@ def source_proof(context: PermissionContext):
     return constraints
 
 
-def proposal_scope(context: PermissionContext, *, decide: bool = False) -> Select[tuple[Proposal]]:
+def proposal_scope(db: Session, context: PermissionContext, *, decide: bool = False) -> Select[tuple[Proposal]]:
     permission = DECIDE if decide else READ
     reportable = Proposal.assignee_id == context.user_id
     if not decide:
         reportable = or_(reportable, Proposal.escalated_to_id == context.user_id)
-    risks = [
+    risks: list[ColumnElement[bool]] = [
         (Proposal.risk == risk) & current_web_operation_condition(context, operation)
         for risk, operation in facts.SOURCE_PERMISSIONS.items()
         if context.allows(operation)
     ]
+    for kind, source in sources(db).items():
+        required = (READ, DECIDE, *STOP_ACCESS[kind])
+        if all(context.allows(code) for code in required):
+            risks.append(and_(
+                Proposal.risk == kind, Proposal.assignee_id == context.user_id,
+                *(current_web_operation_condition(context, code) for code in required if code != permission),
+                source.visible(context, Proposal.object_id.expression, db=db),
+            ))
     return select(Proposal).where(
         Proposal.workspace_id == context.selected_workspace(), reportable,
         current_web_operation_condition(context, permission), or_(false(), *risks),
@@ -191,7 +216,7 @@ def original_scope(db: Session, query: Select[tuple[Proposal]], context: Permiss
 
     keys = sample("receivable")
     cash = facts.contracts(db, context, day, set(keys) if len(keys) <= 30 else None)
-    allowed = []
+    allowed: list[ColumnElement[bool]] = [Proposal.risk.in_(tuple(STOP_ACCESS))]
     if cash:
         allowed.append((Proposal.risk == "receivable") & facts.text_members(db, Proposal.object_id, cash))
     orders = sample("commitment")
@@ -213,22 +238,22 @@ def original_scope(db: Session, query: Select[tuple[Proposal]], context: Permiss
 def scope(
     db: Session, context: PermissionContext, day: date, *, proposal_id: int | None = None,
 ) -> Select[tuple[Proposal]]:
-    query = proposal_scope(context)
+    query = proposal_scope(db, context)
     if proposal_id is not None:
         query = query.where(Proposal.id == proposal_id)
     own = Proposal.assignee_id == context.user_id
     copied = (Proposal.escalated_to_id == context.user_id) & ~own
     copy_scope, _ = original_scope(db, query.where(copied), context, day)
-    direct = and_(own, *source_proof(context))
+    direct = and_(own, or_(Proposal.risk.in_(tuple(STOP_ACCESS)), and_(*source_proof(context))))
     allowed = or_(direct, copied & copy_scope)
-    return query.join(Publication, Publication.workspace_id == Proposal.workspace_id).where(allowed)
+    return query.outerjoin(Publication, Publication.workspace_id == Proposal.workspace_id).where(allowed)
 
 
 def history_scope(
     db: Session, context: PermissionContext, day: date, proposal_id: int | None = None,
 ) -> Select[tuple[Proposal]]:
     # 历史可见性使用当前原单，风险结清、规则变化或卡片关闭后仍然可追溯。
-    query = proposal_scope(context)
+    query = proposal_scope(db, context)
     if proposal_id is not None:
         query = query.where(Proposal.id == proposal_id)
     elif context.allows(COMMITMENT_READ):
@@ -264,7 +289,7 @@ def history_scope(
 
 
 def visible_history(
-    db: Session, context: PermissionContext, risk: Risk, values: dict[str, JsonValue] | None,
+    db: Session, context: PermissionContext, risk: ProposalKind, values: dict[str, JsonValue] | None,
     *, current_cash_visible: bool, copied: bool,
 ) -> dict[str, JsonValue] | None:
     if values is None:
@@ -323,6 +348,123 @@ class Decisions:
                       due=now + self.reminder_delay, suffix=f"cycle-{cycle}")
             self.emit(db, row, "proposal.escalated", now, {"cycle": cycle},
                       due=now + self.escalation_delay, suffix=f"cycle-{cycle}")
+
+    @staticmethod
+    def latest_stop(db: Session, workspace: int, kind: StopKind, key: str) -> Proposal | None:
+        # 前置条件是持有来源业务键的锁，包含尚未生成第一张卡的情形。
+        return db.scalar(select(Proposal).where(
+            Proposal.workspace_id == workspace, Proposal.risk == kind, Proposal.object_id == key,
+        ).order_by(Proposal.id.desc()).limit(1).with_for_update().execution_options(populate_existing=True))
+
+    def open(
+        self, db: Session, workspace_id: int, kind: StopKind, object_id: str, *,
+        fact_version: str, recheck: Recheck | None = None,
+    ) -> StopRef:
+        source = sources(db).get(kind)
+        if source is None:
+            raise HTTPException(503, "提案来源尚未启用")
+        for identifier, _ in candidates(db, workspace_id, kind):
+            actor = recipient_context(db, workspace_id, identifier, kind)
+            if actor is None:
+                continue
+            snapshot = source.load(db, actor, object_id, lock=True)
+            if snapshot is not None and snapshot.fact_version == fact_version:
+                break
+        else:
+            raise HTTPException(409, "没有能核对此原单当前版本的拍板人")
+        row = self.latest_stop(db, workspace_id, kind, object_id)
+        if recheck is not None and recheck(db).selected_workspace() != workspace_id:
+            raise HTTPException(403, "当前授权空间已变化")
+        current = recipient_context(db, workspace_id, identifier, kind)
+        if current is None:
+            raise HTTPException(409, "拍板人权限已变化，请重新核算")
+        live = source.load(db, current, object_id, lock=False)
+        if live is None or live.fact_version != fact_version:
+            raise HTTPException(409, "原单已变化，请重新核算")
+        stamp = facts.scope_stamp(current)
+        if (
+            row is not None and row.fact_version == fact_version and row.status != "resolved"
+            and (not row.is_open or (row.assignee_id == identifier and row.source_scope == stamp))
+        ):
+            return StopRef(row.id, row.version, row.fact_version, row.status)
+        now = self.clock()
+        before = None
+        if row is None or not row.is_open:
+            row = Proposal(
+                workspace_id=workspace_id, risk=kind, object_id=object_id,
+                prior_proposal_id=row.id if row else None, status="pending", level="high",
+                version=1, rule=[], source_epoch=0, source_needs_claim=False,
+                created_at=now, reminder_cycle=1,
+            )
+            db.add(row)
+        else:
+            before = history_payload(row)
+            row.version += 1
+        row.source_scope, row.assignee_id, row.updated_at = stamp, identifier, now
+        row.fact_version, row.source_label = live.fact_version, live.label
+        row.facts, row.impact = dict(live.facts), live.impact
+        if kind == "external":
+            row.facts["原单"] = "/business/external-actions?" + urlencode({
+                "workspace": workspace_id, "externalRun": object_id,
+            })
+        elif kind == "assistant":
+            row.facts["原单"] = "/analysis/overview?" + urlencode({
+                "workspace": workspace_id, "sales_order_no": live.facts["order_no"],
+            })
+        row.options = [
+            {"action": "approve", "label": live.suggestion},
+            {"action": "reject", "label": "驳回并记录理由"},
+        ]
+        db.flush()
+        record(db, row, now, "created" if before is None else "merged", before)
+        self.emit(db, row, "proposal.created" if before is None else "proposal.updated", now, {
+            "version": row.version, "recipient_id": identifier,
+        })
+        return StopRef(row.id, row.version, row.fact_version, row.status)
+
+    def retire(self, db: Session, workspace_id: int, kind: StopKind, object_id: str) -> None:
+        row = self.latest_stop(db, workspace_id, kind, object_id)
+        if row is not None and row.is_open:
+            before = history_payload(row)
+            now = self.clock()
+            row.version += 1
+            row.status, row.closed_at, row.updated_at = "resolved", now, now
+            record(db, row, now, "resolved", before)
+
+    def resolve_stop(
+        self, db: Session, row: Proposal, current: PermissionContext, command: DecisionCommand,
+        channel: Literal["web", "assistant", "im"], source: StopSource,
+    ) -> DecisionReceipt:
+        if command.action not in ("approve", "reject"):
+            raise HTTPException(422, "这张提案只允许批准或驳回")
+        if row.assignee_id != current.user_id or not current.allows(READ) or not all(
+            current.allows(operation) for operation in STOP_ACCESS[cast(StopKind, row.risk)]
+        ):
+            raise HTTPException(403, "当前账号不能处置此提案")
+        live = source.load(db, current, row.object_id, lock=False)
+        if (
+            row.status != "pending" or row.version != command.version or row.fact_version != command.fact_version
+            or live is None or live.fact_version != row.fact_version
+        ):
+            raise HTTPException(409, "提案或原单已变化，请重新核对")
+        approved = command.action == "approve"
+        source.decided(db, current, row.object_id, row.id, approved=approved, fact_version=row.fact_version)
+        before = history_payload(row)
+        now = self.clock()
+        row.status = "approved" if approved else "rejected"
+        row.version += 1
+        row.closed_at = row.updated_at = now
+        event = self.emit(db, row, "proposal.approved" if approved else "proposal.rejected", now, {
+            "version": row.version, "recipient_id": row.assignee_id,
+        })
+        record(db, row, now, command.action, before, current.user_id, {"渠道": channel, "理由": command.reason})
+        audit(
+            db, current.user_id, row.workspace_id, f"harness.decision.{command.action}", row.id,
+            before={"status": before["状态"], "version": before["版本"]},
+            after={"status": row.status, "version": row.version, "reason": command.reason},
+        )
+        return DecisionReceipt(proposal_id=row.id, version=row.version, status=row.status,
+                               message="已批准，后续进度请查看原单" if approved else "已驳回", event_id=event)
 
     def resolve(
         self, db: Session, row: Proposal, current: PermissionContext, command: DecisionCommand,
@@ -425,10 +567,16 @@ class Decisions:
         try:
             if not context.allows(DECIDE) or context.is_fde_admin:
                 raise HTTPException(403, "当前账号没有提案处置权限")
-            row = db.scalar(
-                proposal_scope(context, decide=True).where(Proposal.id == proposal_id)
-                .with_for_update().execution_options(populate_existing=True)
-            )
+            query = proposal_scope(db, context, decide=True).where(Proposal.id == proposal_id)
+            identity = db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id)).one_or_none()
+            if identity is None:
+                raise HTTPException(404, "未找到可访问的提案")
+            source = sources(db).get(cast(StopKind, identity.risk))
+            if source is not None and source.load(db, context, identity.object_id, lock=True) is None:
+                raise HTTPException(409, "提案或原单已变化，请重新核对")
+            row = db.scalar(query.where(
+                Proposal.risk == identity.risk, Proposal.object_id == identity.object_id,
+            ).with_for_update(of=Proposal).execution_options(populate_existing=True))
             if row is None:
                 raise HTTPException(404, "未找到可访问的提案")
             current = fresh_actor(db, context, DECIDE, enterprise_only=True)
@@ -436,6 +584,8 @@ class Decisions:
                 if check_binding is None:
                     raise HTTPException(403, "当前互动卡缺少授权绑定")
                 check_binding(db, current)
+            if source is not None:
+                return self.resolve_stop(db, row, current, command, channel, source)
             if not current.allows(facts.SOURCE_PERMISSIONS[cast(Risk, row.risk)]):
                 raise HTTPException(403, "当前账号缺少原单操作权限")
             return self.resolve(db, row, current, command, channel)
