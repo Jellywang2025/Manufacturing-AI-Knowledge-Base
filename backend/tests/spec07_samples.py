@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from math import ceil
 from pathlib import Path
 from threading import Barrier
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any
 
 from sqlalchemy import text
@@ -19,6 +19,7 @@ type Budget = tuple[float, float, float]
 PAIR = (1.0, 1.5, 2.0)
 WARM = 5
 SAMPLES = 100
+POLL_SECONDS = .005
 
 # 后到的事务可能等待第一个元组锁申请者，须观测整条等待链。
 WAITERS = text("""
@@ -92,7 +93,7 @@ def compete[T](
     with ThreadPoolExecutor(max_workers=len(contenders)) as pool, sessions() as observer:
         # 观测连接独占且每次都取新快照。预置锁窗口不含观测端建连和首次编译。
         setup = perf_counter()
-        observer.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        monitor = observer.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
         sample["observer"] = backend_pid(observer)
         with ExitStack() as clients:
             # 测试进程中的应用、持锁端与观测端可能共用一个连接池。
@@ -103,13 +104,17 @@ def compete[T](
         ready.wait()
         with sessions.begin() as holder:
             pid = backend_pid(holder)
-            assert not observer.execute(WAITERS, {"holder": pid}).all()
+            assert pid != sample["observer"]
+            query = {"holder": pid}
+            assert not monitor.execute(WAITERS, query).all()
+            sample["polls"] = 0
             started = perf_counter()
             hold(holder)
             sample["acquired"] = perf_counter() - started
             go.wait()
             while True:
-                waits = observer.execute(WAITERS, {"holder": pid}).all()
+                waits = monitor.execute(WAITERS, query).all()
+                sample["polls"] += 1
                 sample.setdefault("first_observation", perf_counter() - started)
                 sample.update(holder=pid, waits=[list(row) for row in waits], held=perf_counter() - started)
                 assert sample["held"] <= .250, sample
@@ -119,8 +124,11 @@ def compete[T](
                     if future.done():
                         future.result()
                         raise AssertionError("业务请求未进入锁等待")
+                # 让出观测端 CPU，避免连续扫描阻塞图。间隔计入原锁窗，见齐等待即释放。
+                sleep(POLL_SECONDS)
             if change:
                 change(holder)
+            sample["before_commit"] = perf_counter() - started
         sample["released"] = perf_counter() - started
         assert sample["released"] <= .250, sample
         return [future.result(timeout=20) for future in futures]
