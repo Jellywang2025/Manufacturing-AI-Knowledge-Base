@@ -225,7 +225,7 @@ def _refresh_web_actor(db: Session, context: PermissionContext, *, lock: bool) -
         )
         if context.user_id is not None else None
     )
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=lock)
 
 
 def _download_context(

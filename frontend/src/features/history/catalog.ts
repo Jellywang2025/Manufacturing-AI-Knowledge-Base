@@ -3,6 +3,7 @@ import { reportRead } from '../analytics/reports/api';
 import { canReadMapping } from '../ontology/mapping/types';
 import { canReadRulings } from '../ontology/rulings/types';
 import { claimRead, deliveryRead } from '../otc/api';
+import { rulesRead } from '../rule-assets/api';
 import type { Profile } from '../system/types';
 
 export const categories = {
@@ -26,6 +27,17 @@ type Source = {
   authorize?: (profile: Profile) => boolean;
   statuses?: readonly string[];
 };
+
+const ruleHistory = { category: 'business', permission: rulesRead } as const;
+const ruleStates = ['draft', 'pending', 'active', 'returned', 'declined', 'disabled'];
+const exceptionHistory = {
+  ...ruleHistory,
+  authorize: (profile: Profile) => profile.is_fde_admin || (profile.data_scope === 'ALL'
+    && [deliveryRead, 'analytics:metric:receivables'].some((code) => profile.permissions.includes(code))),
+};
+const imHistory = {
+  category: 'business', permission: 'fde', authorize: (profile: Profile) => profile.is_fde_admin,
+} as const;
 
 export const sources = {
   quality_check: { category: 'quality', label: '质量体检', permission: 'ingestion:quality:read',
@@ -69,6 +81,24 @@ export const sources = {
     actor: '认领经办人', statuses: ['claimed'] },
   otc_receipt_event: { category: 'business', label: '银行流水操作', permission: claimRead,
     actor: '流水经办人', statuses: ['unclaimed', 'disabled'] },
+  rule_rule_version: { ...ruleHistory, label: '业务规则版本', actor: '保存人', statuses: ['recorded'] },
+  rule_guide_version: { ...ruleHistory, label: '场景指导书版本', actor: '保存人', statuses: ['recorded'] },
+  rule_rule_event: { ...ruleHistory, label: '规则审批与变更', actor: '操作人', statuses: ruleStates },
+  rule_guide_event: { ...ruleHistory, label: '指导书审批与变更', actor: '操作人', statuses: ruleStates },
+  rule_exception: { ...exceptionHistory, label: '本单特批', actor: '登记人', statuses: ['active', 'expired', 'revoked'] },
+  rule_exception_revoked: { ...exceptionHistory, label: '特批撤销', actor: '撤销人', statuses: ['revoked'] },
+  harness_proposal: { category: 'business', label: '提案处置', actor: '处置人', permission: 'harness:read',
+    authorize: (profile) => !profile.is_fde_admin,
+    statuses: ['pending', 'snoozed', 'approved', 'rejected', 'excepted', 'resolved'] },
+  im_provider: { ...imHistory, label: '办公平台配置', actor: '配置人', statuses: ['enabled', 'disabled'] },
+  im_sync: { ...imHistory, label: '通讯录同步', actor: '发起人', statuses: ['running', 'succeeded', 'failed', 'superseded', 'cancelled'] },
+  im_binding: { ...imHistory, label: '账号绑定与停用', actor: '操作人', statuses: ['active', 'disabled'] },
+  im_delivery: { ...imHistory, label: '原卡投递', actor: '投递人',
+    statuses: ['sent', 'failed', 'uncertain', 'review_required', 'awaiting_code', 'read_latest'] },
+  im_receipt: { ...imHistory, label: '原卡回执', actor: '操作人',
+    statuses: ['pending', 'refreshed', 'unavailable', 'uncertain', 'expired', 'failed', 'superseded'] },
+  im_replay: { ...imHistory, label: '回放与影子评测', actor: '发起人', statuses: ['passed', 'failed'] },
+  im_sandbox: { ...imHistory, label: '办公平台联调', actor: '创建人', statuses: ['awaiting_config'] },
   report: { category: 'business', label: '已保存报告', permission: reportRead,
     actor: '保存人', statuses: ['fulfillment', 'receivables'] },
   report_share: { category: 'business', label: '报告分享记录', permission: reportRead,
@@ -110,6 +140,15 @@ const statuses: Record<string, string> = {
   net_amount: '实到回款扣除退款', positive_receipts: '仅正向回款',
   fulfillment: '履约分析', receivables: '回款分析',
   'analytics.report.share': '分享报告', 'analytics.report.revoke': '撤回分享',
+  draft: '草案', returned: '退回微调', declined: '暂不启用', expired: '已到期', revoked: '已撤销',
+  snoozed: '已暂缓', approved: '已批准', rejected: '已驳回', excepted: '本单特批', resolved: '风险已解除',
+  enabled: '已启用', running: '执行中', succeeded: '已完成', superseded: '已被替代', sent: '已发送',
+  uncertain: '结果待确认', review_required: '待复核', refreshed: '已刷新', unavailable: '不可用',
+  passed: '通过', awaiting_config: '待配置',
+  cancelled: '已取消', awaiting_code: '等待原卡取码', read_latest: '请查看最新提案',
+  activate: '激活启用', decline: '暂不启用', return: '退回微调', submit: '提交', disable: '停用',
+  approve: '批准生效', reject: '驳回', exception: '本单特批', transfer: '转交', snooze: '暂缓',
+  resumed: '恢复待办', reminded: '已提醒', escalated: '已升级',
 };
 
 export const statusLabel = (value: string) => statuses[value] ?? value;

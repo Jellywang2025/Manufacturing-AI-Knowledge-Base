@@ -143,11 +143,12 @@ function SupplementUpload({ item, reviewedRevision, pending, file, onSelectFile,
 type Dialog = { kind: 'new' } | { kind: 'edit' | 'upload' | 'delete'; item: DataGap };
 
 export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qualityCheckPending, permissions, issue, clearIssue,
-  targeted, repairFact, suspended, canInteract, setCompletionPending, beginTemplate }: {
+  targeted, targetTitle, repairFact, suspended, canInteract, setCompletionPending, beginTemplate }: {
   api: Api; transfer: IngestionTransfer; ledger: { value?: DataGap[]; error?: string };
   refresh: (receipt?: GapCompletion) => void; onSupplemented?: () => void; qualityCheckPending?: boolean; permissions: GapPermissions;
   issue?: QualityIssue; clearIssue?: () => void;
   targeted?: boolean; repairFact?: GapRepairFact; suspended?: boolean; canInteract?: () => boolean;
+  targetTitle?: string;
   setCompletionPending?: (pending: boolean) => void;
   beginTemplate?: () => AbortSignal;
 }) {
@@ -235,7 +236,7 @@ export function GapLedger({ api, transfer, ledger, refresh, onSupplemented, qual
       (dialog.item.target_table ?? null) !== (dialogItem.target_table ?? null) ||
       (dialog.item.target_field ?? null) !== (dialogItem.target_field ?? null))) close();
 
-  return <Panel title={targeted ? 'MCP 黄灯修复目标' : 'Data Gap 与极简补录'}>
+  return <Panel title={targetTitle ?? (targeted ? 'MCP 黄灯修复目标' : 'Data Gap 与极简补录')}>
     {repairFact && <>
       <h3>{gapTypes[repairFact.code]}</h3>
       <dl className="quality-gap-facts">

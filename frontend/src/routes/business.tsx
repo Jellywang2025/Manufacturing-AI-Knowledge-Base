@@ -1,4 +1,5 @@
 import { page, type PageContext } from './page';
+import { Suspense } from 'react';
 import { pageAllows, paths, routeAt } from './registry';
 import { configureOverview, readOverview, supplementOverview } from '../features/analytics/api';
 import { playbookRead, receivablesRead } from '../features/analytics/playbook/api';
@@ -36,7 +37,11 @@ function gapRepair(ctx: PageContext) {
   };
 }
 
+export const loadInbox = () => import('../features/harness');
+const InboxPanel = page(loadInbox)((m) => m.InboxPanel, (context: PageContext) => ({ context }));
+
 export const businessRoutes = {
+  inbox: page(loadInbox)((m) => m.InboxPage, (context: PageContext) => ({ context })),
   commitments: page(() => import('../features/otc'))((m) => m.CommitmentsPage,
     (context: PageContext) => ({ context })),
   overview: page(() => import('../features/analytics/overview/OverviewPage'))((m) => m.OverviewPage,
@@ -44,6 +49,9 @@ export const businessRoutes = {
       api: ctx.api, signal: ctx.signal, token: ctx.token, workspaceId: ctx.workspace?.id ?? null, logout: ctx.logout,
       canRead: ctx.allows(readOverview), canConfigure: ctx.allows(configureOverview), isFde: ctx.profile.is_fde_admin,
       authorityKey: authorityKey(ctx),
+      inbox: canOpen(ctx, paths.inbox) && <Suspense fallback={null}>
+        <InboxPanel key={authorityKey(ctx)} context={ctx} />
+      </Suspense>,
       canAnalyze: canOpen(ctx, paths.playbook),
       canAnalyzeReceivables: canOpen(ctx, paths.playbook) && ctx.allows(receivablesRead),
       canPreviewContract: canOpen(ctx, paths.contracts) && ctx.allows('knowledge:read'),

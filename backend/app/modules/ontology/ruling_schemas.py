@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_serializer
 
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
@@ -31,6 +31,7 @@ class CardInput(RulingInput):
 class VersionInput(RulingInput):
     method: Method
     effective_on: date
+    first_confirmation_only: StrictBool = False
 
 
 class SnapshotInput(RulingInput):

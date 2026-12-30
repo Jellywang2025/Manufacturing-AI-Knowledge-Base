@@ -36,6 +36,7 @@ def visible_audit(
             .join(RolePermission, RolePermission.role_id == Role.id)
             .where(
                 UserRole.user_id == User.id,
+                Role.id.in_(context.role_ids),
                 Role.workspace_id == context.workspace_id,
                 Role.is_active,
                 Role.deleted_at.is_(None),

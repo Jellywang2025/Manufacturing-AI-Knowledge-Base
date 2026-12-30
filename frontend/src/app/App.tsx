@@ -6,6 +6,7 @@ import { PageResult } from '../components/PageResult';
 import { Button, Feedback } from '../components/Controls';
 import { Brand } from '../components/Brand';
 import { ChangeInitialPassword, Login, type LoginResult } from '../features/auth/Login';
+import { ImCardPage, ImOAuthCallback, platformName } from '../features/im/entry';
 import { createAttachmentTransfer } from '../features/fde-checklist/api';
 import { createLibraryTransfer } from '../features/knowledge/library/api';
 import { createReportDownload } from '../features/analytics/reports/api';
@@ -23,6 +24,7 @@ const sessionKey = 'makb.session';
 const publicApi = createApi();
 
 export function App() {
+  const location = useLocation();
   const navigate = useNavigate();
   const { bypass } = useWorkbenchNavigation();
   const navigation = useRef(navigate);
@@ -39,7 +41,7 @@ export function App() {
     bypass(() => { void navigation.current('/', { replace: true }); });
   }, [bypass]);
 
-  function login(result: LoginResult) {
+  const login = useCallback((result: LoginResult) => {
     setNotice(undefined);
     if (result.must_change_password) {
       setInitialToken(result.access_token);
@@ -47,19 +49,30 @@ export function App() {
     }
     sessionStorage.setItem(sessionKey, result.access_token);
     setToken(result.access_token);
-  }
+  }, []);
+
+  const oauth = /^\/im\/oauth\/([^/]+)\/callback$/.exec(location.pathname)?.[1];
+  const form = /^\/im\/forms\/([a-f0-9]{32})$/.exec(location.pathname)?.[1];
+  const detail = /^\/im\/cards\/([a-f0-9]{32})\/detail$/.exec(location.pathname)?.[1];
 
   return <WorkbenchTheme>
-    {initialToken ? <ChangeInitialPassword api={createApi(initialToken, null, logout)} onCancel={logout} onChanged={() => {
+    {oauth && platformName(oauth) ? <ImOAuthCallback key={oauth} api={publicApi} platform={oauth} search={location.search} onLogin={login} />
+      : form || detail ? <ImCardPage key={(form ?? detail)!} api={publicApi} handle={(form ?? detail)!} detail={Boolean(detail)} />
+      : initialToken ? <ChangeInitialPassword api={createApi(initialToken, null, logout)} onCancel={logout} onChanged={() => {
       logout();
       setNotice('密码已更新，请使用新密码登录');
     }} /> : token ? <Authenticated key={token} token={token} logout={logout} />
-      : <Login api={publicApi} onLogin={login} notice={notice} />}
+      : <Login api={publicApi} onLogin={login} notice={notice} search={location.search} />}
   </WorkbenchTheme>;
 }
 
 function Authenticated({ token, logout }: { token: string; logout: () => void }) {
   const session = useRequestScope();
+  const { pathname } = useLocation();
+  useEffect(() => {
+    // 与会话核验并行的只有静态模块。业务请求仍由授权后的页面发起，加载错误交给正式路由处理。
+    void routeAt(pathname)?.preload?.().catch(() => undefined);
+  }, [pathname]);
   return <QueryClientProvider client={session.client}>
     <SessionProfile token={token} logout={logout} signal={session.controller.signal} />
   </QueryClientProvider>;

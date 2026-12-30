@@ -11,6 +11,7 @@ from sqlalchemy.sql.elements import BindParameter, ColumnElement, SQLCoreOperati
 
 from app.core.security import TOKEN_PREFIX, SessionTokens, WebSession, hash_mcp_token
 from app.infra.db import Database
+from app.modules.im.models import ImConfig, ImEmployee
 from app.modules.system.models import (
     AuditLog,
     DataScope,
@@ -46,6 +47,7 @@ class PermissionContext:
     role_names: tuple[str, ...] = ()
     web_auth_version: int | None = field(default=None, repr=False, compare=False)
     web_session_id: str | None = field(default=None, repr=False, compare=False)
+    im_binding: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     def allows(self, permission: str) -> bool:
         return self.is_fde_admin or permission in self.permissions
@@ -172,7 +174,44 @@ def _unauthorized() -> HTTPException:
 def current_web_credential_condition(context: PermissionContext) -> ColumnElement[bool]:
     if context.credential_type != "web" or context.web_session_id is None:
         return true()
-    return web_session_not_revoked(context.web_session_id)
+    current = web_session_not_revoked(context.web_session_id)
+    if context.im_binding is not None:
+        return and_(current, _im_binding_query(context.user_id, context.im_binding).exists())
+    return current
+
+
+def _im_binding_query(user_id: int | None, binding: tuple[int, int]) -> Select[tuple[ImEmployee]]:
+    employee_id, revision = binding
+    account = aliased(User)
+    return (
+        select(ImEmployee)
+        .join(ImConfig, ImConfig.id == ImEmployee.config_id)
+        .join(account, account.id == ImEmployee.user_id)
+        .where(
+            account.id == user_id, ~account.is_fde_admin, account.is_active,
+            account.deleted_at.is_(None), ~account.must_change_password,
+            account.workspace_id == ImConfig.workspace_id, account.dept_id == ImEmployee.dept_id,
+            ImConfig.enabled, ImEmployee.directory_revision == ImConfig.directory_revision,
+            ImEmployee.id == employee_id, ImEmployee.revision == revision,
+            ImEmployee.available, ImEmployee.status == "active",
+        )
+    )
+
+
+def _im_session_binding(
+    db: Session, user_id: int, binding: tuple[int, int], *, lock: bool = False,
+) -> ImEmployee:
+    query = _im_binding_query(user_id, binding).execution_options(populate_existing=True)
+    if lock:
+        # 同步和卡片回调都先锁配置、再锁成员。等锁后用新语句复核目录世代及绑定。
+        config_id = select(ImEmployee.config_id).where(ImEmployee.id == binding[0]).scalar_subquery()
+        if db.scalar(select(ImConfig.id).where(ImConfig.id == config_id).with_for_update(read=True)) is None:
+            raise _unauthorized()
+        query = query.with_for_update(of=ImEmployee, read=True)
+    employee = db.scalar(query)
+    if employee is None or not employee.role_ids:
+        raise _unauthorized()
+    return employee
 
 
 def web_session_not_revoked(identifier: str | SQLCoreOperations[str]) -> ColumnElement[bool]:
@@ -246,6 +285,7 @@ def current_web_operation_condition(
             .where(
                 UserRole.user_id == context.user_id,
                 Role.workspace_id == context.workspace_id,
+                Role.id.in_(context.role_ids),
                 Role.data_scope == DataScope.ALL,
                 Role.is_active,
                 Role.deleted_at.is_(None),
@@ -332,6 +372,8 @@ def _web_user(db: Session, request: Request, token: str) -> tuple[User, WebSessi
             db, user.workspace_id, ancestors, web_identifier=session.identifier,
         ) != ancestors:
             raise _unauthorized()
+    if session.im_binding is not None:
+        _im_session_binding(db, user.id, session.im_binding)
     return user, session
 
 
@@ -412,6 +454,7 @@ def _build_context(
     *,
     web_auth_version: int | None = None,
     web_session_id: str | None = None,
+    role_limit: tuple[int, ...] | None = None,
 ) -> PermissionContext:
     admin = bool(user and user.is_fde_admin and token is None)
     user_id = user.id if user else None
@@ -425,6 +468,8 @@ def _build_context(
         else:
             rows = db.execute(_MEMBER_ROLE_PERMISSIONS, {"role_workspace": workspace_id, "role_user": user_id})
         for id_, name, scope, permission in rows:
+            if role_limit is not None and id_ not in role_limit:
+                continue
             roles[id_] = name, DataScope(scope)
             if permission is not None:
                 permissions.add(permission)
@@ -506,10 +551,19 @@ def _web_permission_context(
         )
     if user.workspace_id is None or (target is not None and target != user.workspace_id):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(
+    employee = (
+        _im_session_binding(db, user.id, session.im_binding) if session.im_binding is not None else None
+    )
+    context = _build_context(
         db, user.workspace_id, user, None,
         web_auth_version=session.version, web_session_id=session.identifier,
+        role_limit=tuple(employee.role_ids) if employee is not None else None,
     )
+    if employee is None:
+        return context
+    if set(context.role_ids) != set(employee.role_ids) or context.data_scope != employee.data_scope:
+        raise _unauthorized()
+    return replace(context, im_binding=session.im_binding)
 
 
 def get_permission_context(
@@ -543,6 +597,7 @@ def fde_mcp_context(db: Session, workspace_id: int, user: User) -> PermissionCon
 
 def background_web_context(
     db: Session, workspace_id: int, user_id: int, *, auth_version: int | None = None,
+    role_limit: tuple[int, ...] | None = None,
 ) -> PermissionContext:
     """从服务端登记的操作者重建当前权限，短期请求还必须匹配原会话版本。"""
     user = db.get(User, user_id, populate_existing=True)
@@ -554,10 +609,15 @@ def background_web_context(
     if (not user.is_fde_admin and user.workspace_id != workspace_id
             or db.get(Workspace, workspace_id) is None):
         raise HTTPException(403, "无权访问所选工作空间")
-    return _build_context(db, workspace_id, user, None, web_auth_version=user.auth_version)
+    return _build_context(
+        db, workspace_id, user, None,
+        web_auth_version=user.auth_version, role_limit=role_limit,
+    )
 
 
-def require_current_web_session(context: PermissionContext, user: User | None) -> None:
+def require_current_web_session(
+    context: PermissionContext, user: User | None, *, lock_binding: bool = False,
+) -> None:
     if context.credential_type == "web" and (
         user is None
         or not user.is_active
@@ -570,6 +630,8 @@ def require_current_web_session(context: PermissionContext, user: User | None) -
         db = Session.object_session(user)
         if db is not None and db.get(WebSessionRevocation, context.web_session_id) is not None:
             raise _unauthorized()
+        if db is not None and context.im_binding is not None:
+            _im_session_binding(db, user.id, context.im_binding, lock=lock_binding)
 
 
 def require_fresh_web_authority(
@@ -592,7 +654,7 @@ def require_fresh_web_authority(
         .execution_options(populate_existing=True)
     ).all()
     user = next((account for account in locked if account.id == context.user_id), None)
-    require_current_web_session(context, user)
+    require_current_web_session(context, user, lock_binding=True)
     if user is None or user.must_change_password or not active_user(db, user):
         raise _unauthorized()
     if context.is_fde_admin and user.is_fde_admin:
@@ -600,7 +662,9 @@ def require_fresh_web_authority(
     if (
         user.workspace_id != context.workspace_id
         or permission is None
-        or not _build_context(db, context.workspace_id, user, None).allows(permission)
+        or not _build_context(
+            db, context.workspace_id, user, None, role_limit=context.role_ids,
+        ).allows(permission)
     ):
         raise HTTPException(403, "当前账号缺少操作权限")
     return user

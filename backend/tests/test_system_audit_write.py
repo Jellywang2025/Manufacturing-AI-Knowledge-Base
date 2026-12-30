@@ -5,10 +5,40 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from app.core.audit_actions import AuditRequest, audit_request
+from app.core.audit_actions import AuditActionRegistry, AuditRequest, audit_request
 from app.modules.system.audit import audit
 from app.modules.system.models import AuditLog
 from tests.test_knowledge_audit_migration import history_db, migrate  # noqa: F401
+
+
+def test_decision_audit_only_retains_reason_for_rejection() -> None:
+    with Session() as db:
+        for action in ("harness.decision.reject", "harness.decision.approve", "rule.asset.activate"):
+            audit(
+                db, 1, 2, action, 3,
+                before={"status": "pending", "version": 1},
+                after={
+                    "status": "processed", "version": 2, "reason": "需要核对收货回单",
+                    "amount_due": 120000, "callback": {"body": "private"}, "response_code": "code",
+                },
+            )
+        assert len(db.new) == 3
+        for row in db.new:
+            assert isinstance(row, AuditLog)
+            expected = {"status": "processed", "version": 2}
+            if row.action == "harness.decision.reject":
+                expected["reason"] = "需要核对收货回单"
+            assert row.diff == {"before": {"status": "pending", "version": 1}, "after": expected}
+
+
+def test_module_audit_labels_do_not_override_system_actions() -> None:
+    registry = AuditActionRegistry(
+        enterprise_mcp_calls=(),
+        module_actions={"harness.decision.reject": "驳回业务提案并重算", "auth.login": "占用"},
+    )
+    assert registry.label("harness.decision.reject") == "驳回业务提案并重算"
+    assert registry.label("auth.login") == "账号登录"
+    assert registry.label("unregistered") == "历史业务操作"
 
 
 def test_compliance_audit_preserves_history_and_shares_the_business_transaction(

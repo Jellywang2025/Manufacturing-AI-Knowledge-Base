@@ -34,6 +34,7 @@ RUN LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_dump --version \
 COPY backend/app/ ./app/
 COPY backend/ontology_core/ ./ontology_core/
 COPY backend/otc_domain_pack/ ./otc_domain_pack/
+COPY backend/evals/im_hitl/facts.json backend/evals/im_hitl/expert.json ./evals/im_hitl/
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
 COPY --from=frontend /build/dist /srv/frontend/dist

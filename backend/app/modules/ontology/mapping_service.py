@@ -91,7 +91,7 @@ def activate_mapping(
     if not checked.valid:
         raise HTTPException(422, f"映射校验未通过。{checked.issues[0].message}")
     actor = db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=True)
     context = _authorized_mapping(request, db, workspace_id, credentials)
     return publish_validated_mapping(db, context, draft, checked.yaml, history, previous)
 
@@ -115,6 +115,9 @@ def publish_validated_mapping(
     )
     db.add(version)
     db.flush()
+    transaction = db.get_nested_transaction() or db.get_transaction()
+    # 观察器只在外层提交时消费，保留创建发布版本时的事务以识别回滚的保存点。
+    db.info.setdefault("ontology_mapping_changes", {}).setdefault(transaction, set()).add(workspace_id)
     audit(
         db,
         context.user_id,

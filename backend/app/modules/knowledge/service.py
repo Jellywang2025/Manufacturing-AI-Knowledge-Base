@@ -502,7 +502,7 @@ def upload_target(
             .execution_options(populate_existing=True)
         )
     }
-    require_current_web_session(context, users.get(actor))
+    require_current_web_session(context, users.get(actor), lock_binding=True)
     current = authorize()
     if not grants <= users.keys():
         raise HTTPException(422, "个人授权对象必须是本企业的账号")

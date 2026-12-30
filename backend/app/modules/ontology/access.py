@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, require_current_web_session, require_web_permission
 from app.modules.ontology.identity import workspace_members
+from app.modules.system.audit import audit
 from app.modules.system.models import DataScope, User
 
 MAPPING_READ = "ontology:mapping:read"
@@ -59,7 +60,7 @@ def ensure_current_access(
             db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
             if context.user_id is not None else None
         )
-        require_current_web_session(context, actor)
+        require_current_web_session(context, actor, lock_binding=True)
     if authorize is not None:
         context = authorize()
     # 锁等待结束后再用新语句读取权限与范围，避免沿用等待之前的语句快照。
@@ -76,3 +77,12 @@ def ensure_current_access(
         raise HTTPException(403, "当前账号缺少操作权限")
     require_current_web_session(context, user)
     return user
+
+
+def refuse_closed_confirmation(
+    db: Session, context: PermissionContext, action: str, card_id: int, version: int,
+) -> None:
+    audit(db, context.user_id, context.selected_workspace(), action, card_id,
+          after={"reason": "already_confirmed", "version": version})
+    db.commit()
+    raise HTTPException(409, "该待办已有确认版本，请在正式台账查看")

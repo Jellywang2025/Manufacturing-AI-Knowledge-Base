@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from app.core.policy import PermissionContext, background_web_context
+from app.core.policy import PermissionContext
 from app.infra.worker_queue import (
     Claim,
     Queue,
@@ -27,6 +27,7 @@ from app.modules.knowledge import qa_material, review_service, service
 from app.modules.knowledge.models import Document
 from app.modules.knowledge.recognition import OfflineOcr, RecognitionError
 from app.modules.knowledge.review_types import RecognitionPage
+from app.web_authority import WebAuthority
 
 
 def unavailable() -> HTTPException:
@@ -48,7 +49,7 @@ async def read_pages(
             if not offline_worker_available(db, ticks(utc_now())):
                 raise unavailable()
             return enqueue(db, context.selected_workspace(), "date_pages", {
-                "user": context.user_id, "auth_version": context.web_auth_version,
+                "authority": cipher.encrypt(WebAuthority.capture(context).model_dump_json()),
                 "document_id": document.id, "space_id": document.space_id,
                 "version": document.version,
                 "object_digest": sha256(document.object_key.encode()).hexdigest(),
@@ -103,11 +104,20 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         return
     document_id = int(payload["document_id"])
     workspace = claim.workspace_id
+    # 升级前的短期任务没有原会话边界，禁止按用户的全部本地岗位补读。
+    protected_authority = payload.get("authority")
+    try:
+        if not isinstance(protected_authority, str):
+            raise TypeError
+        authority = WebAuthority.model_validate_json(app.state.credential_cipher.decrypt(protected_authority))
+    except (TypeError, ValueError):
+        queue.fail(claim, "日期补读授权已失效，请重新发起", retryable=False)
+        return
+    if authority.workspace_id != workspace:
+        raise service.unavailable()
 
-    def current_document(db) -> Document:
-        context = background_web_context(
-            db, workspace, int(payload["user"]), auth_version=int(payload["auth_version"]),
-        )
+    def current_document(db, *, lock_binding: bool = False) -> Document:
+        context = authority.recheck(db, lock_binding=lock_binding)
         document = review_service.writable_document(db, context, document_id, lock=False)
         if (
             document.space_id != payload["space_id"] or document.version != payload["version"]
@@ -129,8 +139,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     ))
     with queue.factory.begin() as db:
         qa_material.lock_material(db, workspace, document.space_id, {document_id})
-        qa_material.lock_readers(db, workspace, {int(payload["user"])})
-        checked = current_document(db)
+        qa_material.lock_readers(db, workspace, {authority.user_id})
+        checked = current_document(db, lock_binding=True)
         task = queue.owned(db, claim)
         if task is None:
             return

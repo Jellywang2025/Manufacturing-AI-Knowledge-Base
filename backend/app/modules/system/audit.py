@@ -26,6 +26,8 @@ _FIELDS = {
     "analytics.report.share": "user_ids department_ids",
     "analytics.settlement": "status version effective_date record_id",
     "analytics.overview.settings": "warning_days",
+    "rule.asset": "status version",
+    "harness.decision": "status version",
     "ingestion.batch": "status source_id batch_id row_count interrupted",
     "ingestion.datasource.schedule": "enabled interval_seconds version actor_id",
     "ingestion.datasource": "source_type enabled",
@@ -78,6 +80,11 @@ def _snapshot(action: str, values: Mapping[str, JsonValue] | None) -> dict[str, 
             not isinstance(value, list) or all(isinstance(item, (int, str)) for item in value)
         ):
             result[field] = value
+    # 仅保留正式驳回动作的说明，不透传来源快照或平台回调正文。
+    if action == "harness.decision.reject" and values is not None:
+        reason = values.get("reason")
+        if isinstance(reason, str) and len(reason) <= 500:
+            result["reason"] = reason
     return result
 
 

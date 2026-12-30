@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StrictBool, StringConstraints, model_validator
 
 from app.modules.system.schemas import Input
 
@@ -58,6 +58,7 @@ class InternalDates(Input):
 
 class CommitmentChanges(InternalDates):
     payer: PayerInput | None = None
+    priority: StrictBool | None = None
 
     @model_validator(mode="after")
     def validate_payer(self) -> Self:
@@ -70,6 +71,7 @@ class CommitmentInput(InternalDates):
     contract_id: ContractId
     sales_order_no: Label
     customer_promised_receipt_date: date
+    priority: StrictBool | None = None
     payer: PayerInput
     contact: ContactInput
     segments: Annotated[list[SegmentInput], Field(min_length=1, max_length=100)]

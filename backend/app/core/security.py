@@ -51,8 +51,11 @@ class SessionTokens:
             )
         self._lifetime = timedelta(minutes=settings.jwt_ttl_minutes)
 
-    def issue(self, user_id: int, version: int) -> str:
+    def issue(
+        self, user_id: int, version: int, *, im_binding: tuple[int, int] | None = None,
+    ) -> str:
         now = datetime.now(UTC)
+        extra = {"im": list(im_binding)} if im_binding is not None else {}
         return jwt.encode(
             {
                 "iss": JWT_ISSUER,
@@ -61,6 +64,7 @@ class SessionTokens:
                 "jti": secrets.token_urlsafe(16),
                 "iat": now,
                 "exp": now + self._lifetime,
+                **extra,
             },
             self._key,
             algorithm="HS256",
@@ -84,7 +88,16 @@ class SessionTokens:
             if user_id <= 0 or type(version) is not int or version < 0:
                 raise ValueError
             identifier = hashlib.sha256(payload["jti"].encode("utf-8")).hexdigest()
-            return WebSession(user_id, version, identifier, datetime.fromtimestamp(payload["exp"], UTC))
+            binding = payload.get("im")
+            if "im" in payload and (
+                not isinstance(binding, list) or len(binding) != 2
+                or any(type(value) is not int or not 0 < value <= 2_147_483_647 for value in binding)
+            ):
+                raise ValueError
+            return WebSession(
+                user_id, version, identifier, datetime.fromtimestamp(payload["exp"], UTC),
+                (binding[0], binding[1]) if binding else None,
+            )
         except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError, OSError):
             raise ValueError("登录凭证无效或已过期") from None
 
@@ -95,6 +108,7 @@ class WebSession:
     version: int
     identifier: str
     expires_at: datetime
+    im_binding: tuple[int, int] | None = None
 
 
 def hash_mcp_token(token: str) -> str:

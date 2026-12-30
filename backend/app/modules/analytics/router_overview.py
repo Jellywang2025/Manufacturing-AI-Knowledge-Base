@@ -21,6 +21,7 @@ from app.core.policy import (
     bearer,
     get_permission_context,
     require_current_web_session,
+    require_fresh_web_authority,
     require_web_permission,
 )
 from app.infra.db import Database
@@ -58,7 +59,10 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 
 @router.get("")
-def overview(request: Request, db: Database, context: Read, response: Response) -> Overview:
+def overview(
+    request: Request, db: Database, context: Read, response: Response,
+    receivable_id: Annotated[str | None, Query(min_length=1, max_length=705)] = None,
+) -> Overview:
     response.headers.update(NO_STORE)
     with overview_source(request, db, context) as warehouse:
         if warehouse is None:
@@ -66,7 +70,8 @@ def overview(request: Request, db: Database, context: Read, response: Response) 
                 priority=preference(db, context), warning_days=warning_days(db, context)
             )
         return build_overview(
-            db, context, warehouse, today=business_date(), writable=context.allows(SUPPLEMENT)
+            db, context, warehouse, today=business_date(), writable=context.allows(SUPPLEMENT),
+            receivable_id=receivable_id,
         )
 
 
@@ -76,6 +81,7 @@ def update_preference(form: PreferenceInput, db: Database, context: Read) -> Non
     if context.user_id is None:
         raise HTTPException(403, "请使用工作台账号")
     lock_mapping(db, workspace, write=True)
+    require_fresh_web_authority(db, context, READ)
     db.merge(
         OverviewPreference(workspace_id=workspace, user_id=context.user_id, priority=form.priority)
     )
@@ -92,7 +98,7 @@ def update_settings(
         db.get(User, context.user_id, populate_existing=True, with_for_update={"read": True})
         if context.user_id is not None else None
     )
-    require_current_web_session(context, actor)
+    require_current_web_session(context, actor, lock_binding=True)
     current = require_configure(get_permission_context(request, db, credentials))
     if current.selected_workspace() != workspace:
         raise HTTPException(403, "无权配置当前工作空间的预警")

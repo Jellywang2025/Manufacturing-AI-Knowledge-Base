@@ -23,6 +23,8 @@ from app.modules.analytics.report_service import REPORT_READ, visible_reports
 from app.modules.analytics.schemas import READ as OVERVIEW_READ
 from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
+from app.modules.harness import history_projection as harness_history
+from app.modules.im import history_projection as im_history
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_models import DataGap, DataGapSupplement, QualityRun
 from app.modules.knowledge.contract_list_queries import (
@@ -50,6 +52,7 @@ from app.modules.ontology.access import MAPPING_READ
 from app.modules.ontology.facade import ontology_queries
 from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.otc.history_projection import OTC_HISTORY_DETAILS, add_otc_history
+from app.modules.rule_assets import history_projection as rule_history
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
@@ -104,6 +107,9 @@ DETAILS = {
     "question": "/knowledge/spaces/{parent_id}/questions/{id}",
     "audit": "/system/audit-logs/{id}",
     **OTC_HISTORY_DETAILS,
+    **rule_history.HISTORY_DETAILS,
+    **harness_history.HISTORY_DETAILS,
+    **im_history.HISTORY_DETAILS,
 }
 
 
@@ -243,6 +249,9 @@ def history(
     ontology_queries(db, context).history_projection().add_to(include, add)
     if kind is None or kind in OTC_HISTORY_DETAILS:
         add_otc_history(db, context, include, add)
+    for source in (rule_history, harness_history, im_history):
+        if kind is None or kind in source.HISTORY_DETAILS:
+            source.add_history(db, context, include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):
         proposal_title = case(
             {kind_code: label for kind_code, (_, label) in PROPOSALS.items()},
@@ -381,7 +390,7 @@ def history(
     rows, total = counted_page(
         db, data, (("created_at", newest_first), *kind_order, ("id", True),
                    ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind == "contract",
+        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
     )
     records = {}
     contract_actors = {}

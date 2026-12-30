@@ -19,8 +19,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.infra import worker_health
 from app.infra.db import migrate
+from app.infra.worker_process import TaskChannel, TaskProcess
 from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, limit_lock_wait, ticks
 from app.main import create_app
+from app.modules.harness import worker as harness_worker
 from app.modules.ingestion import schedule
 from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
 from app.modules.system.models import Workspace
@@ -32,6 +34,7 @@ LIMITS = {
     "index_recognition": 90,
     "date_pages": 300,
     "datasource_sync": 120,
+    "harness_event": 60,
     "backup": 3600,
 }
 INDEX_SHUTDOWN_DRAIN_SECONDS = 6
@@ -49,6 +52,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None 
                 recognition_dates.execute(app, queue, claim)
             case "datasource_sync":
                 schedule.execute(app, queue, claim)
+            case "harness_event":
+                harness_worker.execute(app, queue, claim)
             case "backup":
                 from app.infra.online_backup import execute_backup
 
@@ -62,7 +67,9 @@ def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None 
         queue.fail(claim, f"任务执行失败 {type(error).__name__}", retryable=True)
 
 
-def run_child(app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None) -> None:
+def run_child(
+    app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None, kind: str | None = None,
+) -> None:
     with queue.factory() as db:
         task = db.scalar(
             select(Task).where(
@@ -72,12 +79,31 @@ def run_child(app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown:
                 Task.lease_until > ticks(queue.clock()),
             )
         )
-        if task is None:
+        if task is None or (kind is not None and task.kind != kind):
             return
         claim = Claim(
             task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline
         )
     execute(app, queue, claim, shutdown=shutdown)
+
+
+def serve_harness(channel: TaskChannel) -> None:
+    """仅接收调度器已领取的任务；每次执行前用独立会话复核类型、状态和租约。"""
+    logging.basicConfig(level=logging.INFO)
+    app = create_app()
+    queue = Queue(app.state.session_factory)
+    try:
+        with channel:
+            while True:
+                try:
+                    task_id, token = channel.recv_bytes(96).decode("ascii").split()
+                except EOFError:
+                    return
+                run_child(app, queue, int(task_id), token, kind="harness_event")
+                channel.send_bytes(b"done")
+    finally:
+        app.state.model_gateway.close_observations()
+        app.state.database_engine.dispose()
 
 
 def receive_shutdown(shutdown: Event) -> None:
@@ -194,6 +220,7 @@ def run(app: FastAPI, queue: Queue) -> None:
         if monotonic() - last_maintenance >= 2:
             announce(queue, identifier, offline_ocr=offline)
             schedule.queue_due(queue)
+            harness_worker.queue_due(app, queue)
             queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
             recognition_dates.reap_expired(queue)
             last_maintenance = monotonic()
@@ -202,6 +229,7 @@ def run(app: FastAPI, queue: Queue) -> None:
         target=run_qa_backfill, args=(app, queue, shutdown), name="qa-backfill", daemon=True
     )
     backfill.start()
+    harness_process = TaskProcess(serve_harness)
     try:
         while not shutdown.is_set():
             try:
@@ -209,13 +237,17 @@ def run(app: FastAPI, queue: Queue) -> None:
                 claim = queue.claim(kinds=kinds)
                 worker_health.pulse()
                 if claim is not None:
-                    supervise(queue, claim, shutdown, maintenance)
+                    if claim.kind == "harness_event":
+                        harness_process.run(queue, claim, shutdown, maintenance, timeout=LIMITS[claim.kind])
+                    else:
+                        supervise(queue, claim, shutdown, maintenance)
                     continue
             except Exception as error:  # noqa: BLE001 - 短暂数据库故障允许重连。
                 logger.warning("调度暂时不可用 kind=%s", type(error).__name__)
             shutdown.wait(0.35)
     finally:
         shutdown.set()
+        harness_process.close()
         backfill.join(timeout=2)
         with queue.factory.begin() as db:
             db.execute(delete(Presence).where(Presence.id == identifier))

@@ -11,6 +11,7 @@ from app.core.policy import (
 )
 from app.modules.knowledge.qa_material import lock_readers
 from app.modules.system.models import DataScope, McpToken, User
+from app.web_authority import WebAuthority
 
 
 class ScopeEnvelope(BaseModel):
@@ -68,7 +69,10 @@ def verify_scope(
         binding = McpToken(bound_role_id=context.role_ids[0] if user is None else None)
     elif user is None:
         raise HTTPException(403, "请使用工作台账号")
-    latest = _build_context(db, workspace, user, binding, web_auth_version=context.web_auth_version)
+    if context.credential_type == "web":
+        latest = WebAuthority.capture(context).recheck(db, lock_binding=lock)
+    else:
+        latest = _build_context(db, workspace, user, binding, web_auth_version=context.web_auth_version)
     if context.is_fde_admin != latest.is_fde_admin or not ScopeEnvelope.from_context(latest).covers(
         ScopeEnvelope.from_context(context)
     ):

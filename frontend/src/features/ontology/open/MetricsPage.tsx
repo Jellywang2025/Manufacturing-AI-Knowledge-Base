@@ -2,11 +2,13 @@ import { ProForm, ProFormSelect, ProFormSwitch, ProFormText } from '@ant-design/
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Card, Descriptions, Drawer, Empty, Select, Space, Tabs, Tag } from 'antd';
 import { useState } from 'react';
+import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import { BusinessTable } from '../../../components/BusinessTable';
 import { GuardedDrawerForm, workbenchDrawerWidth } from '../../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../../lib/api';
 import type { Profile } from '../../system/types';
 import { RulingPage } from '../rulings/RulingPage';
+import { canChangeRulings, canReadRulings, confirmPermission } from '../rulings/types';
 import { MetricCardEditor, MetricSpecEditor } from './MetricEditors';
 import { MetricSeries } from './MetricSeries';
 import { MetricVersionDiff } from './MetricVersionDiff';
@@ -25,12 +27,65 @@ function recentPeriod() {
   return { start_on: format(start), end_on: format(end) };
 }
 
-export function MetricsPage({ api, profile, hasWorkspace }: { api: Api; profile: Profile; hasWorkspace: boolean }) {
+type PageProps = { api: Api; profile: Profile; hasWorkspace: boolean };
+type Target = { tab: 'metrics' | 'legacy'; id: number; workspace?: number };
+
+function routeId(value: string | undefined) {
+  return value && /^[1-9]\d{0,9}$/.test(value) && Number(value) <= 2_147_483_647 ? Number(value) : undefined;
+}
+
+function readTarget(search: URLSearchParams, profile: Profile): Target | 'invalid' | undefined {
+  const metric = search.getAll('metric');
+  const ruling = search.getAll('ruling');
+  if (!metric.length && !ruling.length) return;
+  const workspace = search.getAll('workspace');
+  const workspaceId = routeId(workspace[0]);
+  const id = routeId(metric[0] ?? ruling[0]);
+  if (!id || metric.length + ruling.length !== 1 || workspace.length !== 1
+    || !workspaceId || !profile.is_fde_admin && profile.workspace_id !== workspaceId) return 'invalid';
+  return { tab: metric.length ? 'metrics' : 'legacy', id, workspace: workspaceId };
+}
+
+export function MetricsPage(props: PageProps) {
+  return useInRouterContext() ? <RoutedMetrics {...props} /> : <MetricsTabs {...props} />;
+}
+
+function RoutedMetrics(props: PageProps) {
+  const [search, setSearch] = useSearchParams();
+  const target = readTarget(search, props.profile);
+  function clearTarget() {
+    const next = new URLSearchParams(search);
+    next.delete('metric');
+    next.delete('ruling');
+    setSearch(next, { replace: true });
+  }
+  return <MetricsTabs {...props} target={target} clearTarget={clearTarget} />;
+}
+
+function MetricsTabs({ api, profile, hasWorkspace, target, clearTarget }: PageProps & {
+  target?: Target | 'invalid'; clearTarget?: () => void;
+}) {
+  const [localTab, setLocalTab] = useState<string>();
+  const active = target && target !== 'invalid' ? target : undefined;
+  const permitted = canReadRulings(profile) && canChangeRulings(profile, confirmPermission);
+  function dismissTarget() {
+    setLocalTab(active?.tab);
+    clearTarget?.();
+  }
   if (!hasWorkspace) return <Empty description="请先选择工作空间" />;
-  return <Tabs items={[
-    { key: 'metrics', label: '多指标裁决', children: <Metrics api={api} profile={profile} /> },
-    { key: 'legacy', label: '既有交付裁决', children: <RulingPage api={api} profile={profile} hasWorkspace /> },
-  ]} />;
+  return <>
+    {target === 'invalid' && <Alert type="error" showIcon message="裁决链接无效或不属于当前工作空间" />}
+    {active && !permitted && <Alert type="warning" showIcon message="当前账号无法办理此裁决待办" />}
+    {(!active || canReadRulings(profile)) && <Tabs activeKey={active?.tab ?? localTab ?? 'metrics'} onChange={(key) => {
+      setLocalTab(key);
+      if (active) clearTarget?.();
+    }} items={[
+      { key: 'metrics', label: '多指标裁决', children: <Metrics api={api} profile={profile}
+        target={permitted && active?.tab === 'metrics' ? active : undefined} clearTarget={dismissTarget} /> },
+      { key: 'legacy', label: '既有交付裁决', children: <RulingPage api={api} profile={profile} hasWorkspace
+        targetId={permitted && active?.tab === 'legacy' ? active.id : undefined} clearTarget={dismissTarget} /> },
+    ]} />}
+  </>;
 }
 
 function useSave(api: Api) {
@@ -49,7 +104,9 @@ function useSave(api: Api) {
   };
 }
 
-function Metrics({ api, profile }: { api: Api; profile: Profile }) {
+function Metrics({ api, profile, target, clearTarget }: {
+  api: Api; profile: Profile; target?: Target; clearTarget?: () => void;
+}) {
   const [status, setStatus] = useState('');
   const [selected, setSelected] = useState<number>();
   const [adding, setAdding] = useState(false);
@@ -62,6 +119,7 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
   });
   const save = useSave(api);
   const rows = cards.query.data?.rows ?? [];
+  const shown = target?.id ?? selected;
   return <Space direction="vertical" size="large" style={{ width: '100%' }}>
     {cards.query.isError && <Alert type="error" message={errorMessage(cards.query.error)} />}
     <TrendQuery api={api} />
@@ -72,14 +130,20 @@ function Metrics({ api, profile }: { api: Api; profile: Profile }) {
         canCreate && <Button key="create" type="primary" onClick={() => setAdding(true)}>新建裁决卡</Button>,
         profile.is_fde_admin && <Button key="spec" onClick={() => setEditSpec(0)}>指标声明</Button>,
       ]} columns={[
-        { title: '裁决卡', dataIndex: 'name', render: (_, row) => <Button type="link" onClick={() => setSelected(row.id)}>{row.name}</Button> },
+        { title: '裁决卡', dataIndex: 'name', render: (_, row) => <Button type="link" onClick={() => {
+          if (target) clearTarget?.();
+          setSelected(row.id);
+        }}>{row.name}</Button> },
         { title: '指标', render: (_, row) => `${row.spec.label}（${row.spec.unit}）` },
         { title: '状态', render: (_, row) => <Tag color={row.status === 'confirmed' ? 'green' : undefined}>{labels[row.status]}</Tag> },
         { title: '生效口径', render: (_, row) => row.effective?.definition ?? '—' },
         { title: '最近修订', render: (_, row) => row.latest ? `版本 ${row.latest.version} · ${row.latest.effective_on}` : '—' },
       ]} />
-    {selected !== undefined && <MetricDetails key={selected} api={api} id={selected} profile={profile} canCreate={canCreate}
-      close={() => setSelected(undefined)} />}
+    {shown !== undefined && <MetricDetails key={`${target?.workspace ?? 'current'}:${shown}:${!!target}`}
+      api={api} id={shown} profile={profile} canCreate={canCreate} target={target} close={() => {
+        if (target) clearTarget?.();
+        setSelected(undefined);
+      }} />}
     {adding && <MetricCardEditor api={api} specs={specs.data ?? []} onClose={() => setAdding(false)}
       onSave={(body) => save(path, body)} />}
     {editSpec !== undefined && <Drawer title="指标声明" open width={workbenchDrawerWidth('detail')} onClose={() => setEditSpec(undefined)}>
@@ -136,24 +200,34 @@ function TrendQuery({ api }: { api: Api }) {
   </Card>;
 }
 
-function MetricDetails({ api, id, profile, canCreate, close }: {
-  api: Api; id: number; profile: Profile; canCreate: boolean; close: () => void;
+function MetricDetails({ api, id, profile, canCreate, target, close }: {
+  api: Api; id: number; profile: Profile; canCreate: boolean; target?: Target; close: () => void;
 }) {
   const detail = `${path}/${id}`;
-  const query = useQuery({ queryKey: ['open-ontology', detail], queryFn: ({ signal }) => api<MetricCard>(detail, { signal }) });
+  const query = useQuery({
+    queryKey: ['open-ontology', detail, target?.workspace, profile.user_id, profile.permissions, profile.role_ids],
+    queryFn: ({ signal }) => api<MetricCard>(detail, { signal }),
+    refetchOnMount: target ? 'always' : true,
+    refetchOnWindowFocus: target ? 'always' : true,
+  });
   const [edit, setEdit] = useState(false);
   const [sign, setSign] = useState(false);
   const [recalculate, setRecalculate] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<MetricVersion>();
   const [selectedSnapshot, setSelectedSnapshot] = useState<MetricSnapshot>();
   const [section, setSection] = useState('versions');
-  const history = useOntologyList<MetricVersion>(api, `${detail}/versions`, section === 'versions' || recalculate);
-  const snapshots = useOntologyList<MetricSnapshot>(api, `${detail}/snapshots`, section === 'snapshots');
+  const loaded = query.isSuccess && (!target || !query.isFetching) ? query.data : undefined;
+  const staleTarget = target && loaded && (
+    loaded.id !== id || !loaded.active || loaded.status !== 'pending' || loaded.owner_user_id !== profile.user_id
+  );
+  const card = staleTarget ? undefined : loaded;
+  const history = useOntologyList<MetricVersion>(api, `${detail}/versions`, !!card && (section === 'versions' || recalculate));
+  const snapshots = useOntologyList<MetricSnapshot>(api, `${detail}/snapshots`, !!card && section === 'snapshots');
   const trial = useMutation({ mutationFn: (form: Record<string, string>) => api<Series>(`${detail}/preview?${new URLSearchParams(form)}`) });
-  const card = query.data;
   const save = useSave(api);
   return <Drawer title={card?.name ?? '裁决卡详情'} open width={workbenchDrawerWidth('detail')} onClose={close}>
     {query.isError && <Alert type="error" message={errorMessage(query.error)} />}
+    {staleTarget && <Alert type="warning" showIcon message="此裁决待办已失效" />}
     {card && <>
       <Descriptions column={2} size="small" items={[
         { key: 'metric', label: '指标', children: `${card.spec.label}（${card.spec.unit}）` },
@@ -207,7 +281,9 @@ function MetricDetails({ api, id, profile, canCreate, close }: {
         <ProFormSwitch name="active" label="启用裁决卡" />
       </GuardedDrawerForm>}
       {sign && <GuardedDrawerForm title="签字生效" onClosed={() => setSign(false)}
-        onFinish={(form) => save(`${detail}/versions`, { ...form, expected_version: card.latest?.version ?? 0 })}>
+        onFinish={(form) => save(`${detail}/versions`, {
+          ...form, expected_version: card.latest?.version ?? 0, ...(target && { first_confirmation_only: true }),
+        })}>
         <ProFormSelect name="candidate" label="签字口径" rules={[{ required: true }]} options={card.spec.candidates
           .map((candidate) => ({ value: candidate.code, label: candidate.label }))} />
         <ProFormText name="effective_on" label="生效日期" fieldProps={{ type: 'date' }} rules={[{ required: true }]} />

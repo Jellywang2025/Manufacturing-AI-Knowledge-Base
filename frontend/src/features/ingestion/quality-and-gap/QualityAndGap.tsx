@@ -136,6 +136,20 @@ function RepairView({ api, address, transfer, permissions, signal }: {
   </>;
 }
 
+function InboxGapView({ api, scope, id, transfer, permissions }: {
+  api: Api; scope: number; id: number; transfer: IngestionTransfer; permissions: GapPermissions;
+}) {
+  const [revision, setRevision] = useState(0);
+  const detail = useResource<DataGap & { workspace_id: number }>(api, `${gaps}/${id}`, revision, false, true);
+  return <ResourceState state={detail}>{(item) => {
+    if (item.id !== id || item.workspace_id !== scope) return <Feedback error={unavailable} />;
+    if (item.status !== 'OPEN' && item.status !== 'IN_PROGRESS') return <Feedback message="该数据缺口已办理。" />;
+    return <GapLedger key={`${scope}:${id}:${permissions.canWrite}:${permissions.canUpload}`}
+      api={api} transfer={transfer} ledger={{ value: [item] }} permissions={permissions}
+      targeted targetTitle="待补录的数据缺口" refresh={() => setRevision((previous) => previous + 1)} />;
+  }}</ResourceState>;
+}
+
 export function QualityAndGap({ api, profile, workspace, token, logout, signal }: {
   api: Api; profile: Profile; workspace?: Workspace; token: string; logout: () => void; signal?: AbortSignal;
 }) {
@@ -162,11 +176,15 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
   const gapPermissions = { canRead: canReadGaps, canWrite: canWriteGaps, canUpload: allows('gap:upload') };
   const canAccessGaps = gapPermissions.canRead || gapPermissions.canWrite;
   const targeted = repairKeys.some((key) => search.has(key));
+  const linked = search.getAll('inboxGap');
+  const linkedId = linked.length === 1 && /^[1-9]\d{0,9}$/.test(linked[0]) && Number(linked[0]) <= 2_147_483_647
+    ? Number(linked[0]) : undefined;
+  const regularView = !targeted && linked.length === 0;
   const canReviewRepair = canReadGaps || canWriteGaps || canReadQuality;
   const address = useMemo(() => targeted && workspaceId !== undefined
     ? repairAddress(search, workspaceId) : undefined, [search, targeted, workspaceId]);
-  const latest = useResource<QualityRun | null>(api, !targeted && transfer && canReadQuality ? `${quality}/checks/latest` : null, qualityRevision);
-  const gapList = useResource<DataGap[]>(api, !targeted && transfer && gapPermissions.canRead ? gaps : null, gapRevision);
+  const latest = useResource<QualityRun | null>(api, regularView && transfer && canReadQuality ? `${quality}/checks/latest` : null, qualityRevision);
+  const gapList = useResource<DataGap[]>(api, regularView && transfer && gapPermissions.canRead ? gaps : null, gapRevision);
 
   if (targeted) {
     if (search.get('history.panel') === '1') return null;
@@ -179,6 +197,17 @@ export function QualityAndGap({ api, profile, workspace, token, logout, signal }
       {transfer && address && allowed
         ? <RepairView key={authority} api={api} address={address} transfer={transfer} permissions={gapPermissions} signal={signal} />
         : <Feedback error={address && !allowed ? forbidden : unavailable} />}
+    </div>;
+  }
+  if (linked.length > 0) {
+    const address = search.getAll('workspace');
+    const sameWorkspace = address.length === 1 && address[0] === String(workspaceId);
+    return <div className="page-stack quality-page">
+      <header className="quality-page-header"><h1>数据缺口补录</h1></header>
+      {sameWorkspace && workspaceId !== undefined && linkedId !== undefined && canReadGaps && transfer
+        ? <InboxGapView key={`${workspaceId}:${linkedId}:${profile.user_id}`} api={api} scope={workspaceId}
+          id={linkedId} transfer={transfer} permissions={gapPermissions} />
+        : <Feedback error={!canReadGaps ? forbidden : unavailable} />}
     </div>;
   }
   // 等待补录后的最新体检时，避免回退到上一轮手动体检。

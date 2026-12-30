@@ -183,4 +183,5 @@ class Overview(BaseModel):
     work_orders: list[WorkOrder] = Field(default_factory=list)
     receivables: list[Receivable] = Field(default_factory=list)
     monitored_receivables: list[Receivable] = Field(default_factory=list)
+    target_receivable: Receivable | None = Field(default=None, exclude_if=lambda value: value is None)
     kpis: RiskKpis = Field(default_factory=RiskKpis)

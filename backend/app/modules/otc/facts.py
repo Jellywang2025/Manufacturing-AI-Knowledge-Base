@@ -1,5 +1,6 @@
 """用现有台账身份和生效映射核对单据及组织范围。"""
 
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -112,7 +113,7 @@ class Facts:
         ), None)
         return ContractFact(record, amount, source_table) if source_table is not None else None
 
-    def _order_bindings(self, contract: ContractFact) -> Iterator[Binding]:
+    def order_bindings(self, contract: ContractFact) -> Iterator[Binding]:
         source = self.source
         for binding in source.bindings("sales_orders"):
             if source.usable(binding, set(ORDER_FIELDS)) and any(
@@ -124,7 +125,7 @@ class Facts:
 
     def _order_rows(self, contract: ContractFact, number: str | None) -> Iterator[OrderFact]:
         code = contract.record.contract_no
-        for binding in self._order_bindings(contract):
+        for binding in self.order_bindings(contract):
             physical = tuple(binding.fields[field] for field in ORDER_FIELDS)
             relation = (physical[0], (number,)) if number is not None else (physical[1], (code,))
             for batch, raw_no, position, order, reference, quantity in self.source.scan(
@@ -157,6 +158,43 @@ class Facts:
         if order is None or (original is not None and order.source_identity != original):
             return None
         return contract, order
+
+    def deliveries(self, references: list[tuple[str, str, tuple[int, int]]]) -> set[tuple[str, str, tuple[int, int]]]:
+        """按映射批量重验授权订单的唯一性和原始批次、行号。"""
+        if len(references) == 1:
+            identifier, number, origin = references[0]
+            return set(references) if self.delivery(identifier, number, original=origin) is not None else set()
+        bindings: dict[int, Binding] = {}
+        requested: dict[int, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        for identifier, number, _ in references:
+            contract = self.contract(identifier)
+            if contract is not None:
+                for binding in self.order_bindings(contract):
+                    index = id(binding)
+                    bindings[index] = binding
+                    requested[index][number].add(contract.record.contract_no)
+        numbers = set().union(*(entry.keys() for entry in requested.values()))
+        unique = set().union(*(
+            self.source.related_keys("sales_orders", "sales_order_no", set(part))
+            for part in batched(sorted(numbers), 500)
+        ))
+        verified: set[tuple[str, str, tuple[int, int]]] = set()
+        for index, binding in bindings.items():
+            order, reference = (binding.fields[key] for key in ("sales_order_no", "contract_no"))
+            expected = requested[index]
+            for part in batched(sorted(unique.intersection(expected)), 500):
+                for batch, _, position, raw_order, raw_reference in self.source.scan(
+                    binding, ("ingest_batch_id", "raw_doc_no", order, reference), relation=(order, part), identity=True,
+                ):
+                    number, code = text_value(raw_order), text_value(raw_reference)
+                    if code in expected.get(number, set()):
+                        assert isinstance(batch, int) and isinstance(position, int)
+                        verified.add((number, code, (batch, position)))
+        return {
+            (identifier, number, origin) for identifier, number, origin in references
+            if (contract := self._contracts.get(identifier)) is not None
+            and (number, contract.record.contract_no, origin) in verified
+        }
 
     def require_delivery(self, identifier: str, number: str) -> tuple[ContractFact, OrderFact]:
         result = self.delivery(identifier, number)

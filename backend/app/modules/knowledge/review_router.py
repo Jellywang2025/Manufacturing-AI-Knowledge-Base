@@ -122,7 +122,8 @@ def current_visual_source(
             workspace = original_context.selected_workspace()
             if user.workspace_id == workspace:
                 latest = _build_context(
-                    db, workspace, user, None, web_auth_version=user.auth_version
+                    db, workspace, user, None, web_auth_version=user.auth_version,
+                    role_limit=original_context.role_ids, web_session_id=original_context.web_session_id,
                 )
                 if not (latest.allows(READ) and latest.allows(MANAGE)):
                     raise service.unavailable() from None
