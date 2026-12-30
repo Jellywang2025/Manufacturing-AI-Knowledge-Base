@@ -18,7 +18,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, literal, select, text, true
+from sqlalchemy import String, create_engine, event, literal, select, text, true
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -48,7 +48,7 @@ from app.modules.external_actions.models import (
     RunEvent,
     Step,
 )
-from app.modules.external_actions.orders import find_order, order_scope
+from app.modules.external_actions.orders import _identity, _same_identity, find_order, order_scope
 from app.modules.external_actions.schemas import CredentialScope
 from app.modules.external_actions.transport import Target
 from app.modules.external_actions.versions import stamp
@@ -415,6 +415,23 @@ def test_ac01_source_identity_outside_database_width_cannot_be_submitted(
     assert "原单的部门或负责人" in response.json()["detail"]
     with case.factory() as db:
         assert db.scalar(select(Run.id).where(Run.idempotency_key == "bad-organization")) is None
+
+
+def test_ledger_identity_comparison_matches_single_order_validation(case: Case) -> None:
+    inputs = (
+        None, "", " \t", "1", "2", "0000000001", "00000000001", "\u300001\n",
+        "0", "-1", "+1", "1.0", "1x", "2147483647", "2147483648", "9" * 40,
+    )
+    with case.factory() as db:
+        for raw in inputs:
+            try:
+                expected = _identity(raw)
+            except HTTPException as exc:
+                assert exc.status_code == 409
+                expected = "invalid"
+            for stored in (None, -1, 0, 1, 2, 2147483647, 2147483648):
+                match = _same_identity(literal(raw, type_=String), literal(stored), False)
+                assert db.scalar(select(match)) is (stored == expected), (raw, stored)
 
 
 def test_ac01_largest_supported_organization_id_matches_single_and_batch_scope(case: Case) -> None:

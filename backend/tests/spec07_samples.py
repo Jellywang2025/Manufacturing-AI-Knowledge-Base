@@ -49,9 +49,13 @@ class Samples:
         values: dict[str, Any] = {"index": index, "warm": not self.smoke and index < WARM}
         try:
             yield values
-            for key in self.budgets:
+            for key, (_, _, maximum) in self.budgets.items():
                 assert values[key] >= 0
                 if not values["warm"]:
+                    # 逐笔中止，不能等整组分位计算时才发现第一笔已超硬上限。
+                    assert values[key] <= maximum, (key, values[key], maximum)
+            if not values["warm"]:
+                for key in self.budgets:
                     self.values[key].append(values[key])
             values["ok"] = True
         except BaseException as error:

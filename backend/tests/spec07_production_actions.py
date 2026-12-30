@@ -164,13 +164,18 @@ def test_external_ledger_pages(lab: Lab) -> None:  # noqa: F811
     })
     assert_status(response, 202)
     seed_ledgers(lab.db, ws, foreign, sales, response.json()["id"])
+    measure_ledger_pages(lab, ws, finance)
+
+
+def measure_ledger_pages(site: Lab, ws: int, finance: Auth) -> None:
+    """新建与保留的隔离数据集共用同一组请求、计时和行域断言。"""
     for route, start, status in (("runs", 100_000, "completed"), ("compensations", 200_000, "compensation")):
         for name, offset, keyword in (("first", 0, ""), ("query", 0, "SA-S1-LOAD-"), ("page", 50_000, "")):
-            group = Samples(lab.folder, f"{route}-{name}", {"page": (.8, .95, 1.)}, smoke=lab.smoke)
+            group = Samples(site.folder, f"{route}-{name}", {"page": (.8, .95, 1.)}, smoke=site.smoke)
             for index in range(group.count):
                 with group.trial(index) as sample:
                     begin = perf_counter()
-                    result = lab.client.get(f"{ROOT}/{route}", headers=finance, params={
+                    result = site.client.get(f"{ROOT}/{route}", headers=finance, params={
                         "q": keyword, "status": status, "limit": 20, "offset": offset,
                     })
                     assert_status(result, 200)

@@ -9,7 +9,7 @@ from re import fullmatch
 from fastapi import HTTPException
 from sqlalchemy import (
     BigInteger,
-    Integer,
+    String,
     and_,
     case,
     cast,
@@ -70,14 +70,21 @@ def _identity(value: object) -> int | None:
     raise HTTPException(409, "销售订单原单的部门或负责人编号无效，请核对源数据")
 
 
-def _project_identity(raw: CTE, field: str | None, columns: set[str], postgres: bool):
-    if field is None or field not in columns:
-        return null(), true()
-    value = trim(raw.c[RawWorkspace.quality_field(field)], postgres)
-    # 先限制输入形状，再比较完整列宽。无效值和合法空值在行域中有不同含义。
-    number = case((value.regexp_match(IDENTITY_DIGITS), cast(value, BigInteger)))
-    valid_id = number.between(1, MAX_SOURCE_ID)
-    return case((valid_id, cast(number, Integer))), or_(value.is_(None), value == "", valid_id)
+def _raw_identity(raw: CTE, field: str | None, columns: set[str]):
+    return raw.c[RawWorkspace.quality_field(field)] if field and field in columns else null()
+
+
+def _same_identity(raw, stored, postgres: bool) -> ColumnElement[bool]:
+    # 与 _identity 同口径。先按物理行关联，再与台账的有界整数比对，避免在全表
+    # 重复展开正则、去空白及类型转换。只有非标准写法才需要解析前导零和空白。
+    cleaned = trim(raw, postgres)
+    return case(
+        (stored.is_(None), or_(raw.is_(None), cleaned == "")),
+        (~stored.between(1, MAX_SOURCE_ID), false()),
+        (raw == cast(stored, String), true()),
+        (cleaned.regexp_match(IDENTITY_DIGITS), cast(cleaned, BigInteger) == stored),
+        else_=false(),
+    )
 
 
 def find_order(
@@ -292,14 +299,8 @@ def order_scope(
                     ),
                 )
             )
-            department, department_valid = _project_identity(
-                raw, fields.get("department_id"), columns, catalog.postgres
-            )
-            owner, owner_valid = _project_identity(
-                raw, fields.get("owner_user_id"), columns, catalog.postgres
-            )
             visible = and_(
-                visible, department_valid, owner_valid,
+                visible,
                 raw.c.ingest_batch_id.between(1, MAX_SOURCE_ID),
                 raw.c[ROW_NUMBER.value].between(1, MAX_SOURCE_ID),
             )
@@ -308,8 +309,8 @@ def order_scope(
                 raw.c.ingest_batch_id.label("batch"),
                 raw.c[ROW_NUMBER.value].label("position"),
                 number.label("number"),
-                department.label("department"),
-                owner.label("owner"),
+                _raw_identity(raw, fields.get("department_id"), columns).label("department"),
+                _raw_identity(raw, fields.get("owner_user_id"), columns).label("owner"),
             )
             projections.append(
                 original.add_columns(
@@ -341,8 +342,8 @@ def order_scope(
                 rows.c.batch == Run.source_batch,
                 rows.c.position == Run.source_position,
                 rows.c.number == func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1"),
-                rows.c.department.is_not_distinct_from(Run.source_department),
-                rows.c.owner.is_not_distinct_from(Run.source_owner),
+                _same_identity(rows.c.department, Run.source_department, catalog.postgres),
+                _same_identity(rows.c.owner, Run.source_owner, catalog.postgres),
                 select(func.max(MappingVersion.id))
                 .where(MappingVersion.workspace_id == context.selected_workspace())
                 .correlate(None)
