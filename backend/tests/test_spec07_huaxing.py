@@ -1,0 +1,84 @@
+"""第七条实景旅程用同一华兴空间、原件、岗位和处置记录。"""
+
+from decimal import Decimal
+
+import pytest
+from knowledge_qa_support import recognized
+from sqlalchemy import select
+
+from app.modules.harness.models import HistoryEntry, Outbox
+from app.modules.system.models import AuditLog
+from tests import test_spec07_exploration_protected as web
+from tests.sqlite_case_template import wait_for_template_indexes
+from tests.test_system_contract import API, OpenClient, admin_token, assert_status, serialized
+
+QUESTION = "HT-2026-018 违约金条款 + 华东区上月毛利下滑原因 + 帮我起草华东重工暂停发货提案卡"
+ASSETS = f"{API}/exploration/assets"
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
+    isolated_env: dict[str, str], open_client: OpenClient,
+) -> None:
+    with open_client() as client:
+        site = web.sandbox(client, admin_token(client, isolated_env), "hx-story-seven")
+        chair, sales = site.sign_in("老板"), site.sign_in("销售专员")
+        space, document = site.seed["knowledge_space_id"], site.seed["document_ids"]["terms"]
+        recognized(client, chair, document)
+        wait_for_template_indexes(client, {document})
+        initial = web.business_writes(site)
+        form = site.question(QUESTION, space_id=space)
+        plan = client.post(web.PLAN, headers=chair, json=form)
+        assert_status(plan, 200)
+        assert {step["tool"] for step in plan.json()["plan"]} == {"margin", "documents", "draft_stop"}
+        reply = client.post(web.QUERY, headers=chair, json={**form, "follow_up": plan.json()["follow_up"]})
+        assert_status(reply, 200)
+        result = reply.json()
+        assert result["status"] in {"ok", "partial"}
+        assert web.metrics(result)["margin_change"] == Decimal(-45000)
+        assert "加急" in result["answer"]
+        citations = [item for item in result["evidence"] if item.get("document_id") == document]
+        assert citations and "万分之五" in serialized(citations)
+        assert all(item["page_no"] and item["bbox"] and item["evidence_id"] for item in citations)
+        draft = result["draft"]
+        assert draft["action"] == "pause_shipment" and draft["order_no"] == "HX-SO-CASH-A"
+        assert web.business_writes(site) == initial
+
+        for kind, title in (("guide", "华东异常损耗复核步骤"), ("monitor", "华东异常损耗监控")):
+            saved = client.post(ASSETS, headers=chair, json={
+                "title": title, "kind": kind, "follow_up": result["follow_up"],
+            })
+            assert_status(saved, 201)
+            asset_id = saved.json()["id"]
+            assert web.get(site, chair, f"{ASSETS}/{asset_id}")["title"] == title
+            if kind == "guide":
+                library = web.get(site, chair, f"{API}/knowledge/rule-assets?kind=guide")
+                guide = next(row for row in library["items"] if row["id"] == saved.json()["guide_id"])
+                assert guide["title"] == title and guide["status"] == "pending"
+            assert_status(client.get(f"{ASSETS}/{asset_id}", headers=sales), 403, 404)
+
+        receipt = client.post(web.DRAFTS, headers=chair, json=draft)
+        assert_status(receipt, 201)
+        web.assert_pending(site, chair, receipt.json(), draft)
+        card = receipt.json()
+        proposal = card["proposal_id"]
+        endpoint = f"{API}/harness/proposals/{proposal}/decisions"
+        command = {"version": card["version"], "fact_version": card["fact_version"], "action": "approve"}
+        assert_status(client.post(endpoint, headers=sales, json=command), 403, 404)
+        decision = client.post(endpoint, headers=chair, json=command)
+        assert_status(decision, 200)
+        assert decision.json()["status"] == "approved"
+        assert_status(client.post(endpoint, headers=chair, json=command), 409)
+        with site.app.state.session_factory() as db:
+            assert db.scalars(select(HistoryEntry.action).where(
+                HistoryEntry.proposal_id == proposal, HistoryEntry.actor_id == site.account("老板")["user_id"],
+            )).all() == ["approve"]
+            assert db.scalars(select(Outbox.event_id).where(
+                Outbox.workspace_id == site.id, Outbox.proposal_id == proposal,
+                Outbox.event_type == "proposal.approved",
+            )).all() == [decision.json()["event_id"]]
+            assert db.scalars(select(AuditLog.user_id).where(
+                AuditLog.workspace_id == site.id, AuditLog.resource_id == proposal,
+                AuditLog.action == "harness.decision.approve",
+            )).all() == [site.account("老板")["user_id"]]
