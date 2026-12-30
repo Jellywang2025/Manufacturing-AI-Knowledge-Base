@@ -31,7 +31,8 @@ export function TransferLocalReview({ api, workspaceId, revision, refresh }: {
   const [selected, choose] = useState<Review>();
   const result = useResource<Page>(api, root + '/local-review?limit=20&offset=' + (page - 1) * pageSize, revision);
   const rows = result.value?.items ?? [];
-  if (!rows.length && !result.error && page === 1) return null;
+  // 重新读取时列表暂空。保留抽屉中的选择版本，详情返回后才能提示换版并要求重选。
+  if (!selected && !rows.length && !result.error && page === 1) return null;
   return <Card size="small" title="待补本地配置">
     {result.error && <Alert type="error" showIcon message={result.error} />}
     <BusinessTable<Review> id="transfer-local-review" rows={rows} rowKey={(row) => row.section + ':' + row.code}

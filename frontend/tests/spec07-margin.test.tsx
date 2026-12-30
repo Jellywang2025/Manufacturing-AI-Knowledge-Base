@@ -1,5 +1,5 @@
 import { App } from 'antd';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
@@ -34,6 +34,12 @@ function view(ctx: PageContext) {
   return <MemoryRouter><App><MarginPage context={ctx} /></App></MemoryRouter>;
 }
 
+async function loadedOrder() {
+  // 先等策略和列表依次返回，再核对可操作按钮。避免请求期间反复遍历整页的无障碍树。
+  await screen.findByText(urgent.order_no);
+  return screen.getByRole('button', { name: urgent.order_no });
+}
+
 test('加急费对照同屏展示企业口径，成本抽屉从正式依据重取', async () => {
   const requested = vi.fn(async (path: string) => {
     if (path.endsWith('/policy')) return policy;
@@ -46,7 +52,7 @@ test('加急费对照同屏展示企业口径，成本抽屉从正式依据重�
   });
   const user = userEvent.setup();
   render(view(context(requested as Api, ['margin:read', 'margin:write'])));
-  expect(await screen.findByRole('button', { name: urgent.order_no })).toBeInTheDocument();
+  expect(await loadedOrder()).toBeInTheDocument();
   await user.click(await screen.findByRole('switch'));
   expect(await screen.findByText('企业口径毛利')).toBeVisible();
   expect(screen.getByText('54,000.00 元 · 18%')).toBeVisible();
@@ -85,12 +91,26 @@ test('对照详情保留企业生效卡的入口', async () => {
   const user = userEvent.setup();
   render(view(context(requested as Api, ['margin:read', 'margin:decide'])));
   await user.click(await screen.findByRole('switch'));
-  await user.click(await screen.findByRole('button', { name: urgent.order_no }));
+  await user.click(await loadedOrder());
   const drawer = await screen.findByRole('dialog');
   expect(await within(drawer).findByText('企业生效卡 · 签约收入 · 分摊加急费')).toBeVisible();
   expect(within(drawer).getByRole('link', { name: '查看待我拍板' })).toBeVisible();
   expect(requested.mock.calls.some(([path]) => path === '/harness/proposals/44')).toBe(true);
 });
+
+function finishMotion(dialog: HTMLElement) {
+  fireEvent(dialog, new Event('AnimationEvent' in window ? 'animationend' : 'webkitAnimationEnd', { bubbles: true }));
+}
+
+async function discardPrompt() {
+  const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
+  const dialog = title.closest<HTMLElement>('[role="dialog"]')!;
+  await waitFor(() => {
+    if (!dialog.contains(document.activeElement)) finishMotion(dialog);
+    expect(title).toBeVisible();
+  });
+  return dialog;
+}
 
 test('成本草稿经页签切换及浏览器返回确认后才离开', async () => {
   const api = vi.fn(async (path: string) => {
@@ -105,19 +125,23 @@ test('成本草稿经页签切换及浏览器返回确认后才离开', async ()
       <MarginPage context={context(api as Api, ['margin:read', 'margin:write'])} />
     </WorkbenchNavigationProvider></App> },
   ], { initialEntries: ['/outside', '/business/margin'] });
-  const user = userEvent.setup();
   render(<RouterProvider router={router} />);
-  await user.click(await screen.findByRole('button', { name: urgent.order_no }));
-  await user.click(await screen.findByRole('button', { name: '补录成本' }));
+  fireEvent.click(await loadedOrder());
+  const drawer = within(await screen.findByRole('dialog'));
+  fireEvent.click(await drawer.findByRole('button', { name: '补录成本' }));
   const region = await screen.findByLabelText('归属区域');
-  await user.type(region, '华北');
-  await user.click(screen.getByRole('tab', { name: '变更历史' }));
-  expect(await screen.findByText('舍弃未保存的修改？')).toBeVisible();
-  await user.click(screen.getByRole('button', { name: '继续编辑' }));
+  fireEvent.change(region, { target: { value: '华北' } });
+  fireEvent.click(screen.getByRole('tab', { name: '变更历史' }));
+  const prompt = await discardPrompt();
+  fireEvent.click(within(prompt).getByRole('button', { name: '继续编辑' }));
   expect(region).toHaveValue('华北');
-  await waitFor(() => expect(screen.queryByText('舍弃未保存的修改？')).not.toBeInTheDocument());
+  await waitFor(() => {
+    if (prompt.isConnected && prompt.classList.contains('ant-zoom-leave-active')) finishMotion(prompt);
+    expect(prompt).not.toBeInTheDocument();
+  });
   await act(async () => { await router.navigate(-1); });
-  expect(await screen.findByRole('button', { name: '舍弃' })).toBeVisible();
-  await user.click(screen.getByRole('button', { name: '舍弃' }));
+  const discard = within(await discardPrompt()).getByRole('button', { name: /舍\s*弃/ });
+  expect(discard).toBeVisible();
+  fireEvent.click(discard);
   expect(await screen.findByText('其他页面')).toBeVisible();
 });

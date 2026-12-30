@@ -20,10 +20,11 @@ assert(origin.protocol === 'http:' && origin.hostname === '127.0.0.1' && origin.
 const { chromium } = createRequire(import.meta.url)(required('PLAYWRIGHT'));
 const workspace = required('WORKSPACE');
 const transferOnly = process.argv[2] === '--transfer';
+const smoke = process.env.MAKB_07_MODE === 'smoke';
 assert(process.argv.length === 2 || (transferOnly && process.argv.length === 3));
 const buildEntry = required('BUILD_ENTRY');
 assert(/^\/assets\/[^/]+\.js$/.test(buildEntry));
-const report = { cold: [], first: [], region: [], pages: [], errors: [] };
+const report = { mode: smoke ? 'smoke' : 'sample', cold: [], first: [], region: [], pages: [], errors: [] };
 const options = { executablePath: required('CHROME'), headless: true };
 const pageTimeout = 30000;
 
@@ -153,7 +154,7 @@ const groups = [
 try {
   // 单独在 Node 请求中建立真实本地会话。冷态 Chrome 从空 Profile 起，不预访业务站点。
   const token = await fixtureSession();
-  for (let index = 0; index < 20; index += 1) {
+  for (let index = 0; index < (smoke ? 1 : 20); index += 1) {
     const start = performance.now();
     let browser;
     try {
@@ -175,10 +176,10 @@ try {
       for (const [group, filters, first, count] of groups) {
         await navigate(page, filters, first, count);
         await checkBuild(page);
-        for (let index = 0; index < 105; index += 1) {
+        for (let index = 0; index < (smoke ? 1 : 105); index += 1) {
           try {
             const time = await refreshList(page, first, count);
-            if (index >= 5) report[group].push(time);
+            if (smoke || index >= 5) report[group].push(time);
           } catch (error) {
             report.errors.push({ group, index, name: error.name });
           }
@@ -193,7 +194,8 @@ try {
   for (const [values, count, limits] of [[cold, 20, [3000, 4000, 5000]], ...(transferOnly ? [] : groups).map(
     ([group]) => [report[group], 100, [800, 950, 1000]],
   )]) {
-    assert.equal(values.length, count);
+    assert.equal(values.length, smoke ? 1 : count);
+    if (smoke) continue;
     assert(percentile(values, 0.95) <= limits[0] && percentile(values, 0.99) <= limits[1] && Math.max(...values) <= limits[2]);
   }
 } finally {
