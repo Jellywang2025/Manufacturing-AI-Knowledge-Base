@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from mcp.types import Tool, ToolAnnotations
+from pydantic import BaseModel
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -37,27 +38,43 @@ from app.modules.mcp_server.schemas import (
     Warning,
 )
 from app.modules.system.service import effective_model
+from app.spec07_ports import DraftInput, ExploreInput, MarginQuery
 
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLE_METRICS = "analytics:metric:receivables"
-TOOL_ACCESS: dict[str, tuple[str, type[ToolInput]]] = {
+TOOL_ACCESS: dict[str, tuple[str, type[BaseModel]]] = {
     "query_orders": (READ, ToolInput),
     "query_receivables": (READ, ToolInput),
     "query_metrics": (READ, ToolInput),
     "search_documents": (KNOWLEDGE_READ, SearchInput),
     "analyze_otc": (PLAYBOOK_READ, AnalysisInput),
+    "explore_business": ("exploration:read", ExploreInput),
+    "query_margin": ("margin:read", MarginQuery),
+    "draft_stop": ("exploration:draft", DraftInput),
+}
+
+EXPLORATION_LABELS = {
+    "explore_business": "经营查证",
+    "query_margin": "授权订单毛利",
+    "draft_stop": "创建待人工确认的 STOP 提案",
 }
 
 
 def list_tools(context: PermissionContext) -> list[Tool]:
+    labels = TOOL_LABELS | EXPLORATION_LABELS
     return [
         Tool(
             name=name,
-            title=TOOL_LABELS[name],
-            description=f"按当前企业工作空间和已授权范围查看{TOOL_LABELS[name]}。",
+            title=labels[name],
+            description=(
+                "显式创建待人工确认的 STOP 提案。只接收已核验的原单及事实版本。"
+                if name == "draft_stop"
+                else f"按当前企业工作空间和已授权范围查看{labels[name]}。"
+            ),
             inputSchema=form.model_json_schema(),
             annotations=ToolAnnotations(
-                readOnlyHint=True, destructiveHint=False, openWorldHint=False
+                readOnlyHint=name != "draft_stop", destructiveHint=False, openWorldHint=False,
+                idempotentHint=True if name == "draft_stop" else None,
             ),
         )
         for name, (permission, form) in TOOL_ACCESS.items()

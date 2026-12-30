@@ -53,3 +53,45 @@
   .knowledge-drawer-heading { grid-column: 1 / -1; }
   .knowledge-drawer > :is(.review-original, .knowledge-current-source) { grid-column: 2; grid-row: 2 / span 2; }
 }
+.exploration-result, .exploration-assets, .exploration-evidence {
+  display: grid;
+  gap: 12px;
+}
+
+.page-stack:has(.exploration-result) .knowledge-actions,
+.exploration-assets .knowledge-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.exploration-metrics, .exploration-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+
+.exploration-metrics > div {
+  min-width: 96px;
+}
+
+.exploration-metrics dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.exploration-evidence blockquote {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.exploration-stop {
+  border: 1px solid var(--line, #d6dce8);
+  border-inline-start: 3px solid #a64e15;
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.exploration-filters {
+  align-items: end;
+}

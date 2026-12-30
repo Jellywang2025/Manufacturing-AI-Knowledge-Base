@@ -1,0 +1,59 @@
+import type { Api } from '../../../lib/api';
+import type { SourceLine } from '../review/api';
+
+export const exploration = '/exploration';
+export const assetsPath = exploration + '/assets';
+
+export type Ask = { question: string; space_id?: number; follow_up?: string };
+export type Step = { tool: string; label: string };
+export type Plan = { plan: Step[]; limitations: string[]; follow_up: string | null };
+export type Draft = {
+  order_no: string;
+  action: 'pause_shipment' | 'mark_high_risk';
+  fact_version: string;
+  idempotency_key: string;
+};
+export type Receipt = { proposal_id: number; version: number; fact_version: string; status: 'pending' };
+export type Evidence = {
+  source: string;
+  record_id?: string | number;
+  order_no?: string;
+  contract_no?: string;
+  document_id?: number;
+  evidence_id?: number;
+  filename?: string;
+  page_no?: number;
+  bbox?: SourceLine['bbox'] | null;
+  excerpt?: string;
+  title?: string;
+};
+export type Metric = { code: string; value: string | null; unit: string };
+export type ChartItem = { code: string; label: string; value: string | null };
+export type Result = Plan & {
+  status: 'ok' | 'partial' | 'missing' | 'restricted' | 'timeout';
+  answer: string;
+  metrics: Metric[];
+  evidence: Evidence[];
+  chart?: ChartItem[];
+  draft: Draft | null;
+  guidance?: { type: 'data_gap'; label: string } | null;
+};
+export type Asset = {
+  id: number; kind: 'guide' | 'monitor'; title: string; status: string; version: number;
+  guide_id: number | null; created_at: string; updated_at: string;
+};
+export type Entry = {
+  id: number; version: number; status: string; at: string;
+  before: Asset | null; after: Asset;
+};
+export type Page<T> = { items: T[]; total: number; offset: number; limit: number };
+
+export function post<T>(api: Api, path: string, body: object, signal?: AbortSignal) {
+  return api<T>(path, { method: 'POST', body, signal });
+}
+
+export function workspaceUrl(path: string, workspace?: number, extra: Record<string, string> = {}) {
+  const params = new URLSearchParams(extra);
+  if (workspace !== undefined) params.set('workspace', String(workspace));
+  return params.size ? path + '?' + params.toString() : path;
+}

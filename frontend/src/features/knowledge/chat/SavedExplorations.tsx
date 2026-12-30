@@ -1,0 +1,167 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
+import { Button, Feedback, Field, Panel, ResourceState } from '../../../components/Controls';
+import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { errorMessage, type Api } from '../../../lib/api';
+import { useResource } from '../../../lib/use-resource';
+import { assetsPath, post, workspaceUrl, type Asset, type Entry, type Page, type Result } from './exploration-api';
+
+const statusNames: Record<string, string> = { active: '启用', disabled: '停用', pending: '待启用' };
+const pageSize = 10;
+
+export function SavedExplorations({ api, workspace, revision, onRun }: {
+  api: Api; workspace?: number; revision: number; onRun: (result: Result) => void;
+}) {
+  const [filter, setFilter] = useState({ q: '', status: '', from: '', to: '' });
+  const [active, setActive] = useState(filter);
+  const [offset, setOffset] = useState(0);
+  const [refresh, setRefresh] = useState(0);
+  const [edit, setEdit] = useState<number>();
+  const [history, setHistory] = useState<number>();
+  const [pending, setPending] = useState<number>();
+  const [error, setError] = useState('');
+  const controller = useRef<AbortController>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const entries = Object.entries(active).filter(([, value]) => Boolean(value)).map(([key, value]) => [
+    key, key === 'from' || key === 'to'
+      ? new Date(value + (key === 'from' ? 'T00:00:00+08:00' : 'T23:59:59.999+08:00')).toISOString()
+      : value,
+  ]);
+  const query = new URLSearchParams([...entries, ['offset', String(offset)], ['limit', String(pageSize)]]);
+  const list = useResource<Page<Asset>>(api, assetsPath + '?' + query, revision + refresh);
+
+  function apply(event: FormEvent) {
+    event.preventDefault();
+    setOffset(0);
+    setActive(filter);
+  }
+
+  function run(id: number) {
+    controller.current?.abort();
+    const request = new AbortController();
+    controller.current = request;
+    setPending(id);
+    setError('');
+    void post<Result>(api, `${assetsPath}/${id}/run`, {}, request.signal).then(onRun)
+      .catch((cause: unknown) => { if (!request.signal.aborted) setError(errorMessage(cause)); })
+      .finally(() => { if (!request.signal.aborted) setPending(undefined); });
+  }
+
+  return <Panel title="已保存路径">
+    <form onSubmit={apply} className="exploration-filters">
+      <Field label="名称"><input value={filter.q} onChange={(event) => setFilter({ ...filter, q: event.target.value })} /></Field>
+      <Field label="状态"><select value={filter.status} onChange={(event) => setFilter({ ...filter, status: event.target.value })}>
+        <option value="">全部</option>
+        {Object.entries(statusNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+      </select></Field>
+      <Field label="更新起日"><input type="date" value={filter.from}
+        onChange={(event) => setFilter({ ...filter, from: event.target.value })} /></Field>
+      <Field label="更新止日"><input type="date" min={filter.from} value={filter.to}
+        onChange={(event) => setFilter({ ...filter, to: event.target.value })} /></Field>
+      <Button type="submit">筛选</Button>
+    </form>
+    {error && <Feedback error={error} />}
+    <ResourceState state={list}>{(value) => <>
+      {value.items.length ? <ul className="exploration-assets">{value.items.map((item) => <li key={item.id}>
+        <span>{item.title} · {item.kind === 'guide' ? '指导书' : '监控卡片'} · {statusNames[item.status] ?? item.status}</span>
+        <div className="knowledge-actions">
+          {item.kind === 'monitor' && <>
+            {item.status === 'active' && <Button disabled={pending !== undefined} onClick={() => run(item.id)}>
+              {pending === item.id ? '查证中…' : '重新查证'}</Button>}
+            <Button onClick={() => setEdit(item.id)}>编辑</Button>
+          </>}
+          {item.guide_id && <Link to={workspaceUrl('/knowledge/rule-assets', workspace, {
+            ruleTab: 'guide', asset: String(item.guide_id),
+          })}>指导书详情</Link>}
+          <Button onClick={() => setHistory(item.id)}>历史</Button>
+        </div>
+      </li>)}</ul> : <p className="muted">当前筛选下没有保存的查证路径。</p>}
+      <Pager offset={offset} total={value.total} change={setOffset} />
+    </>}</ResourceState>
+    {edit !== undefined && <AssetEditor key={edit} api={api} id={edit} close={() => setEdit(undefined)} changed={() => {
+      setEdit(undefined); setRefresh((value) => value + 1);
+    }} />}
+    {history !== undefined && <AssetHistory key={history} api={api} id={history} close={() => setHistory(undefined)} />}
+  </Panel>;
+}
+
+function Pager({ offset, total, change }: { offset: number; total: number; change: (offset: number) => void }) {
+  return total > pageSize || offset > 0 ? <div className="knowledge-actions" aria-label="分页">
+    <Button disabled={offset === 0} onClick={() => change(Math.max(0, offset - pageSize))}>上一页</Button>
+    <span>共 {total} 条</span>
+    <Button disabled={offset + pageSize >= total} onClick={() => change(offset + pageSize)}>下一页</Button>
+  </div> : null;
+}
+
+function AssetEditor({ api, id, close, changed }: {
+  api: Api; id: number; close: () => void; changed: () => void;
+}) {
+  const record = useResource<Asset>(api, `${assetsPath}/${id}`);
+  return <ResourceState state={record}>{(row) => <AssetForm api={api} row={row} close={close} changed={changed} />}</ResourceState>;
+}
+
+function AssetForm({ api, row, close, changed }: {
+  api: Api; row: Asset; close: () => void; changed: () => void;
+}) {
+  const [title, setTitle] = useState(row.title);
+  const [active, setActive] = useState(row.status === 'active');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const dirty = title !== row.title || active !== (row.status === 'active');
+  const controller = useRef<AbortController>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!dirty || !title.trim() || pending) return;
+    const request = new AbortController();
+    controller.current = request;
+    setPending(true);
+    setError('');
+    void api<Asset>(`${assetsPath}/${row.id}`, {
+      method: 'PUT', signal: request.signal,
+      body: { version: row.version, title, status: active ? 'active' : 'disabled' },
+    }).then(changed).catch((cause: unknown) => {
+      if (!request.signal.aborted) setError(errorMessage(cause));
+    }).finally(() => { if (!request.signal.aborted) setPending(false); });
+  }
+
+  return <FormDrawer title="编辑监控卡片" dirty={dirty} onDismiss={pending ? undefined : close}>
+    <form className="form-stack" onSubmit={submit}>
+      <Field label="名称"><input required maxLength={120} value={title}
+        onChange={(event) => setTitle(event.target.value)} /></Field>
+      <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用</label>
+      {error && <Feedback error={error} />}
+      <Button variant="primary" type="submit" disabled={!dirty || !title.trim() || pending}>保存</Button>
+    </form>
+  </FormDrawer>;
+}
+
+function AssetHistory({ api, id, close }: { api: Api; id: number; close: () => void }) {
+  const [offset, setOffset] = useState(0);
+  const [status, setStatus] = useState('');
+  const [entry, setEntry] = useState<number>();
+  const url = `${assetsPath}/${id}/history`;
+  const records = useResource<Page<Entry>>(api, `${url}?limit=${pageSize}&offset=${offset}${status ? '&status=' + status : ''}`);
+  const detail = useResource<Entry>(api, entry === undefined ? null : `${url}/${entry}`);
+  return <WorkbenchDrawer title="查证资产历史" onDismiss={close}>
+    <Field label="状态"><select value={status} onChange={(event) => {
+      setStatus(event.target.value); setOffset(0); setEntry(undefined);
+    }}>
+      <option value="">全部</option>
+      {Object.entries(statusNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+    </select></Field>
+    <ResourceState state={records}>{(data) => <>
+      {data.items.length ? <ul>{data.items.map((row) => <li key={row.id}>
+        <Button onClick={() => setEntry(row.id)} aria-pressed={row.id === entry}>
+          <time dateTime={row.at}>{new Date(row.at).toLocaleString('zh-CN')}</time> · {statusNames[row.status]}
+        </Button>
+      </li>)}</ul> : <p>没有符合条件的历史记录。</p>}
+      <Pager offset={offset} total={data.total} change={(value) => { setOffset(value); setEntry(undefined); }} />
+    </>}</ResourceState>
+    {entry !== undefined && <ResourceState state={detail}>{(row) => <dl className="exploration-metrics">
+      {row.before && <div><dt>变更前</dt><dd>{row.before.title} · {statusNames[row.before.status]}</dd></div>}
+      <div><dt>变更后</dt><dd>{row.after.title} · {statusNames[row.after.status]}</dd></div>
+    </dl>}</ResourceState>}
+  </WorkbenchDrawer>;
+}
