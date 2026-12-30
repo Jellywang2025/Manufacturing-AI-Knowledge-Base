@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from math import ceil
 from pathlib import Path
 from threading import Barrier
@@ -90,18 +90,27 @@ def compete[T](
         return response, perf_counter() - started
 
     with ThreadPoolExecutor(max_workers=len(contenders)) as pool, sessions() as observer:
-        observer.execute(text("SELECT 1"))
-        observer.rollback()
+        # 观测连接独占且每次都取新快照。预置锁窗口不含观测端建连和首次编译。
+        setup = perf_counter()
+        observer.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        sample["observer"] = backend_pid(observer)
+        with ExitStack() as clients:
+            # 测试进程中的应用、持锁端与观测端可能共用一个连接池。
+            for _ in range(len(contenders) + 1):
+                clients.enter_context(sessions()).execute(text("SELECT 1"))
+        sample["prepared"] = perf_counter() - setup
         futures = [pool.submit(launch, call) for call in contenders]
         ready.wait()
         with sessions.begin() as holder:
             pid = backend_pid(holder)
+            assert not observer.execute(WAITERS, {"holder": pid}).all()
             started = perf_counter()
             hold(holder)
+            sample["acquired"] = perf_counter() - started
             go.wait()
             while True:
                 waits = observer.execute(WAITERS, {"holder": pid}).all()
-                observer.rollback()
+                sample.setdefault("first_observation", perf_counter() - started)
                 sample.update(holder=pid, waits=[list(row) for row in waits], held=perf_counter() - started)
                 assert sample["held"] <= .250, sample
                 if len(waits) == len(futures):
