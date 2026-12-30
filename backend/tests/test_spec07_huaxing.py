@@ -1,19 +1,41 @@
 """第七条实景旅程用同一华兴空间、原件、岗位和处置记录。"""
 
+from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from knowledge_qa_support import recognized
+from openpyxl import load_workbook
 from sqlalchemy import select
 
 from app.modules.harness.models import HistoryEntry, Outbox
 from app.modules.system.models import AuditLog
 from tests import test_spec07_exploration_protected as web
+from tests.fixtures.otc.generate import generate
 from tests.sqlite_case_template import wait_for_template_indexes
 from tests.test_system_contract import API, OpenClient, admin_token, assert_status, serialized
 
 QUESTION = "HT-2026-018 违约金条款 + 华东区上月毛利下滑原因 + 帮我起草华东重工暂停发货提案卡"
 ASSETS = f"{API}/exploration/assets"
+
+
+def test_manual_order_and_signoff_kit(tmp_path: Path) -> None:
+    workbook, supplement = tmp_path / "台账.xlsx", tmp_path / "签收补录.xlsx"
+    generate(workbook, date(2026, 12, 30), signoff=supplement)
+    orders = load_workbook(workbook, read_only=True)
+    receipt = load_workbook(supplement, read_only=True)
+    try:
+        rows = orders["hx_sales_orders"].values
+        columns = next(rows)
+        values = {row[columns.index("sales_order_no")]: row[columns.index("consignee_name")] for row in rows}
+        assert [number for number, name in values.items() if name == "华东重工"] == ["HX-SO-CASH-A"]
+        assert list(receipt.worksheets[0].values) == [
+            ("shipment_no", "signed_date"), ("HX-SH002", "2026-12-20"),
+        ]
+    finally:
+        orders.close()
+        receipt.close()
 
 
 @pytest.mark.slow
@@ -25,7 +47,7 @@ def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
         site = web.sandbox(client, admin_token(client, isolated_env), "hx-story-seven")
         chair, sales = site.sign_in("老板"), site.sign_in("销售专员")
         space, document = site.seed["knowledge_space_id"], site.seed["document_ids"]["terms"]
-        recognized(client, chair, document)
+        original = recognized(client, chair, document)
         wait_for_template_indexes(client, {document})
         initial = web.business_writes(site)
         form = site.question(QUESTION, space_id=space)
@@ -40,7 +62,14 @@ def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
         assert "加急" in result["answer"]
         citations = [item for item in result["evidence"] if item.get("document_id") == document]
         assert citations and "万分之五" in serialized(citations)
-        assert all(item["page_no"] and item["bbox"] and item["evidence_id"] for item in citations)
+        # 制度原文按页和行框定位，只有正式字段证据才有 evidence_id。
+        for item in citations:
+            page = next(row for row in original["pages"] if row["page_no"] == item["page_no"])
+            left, top, right, bottom = item["bbox"]
+            assert 0 <= left < right <= 1 and 0 <= top < bottom <= 1
+            lines = [line["text"] for line in page["lines"]
+                     for x1, y1, x2, y2 in [line["bbox"]] if left <= x1 < x2 <= right and top <= y1 < y2 <= bottom]
+            assert item["excerpt"] in "\n".join(lines)
         draft = result["draft"]
         assert draft["action"] == "pause_shipment" and draft["order_no"] == "HX-SO-CASH-A"
         assert web.business_writes(site) == initial

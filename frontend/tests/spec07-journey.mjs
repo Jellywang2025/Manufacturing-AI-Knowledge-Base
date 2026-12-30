@@ -49,8 +49,8 @@ try {
   const metric = result.metrics.filter((row) => row.code === 'margin_change');
   assert.equal(metric.length, 1);
   assert.match(metric[0].value, /^-45000(?:\.0+)?$/);
-  assert(result.evidence.some((row) => row.document_id === terms && row.page_no && row.bbox && row.evidence_id
-    && JSON.stringify(row).includes('万分之五')));
+  assert(result.evidence.some((row) => row.document_id === terms && row.page_no > 0 && row.bbox?.length === 4
+    && row.excerpt?.includes('万分之五')));
   await capture('mixed');
   for (const [kind, label] of [['guide', '指导书'], ['monitor', '监控卡片']]) {
     const title = '华兴 · 华东损耗复核' + label;

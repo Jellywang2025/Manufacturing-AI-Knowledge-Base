@@ -1,9 +1,10 @@
 """华兴 OTC 合成业务材料，日期以运行时上海业务日为基准。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Literal
 
+from app.modules.otc.sandbox import additional_otc_rows
 from ontology_core.schema import SourceRef
 from otc_domain_pack.mapping_schemas import Binding, Draft, Join
 from otc_domain_pack.mapping_templates import OBJECTS
@@ -38,7 +39,7 @@ def sheets(
         "shipment_no", "sales_order_no", "shipped_date", "shipped_quantity",
         "customer_signed_at", "signed_quantity",
     )
-    return (
+    data = (
         Sheet("hx_customers", "customers", ("customer_no", "customer_name"), (
             ("HX-C01", "华兴样例客户甲"), ("HX-C02", "华兴样例客户乙"),
         )),
@@ -78,6 +79,8 @@ def sheets(
         ), (("HX-PAY01", "HX-INV01", "HX-HT001", day(-40), 0),
             ("HX-PAY02", "HX-INV02", "HX-HT002", day(-30), 0))),
     )
+    extra = additional_otc_rows(today, sales=(sales_id, sales_dept), finance=(finance_id, finance_dept))
+    return tuple(replace(sheet, rows=sheet.rows + extra.get(sheet.sheet_name, ())) for sheet in data)
 
 
 def mapping(data: tuple[Sheet, ...]) -> Draft:

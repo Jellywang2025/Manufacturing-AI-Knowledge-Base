@@ -26,7 +26,7 @@ from app.modules.knowledge.models import Document, Space, SpaceMember
 from app.modules.margin.sandbox import stage as stage_margin
 from app.modules.mcp_server.models import FdeToken, GovernanceDraft
 from app.modules.ontology.actions import stage_sandbox_ontology
-from app.modules.otc.sandbox import additional_otc_rows, stage_otc_sandbox
+from app.modules.otc.sandbox import stage_otc_sandbox
 from app.modules.rule_assets.sandbox import stage as stage_rule_assets
 from app.modules.sandbox import otc
 from app.modules.sandbox.documents import NAMESPACE, Original, case_originals, stage_documents
@@ -192,8 +192,6 @@ def stage_workspace(
         today, sales_id=users["sales-clerk"].id, sales_dept=departments["销售"].id,
         finance_id=users["finance-clerk"].id, finance_dept=departments["财务"].id,
     )
-    additional = additional_otc_rows(today, users)
-    data = tuple(replace(sheet, rows=sheet.rows + additional.get(sheet.sheet_name, ())) for sheet in data)
     raw = RawWorkspace(db.connection(), workspace.id)
     batches = land_case(db, scoped, raw, data)
     findings, evidence = evaluate(db, raw, workspace.id)

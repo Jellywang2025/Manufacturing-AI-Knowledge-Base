@@ -576,11 +576,15 @@ def tool_denial(error: HTTPException) -> types.ServerResult:
     return failure("业务依据或配置已变化，请稍后重试")
 
 
-def tool_success(payload: dict[str, Any]) -> types.ServerResult:
+def tool_success(payload: dict[str, Any], *, operation: str = "") -> types.ServerResult:
+    # 毛利结构化对象与 Web 共用。发布门禁的提示随完整文字回执返回。
+    structured = payload
+    if operation == "call.query_margin":
+        structured = {key: value for key, value in payload.items() if key not in {"warnings", "limitations"}}
     return types.ServerResult(
         types.CallToolResult(
             content=[types.TextContent(type="text", text=dumps(payload, ensure_ascii=False))],
-            structuredContent=payload,
+            structuredContent=structured,
         )
     )
 
@@ -690,7 +694,7 @@ async def finish_tool(
                     )
                     if expires_at <= utc_now():
                         raise HTTPException(401, UNAUTHORIZED)
-                    outbound = tool_response(message, tool_success(payload))
+                    outbound = tool_response(message, tool_success(payload, operation=call.operation))
                     call.require_running()
                     await run_in_threadpool(db.commit)
                     call.entry_id = entry.id
