@@ -1,0 +1,480 @@
+"""受控动作、三档策略、额度和台账公开入口。"""
+
+from collections import defaultdict
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import AwareDatetime
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.policy import PermissionContext, current_web_operation_condition
+from app.infra.db import Database
+from app.infra.worker_queue import utc_now
+from app.modules.external_actions.access import (
+    APPROVE,
+    BREAKER,
+    READ,
+    SUBMIT,
+    Approver,
+    Breaker,
+    Reader,
+    Submitter,
+    actor,
+    denied,
+)
+from app.modules.external_actions.connector_service import cipher, target_identity, version_is
+from app.modules.external_actions.connectors import Limit, Offset, Search
+from app.modules.external_actions.models import ControlHistory, Grant, Run, RunEvent, Step
+from app.modules.external_actions.orders import action_scope, require_order
+from app.modules.external_actions.policy import (
+    connectors_for,
+    grant_covers,
+    step_target,
+    valid_connector,
+)
+from app.modules.external_actions.schemas import ControlInput, GrantInput, RunInput, RunStatus
+from app.modules.external_actions.state import (
+    control,
+    control_view,
+    initialize,
+    open_stop,
+    position_order,
+    protect,
+    queue_run,
+    record,
+    run_order,
+    run_row,
+    run_steps,
+    run_view,
+)
+from app.modules.external_actions.versions import stamp
+from app.modules.system.audit import audit
+from app.modules.system.models import as_utc
+from app.modules.system.schemas import Id
+from app.spec07_ports import JsonObject
+from app.web_authority import WebAuthority
+
+router = APIRouter(prefix="/external-actions", tags=["受控外部动作"])
+
+From = Annotated[AwareDatetime | None, Query(alias="from")]
+To = Annotated[AwareDatetime | None, Query(alias="to")]
+
+
+@router.get("/control")
+def get_control(db: Database, context: Reader) -> JsonObject:
+    return control_view(control(db, context.selected_workspace()))
+
+
+@router.put("/control")
+def change_control(
+    form: ControlInput, request: Request, db: Database, context: Breaker
+) -> JsonObject:
+    try:
+        row = control(db, context.selected_workspace(), lock=True, write=True)
+        actual = actor(db, context, BREAKER)
+        version_is(row.version, form.version)
+        before = control_view(row)
+        row.mode, row.halted = form.mode, form.halted
+        row.version += 1
+        audit(db, actual.user_id, row.workspace_id, "external.control.updated", row.workspace_id)
+        result = control_view(row)
+        db.add(
+            ControlHistory(
+                workspace_id=row.workspace_id,
+                version=row.version,
+                actor_id=actual.user_id,
+                before=before,
+                after=result,
+            )
+        )
+        db.commit()
+        return result
+    except HTTPException:
+        denied(request, db, context)
+        raise
+
+
+def control_history_view(row: ControlHistory) -> JsonObject:
+    return {
+        "id": row.id,
+        "version": row.version,
+        "actor_id": row.actor_id,
+        "status": "halted" if row.after["halted"] else "released",
+        "created_at": as_utc(row.created_at).isoformat(),
+        "snapshot": row.after,
+        "before": row.before,
+    }
+
+
+@router.get("/control/history")
+def control_history(
+    db: Database,
+    context: Reader,
+    status: Search = None,
+    date_from: From = None,
+    date_to: To = None,
+    limit: Limit = 20,
+    offset: Offset = 0,
+):
+    result = select(ControlHistory).where(
+        ControlHistory.workspace_id == context.selected_workspace(),
+        current_web_operation_condition(context, READ),
+    )
+    if status in {"halted", "released"}:
+        result = result.where(ControlHistory.after["halted"].as_boolean() == (status == "halted"))
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "开始时间不能晚于截止时间")
+    if date_from:
+        result = result.where(ControlHistory.created_at >= date_from)
+    if date_to:
+        result = result.where(ControlHistory.created_at <= date_to)
+    total = db.scalar(select(func.count()).select_from(result.subquery()))
+    items = db.scalars(result.order_by(ControlHistory.version.desc()).limit(limit).offset(offset))
+    return {
+        "items": [control_history_view(row) for row in items],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/control/history/{history_id}")
+def control_history_detail(history_id: Id, db: Database, context: Reader) -> JsonObject:
+    row = db.scalar(
+        select(ControlHistory).where(
+            ControlHistory.id == history_id,
+            ControlHistory.workspace_id == context.selected_workspace(),
+            current_web_operation_condition(context, READ),
+        )
+    )
+    if row is None:
+        raise HTTPException(404, "找不到该放权变更")
+    return control_history_view(row)
+
+
+def grant_view(grant: Grant) -> JsonObject:
+    return {
+        "id": grant.id,
+        "connector_id": grant.connector_id,
+        "connector_version": grant.connector_version,
+        "action": grant.action,
+        "object_type": grant.object_type,
+        "max_amount": format(grant.max_amount, "f"),
+        "expires_at": as_utc(grant.expires_at).isoformat(),
+        "actor_id": grant.actor_id,
+        "status": "revoked"
+        if grant.revoked_at
+        else "expired"
+        if as_utc(grant.expires_at) <= utc_now()
+        else "active",
+        "created_at": as_utc(grant.created_at).isoformat(),
+    }
+
+
+@router.get("/grants")
+def grants(db: Database, context: Approver, limit: Limit = 20, offset: Offset = 0):
+    if context.is_fde_admin:
+        raise HTTPException(403, "额度授权由企业负责人管理")
+    query = select(Grant).where(Grant.workspace_id == context.selected_workspace())
+    if not context.allows(BREAKER):
+        query = query.where(Grant.actor_id == context.user_id)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(query.order_by(Grant.id.desc()).limit(limit).offset(offset))
+    return {
+        "items": [grant_view(row) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/grants", status_code=201)
+def grant(form: GrantInput, request: Request, db: Database, context: Approver) -> JsonObject:
+    try:
+        workspace = context.selected_workspace()
+        items = connectors_for(db, workspace, [form])
+        actual = actor(db, context, APPROVE)
+        if not valid_connector(items.get(form.connector_id), form.connector_version, form.action):
+            raise HTTPException(409, "连接器尚未通过当前版本核验")
+        if form.expires_at <= utc_now():
+            raise HTTPException(422, "授权截止时间必须晚于当前时间")
+        row = Grant(
+            workspace_id=workspace,
+            connector_id=form.connector_id,
+            connector_version=form.connector_version,
+            action=form.action,
+            object_type=form.object_type,
+            max_amount=form.amount(),
+            expires_at=form.expires_at,
+            actor_id=actual.user_id,
+            authority=protect(cipher(request), actual),
+        )
+        db.add(row)
+        db.flush()
+        audit(db, actual.user_id, workspace, "external.grant.created", row.id)
+        result = grant_view(row)
+        db.commit()
+        return result
+    except HTTPException:
+        denied(request, db, context)
+        raise
+
+
+@router.post("/grants/{grant_id}/revoke")
+def revoke(grant_id: Id, request: Request, db: Database, context: Approver) -> JsonObject:
+    try:
+        row = db.scalar(
+            select(Grant)
+            .where(
+                Grant.workspace_id == context.selected_workspace(),
+                Grant.id == grant_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        actual = actor(db, context, APPROVE)
+        if row is None or (row.actor_id != actual.user_id and not actual.allows(BREAKER)):
+            raise HTTPException(404, "找不到可撤销的额度授权")
+        if row.revoked_at is not None:
+            raise HTTPException(409, "该授权已经撤销")
+        row.revoked_at = utc_now()
+        audit(db, actual.user_id, row.workspace_id, "external.grant.revoked", row.id)
+        response = grant_view(row)
+        db.commit()
+        return response
+    except HTTPException:
+        denied(request, db, context, grant_id)
+        raise
+
+
+@router.post("/runs", status_code=202)
+def submit(form: RunInput, request: Request, db: Database, context: Submitter) -> JsonObject:
+    try:
+        if context.is_fde_admin:
+            raise HTTPException(403, "外部动作须由企业账号提交")
+        workspace = context.selected_workspace()
+        current = control(db, workspace, lock=True)
+        connectors = connectors_for(db, workspace, form.steps)
+        actual = actor(db, context, SUBMIT)
+        source = require_order(db, actual, form.order_no)
+        if any(
+            not valid_connector(
+                connectors.get(step.connector_id), step.connector_version, step.action
+            )
+            for step in form.steps
+        ):
+            raise HTTPException(409, "连接器未通过当前版本核验，或不支持所选动作")
+        step_keys = [
+            stamp([source.number, target_identity(connectors[step.connector_id]), step.action])
+            for step in form.steps
+        ]
+        if len(set(step_keys)) != len(step_keys):
+            raise HTTPException(409, "同一业务原单的同目标动作不能重复登记")
+        run, steps = initialize(db, cipher(request), actual, current, source, form, step_keys)
+        if current.mode == "controlled":
+            if current.halted:
+                reason = "工作空间已熔断，未派发的动作须人工拍板"
+            else:
+                reason = None
+                for step in steps:
+                    try:
+                        step_target(db, cipher(request), run, step)
+                    except HTTPException:
+                        reason = "连接器目标已变更，须人工拍板"
+                        break
+                    if not grant_covers(db, cipher(request), run, source, step):
+                        reason = "动作超出可自动放行的额度、有效期或原单范围"
+                        break
+            if reason is None:
+                queue_run(db, run)
+            else:
+                open_stop(
+                    db,
+                    request.app.state.stops,
+                    run,
+                    steps,
+                    reason,
+                    recheck=lambda session: actor(session, context, SUBMIT),
+                )
+        record(db, run, steps, "submitted", actual.user_id)
+        result = run_view(run, steps)
+        db.commit()
+        return result
+    except IntegrityError:
+        denied(request, db, context)
+        raise HTTPException(409, "外部动作的请求键或业务意图已登记") from None
+    except HTTPException:
+        denied(request, db, context)
+        raise
+
+
+def list_runs(
+    db: Session,
+    context: PermissionContext,
+    q: str | None,
+    status: str | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+    limit: int,
+    offset: int,
+    *,
+    compensation: bool,
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "开始时间不能晚于截止时间")
+    current = WebAuthority.capture(context).recheck(db)
+    filters = [*action_scope(db, current)]
+    if status:
+        filters.append(Run.status == status)
+    if compensation:
+        filters.append(Run.status == "compensation")
+    if q:
+        if "\x00" in q:
+            raise HTTPException(422, "搜索条件无效")
+        filters.append(
+            Run.order_no.icontains(q, autoescape=True)
+            | Run.contract_no.icontains(q, autoescape=True)
+        )
+    if date_from is not None:
+        filters.append(Run.created_at >= date_from.astimezone(UTC))
+    if date_to is not None:
+        filters.append(Run.created_at <= date_to.astimezone(UTC))
+    page = db.execute(
+        select(Run, func.count(Run.id).over())
+        .where(*filters)
+        .order_by(Run.created_at.desc(), Run.id.desc())
+        .limit(limit)
+        .offset(offset),
+    ).all()
+    total = (
+        page[0][1]
+        if page
+        else db.scalar(select(func.count(Run.id)).where(*filters))
+        if offset
+        else 0
+    )
+    rows = [row for row, _ in page]
+    steps: dict[int, list[Step]] = defaultdict(list)
+    if rows:
+        for step in db.scalars(
+            select(Step)
+            .where(Step.run_id.in_([row.id for row in rows]))
+            .order_by(*position_order())
+        ):
+            steps[step.run_id].append(step)
+    return {
+        "items": [run_view(row, steps[row.id]) for row in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/runs")
+def runs(
+    db: Database,
+    context: Reader,
+    q: Search = None,
+    status: RunStatus | None = None,
+    date_from: From = None,
+    date_to: To = None,
+    limit: Limit = 20,
+    offset: Offset = 0,
+):
+    return list_runs(db, context, q, status, date_from, date_to, limit, offset, compensation=False)
+
+
+@router.get("/compensations")
+def compensations(
+    db: Database,
+    context: Reader,
+    q: Search = None,
+    status: RunStatus | None = None,
+    date_from: From = None,
+    date_to: To = None,
+    limit: Limit = 20,
+    offset: Offset = 0,
+):
+    return list_runs(db, context, q, status, date_from, date_to, limit, offset, compensation=True)
+
+
+def detail(db: Session, context: PermissionContext, run_id: int) -> Run:
+    run = run_row(db, context.selected_workspace(), run_id)
+    run_order(db, run, context, same_fact=False)
+    if db.scalar(select(1).where(current_web_operation_condition(context, READ))) is None:
+        raise HTTPException(403, "当前账号缺少动作查看权限")
+    return run
+
+
+@router.get("/runs/{run_id}")
+def read_run(run_id: Id, db: Database, context: Reader) -> JsonObject:
+    row = detail(db, context, run_id)
+    return run_view(row, run_steps(db, row))
+
+
+def event_view(row: RunEvent) -> JsonObject:
+    return {
+        "id": row.id,
+        "event": row.event,
+        "status": row.status,
+        "version": row.version,
+        "step_id": row.step_id,
+        "actor_id": row.actor_id,
+        "snapshot": row.snapshot,
+        "created_at": as_utc(row.created_at).isoformat(),
+    }
+
+
+@router.get("/runs/{run_id}/history")
+def run_history(
+    run_id: Id,
+    db: Database,
+    context: Reader,
+    status: RunStatus | None = None,
+    date_from: From = None,
+    date_to: To = None,
+    limit: Limit = 20,
+    offset: Offset = 0,
+):
+    detail(db, context, run_id)
+    query = select(RunEvent).where(RunEvent.run_id == run_id)
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "开始时间不能晚于截止时间")
+    if status:
+        query = query.where(RunEvent.status == status)
+    if date_from:
+        query = query.where(RunEvent.created_at >= date_from.astimezone(UTC))
+    if date_to:
+        query = query.where(RunEvent.created_at <= date_to.astimezone(UTC))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    return {
+        "items": [
+            event_view(row)
+            for row in db.scalars(
+                query.order_by(RunEvent.version.desc()).limit(limit).offset(offset),
+            )
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/runs/{run_id}/history/{event_id}")
+def event_detail(run_id: Id, event_id: Id, db: Database, context: Reader) -> JsonObject:
+    detail(db, context, run_id)
+    event = db.scalar(select(RunEvent).where(RunEvent.run_id == run_id, RunEvent.id == event_id))
+    if event is None:
+        raise HTTPException(404, "找不到该处置历史")
+    prior = db.scalar(
+        select(RunEvent)
+        .where(RunEvent.run_id == run_id, RunEvent.version < event.version)
+        .order_by(RunEvent.version.desc())
+        .limit(1)
+    )
+    result = event_view(event)
+    result["before"] = dict(prior.snapshot) if prior else None
+    return result

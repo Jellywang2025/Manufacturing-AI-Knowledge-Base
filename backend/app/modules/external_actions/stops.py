@@ -1,0 +1,118 @@
+"""人工拍板来源。外部 I/O 只能由已提交的队列消费。"""
+
+from fastapi import FastAPI, HTTPException
+from sqlalchemy import String, cast, false, select
+from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
+
+from app.core.policy import PermissionContext, current_web_operation_condition
+from app.modules.external_actions.access import APPROVE, SUBMIT
+from app.modules.external_actions.models import Run
+from app.modules.external_actions.orders import snapshot_scope
+from app.modules.external_actions.policy import step_target
+from app.modules.external_actions.state import (
+    control,
+    protect,
+    queue_run,
+    record,
+    restore,
+    run_order,
+    run_row,
+    run_steps,
+    stop_version,
+)
+from app.spec07_ports import StopFacts
+
+
+class ExternalStops:
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    def visible(
+        self, context: PermissionContext, object_id: ColumnElement[str]
+    ) -> ColumnElement[bool]:
+        if context.is_fde_admin or not context.allows(APPROVE):
+            return false()
+        return (
+            select(Run.id)
+            .where(
+                Run.workspace_id == context.selected_workspace(),
+                cast(Run.id, String) == object_id,
+                snapshot_scope(context),
+                current_web_operation_condition(context, APPROVE),
+            )
+            .correlate_except(Run)
+            .exists()
+        )
+
+    def load(
+        self,
+        db: Session,
+        context: PermissionContext,
+        object_id: str,
+        *,
+        lock: bool,
+    ) -> StopFacts | None:
+        if (
+            context.is_fde_admin
+            or not context.allows(APPROVE)
+            or not object_id.isascii()
+            or not object_id.isdecimal()
+            or len(object_id) > 10
+        ):
+            return None
+        try:
+            run = run_row(db, context.selected_workspace(), int(object_id), lock=lock)
+            if run.status != "stop":
+                return None
+            run_order(db, run, context)
+            steps = run_steps(db, run)
+        except HTTPException:
+            return None
+        return StopFacts(
+            fact_version=stop_version(run, steps),
+            label=f"销售订单 {run.order_no} 外部动作",
+            facts={
+                "order_no": run.order_no,
+                "amount": format(run.amount, "f"),
+                "reason": run.stop_reason,
+                "actions": [step.action for step in steps if step.status == "pending"],
+            },
+            impact={"amount": format(run.amount, "f"), "order_no": run.order_no},
+            suggestion="批准只会将本单未派发步骤入队。已完成步骤保留原回执。",
+        )
+
+    def decided(
+        self,
+        db: Session,
+        context: PermissionContext,
+        object_id: str,
+        proposal_id: int,
+        *,
+        approved: bool,
+        fact_version: str,
+    ) -> None:
+        facts = self.load(db, context, object_id, lock=True)
+        if facts is None or facts.fact_version != fact_version:
+            raise HTTPException(409, "该动作的事实或权限已变化")
+        run = run_row(db, context.selected_workspace(), int(object_id), lock=True)
+        if run.proposal_id != proposal_id:
+            raise HTTPException(409, "该动作的拍板记录已变化")
+        steps = run_steps(db, run)
+        run.version += 1
+        if approved:
+            current = control(db, run.workspace_id, lock=True)
+            if current.halted or current.mode != "controlled":
+                raise HTTPException(409, "请先解除熔断并进入受控档")
+            cipher = self.app.state.credential_cipher
+            owner = restore(cipher, run.authority, db, SUBMIT)
+            run_order(db, run, owner)
+            for step in steps:
+                if step.status == "pending":
+                    step_target(db, cipher, run, step)
+            run.control_version = current.version
+            run.approval = protect(cipher, context)
+            queue_run(db, run)
+        else:
+            run.status = "rejected"
+        record(db, run, steps, "approved" if approved else "rejected", context.user_id)

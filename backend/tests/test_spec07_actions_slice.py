@@ -1,0 +1,246 @@
+"""S1 公开 HTTP、独立 PG 队列与外部回环的实现自测。
+
+独立工作树可装配本片。需要 STOP 的流程只走父会话的真实 Harness 联验。
+"""
+
+from collections.abc import Callable
+from typing import cast
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from app import main
+from app.infra.worker_queue import Queue
+from app.modules.external_actions import assembly, worker
+from app.modules.sandbox import service as sandbox
+from tests.test_spec07_actions_protected_http import (
+    DRAFT,
+    RECORDS,
+    ROOT,
+    Case,
+    accepted,
+    case,
+    compensate,
+    configured,
+    connector,
+    control,
+    grants,
+    simultaneous,
+    target,
+    verify,
+    verify_path,
+)
+from tests.test_system_contract import assert_status
+
+# 复用独立测试官的实际回环目标与华兴 API 准备。保护文件保持原样。
+__all__ = ["case", "target"]
+pytestmark = [pytest.mark.slow, pytest.mark.system_postgres]
+ROLE_PERMISSIONS = {
+    "chair": ("external:read", "external:approve", "external:submit", "external:breaker"),
+    "finance-director": ("external:read", "external:approve", "external:submit"),
+    "finance-clerk": ("external:read", "external:reconcile"),
+}
+
+
+@pytest.fixture(autouse=True)
+def install_when_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    original: Callable[..., FastAPI] = main.create_app
+
+    def create(*args, **kwargs) -> FastAPI:
+        options = dict(kwargs)
+        options["module_permissions"] = (
+            dict(options.get("module_permissions") or {}) | assembly.PERMISSIONS
+        )
+        app = original(*args, **options)
+        if getattr(app.state, "external_actions", None) is not None:
+            return app
+        for role, additions in ROLE_PERMISSIONS.items():
+            name, group, scope, permissions = sandbox.ROLES[role]
+            monkeypatch.setitem(
+                sandbox.ROLES, role, (name, group, scope, (*permissions, *additions))
+            )
+        app.state.stop_sources = {}
+        assembly.install(app)
+        for router in assembly.ROUTERS:
+            app.include_router(router, prefix="/api/v1")
+        return app
+
+    monkeypatch.setattr(main, "create_app", create)
+
+
+def consume(case: Case) -> None:
+    queue = Queue(case.app.state.session_factory, lease_seconds=30)
+    claim = queue.claim(kinds=(worker.TASK_KIND,))
+    assert claim is not None
+    worker.execute(case.app, queue, claim)
+
+
+def test_ac01_m6_versions_echo_and_precise_unknown_reconciliation(case: Case) -> None:
+    source, steps = configured(case)
+    chair, finance = case.login("老板"), case.login("财务专员")
+    control(case, chair, "controlled")
+    grants(case, chair, steps)
+    request = accepted(case.submit(chair, "s1-timeout", steps), 202)
+    assert request["status"] == "queued"
+    case.target.slow_draft = True
+    consume(case)
+    assert case.target.draft_cancelled.wait(1)
+    assert case.target.disconnected is not None and case.target.draft_started is not None
+    assert 0 < case.target.disconnected - case.target.draft_started <= 10
+    pending = case.read(request["id"], finance)
+    assert pending["status"] == "compensation"
+    assert pending["steps"][0]["receipt_no"] == "rec_red60"
+    assert pending["steps"][1]["owner_id"] == case.accounts["财务专员"]["user_id"]
+    assert pending["steps"][1]["status"] == "unknown"
+    with case.app.state.session_factory() as db:
+        actions = cast(assembly.ExternalActions, case.app.state.external_actions)
+        assert actions.bound(db, case.site, source, 1)
+        assert not actions.bound(db, case.foreign, source, 1)
+        (echo,) = actions.echoes(db, case.site, source, 1, {"rec_red60"})
+        assert echo.fields["amount"] == 300000
+        assert type(echo.fields["amount"]) is int
+        assert "origin" not in echo.fields and echo.fingerprint == "local-a"
+        assert actions.echoes(db, case.foreign, source, 1, {"rec_red60"}) == []
+
+    case.target.query_results.append("empty")
+    accepted(compensate(case, finance, pending, "retry"), 200)
+    assert len(case.target.writes()) == 2
+    current = case.read(request["id"], finance)
+    results = simultaneous(
+        lambda: compensate(case, finance, current),
+        lambda: compensate(case, finance, current),
+    )
+    assert sorted(item.status_code for item in results) == [200, 409]
+    settled = case.read(request["id"], finance)
+    assert settled["status"] == "completed"
+    assert settled["steps"][0] == pending["steps"][0]
+    assert settled["steps"][1]["receipt_no"] == "TMP-KD-RED60"
+    history = accepted(
+        case.client.get(f"{ROOT}/runs/{request['id']}/history", headers=finance), 200
+    )
+    assert history["total"] >= 7
+    assert history["items"][0]["event"] == "reconciled"
+    assert len(case.target.writes()) == 2
+
+
+def test_ac01_known_no_send_can_retry_one_step_only(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, steps = configured(case)
+    chair, finance = case.login("老板"), case.login("财务专员")
+    control(case, chair, "controlled")
+    grants(case, chair, steps)
+    row = accepted(case.submit(chair, "s1-no-connect", steps), 202)
+    previous = case.app.state.external_transport
+    attempts = 0
+
+    class FailFirstDraft(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            if request.url.path.endswith(DRAFT):
+                attempts += 1
+                if attempts == 1:
+                    raise httpx.ConnectError("合成连接失败", request=request)
+            return await previous.handle_async_request(request)
+
+    monkeypatch.setattr(case.app.state, "external_transport", FailFirstDraft())
+    consume(case)
+    pending = case.read(row["id"], finance)
+    assert pending["steps"][1]["status"] == "failed"
+    assert case.target.writes() == [RECORDS]
+    settled = accepted(compensate(case, finance, pending, "retry"), 200)
+    assert settled["status"] == "completed"
+    assert settled["steps"][0] == pending["steps"][0]
+    assert len(case.target.writes()) == 2 and len(case.target.drafts) == 1
+
+
+def test_ac01_connector_lifecycle_stale_version_and_tier_two_never_verify(case: Case) -> None:
+    configured_row = connector(case, "kingdee")
+    current = verify(case, configured_row)
+    detail = accepted(case.client.get(f"{ROOT}/connectors/{current['id']}", headers=case.fde), 200)
+    assert "credentials" not in detail
+    assert_status(
+        case.client.post(verify_path(current), headers=case.fde, json={"version": 1}), 409
+    )
+    change = accepted(
+        case.client.put(
+            f"{ROOT}/connectors/{current['id']}",
+            headers=case.fde,
+            json={
+                "version": current["version"],
+                "name": "财务专用草稿",
+                "settings": detail["settings"],
+            },
+        ),
+        200,
+    )
+    assert change["enabled"] is change["verified"] is False
+    newer = verify(case, change)
+    stopped = accepted(
+        case.client.post(
+            f"{ROOT}/connectors/{current['id']}/disable",
+            headers=case.fde,
+            json={
+                "version": newer["version"],
+            },
+        ),
+        200,
+    )
+    assert not stopped["enabled"]
+    path = f"{ROOT}/connectors/{current['id']}/history"
+    history = accepted(case.client.get(path, headers=case.fde, params={"status": "edited"}), 200)
+    (item,) = history["items"]
+    assert item["snapshot"]["name"] == "财务专用草稿"
+    diff = accepted(case.client.get(f"{path}/{item['version']}", headers=case.fde), 200)
+    assert diff["before"]["name"] == "kingdee"
+    assert "credentials" not in diff["snapshot"]
+
+    tier_two = accepted(
+        case.client.post(
+            f"{ROOT}/connectors",
+            headers=case.fde,
+            json={
+                "code": "yonyou-demo",
+                "name": "用友模板",
+                "kind": "yonyou",
+                "settings": {"field_map": {"order_no": "销售单", "amount": "金额"}},
+                "credentials": {},
+            },
+        ),
+        201,
+    )
+    bound = accepted(
+        case.client.post(
+            f"{ROOT}/connectors/{tier_two['id']}/bind",
+            headers=case.fde,
+            json={
+                "version": tier_two["version"],
+            },
+        ),
+        200,
+    )
+    assert bound["verified"] is bound["enabled"] is False
+    assert_status(
+        case.client.post(verify_path(bound), headers=case.fde, json={"version": bound["version"]}),
+        409,
+    )
+    assert case.target.writes() == []
+
+
+def test_ac01_real_pg_token_and_intent_deduplicate_single_and_multi_step(case: Case) -> None:
+    _, steps = configured(case)
+    chair, second = case.login("老板"), case.login("老板")
+    control(case, chair, "controlled")
+    grants(case, chair, steps)
+    pair = simultaneous(
+        lambda: case.submit(chair, "s1-key-a", steps),
+        lambda: case.submit(second, "s1-key-b", steps[:1]),
+    )
+    assert sorted(result.status_code for result in pair) == [202, 409]
+    (winner,) = (result.json() for result in pair if result.status_code == 202)
+    assert_status(case.submit(chair, "s1-third", steps), 409)
+    consume(case)
+    assert case.read(winner["id"], chair)["status"] == "completed"
+    assert len(case.target.writes()) == len(winner["steps"])
+    case.no_dispatch()

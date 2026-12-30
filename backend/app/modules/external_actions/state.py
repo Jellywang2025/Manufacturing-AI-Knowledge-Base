@@ -1,0 +1,284 @@
+"""持久化运行状态、控制代际及每次变更回执。"""
+
+from json import dumps, loads
+from uuid import uuid4
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from app.core.crypto import CredentialCipher
+from app.core.policy import PermissionContext
+from app.infra.worker_queue import enqueue
+from app.modules.external_actions.models import Control, Run, RunEvent, Step
+from app.modules.external_actions.orders import Order, require_order
+from app.modules.external_actions.schemas import RunInput
+from app.modules.external_actions.transport import Outbound, Target
+from app.modules.external_actions.versions import stamp
+from app.modules.system.audit import audit
+from app.modules.system.models import as_utc
+from app.spec07_ports import JsonObject, Recheck, StopPort
+from app.web_authority import WebAuthority
+
+TASK_KIND = "external_action"
+
+
+def control(db: Session, workspace: int, *, lock: bool = False, write: bool = False) -> Control:
+    query = select(Control).where(Control.workspace_id == workspace)
+    if lock:
+        query = query.with_for_update(read=not write)
+    row = db.scalar(query.execution_options(populate_existing=True))
+    if row is not None:
+        return row
+    if not lock:
+        return Control(workspace_id=workspace, version=1, mode="replay", halted=False)
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(
+        insert(Control)
+        .values(
+            workspace_id=workspace,
+            version=1,
+            mode="replay",
+            halted=False,
+        )
+        .on_conflict_do_nothing()
+    )
+    return db.scalars(query.execution_options(populate_existing=True)).one()
+
+
+def control_view(row: Control) -> JsonObject:
+    return {"version": row.version, "mode": row.mode, "halted": row.halted}
+
+
+def run_row(db: Session, workspace: int, identifier: int, *, lock: bool = False) -> Run:
+    query = select(Run).where(Run.workspace_id == workspace, Run.id == identifier)
+    if lock:
+        query = query.with_for_update()
+    row = db.scalar(query.execution_options(populate_existing=True))
+    if row is None:
+        raise HTTPException(404, "找不到当前空间的外部动作")
+    return row
+
+
+def position_order():
+    return Step.run_id, Step.position
+
+
+def run_steps(db: Session, run: Run) -> list[Step]:
+    # 每次状态变更由所属动作行锁串行化，步骤无需单独等待锁。
+    return list(db.scalars(select(Step).where(Step.run_id == run.id).order_by(*position_order())))
+
+
+def step_view(step: Step) -> JsonObject:
+    return {
+        "id": step.id,
+        "status": step.status,
+        "external_no": step.external_no,
+        "receipt_no": step.receipt_no,
+        "error": step.error,
+        "owner_id": step.owner_id,
+        "owner_name": step.owner_name,
+        "action": step.action,
+        "connector_id": step.connector_id,
+        "connector_version": step.connector_version,
+    }
+
+
+def run_view(run: Run, steps: list[Step]) -> JsonObject:
+    return {
+        "id": run.id,
+        "status": run.status,
+        "version": run.version,
+        "proposal_id": run.proposal_id,
+        "order_no": run.order_no,
+        "contract_no": run.contract_no,
+        "amount": format(run.amount, "f"),
+        "mode": run.mode,
+        "stop_reason": run.stop_reason,
+        "operator_id": run.operator_id,
+        "created_at": as_utc(run.created_at).isoformat(),
+        "steps": [step_view(step) for step in steps],
+    }
+
+
+def record(
+    db: Session,
+    run: Run,
+    steps: list[Step],
+    event: str,
+    user: int | None,
+    step: Step | None = None,
+) -> None:
+    db.add(
+        RunEvent(
+            run_id=run.id,
+            version=run.version,
+            event=event,
+            status=run.status,
+            actor_id=user,
+            step_id=step.id if step else None,
+            snapshot=run_view(run, steps),
+        )
+    )
+    audit(db, user, run.workspace_id, f"external.run.{event}", run.id)
+
+
+def initialize(
+    db: Session,
+    cipher: CredentialCipher,
+    context: PermissionContext,
+    current: Control,
+    order: Order,
+    command: RunInput,
+    step_keys: list[str],
+) -> tuple[Run, list[Step]]:
+    assert context.user_id is not None
+    workspace = context.selected_workspace()
+    run = Run(
+        workspace_id=workspace,
+        order_no=order.number,
+        contract_no=order.contract,
+        amount=order.amount,
+        source_batch=order.batch,
+        source_position=order.position,
+        source_department=order.department,
+        source_owner=order.owner,
+        source_version=order.version,
+        idempotency_key=command.idempotency_key,
+        intent=stamp([current.mode, order.number, sorted(step_keys)]),
+        mode=current.mode,
+        control_version=current.version,
+        status={"replay": "replayed", "shadow": "shadow", "controlled": "stop"}[current.mode],
+        version=1,
+        operator_id=context.user_id,
+        authority=protect(cipher, context),
+    )
+    db.add(run)
+    db.flush()
+    steps = [
+        Step(
+            run_id=run.id,
+            workspace_id=workspace,
+            position=position,
+            connector_id=step.connector_id,
+            connector_version=step.connector_version,
+            action=step.action,
+            business_key=step_keys[position] if current.mode == "controlled" else None,
+            external_no=str(uuid4()),
+            status="pending",
+            attempt=0,
+        )
+        for position, step in enumerate(command.steps)
+    ]
+    db.add_all(steps)
+    db.flush()
+    return run, steps
+
+
+def protect(cipher: CredentialCipher, context: PermissionContext) -> str:
+    return cipher.encrypt(WebAuthority.capture(context).model_dump_json())
+
+
+def restore(
+    cipher: CredentialCipher, token: str, db: Session, permission: str
+) -> PermissionContext:
+    context = WebAuthority.model_validate_json(cipher.decrypt(token)).recheck(db, lock_binding=True)
+    if context.is_fde_admin or not context.allows(permission):
+        raise HTTPException(403, "原会话的外部动作权限已收回")
+    return context
+
+
+def run_order(
+    db: Session, run: Run, context: PermissionContext, *, same_fact: bool = True
+) -> Order:
+    found = require_order(db, context, run.order_no)
+    if (found.batch, found.position) != (run.source_batch, run.source_position):
+        raise HTTPException(404, "找不到可操作的原始销售订单")
+    if same_fact and found.version != run.source_version:
+        raise HTTPException(409, "销售订单来源已变更，请重新核查")
+    return found
+
+
+def stop_version(run: Run, steps: list[Step]) -> str:
+    return stamp(
+        [
+            run.source_version,
+            run.id,
+            run.control_version,
+            run.stop_reason,
+            [(item.id, item.connector_version, item.status) for item in steps],
+        ]
+    )
+
+
+def open_stop(
+    db: Session,
+    stops: StopPort,
+    run: Run,
+    steps: list[Step],
+    reason: str,
+    *,
+    recheck: Recheck | None = None,
+) -> None:
+    run.status = "stop"
+    run.stop_reason = reason
+    run.task_id = None
+    run.approval = None
+    db.flush()
+    ref = stops.open(
+        db,
+        run.workspace_id,
+        "external",
+        str(run.id),
+        fact_version=stop_version(run, steps),
+        recheck=recheck,
+    )
+    run.proposal_id = ref.proposal_id
+
+
+def queue_run(db: Session, run: Run) -> None:
+    run.status = "queued"
+    run.stop_reason = None
+    run.task_id = enqueue(
+        db, run.workspace_id, TASK_KIND, {"run_id": run.id, "order_no": run.order_no}
+    )
+
+
+def encode_target(cipher: CredentialCipher, target: Target) -> str:
+    return cipher.encrypt(
+        dumps(
+            {
+                "kind": target.kind,
+                "settings": target.settings,
+                "credentials": target.credentials,
+                "fingerprint": target.fingerprint,
+            }
+        )
+    )
+
+
+def decode_target(cipher: CredentialCipher, token: str) -> Target:
+    return Target(**loads(cipher.decrypt(token)))
+
+
+def operation(run: Run, step: Step) -> Outbound:
+    # 以 JSON 数字发送可精确往返的金额，大额/高精度合约以十进制文本表示。
+    value = float(run.amount)
+    amount = (
+        int(run.amount)
+        if run.amount == run.amount.to_integral_value() and run.amount < 2**53
+        else (
+            value if format(run.amount.normalize(), "f") == str(value) else format(run.amount, "f")
+        )
+    )
+    return Outbound(
+        step.action,
+        step.external_no,
+        {
+            "order_no": run.order_no,
+            "contract_no": run.contract_no,
+            "amount": amount,
+        },
+    )
