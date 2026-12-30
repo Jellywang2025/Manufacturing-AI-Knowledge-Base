@@ -916,22 +916,21 @@ def test_ac01_bitable_only_trusted_original_create_response_can_suppress_echo(
     assert case.target.writes() == [RECORDS]
     (row,) = case.target.feishu_rows
     latest = case.read(run["id"], finance)
-    if receipt == "without-record":
-        assert latest["status"] == "compensation" and latest["steps"][0]["status"] == "unknown"
-        row["fields"]["manual_note"] = "创建回执后人工补记"
-        row["last_modified_time"] = STAMP + 20
-        before_check = len(case.target.calls)
-        latest = accepted(case.client.post(
-            f"{ROOT}/runs/{run['id']}/steps/{latest['steps'][0]['id']}/reconcile",
-            headers=finance, json={"version": latest["version"], "action": "check"},
-        ), 200)
-        (query,) = [
-            body for method, path, body in case.target.calls[before_check:]
-            if method == "POST" and path == f"{RECORDS}/search"
-        ]
-        assert {
-            "field_name": "external_no", "operator": "is", "value": [row["fields"]["external_no"]],
-        } in query["filter"]["conditions"]
+    assert latest["status"] == "compensation" and latest["steps"][0]["status"] == "unknown"
+    row["fields"]["manual_note"] = "创建回执后人工补记"
+    row["last_modified_time"] = STAMP + 20
+    before_check = len(case.target.calls)
+    latest = accepted(case.client.post(
+        f"{ROOT}/runs/{run['id']}/steps/{latest['steps'][0]['id']}/reconcile",
+        headers=finance, json={"version": latest["version"], "action": "check"},
+    ), 200)
+    (query,) = [
+        body for method, path, body in case.target.calls[before_check:]
+        if method == "POST" and path == f"{RECORDS}/search"
+    ]
+    assert {
+        "field_name": "external_no", "operator": "is", "value": [row["fields"]["external_no"]],
+    } in query["filter"]["conditions"]
     assert latest["status"] == "completed"
     assert latest["steps"][0]["receipt_no"] == row["record_id"]
     assert case.echoes(source, row["record_id"]) == []
