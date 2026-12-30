@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from httpx import Client
 from openpyxl import Workbook
 
 from tests.sqlite_case_template import SqliteCaseRestore, SqliteCaseTemplates, prepared_sqlite_case
@@ -101,7 +102,7 @@ def provision_factories(client: TestClient, env: dict[str, str]) -> tuple[Auth, 
 
 
 def land_sheet(
-    client: TestClient,
+    client: TestClient | Client,
     auth: Auth,
     name: str,
     columns: list[str],
