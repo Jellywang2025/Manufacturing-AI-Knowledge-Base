@@ -5,10 +5,11 @@ from time import perf_counter
 from typing import cast
 
 from fastapi import HTTPException
+from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
-from app.modules.exploration.models import ExplorationAsset, MonitorObservation
+from app.core.policy import PermissionContext, require_fresh_web_authority
+from app.modules.exploration.models import ExplorationAsset, MonitorObservation, MonitorRevocation
 from app.modules.exploration.planning import READ, SAVE
 from app.modules.exploration.reads import METRICS
 from app.modules.system.audit import audit
@@ -19,6 +20,13 @@ from app.web_authority import WebAuthority
 AUDIT_ACTION = "exploration.monitor.run"
 AUDIT_DENIED = "exploration.monitor.authorization_denied"
 AUTH_REQUIRED = "reauthorize"
+
+
+def revoke_session(db: Session, identifier: str) -> None:
+    """由退出事务持有用户锁调用，仅为已发出的委托保留不可清理的撤回标记。"""
+    delegated = select(exists().where(ExplorationAsset.originating_session_id == identifier))
+    if db.scalar(delegated) and db.get(MonitorRevocation, identifier) is None:
+        db.add(MonitorRevocation(identifier=identifier))
 
 
 def audience(context: PermissionContext) -> JsonObject:
@@ -57,19 +65,33 @@ def authorization_expiry(row: ExplorationAsset) -> datetime | None:
 
 
 def authority_deadline(row: ExplorationAsset, deadline: float, *, at: datetime | None = None) -> float:
+    if row.last_run_status == AUTH_REQUIRED or row.status != "active":
+        raise HTTPException(403, "监控授权已到期或收回，请重新授权")
+    if row.originating_session_id is not None:
+        return deadline
     expires_at = authorization_expiry(row)
     now = max(utc_now(), at) if at is not None else utc_now()
-    if row.last_run_status == AUTH_REQUIRED or expires_at is None or expires_at <= now:
+    if expires_at is None or expires_at <= now:
         raise HTTPException(403, "监控授权已到期或收回，请重新授权")
     return min(deadline, perf_counter() + (expires_at - now).total_seconds())
 
 
-def monitor_actor(db: Session, row: ExplorationAsset, *, at: datetime | None = None) -> PermissionContext:
+def monitor_actor(
+    db: Session, row: ExplorationAsset, *, at: datetime | None = None, lock: bool = False,
+) -> PermissionContext:
     authority_deadline(row, float("inf"), at=at)
     authority = WebAuthority.model_validate(row.path.get("authority"))
     if authority.session_id is None:
         raise HTTPException(403, "监控授权缺少原登录会话，请重新授权")
     current = authority.recheck(db)
+    if lock:
+        require_fresh_web_authority(db, current, SAVE)
+        current = authority.recheck(db)
+    if row.originating_session_id is not None and (
+        row.originating_session_id != authority.session_id
+        or db.get(MonitorRevocation, row.originating_session_id, populate_existing=True) is not None
+    ):
+        raise HTTPException(403, "日常监控委托已撤回，请重新授权")
     require_monitor_access(row, current)
     return current
 

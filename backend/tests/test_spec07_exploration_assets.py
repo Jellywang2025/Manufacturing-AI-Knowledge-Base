@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 
@@ -34,11 +34,18 @@ from tests.test_spec07_exploration_protected import (
     RECEIVABLE_QUESTION,
     Site,
     business_writes,
+    sandbox,
 )
 from tests.test_spec07_exploration_protected import (
     site as protected_site,
 )
-from tests.test_system_contract import API, assert_status, create_department
+from tests.test_system_contract import (
+    API,
+    OpenClient,
+    admin_token,
+    assert_status,
+    create_department,
+)
 
 ASSETS = f"{API}/exploration/assets"
 site = protected_site
@@ -138,6 +145,20 @@ def test_monitor_schedule_uses_real_queue_and_stops_after_disable(site: Site) ->
     schedule(site.app, Queue(site.app.state.session_factory, clock=lambda: now + timedelta(days=3)))
     assert queue.claim(kinds=(KIND,)) is None
     assert business_writes(site) == before
+
+
+def test_monitor_worker_rejects_a_malformed_queue_claim(site: Site) -> None:
+    from app.infra.worker_queue import Task, enqueue
+
+    queue = Queue(site.app.state.session_factory)
+    with queue.factory.begin() as db:
+        enqueue(db, site.id, KIND, {"asset": "unknown"}, now=queue.clock())
+    claim = queue.claim(kinds=(KIND,))
+    assert claim is not None
+    execute(site.app, queue, claim)
+    with queue.factory() as db:
+        task = db.get(Task, claim.id)
+        assert task.state == "FAILED" and task.error == "INVALID_MONITOR"
 
 
 def test_missing_mapped_order_ownership_denies_exact_sales_query(site: Site) -> None:
@@ -326,7 +347,7 @@ def test_monitor_observations_require_current_grant_and_explicit_reauthorization
         assert len(entries) == 3
 
 
-@pytest.mark.parametrize("linked", ["shared", "missing"])
+@pytest.mark.parametrize("linked", ["shared", "missing", "duplicate"])
 def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked: str) -> None:
     chair = site.sign_in("老板")
     east = create_department(site.client, site.admin, "华东")["id"]
@@ -342,8 +363,9 @@ def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked
     land_sheet(site.client, site.admin, "sales_orders",
                ["sales_order_no", "contract_no", "department_id", "order_quantity"], [
                    ("TEST-ORDER-A", "TEST-CNT-COVERED", east, 1),
-                   ("TEST-ORDER-B", "TEST-CNT-SHARED" if linked == "shared" else "UNAVAILABLE-CNT", east, 1),
-                   ("TEST-ORDER-C", "TEST-CNT-SHARED", west, 1),
+                   ("TEST-ORDER-B", "UNAVAILABLE-CNT" if linked == "missing" else "TEST-CNT-SHARED", east, 1),
+                   ("TEST-ORDER-B" if linked == "duplicate" else "TEST-ORDER-C", "TEST-CNT-SHARED",
+                    east if linked == "duplicate" else west, 2),
                ])
     land_sheet(site.client, site.admin, "payments",
                ["payment_no", "contract_no", "payment_date", "payment_amount"], [
@@ -361,9 +383,16 @@ def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked
     else:
         assert "UNAVAILABLE-CNT" not in response.text and "unallocated_contract_count" not in values
     assert Decimal(values["verified_paid_amount"]) == 25 and Decimal(values["verified_outstanding_amount"]) == 75
+    if linked in {"missing", "duplicate"}:
+        delivered = site.client.post(QUERY, headers=chair, json=site.question("核华东本月订单数量和交付数量"))
+        assert_status(delivered, 200)
+        quantities = {item["code"]: item["value"] for item in delivered.json()["metrics"]}
+        assert quantities["order_quantity"] is None and quantities["verified_order_quantity"] == "1"
 
 
 def test_margin_revalidation_preserves_original_query_in_evidence(site: Site) -> None:
+    from app.modules.system.audit import audit
+
     class EchoPort:
         version = 2
 
@@ -390,6 +419,9 @@ def test_margin_revalidation_preserves_original_query_in_evidence(site: Site) ->
     prepare = site.app.state.exploration.prepare
     deliver = run(partial(prepare, context, form, recheck=recheck))
     land_sheet(site.client, site.admin, "customers", ["customer_no", "customer_name"], [("LATE-UNRELATED", "无关客户")])
+    with site.app.state.session_factory.begin() as db:
+        audit(db, actor, site.id, "margin.costs", after={"order_no": "UNRELATED-ORDER", "status": "costs"})
+        audit(db, actor, site.id, "margin.snapshot", resource_id=18, after={"status": "snapshot"})
     with site.app.state.session_factory() as db:
         assert deliver(db)["evidence"][0]["query"] == form.model_dump(mode="json")
     port.version = 3
@@ -441,6 +473,125 @@ def test_unfiltered_query_stops_at_the_same_scope_bound(
     assert not answer["evidence"] and not answer["metrics"] and not answer["follow_up"]
 
 
+def test_partial_result_only_grants_verified_steps_to_m4(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.modules.exploration import reads
+
+    monkeypatch.setattr(reads, "MAX_SCOPE_KEYS", 1)
+    chair = site.sign_in("老板")
+    question = f"查全厂回款和未收金额；查 {ORDER} 订单数量和已交付量"
+    result = site.client.post(QUERY, headers=chair, json=site.question(question)).json()
+    assert result["saveable"] == ["delivery"]
+    form = {
+        "kind": "guide", "title": "只保存查证成功的交付", "follow_up": result["follow_up"],
+    }
+
+    async def unwanted_round(*args, **kwargs):
+        pytest.fail("保存只能重验已核证范围，不能重跑模型或整轮查询")
+
+    monkeypatch.setattr(site.app.state.exploration, "prepare", unwanted_round)
+    saved = site.client.post(ASSETS, headers=chair, json=form)
+    assert_status(saved, 201)
+    with site.app.state.session_factory() as db:
+        asset = db.get(ExplorationAsset, saved.json()["id"])
+        assert asset.path["route"]["tools"] == ["delivery"]
+        assert set(asset.path["scopes"]) == {"delivery"}
+    guide = site.client.get(f"{API}/knowledge/rule-assets/{saved.json()['guide_id']}", headers=chair)
+    assert_status(guide, 200)
+    assert "发收记录" in guide.text and "结算口径核对回款" not in guide.text
+    land_sheet(site.client, site.admin, "sales_orders", ["sales_order_no", "contract_no", "order_quantity"],
+               [(ORDER, "CHANGED-CNT", 900)])
+    replay = site.client.post(ASSETS, headers=chair, json=form)
+    assert_status(replay, 201)
+    assert replay.json()["id"] == saved.json()["id"]
+    changed = site.client.post(ASSETS, headers=chair, json={**form, "title": "已变更事实不能另存"})
+    assert_status(changed, 409)
+
+
+def test_explicit_daily_monitor_runs_after_session_expiry(site: Site, pytestconfig: pytest.Config) -> None:
+    from app.modules.exploration.monitor import revoke_session
+    from app.modules.system.models import User
+
+    chair = site.sign_in("老板")
+    answer = site.client.post(QUERY, headers=chair, json=site.question(RECEIVABLE_QUESTION)).json()
+    saved = site.client.post(ASSETS, headers=chair, json={
+        "kind": "monitor", "title": "显式委托每日查证", "follow_up": answer["follow_up"], "daily": True,
+    })
+    assert_status(saved, 201)
+    now = utc_now()
+    queue = Queue(site.app.state.session_factory, clock=lambda: now)
+    url = f"{ASSETS}/{saved.json()['id']}"
+    for day in (0, 1, 1):
+        now += timedelta(days=day)
+        schedule(site.app, queue)
+        claim = queue.claim(kinds=(KIND,))
+        assert claim is not None
+        execute(site.app, queue, claim)
+        assert site.client.get(url, headers=chair).json()["last_run_status"] in {"ok", "partial"}
+    session = site.app.state.session_tokens.session(chair["Authorization"].split(maxsplit=1)[1])
+    if pytestconfig.pluginmanager.has_plugin("s3_isolation"):
+        # 未合入父装配的隔离执行直接核实回调。集成执行必须由下方真实 logout 请求撤销委托。
+        with site.app.state.session_factory.begin() as db:
+            assert db.get(User, session.user_id, with_for_update=True) is not None
+            revoke_session(db, session.identifier)
+    else:
+        assert site.app.state.revoke_session_delegations is revoke_session
+    assert_status(site.client.post(f"{API}/auth/logout", headers=chair), 204)
+    with site.app.state.session_factory.begin() as db:
+        db.execute(delete(WebSessionRevocation).where(WebSessionRevocation.identifier == session.identifier))
+    renewed = site.sign_in("老板")
+    assert_status(site.client.post(f"{url}/run", headers=renewed), 401, 403)
+    blocked = site.client.get(f"{url}/observations", headers=renewed)
+    assert_status(blocked, 200)
+    assert blocked.json()["authorization"] == AUTH_REQUIRED and not blocked.json()["items"]
+    now += timedelta(days=1)
+    schedule(site.app, queue)
+    claim = queue.claim(kinds=(KIND,))
+    assert claim is not None
+    execute(site.app, queue, claim)
+    assert site.client.get(url, headers=renewed).json()["next_run_at"] is None
+    assert_status(site.client.put(url, headers=renewed, json={
+        "version": 1, "title": "显式委托每日查证", "status": "active", "daily": True,
+    }), 422)
+    assert_status(site.client.put(url, headers=renewed, json={
+        "version": 1, "title": "显式委托每日查证", "status": "active", "reauthorize": True, "daily": True,
+    }), 200)
+    assert_status(site.client.post(f"{url}/run", headers=renewed), 200)
+    entries = site.client.get(f"{url}/observations", headers=renewed).json()["items"]
+    assert len(entries) == 5 and sum(bool(item["metrics"]) for item in entries) == 1
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_documents_keep_contract_topic_and_authority_together(open_client: OpenClient, isolated_env: dict[str, str]) -> None:
+    with open_client() as client:
+        check_document_requests(sandbox(client, admin_token(client, isolated_env), "hx-doc-bindings"))
+
+
+def check_document_requests(site: Site) -> None:
+    from tests.test_spec07_exploration_golden import seed_documents
+
+    seed_documents(site, [
+        ["poc-a", "east", "HT-419-A", "HT-419-A:p1", "合同编号：HT-419-A\n付款条件为到货后验收。", "付款条件为到货后验收。", False],
+        ["poc-a", "east", "HT-419-B", "HT-419-B:p1", "合同编号：HT-419-B\n质保期限三年。", "质保期限三年。", True],
+    ], plant="poc-a")
+    endpoint = site.seed["knowledge_space_id"]
+    wrong = site.question("查 HT-419-A 质保条款；查 HT-419-B 付款节点条款", space_id=endpoint)
+    exact = site.question("查 HT-419-A 付款条件条款；查 HT-419-B 质保条款", space_id=endpoint)
+    finance, sales = site.sign_in("财务总监"), site.sign_in("销售专员")
+    mismatched = site.client.post(QUERY, headers=finance, json=wrong)
+    assert_status(mismatched, 200)
+    assert not mismatched.json()["evidence"]
+    confirmed = site.client.post(QUERY, headers=finance, json=exact)
+    assert_status(confirmed, 200)
+    assert {(row["filename"], row["excerpt"]) for row in confirmed.json()["evidence"]} >= {
+        ("HT-419-A.md", "付款条件为到货后验收。"), ("HT-419-B.md", "质保期限三年。"),
+    }
+    limited = site.client.post(QUERY, headers=sales, json=exact)
+    assert_status(limited, 200)
+    assert {row["filename"] for row in limited.json()["evidence"]} == {"HT-419-A.md"}
+    assert not limited.json().get("saveable")
+
+
 def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(
     site: Site, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -459,6 +610,33 @@ def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(
     assert answer["status"] == "partial"
     assert answer["metrics"] == verified["metrics"] and answer["evidence"] == verified["evidence"]
     assert any("请增加地区、月份或原单条件" in note for note in answer["limitations"])
+
+
+def test_shared_month_bounds_both_tools_through_the_web_entry(site: Site) -> None:
+    current = date.fromisoformat(site.seed["business_date"]).replace(day=1)
+    prior = (current - timedelta(days=1)).replace(day=1)
+    east = create_department(site.client, site.admin, "华东")["id"]
+    specimens = [("PERIOD-P", prior.isoformat(), 3, 42), ("PERIOD-C", current.isoformat(), 18, 150)]
+    land_sheet(site.client, site.admin, "contracts", [
+        "contract_no", "customer_no", "contract_type", "signed_date", "contract_amount", "payment_node",
+        "payment_trigger_date", "payment_due_date", "receivable_amount", "department_id",
+    ], [(number, "HX-C01", "direct", day, 1000, "验收后付款", day, day, 1000, east)
+        for number, day, _, _ in specimens])
+    land_sheet(site.client, site.admin, "sales_orders", [
+        "sales_order_no", "contract_no", "department_id", "order_quantity",
+    ], [(f"SO-{number}", number, east, ordered) for number, _, ordered, _ in specimens])
+    land_sheet(site.client, site.admin, "payments", ["payment_no", "contract_no", "payment_date", "payment_amount"],
+               [(f"PAY-{number}", number, day, paid) for number, day, _, paid in specimens])
+    response = site.client.post(QUERY, headers=site.sign_in("老板"), json=site.question(
+        "核对回款；看订单数量，两项都只查华东上月",
+    ))
+    assert_status(response, 200)
+    body = response.json()
+    assert {step["tool"]: (step["region"], step["period"]) for step in body["plan"]} == {
+        "receivables": ("华东", prior.isoformat()), "delivery": ("华东", prior.isoformat()),
+    }
+    metrics = {row["code"]: row["value"] for row in body["metrics"]}
+    assert Decimal(metrics["paid_amount"]) == 42 and Decimal(metrics["order_quantity"]) == 3
 
 
 def test_empty_order_and_department_scopes_do_not_fall_back_to_company_totals(site: Site) -> None:

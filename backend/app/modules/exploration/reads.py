@@ -11,7 +11,8 @@ from time import perf_counter
 
 from fastapi import HTTPException
 from pydantic import JsonValue
-from sqlalchemy import event, false, func, or_, select, text, true
+from sqlalchemy import event, false, func, or_, select, true
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.policy import PermissionContext
@@ -72,13 +73,15 @@ METRICS = {
     "revenue": "可核算收入", "valid_count": "可核算订单",
     "verified_paid_amount": "已核部分实收", "verified_outstanding_amount": "已核部分未收",
     "verified_overdue_receivables": "已核部分逾期未收", "covered_contract_count": "已核合同数",
+    "verified_order_quantity": "已核部分下单量", "verified_delivered_quantity": "已核部分已交付量",
+    "verified_unshipped_quantity": "已核部分待发量",
     "unallocated_contract_count": "待分摊合同数",
 }
 DATA_GAP: JsonObject = {"type": "data_gap", "label": "前往登记 Data Gap"}
 
 
 @contextmanager
-def statement_budget(db: Session, deadline: float) -> Iterator[None]:
+def statement_budget(db: Session, deadline: float, *, read_only: bool = False) -> Iterator[None]:
     if perf_counter() >= deadline:
         raise TimeoutError(TIMEOUT)
     budgets = db.info.setdefault("exploration_deadlines", [])
@@ -105,6 +108,8 @@ def statement_budget(db: Session, deadline: float) -> Iterator[None]:
         if perf_counter() >= deadline:
             raise TimeoutError(TIMEOUT)
         if postgres:
+            if read_only:
+                connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             remaining = str(min(2900, max(1, int((deadline - perf_counter()) * 1000))))
             connection.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (remaining,))
         event.listen(connection, "before_cursor_execute", before_statement)
@@ -130,20 +135,15 @@ def commit_with_budget(db: Session, deadline: float) -> None:
 
 @contextmanager
 def read_session(factory: sessionmaker[Session], deadline: float) -> Iterator[Session]:
-    if perf_counter() >= deadline:
-        raise TimeoutError(TIMEOUT)
-    with factory() as db:
-        if db.get_bind().dialect.name == "postgresql":
-            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-        with statement_budget(db, deadline):
-            yield db
+    with factory() as db, statement_budget(db, deadline, read_only=True):
+        yield db
 
 
 def expired(error: BaseException) -> bool:
     while True:
         if getattr(getattr(error, "orig", None), "sqlstate", None) == "57014":
             return True
-        if isinstance(error, (TimeoutError, qa_index.RetrievalTimeout)):
+        if isinstance(error, (TimeoutError, PoolTimeout, qa_index.RetrievalTimeout)):
             return True
         if error.__context__ is None or error.__context__ is error:
             return False
@@ -179,8 +179,11 @@ class Verified:
     proposals: list[tuple[int, int, str, str]] | None = None
     rules: list[tuple[int, str, str, int]] | None = None
     denied_tools: set[Tool] = field(default_factory=set)
+    evidenced_tools: set[Tool] = field(default_factory=set)
+    tool_gaps: dict[Tool, list[str]] = field(default_factory=dict)
     restricted: bool = False
     missing: bool = False
+    scope_complete: bool = True
 
     def json(self, plan: Plan, *, follow_up: str | None = None) -> JsonObject:
         restricted = self.restricted or plan.restricted
@@ -271,6 +274,8 @@ def compare_margin(
         return
     delta = after.margin - before.margin
     result.metrics.append(metric("margin_change", delta, "元"))
+    prior_aggregate = [item for item in before.evidence if item.get("source") == "margin_aggregate"]
+    result.evidence.extend(unique(prior_aggregate + before.evidence, 4))
     exact = []
     for code, label, sign in (("revenue", "收入", 1), ("cost", "成本", -1),
                               ("expedite", "加急费", -1), ("discount", "折让", -1)):
@@ -288,10 +293,20 @@ def compare_margin(
             result.notes.extend(
                 f"{label}{'增加' if change > 0 else '减少'}毛利 {abs(change)} 元。" for label, change in exact if change
             )
-            prior_aggregate = [item for item in before.evidence if item.get("source") == "margin_aggregate"]
-            result.evidence.extend(unique(prior_aggregate + before.evidence, 4))
             return
     result.limitations.append("分项差额暂未与毛利差额对齐，无法确认原因。")
+
+
+def period_witness(result: MarginResult, query: MarginQuery) -> str | None:
+    period = query.period.isoformat() if query.period else None
+    for item in result.evidence:
+        scope, identifier = item.get("query"), item.get("record_id")
+        if (item.get("source") == "margin_aggregate" and item.get("field") == "authorized_query"
+                and isinstance(scope, dict) and scope.get("period") == period
+                and scope.get("order_no") == query.order_no and scope.get("region") == query.region
+                and item.get("policy_version") == result.policy_version and isinstance(identifier, str) and identifier):
+            return identifier
+    return None
 
 
 def unique(rows: list[JsonObject], limit: int) -> list[JsonObject]:
@@ -343,22 +358,24 @@ def target_orders(
             filters.append(order == _encode(plan.route.order_no))
         if departments is not None:
             filters.append(fields["department_id"].in_(sorted(departments)))
-        if contracts is not None:
-            in_period = contract.in_(select(contracts.c.number))
-            if dated is not None:
-                in_period = or_(in_period, func.coalesce(contract, "").not_in(select(dated.c.number)))
+        in_period = true() if contracts is None else contract.in_(select(contracts.c.number))
+        if dated is not None:
+            filters.append(or_(in_period, func.coalesce(contract, "").not_in(select(dated.c.number))))
+        else:
             filters.append(in_period)
-        branches.append(select(order.label("sales_order_no"), contract.label("contract_no")).where(*filters))
+        branches.append(select(order.label("sales_order_no"), contract.label("contract_no"),
+                               in_period.label("in_period")).where(*filters))
     if not branches:
-        return []
+        return [], False
     eligible = combined(branches)
     pairs = db.execute(select(eligible).distinct().limit(MAX_SCOPE_KEYS + 1)).all()
     if len(pairs) > MAX_SCOPE_KEYS:
         raise ScopeTooWide
-    rows = [{"sales_order_no": _decode(number), "contract_no": _decode(contract)} for number, contract in pairs]
-    keys = {text_value(row.get("sales_order_no")) for row in rows} - {""}
+    keys = {text_value(_decode(number)) for number, _, _ in pairs} - {""}
     unique_keys = warehouse.related_keys("sales_orders", "sales_order_no", keys) if keys else set()
-    return [row for row in rows if text_value(row.get("sales_order_no")) in unique_keys]
+    rows = [{"sales_order_no": _decode(number), "contract_no": _decode(contract)}
+            for number, contract, belongs in pairs if belongs and text_value(_decode(number)) in unique_keys]
+    return rows, len(rows) != len(pairs)
 
 
 class DeliveryWarehouse(AnalyticsWarehouse):
@@ -457,13 +474,15 @@ def read_otc(db: Session, context: PermissionContext, plan: Plan, result: Verifi
             if period_contracts is None:
                 result.missing = True
                 return
-            if "receivables" in plan.route.tools and (plan.route.order_no or departments is not None):
-                # 有日期且确知不在当期的合同才可从当期分母排除。未知日期或不可读的关联仍待核。
-                dated = scoped_contract_rows(
-                    landed, warehouse.draft, signed_from=date(1, 1, 1), settlement_scope=context,
-                )
+            # 只排除已核实确在另一个期间的订单。未知归属留作缺口，不能混入当期已核金额或件数。
+            dated = scoped_contract_rows(
+                landed, warehouse.draft, signed_from=date(1, 1, 1), settlement_scope=context,
+            )
+            if dated is None:
+                result.missing = True
+                return
         needs_orders = narrowed or "delivery" in plan.route.tools
-        orders = target_orders(db, warehouse, plan, departments, period_contracts, dated) if needs_orders else []
+        orders, excluded = target_orders(db, warehouse, plan, departments, period_contracts, dated) if needs_orders else ([], False)
         if narrowed and not orders:
             result.restricted = plan.route.order_no is not None or context.data_scope != DataScope.ALL
             result.missing = True
@@ -488,12 +507,13 @@ def read_otc(db: Session, context: PermissionContext, plan: Plan, result: Verifi
             contracts = read_contracts(warehouse, contract_keys, period, cutoff)
             omitted = len(keys - contract_keys) if contract_keys is not None else 0
             returned = {text_value(row.values["contract_no"]) for row in contracts if row.unambiguous}
-            unresolved = contract_keys is not None and (
+            unresolved = excluded or contract_keys is not None and (
                 bool(contract_keys - returned) or any(not text_value(order["contract_no"]) for order in orders)
             )
             if unresolved:
                 result.missing = True
                 result.limitations.append("所问范围的合同依据未全部核实，仅列已核部分。")
+            result.scope_complete = not unresolved and not omitted
             read_receivables(db, context, warehouse, [row for row in contracts if row.unambiguous],
                              cutoff, result, omitted=omitted, unresolved=unresolved)
         if "delivery" in plan.route.tools:
@@ -502,7 +522,7 @@ def read_otc(db: Session, context: PermissionContext, plan: Plan, result: Verifi
                 result.missing = True
                 return
             delivery = DeliveryWarehouse(warehouse, filtered)
-            read_delivery(db, context, delivery, cutoff, result)
+            read_delivery(db, context, delivery, cutoff, result, unresolved=excluded)
 
 
 def read_receivables(
@@ -558,8 +578,9 @@ def read_receivables(
         result.limitations.append("已确认逾期仅计算到期日、触发与未收额可复核的款项。")
 
 
-def read_delivery(db, context, warehouse, cutoff, result: Verified) -> None:
+def read_delivery(db, context, warehouse, cutoff, result: Verified, *, unresolved: bool = False) -> None:
     rows = otc.order_views(warehouse, cutoff, otc.warning_days(db, context), db=db)
+    unresolved |= {row.sales_order_no for row in rows} != warehouse.keys
     ruling = ontology_queries(db, context).effective_ruling(warehouse.mapping.id, cutoff)
     result.ruling_id = ruling.id if ruling else None
     result.ruling_day = cutoff
@@ -571,11 +592,15 @@ def read_delivery(db, context, warehouse, cutoff, result: Verified) -> None:
         for row in rows
     ]
     pending = [row.unshipped_quantity for row in rows]
-    result.metrics.extend([
-        metric("order_quantity", total([row.order_quantity for row in rows]), "件"),
-        metric("delivered_quantity", total(delivered), "件"),
-        metric("unshipped_quantity", total(pending), "件"),
-    ])
+    for code, amount in (("order_quantity", total([row.order_quantity for row in rows])),
+                         ("delivered_quantity", total(delivered)), ("unshipped_quantity", total(pending))):
+        result.metrics.append(metric(code, None if unresolved else amount, "件"))
+        if unresolved and amount is not None:
+            result.metrics.append(metric(f"verified_{code}", amount, "件"))
+    if unresolved:
+        result.missing = True
+        result.scope_complete = False
+        result.limitations.append("部分原单编号无法唯一归属，仅列已核实的交付数量。")
     shown = {row.sales_order_no for row in rows[:LIMIT]}
     witnesses = current_orders(warehouse, numbers=shown) if shown else None
     if witnesses is not None:
@@ -589,47 +614,52 @@ def read_delivery(db, context, warehouse, cutoff, result: Verified) -> None:
         result.limitations.append("缺有效交付裁决、发运或签收依据的数量需要继续补证。")
 
 
-def read_documents(db, context, plan, question, revision: str, deadline: float, result: Verified):
+def read_documents(db, context, plan, question, revision: str, deadline: float, result: Verified) -> bool:
     if plan.space is not None:
         spaces = [plan.space]
     else:
         spaces = list(db.scalars(select(Space.id).where(space_condition(context)).order_by(Space.id).limit(6)))
         if len(spaces) > 5:
             result.limitations.append("可访问资料空间较多，请先选择需要查证的知识空间。")
-            return
-    evidence = []
-    keys, topics, sensitive = requested_terms(question, plan)
+            return False
+    requests = requested_terms(question, plan)
+    within_limit = len(requests) <= 5
+    requests = requests[:5]
+    by_request: list[list[list[JsonObject]]] = [[[] for _ in request.topics] for request in requests]
     for space in spaces:
         knowledge.space_for(db, context, space, operation="knowledge:read")
-        matches = qa_index.rank(
-            db, context, space, revision, question, None,
-            deadline=min(deadline, perf_counter() + QUERY_SECONDS),
-        )
-        pages = original_pages(db, context, space, {match.item.document_id for match in matches})
+        requested = [request.search_text() for request in requests]
+        matches = [match for subject in requested for match in qa_index.rank(
+            db, context, space, revision, subject, None, deadline=min(deadline, perf_counter() + QUERY_SECONDS),
+        )]
+        indexed: dict[int, list[qa_index.Match]] = {}
         for match in matches:
-            material = match.item
-            content = material.filename + " " + material.text
-            mentioned = set(re.findall(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*", content))
-            if (keys and not keys.intersection(mentioned)) or (
-                sensitive and not any(key in content for key in sensitive)
-            ):
-                continue
-            anchors_for_document = [{
-                "source": "document", "space_id": space, "document_id": material.document_id,
-                "filename": material.filename, "evidence_id": anchor.evidence_id, "page_no": anchor.page_no,
-                "bbox": list(anchor.bbox), "excerpt": anchor.excerpt,
-            } for anchor in anchors_for(material.sources, pages.get(material.document_id, {}), topics)]
-            if anchors_for_document:
-                result.anchors.setdefault(space, {})[material.document_id] = match.stamp
-                evidence = unique(evidence + anchors_for_document, 5)
-            if len(evidence) >= 5:
-                break
+            indexed.setdefault(match.item.document_id, []).append(match)
+        pages = original_pages(db, context, space, set(indexed))
+        for identifier, found in indexed.items():
+            filename = found[0].item.filename
+            text = "\n".join(hit.item.text for hit in found)
+            sources = tuple(dict.fromkeys(source for hit in found for source in hit.item.sources))
+            for request, groups in zip(requests, by_request, strict=True):
+                if not request.matches(filename, text):
+                    continue
+                for group, topics in zip(groups, request.topics, strict=True):
+                    anchors = anchors_for(sources, pages.get(identifier, {}), topics)
+                    if anchors:
+                        result.anchors.setdefault(space, {})[identifier] = found[0].stamp
+                    group.extend({
+                        "source": "document", "space_id": space, "document_id": identifier,
+                        "filename": filename, "evidence_id": anchor.evidence_id, "page_no": anchor.page_no,
+                        "bbox": list(anchor.bbox), "excerpt": anchor.excerpt,
+                    } for anchor in anchors)
+    groups = [group for request in by_request for group in request]
+    evidence = unique(balance_evidence(groups), 5)
     if not evidence:
         if not result.evidence:
             result.restricted = True
         else:
             result.limitations.append("在授权资料中未定位到可引用的正式原文。")
-        return
+        return False
     result.evidence.extend(evidence)
     for item in evidence[:2]:
         excerpt = str(item["excerpt"]).splitlines()[0][:160]
@@ -637,6 +667,11 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
             result.notes.append("原文可核对：「" + excerpt + "」。")
     if result.metrics and not result.notes:
         result.notes.append("所问条款可在已定位的原文出处核对。")
+    complete = within_limit and all(groups) and len(groups) <= 5
+    if not complete:
+        result.missing = True
+        result.limitations.append("部分条款未在指定原件中定位，或超过单轮出处上限。")
+    return complete
 
 
 def data_stamp(db: Session, workspace: int) -> tuple[int | None, ...]:
@@ -662,10 +697,13 @@ def margin_stamp(db: Session, context: PermissionContext, query: MarginQuery) ->
             match &= IngestionBatch.id == binding.batch_id
         selected_batches.append(match)
     batches = db.execute(landed_batches(workspace).where(or_(false(), *selected_batches))).one()
-    # S2 同事务发布毛利事实。尚无按订单提供的成本发布戳时，保留这些事实更新的保守闸门。
+    # 单单在放行事务原样复算，覆盖新旧审计形状。共享来源和全厂口径仍按全局发布戳核对。
+    actions = ["margin.policy", "margin.revenue_source"]
+    if not query.order_no:
+        actions.extend(("margin.costs", "margin.snapshot"))
     published = db.execute(select(func.count(AuditLog.id), func.max(AuditLog.id)).where(
         AuditLog.workspace_id == workspace,
-        AuditLog.action.in_(("margin.policy", "margin.costs", "margin.revenue_source", "margin.snapshot")),
+        AuditLog.action.in_(actions),
     )).one()
     proposals = select(func.count(Proposal.id), func.max(Proposal.id), func.sum(Proposal.version)).where(
         Proposal.workspace_id == workspace, Proposal.risk == "margin",
@@ -737,6 +775,9 @@ def business_read(
                 result.denied_tools.add(tool)
                 continue
             reconcile_evidence(part)
+            if part.evidence and part.scope_complete:
+                result.evidenced_tools.add(tool)
+                result.tool_gaps[tool] = [str(row["code"]) for row in part.metrics if row["value"] is None]
             result.metrics.extend(part.metrics)
             result.evidence.extend(part.evidence)
             groups.append(part.evidence)
@@ -759,7 +800,13 @@ def business_read(
                 })
                 prior = margin.query(db, context, previous)
                 result.margin_reads.append((previous, prior))
-                compare_margin(part, prior, values, query, comparison=comparison)
+                current_anchor, previous_anchor = period_witness(values, query), period_witness(prior, previous)
+                if current_anchor and previous_anchor and current_anchor != previous_anchor:
+                    compare_margin(part, prior, values, query, comparison=comparison)
+                else:
+                    part.missing = True
+                    part.metrics.append(metric("margin_change", None, "元"))
+                    part.limitations.append("两个期间未同时取得独立查证依据，毛利差额待核实。")
         except HTTPException as error:
             if error.status_code not in {403, 404}:
                 raise
@@ -769,6 +816,11 @@ def business_read(
                 part.missing = True
                 part.limitations.append("对照期未能核对，未发布比较数值。")
         reconcile_evidence(part)
+        if part.evidence and (plan.previous_period() is None or len(result.margin_reads) == 2
+                             and any(item["code"] == "margin_change" and item["value"] is not None
+                                     for item in part.metrics)):
+            result.evidenced_tools.add("margin")
+            result.tool_gaps["margin"] = [str(row["code"]) for row in part.metrics if row["value"] is None]
         result.metrics.extend(part.metrics)
         result.evidence.extend(part.evidence)
         groups.append(part.evidence)
@@ -778,13 +830,16 @@ def business_read(
         result.missing |= part.missing
     if "documents" in tools:
         start = len(result.evidence)
+        complete = False
         try:
-            read_documents(db, context, plan, question, revision, deadline, result)
+            complete = read_documents(db, context, plan, question, revision, deadline, result)
         except HTTPException as error:
             if error.status_code not in {403, 404}:
                 raise
             result.denied_tools.add("documents")
         groups.append(result.evidence[start:])
+        if complete:
+            result.evidenced_tools.add("documents")
         if result.restricted:
             result.denied_tools.add("documents")
         result.restricted = False
@@ -805,6 +860,8 @@ def business_read(
         groups.append(result.evidence[start:])
         if not any(row["source"] == "rule" for row in result.evidence):
             result.limitations.append("当前没有可引用的生效规则。")
+        else:
+            result.evidenced_tools.add("rules")
     if "draft_stop" in tools and plan.action is not None:
         source = original(db, context, plan.draft_order, plan.action, customer=plan.customer)
         if source is None:

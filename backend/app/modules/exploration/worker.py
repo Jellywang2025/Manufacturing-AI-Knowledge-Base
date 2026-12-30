@@ -2,11 +2,14 @@
 
 from time import perf_counter
 
+from anyio import run
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.infra.worker_queue import Claim, Queue, enqueue, finish
 from app.modules.exploration.asset_paths import next_business_day, saved_input
+from app.modules.exploration.authority import bounded_database
 from app.modules.exploration.models import ExplorationAsset
 from app.modules.exploration.monitor import (
     AUTH_REQUIRED,
@@ -30,8 +33,10 @@ KIND = "exploration_monitor"
 
 
 def schedule(app: FastAPI, queue: Queue) -> None:
+    deadline = perf_counter() + ROUND_SECONDS
     now = queue.clock()
-    with queue.factory.begin() as db:
+
+    def stage(db: Session) -> None:
         due = db.scalars(select(ExplorationAsset).where(
             ExplorationAsset.kind == "monitor", ExplorationAsset.status == "active",
             ExplorationAsset.next_run_at <= now,
@@ -39,34 +44,46 @@ def schedule(app: FastAPI, queue: Queue) -> None:
         for row in due:
             enqueue(db, row.workspace_id, KIND, {"asset": row.id, "version": row.version}, now=now)
             expiry = authorization_expiry(row)
-            row.next_run_at = min(next_business_day(now), expiry) if expiry is not None and expiry > now else None
+            row.next_run_at = next_business_day(now) if row.originating_session_id else (
+                min(next_business_day(now), expiry) if expiry is not None and expiry > now else None
+            )
+        commit_with_budget(db, deadline)
+
+    run(bounded_database, queue.factory, deadline, stage)
 
 
 async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
+    deadline = perf_counter() + ROUND_SECONDS
     asset_id, version = claim.payload.get("asset"), claim.payload.get("version")
     if not isinstance(asset_id, int) or not isinstance(version, int):
-        queue.fail(claim, "INVALID_MONITOR", retryable=False)
+        def reject(db: Session) -> None:
+            task = queue.owned(db, claim)
+            if task is not None:
+                finish(task, "FAILED", "INVALID_MONITOR")
+                commit_with_budget(db, deadline)
+
+        await bounded_database(queue.factory, deadline, reject)
         return
     now = queue.clock()
-    deadline = perf_counter() + ROUND_SECONDS
     callback = None
-    prepared = None
-    with queue.factory() as db:
+
+    def load(db: Session):
         row = db.get(ExplorationAsset, asset_id)
         if not current_asset(row, claim, version):
-            queue.succeed(claim)
             return
         assert row is not None
         try:
             context = monitor_actor(db, row, at=now)
-            deadline = authority_deadline(row, deadline, at=now)
+            valid_until = authority_deadline(row, deadline, at=now)
             form, plan = saved_input(row, now.astimezone(BUSINESS_TZ).date())
         except (HTTPException, ValueError):
             pass
         else:
-            prepared = (context, form, plan)
+            return context, form, plan, valid_until
+
+    prepared = await bounded_database(queue.factory, deadline, load)
     if prepared is not None:
-        context, form, plan = prepared
+        context, form, plan, valid_until = prepared
         exploration: Exploration = app.state.exploration
 
         def recheck(db):
@@ -76,8 +93,9 @@ async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
             return monitor_actor(db, current, at=queue.clock())
 
         callback = await exploration.prepare(context, form, recheck=recheck, saved_plan=plan,
-                                             permission=SAVE, deadline=deadline)
-    with queue.factory.begin() as db:
+                                             permission=SAVE, deadline=valid_until)
+
+    def publish(db: Session) -> None:
         task = queue.owned(db, claim)
         if task is None:
             return
@@ -90,7 +108,7 @@ async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
             if callback is not None:
                 try:
                     with db.begin_nested(), statement_budget(db, deadline):
-                        monitor_actor(db, row, at=queue.clock())
+                        monitor_actor(db, row, at=queue.clock(), lock=True)
                         value = callback(db)
                         monitor_actor(db, row, at=queue.clock())
                         valid_until = authority_deadline(row, deadline, at=queue.clock())
@@ -104,9 +122,9 @@ async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
                     status = "timeout"
             observe(db, row, now, status, value)
         finish(task, "SUCCEEDED")
-        if valid_until is not None:
-            with statement_budget(db, valid_until):
-                commit_with_budget(db, valid_until)
+        commit_with_budget(db, valid_until if valid_until is not None else deadline)
+
+    await bounded_database(queue.factory, deadline, publish)
 
 
 def current_asset(row: ExplorationAsset | None, claim: Claim, version: int) -> bool:
@@ -115,6 +133,4 @@ def current_asset(row: ExplorationAsset | None, claim: Claim, version: int) -> b
 
 
 def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
-    from anyio import run
-
     run(check_monitor, app, queue, claim)

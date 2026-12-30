@@ -1,10 +1,11 @@
 from collections.abc import Callable
+from threading import BoundedSemaphore
 from time import perf_counter
 from typing import Annotated
 
 import anyio
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
@@ -16,26 +17,49 @@ from app.infra.db import db_session
 from app.modules.exploration.models import ExplorationAsset
 from app.modules.exploration.planning import READ
 from app.modules.exploration.reads import ROUND_SECONDS, TIMEOUT, expired, statement_budget
+from app.modules.system.models import utc_now
 from app.web_authority import Bearer
 
 DENIED = "exploration.write.denied"
 ASSET_CREATED = "exploration.asset.create"
 ASSET_UPDATED = "exploration.asset.update"
+_DATABASE_THREADS = BoundedSemaphore(5)
+
+
+async def database_thread[T](deadline: float, operation: Callable[[], T]) -> T:
+    def invoke() -> T:
+        remaining = deadline - perf_counter()
+        if remaining <= 0 or not _DATABASE_THREADS.acquire(timeout=remaining):
+            raise TimeoutError(TIMEOUT)
+        try:
+            if perf_counter() >= deadline:
+                raise TimeoutError(TIMEOUT)
+            return operation()
+        finally:
+            _DATABASE_THREADS.release()
+
+    # 取消等候不会释放仍在借连接或回滚中的线程配额。
+    with anyio.fail_after(max(0, deadline - perf_counter())):
+        return await anyio.to_thread.run_sync(invoke, abandon_on_cancel=True)
+
+
+async def bounded_database[T](factory: sessionmaker[Session], deadline: float, operation: Callable[[Session], T]) -> T:
+    # 线程负责归还自己的连接。借用超过截止时，statement_budget 会在执行首条业务 SQL 前拒绝。
+    def invoke() -> T:
+        with factory() as db, statement_budget(db, deadline):
+            return operation(db)
+
+    return await database_thread(deadline, invoke)
 
 
 async def read_operation[T](request: Request, deadline: float, operation: Callable[[Session], T]) -> T:
-    # 持有连接的线程自行归还连接。断开等待时，尚未借到连接的线程不能继续读业务数据。
+    if request.app.state.sqlite_session_lock is None:
+        return await bounded_database(request.app.state.session_factory, deadline, operation)
+
     def invoke(db: Session) -> T:
         with statement_budget(db, deadline):
             return operation(db)
-
-    def postgres() -> T:
-        with request.app.state.session_factory() as db:
-            return invoke(db)
-
     with anyio.fail_after(max(0, deadline - perf_counter())):
-        if request.app.state.sqlite_session_lock is None:
-            return await anyio.to_thread.run_sync(postgres, abandon_on_cancel=True)
         async with db_session(request) as db:
             return await run_in_threadpool(invoke, db)
 
@@ -64,6 +88,9 @@ async def current_context(request: Request, credentials: Bearer) -> PermissionCo
                 or session.version != context.web_auth_version or session.im_binding != context.im_binding):
             raise HTTPException(401, "当前登录会话已变化")
         request.state.exploration_session_expires_at = session.expires_at
+        request.state.exploration_deadline = min(
+            deadline, perf_counter() + (session.expires_at - utc_now()).total_seconds(),
+        )
         return context
 
     try:

@@ -17,6 +17,7 @@ from app.core.policy import PermissionContext
 from app.decision_ports import fresh_actor
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics.overview_service import business_date
+from app.modules.exploration.authority import database_thread
 from app.modules.exploration.orders import open_draft, original, require_draft
 from app.modules.exploration.planning import (
     MARGIN_READ,
@@ -26,6 +27,7 @@ from app.modules.exploration.planning import (
     UNSAFE,
     Plan,
     Route,
+    Tool,
     authorize_plan,
     explicit_intent,
     local_route,
@@ -83,11 +85,36 @@ def margin_plan(plan: Plan, result: MarginResult) -> Plan:
 
 
 @dataclass(frozen=True)
+class AssetProof:
+    plan: Plan
+    witness: Verified
+    embedding_revision: str | None
+    gaps: tuple[str, ...]
+
+    @classmethod
+    def from_result(cls, plan: Plan, result: Verified, tools: list[Tool], revision: str | None) -> "AssetProof":
+        otc = any(tool in {"receivables", "delivery"} for tool in tools)
+        delivery = "delivery" in tools
+        margin = "margin" in tools
+        documents = "documents" in tools
+        return cls(
+            plan.only(tools) if documents else replace(plan.only(tools), space=None),
+            Verified(mapping_id=result.mapping_id if otc else None, data_stamp=result.data_stamp if otc else None,
+                     ruling_day=result.ruling_day if delivery else None, ruling_id=result.ruling_id if delivery else None,
+                     margin_reads=result.margin_reads if margin else [], margin_stamp=result.margin_stamp if margin else None,
+                     anchors=result.anchors if documents else {}, rules=result.rules if "rules" in tools else None),
+            revision if documents else None,
+            tuple(dict.fromkeys(code for tool in tools for code in result.tool_gaps.get(tool, []))),
+        )
+
+
+@dataclass(frozen=True)
 class SavedPath:
     context: PermissionContext
     form: ExploreInput
     plan: Plan
-    verified: bool
+    verified: AssetProof | None
+    executed: bool
     until: float
 
     def authorizes(self, context: PermissionContext) -> bool:
@@ -104,19 +131,22 @@ class Exploration:
         self._paths: OrderedDict[str, SavedPath] = OrderedDict()
         self._path_lock = Lock()
 
-    def remember(self, context: PermissionContext, form: ExploreInput, plan: Plan, *, verified: bool) -> str:
+    def remember(
+        self, context: PermissionContext, form: ExploreInput, plan: Plan, *,
+        executed: bool = False, verified: AssetProof | None = None,
+    ) -> str:
         key = token_urlsafe(24)
         if context.credential_type == "web":
             with self._path_lock:
                 if len(self._paths) >= 2048:
                     self._paths.popitem(last=False)
-                self._paths[key] = SavedPath(context, form, plan, verified, monotonic() + 900)
+                self._paths[key] = SavedPath(context, form, plan, verified, executed, monotonic() + 900)
         return key
 
-    def path(self, context: PermissionContext, key: str, *, verified: bool) -> SavedPath:
+    def path(self, context: PermissionContext, key: str) -> SavedPath:
         with self._path_lock:
             item = self._paths.get(key)
-        if item is None or not item.authorizes(context) or verified and not item.verified:
+        if item is None or not item.authorizes(context):
             raise HTTPException(409, "查证路径已失效，请重新查证")
         return item
 
@@ -149,14 +179,12 @@ class Exploration:
     async def planning(
         self, context: PermissionContext, form: ExploreInput, recheck: Recheck, *, deadline: float,
     ) -> tuple[Plan, ModelConfig, str | None]:
-        config = await anyio.to_thread.run_sync(
-            self.model_config, context, form, recheck, deadline, abandon_on_cancel=True,
-        )
+        config = await database_thread(deadline, partial(self.model_config, context, form, recheck, deadline))
         day = form.business_date or business_date()
         route = local_route(form.question, explicit_intent(form.question)[0])
         limitation = None
-        previous = self.path(context, form.follow_up, verified=False) if form.follow_up else None
-        if previous and not previous.verified:
+        previous = self.path(context, form.follow_up) if form.follow_up else None
+        if previous and not previous.executed:
             if previous.form.question != form.question:
                 raise HTTPException(409, "已展示的查证问题已变化，请重新生成计划")
             if previous.form.space_id != form.space_id or previous.form.business_date != form.business_date:
@@ -176,7 +204,7 @@ class Exploration:
         prior = None
         if previous and previous.verified and previous.form.space_id == form.space_id:
             # 延续先前明示的原单、地区和口径。高敏意图每次单独确认。
-            prior = previous.plan
+            prior = previous.verified.plan
             if not route.tools and explicit_intent(form.question)[0] is None:
                 route = route.model_copy(update={"tools": [tool for tool in prior.route.tools if tool != "draft_stop"]})
         return authorize_plan(context, form, route, day, prior=prior), config, limitation
@@ -186,7 +214,7 @@ class Exploration:
         with read_session(self.factory, deadline) as db:
             query = plan.margin()
             # 查询授权的当前策略版本及其实际参数，覆盖无业务行而策略仍生效的情况。
-            probe = query.model_copy(update={"period": None, "limit": 1})
+            probe = query.model_copy(update={"limit": 1})
             try:
                 result = margin.query(db, context, probe)
             except HTTPException as error:
@@ -203,9 +231,7 @@ class Exploration:
             with anyio.fail_after(left(deadline)):
                 plan, _, limitation = await self.planning(context, form, recheck, deadline=deadline)
                 if "margin" in plan.route.tools:
-                    plan = await anyio.to_thread.run_sync(
-                        self.confirm_margin_plan, context, plan, deadline, abandon_on_cancel=True,
-                    )
+                    plan = await database_thread(deadline, partial(self.confirm_margin_plan, context, plan, deadline))
         except Exception as error:
             if isinstance(error, HTTPException) and error.status_code in {403, 404}:
                 return {"plan": [], "limitations": ["当前权限不能查证所问范围。"], "follow_up": None}
@@ -217,7 +243,7 @@ class Exploration:
         return {
             "plan": list(plan.steps()),
             "limitations": [*plan.limitations, *([limitation] if limitation else [])],
-            "follow_up": self.remember(context, form, plan, verified=False) if plan.route.tools else None,
+            "follow_up": self.remember(context, form, plan) if plan.route.tools else None,
             "guidance": None if plan.route.tools else {
                 "type": "data_gap", "label": "前往登记 Data Gap",
                 "needed": [f"与「{form.question[:120]}」对应的业务台账和来源凭据"],
@@ -261,15 +287,12 @@ class Exploration:
                 else:
                     if any(not context.allows(TOOLS[tool][0]) for tool in saved_plan.route.tools):
                         raise HTTPException(403, "保存路径的工具授权已变化")
-                    config = await anyio.to_thread.run_sync(
-                        self.model_config, context, form, recheck, deadline, abandon_on_cancel=True,
-                    )
+                    config = await database_thread(deadline, partial(self.model_config, context, form, recheck, deadline))
                     plan, limitation = saved_plan, None
                 analytical_deadline = min(deadline, perf_counter() + 3)
-                with anyio.fail_after(left(analytical_deadline)):
-                    result = await anyio.to_thread.run_sync(
-                        self.read, context, form, plan, config, analytical_deadline, abandon_on_cancel=True,
-                    )
+                result = await database_thread(analytical_deadline, partial(
+                    self.read, context, form, plan, config, analytical_deadline,
+                ))
                 if limitation:
                     result.limitations.append(limitation)
                 if result.margin_reads and plan.policy_version is None:
@@ -306,8 +329,7 @@ class Exploration:
                 return margin_stamp(db, context, form), margin.query(db, context, form)
 
         try:
-            with anyio.fail_after(left(deadline)):
-                witness, result = await anyio.to_thread.run_sync(load, abandon_on_cancel=True)
+            witness, result = await database_thread(deadline, load)
         except Exception as error:
             if not expired(error):
                 raise
@@ -345,22 +367,25 @@ class Exploration:
     ) -> None:
         if stamp is not None and reads and stamp != margin_stamp(db, current, reads[0][0]):
             raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
-        if db.get_bind().dialect.name == "sqlite":
-            for query, result in reads:
+        sqlite = db.get_bind().dialect.name == "sqlite"
+        for query, result in reads:
+            if query.order_no or sqlite:
                 latest = self.app.state.margin.query(db, current, query)
                 if latest != result:
                     raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
 
-    def release(
-        self, db: Session, *, context: PermissionContext, form: ExploreInput,
-        plan: Plan, result: Verified, recheck: Recheck, deadline: float, config: ModelConfig | None,
+    def verify_result(
+        self, db: Session, *, context: PermissionContext,
+        plan: Plan, result: Verified, recheck: Recheck, deadline: float, config: ModelConfig | str | None,
         permission: str = READ,
-    ) -> JsonObject:
+    ) -> PermissionContext:
         workspace = context.selected_workspace()
         lock_contract_confirmation(db, workspace)
         for space, stamps in sorted(result.anchors.items()):
             qa_material.lock_material(db, workspace, space, set(stamps))
         current = self.after_lock(db, context, recheck, permission)
+        if permission == SAVE and any(not current.allows(TOOLS[tool][0]) for tool in plan.route.tools):
+            raise HTTPException(403, "当前账号的查证工具授权已变化")
         if plan.space is not None and not (plan.restricted or result.restricted):
             knowledge.space_for(db, current, plan.space)
         if result.data_stamp is not None and result.data_stamp != data_stamp(db, workspace):
@@ -379,10 +404,11 @@ class Exploration:
             or result.rules is not None and result.rules != rule_versions(db, current)
         ):
             raise HTTPException(409, "待办或生效规则已更新，请重新查证")
-        if result.anchors and config != effective_model(
-            db, workspace, self.app.state.credential_cipher, self.gateway,
-        )[0]:
-            raise HTTPException(409, "资料索引模型已更新，请重新查证")
+        if result.anchors:
+            active_model = effective_model(db, workspace, self.app.state.credential_cipher, self.gateway)[0]
+            expected = self.gateway.embedding_revision(active_model) if isinstance(config, str) else active_model
+            if config != expected:
+                raise HTTPException(409, "资料索引模型已更新，请重新查证")
         for space, stamps in sorted(result.anchors.items()):
             if qa_index.source_stamps(db, workspace, set(stamps), current, space) != stamps:
                 raise HTTPException(409, "资料原文或授权已更新，请重新查证")
@@ -393,13 +419,29 @@ class Exploration:
                 raise HTTPException(409, "提案预览对应的原单已变化，请重新查证")
         self.check(db, context, recheck, permission)
         left(deadline)
+        return current
+
+    def release(
+        self, db: Session, *, context: PermissionContext, form: ExploreInput,
+        plan: Plan, result: Verified, recheck: Recheck, deadline: float, config: ModelConfig | None,
+        permission: str = READ,
+    ) -> JsonObject:
+        current = self.verify_result(db, context=context, plan=plan, result=result, recheck=recheck,
+                                     deadline=deadline, config=config, permission=permission)
         for tool in result.denied_tools:
             plan = plan.without(tool)
         follow_up = None
+        saveable: list[Tool] = []
         if (
             not plan.restricted and not result.restricted and plan.route.tools
             and (result.evidence or not result.missing and (result.metrics or result.notes))
             and current.credential_type == "web"
         ):
-            follow_up = self.remember(current, form, plan, verified=True)
-        return result.json(plan, follow_up=follow_up)
+            saveable = [tool for tool in plan.route.tools if tool in result.evidenced_tools]
+            revision = self.gateway.embedding_revision(config) if config is not None and "documents" in saveable else None
+            proof = AssetProof.from_result(plan, result, saveable, revision) if saveable else None
+            follow_up = self.remember(current, form, plan, executed=True, verified=proof)
+        content = result.json(plan, follow_up=follow_up)
+        if current.credential_type == "web":
+            content["saveable"] = list(saveable)
+        return content

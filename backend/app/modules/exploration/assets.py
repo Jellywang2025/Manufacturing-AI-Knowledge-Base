@@ -1,16 +1,15 @@
-from dataclasses import replace
 from datetime import datetime
+from hashlib import sha256
 from typing import Literal
 
-import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import StrictBool, model_validator
 from sqlalchemy import func, select
-from starlette.concurrency import run_in_threadpool
 
 from app.core.pagination import Filters, ListPage, Page
 from app.core.policy import PermissionContext, WebContext
 from app.decision_ports import fresh_actor
-from app.infra.db import Database, db_session
+from app.infra.db import Database
 from app.modules.analytics.overview_service import business_date
 from app.modules.exploration.asset_paths import next_business_day, saved_input
 from app.modules.exploration.authority import (
@@ -18,6 +17,7 @@ from app.modules.exploration.authority import (
     ASSET_UPDATED,
     ExploreContext,
     asset_scope,
+    read_operation,
 )
 from app.modules.exploration.models import AssetEvent, ExplorationAsset, MonitorObservation
 from app.modules.exploration.monitor import (
@@ -38,7 +38,7 @@ from app.modules.exploration.reads import (
     expired,
     statement_budget,
 )
-from app.modules.exploration.service import Exploration, left
+from app.modules.exploration.service import Exploration
 from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset as RuleAsset
@@ -58,6 +58,13 @@ class SaveInput(Input):
     kind: Kind
     title: Label
     follow_up: Label
+    daily: StrictBool = False
+
+    @model_validator(mode="after")
+    def monitor_only(self):
+        if self.daily and self.kind != "monitor":
+            raise ValueError("仅监控卡片可授权日常查证")
+        return self
 
 
 class UpdateInput(Input):
@@ -65,6 +72,13 @@ class UpdateInput(Input):
     title: Label
     status: State
     reauthorize: bool = False
+    daily: StrictBool = False
+
+    @model_validator(mode="after")
+    def explicit_daily_consent(self):
+        if self.daily and (not self.reauthorize or self.status != "active"):
+            raise ValueError("启用日常监控需明确重新授权")
+        return self
 
 
 def service(request: Request) -> Exploration:
@@ -73,15 +87,8 @@ def service(request: Request) -> Exploration:
 
 async def asset_transaction(request: Request, operation):
     deadline = request.state.exploration_deadline
-
-    def invoke(db: Database):
-        with statement_budget(db, deadline):
-            return operation(db)
-
     try:
-        with anyio.fail_after(left(deadline)):
-            async with db_session(request) as db:
-                return await run_in_threadpool(invoke, db)
+        return await read_operation(request, deadline, operation)
     except Exception as error:
         if expired(error):
             raise HTTPException(503, TIMEOUT) from None
@@ -97,7 +104,8 @@ def lookup(db: Database, context: PermissionContext, asset_id: int, *, lock: boo
 
 
 def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
-    expiry = authorization_expiry(row)
+    daily = row.originating_session_id is not None
+    expiry = authorization_expiry(row) if not daily else None
     return {
         "id": row.id, "kind": row.kind, "title": row.title, "status": status or row.status, "version": row.version,
         "guide_id": row.guide_id, "created_at": as_utc(row.created_at).isoformat(),
@@ -105,7 +113,7 @@ def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
         "next_run_at": as_utc(row.next_run_at).isoformat() if row.next_run_at else None,
         "last_run_at": as_utc(row.last_run_at).isoformat() if row.last_run_at else None,
         "last_run_status": row.last_run_status,
-        "authorization_expires_at": expiry.isoformat() if expiry else None,
+        "authorization_expires_at": expiry.isoformat() if expiry else None, "daily": daily,
     }
 
 
@@ -125,7 +133,7 @@ def result_page(response: Response, page: Page, items: list[JsonObject]) -> Json
             "limit": page.limit or 20, "offset": page.offset}
 
 
-def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan, checked: JsonObject) -> int:
+def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan, gap_codes: tuple[str, ...]) -> int:
     workspace = context.selected_workspace()
     if context.user_id is None or not context.allows("rules:read"):
         raise HTTPException(403, "当前账号没有场景指导书权限")
@@ -150,12 +158,11 @@ def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan
                 else:
                     instruction += "，分摊加急费" if route.include_expedite else "，不分摊加急费"
                 if route.compare:
-                    instruction += "，使用同一口径比较前一自然月与当期"
+                    comparison = {"current": "本月", "previous": "上月"}.get(route.comparison_month or "", "本期的前一自然月")
+                    instruction += f"，按同一口径核对本期与对照期（{comparison}）"
         instructions.append(instruction)
     terms = "；".join(instructions) + "。"
-    metrics = checked.get("metrics")
-    missing = [METRICS.get(str(item.get("code")), "未核指标") for item in metrics
-               if isinstance(item, dict) and item.get("value") is None] if isinstance(metrics, list) else []
+    missing = [METRICS.get(code, "未核指标") for code in gap_codes]
     gaps = "需重核 " + "、".join(missing) + " 的依据。" if missing else "记录本轮不能核实的资料。"
     steps = [
         GuideStep(phase="query", title="核对数据与原文", instruction=terms, skill_template=terms),
@@ -180,47 +187,57 @@ async def create(
         raise HTTPException(403, "当前账号不能保存查证路径")
     actor = context.user_id
     exploration = service(request)
-    saved = exploration.path(context, form.follow_up, verified=True)
-    plan = saved.plan
-    tools = [tool for tool in plan.route.tools if tool not in {"draft_stop", "inbox"}]
-    if not tools:
-        raise HTTPException(409, "此结果没有可保存的只读查证路径")
-    route = plan.route.model_copy(update={"tools": tools})
-    plan = replace(plan, route=route, action=None, customer=None, draft_order=None)
+    saved = exploration.path(context, form.follow_up)
+    proof = saved.verified
+    if proof is None:
+        raise HTTPException(409, "本轮没有可保存的已核证工具，请重新查证")
+    key = sha256(form.model_dump_json().encode()).hexdigest()
     authority = WebAuthority.capture(context)
-    form_for_read = saved.form.model_copy(update={"follow_up": None})
+    if form.daily and authority.session_id is None:
+        raise HTTPException(403, "日常监控需要可撤销的当前会话")
     deadline = request.state.exploration_deadline
-    callback = await exploration.prepare(context, form_for_read, recheck=authority.recheck, saved_plan=plan,
-                                         deadline=deadline, permission=SAVE)
 
     def write(db: Database) -> JsonObject:
-        check = callback(db)
-        if check["status"] not in {"ok", "partial"} or not check["evidence"]:
-            raise HTTPException(409, "查证路径未能重新通过授权，请再试")
-        current = fresh_actor(db, context, SAVE, enterprise_only=True)
+        existing = select(ExplorationAsset).where(*asset_scope(context), ExplorationAsset.save_key == key)
+        previous = db.scalar(existing)
+        if previous is not None:
+            exploration.after_lock(db, context, authority.recheck, SAVE)
+            return receipt(previous)
+        current = exploration.verify_result(
+            db, context=context, plan=proof.plan, result=proof.witness, recheck=authority.recheck,
+            deadline=deadline, config=proof.embedding_revision, permission=SAVE,
+        )
         workspace = current.selected_workspace()
-        if not current.allows(READ):
-            raise HTTPException(403, "当前账号没有经营查证权限")
-        guide = stage_guide(db, current, form.title, plan, check) if form.kind == "guide" else None
+        plan = proof.plan
+        previous = db.scalar(existing)
+        if previous is not None:
+            return receipt(previous)
+        guide = stage_guide(db, current, form.title, plan, proof.gaps) if form.kind == "guide" else None
         now = utc_now()
         row = ExplorationAsset(
             workspace_id=workspace, actor_id=actor, guide_id=guide,
             title=form.title, kind=form.kind, status="pending" if guide else "active", version=1,
-            path={"route": route.model_dump(mode="json"), "space_id": plan.space,
+            path={"route": plan.route.model_dump(mode="json"), "space_id": plan.space,
                   "question": saved.form.question, "authority": authority.model_dump(mode="json"),
                   "authorization_expires_at": request.state.exploration_session_expires_at.isoformat(),
                   "audience": audience(current), "epoch": 1,
                   "scopes": {tool: scope.model_dump(mode="json") for tool, scope in (plan.scopes or {}).items()}},
             created_at=now, updated_at=now,
             next_run_at=now if form.kind == "monitor" else None,
+            originating_session_id=authority.session_id if form.daily else None,
+            save_key=key,
         )
         db.add(row)
         db.flush()
         event(db, row, None)
         commit_with_budget(db, deadline)
-        return {"id": row.id, "version": row.version, "status": row.status, "guide_id": guide}
+        return receipt(row)
 
     return await asset_transaction(request, write)
+
+
+def receipt(row: ExplorationAsset) -> JsonObject:
+    return {"id": row.id, "version": row.version, "status": row.status, "guide_id": row.guide_id}
 
 
 @router.get("")
@@ -275,22 +292,31 @@ def edit_monitor(
         raise HTTPException(409, "请在场景指导书库管理指导书")
     before = view(row)
     row.title, row.status, row.updated_at = form.title, form.status, utc_now()
-    expiry = authorization_expiry(row)
-    row.next_run_at = (
-        min(next_business_day(row.updated_at), expiry) if row.status == "active" and expiry
-        and expiry > row.updated_at and row.last_run_status != AUTH_REQUIRED else None
-    )
+    row.next_run_at = None
+    if row.status == "disabled":
+        row.originating_session_id = None
+        row.last_run_status = AUTH_REQUIRED
+    elif row.last_run_status != AUTH_REQUIRED:
+        next_day = next_business_day(row.updated_at)
+        expiry = authorization_expiry(row)
+        if row.originating_session_id is not None:
+            row.next_run_at = next_day
+        elif expiry and expiry > row.updated_at:
+            row.next_run_at = min(next_day, expiry)
     if form.reauthorize:
         require_monitor_access(row, current)
         previous = WebAuthority.model_validate(row.path.get("authority"))
         renewed = WebAuthority.capture(current)
-        if previous.im_binding != renewed.im_binding and (
+        if previous.im_binding != renewed.im_binding and (form.daily or
             previous.im_binding is None or renewed.im_binding is None
             or previous.im_binding[0] != renewed.im_binding[0]
         ):
             raise HTTPException(403, "请从原绑定身份重新授权")
+        if form.daily and renewed.session_id is None:
+            raise HTTPException(403, "日常监控需要可撤销的当前会话")
         row.path = dict(row.path, authority=renewed.model_dump(mode="json"), audience=audience(current),
                         epoch=epoch(row) + 1, authorization_expires_at=expires_at.isoformat())
+        row.originating_session_id = renewed.session_id if form.daily else None
         row.last_run_at = row.last_run_status = None
         if row.status == "active":
             row.next_run_at = row.updated_at
@@ -307,9 +333,16 @@ async def run_monitor(
     response.headers["Cache-Control"] = "private, no-store"
     if not context.allows(SAVE):
         raise HTTPException(403, "当前账号不能更新监控卡片")
-    row = await asset_transaction(request, lambda db: lookup(db, context, asset_id))
-    if row.kind != "monitor" or row.status != "active":
-        raise HTTPException(409, "监控卡片当前未启用")
+
+    def load(db: Database) -> ExplorationAsset:
+        row = lookup(db, context, asset_id)
+        if row.kind != "monitor" or row.status != "active":
+            raise HTTPException(409, "监控卡片当前未启用")
+        require_monitor_access(row, context)
+        monitor_actor(db, row)
+        return row
+
+    row = await asset_transaction(request, load)
     # 时间筛选按本次业务日更新，固定参数仍须经过原授权。
     try:
         form, plan = saved_input(row, business_date())
@@ -319,7 +352,6 @@ async def run_monitor(
     # 已保存路径内没有命令工具，重跑也不能恢复被剔除的草案或待办。
     authority = WebAuthority.capture(context)
     version = row.version
-    require_monitor_access(row, context)
     deadline = authority_deadline(row, request.state.exploration_deadline)
     callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan,
                                          permission=SAVE, deadline=deadline)
@@ -330,7 +362,7 @@ async def run_monitor(
             latest = lookup(db, context, asset_id, lock=True)
             if latest.version != version or latest.status != "active":
                 raise HTTPException(409, "监控卡片已更新，请重新读取")
-            monitor_actor(db, latest)
+            monitor_actor(db, latest, lock=True)
             value = callback(db)
             monitor_actor(db, latest)
             require_monitor_access(latest, exploration.after_lock(db, context, authority.recheck, SAVE))
@@ -346,7 +378,7 @@ async def run_monitor(
 def observations(
     db: Database, response: Response, context: WebContext, asset_id: Id, page: ListPage,
 ) -> JsonObject:
-    row = lookup(db, context, asset_id)
+    row = lookup(db, context, asset_id, lock=True)
     require_monitor_access(row, context)
     try:
         monitor_actor(db, row)
@@ -358,7 +390,8 @@ def observations(
     statement = select(MonitorObservation).where(MonitorObservation.asset_id == row.id)
     entries = page.scalars(db, statement, response, MonitorObservation.at.desc(),
                            MonitorObservation.id.desc(), default_limit=20)
-    monitor_actor(db, row)
+    monitor_actor(db, row, lock=True)
+    require_monitor_access(row, fresh_actor(db, context, READ, enterprise_only=True))
     return result_page(response, page, [{
         "id": entry.id, "at": as_utc(entry.at).isoformat(), "status": entry.status,
         "metrics": entry.summary["metrics"] if entry.epoch == epoch(row) else [],

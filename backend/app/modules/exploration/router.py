@@ -1,17 +1,14 @@
 from time import perf_counter
 
-import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import PermissionContext
-from app.infra.db import db_session
 from app.modules.exploration.authority import DENIED, ExploreContext, read_operation
 from app.modules.exploration.planning import READ
 from app.modules.exploration.reads import TIMEOUT, commit_with_budget, expired, statement_budget
-from app.modules.exploration.service import Complete, Exploration, left
+from app.modules.exploration.service import Complete, Exploration
 from app.modules.system.audit import audit
 from app.spec07_ports import DraftInput, ExploreInput, JsonObject
 from app.web_authority import WebAuthority
@@ -91,9 +88,7 @@ async def draft(
     try:
         check = WebAuthority.capture(context).recheck
         callback = await runtime(request).prepare(context, form, recheck=check, deadline=deadline)
-        with anyio.fail_after(left(deadline)):
-            async with db_session(request) as db:
-                return await run_in_threadpool(write, db, callback)
+        return await read_operation(request, deadline, lambda db: write(db, callback))
     except TimeoutError:
         raise HTTPException(503, TIMEOUT) from None
     except HTTPException:
@@ -104,9 +99,7 @@ async def draft(
 
         if perf_counter() < deadline:
             try:
-                with anyio.fail_after(left(deadline)):
-                    async with db_session(request) as db:
-                        await run_in_threadpool(record, db)
+                await read_operation(request, deadline, record)
             except (TimeoutError, DBAPIError) as error:
                 if not expired(error):
                     raise

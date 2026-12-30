@@ -127,6 +127,20 @@ def test_unknown_intent_does_not_drop_an_explicit_filter():
     assert not unbound.steps() and unbound.limitations
 
 
+@pytest.mark.parametrize("tools", [["receivables", "margin"], ["receivables"]])
+def test_explicit_shared_month_survives_model_omission(tools):
+    form = ExploreInput(question="核对回款；看毛利，两项都只查上月")
+    plan = authorize_plan(ACTOR, form, Route(tools=tools), DAY)
+    assert {step["tool"]: step["period"] for step in plan.steps()} == dict.fromkeys(tools, "2026-11-01")
+
+
+def test_identified_but_unselected_clause_cannot_give_another_tool_its_order():
+    form = ExploreInput(question="华东回款；核对 S-81 毛利；汇报趋势")
+    plan = authorize_plan(ACTOR, form, Route(tools=["receivables"]), DAY)
+    assert len(plan.steps()) == 1
+    assert plan.steps()[0]["region"] == "华东" and plan.steps()[0]["order_no"] is None
+
+
 def test_structured_clause_citation_is_used_only_at_its_original_tool():
     from app.modules.exploration.planning import IntentClause
 
@@ -168,6 +182,14 @@ def test_mixed_evidence_preserves_all_tools_and_exact_clause_boxes():
     ]})
     [witness] = anchors_for([raw], {1: page}, {"违约金"})
     assert witness.excerpt == "违约金按日计收。" and witness.bbox == (0, 0.3, 1, 0.4)
+    guarded = Source(2, (0.0, 0.0, 1.0, 0.5), "违约金经核定，\n附表请另查。")
+    physical = RecognitionPage.model_validate({"page_no": 2, "source": "ELECTRONIC", "lines": [
+        {"page_no": 2, "confidence": 1.0, "text": "违约金经核定，", "bbox": [0, 0, 1, 0.1]},
+        {"page_no": 2, "confidence": 1.0, "text": "另一个条款的标题", "bbox": [0, 0.1, 1, 0.2]},
+        {"page_no": 2, "confidence": 1.0, "text": "附表请另查。", "bbox": [0, 0.2, 1, 0.3]},
+    ]})
+    [bounded] = anchors_for([guarded], {2: physical}, {"违约金"})
+    assert bounded.excerpt == "违约金经核定，" and bounded.bbox == (0, 0, 1, 0.1)
     receipts = [{"source": "contracts", "record_id": index} for index in range(16)]
     other = [
         [{"source": "sales_order", "record_id": "delivery"}],
@@ -197,7 +219,8 @@ def test_independent_scoring_requires_physical_lines_and_named_slots():
               "excerpt": "验收签字后付款。", "bbox": [2, 3, 20, 10]}
     assert formal_anchor(anchor, docs, "finance") == ("TERMS:p2", True)
     assert not formal_anchor(anchor | {"bbox": [2, 14, 20, 25]}, docs, "finance")[1]
-    origins = {"regions": {"SO-2": "east"}, "rows": {"raw_sales_orders": {"SO-2": (5, 2)}}}
+    origins = {"business_day": DAY, "regions": {"SO-2": "east"}, "rows": {"raw_sales_orders": {"SO-2": (5, 2)}},
+               "margin_period_orders": {None: {"SO-2"}}}
     source = {"source": "sales_order", "record_id": "SO-2", "field": "order_quantity",
               "batch_id": 5, "row_position": 2}
     assert valid_business_sources({"business_sources": [source]}, {}, {"delivery"}, origins)
@@ -212,12 +235,46 @@ def test_independent_scoring_requires_physical_lines_and_named_slots():
     scope = {"tool": "margin", "region": "华东", "basis": "invoice", "policy_version": 1}
     sample = {"executed": [scope], "business_sources": [margin]}
     assert not valid_business_sources(sample, {"region": "华东"}, {"margin"}, origins)
-    aggregate = {"source": "margin_aggregate", "field": "authorized_query", "record_id": "witness",
+    aggregate = {"source": "margin_aggregate", "field": "authorized_query", "record_id": "a" * 64,
                  "query": {"region": "华东", "basis": "invoice"}, "policy_version": 1, "orders": 1}
-    assert valid_business_sources(sample | {"business_sources": [margin, aggregate]}, {"region": "华东"}, {"margin"}, origins)
+    assert valid_business_sources(sample | {"business_sources": [margin, aggregate]}, {"region": "华东"}, {"margin"}, origins,
+                                  witnesses={None: ("a" * 64, 1)})
     for key, data in (("evidence", [None]), ("metrics", [{}]), ("plan", {})):
         with pytest.raises(ValueError):
             decode_reply({key: data}, {}, docs, "finance")
+
+
+def test_comparison_scoring_uses_distinct_independent_period_sources():
+    from tests.test_spec07_exploration_golden import valid_business_sources
+
+    current, prior = "2026-12-01", "2026-11-01"
+    scope = {"month": "current", "comparison": True, "region": "华东", "basis": "invoice"}
+    origins = {"business_day": DAY, "regions": {"EA-1": "east", "EA-2": "east"},
+               "margin_period_orders": {current: {"EA-1", "EA-2"}, prior: {"EA-1"}}}
+    references = {current: ("a" * 64, 1), prior: ("b" * 64, 1)}
+    first, second = [
+        {"source": "margin_aggregate", "field": "authorized_query", "record_id": references[period][0],
+         "orders": signed, "policy_version": 1, "query": {"period": period, "basis": "invoice", "region": "华东"}}
+        for period, signed in ((current, 2), (prior, 1))
+    ]
+    assert valid_business_sources({"business_sources": [first, second]}, scope, {"margin"}, origins, witnesses=references)
+    for change in ({"orders": 2}, {"record_id": first["record_id"]}, {"query": first["query"]}):
+        assert not valid_business_sources({"business_sources": [first, second | change], "executed": []},
+                                          scope, {"margin"}, origins, witnesses=references)
+
+
+def test_two_period_witnesses_survive_unexplained_variance():
+    def result(month: str, amount: str) -> MarginResult:
+        return MarginResult(items=[], total=1, limit=20, offset=0, valid_count=1, missing_count=0,
+                            margin=Decimal(amount), margin_rate=None, breakdown=[], policy_version=1,
+                            evidence=[{"source": "margin_aggregate", "record_id": month}])
+
+    earlier, current = result("2026-11", "75"), result("2026-12", "70")
+    combined = Verified(evidence=list(current.evidence))
+    compare_margin(combined, earlier, current, MarginQuery(period=date(2026, 12, 1)))
+    assert {row["record_id"] for row in combined.evidence} == {"2026-11", "2026-12"}
+    assert combined.metrics[-1]["value"] == "-5"
+    assert not combined.notes and any("差额暂未" in note for note in combined.limitations)
 
 
 def test_read_deadline_does_not_release_data_after_checkout_delay():

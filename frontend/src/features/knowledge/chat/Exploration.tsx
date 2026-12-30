@@ -159,7 +159,10 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
       {result.evidence.filter((item) => item.source === 'proposal' && typeof item.record_id === 'number')
         .map((item) => <ProposalActions key={item.record_id} api={api}
           id={Number(item.record_id)} workspace={workspace} />)}
-      {canSave && result.follow_up && <div className="knowledge-actions">
+      {canSave && result.follow_up && (result.saveable === undefined || result.saveable.length > 0) && <div className="knowledge-actions">
+        {result.saveable && result.saveable.length < result.plan.length && <p>可保存的查证步骤：{
+          result.plan.filter((step) => result.saveable?.includes(step.tool)).map((step) => step.label).join('、')}
+        </p>}
         <Button disabled={Boolean(loading)} onClick={() => setSaveKind('guide')}>保存为指导书</Button>
         <Button disabled={Boolean(loading)} onClick={() => setSaveKind('monitor')}>保存为监控卡片</Button>
       </div>}
@@ -288,12 +291,13 @@ function SavePath({ api, kind, token, close, onSaved }: {
   api: Api; kind: Asset['kind']; token: string; close: () => void; onSaved: (row: Asset) => void;
 }) {
   const [title, setTitle] = useState('');
+  const [daily, setDaily] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController>(null);
   useEffect(() => () => controller.current?.abort(), []);
   return <FormDrawer title={kind === 'guide' ? '保存指导书' : '保存监控卡片'}
-    dirty={Boolean(title.trim())} onDismiss={pending ? undefined : close}>
+    dirty={Boolean(title.trim()) || daily} onDismiss={pending ? undefined : close}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
       if (pending || !title.trim()) return;
@@ -301,11 +305,14 @@ function SavePath({ api, kind, token, close, onSaved }: {
       controller.current = request;
       setPending(true);
       setError('');
-      void post<Asset>(api, assetsPath, { kind, title, follow_up: token }, request.signal).then(onSaved)
+      const body = { kind, title, follow_up: token, ...(daily ? { daily } : {}) };
+      void post<Asset>(api, assetsPath, body, request.signal).then(onSaved)
         .catch((cause: unknown) => { if (!request.signal.aborted) setError(errorMessage(cause)); })
         .finally(() => { if (!request.signal.aborted) setPending(false); });
     }}>
       <Field label="名称"><input maxLength={120} value={title} required onChange={(event) => setTitle(event.target.value)} /></Field>
+      {kind === 'monitor' && <label><input type="checkbox" checked={daily}
+        onChange={(event) => setDaily(event.target.checked)} /> 委托系统每日按本次范围查证，停用卡片或退出本次登录可撤销</label>}
       {error && <Feedback error={error} />}
       <Button type="submit" variant="primary" disabled={pending || !title.trim()}>{pending ? '保存中…' : '保存'}</Button>
     </form>

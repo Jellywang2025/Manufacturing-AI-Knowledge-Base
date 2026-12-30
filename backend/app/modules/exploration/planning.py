@@ -37,13 +37,17 @@ TOOLS: dict[Tool, tuple[str, str]] = {
 }
 ORDER = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Z]+(?:-[A-Z0-9]+)+|[A-Z]+[0-9]+)(?![A-Za-z0-9_-])")
 REGION = r"华[东南西北中]|东北|西北|西南"
-CLAUSES = re.compile(r"[，,。；？!！?+\n]|(?:同时|并且|并)(?=\s*请?(?:起草|拟定|核对|查询))")
+CLAUSES = re.compile(r"[，,。；？!！?+\n]|(?:同时|并且|并)(?=\s*请?(?:起草|拟定|核对|查询|看|查))")
 COMMAND = re.compile(r"起草|拟定|提案草稿|拟.{0,5}提案")
 RECEIPTS = re.compile(r"回款|未收|应收|逾期金额|收款|欠款|已收|收了多少|付款额|到账")
 PROFIT = re.compile(r"毛利|(?:订单|销售|经营|看|查|核|地区|区域).{0,8}利润|加急费.{0,5}分摊|切到实收|红字.{0,8}核")
-MONTH_PAIR = re.compile(r"(这个月|本月|上月|上个自然月)\s*(?:对比|相比|比|较|与|和|及|、)\s*(这个月|本月|上月|上个自然月)")
+NATURAL_MONTH = r"这个月|这月|本月|上月|上个月|上个自然月"
+MONTH_PAIR = re.compile(rf"({NATURAL_MONTH})\s*(?:对比|相比|比|较|与|和|及|、)\s*({NATURAL_MONTH})")
+MONTH = re.compile(NATURAL_MONTH)
+SHARED = re.compile(r"(?:两项|二者|这几项|以上各项|这些|上述|全部|一律)(?:都|均|共同)?|^(?:都|均)")
 UNSUPPORTED_PERIOD = re.compile(
-    r"\d{4}[-年/]\d{1,2}|(?:上|本|这)周|(?:上|本)季度|(?:去|今)年|(?:上|下)半年|"
+    r"\d{4}[-年/]\d{1,2}|\d{1,2}\s*月(?:份)?|[一二三四五六七八九十]{1,3}月份|"
+    r"(?:上|本|这|下)周|(?:上|本|下)季度|(?:去|今|明)年|(?:上|下)半年|下月|下个(?:自然)?月|"
     r"(?:前|最近|过去)[一二两三四五六七八九十\d]+(?:个)?[天月日周]"
 )
 OMITTED = "有一项超出当前授权，未执行该项。"
@@ -88,12 +92,15 @@ class Plan:
     policy_version: int | None = None
     limitations: tuple[str, ...] = ()
 
-    def without(self, tool: Tool) -> "Plan":
-        tools = [item for item in self.route.tools if item != tool]
-        scopes = {key: value for key, value in (self.scopes or {}).items() if key in tools}
+    def only(self, tools: list[Tool]) -> "Plan":
+        scopes = {tool: self.for_tool(tool).model_copy(update={"tools": [tool]}) for tool in tools if tool in BUSINESS_TOOLS}
         primary = next(iter(scopes.values()), Route(tools=[]))
         return replace(self, route=primary.model_copy(update={"tools": tools}), scopes=scopes,
-                       restricted=not tools, limitations=tuple(dict.fromkeys((*self.limitations, OMITTED))))
+                       restricted=not tools, policy_version=self.policy_version if "margin" in tools else None)
+
+    def without(self, tool: Tool) -> "Plan":
+        plan = self.only([item for item in self.route.tools if item != tool])
+        return replace(plan, limitations=tuple(dict.fromkeys((*self.limitations, OMITTED))))
 
     def for_tool(self, tool: Tool) -> Route:
         return self.scopes.get(tool, self.route) if self.scopes is not None else self.route
@@ -177,13 +184,16 @@ def business_tools(part: str) -> list[Tool]:
     return tools
 
 
-def operating_parts(question: str, tools: list[Tool], intents: list[IntentClause]) -> tuple[dict[Tool, str], bool]:
+def operating_parts(question: str, tools: list[Tool], intents: list[IntentClause]) -> tuple[dict[Tool, str], set[str]]:
     phrases: dict[Tool, list[str]] = {tool: [] for tool in tools}
     active: list[Tool] = []
     pending: list[str] = []
+    shared_parts: list[str] = []
     previous = ""
-    undecided_scope = False
-    for part in (piece.strip() for piece in CLAUSES.split(question) if piece.strip()):
+    undecided_scope: set[str] = set()
+    clauses = [piece.strip() for piece in CLAUSES.split(question) if piece.strip()]
+    identified = {tool for part in clauses for tool in business_tools(part)} | set(tools)
+    for part in clauses:
         known = business_tools(part)
         if COMMAND.search(part) or DOCUMENT.search(part) and not known:
             active, pending = [], []
@@ -193,6 +203,19 @@ def operating_parts(question: str, tools: list[Tool], intents: list[IntentClause
         # 模型只能指出一个逐字完整的子句。它提供意图分类，不能提供新条件或挪用其他意图的条件。
         hinted: list[Tool] = list(dict.fromkeys(item.tool for item in intents if item.quote.strip() == part))
         assigned = known or (hinted if len(hinted) == 1 else [])
+        parsed = local_route(part, None)
+        conditions = {field for field in ("basis", "include_expedite") if getattr(parsed, field) is not None}
+        if order_candidates(part) or re.search(REGION, part):
+            conditions.add("object")
+        if MONTH.search(part) or UNSUPPORTED_PERIOD.search(part):
+            conditions.add("month")
+        if not assigned and conditions and SHARED.search(part):
+            shared_parts.append(part)
+            continue
+        if not assigned and "margin" in identified and (
+            parsed.compare or conditions and conditions <= {"basis", "include_expedite"}
+        ):
+            assigned = ["margin"]
         selected: list[Tool] = [tool for tool in assigned if tool in phrases]
         if selected:
             if part.strip().startswith(("加上", "连同")) and not re.search(REGION, part):
@@ -200,10 +223,13 @@ def operating_parts(question: str, tools: list[Tool], intents: list[IntentClause
                 if shared:
                     part = shared[0] + part
             active = selected
-        elif len(tools) > 1 and (order_candidates(part) or re.search(REGION, part) or UNSUPPORTED_PERIOD.search(part)):
+        elif assigned:
+            active, pending, previous = [], [], ""
+            continue
+        elif len(identified) > 1 and conditions:
             # 无法归属的条件不附到前一项，也不交给模型默认的全量路径。
             active, pending = [], []
-            undecided_scope = True
+            undecided_scope.update(conditions)
             continue
         for tool in active:
             phrases[tool].extend([*pending, part])
@@ -214,7 +240,7 @@ def operating_parts(question: str, tools: list[Tool], intents: list[IntentClause
         previous = part
     if len(tools) == 1 and not phrases[tools[0]]:
         phrases[tools[0]].extend(pending)
-    return {tool: "，".join(parts) for tool, parts in phrases.items()}, undecided_scope
+    return {tool: "，".join([*parts, *shared_parts]) if parts else "" for tool, parts in phrases.items()}, undecided_scope
 
 
 def local_route(question: str, action: Action | None) -> Route:
@@ -232,8 +258,8 @@ def local_route(question: str, action: Action | None) -> Route:
     requested_region = re.search(rf"(?:请给我|请核|查|核对|给我)\s*({REGION})", question)
     regions = set(re.findall(REGION, question))
     region = requested_region[1] if requested_region else next(iter(regions)) if len(regions) == 1 else None
-    previous = bool(re.search(r"上月|上个自然月", question))
-    current = bool(re.search(r"本月|这个月", question))
+    months = {value.startswith("上") for value in MONTH.findall(question)}
+    previous, current = True in months, False in months
     pair = MONTH_PAIR.search(question)
     basis = (
         "invoice" if "开票" in question else
@@ -313,6 +339,8 @@ def authorize_plan(
     business: list[Tool] = [tool for tool in BUSINESS_TOOLS if tool in route.tools]
     parts, undecided_scope = operating_parts(form.question, business, route.intents)
     limitations: list[str] = []
+    if undecided_scope or any(tool not in business for part in CLAUSES.split(form.question) for tool in business_tools(part)):
+        limitations.append(UNCLEAR)
     allowed = [tool for tool in route.tools if tool != "draft_stop" and context.allows(TOOLS[tool][0])]
     if any(tool not in allowed for tool in route.tools if tool != "draft_stop"):
         limitations.append(OMITTED)
@@ -337,7 +365,9 @@ def authorize_plan(
         keys = set(order_candidates(part))
         regions = set(re.findall(REGION, part))
         previous = prior_routes[tool]
+        months = {value.startswith("上") for value in MONTH.findall(part)}
         if (len(keys) > 1 or len(regions) > 1 or UNSUPPORTED_PERIOD.search(part)
+                or len(months) > 1 and not MONTH_PAIR.search(part)
                 or (scope.comparison_month is not None and (tool != "margin" or scope.month == scope.comparison_month))
                 or (len(business) > 1 and not part and not previous)):
             limitations.append(UNCLEAR)
@@ -350,7 +380,10 @@ def authorize_plan(
                 and not (field == "order_no" and scope.region is not None)
                 and not (field == "region" and scope.order_no is not None)
             })
-        if undecided_scope and not (scope.order_no or scope.region or scope.month):
+        if ("object" in undecided_scope and not (scope.order_no or scope.region)
+                or "month" in undecided_scope and not scope.month
+                or tool == "margin" and any(getattr(scope, field) is None
+                    for field in undecided_scope & {"basis", "include_expedite"})):
             limitations.append(UNCLEAR)
             continue
         scopes[tool] = scope.model_copy(update={"tools": [tool]})

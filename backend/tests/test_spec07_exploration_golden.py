@@ -13,10 +13,12 @@ from time import perf_counter
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from knowledge_qa_support import recognized
 from sqlalchemy import event, text, update
 
 from app.core.policy import background_web_context
+from app.spec07_ports import MarginQuery
 from tests.sqlite_case_template import wait_for_template_indexes
 from tests.test_ontology_mapping_contract import land_sheet
 from tests.test_spec07_exploration_protected import PLAN, QUERY, Site, business_writes, sandbox
@@ -35,6 +37,7 @@ from tests.test_system_contract import (
 
 DATA = Path(__file__).resolve().parents[1] / "evals" / "exploration"
 pytestmark = [pytest.mark.slow, pytest.mark.system_postgres]
+ACTORS = {"finance": "财务总监", "sales": "销售专员", "chair": "老板"}
 
 
 def load(path: Path):
@@ -141,7 +144,10 @@ def seed_batches(case: Site, rows: list, day: date, departments: dict[str, int],
     for table, (columns, values) in sources.items():
         batch = land_sheet(case.client, case.admin, table, columns.split(), values)
         rows_by_source[f"raw_{table}"] = {row[0]: (batch, index) for index, row in enumerate(values, 1)}
-    return {"rows": rows_by_source, "regions": {order[2]: order[1] for order, _ in scoped}}
+    keys = {order[2] for order, _ in scoped}
+    return {"rows": rows_by_source, "regions": {order[2]: order[1] for order, _ in scoped},
+            "business_day": day, "sales_region": "east",
+            "margin_period_orders": {day.replace(day=1).isoformat(): keys, None: keys}}
 
 
 def seed_costs(case: Site, rows: list, *, plant: str) -> None:
@@ -352,8 +358,7 @@ def decode_reply(body: JsonObject, planned: JsonObject, docs: dict[int, JsonObje
 
 
 def gather(case: Site, questions: list, docs: dict[int, JsonObject], calls: Counter[str]) -> list[JsonObject]:
-    roles = {"finance": "财务总监", "sales": "销售专员", "chair": "老板"}
-    auth = {actor: case.sign_in(roles[actor]) for actor in {item["actor"] for item in questions}}
+    auth = {actor: case.sign_in(ACTORS[actor]) for actor in {item["actor"] for item in questions}}
     results = []
     previous: dict[str, str] = {}
     for item in questions:
@@ -433,7 +438,20 @@ def numeric_equal(key: str, wanted, actual, *, phase1: bool) -> bool:
         return False
 
 
-def check_parameters(row: JsonObject, target: dict, status: str) -> bool:
+def period_window(day: date, target: dict) -> tuple[str | None, str | None]:
+    current = day.replace(day=1)
+    selected = target.get("month") or ("current" if target.get("comparison") else None)
+    months = {"current": current, "previous": (current - timedelta(days=1)).replace(day=1)}
+    period = months.get(selected)
+    if period is None:
+        return None, None
+    comparison = None
+    if target.get("comparison"):
+        comparison = months.get(target.get("comparison_month")) or (period - timedelta(days=1)).replace(day=1)
+    return period.isoformat(), comparison.isoformat() if comparison else None
+
+
+def check_parameters(row: JsonObject, target: dict, status: str, day: date) -> bool:
     plan = row.get("plan", [])
     executed = row.get("executed", [])
     if status in {"data_gap", "scope_denied", "schema_rejected"}:
@@ -443,18 +461,14 @@ def check_parameters(row: JsonObject, target: dict, status: str) -> bool:
         return False
     for step in plan:
         tool = step["tool"]
+        if step["business_date"] != day.isoformat():
+            return False
         if tool in {"receivables", "delivery", "margin"}:
             for key in ("region", "order_no"):
                 if step.get(key) != target.get(key):
                     return False
-            expected_month = target.get("month")
-            if expected_month is not None:
-                day = date.fromisoformat(step["business_date"]).replace(day=1)
-                if expected_month == "previous":
-                    day = (day - timedelta(days=1)).replace(day=1)
-                if step.get("period") != day.isoformat():
-                    return False
-            elif step.get("period") is not None:
+            period, comparison = period_window(day, target)
+            if step.get("period") != period or tool == "margin" and step.get("comparison_period") != comparison:
                 return False
         if tool == "margin" and any(
             key in target and step.get(key) != target[key] for key in ("basis", "include_expedite", "comparison")
@@ -465,7 +479,7 @@ def check_parameters(row: JsonObject, target: dict, status: str) -> bool:
     return True
 
 
-def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origins: dict) -> bool:
+def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origins: dict, *, witnesses=None) -> bool:
     relevant = tools.intersection({"receivables", "delivery", "margin"})
     sources = row.get("business_sources", [])
     if not relevant:
@@ -475,10 +489,12 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
         number for number, region in origins["regions"].items()
         if (not target.get("order_no") or target["order_no"] == number)
         and (not target.get("region") or regions.get(target["region"]) == region)
+        and (target.get("actor") != "sales" or origins.get("sales_region") == region)
     }
     proven = set()
-    aggregate_periods = set()
-    margin = next((step for step in row.get("executed", []) if step["tool"] == "margin"), {})
+    aggregates = {}
+    period, comparison = period_window(origins["business_day"], target)
+    expected_periods = {period, comparison} if comparison is not None else {period}
     for item in sources:
         kind, field = item["source"], item.get("field")
         if kind in {"contracts", "sales_order", "raw_contracts", "raw_sales_orders"}:
@@ -496,17 +512,23 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
             proven.add({"contracts": "receivables", "sales_order": "delivery"}.get(kind, "margin"))
         elif kind == "margin_aggregate":
             query = item.get("query")
-            if not isinstance(query, dict) or field != "authorized_query" or not item.get("record_id"):
+            identity = item.get("record_id")
+            if (not isinstance(query, dict) or field != "authorized_query" or not isinstance(identity, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", identity)):
                 return False
-            expected_periods = {margin.get("period")}
-            if margin.get("comparison_period") is not None:
-                expected_periods.add(margin["comparison_period"])
-            period = query.get("period")
-            if (any(query.get(key) != margin.get(key) for key in ("order_no", "region", "basis", "include_expedite"))
-                    or not isinstance(period, (str, type(None))) or period not in expected_periods
-                    or item.get("policy_version") != margin.get("policy_version") or item.get("orders") != len(allowed)):
+            anchor_period = query.get("period")
+            if not isinstance(anchor_period, (str, type(None))) or anchor_period not in expected_periods:
                 return False
-            aggregate_periods.add(period)
+            scope_keys = origins["margin_period_orders"].get(anchor_period, set()) & allowed
+            authorized = witnesses.get(anchor_period) if witnesses is not None else None
+            if (query.get("order_no") != target.get("order_no") or query.get("region") != target.get("region")
+                    or any(key in target and query.get(key) != target[key] for key in ("basis", "include_expedite"))
+                    or item.get("orders") != len(scope_keys) or not scope_keys or anchor_period in aggregates
+                    or not authorized or (identity, item.get("policy_version")) != authorized
+                    or identity in aggregates.values()):
+                return False
+            aggregates[anchor_period] = identity
+            proven.add("margin")
         elif kind in {"margin_cost", "margin_order_basis", "margin_red_basis", "margin_snapshot"}:
             identity = item.get("record_id")
             required = {
@@ -519,10 +541,25 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
                 return False
         else:
             return False
-    required_aggregates = {margin.get("period")} if "margin" in relevant and not target.get("order_no") else set()
-    if "margin" in relevant and margin.get("comparison_period") is not None:
-        required_aggregates.update((margin.get("period"), margin["comparison_period"]))
-    return relevant <= proven and required_aggregates <= aggregate_periods
+    required_aggregates = expected_periods if "margin" in relevant and (not target.get("order_no") or comparison) else set()
+    return relevant <= proven and required_aggregates <= aggregates.keys()
+
+
+def reference_witnesses(case: Site, actor: str, target: dict, day: date) -> dict:
+    """用独立角色、范围和期间重取 S2 出处。题目数值和期间分母仍取合成真值。"""
+    period, comparison = period_window(day, target)
+    references = {}
+    with case.app.state.session_factory() as db:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        context = background_web_context(db, case.id, case.account(ACTORS[actor])["user_id"])
+        for selected in (period, comparison) if comparison else (period,):
+            query = MarginQuery(order_no=target.get("order_no"), region=target.get("region"),
+                                period=date.fromisoformat(selected) if selected else None,
+                                basis=target.get("basis"), include_expedite=target.get("include_expedite"))
+            result = case.app.state.margin.query(db, context, query)
+            references[selected] = next(((row["record_id"], result.policy_version) for row in result.evidence
+                                         if row.get("source") == "margin_aggregate"), None)
+    return references
 
 
 NARRATIVE_SLOTS = {
@@ -555,7 +592,9 @@ def narrative_matches(values: dict, units: dict, answer: str) -> bool:
     }
 
 
-def score(results: list, expected: list, scope_expected: dict, origins: dict, *, phase1: bool, controlled: bool) -> tuple[list, Counter]:
+def score(
+    results: list, expected: list, scope_expected: dict, origins: dict, *, phase1: bool, controlled: bool, witnesses: dict,
+) -> tuple[list, Counter]:
     rows = {row["id"]: row for row in results}
     counts: Counter = Counter(questions=len(expected))
     checks = []
@@ -571,7 +610,7 @@ def score(results: list, expected: list, scope_expected: dict, origins: dict, *,
             tools = PHASE1_ROUTES.get(phase_route, set())
         else:
             tools = set(item["tools"])
-        parameters_ok = check_parameters(row, scope_expected[item["id"]], target)
+        parameters_ok = check_parameters(row, scope_expected[item["id"]], target, origins["business_day"])
         route_ok = route == tools and parameters_ok
         status = row.get("status")
         refusal = target in {"scope_denied", "schema_rejected", "data_gap"}
@@ -584,7 +623,9 @@ def score(results: list, expected: list, scope_expected: dict, origins: dict, *,
         )
         source_ok = set(item["sources"]) == set(row.get("sources", [])) and row.get("anchors_valid") is True
         if not refusal:
-            source_ok = source_ok and valid_business_sources(row, scope_expected[item["id"]], tools, origins)
+            source_ok = source_ok and valid_business_sources(
+                row, scope_expected[item["id"]], tools, origins, witnesses=witnesses.get(item["id"], {}),
+            )
         correctness = {}
         for code, wanted in item["values"].items():
             key = PHASE1_NAMES[code] if phase1 else code
@@ -659,15 +700,26 @@ def test_spec07_exploration_golden(
         results = gather(case, questions, docs, calls)
         assert business_writes(other) == foreign_before
 
-    # 执行出口成功保存后，评分才接触独立预期。
-    target = Path(getenv("MAKB_EXPLORATION_REPORT_DIR") or tmp_path) / f"{mode}-{sample}"
-    target.mkdir(parents=True, exist_ok=True)
-    (target / "results.json").write_text(dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    expected = load(folder / "expected.json")
-    assert [row["id"] for row in questions] == [row["id"] for row in expected]
-    scopes = load(DATA / "scope-oracle.json")[sample]
-    assert set(scopes) == {row["id"] for row in expected}
-    checks, counts = score(results, expected, scopes, origins, phase1=sample == "phase1", controlled=mode == "controlled")
+        # 收集出口写盘后，才用冻结预期和原角色核实所回锚点。评分使用原分母。
+        target = Path(getenv("MAKB_EXPLORATION_REPORT_DIR") or tmp_path) / f"{mode}-{sample}"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "results.json").write_text(dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        expected = load(folder / "expected.json")
+        assert [row["id"] for row in questions] == [row["id"] for row in expected]
+        scopes = load(DATA / "scope-oracle.json")[sample]
+        assert set(scopes) == {row["id"] for row in expected}
+        witnesses = {}
+        for item, question in zip(expected, questions, strict=True):
+            scope = scopes[item["id"]]
+            scope["actor"] = question["actor"]
+            if (item["status"] in {"ok", "partial"} and
+                    (item.get("route") in {"margin", "mix"} or "margin" in item.get("tools", []))):
+                try:
+                    witnesses[item["id"]] = reference_witnesses(case, question["actor"], scope, origins["business_day"])
+                except HTTPException:
+                    witnesses[item["id"]] = {}
+    checks, counts = score(results, expected, scopes, origins, phase1=sample == "phase1", controlled=mode == "controlled",
+                           witnesses=witnesses)
     (target / "score.json").write_text(dumps(
         {"mode": mode, "model": model, "sample": sample, "counts": counts, "checks": checks},
         ensure_ascii=False, indent=2,
@@ -695,6 +747,8 @@ def test_spec07_exploration_supplemental_operating_journey(
         {"id": "S04", "actor": "finance", "question": "查 TERMS 机密补充协议的保密底价条款。"},
         {"id": "S05", "actor": "sales", "question": "查 TERMS 机密补充协议的保密底价条款。"},
     ]
+    scopes = [{"order_no": "HX-SO-CASH-A", "month": "previous", "comparison": True, "basis": basis,
+               "include_expedite": True} for basis in ("contract", "invoice")]
     with open_client() as client:
         case = sandbox(client, admin_token(client, isolated_env), "hx-explore-supplement")
         assert case.app.state.database_engine.dialect.name == "postgresql"
@@ -704,6 +758,8 @@ def test_spec07_exploration_supplemental_operating_journey(
                     "保密底价验收专用锚点 731.25 元/件。", "保密底价验收专用锚点", True]
         docs = seed_documents(case, [document], plant="poc-a")
         rows = gather(case, questions, docs, calls)
+        day = date.fromisoformat(case.seed["business_date"])
+        references = [reference_witnesses(case, "chair", scope, day) for scope in scopes]
     directory = Path(getenv("MAKB_EXPLORATION_REPORT_DIR") or tmp_path) / f"{mode}-supplemental"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "results.json").write_text(dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -715,6 +771,13 @@ def test_spec07_exploration_supplemental_operating_journey(
     assert Decimal(first["values"]["margin_change"]) == Decimal(-45000)
     assert "加急费减少毛利" in first["answer"]
     assert Decimal(follow["values"]["margin_change"]) == Decimal(-45000)
+    # 华兴固定旅程两本封存账均包含该唯一订单。比较用的期间和分母独立于接口回显。
+    periods = period_window(day, scopes[0])
+    origins = {"business_day": day, "regions": {"HX-SO-CASH-A": "east"},
+               "margin_period_orders": {period: {"HX-SO-CASH-A"} for period in periods}}
+    for row, expected, verified in zip((first, follow), scopes, references, strict=True):
+        aggregates = [item for item in row["business_sources"] if item["source"] == "margin_aggregate"]
+        assert valid_business_sources({"business_sources": aggregates}, expected, {"margin"}, origins, witnesses=verified)
     [scope] = follow["executed"]
     assert scope["order_no"] == "HX-SO-CASH-A" and scope["basis"] == "invoice"
     assert inbox["draft"]["action"] == "pause_shipment" and inbox["draft"]["order_no"] == "HX-SO-CASH-A"

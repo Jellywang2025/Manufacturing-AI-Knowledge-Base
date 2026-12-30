@@ -40,6 +40,7 @@ class ExplorationAsset(Base):
         Index("ix_exploration_asset_page", "workspace_id", "actor_id", "updated_at", "id"),
         Index("ix_exploration_asset_status", "workspace_id", "actor_id", "status", "updated_at", "id"),
         Index("ix_exploration_monitor_due", "kind", "status", "next_run_at", "id"),
+        Index("ix_exploration_monitor_origin", "originating_session_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -56,6 +57,14 @@ class ExplorationAsset(Base):
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_run_status: Mapped[str | None] = mapped_column(String(16))
+    originating_session_id: Mapped[str | None] = mapped_column(String(64))
+    save_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+
+
+class MonitorRevocation(Base):
+    __tablename__ = "exploration_monitor_revocation"
+
+    identifier: Mapped[str] = mapped_column(String(64), primary_key=True)
 
 
 class AssetEvent(Base):
