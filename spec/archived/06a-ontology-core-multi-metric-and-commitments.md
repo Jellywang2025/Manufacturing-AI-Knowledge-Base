@@ -22,8 +22,8 @@
      - 独立建模「对外交付承诺」，严格隔离「供应商确认交期 / 工厂预计完工日 / 物流在途日 / 客户收货承诺日」四日；支持销售/计划专员登记客户主动改期为「协商变更（保留原承诺日对比，不判我方违约）」及部分发货分段进度展示；
      - 在 `otc_domain_pack` 中拆清「签约客户（合同责任方）」「联系人/经办人（有时效，离职不改历史合同主体）」「付款主体（支持第三方代付）」；财务专员处理第三方代付时，支持一笔银行流水凭依据拆单认领至多张合同、分摊合计不超实到金额、按唯一流水号硬防重复核销；预留「一单多品订单行」扩展对象位；同步在「华兴精密机械」一键沙箱中补齐该交付承诺与第三方代付数据。
 - **延后处理**：
-  - 知识中心规则库（M3）/指导书库（M4）、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../implement/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
-  - 外部主流系统受控动作、透明三步举一反三、订单毛利副场景与迁厂包 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
+  - 知识中心规则库（M3）/指导书库（M4）、独立 Harness、双实例 STOP 提案卡与飞书/钉钉/企微三平台组织同步及聊天窗直批 → 见 [Spec-06b](../archived/06b-rules-harness-hitl-and-im-sso.md)（`0.0.6b`）；
+  - 外部主流系统受控动作、透明三步举一反三、订单毛利副场景与迁厂包 → 见 [Spec-07](../implement/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
 引用术语与决策：[PRD-v2](../../docs/PRD-v2.md)、[ADR-0006](../../docs/adr/0006-ontology-core-harness-and-event-driven-hitl.md)、[Tech Lock](../../docs/tech-lock.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)。
 

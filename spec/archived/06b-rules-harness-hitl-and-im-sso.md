@@ -2,7 +2,8 @@
 
 - 名称：`rules-harness-hitl-and-im-sso`
 - 版本：`0.0.6b`
-- 状态 `implement`
+- 状态 `archived`（技术交付已完成，上线前真机联调待执行）
+- 交付基线：[PR #58](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/58) 合入 `main`，提交 [`ce8b4328f69e84aecf4efc012306aaa8592c1fa2`](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/commit/ce8b4328f69e84aecf4efc012306aaa8592c1fa2)。
 - 确认记录：2026-12-15 老板确认桌 1（`D1.2/1.3/1.4`）、桌 2（`D2.2/2.3`）、桌 6（`D6.1`）、专家会诊（`EX-A3/A4`、`EX-B2/B3`）与 [PRD-v2](../../docs/PRD-v2.md)；2026-12-18 老板确认 **「FDE 起草建构 → 老板一键激活推行」**、**飞书/钉钉/企微三平台组织架构只读同步 + 聊天窗内直接弹窗拍板**，并将原 `Spec-06` 拆小为 `06a/06b` 以提升交付速度。
 
 ## 目标和范围
@@ -25,7 +26,7 @@
      - **聊天窗口内轻交互直批（尽量少登系统）**：统一消息通知出口全覆盖 **飞书互动卡片、钉钉互动卡片、企业微信交互型模板卡片**，支持责任人在聊天窗口内**直接点按钮或拉起轻弹窗完成拍板（批准生效 / 填理由驳回 / 选到期日本单特批）**，后端校验身份与新鲜度后原地刷新卡片回执；仅查完整水印合同原件时免密拉起系统页面；
      - 落地 HITL **历史回放态**与**影子运行态**（严格隐藏事后信息、只出建议对比人工不打扰业务），交付第 3 套 Golden Eval（**HITL 历史回放集 ≥ 30 笔单据含第 4 组对照，误触发 = 0%**）。
 - **延后处理**：
-  - 外部主流 ERP/OA/MES 受控动作兼容包与 M6 异常补偿台账、透明三步举一反三、订单毛利副场景与单厂脱敏迁厂包 → 见 [Spec-07](../planned/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
+  - 外部主流 ERP/OA/MES 受控动作兼容包与 M6 异常补偿台账、透明三步举一反三、订单毛利副场景与单厂脱敏迁厂包 → 见 [Spec-07](../implement/07-external-actions-free-exploration-and-margin-pack.md)（`0.0.7`）。
 
 引用术语与决策：[PRD-v2](../../docs/PRD-v2.md)、[ADR-0006](../../docs/adr/0006-ontology-core-harness-and-event-driven-hitl.md)、[ADR-0007](../../docs/adr/0007-four-container-worker-tech-lock-and-eval-governance.md)、[Tech Lock](../../docs/tech-lock.md)、[65 项追踪总账](../../docs/review/02-v2-traceability-ledger.md)。
 
@@ -114,3 +115,17 @@
 | S3 | `0031_im_identity_and_replay` | `0030_harness_outbox` |
 
 沿用 `0027`/`0028` 的业务数据降级保护。用真实 PG 验证基线带数据升级、空表可降级、有业务数据拒绝降级且零部分删改。升级前备份，有业务数据时采用前向修复或经批准的备份恢复。编号调整须由父会话重新冻结后派发。
+
+## 0.0.6b 交付与验收归档
+
+[PR #58](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/58) 已合入 `main`，合入 SHA `ce8b4328f69e84aecf4efc012306aaa8592c1fa2`。[Milestone `0.0.6b`（#8）](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/milestone/8) 及下列三张工单均已关闭。Alembic 从 `0028_otc_commitments_and_claims` 经 `0029_knowledge_rule_assets`、`0030_harness_outbox` 顺接至唯一头 `0031_im_identity_and_replay`。
+
+| 切片与工单 | 归档证据 |
+| --- | --- |
+| S1 / AC-01 · [#55](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/55) | 规则与指导书激活、特批与三类十万行历史台账通过。 |
+| S2 / AC-02 · [#56](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/56) | 回款与重点订单双实例、统一收件箱、入箱与单会话处置通过，两类 Web/Web 共 200 对记录真实 PostgreSQL 锁等待及唯一业务写入。 |
+| S3 / AC-03 · [#57](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/issues/57) | 三平台合成协议 POC 43/43。红灯交接 `e2dbcfbf650debad0936deac0d669d5b5c4a2d49`，校准后版本 `55386b732f0bce294c7e5f9ecfc715ad006d7998`。四容器及安装版 Chrome 验证采用受控平台响应。Web/IM 300 对有真实 PG 等锁证据。HITL 回放与影子各 36 笔，方向一致 36/36，误触发、重复和过期误执行各 0/36。 |
+
+- 独立 `Codex gpt-6.2-sol ultra` 跨模块终审在固定候选 `c2827c9946a8a36155cbdb6ca1baa1a1a2f49f7b` 得出 **PASS（0 P0 / 0 P1 / 0 P2）**。合入前 `aad8895d2ad4c95ec904171734ce261e825b74db` 修复导入边界，定向复验 62 项通过，23 项按独占 PG 条件跳过。首败和重试留在 PR 正文。最终 PR 检查共 20 项，17 项成功、3 项条件跳过，含全量后端慢检成功。[PR #58 检查记录](https://github.com/Jellywang2025/Manufacturing-AI-Knowledge-Base/pull/58/checks)
+- **上线前真机联调 `not-run`**。飞书、钉钉、企业微信各 4 项客户端界面交互（原卡批准、驳回理由、任意特批到期日、原卡刷新）共 12 项，另有 3 项真实租户 OAuth。按[上线前真机联调清单](../../docs/agents/spec-06b-contracts.md#上线前真机联调清单)在授权隔离租户验收。产品协议与业务通过证据基于受控平台响应。
+- 逐项业务范围与后续版本职责回填至[追踪总账](../../docs/review/02-v2-traceability-ledger.md#006b-验收记录)。
