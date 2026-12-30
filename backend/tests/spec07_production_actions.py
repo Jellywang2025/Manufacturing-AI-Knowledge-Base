@@ -16,6 +16,7 @@ from app.modules.external_actions.versions import stamp
 from tests.spec07_production import Auth, Case
 from tests.spec07_production_locks import Lab, lab, one_effect, sample_orders  # noqa: F401
 from tests.spec07_samples import PAIR, Samples, compete
+from tests.test_spec07_actions_perf import seed_ledgers
 from tests.test_system_contract import API, assert_status, headers
 
 ROOT = f"{API}/external-actions"
@@ -102,7 +103,8 @@ def test_external_gateway(lab: Lab, delayed: bool) -> None:  # noqa: F811
     else:
         budgets.update(ack=CALL)
     samples = Samples(lab.folder, "timeout" if delayed else "normal", budgets, smoke=lab.smoke)
-    numbers = sample_orders(lab, seed, samples.count, "WAIT" if delayed else "SEND")
+    # 财务专员仅有本部门原单权限，查证和补办均使用其当前可见的原单。
+    numbers = sample_orders(lab, seed, samples.count, "WAIT" if delayed else "SEND", owner="财务专员")
 
     def hold(db: Session) -> None:
         identity = int(stamp([ws, "request", number])[:8], 16) - 2**31
@@ -140,6 +142,46 @@ def test_external_gateway(lab: Lab, delayed: bool) -> None:  # noqa: F811
                 assert result["created"] == 1 and run["status"] == "completed"
                 assert run["steps"][0]["receipt_no"] == "wire-" + run["steps"][0]["external_no"]
     samples.check()
+
+
+def test_external_ledger_pages(lab: Lab) -> None:  # noqa: F811
+    """用真实回放单的映射和部门建样，另外混入同号空间与不可见部门。"""
+    seed = lab.seed()
+    ws = seed["workspace"]["id"]
+    foreign = lab.seed()["workspace"]["id"]
+    chair = lab.as_role(seed, "老板")
+    finance = lab.as_role(seed, "财务专员")
+    sales = lab.get(f"{API}/auth/me", lab.as_role(seed, "销售专员"))
+    edge = Path(os.environ["MAKB_07_EDGE"])
+    step = configure(lab, ws, chair, (edge / "wire.bearer").read_text(encoding="ascii").strip())
+    control = lab.get(CONTROL, chair)
+    changed = lab.client.put(CONTROL, headers=chair, json={
+        "version": control["version"], "mode": "replay", "halted": False,
+    })
+    assert_status(changed, 200)
+    response = lab.client.post(RUNS, headers=chair, json={
+        "order_no": "HX-SO-CASH-A", "idempotency_key": "ledger-seed", "steps": [step],
+    })
+    assert_status(response, 202)
+    seed_ledgers(lab.db, ws, foreign, sales, response.json()["id"])
+    for route, start, status in (("runs", 100_000, "completed"), ("compensations", 200_000, "compensation")):
+        for name, offset, keyword in (("first", 0, ""), ("query", 0, "SA-S1-LOAD-"), ("page", 50_000, "")):
+            group = Samples(lab.folder, f"{route}-{name}", {"page": (.8, .95, 1.)}, smoke=lab.smoke)
+            for index in range(group.count):
+                with group.trial(index) as sample:
+                    begin = perf_counter()
+                    result = lab.client.get(f"{ROOT}/{route}", headers=finance, params={
+                        "q": keyword, "status": status, "limit": 20, "offset": offset,
+                    })
+                    assert_status(result, 200)
+                    page = result.json()
+                    sample.update(page=perf_counter() - begin, workspace=ws, total=page["total"])
+                    assert page["total"] == 100_000
+                    assert [item["order_no"] for item in page["items"]] == [
+                        f"SA-S1-LOAD-{number:06d}" for number in range(start-offset, start-offset-20, -1)
+                    ]
+                    assert all(len(item["steps"]) == 1 and item["status"] == status for item in page["items"])
+            group.check()
 
 
 def test_breaker_while_submitting(lab: Lab) -> None:  # noqa: F811

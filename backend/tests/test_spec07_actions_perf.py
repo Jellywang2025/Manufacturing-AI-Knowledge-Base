@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.infra.raw_warehouse import RawWorkspace
 from app.infra.worker_queue import utc_now
@@ -35,23 +36,25 @@ def setting(name: str, default: int) -> int:
 
 
 def seed_ledgers(
-    case: Case,
+    sessions: sessionmaker[Session],
+    workspace: int,
+    foreign: int,
+    profile: dict[str, Any],
     run_id: int,
     *,
     rows: int = 100_000,
 ) -> None:
     """两个台账各 rows 条，财务可见。额外加入另一部门及另一空间的业务记录。"""
-    profile = accepted(case.client.get(f"{API}/auth/me", headers=case.login("销售专员")), 200)
-    with case.app.state.session_factory.begin() as db:
+    with sessions.begin() as db:
         source = db.scalars(
-            select(Run).where(Run.id == run_id, Run.workspace_id == case.site)
+            select(Run).where(Run.id == run_id, Run.workspace_id == workspace)
         ).one()
         prior = db.get_one(IngestionBatch, source.source_batch)
-        raw = RawWorkspace(db.connection(), case.site)
+        raw = RawWorkspace(db.connection(), workspace)
         columns = tuple(raw.columns(prior.target_table))
         total = rows * 2 + 5
         batch = IngestionBatch(
-            workspace_id=case.site,
+            workspace_id=workspace,
             source_system=prior.source_system,
             target_table=prior.target_table,
             sheet_name=prior.sheet_name,
@@ -82,7 +85,7 @@ def seed_ledgers(
             "batch": batch.id,
             "n": rows,
             "total": total,
-            "foreign": case.foreign,
+            "foreign": foreign,
             "department": profile["dept_id"],
             "owner": profile["user_id"],
         }
@@ -119,7 +122,7 @@ def seed_ledgers(
                    CASE WHEN r.status = 'compensation' AND s.position = 1 THEN r.source_owner ELSE NULL END, 1
             FROM external_run r
             JOIN external_step s ON s.run_id = :run
-            WHERE r.order_no LIKE 'SA-S1-LOAD-%'
+            WHERE r.source_batch = :batch AND r.order_no LIKE 'SA-S1-LOAD-%'
         """),
             args,
         )
@@ -138,7 +141,8 @@ def test_ac01_postgres_ledger_pages(case: Case) -> None:
     chair, finance = case.login("老板"), case.login("财务专员")
     control(case, chair, "replay")
     original = accepted(case.submit(chair, "s1-load-control", steps), 202)
-    seed_ledgers(case, original["id"], rows=rows)
+    profile = accepted(case.client.get(f"{API}/auth/me", headers=case.login("销售专员")), 200)
+    seed_ledgers(case.app.state.session_factory, case.site, case.foreign, profile, original["id"], rows=rows)
     engine = case.app.state.database_engine
     sql_count = 0
 
