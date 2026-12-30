@@ -113,7 +113,7 @@ def heading(excerpt: str, topics: set[str]) -> bool:
     if text.startswith("#") or REGISTERED.match(text):
         return True
     return bool(topics and len(text) <= 42 and not re.search(r"[，。；！？:：]", text)
-                and any(text.endswith((topic, topic + "条款")) for topic in topics))
+                and any(text.endswith((topic, topic + "条款", topic + "的合同", topic + "的协议")) for topic in topics))
 
 
 def anchors_for(
@@ -169,9 +169,10 @@ def anchors_for(
             if following and after and (is_heading or topics and excerpt.endswith(("，", "、"))):
                 continued = following[0]
                 new_section = re.match(r"\s*(?:第.{1,6}条|[一二三四五六七八九十\d]+[、.]|#|[^：:]{1,10}[:：])", continued)
-                if adjacent and not new_section and not TOPIC.search(continued):
+                describes_file = is_heading and excerpt.endswith(("的合同", "的协议"))
+                if adjacent and not new_section and (describes_file or not TOPIC.search(continued)):
                     if is_heading:
-                        if not re.search(r"(?:按|应|须|后|之日起|不得|元|[0-9]%|万分之)", continued):
+                        if not re.search(r"(?:按|应|须|后|之日起|不得|元|[0-9]%|万分之|记录|确认|约定)", continued):
                             continue
                         anchor = qa_material.Source(number, after, continued)
                     else:

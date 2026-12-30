@@ -420,13 +420,11 @@ def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
 
 
 def invoice_assignments(source: MarginWarehouse, parent: CTE, table: CTE, cutoff: date | None) -> CTE:
-    day = business_day(source, table.c.posted_on)
     if cutoff is not None:
-        table = select(*table.c, day.label("day")).where(
+        day = table.c.day
+        table = select(table).where(
             day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()),
         ).cte()
-    else:
-        table = select(*table.c, day.label("day")).cte()
     fields = [column.name for column in table.c if column.name != "number"]
     belongs = and_(parent.c.coherent == 1, parent.c.contract == table.c.contract,
                    linked_table(source, table.c.links, parent.c.origin))
@@ -450,6 +448,8 @@ def invoice_assignments(source: MarginWarehouse, parent: CTE, table: CTE, cutoff
 
 
 def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff: date | None = None) -> CTE:
+    # 截止日只筛本次归集，核红仍在完整的日期投影里找蓝字原件。
+    table = select(table, business_day(source, table.c.posted_on).label("day")).cte()
     original = table.alias("red_original")
     bills = invoice_assignments(source, parent, table, cutoff)
     known_number = func.nullif(bills.c.entry, "").is_not(None)
@@ -474,7 +474,7 @@ def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff
             known_number, ~unresolved, bills.c.cents < 0,
         ), bills.c.day))),
     ).cte()
-    blue_day = business_day(source, original.c.posted_on)
+    blue_day = original.c.day
     linked = select(
         original.c.entry, original.c.number, original.c.contract, original.c.witness,
         original.c.origin, original.c.batch, original.c.position, original.c.cents, blue_day.label("day"),
@@ -639,7 +639,9 @@ def period_rows(
 ) -> CTE:
     if period is None and start is None and end is None:
         return rows
-    day = business_day(source, rows.c.posted_on)
+    if "day" not in rows.c:
+        rows = select(rows, business_day(source, rows.c.posted_on).label("day")).cte()
+    day = rows.c.day
     normalized = func.concat(day, "")
     conditions = []
     if period is not None:
@@ -654,7 +656,8 @@ def period_rows(
 def totals(source: AnalyticsWarehouse, rows: CTE, *, require_date: bool) -> CTE:
     eligible = and_(rows.c.usable == 1, rows.c.cents.is_not(None))
     if require_date:
-        eligible = and_(eligible, business_day(source, rows.c.posted_on).is_not(None))
+        day = rows.c.day if "day" in rows.c else business_day(source, rows.c.posted_on)
+        eligible = and_(eligible, day.is_not(None))
     return select(
         rows.c.number,
         case((func.count() == func.count(case((eligible, rows.c.cents))), func.sum(rows.c.cents))).label("revenue"),

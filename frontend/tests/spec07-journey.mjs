@@ -56,6 +56,7 @@ try {
     const title = '华兴 · 华东损耗复核' + label;
     await button('保存为' + label).click();
     await page.getByRole('textbox', { name: '名称' }).fill(title);
+    if (kind === 'monitor') await page.getByRole('checkbox', { name: /委托系统每日/ }).check();
     const started = performance.now();
     const asset = await post('/exploration/assets', 201, () => button(/^保\s*存$/).click());
     const detail = await page.request.get(new URL('/api/v1/exploration/assets/' + asset.id, origin).href, {

@@ -110,6 +110,8 @@ def statement_budget(db: Session, deadline: float, *, read_only: bool = False) -
         if postgres:
             if read_only:
                 connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            # 多原单联表的短查询以交互时限为先。逐事务设置，不改变连接池的默认配置。
+            connection.exec_driver_sql("SET LOCAL jit = off")
             remaining = str(min(2900, max(1, int((deadline - perf_counter()) * 1000))))
             connection.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (remaining,))
         event.listen(connection, "before_cursor_execute", before_statement)

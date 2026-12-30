@@ -20,6 +20,7 @@ from sqlalchemy import event, text, update
 from app.core.policy import background_web_context
 from app.spec07_ports import MarginQuery
 from tests.sqlite_case_template import wait_for_template_indexes
+from tests.test_06b_im_security_contract import App, drain
 from tests.test_ontology_mapping_contract import land_sheet
 from tests.test_spec07_exploration_protected import PLAN, QUERY, Site, business_writes, sandbox
 from tests.test_system_contract import (
@@ -716,7 +717,7 @@ def test_spec07_exploration_golden(
         for item, question in zip(expected, questions, strict=True):
             scope = scopes[item["id"]]
             scope["actor"] = question["actor"]
-            if (item["status"] in {"ok", "partial"} and
+            if (item["status"] in {"ok", "partial", "pending_cost"} and
                     (item.get("route") in {"margin", "mix"} or "margin" in item.get("tools", []))):
                 try:
                     witnesses[item["id"]] = reference_witnesses(case, question["actor"], scope, origins["business_day"])
@@ -761,6 +762,16 @@ def test_spec07_exploration_supplemental_operating_journey(
         document = ["poc-a", "east", "TERMS-PRIVATE", "TERMS-PRIVATE:p1",
                     "保密底价验收专用锚点 731.25 元/件。", "保密底价验收专用锚点", True]
         docs = seed_documents(case, [document], plant="poc-a")
+        # 补充组包含本人待办。预先让生产扫描与队列生成原卡，再对只读问答独立观察写入。
+        chair = case.sign_in("老板")
+        scan = client.post(f"{API}/harness/scan", headers=chair)
+        assert_status(scan, 202)
+        assert scan.json()["queued"] > 0
+        drain(App(client, case.app, case.root_token))
+        inbox_before = client.get(f"{API}/harness/inbox", headers=chair, params={"kind": "proposal"})
+        assert_status(inbox_before, 200)
+        pending_ids = {row["proposal_id"] for row in inbox_before.json()["items"] if "approve" in row["actions"]}
+        assert pending_ids
         rows = gather(case, questions, docs, calls)
         day = date.fromisoformat(case.seed["business_date"])
         references = [reference_witnesses(case, "chair", scope, day) for scope in scopes]
@@ -785,7 +796,8 @@ def test_spec07_exploration_supplemental_operating_journey(
     [scope] = follow["executed"]
     assert scope["order_no"] == "HX-SO-CASH-A" and scope["basis"] == "invoice"
     assert inbox["draft"]["action"] == "pause_shipment" and inbox["draft"]["order_no"] == "HX-SO-CASH-A"
-    assert any(item["source"] == "proposal" for item in inbox["business_sources"])
+    assert any(item["source"] == "proposal" and item["record_id"] in pending_ids
+               for item in inbox["business_sources"])
     assert finance["sources"] == ["TERMS-PRIVATE:p1"] and finance["anchors_valid"]
     assert sales["status"] == "restricted" and sales["evidence_count"] == 0
     assert not sales["draft"] and not any(value is not None for value in sales["values"].values())

@@ -164,6 +164,8 @@ def report_rows(
     basis = query.basis or policy.basis
     include = policy.include_expedite if query.include_expedite is None else query.include_expedite
     workspace = source.context.selected_workspace()
+    # 签约日用于期间、收入和毛利等多个条件。在同一授权投影中解析一次。
+    original = select(original, business_day(source, original.c.signed_on).label("signed_day")).cte()
     condition = (
         (Cost.workspace_id == workspace) & (Cost.order_no == original.c.number)
         & (Cost.source_batch == original.c.batch) & (Cost.source_position == original.c.position)
@@ -172,7 +174,7 @@ def report_rows(
     base = original.outerjoin(Cost, condition)
     period = query.period.replace(day=1) if query.period else None
     closed = period is not None and period < business_date().replace(day=1)
-    day = business_day(source, original.c.signed_on)
+    day = original.c.signed_day
     cutoff = posting_cutoff(period, end)
     selected = case((day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()), original.c.contract_amount))
     source_count, source_witness = original.c.order_rows, original.c.order_witness
@@ -246,7 +248,7 @@ def report_rows(
         Cost.proposal_id, Cost.evaluated_fact, margin.label("profit"),
         (cast(margin, Numeric(38, 14)) / func.nullif(cast(revenue_amt, Numeric(38, 14)), 0)).label("rank_rate"),
     ).select_from(base)
-    ordered_day = business_day(source, original.c.signed_on)
+    ordered_day = day
     if period is not None:
         facts = facts.where(archived | (func.substr(func.concat(ordered_day, ""), 1, 7) == period.isoformat()[:7])
                             | ((source_count > 0) if basis != "contract" else false()))
@@ -415,6 +417,23 @@ def read_page(
 
 
 class Margin:
+    def preview(self, db: Session, context: PermissionContext, query: MarginQuery) -> MarginQuery:
+        """展示实际口径前先核对原单行域，无需运行金额汇总。"""
+        if context.is_fde_admin or not context.allows(READ):
+            raise HTTPException(403, "当前账号缺少毛利操作权限")
+        policy = get_policy(db, context.selected_workspace())
+        if query.policy_version is not None and query.policy_version != policy.version:
+            raise HTTPException(409, "毛利裁决已变化，请刷新后重算")
+        if query.order_no:
+            with warehouse(db, context) as source:
+                visible = orders(source, READ, number=query.order_no) if source is not None else None
+                if visible is None or db.scalar(select(visible.c.number).limit(1)) is None:
+                    raise HTTPException(404, "没有找到可见销售订单")
+        return query.model_copy(update={
+            "basis": query.basis or policy.basis, "policy_version": policy.version,
+            "include_expedite": policy.include_expedite if query.include_expedite is None else query.include_expedite,
+        })
+
     def query(self, db: Session, context: PermissionContext, query: MarginQuery) -> MarginResult:
         return get_result(db, context, query)
 

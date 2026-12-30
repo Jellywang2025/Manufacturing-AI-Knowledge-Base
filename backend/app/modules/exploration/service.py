@@ -218,6 +218,14 @@ class Exploration:
             # 查询授权的当前策略版本及其实际参数，覆盖无业务行而策略仍生效的情况。
             probe = query.model_copy(update={"limit": 1})
             try:
+                preview = getattr(margin, "preview", None)
+                if preview is not None:
+                    current: MarginQuery = preview(db, context, probe)
+                    scope = plan.for_tool("margin").model_copy(update={
+                        "basis": current.basis, "include_expedite": current.include_expedite,
+                    })
+                    return replace(plan, scopes=(plan.scopes or {}) | {"margin": scope},
+                                   policy_version=current.policy_version)
                 result = margin.query(db, context, probe)
             except HTTPException as error:
                 if error.status_code in {403, 404}:

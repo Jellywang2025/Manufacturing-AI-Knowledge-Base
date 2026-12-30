@@ -27,6 +27,7 @@ def test_number_and_subject_survive_presentation_request() -> None:
     ("合同约定的付款节点", "验收签字后付款。", "付款节点"),
     ("TERMS 机密补充协议保密底价", "保密底价验收专用锚点 731.25 元/件。", "保密底价"),
     ("# 违约金", "逾期按日收取万分之三。", "违约金"),
+    ("夹有操作指令的协议", "附件记录验收签字。", "夹有操作指令"),
 ])
 def test_heading_is_not_a_clause(title: str, body: str, topic: str) -> None:
     box = (0.1, 0.2, 0.7, 0.3)
