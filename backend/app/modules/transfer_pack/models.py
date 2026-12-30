@@ -1,0 +1,39 @@
+from datetime import datetime
+
+from pydantic import JsonValue
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.infra.db import Base
+from app.modules.system.models import utc_now
+
+
+class Transfer(Base):
+    __tablename__ = "transfer_pack_record"
+    __table_args__ = (
+        Index("ix_transfer_pack_history", "workspace_id", "created_at", "id"),
+        Index("ix_transfer_pack_status", "workspace_id", "status", "created_at", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"))
+    actor_id: Mapped[int] = mapped_column(ForeignKey("sys_user.id"))
+    kind: Mapped[str] = mapped_column(String(12))
+    status: Mapped[str] = mapped_column(String(16))
+    version: Mapped[int]
+    package: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    section_codes: Mapped[list[str]] = mapped_column(JSON)
+    baseline: Mapped[str | None] = mapped_column(String(64))
+    changes: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    conflicts: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    diff: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ConnectorTemplate(Base):
+    __tablename__ = "transfer_connector_template"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
+    code: Mapped[str] = mapped_column(String(120), primary_key=True)
+    definition: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
