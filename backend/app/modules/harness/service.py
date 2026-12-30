@@ -416,7 +416,9 @@ class Decisions:
             {"action": "reject", "label": "驳回并记录理由"},
         ]
         db.flush()
-        record(db, row, now, "created" if before is None else "merged", before)
+        # 助手草稿由来源审计和唯一创建事件留痕。未拍板时不写人工决定台账。
+        if kind != "assistant" or before is not None:
+            record(db, row, now, "created" if before is None else "merged", before)
         self.emit(db, row, "proposal.created" if before is None else "proposal.updated", now, {
             "version": row.version, "recipient_id": identifier,
         })

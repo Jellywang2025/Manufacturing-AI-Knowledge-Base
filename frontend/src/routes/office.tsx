@@ -31,6 +31,10 @@ export const officeRoutes = {
       api: ctx.api, transfer: ctx.libraryTransfer, hasWorkspace: Boolean(ctx.workspace), canRead: ctx.allows('knowledge:read'),
       canUseInbox: !ctx.wrongWorkspace && inboxPermissions.some(ctx.allows),
       canUseGuides: !ctx.wrongWorkspace && ctx.allows(rulesRead),
+      workspaceId: ctx.workspace?.id,
+      canExplore: !ctx.wrongWorkspace && !ctx.profile.is_fde_admin && ctx.allows('exploration:read'),
+      canSaveExploration: !ctx.wrongWorkspace && ctx.allows('exploration:save'),
+      canRegisterGap: !ctx.wrongWorkspace && ctx.allows('ingestion:gap:write'),
       stream: createQuestionStream(ctx.token, ctx.workspace?.id, ctx.logout, ctx.signal),
     })),
 };

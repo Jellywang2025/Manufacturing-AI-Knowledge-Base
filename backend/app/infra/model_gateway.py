@@ -1103,6 +1103,7 @@ class ModelGateway:
 
         try:
             with (
+                self._observe_sync("vision", "local-visual-hints-v1", config.model_name, key) as (usage, _),
                 httpx.Client(timeout=420, follow_redirects=False, trust_env=False) as client,
                 client.stream(
                     "POST",
@@ -1118,11 +1119,19 @@ class ModelGateway:
                     body.extend(part)
                     if len(body) > 64_000:
                         raise ValueError("视觉提示响应过大")
-            message = loads(body)["choices"][0]["message"]["content"]
-            if not isinstance(message, str) or contains_model_key(message, key):
-                raise TypeError("视觉提示响应格式无效")
-            return [{"text": message.strip()[:4000]}] if message.strip() else []
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+                result = loads(body)
+                message = result["choices"][0]["message"]["content"]
+                if not isinstance(message, str) or contains_model_key(message, key):
+                    raise TypeError("视觉提示响应格式无效")
+                # 仅记录实际返回的数字，缺失时沿用网关的未知用量语义。
+                counts = result.get("usage")
+                if isinstance(counts, dict):
+                    for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        count = counts.get(field)
+                        if type(count) is int and 0 <= count <= 2_147_483_647:
+                            usage[field] = count
+                return [{"text": message.strip()[:4000]}] if message.strip() else []
+        except (ModelUnavailable, KeyError, IndexError):
             raise ValueError("厂内视觉识别暂不可用，请继续人工核对") from None
 
     def test_connection(

@@ -25,6 +25,8 @@ from app.modules.analytics.router_overview import router as overview_router
 from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMISSIONS
 from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
+from app.modules.exploration import assembly as exploration
+from app.modules.external_actions import assembly as external_actions
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
 from app.modules.harness import assembly as harness
@@ -46,6 +48,7 @@ from app.modules.knowledge.recognition_queue import (
 )
 from app.modules.knowledge.review_router import router as review_router
 from app.modules.knowledge.router import router as knowledge_router
+from app.modules.margin import assembly as margin
 from app.modules.mcp_server.fde_tools import CATALOG as GOVERNANCE_MCP_TOOLS
 from app.modules.mcp_server.router import router as mcp_router
 from app.modules.mcp_server.router_fde import fde_protocol_router
@@ -59,6 +62,8 @@ from app.modules.rule_assets import assembly as rule_assets
 from app.modules.sandbox.router import router as sandbox_router
 from app.modules.system.router import router as system_router
 from app.modules.system.service import WorkspaceCreatedHook, initialize_system
+from app.modules.transfer_pack import assembly as transfer_pack
+from app.spec07_events import install_source_events
 
 
 class SecureApplication(FastAPI):
@@ -99,6 +104,10 @@ def create_app(
         | rule_assets.PERMISSIONS
         | harness.PERMISSIONS
         | im.PERMISSIONS
+        | external_actions.PERMISSIONS
+        | margin.PERMISSIONS
+        | transfer_pack.PERMISSIONS
+        | exploration.PERMISSIONS
         | ANALYTICS_PERMISSIONS
         | PLAYBOOK_PERMISSIONS
         | MCP_PERMISSIONS
@@ -181,12 +190,15 @@ def create_app(
     app.state.session_tokens = tokens
     app.state.login_guard = LoginGuard(settings)
     app.state.model_gateway = gateway
+    app.state.vision_observation_enabled = True
     app.state.storage_provider = storage
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
     app.state.audit_actions = AuditActionRegistry(
         module_actions=(
             rule_assets.AUDIT_ACTIONS | harness.AUDIT_ACTIONS | im.AUDIT_ACTIONS
+            | external_actions.AUDIT_ACTIONS | margin.AUDIT_ACTIONS | transfer_pack.AUDIT_ACTIONS
+            | exploration.AUDIT_ACTIONS
         ),
         enterprise_mcp_calls=TOOL_AUDIT_ACTIONS,
         governance_tools={
@@ -196,6 +208,11 @@ def create_app(
     rule_assets.install(app)
     harness.install(app)
     im.install(app)
+    external_actions.install(app)
+    margin.install(app)
+    transfer_pack.install(app)
+    exploration.install(app)
+    install_source_events(factory)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -224,6 +241,7 @@ def create_app(
     for router in (
         *ONTOLOGY_ROUTERS, *OTC_ROUTERS, *rule_assets.ROUTERS,
         *harness.ROUTERS, *im.ROUTERS,
+        *external_actions.ROUTERS, *margin.ROUTERS, *transfer_pack.ROUTERS, *exploration.ROUTERS,
     ):
         app.include_router(router, prefix="/api/v1")
     app.include_router(overview_router, prefix="/api/v1")

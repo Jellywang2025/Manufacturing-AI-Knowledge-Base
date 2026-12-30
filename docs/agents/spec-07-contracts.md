@@ -11,6 +11,8 @@
 - 各模块 `assembly.py` 提供 `ROUTERS`、`PERMISSIONS`、`AUDIT_ACTIONS`、`install(app: FastAPI) -> None`，沿用 06b。各片 `history_projection.py` 导出 `HISTORY_DETAILS`、`add_history(db, context, include, add)`，类别 business，前缀分别 `external_`、`margin_`、`transfer_`、`exploration_`。各模块 `sandbox.py` 提供 `stage(db, context, today, users, batches) -> None`，沿用 06b 形参，加入父事务。父会话在新建华兴空间完成 06b 种子后按上述顺序调用。无数据的模块可提供空种子。禁止演示自动外发。
 - 三个前端入口依次为 `/business/external-actions`、`/business/margin` 及既有全屏和抽屉。S1/S2 目录 `index.ts` 导出 `ExternalActionsPage`、`MarginPage`，收 `{context: PageContext}`。迁厂从原 `SystemSettings` 进入，保留原签名。S3 保留原对话壳组件接口。列表 `q,status,from,to,limit,offset` 按适用项过滤，`{items,total,limit,offset}` 稳定排序，筛选分页及详情可恢复，写后重取，兼顾失权和未保存编辑。
 
+父会话集成交界还包括原始批次完成、岗位失效及映射发布的事务通知，Worker 批量入队、模型网关视觉观测、业务对象图及保留编号、部署镜像、OTC 收货单位映射与演示数据、回款补录原单事件、IM 卡片详情、前端历史目录与公共 API。应用装配层组合端口，来源模块不反向导入下游业务。订单号、发票号和回款号均按现行物理映射解析，未能定位的变更不得退化为空键全厂重评。
+
 ## 共同守卫与处置
 
 - 沿用 06b 认证与业务空间。写入禁止额外字段，正整数 ID，十进制金额用字符串，时间带时区。成功默认 200，创建 201，入队 202。401 凭据无效，403 缺操作权，404 不可见对象，409 重复、旧版本、过期或须重算，422 非法输入，错误 `{detail: string}` 无敏感回显。MCP 沿用协议错误和工具拒绝。客户端不得指定可信空间、操作者、角色、外部已验证能力或审批结果。

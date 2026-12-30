@@ -38,6 +38,8 @@ const exceptionHistory = {
 const imHistory = {
   category: 'business', permission: 'fde', authorize: (profile: Profile) => profile.is_fde_admin,
 } as const;
+const actionHistory = { category: 'business', permission: 'external:read', actor: '操作人' } as const;
+const actionStates = ['replayed', 'shadow', 'stop', 'queued', 'running', 'compensation', 'completed', 'rejected'];
 
 export const sources = {
   quality_check: { category: 'quality', label: '质量体检', permission: 'ingestion:quality:read',
@@ -99,6 +101,16 @@ export const sources = {
     statuses: ['pending', 'refreshed', 'unavailable', 'uncertain', 'expired', 'failed', 'superseded'] },
   im_replay: { ...imHistory, label: '回放与影子评测', actor: '发起人', statuses: ['passed', 'failed'] },
   im_sandbox: { ...imHistory, label: '办公平台联调', actor: '创建人', statuses: ['awaiting_config'] },
+  external_run: { ...actionHistory, label: '外部动作', statuses: actionStates },
+  external_run_event: { ...actionHistory, label: '外部动作步骤', statuses: actionStates },
+  external_connector: { ...imHistory, label: '外部连接器版本', actor: '配置人', statuses: ['bound', 'enabled', 'disabled'] },
+  external_control: { ...actionHistory, label: '放权与熔断', statuses: ['halted', 'released'] },
+  margin_change: { category: 'business', label: '订单毛利变更', actor: '操作人', permission: 'margin:read',
+    authorize: (profile) => !profile.is_fde_admin, statuses: ['costs', 'policy', 'decided', 'revenue_source', 'snapshot'] },
+  transfer_record: { ...imHistory, label: '迁厂配置包', actor: '经办人',
+    statuses: ['exported', 'preview', 'conflict', 'applied', 'unchanged'] },
+  exploration_asset: { category: 'business', label: '经营查证路径', actor: '保存人', permission: 'exploration:read',
+    authorize: (profile) => !profile.is_fde_admin, statuses: ['pending', 'active', 'disabled', 'deleted'] },
   report: { category: 'business', label: '已保存报告', permission: reportRead,
     actor: '保存人', statuses: ['fulfillment', 'receivables'] },
   report_share: { category: 'business', label: '报告分享记录', permission: reportRead,
@@ -149,6 +161,11 @@ const statuses: Record<string, string> = {
   activate: '激活启用', decline: '暂不启用', return: '退回微调', submit: '提交', disable: '停用',
   approve: '批准生效', reject: '驳回', exception: '本单特批', transfer: '转交', snooze: '暂缓',
   resumed: '恢复待办', reminded: '已提醒', escalated: '已升级',
+  shadow: '影子运行', replay: '历史回放', replayed: '已回放', controlled: '受控执行', stop: '待拍板',
+  compensation: '待补偿', queued: '待执行', bound: '已绑定', halted: '已熔断', released: '未熔断',
+  costs: '成本补录', policy: '毛利口径', decided: '财务复核', revenue_source: '收入来源', snapshot: '月末封存',
+  exported: '已导出', preview: '待预览确认', conflict: '存在冲突', applied: '已导入', unchanged: '没有变化',
+  deleted: '已删除',
 };
 
 export const statusLabel = (value: string) => statuses[value] ?? value;

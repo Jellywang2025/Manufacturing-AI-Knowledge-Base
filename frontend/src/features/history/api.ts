@@ -206,6 +206,13 @@ export function detailPath(workspace: number, { kind, id, parent }: HistorySelec
       return parent ? '/knowledge/rule-assets/' + parent + '/events/' + id : null;
     case 'rule_exception': case 'rule_exception_revoked': return '/knowledge/rule-assets/exceptions/' + id;
     case 'harness_proposal': return parent ? '/harness/proposals/' + parent + '/history/' + id : null;
+    case 'external_run': return '/external-actions/runs/' + id;
+    case 'external_run_event': return parent ? '/external-actions/runs/' + parent + '/history/' + id : null;
+    case 'external_connector': return parent ? '/external-actions/connectors/' + parent + '/history/' + id : null;
+    case 'external_control': return '/external-actions/control/history/' + id;
+    case 'margin_change': return '/margin/history/' + id;
+    case 'transfer_record': return '/transfer-pack/history/' + id;
+    case 'exploration_asset': return parent ? '/exploration/assets/' + parent + '/history/' + id : null;
     case 'im_provider': case 'im_sync': case 'im_binding': case 'im_delivery':
     case 'im_receipt': case 'im_replay': case 'im_sandbox': return '/im/history/' + id;
     case 'report': return '/analysis/reports/' + id;

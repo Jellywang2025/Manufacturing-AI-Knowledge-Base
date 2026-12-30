@@ -23,6 +23,8 @@ from app.modules.analytics.report_service import REPORT_READ, visible_reports
 from app.modules.analytics.schemas import READ as OVERVIEW_READ
 from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
+from app.modules.exploration import history_projection as exploration_history
+from app.modules.external_actions import history_projection as actions_history
 from app.modules.harness import history_projection as harness_history
 from app.modules.im import history_projection as im_history
 from app.modules.ingestion.models import IngestionBatch
@@ -46,6 +48,7 @@ from app.modules.knowledge.permissions import current_operation_condition, reada
 from app.modules.knowledge.qa_history import visible_questions
 from app.modules.knowledge.qa_models import Question
 from app.modules.knowledge.review_models import CalibrationLog
+from app.modules.margin import history_projection as margin_history
 from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.access import MAPPING_READ
@@ -56,6 +59,7 @@ from app.modules.rule_assets import history_projection as rule_history
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
+from app.modules.transfer_pack import history_projection as transfer_history
 from otc_domain_pack.mapping_schemas import Draft
 
 router = APIRouter(tags=["变更与追溯总览"])
@@ -110,6 +114,10 @@ DETAILS = {
     **rule_history.HISTORY_DETAILS,
     **harness_history.HISTORY_DETAILS,
     **im_history.HISTORY_DETAILS,
+    **actions_history.HISTORY_DETAILS,
+    **margin_history.HISTORY_DETAILS,
+    **transfer_history.HISTORY_DETAILS,
+    **exploration_history.HISTORY_DETAILS,
 }
 
 
@@ -249,7 +257,10 @@ def history(
     ontology_queries(db, context).history_projection().add_to(include, add)
     if kind is None or kind in OTC_HISTORY_DETAILS:
         add_otc_history(db, context, include, add)
-    for source in (rule_history, harness_history, im_history):
+    for source in (
+        rule_history, harness_history, im_history, actions_history,
+        margin_history, transfer_history, exploration_history,
+    ):
         if kind is None or kind in source.HISTORY_DETAILS:
             source.add_history(db, context, include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):

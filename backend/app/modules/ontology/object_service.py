@@ -9,9 +9,12 @@ from app.modules.ontology.object_models import BusinessObject, ObjectVersion
 from app.modules.system.models import DataScope, User
 from app.modules.system.schemas import Id
 from app.modules.system.service import audit
+from margin_domain_pack import COST, COST_CODE, MARGIN_PACK
 from ontology_core.objects import ObjectCode, ObjectDefinition
 from ontology_core.registry import Capability, CapabilityRegistry
 from otc_domain_pack.mapping_templates import OBJECTS, OTC_OBJECT_RELATIONS, OTC_PACK
+
+BUILTIN_CODES = frozenset(OBJECTS) | {COST_CODE}
 
 
 class ScopedDefinition(ObjectDefinition):
@@ -47,7 +50,7 @@ def available_codes(db: Session, context: PermissionContext, *, active: bool = T
     query = select(BusinessObject.code).where(object_scope(context))
     if active:
         query = query.where(BusinessObject.active)
-    return set(db.scalars(query)) | (set(OBJECTS) if context.data_scope == DataScope.ALL else set())
+    return set(db.scalars(query)) | (BUILTIN_CODES if context.data_scope == DataScope.ALL else set())
 
 
 def read_definition(version: ObjectVersion, visible_codes: set[str]) -> ScopedDefinition:
@@ -74,12 +77,16 @@ def object_view(
 def builtin_objects() -> list[dict[str, object]]:
     registry = CapabilityRegistry()
     registry.register(OTC_PACK)
+    registry.register(MARGIN_PACK)
     return [{
         "code": item.code, "name": item.name, "fields": [field.model_dump() for field in item.fields],
         "capabilities": sorted(registry.for_object(OTC_PACK.code, OTC_PACK.version, item.code)),
         "built_in": True, "active": True, "form_fields": [],
         "relations": [relation.model_dump() for relation in OTC_OBJECT_RELATIONS.get(item.code, ())],
-    } for item in OTC_PACK.template.objects]
+    } for item in OTC_PACK.template.objects] + [{
+        **COST.model_dump(mode="json"), "code": COST_CODE, "built_in": True, "active": True,
+        "capabilities": sorted(registry.for_object(MARGIN_PACK.code, MARGIN_PACK.version, COST_CODE)),
+    }]
 
 
 def write_definition(
@@ -90,7 +97,7 @@ def write_definition(
         raise HTTPException(403, "对象配置由 FDE 管理")
     workspace_id = context.selected_workspace()
     if current is None and (
-        code.startswith("raw_") or code in OBJECTS or db.scalar(select(BusinessObject.id).where(
+        code.startswith("raw_") or code in BUILTIN_CODES or db.scalar(select(BusinessObject.id).where(
             BusinessObject.workspace_id == workspace_id, BusinessObject.code == code,
         )) is not None
     ):

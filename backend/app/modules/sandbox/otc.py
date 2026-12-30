@@ -32,7 +32,7 @@ def sheets(
     orders = (
         "sales_order_no", "contract_no", "opportunity_no", "customer_no", "product_code",
         "order_quantity", "order_amount", "promised_date", "owner_user_id", "department_id",
-        "reference_letter_no", "reference_delivery_date", "reference_letter_effective",
+        "reference_letter_no", "reference_delivery_date", "reference_letter_effective", "consignee_name",
     )
     shipments = (
         "shipment_no", "sales_order_no", "shipped_date", "shipped_quantity",
@@ -53,9 +53,9 @@ def sheets(
         ), (("HX-CRM01", "HX-C01", "HX-HT001", "已签约"),)),
         Sheet("hx_sales_orders", "sales_orders", orders, (
             ("SO-001", "HX-HT001", "HX-CRM01", "HX-C01", "HX-P01", 1000, 1_200_000,
-             day(-9), sales_id, sales_dept, "HX-LF01", day(9), "否"),
+             day(-9), sales_id, sales_dept, "HX-LF01", day(9), "否", None),
             ("SO-002", "HX-HT002", None, "HX-C02", "HX-P01", 90, "180000.01",
-             day(-8), sales_id, sales_dept, None, None, None),
+             day(-8), sales_id, sales_dept, None, None, None, None),
         )),
         Sheet("hx_work_orders", "work_orders", (
             "work_order_no", "production_mode", "product_code", "completed_quantity", "completed_date",

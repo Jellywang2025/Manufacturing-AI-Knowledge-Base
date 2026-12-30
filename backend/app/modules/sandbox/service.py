@@ -15,12 +15,15 @@ from app.core.policy import PermissionContext, require_fresh_web_authority
 from app.infra.minio_client import StorageProvider
 from app.infra.raw_warehouse import RawWorkspace
 from app.modules.analytics.overview_service import business_date
+from app.modules.exploration.sandbox import stage as stage_exploration
+from app.modules.external_actions.sandbox import stage as stage_actions
 from app.modules.harness.sandbox import stage as stage_harness
 from app.modules.im.sandbox import stage as stage_im
 from app.modules.ingestion.loader_raw import normalize_rows
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_check_service import evaluate, record_check
 from app.modules.knowledge.models import Document, Space, SpaceMember
+from app.modules.margin.sandbox import stage as stage_margin
 from app.modules.mcp_server.models import FdeToken, GovernanceDraft
 from app.modules.ontology.actions import stage_sandbox_ontology
 from app.modules.otc.sandbox import additional_otc_rows, stage_otc_sandbox
@@ -30,6 +33,7 @@ from app.modules.sandbox.documents import NAMESPACE, Original, case_originals, s
 from app.modules.system.models import DataScope, Department, User, Workspace, utc_now
 from app.modules.system.schemas import Input, RoleInput, UserInput, WorkspaceView
 from app.modules.system.service import WorkspaceCreatedHook, audit, create_user, save_role
+from app.modules.transfer_pack.sandbox import stage as stage_transfer
 
 NAME = "华兴精密机械有限公司"
 SOURCE = "华兴演示ERP"
@@ -39,31 +43,34 @@ LEAD = (
     *COMMON, "analytics:playbook:read", "analytics:report:read",
     "ontology:ruling:read", "ontology:ruling:confirm", "ontology:mapping:read",
     "harness:read", "harness:decide", "rules:read",
+    "exploration:read", "exploration:draft", "exploration:save",
 )
+FINANCIAL_REVIEW = ("external:read", "external:approve", "external:submit", "margin:read", "margin:decide")
 ROLES = {
     "finance-clerk": (
         "财务专员", "财务", DataScope.DEPT_ONLY,
         (
             *COMMON, "analytics:settlement:supplement", "knowledge:manage",
             "ontology:object:read", "ontology:form:submit", "otc:claim:read", "otc:claim:write",
+            "external:read", "external:reconcile", "margin:read", "margin:write",
         ),
     ),
     "sales-clerk": (
         "销售专员", "销售", DataScope.SELF_ONLY,
         (*COMMON, "ingestion:gap:read", "ingestion:gap:write", "ingestion:gap:upload",
-         "otc:commitment:read", "otc:commitment:write"),
+         "otc:commitment:read", "otc:commitment:write", "exploration:read"),
     ),
     "commerce-clerk": (
         "商务专员", "商务", DataScope.DEPT_ONLY,
         (*COMMON, "knowledge:upload", "knowledge:manage", "ontology:mapping:read"),
     ),
     "finance-director": (
-        "财务总监", "财务", DataScope.ALL, (*LEAD, "analytics:metric:receivables"),
+        "财务总监", "财务", DataScope.ALL, (*LEAD, *FINANCIAL_REVIEW, "analytics:metric:receivables"),
     ),
     "sales-director": ("销售总监", "销售", DataScope.ALL, (*LEAD, "otc:commitment:read")),
     "chair": (
         "老板", "管理", DataScope.ALL, (
-            *LEAD, "analytics:metric:receivables", "system:audit:read",
+            *LEAD, *FINANCIAL_REVIEW, "external:breaker", "analytics:metric:receivables", "system:audit:read",
             "otc:commitment:read", "rules:activate",
             "ingestion:quality:read", "ingestion:gap:read", "mcp:publish",
         ),
@@ -199,6 +206,10 @@ def stage_workspace(
     stage_rule_assets(db, scoped, today, users, batches)
     stage_harness(db, scoped, today, users, batches)
     stage_im(db, scoped, today, users, batches)
+    stage_actions(db, scoped, today, users, batches)
+    stage_margin(db, scoped, today, users, batches)
+    stage_transfer(db, scoped, today, users, batches)
+    stage_exploration(db, scoped, today, users, batches)
 
     space = Space(workspace_id=workspace.id, name="华兴合同与经营依据")
     db.add(space)

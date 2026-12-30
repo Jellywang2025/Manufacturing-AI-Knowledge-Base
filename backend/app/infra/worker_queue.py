@@ -1,8 +1,9 @@
 """跨 Worker 共用的短事务队列。任务处理期间不持有数据库连接。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from sqlalchemy import (
     delete,
     false,
     func,
+    insert,
     or_,
     select,
     text,
@@ -136,11 +138,7 @@ def enqueue(
         if after.workspace_id != workspace_id or after.state != "RUNNING":
             raise ValueError("后继任务必须和当前运行的父任务在同一工作空间")
         payload = {**payload, _FOLLOW_UP: {"available_at": after.available_at, "id": after.id}}
-    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-    # 常见路径不更新工作空间槽位，避免业务提交与调度领取争用同一行。
-    db.execute(
-        insert(Lane).values(workspace_id=workspace_id, last_claim=0).on_conflict_do_nothing()
-    )
+    _ensure_lane(db, workspace_id)
     task = Task(
         workspace_id=workspace_id,
         kind=kind,
@@ -153,6 +151,27 @@ def enqueue(
     db.add(task)
     db.flush()
     return task.id
+
+
+def _ensure_lane(db: Session, workspace_id: int) -> None:
+    # 常见路径不更新工作空间槽位，避免业务提交与调度领取争用同一行。
+    create = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(create(Lane).values(workspace_id=workspace_id, last_claim=0).on_conflict_do_nothing())
+
+
+def enqueue_many(db: Session, workspace_id: int, kind: str, payloads: Iterable[dict[str, Any]]) -> None:
+    """同一事务内按块创建独立任务，不逐单获取序号或争用调度槽位。"""
+    now = ticks(utc_now())
+    for index, page in enumerate(batched(payloads, 500)):
+        if any(_FOLLOW_UP in payload for payload in page):
+            raise ValueError("队列顺位由后继入队参数指定")
+        if not index:
+            _ensure_lane(db, workspace_id)
+        db.execute(insert(Task), [
+            {"workspace_id": workspace_id, "kind": kind, "payload": payload,
+             "state": "QUEUED", "attempt": 0, "available_at": now}
+            for payload in page
+        ])
 
 
 class Queue:

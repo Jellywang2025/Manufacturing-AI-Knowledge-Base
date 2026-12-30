@@ -118,6 +118,8 @@ def publish_validated_mapping(
     transaction = db.get_nested_transaction() or db.get_transaction()
     # 观察器只在外层提交时消费，保留创建发布版本时的事务以识别回滚的保存点。
     db.info.setdefault("ontology_mapping_changes", {}).setdefault(transaction, set()).add(workspace_id)
+    if previous is not None and (notify := db.info.get("mapping_replaced")):
+        notify(db, workspace_id)
     audit(
         db,
         context.user_id,

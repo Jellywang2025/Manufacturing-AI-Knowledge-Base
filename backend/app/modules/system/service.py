@@ -162,6 +162,8 @@ def invalidate_users(db: Session, user_ids: set[int]) -> None:
         db.execute(
             update(User).where(User.id.in_(user_ids)).values(auth_version=User.auth_version + 1)
         )
+        if notify := db.info.get("assignees_changed"):
+            notify(db, user_ids)
 
 
 def lock_session_owner(db: Session, user: User) -> User:

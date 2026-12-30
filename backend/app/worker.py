@@ -22,9 +22,12 @@ from app.infra.db import migrate
 from app.infra.worker_process import TaskChannel, TaskProcess
 from app.infra.worker_queue import Claim, Presence, Queue, Task, announce, limit_lock_wait, ticks
 from app.main import create_app
+from app.modules.exploration import worker as exploration_worker
+from app.modules.external_actions import worker as actions_worker
 from app.modules.harness import worker as harness_worker
 from app.modules.ingestion import schedule
 from app.modules.knowledge import qa_index, recognition_dates, recognition_queue
+from app.modules.margin import worker as margin_worker
 from app.modules.system.models import Workspace
 from app.modules.system.service import effective_model
 
@@ -35,9 +38,15 @@ LIMITS = {
     "date_pages": 300,
     "datasource_sync": 120,
     "harness_event": 60,
+    "external_action": 120,
+    "margin_recheck": 30,
+    "margin_policy_recheck": 60,
+    "exploration_monitor": 30,
     "backup": 3600,
 }
 INDEX_SHUTDOWN_DRAIN_SECONDS = 6
+# 交互触发的跟进和单键复核复用隔离执行器。耗时的识别、备份等仍逐任务隔离。
+INTERACTIVE_TASKS = frozenset({"harness_event", "external_action", *margin_worker.KINDS})
 
 
 def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None = None) -> None:
@@ -54,6 +63,12 @@ def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None 
                 schedule.execute(app, queue, claim)
             case "harness_event":
                 harness_worker.execute(app, queue, claim)
+            case "external_action":
+                actions_worker.execute(app, queue, claim)
+            case "margin_recheck" | "margin_policy_recheck":
+                margin_worker.execute(app, queue, claim)
+            case "exploration_monitor":
+                exploration_worker.execute(app, queue, claim)
             case "backup":
                 from app.infra.online_backup import execute_backup
 
@@ -68,7 +83,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim, *, shutdown: Event | None 
 
 
 def run_child(
-    app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None, kind: str | None = None,
+    app: FastAPI, queue: Queue, task_id: int, token: str, *, shutdown: Event | None = None,
+    kinds: frozenset[str] | None = None,
 ) -> None:
     with queue.factory() as db:
         task = db.scalar(
@@ -79,7 +95,7 @@ def run_child(
                 Task.lease_until > ticks(queue.clock()),
             )
         )
-        if task is None or (kind is not None and task.kind != kind):
+        if task is None or (kinds is not None and task.kind not in kinds):
             return
         claim = Claim(
             task.id, task.workspace_id, task.kind, task.payload, task.attempt, token, task.deadline
@@ -99,7 +115,7 @@ def serve_harness(channel: TaskChannel) -> None:
                     task_id, token = channel.recv_bytes(96).decode("ascii").split()
                 except EOFError:
                     return
-                run_child(app, queue, int(task_id), token, kind="harness_event")
+                run_child(app, queue, int(task_id), token, kinds=INTERACTIVE_TASKS)
                 channel.send_bytes(b"done")
     finally:
         app.state.model_gateway.close_observations()
@@ -221,6 +237,7 @@ def run(app: FastAPI, queue: Queue) -> None:
             announce(queue, identifier, offline_ocr=offline)
             schedule.queue_due(queue)
             harness_worker.queue_due(app, queue)
+            exploration_worker.schedule(app, queue)
             queue_backup(queue, app.state.settings.worker_backup_interval_seconds)
             recognition_dates.reap_expired(queue)
             last_maintenance = monotonic()
@@ -237,7 +254,7 @@ def run(app: FastAPI, queue: Queue) -> None:
                 claim = queue.claim(kinds=kinds)
                 worker_health.pulse()
                 if claim is not None:
-                    if claim.kind == "harness_event":
+                    if claim.kind in INTERACTIVE_TASKS:
                         harness_process.run(queue, claim, shutdown, maintenance, timeout=LIMITS[claim.kind])
                     else:
                         supervise(queue, claim, shutdown, maintenance)

@@ -53,7 +53,8 @@ def additional_otc_rows(
         "hx_opportunities": (("HX-CRM-DELIVERY", "HX-C01", DELIVERY_CONTRACT, "已签约"),),
         "hx_sales_orders": tuple(
             (order, contract, opportunity, customer, "HX-P01", quantity, amount,
-             (today + timedelta(days=days)).isoformat(), owner.id, owner.dept_id, None, None, None)
+             (today + timedelta(days=days)).isoformat(), owner.id, owner.dept_id, None, None, None,
+             "华东重工" if order == FIRST_CLAIM_ORDER else None)
             for contract, order, customer, _, amount, quantity, owner, days, opportunity in new_contracts
         ),
         "hx_invoices": invoices,

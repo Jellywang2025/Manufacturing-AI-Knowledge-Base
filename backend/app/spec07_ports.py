@@ -163,7 +163,7 @@ class DraftInput(Input):
 class ExplorationPort(Protocol):
     async def prepare(
         self, context: PermissionContext, form: ExploreInput | MarginQuery | DraftInput,
-        *, recheck: Recheck,
+        *, recheck: Recheck, deadline: float | None = None,
     ) -> Callable[[Session], JsonObject]:
         """外部 I/O 在准备阶段完成。返回函数在授权重检后交付，事务由调用方提交。"""
         ...

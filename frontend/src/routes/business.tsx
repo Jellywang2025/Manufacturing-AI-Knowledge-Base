@@ -38,9 +38,13 @@ function gapRepair(ctx: PageContext) {
 }
 
 export const loadInbox = () => import('../features/harness');
+export const loadExternalActions = () => import('../features/external-actions');
+export const loadMargin = () => import('../features/margin');
 const InboxPanel = page(loadInbox)((m) => m.InboxPanel, (context: PageContext) => ({ context }));
 
 export const businessRoutes = {
+  margin: page(loadMargin)((m) => m.MarginPage, (context: PageContext) => ({ context })),
+  externalActions: page(loadExternalActions)((m) => m.ExternalActionsPage, (context: PageContext) => ({ context })),
   inbox: page(loadInbox)((m) => m.InboxPage, (context: PageContext) => ({ context })),
   commitments: page(() => import('../features/otc'))((m) => m.CommitmentsPage,
     (context: PageContext) => ({ context })),

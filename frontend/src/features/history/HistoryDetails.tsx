@@ -41,6 +41,7 @@ const exceptionRecord = { object_id: '原单编号', risk: '业务对象', propo
   reason: '特批理由', expires_on: '有效期至', actor_id: '登记人编号', created_at: '登记时间',
   revoked_by: '撤销人编号', revoked_at: '撤销时间' };
 const imRecord = { title: '事项', status: '状态', actor_id: '操作人编号', created_at: '记录时间' };
+const eventRecord = { version: '版本', status: '状态', actor_id: '操作人编号', created_at: '记录时间' };
 
 const fields: Record<Kind, Fields> = {
   rule_rule_version: assetVersion, rule_guide_version: assetVersion,
@@ -49,6 +50,13 @@ const fields: Record<Kind, Fields> = {
   harness_proposal: { proposal_id: '提案编号', action: '操作', status: '状态', actor_id: '处置人编号', at: '处置时间' },
   im_provider: imRecord, im_sync: imRecord, im_binding: imRecord, im_delivery: imRecord, im_receipt: imRecord,
   im_replay: imRecord, im_sandbox: imRecord,
+  external_run: { order_no: '销售订单', amount: '金额（元）', mode: '放权模式', status: '状态',
+    operator_id: '经办人编号', created_at: '登记时间' },
+  external_run_event: { ...eventRecord, event: '动作', step_id: '步骤编号' },
+  external_connector: eventRecord, external_control: eventRecord,
+  margin_change: { order_no: '销售订单', status: '事项', actor_id: '经办人编号', created_at: '登记时间' },
+  transfer_record: { ...eventRecord, updated_at: '最后变更' },
+  exploration_asset: { version: '版本', status: '状态', actor_id: '保存人编号', at: '记录时间' },
   quality_check: { overall_score: '综合质量得分', alignment_rate: '对齐率', created_at: '体检时间' },
   batch: { batch_id: '批次编号', source_system: '来源系统', target_table: '落仓表',
     filename: '文件', sheet_name: '工作表', row_count: '行数', status: '状态', created_at: '落仓时间' },
@@ -158,6 +166,9 @@ function ontologyDetail(kind: Kind, data: RecordData) {
 function exactRecord(payload: unknown, { kind, id, parent }: HistorySelection): RecordData | undefined {
   const exact = (value: unknown) => {
     const row = asRecord(value);
+    if (kind === 'external_connector') {
+      return row && String(row.version) === id && asRecord(row.snapshot)?.id === parent ? row : undefined;
+    }
     if (kind === 'form_entry' && row?.object_id !== parent) return;
     if (kind === 'otc_bank_claim' && row?.receipt_id !== parent) return;
     if (kind === 'harness_proposal' && row?.proposal_id !== parent) return;
@@ -214,7 +225,18 @@ function sourceLink(selection: HistorySelection, row: RecordData, context: PageC
       return parent ? from(paths.ruleAssets, { asset: String(parent), ruleTab: kind.startsWith('rule_guide_') ? 'guide' : 'rule' }) : undefined;
     case 'rule_exception': case 'rule_exception_revoked':
       return from(paths.ruleAssets, { ruleTab: 'exceptions', exception: id });
-    case 'harness_proposal': return from(paths.inbox, {});
+    case 'harness_proposal': return parent ? from(paths.inbox, { proposal: String(parent) }) : undefined;
+    case 'external_run': return from(paths.externalActions, { externalRun: id });
+    case 'external_run_event': return parent ? from(paths.externalActions, {
+      externalRun: String(parent), externalRunTab: 'history', externalRunEvent: id,
+    }) : undefined;
+    case 'external_connector': return parent ? from(paths.externalActions, {
+      externalTab: 'connectors', externalConnector: String(parent), externalConnectorTab: 'history', externalConnectorVersion: id,
+    }) : undefined;
+    case 'external_control': return from(paths.externalActions, {});
+    case 'margin_change': return from(paths.margin, typeof row.order_no === 'string' ? { order_no: row.order_no } : {});
+    case 'transfer_record': return from(paths.settings, {});
+    case 'exploration_asset': return from(paths.knowledgeChat, {});
     case 'im_provider': case 'im_sync': case 'im_binding': case 'im_delivery':
     case 'im_receipt': case 'im_replay': case 'im_sandbox': return from(paths.im, {});
     case 'object_version': return canReadMapping(context.profile) ? from(paths.dataMapping, {}) : undefined;
@@ -404,7 +426,11 @@ export function HistoryDetails({ context, selection, close, auditCategory, revis
       {snapshot && <Suspense fallback={<Spin aria-label="正在读取版本快照" />}>
         <AssetContent content={snapshot as Content} />
       </Suspense>}
-      {kind === 'harness_proposal' && <FieldChanges changes={data} />}
+      {['harness_proposal', 'margin_change', 'exploration_asset'].includes(kind) && <FieldChanges changes={data} />}
+      {kind.startsWith('external_') && data.snapshot != null &&
+        <FieldChanges changes={{ before: data.before, after: data.snapshot }} />}
+      {kind === 'transfer_record' && <FieldChanges changes={{ after: { 变更: data.diff, 冲突: data.conflicts } }} />}
+      {kind === 'external_run' && Array.isArray(data.steps) && <FieldChanges changes={{ after: { 步骤: data.steps } }} />}
       {kind === 'im_binding' && <FieldChanges changes={platform} />}
       {kind !== 'im_binding' && platform && <Suspense fallback={<Spin aria-label="正在读取平台详情" />}>
         <ImHistoryData values={platform} />
