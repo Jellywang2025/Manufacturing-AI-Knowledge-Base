@@ -616,9 +616,15 @@ def check_document_requests(site: Site) -> None:
     assert {row["filename"] for row in limited.json()["evidence"]} == {"HT-419-A.md"}
     assert not limited.json().get("saveable")
     clauses = {"PACT-002": "违约金按日计收。", "PACT-002a": "违约金按日计收万分之五。"}
-    for number in ("PACT-001", "PACT-002", "PACT-003", "PACT-004", "PACT-002a"):
+    for number, question in [
+        *((code, f"查 {code} 的违约金条款") for code in ("PACT-001", "PACT-002", "PACT-003", "PACT-004", "PACT-002a")),
+        ("PACT-002", "查 PACT-002 合同原文，给我违约金条款"),
+        ("PACT-002a", "请引用违约金条款，查 PACT-002a 合同原文"),
+        ("PACT-001", "查 PACT-001 合同原文，给我违约金条款"),
+        ("", "查 PACT-002 原文，查 PACT-002a 原文，给我违约金条款"),
+    ]:
         answer = site.client.post(QUERY, headers=finance, json=site.question(
-            f"查 {number} 的违约金条款", space_id=endpoint,
+            question, space_id=endpoint,
         ))
         assert_status(answer, 200)
         expected = [(f"{number}.md", clauses[number])] if number in clauses else []

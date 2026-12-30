@@ -69,7 +69,7 @@ class DocumentRequest:
 
     def matches(self, filename: str, text: str, *, original_ids: frozenset[str] = frozenset()) -> bool:
         content = filename + " " + text
-        if not all(label in content for label in self.sensitive):
+        if len(self.keys) > 1 or not all(label in content for label in self.sensitive):
             return False
         # 未召回原页中的编号只能否决冲突，不能替代授权索引为正文提供正面凭据。
         lines = text.splitlines()
@@ -92,23 +92,43 @@ class DocumentRequest:
         return self.keys == (indexed or filename_ids)
 
 
-def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
-    parts = CLAUSES.split(question)
-    portions = [piece for piece in parts if DOCUMENT.search(piece)] or [question]
+def document_subjects(question: str, plan: Plan) -> list[tuple[str, set[str]]]:
+    """先绑定完整问句的原件范围，再按原件归并条款、原文呈现和敏感条件。"""
     orders = {plan.for_tool(tool).order_no for tool in BUSINESS_TOOLS} | {plan.draft_order}
-    # 编号和「引用条款」可以分句，不能把单独给出的编号丢掉而放宽为全库查证。
-    # 混问中的经营原单与起草对象不作为合同编号。多编号不能唯一绑定时匹配失败。
-    separate = {
-        file_stem(key) for part in parts
-        if not DOCUMENT.search(part) and not COMMAND.search(part) and not business_tools(part)
-        for key in IDENTIFIER.findall(part)
-    }
-    excluded = {"MCP", "STOP", "SQL", "PDF"} | orders
+    blocks: list[list[tuple[str, set[str]]]] = []
+    for sentence in re.split(r"[;；。？!！?+\n]", question):
+        block = []
+        for part in CLAUSES.split(sentence):
+            explicit = DOCUMENT.search(part) or TOPIC.search(part) or re.search(r"合同|协议|原件|文档", part)
+            if not explicit and (COMMAND.search(part) or business_tools(part)):
+                continue
+            keys = {file_stem(key) for key in IDENTIFIER.findall(part)} - {"MCP", "STOP", "SQL", "PDF"}
+            if not explicit:
+                keys -= orders
+            if keys or explicit or SENSITIVE.search(part):
+                block.append((part, keys))
+        if block:
+            blocks.append(block)
+
+    # 只有整问没有指定任何原件时才允许不带编号检索。多份合同时，优先用子句明示
+    # 的编号，其次用分号或句号内唯一的编号。歧义保留完整候选集，由 matches 拒绝。
+    all_keys = {key for block in blocks for _, keys in block for key in keys}
+    bound: dict[str, list[str]] = {}
+    for block in blocks:
+        local = {key for _, keys in block for key in keys}
+        for part, keys in block:
+            if PRESENTATION.fullmatch(part) and len(all_keys) > 1:
+                continue
+            scope = keys or local or all_keys
+            if len(scope) > 1:
+                return [(question, all_keys)]
+            bound.setdefault(next(iter(scope), ""), []).append(part)
+    return [("，".join(parts), {key} if key else set()) for key, parts in bound.items()] or [(question, all_keys)]
+
+
+def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
     requests = []
-    for subject in portions:
-        if PRESENTATION.fullmatch(subject) and len(portions) > 1:
-            continue
-        keys = {file_stem(key) for key in IDENTIFIER.findall(subject)} - excluded or separate - excluded
+    for subject, keys in document_subjects(question, plan):
         topics = set(TOPIC.findall(subject))
         if not topics:
             for phrase in re.findall(r"([\u4e00-\u9fff]{2,14})条款", subject):
@@ -118,11 +138,8 @@ def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
         topic_groups = [{topic} for topic in sorted(topics - PAYMENT)]
         if topics & PAYMENT:
             topic_groups.append(set(PAYMENT))
-        # 标点后的「给我正式条款」是同一项呈现要求，不能单独查找任意文件。
-        if not keys and not topics and requests:
-            continue
         requests.append(DocumentRequest(subject, keys, topic_groups or [set()], set(SENSITIVE.findall(subject))))
-    return requests or [DocumentRequest(question, set(), [set()], set(SENSITIVE.findall(question)))]
+    return requests
 
 
 def original_pages(

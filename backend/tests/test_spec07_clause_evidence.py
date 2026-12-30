@@ -59,6 +59,43 @@ def test_number_in_a_separate_phrase_still_constrains_the_document(question: str
     assert request.matches("PACT-001a.md", "违约金按日计收。")
 
 
+@pytest.mark.parametrize("separator", ["，", ",", "；", "。", " + ", "\n", "并且查"])
+@pytest.mark.parametrize("scope", ["查 PACT-001 合同原文", "引用 PACT-001 条款", "查合同编号 PACT-001"])
+def test_every_clause_obeys_the_single_explicit_contract(scope: str, separator: str) -> None:
+    for parts in ((scope, "给我违约金条款"), ("给我违约金条款", scope)):
+        [request] = requested_terms(separator.join(parts), PLAN)
+        assert request.keys == {"PACT-001"} and request.topics == [{"违约金"}]
+        assert request.matches("PACT-001.md", "违约金按日计收。")
+        assert not request.matches("PACT-001a.md", "违约金按日计收千分之九。")
+
+
+def test_bind_each_topic_to_its_original_before_ranking() -> None:
+    mixed = Plan(Route(tools=["receivables", "documents"], order_no="E1"), PLAN.day, 1)
+    requests = requested_terms("核 E1 已收；查 PACT-001 原文，给我违约金条款；查质保条款，原件 PACT-001a", mixed)
+    assert [(r.keys, r.topics) for r in requests] == [
+        ({"PACT-001"}, [{"违约金"}]), ({"PACT-001a"}, [{"质保"}]),
+    ]
+    [both] = requested_terms("查 PACT-001 违约金条款，给我付款节点原文", PLAN)
+    assert both.keys == {"PACT-001"} and both.topics == [{"违约金"}, PAYMENT]
+    [sensitive] = requested_terms("查 TERMS 合同原文，给我机密补充协议的保密底价条款", PLAN)
+    assert not sensitive.matches("TERMS.md", "保密底价为 25 元。")
+    assert sensitive.matches("TERMS.md", "机密补充协议保密底价为 25 元。")
+    for question in ("查 PACT-001 原文，查 PACT-001a 原文，给我违约金条款", "查 PACT-001 和 PACT-001a 的违约金条款"):
+        for request in requested_terms(question, PLAN):
+            for name in ("PACT-001.md", "PACT-001a.md", "OTHER.md"):
+                assert not request.matches(name, "违约金按日计收。")
+
+
+def test_contract_number_is_not_lost_when_it_is_also_an_operating_key() -> None:
+    mixed = Plan(Route(tools=["receivables", "documents"], order_no="PACT-001"), PLAN.day, 1)
+    for question in ("查 PACT-001 合同回款，给我违约金条款", "查合同 PACT-001，核已收并给我违约金条款"):
+        [request] = requested_terms(question, mixed)
+        assert request.keys == {"PACT-001"} and request.topics == [{"违约金"}]
+        assert not request.matches("PACT-001a.md", "违约金按日计收。")
+    [separate] = requested_terms("查 PACT-001 的回款，继而核 TERMS 付款节点条款", mixed)
+    assert separate.keys == {"TERMS"}
+
+
 def test_number_and_subject_survive_presentation_request() -> None:
     [subject] = requested_terms("查 TERMS 约定的付款节点，给我正式条款。", PLAN)
     assert subject.keys == {"TERMS"} and subject.topics == [PAYMENT]
