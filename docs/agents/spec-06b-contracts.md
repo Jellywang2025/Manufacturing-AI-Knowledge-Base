@@ -1,6 +1,6 @@
 # Spec-06b 共享契约与联调清单
 
-冻结依据为 [实施规格](../../spec/implement/06b-rules-harness-hitl-and-im-sso.md) 和 2026-12-29 项目总管裁定。Git 基线 `c9d18ac48cca979b8d7bc74ceb0ae4eb1da7ae00`。0 号门禁 11/11 通过，隔离 POC 三平台回调 22 项、白名单 OAuth 21 项通过。下文限定跨票交界，字段类型以 [共享端口](../../backend/app/decision_ports.py) 为准。
+冻结依据为 [归档规格](../../spec/archived/06b-rules-harness-hitl-and-im-sso.md) 和 2026-12-29 项目总管裁定。Git 基线 `c9d18ac48cca979b8d7bc74ceb0ae4eb1da7ae00`。0 号门禁 11/11 通过，隔离 POC 三平台回调 22 项、白名单 OAuth 21 项通过。下文限定跨票交界，字段类型以 [共享端口](../../backend/app/decision_ports.py) 为准。
 
 ## 依赖与装配
 

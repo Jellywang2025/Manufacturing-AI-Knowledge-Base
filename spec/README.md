@@ -21,16 +21,12 @@
 - `Spec-04b` = **`0.0.4b`**（已验收归档 · 多源接入、AI 可信升级、多格式导出与一键沙箱引擎）
 - `Spec-05` = **`0.0.5`**（已验收归档 · 前端 Ant Design 5 一步到位三中心壳层、统一对话基础壳与全站历史全景）
 - `Spec-06a` = **`0.0.6a`**（技术交付已归档，老板目视走查待安排 · `ontology_core` 独立子包、通用多指标裁决与交付承诺/多主体）
-- `Spec-06b` = **`0.0.6b`**（实施规格已冻结 · 规则/指导书库、独立 Harness、双实例 HITL 与三平台 IM 同步直批）
-- `Spec-07` = **`0.0.7`**（规划中 · 外部主流系统受控动作、透明举一反三、订单毛利副场景与迁厂包）
+- `Spec-06b` = **`0.0.6b`**（已归档，真机联调待上线前执行 · 规则/指导书库、独立 Harness、双实例 HITL 与三平台 IM 同步直批）
+- `Spec-07` = **`0.0.7`**（实施规格已冻结，待开工 · 外部主流系统受控动作、透明举一反三、订单毛利副场景与迁厂包）
 
-### 当前实施中的规格（`implement/`）
+### 当前冻结实施规格（`implement/`）
 
-1. [Spec-06b（版本 `0.0.6b`）：规则/指导书库、独立 Harness、双实例 HITL 与三平台 IM 同步直批](implement/06b-rules-harness-hitl-and-im-sso.md)
-
-### 规划中的规格（`planned/`）
-
-1. [Spec-07（版本 `0.0.7`）：外部主流系统受控动作、透明举一反三、订单毛利副场景与迁厂包](planned/07-external-actions-free-exploration-and-margin-pack.md)
+1. [Spec-07（版本 `0.0.7`）：外部主流系统受控动作、透明举一反三、订单毛利副场景与迁厂包](implement/07-external-actions-free-exploration-and-margin-pack.md)
 
 ### 已归档的规格（`archived/`）
 
@@ -47,3 +43,5 @@
 6. [Spec-05（版本 `0.0.5`）：前端 Ant Design 5 焕新、全站历史全景与黄金沙箱体验闭环](archived/05-frontend-antd-history-panorama-and-demo-sandbox.md)
 
 7. [Spec-06a（版本 `0.0.6a`）：可复用本体内核（`ontology_core`）、通用多指标裁决与交付承诺/多主体](archived/06a-ontology-core-multi-metric-and-commitments.md)
+
+8. [Spec-06b（版本 `0.0.6b`）：规则/指导书库、独立 Harness、双实例 HITL 与三平台 IM 同步直批](archived/06b-rules-harness-hitl-and-im-sso.md)
