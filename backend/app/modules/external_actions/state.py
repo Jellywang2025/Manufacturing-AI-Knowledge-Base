@@ -1,19 +1,20 @@
 """持久化运行状态、控制代际及每次变更回执。"""
 
+from datetime import timedelta
 from json import dumps, loads
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext, require_fresh_web_authority
-from app.infra.worker_queue import enqueue
+from app.infra.worker_queue import enqueue, utc_now
 from app.modules.external_actions.models import Control, Run, RunEvent, Step
-from app.modules.external_actions.orders import Order, require_order
+from app.modules.external_actions.orders import Order, find_order
 from app.modules.external_actions.schemas import RunInput
 from app.modules.external_actions.transport import Outbound, Target
 from app.modules.external_actions.versions import stamp
@@ -23,6 +24,20 @@ from app.spec07_ports import JsonObject, Recheck, StopPort
 from app.web_authority import WebAuthority
 
 TASK_KIND = "external_action"
+EXTERNAL_KEY_LOCK = 73572106
+ABSENCE_WINDOW = timedelta(minutes=5)
+
+
+def lock_submission_keys(
+    db: Session, workspace: int, request_key: str, intent: str, step_keys: list[str]
+) -> None:
+    """唯一约束排队发生在用户外键写入前，所有提交按同一顺序取得事务锁。"""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    keys = [("request", request_key), ("intent", intent), *(("step", key) for key in step_keys)]
+    lock_ids = {int(stamp([workspace, kind, key])[:8], 16) - 2**31 for kind, key in keys}
+    for key in sorted(lock_ids):
+        db.execute(select(func.pg_advisory_xact_lock(EXTERNAL_KEY_LOCK, key)))
 
 
 def control(db: Session, workspace: int, *, lock: bool = False, write: bool = False) -> Control:
@@ -83,7 +98,17 @@ def step_view(step: Step) -> JsonObject:
         "action": step.action,
         "connector_id": step.connector_id,
         "connector_version": step.connector_version,
+        "can_retry": bool(step.target_snapshot) and step.dispatch_until is None and (
+            step.status == "failed" or (step.status == "unknown" and fresh_absence(step))
+        ),
     }
+
+
+def fresh_absence(step: Step) -> bool:
+    return (
+        step.absence_confirmed_at is not None
+        and as_utc(step.absence_confirmed_at) + ABSENCE_WINDOW > utc_now()
+    )
 
 
 def run_view(run: Run, steps: list[Step]) -> JsonObject:
@@ -138,6 +163,7 @@ def initialize(
     order: Order,
     command: RunInput,
     step_keys: list[str],
+    intent: str,
 ) -> tuple[Run, list[Step]]:
     assert context.user_id is not None
     workspace = context.selected_workspace()
@@ -151,8 +177,10 @@ def initialize(
         source_department=order.department,
         source_owner=order.owner,
         source_version=order.version,
+        source_mapping_id=order.mapping_id,
+        source_witness=order.witness,
         idempotency_key=command.idempotency_key,
-        intent=stamp([current.mode, order.number, sorted(step_keys)]),
+        intent=intent,
         mode=current.mode,
         control_version=current.version,
         status={"replay": "replayed", "shadow": "shadow", "controlled": "stop"}[current.mode],
@@ -212,12 +240,42 @@ def run_order(
     same_fact: bool = True,
     lock_source: bool = True,
 ) -> Order:
-    found = require_order(db, context, run.order_no, lock=lock_source)
-    if (found.batch, found.position) != (run.source_batch, run.source_position):
-        raise HTTPException(404, "找不到可操作的原始销售订单")
-    if same_fact and found.version != run.source_version:
+    found = find_order(db, context, run.order_no, lock=lock_source)
+    if found is None or (found.batch, found.position, found.department, found.owner) != (
+        run.source_batch, run.source_position, run.source_department, run.source_owner,
+    ):
+        raise HTTPException(404, "找不到当前空间的外部动作")
+    if same_fact and (
+        found.version != run.source_version
+        or found.mapping_id is None
+        or found.witness is None
+        or (found.mapping_id, found.witness) != (run.source_mapping_id, run.source_witness)
+    ):
         raise HTTPException(409, "销售订单来源已变更，请重新核查")
     return found
+
+
+def scoped_run(
+    db: Session, context: PermissionContext, permission: str, identifier: int, *, lock: bool,
+) -> Run:
+    """在可见性确认之前不加业务行锁或返回动作状态。"""
+    workspace = context.selected_workspace()
+    current = WebAuthority.capture(context).recheck(db)
+    run = run_row(db, workspace, identifier)
+
+    def verify(row: Run, authority: PermissionContext) -> None:
+        if authority.is_fde_admin or not authority.allows(permission):
+            raise HTTPException(404, "找不到当前空间的外部动作")
+        try:
+            run_order(db, row, authority, same_fact=False, lock_source=False)
+        except HTTPException:
+            raise HTTPException(404, "找不到当前空间的外部动作") from None
+
+    verify(run, current)
+    if lock:
+        run = run_row(db, workspace, identifier, lock=True)
+        verify(run, WebAuthority.capture(context).recheck(db))
+    return run
 
 
 def stop_version(run: Run, steps: list[Step]) -> str:

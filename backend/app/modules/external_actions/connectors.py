@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import WebContext, current_web_operation_condition
 from app.infra.db import Database
+from app.infra.worker_queue import utc_now
 from app.modules.external_actions.access import (
     READ,
     Admin,
@@ -33,6 +34,7 @@ from app.modules.external_actions.connector_service import (
 from app.modules.external_actions.connector_service import (
     connector_history as record,
 )
+from app.modules.external_actions.evaluation import history_at
 from app.modules.external_actions.models import Connector, ConnectorHistory
 from app.modules.external_actions.schemas import (
     TEMPLATES,
@@ -109,8 +111,21 @@ def connectors(
     limit: Limit = 20,
     offset: Offset = 0,
     status: Literal["enabled", "disabled", "preview"] | None = None,
+    as_of: AwareDatetime | None = None,
 ):
     current = WebAuthority.capture(context).recheck(db)
+    if as_of is not None:
+        query = historical_selection(current, as_of)
+        if q:
+            if "\x00" in q:
+                raise HTTPException(422, "搜索条件无效")
+            query = query.where(
+                ConnectorHistory.snapshot["name"].as_string().icontains(q, autoescape=True)
+                | Connector.code.icontains(q, autoescape=True)
+            )
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        rows = db.scalars(query.order_by(Connector.id.desc()).limit(limit).offset(offset))
+        return {"items": [historical_view(row) for row in rows], "total": total, "limit": limit, "offset": offset}
     query = select(Connector).where(
         Connector.workspace_id == current.selected_workspace(),
         current_web_operation_condition(current, READ),
@@ -138,8 +153,15 @@ def connectors(
 
 
 @router.get("/connectors/{connector_id}/selection")
-def connector_selection(connector_id: Id, db: Database, context: Reader) -> JsonObject:
+def connector_selection(
+    connector_id: Id, db: Database, context: Reader, as_of: AwareDatetime | None = None,
+) -> JsonObject:
     current = WebAuthority.capture(context).recheck(db)
+    if as_of is not None:
+        past = db.scalar(historical_selection(current, as_of, connector_id))
+        if past is None:
+            raise HTTPException(404, "找不到该时点的连接器版本")
+        return historical_view(past)
     row = db.scalar(
         select(Connector).where(
             Connector.workspace_id == current.selected_workspace(),
@@ -151,6 +173,33 @@ def connector_selection(connector_id: Id, db: Database, context: Reader) -> Json
     if row is None or TEMPLATES[row.kind].tier != 1:
         raise HTTPException(404, "找不到可选择的连接器版本")
     return view(row)
+
+
+def historical_selection(context: WebContext, cutoff: AwareDatetime, connector_id: int | None = None):
+    if cutoff > utc_now():
+        raise HTTPException(422, "回放截止时间必须位于过去")
+    ids = {connector_id} if connector_id is not None else None
+    return (
+        history_at(cutoff, context.selected_workspace(), ids)
+        .join(Connector, Connector.id == ConnectorHistory.connector_id)
+        .where(
+            Connector.workspace_id == context.selected_workspace(),
+            Connector.kind.in_([kind for kind, template in TEMPLATES.items() if template.tier == 1]),
+            current_web_operation_condition(context, READ),
+        )
+    )
+
+
+def historical_view(row: ConnectorHistory) -> JsonObject:
+    result = {
+        field: row.snapshot[field]
+        for field in ("id", "version", "code", "name", "target_label", "kind", "created_at")
+        if field in row.snapshot
+    }
+    return result | {
+        "id": row.connector_id, "version": row.version,
+        "enabled": row.status == "verified", "verified": row.status == "verified",
+    }
 
 
 @router.post("/connectors", status_code=201)
@@ -355,9 +404,9 @@ def history(
     if date_from and date_to and date_from > date_to:
         raise HTTPException(422, "开始时间不能晚于截止时间")
     if date_from:
-        query = query.where(ConnectorHistory.created_at >= date_from)
+        query = query.where(ConnectorHistory.created_at >= as_utc(date_from))
     if date_to:
-        query = query.where(ConnectorHistory.created_at <= date_to)
+        query = query.where(ConnectorHistory.created_at <= as_utc(date_to))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     return {
         "items": [

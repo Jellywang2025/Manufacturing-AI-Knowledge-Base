@@ -44,6 +44,7 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
     receipt_checks = 0
     may_write = True
     receipt_valid = True
+    absent: bool | None = None
 
     def fence() -> None:
         nonlocal checked
@@ -81,9 +82,12 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
                 json={
                     "identity": dict(request.url.params),
                     "external_no": VENDOR_KEY if receipt_valid else "wrong",
-                    "status": "accepted",
-                    "receipt_no": "fixture-receipt",
-                    "fields": {"order": "SO-01", "amount": 300},
+                    "status": "accepted" if absent is None else "absent",
+                    "absence_final": absent,
+                    **(
+                        {"receipt_no": "fixture-receipt", "fields": {"order": "SO-01", "amount": 300}}
+                        if absent is None else {}
+                    ),
                 },
             )
         if path.endswith("/tenant_access_token/internal"):
@@ -181,6 +185,14 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
     receipt_valid = False
     assert run(invoke(app, target, "check", outgoing)).status != "succeeded"
     assert receipt_checks == 2 and sent == 1
+    receipt_valid = True
+    absent = False
+    assert run(invoke(app, target, "check", outgoing)).status == "unknown"
+    absent = True
+    assert run(invoke(app, target, "check", outgoing)).status == "absent"
+    receipt_valid = False
+    assert run(invoke(app, target, "check", outgoing)).status == "unknown"
+    assert sent == 1
 
     def withdrawn() -> None:
         raise HTTPException(403, "合成撤权")

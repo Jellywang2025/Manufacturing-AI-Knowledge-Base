@@ -45,6 +45,8 @@ AUDIT_ACTIONS = {
     "external.run.receipt": "保存外部动作回执",
     "external.run.interrupted": "登记外部派发中断",
     "external.run.rechecking": "登记外部回执核查",
+    "external.run.retrying": "按原键登记单步补办",
+    "external.run.absence_confirmed": "目标已确认该步骤未产生业务效果",
     "external.run.reconciled": "核平单步外部动作",
     "external.run.still_pending": "保留外部动作待核状态",
 }

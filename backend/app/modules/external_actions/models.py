@@ -131,6 +131,8 @@ class Run(Base):
     source_owner: Mapped[int | None]
     amount: Mapped[Decimal] = mapped_column(Numeric(28, 6))
     source_version: Mapped[str] = mapped_column(String(64))
+    source_mapping_id: Mapped[int | None]
+    source_witness: Mapped[str | None] = mapped_column(String(64))
     idempotency_key: Mapped[str] = mapped_column(String(120))
     intent: Mapped[str] = mapped_column(String(64))
     mode: Mapped[str] = mapped_column(String(16))
@@ -183,6 +185,7 @@ class Step(Base):
     fields: Mapped[JsonObject | None] = mapped_column(JSON)
     attempt: Mapped[int]
     dispatch_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class RunEvent(Base):

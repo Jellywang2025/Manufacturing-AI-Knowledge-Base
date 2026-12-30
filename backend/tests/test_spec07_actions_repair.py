@@ -17,7 +17,14 @@ from app.core.policy import PermissionContext
 from app.modules.external_actions import policy
 from app.modules.external_actions.access import threaded_db
 from app.modules.external_actions.evaluation import replay_snapshot
-from app.modules.external_actions.models import ConnectorHistory, Control, Grant, Run, Step
+from app.modules.external_actions.models import (
+    Connector,
+    ConnectorHistory,
+    Control,
+    Grant,
+    Run,
+    Step,
+)
 from app.modules.external_actions.orders import Order
 from app.modules.external_actions.runs import recoverable_steps
 from app.modules.external_actions.schemas import StepInput, operation_name
@@ -106,6 +113,7 @@ def test_ac01_only_scoped_bitable_authority_can_create_an_echo(
     )
     wrong_table = True
     sends = 0
+    modification: object = 1710000111000
 
     def handle(request: httpx.Request) -> httpx.Response:
         nonlocal sends
@@ -149,7 +157,7 @@ def test_ac01_only_scoped_bitable_authority_can_create_an_echo(
                     "data": {
                         "record": {
                             "record_id": "rec",
-                            "last_modified_time": 1710000111000,
+                            **({"last_modified_time": modification} if modification is not None else {}),
                             "fields": {
                                 "Key": KEY,
                                 "Origin": "source",
@@ -173,6 +181,11 @@ def test_ac01_only_scoped_bitable_authority_can_create_an_echo(
     assert creation.status == "succeeded" and creation.modified_at == 1710000111000
     assert creation.fields == {"Key": KEY, "Order": "SO-1", "Amount": 1}
     assert sends == 1
+    for modification in (None, "1710000111000", True, 0):
+        creation = run(invoke(app, target, "send", ACTION, before_send=lambda: None))
+        assert creation.status == "unknown" and creation.modified_at is None
+        assert not creation.fields
+    assert sends == 5
 
 
 def test_ac01_final_identity_recheck_follows_target_lock(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -251,10 +264,15 @@ def test_ac01_business_operation_aliases_share_vendor_deduplication_key() -> Non
 def test_ac01_replay_only_applies_threshold_evidence_before_cutoff() -> None:
     cutoff = datetime(2026, 12, 11, tzinfo=UTC)
     engine = create_engine("sqlite+pysqlite://")
+    cast(SqlTable, Connector.__table__).create(engine)
     cast(SqlTable, ConnectorHistory.__table__).create(engine)
     cast(SqlTable, Grant.__table__).create(engine)
     try:
         with Session(engine) as db:
+            db.add(Connector(
+                id=1, workspace_id=1, version=2, kind="feishu_bitable", code="history",
+                name="历史连接器", settings={}, credentials="synthetic", enabled=False, verified=False,
+            ))
             db.add(
                 ConnectorHistory(
                     connector_id=1,
@@ -289,5 +307,16 @@ def test_ac01_replay_only_applies_threshold_evidence_before_cutoff() -> None:
             }
             assert result["threshold_covered"] is False
             assert replay_snapshot(db, 1, cutoff, None, [step])["status"] == "missing"
+            db.add(ConnectorHistory(
+                connector_id=1,
+                version=2,
+                status="disabled",
+                snapshot={},
+                created_at=cutoff + timedelta(hours=1),
+            ))
+            assert replay_snapshot(db, 1, cutoff, snapshot, [step])["status"] == "evaluated"
+            assert replay_snapshot(
+                db, 1, cutoff + timedelta(hours=2), snapshot, [step]
+            )["status"] == "missing"
     finally:
         engine.dispose()

@@ -165,6 +165,10 @@ def verification_failed(
 
 
 def target_identity(row: Connector) -> tuple[str, ...]:
+    return settings_identity(row.kind, row.settings)
+
+
+def settings_identity(kind: str, settings: JsonObject) -> tuple[str, ...]:
     # 换本地连接器编码或凭据不会改变同一目标的业务去重。
     keys = {
         "feishu_bitable": ("base_id", "table_id"),
@@ -172,7 +176,7 @@ def target_identity(row: Connector) -> tuple[str, ...]:
         "wecom": ("account_id", "target_id"),
         "dingtalk": ("target_id",),
         "feishu_approval": ("account_id", "target_id"),
-    }.get(row.kind, ("base_url", "target_id"))
+    }.get(kind, ("base_url", "target_id"))
     # 网关通知使用同一协作路径，不能靠换协议模板重复提交。
-    kind = "gateway_notice" if row.kind in {"openapi", "webhook", "kingdee_notice"} else row.kind
-    return (kind, *(str(row.settings.get(key, "")) for key in keys))
+    identity = "gateway_notice" if kind in {"openapi", "webhook", "kingdee_notice"} else kind
+    return (identity, *(str(settings.get(key, "")) for key in keys))

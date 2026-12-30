@@ -6,7 +6,7 @@ import { ApiError, errorMessage, type Api } from '../../lib/api';
 import { useOptionalSearch } from '../../lib/use-optional-search';
 import { useResource } from '../../lib/use-resource';
 import {
-  connectorStatus, dateLabel, eventStatus, idOf, modes, options, post, root, runColor, runStatus, stepStatus, titleOf,
+  connectorStatus, dateEnd, dateLabel, eventStatus, idOf, modes, options, post, root, runColor, runStatus, stepStatus, titleOf,
   type ConnectorDetail, type History, type Page, type Run, type Template,
 } from './api';
 
@@ -61,7 +61,8 @@ export function VersionHistory<T>({ api, path, revision, labels, statusLabels, s
   const params = new URLSearchParams({ limit: '20', offset: String((page - 1) * 20) });
   if (status) params.set('status', status);
   if (/^\d{4}-\d{2}-\d{2}$/.test(from)) params.set('from', from + 'T00:00:00+08:00');
-  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) params.set('to', to + 'T23:59:59+08:00');
+  const end = dateEnd(to);
+  if (end) params.set('to', end);
   const list = useResource<Page<History<T>>>(api, `${path}?${params}`, revision);
   const detail = useResource<History<T>>(api, entry ? `${path}/${entry}` : null, revision);
   const current = detail.value ? fields(detail.value.snapshot) : undefined;
@@ -155,7 +156,7 @@ export function RunDetails({ api, id, workspace, revision, mayReconcile, recover
               <Button type="primary" loading={commands.pending} onClick={() => {
                 void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'check' });
               }}>按单号查证</Button>
-              {step.status === 'failed' &&
+              {(step.can_retry ?? step.status === 'failed') &&
                 <Button disabled={commands.pending} onClick={() => {
                   void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'retry' });
                 }}>补办此步骤</Button>}

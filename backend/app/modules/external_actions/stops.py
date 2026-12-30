@@ -119,13 +119,12 @@ class ExternalStops:
         if run.proposal_id != proposal_id:
             raise HTTPException(409, "该动作的拍板记录已变化")
         steps = run_steps(db, run)
-        run.version += 1
         if approved:
             current = control(db, run.workspace_id, lock=True)
             if current.halted or current.mode != "controlled":
                 raise HTTPException(409, "请先解除熔断并进入受控档")
             cipher = self.app.state.credential_cipher
-            for step in steps:
+            for step in sorted(steps, key=lambda item: item.connector_id):
                 if step.status == "pending":
                     step_target(db, cipher, run, step)
             owner = restore(cipher, run.authority, db, SUBMIT)
@@ -136,5 +135,8 @@ class ExternalStops:
             run.approval = protect(cipher, approver)
             queue_run(db, run)
         else:
+            approver = actor(db, context, APPROVE)
+            run_order(db, run, approver, lock_source=False)
             run.status = "rejected"
-        record(db, run, steps, "approved" if approved else "rejected", context.user_id)
+        run.version += 1
+        record(db, run, steps, "approved" if approved else "rejected", approver.user_id)

@@ -6,7 +6,7 @@ from datetime import timedelta
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.orm import Session
 
-from app.infra.worker_queue import Claim, Queue, finish, ticks, utc_now
+from app.infra.worker_queue import Claim, Queue, Task, finish, ticks, utc_now
 from app.modules.external_actions.access import compensation_owner, short_fence
 from app.modules.external_actions.connector_service import verification_failed
 from app.modules.external_actions.models import Run, Step
@@ -23,6 +23,7 @@ from app.modules.external_actions.state import (
 )
 from app.modules.external_actions.transport import BUDGET, Result, invoke
 from app.modules.system.audit import audit
+from app.modules.system.models import as_utc
 
 
 def apply_receipt(db: Session, run: Run, steps: list[Step], step: Step, result: Result) -> None:
@@ -32,6 +33,7 @@ def apply_receipt(db: Session, run: Run, steps: list[Step], step: Step, result: 
     step.modified_at = result.modified_at
     step.fields = result.fields
     step.dispatch_until = None
+    step.absence_confirmed_at = None
     if result.status == "succeeded":
         step.owner_id = None
         step.owner_name = None
@@ -58,6 +60,16 @@ def key(claim: Claim) -> tuple[int, str] | None:
     return None
 
 
+def owns_event(task: Task | None, claim: Claim, run_id: int, order_no: str) -> bool:
+    return (
+        task is not None
+        and task.workspace_id == claim.workspace_id
+        and task.kind == TASK_KIND
+        and task.payload.get("run_id") == run_id
+        and task.payload.get("order_no") == order_no
+    )
+
+
 def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
     event = key(claim)
     if event is None:
@@ -72,6 +84,9 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         with queue.factory.begin() as db:
             task = queue.owned(db, claim)
             if task is None:
+                return
+            if not owns_event(task, claim, identifier, number):
+                finish(task, "FAILED", "外发事件登记已变化")
                 return
             try:
                 run = run_row(db, claim.workspace_id, identifier, lock=True)
@@ -126,6 +141,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 step.fingerprint = target.fingerprint
             run.status = "running"
             run.version += 1
+            version = run.version
             task.lease_until = ticks(queue.clock()) + max(queue.lease_ms, int((BUDGET + 2) * 1000))
             record(db, run, steps, "dispatching", None, step)
             outbound = operation(run, step)
@@ -135,24 +151,38 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             attempt: int = attempt,
             reserved=target,
             reserved_binding=binding_version,
+            expected_version: int = version,
+            expected_outbound=outbound,
         ) -> None:
             # 令牌和只读能力准备可能耗时。在真正 POST 之前再次跨事务核对。
             def check(db: Session) -> None:
-                if queue.owned(db, claim) is None:
+                if not owns_event(queue.owned(db, claim), claim, identifier, number):
                     raise HTTPException(409, "派发租约已失效")
                 row = run_row(db, claim.workspace_id, identifier, lock=True)
-                entry = db.get_one(Step, step_id, populate_existing=True)
+                entry = db.get(Step, step_id, populate_existing=True)
                 if (
-                    row.task_id != claim.id
+                    entry is None
+                    or row.task_id != claim.id
+                    or row.order_no != number
+                    or row.status != "running"
+                    or row.version != expected_version
+                    or entry.run_id != row.id
+                    or entry.workspace_id != row.workspace_id
                     or entry.attempt != attempt
                     or entry.status != "dispatching"
+                    or entry.target_snapshot is not None
+                    or entry.dispatch_until is None
+                    or operation(row, entry) != expected_outbound
                 ):
                     raise HTTPException(409, "派发登记已变更")
                 current = control(db, row.workspace_id, lock=True)
                 latest, latest_binding = release_step(db, app, current, row, entry)
                 if (latest, latest_binding) != (reserved, reserved_binding):
                     raise HTTPException(409, "目标授权已变化，请重新核验")
-                if queue.owned(db, claim) is None:
+                if (
+                    as_utc(entry.dispatch_until) <= utc_now()
+                    or not owns_event(queue.owned(db, claim), claim, identifier, number)
+                ):
                     raise HTTPException(409, "派发租约已失效")
                 entry.target_snapshot = encode_target(app.state.credential_cipher, latest)
 
@@ -165,13 +195,17 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
 
         with queue.factory.begin() as db:
             task = queue.owned(db, claim)
-            if task is None:
+            if task is None or not owns_event(task, claim, identifier, number):
                 # 续领者会把尚未确认的派发变为 unknown，禁止重送。
                 return
             run = run_row(db, claim.workspace_id, identifier, lock=True)
             steps = run_steps(db, run)
-            step = next(entry for entry in steps if entry.id == step_id)
-            if run.task_id != claim.id or step.status != "dispatching" or step.attempt != attempt:
+            step = next((entry for entry in steps if entry.id == step_id), None)
+            if (
+                step is None or run.task_id != claim.id or run.status != "running"
+                or run.version != version or step.status != "dispatching" or step.attempt != attempt
+                or step.workspace_id != run.workspace_id or operation(run, step) != outbound
+            ):
                 finish(task, "FAILED", "外发登记已更新")
                 return
             run.version += 1

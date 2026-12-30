@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { ExternalActionsPage } from '../src/features/external-actions';
 import { confirmedSteps } from '../src/features/external-actions/ActionDialogs';
-import type { Run } from '../src/features/external-actions/api';
+import { dateEnd, type Run } from '../src/features/external-actions/api';
 import { ApiError, type Api } from '../src/lib/api';
 import { BrowserSearchProvider } from '../src/lib/use-optional-search';
 import type { PageContext } from '../src/routes/page';
@@ -36,6 +36,20 @@ function panel(api: Api, permissions: string[], url = '/business/external-action
 }
 
 describe('Spec-07 受控外部动作工作台', () => {
+  it('截止日筛选保留最后一微秒', () => {
+    expect(dateEnd('2026-12-11')).toBe('2026-12-11T23:59:59.999999+08:00');
+    expect(dateEnd('')).toBeUndefined();
+  });
+
+  it('回放只按指定时点确认历史连接器', async () => {
+    const past = { id: 7, version: 2, name: '旧飞书', kind: 'feishu_bitable', verified: true };
+    const request = vi.fn(async () => past);
+    const asOf = '2026-12-10T23:30:00.000Z';
+    await expect(confirmedSteps(request as unknown as Api, [{ target: past, action: 'bitable_write' }], asOf))
+      .resolves.toEqual([{ connector_id: 7, connector_version: 2, action: 'bitable_write' }]);
+    expect(request).toHaveBeenCalledWith('/external-actions/connectors/7/selection?as_of=2026-12-10T23%3A30%3A00.000Z');
+  });
+
   it('同 ID 换版须重新选择，原版本不会被替换成新版', async () => {
     const original = { id: 7, version: 2, name: '飞书补录', kind: 'feishu_bitable', target_label: '旧目标' };
     const request = vi.fn(async () => ({ ...original, version: 4, target_label: '新目标' }));

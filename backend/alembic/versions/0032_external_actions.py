@@ -123,6 +123,8 @@ def upgrade() -> None:
         sa.Column("source_owner", sa.Integer(), nullable=True),
         sa.Column("amount", sa.Numeric(precision=28, scale=6), nullable=False),
         sa.Column("source_version", sa.String(length=64), nullable=False),
+        sa.Column("source_mapping_id", sa.Integer(), nullable=True),
+        sa.Column("source_witness", sa.String(length=64), nullable=True),
         sa.Column("idempotency_key", sa.String(length=120), nullable=False),
         sa.Column("intent", sa.String(length=64), nullable=False),
         sa.Column("mode", sa.String(length=16), nullable=False),
@@ -172,6 +174,7 @@ def upgrade() -> None:
         sa.Column("fields", sa.JSON(), nullable=True),
         sa.Column("attempt", sa.Integer(), nullable=False),
         sa.Column("dispatch_until", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("absence_confirmed_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(
             ["connector_id"],
             ["external_connector.id"],

@@ -30,20 +30,17 @@ def valid_connector(row: Connector | None, version: int, action: str) -> bool:
     )
 
 
-def connectors_for(db: Session, workspace: int, actions: list[StepInput]) -> dict[int, Connector]:
-    return {
-        row.id: row
-        for row in db.scalars(
-            select(Connector)
-            .where(
-                Connector.workspace_id == workspace,
-                Connector.id.in_({item.connector_id for item in actions}),
-            )
-            .order_by(Connector.id)
-            .with_for_update(read=True)
-            .execution_options(populate_existing=True),
-        )
-    }
+def connectors_for(
+    db: Session, workspace: int, actions: list[StepInput], *, lock: bool = True,
+) -> dict[int, Connector]:
+    query = (
+        select(Connector)
+        .where(Connector.workspace_id == workspace, Connector.id.in_({item.connector_id for item in actions}))
+        .order_by(Connector.id)
+    )
+    if lock:
+        query = query.with_for_update(read=True)
+    return {row.id: row for row in db.scalars(query.execution_options(populate_existing=True))}
 
 
 def can_grant(authority: PermissionContext, order: Order) -> bool:

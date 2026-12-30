@@ -23,6 +23,7 @@ export const eventStatus: Record<string, string> = {
   dispatching: '登记派发', receipt: '记录回执', interrupted: '派发中断',
   rechecking: '开始核查', reconciled: '完成核平', still_pending: '继续待核',
   recovered: '已重新核算',
+  absence_confirmed: '目标已确认无效果', retrying: '登记单步补办',
 };
 export const actionLabels: Record<string, string> = {
   bitable_write: '飞书多维表补录', kingdee_draft: '金蝶订单草稿', kingdee_notice: '金蝶协作通知',
@@ -38,6 +39,7 @@ export type ConnectorDetail = Connector & { settings: Record<string, unknown> };
 export type Step = {
   id: number; status: keyof typeof stepStatus; action: string; connector_id: number; connector_version: number;
   external_no: string | null; receipt_no: string | null; error: string | null; owner_id: number | null; owner_name?: string | null;
+  can_retry?: boolean;
 };
 export type Run = {
   id: number; version: number; amount: string | null; mode: Mode; status: keyof typeof runStatus;
@@ -71,6 +73,10 @@ export const titleOf = (action: string) => actionLabels[action] ?? action;
 
 export function dateLabel(value: string) {
   return new Date(value).toLocaleString('zh-CN', { hour12: false });
+}
+
+export function dateEnd(value: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value + 'T23:59:59.999999+08:00' : undefined;
 }
 
 export function idOf(value: string | null) {

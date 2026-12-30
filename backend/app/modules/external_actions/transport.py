@@ -213,7 +213,7 @@ class Gateway:
             return Result("succeeded", receipt)
         # 仅平台原始创建回执可用作回声证据。当前行只能证明执行结果。
         if type(stamp) is not int or not 0 < stamp < 2**63:
-            return Result("succeeded", receipt)
+            raise Unconfirmed()
         return Result(
             "succeeded",
             receipt,
@@ -536,8 +536,12 @@ class Gateway:
         )
         if data.get("identity") != identity or data.get("external_no") != action.key:
             raise Unconfirmed()
-        if data.get("status") == "absent" and data.get("absence_final") is True:
-            return Result("empty", error="目标已确认此键未产生回执")
+        if (
+            data.get("status") == "absent"
+            and data.get("absence_final") is True
+            and data.get("receipt_no") is None
+        ):
+            return Result("absent", error="目标已确认此键未产生业务效果")
         if data.get("status") == "accepted" and matches(
             json_object(data.get("fields")), form, action.values
         ):

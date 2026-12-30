@@ -6,12 +6,13 @@ from decimal import Decimal
 from itertools import islice
 
 from fastapi import HTTPException
-from sqlalchemy import false, func, or_, select, true, union_all
+from sqlalchemy import BigInteger, case, cast, false, func, null, or_, select, true, union_all
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
+from sqlalchemy.sql.selectable import CTE
 
 from app.core.policy import PermissionContext, current_web_operation_condition
-from app.infra.raw_warehouse import _ESCAPE, ROW_NUMBER, RawWorkspace
+from app.infra.raw_warehouse import _ESCAPE, FINGERPRINT, ROW_NUMBER, RawWorkspace
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.external_actions.access import READ
@@ -25,7 +26,7 @@ from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.otc.facts import decimal_value
-from app.modules.system.models import AuditLog
+from app.modules.system.models import AuditLog, as_utc
 from otc_domain_pack.mapping_schemas import Draft
 
 
@@ -39,6 +40,8 @@ class Order:
     department: int | None
     owner: int | None
     version: str
+    mapping_id: int | None = None
+    witness: str | None = None
 
 
 def _identity(value: object) -> int | None:
@@ -46,6 +49,13 @@ def _identity(value: object) -> int | None:
     return (
         int(cleaned) if len(cleaned) <= 10 and cleaned.isascii() and cleaned.isdecimal() else None
     )
+
+
+def _project_identity(raw: CTE, field: str | None, columns: set[str], postgres: bool):
+    if field is None or field not in columns:
+        return null()
+    value = trim(raw.c[RawWorkspace.quality_field(field)], postgres)
+    return case((value.regexp_match("^[0-9]{1,10}$"), cast(value, BigInteger)))
 
 
 def find_order(
@@ -65,6 +75,7 @@ def find_order(
         mapping = ontology_queries(db, context).active_mapping()
         visible_batches = None
     else:
+        as_of = as_utc(as_of)
         historical = db.scalar(
             select(MappingVersion)
             .where(
@@ -181,6 +192,8 @@ def find_order(
                     identities.get("department_id"),
                     identities.get("owner_user_id"),
                     version,
+                    mapping.id,
+                    witness if isinstance(witness, str) else None,
                 )
     return None
 
@@ -212,7 +225,10 @@ def order_scope(
         source = AnalyticsWarehouse(catalog, context, mapping, draft=draft)
         projections = []
         for binding in source.bindings("sales_orders"):
-            if not source.usable(binding, {"sales_order_no", "order_amount", "contract_no"}):
+            if not source.usable(binding, {"sales_order_no"}):
+                continue
+            complete = source.usable(binding, {"sales_order_no", "order_amount", "contract_no"})
+            if not require_unique and not complete:
                 continue
             fields = binding.fields
             available = catalog.tables[binding.source.table_name].columns
@@ -221,7 +237,14 @@ def order_scope(
             )
             columns = {fields["sales_order_no"]}
             columns.update(item.field for item in scope or () if item.field in available)
-            raw = catalog.quality_projection(binding.source, sorted(columns))
+            columns.update(
+                fields[name]
+                for name in ("department_id", "owner_user_id")
+                if fields.get(name) in available
+            )
+            raw = catalog.quality_projection(
+                binding.source, sorted(columns), include_fingerprint=require_unique
+            )
             if raw is None:
                 continue
             number = trim(
@@ -245,14 +268,19 @@ def order_scope(
                     ),
                 )
             )
-            # 台账关联的是已登记的物理原单，现有业务号是否唯一由单件查证守卫判断。
+            # 每个有效绑定都贡献同号行，缺金额/合同投影的绑定也参与批准判重。
             original = select(
                 raw.c.ingest_batch_id.label("batch"),
                 raw.c[ROW_NUMBER.value].label("position"),
                 number.label("number"),
+                _project_identity(raw, fields.get("department_id"), columns, catalog.postgres).label("department"),
+                _project_identity(raw, fields.get("owner_user_id"), columns, catalog.postgres).label("owner"),
             )
             projections.append(
-                original.add_columns(visible.label("visible"))
+                original.add_columns(
+                    (visible if complete else false()).label("visible"),
+                    raw.c[FINGERPRINT.value].label("witness"),
+                )
                 if require_unique
                 else original.where(visible)
             )
@@ -264,7 +292,12 @@ def order_scope(
             rows = select(
                 rows, func.count().over(partition_by=rows.c.number).label("copies")
             ).subquery()
-            filters = (rows.c.visible, rows.c.copies == 1)
+            filters = (
+                rows.c.visible,
+                rows.c.copies == 1,
+                Run.source_mapping_id == mapping.id,
+                Run.source_witness == rows.c.witness,
+            )
         else:
             filters = ()
         return (
@@ -273,6 +306,12 @@ def order_scope(
                 rows.c.batch == Run.source_batch,
                 rows.c.position == Run.source_position,
                 rows.c.number == func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1"),
+                rows.c.department.is_not_distinct_from(Run.source_department),
+                rows.c.owner.is_not_distinct_from(Run.source_owner),
+                select(func.max(MappingVersion.id))
+                .where(MappingVersion.workspace_id == context.selected_workspace())
+                .correlate(None)
+                .scalar_subquery() == mapping.id,
                 *filters,
             )
             .correlate(Run)

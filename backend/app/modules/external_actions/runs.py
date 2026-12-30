@@ -7,12 +7,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
 from app.infra.db import Database
-from app.infra.worker_queue import utc_now
+from app.infra.worker_queue import limit_lock_wait, lock_timed_out, utc_now
 from app.modules.external_actions.access import (
     APPROVE,
     BREAKER,
@@ -27,6 +27,7 @@ from app.modules.external_actions.access import (
 )
 from app.modules.external_actions.connector_service import (
     cipher,
+    settings_identity,
     target_for,
     target_identity,
     version_is,
@@ -35,10 +36,12 @@ from app.modules.external_actions.connectors import Limit, Offset, Search
 from app.modules.external_actions.evaluation import (
     evaluation_view,
     replay_snapshot,
+    replay_targets,
     shadow_snapshot,
 )
 from app.modules.external_actions.models import (
     Connector,
+    ConnectorHistory,
     ControlHistory,
     Grant,
     Run,
@@ -66,14 +69,16 @@ from app.modules.external_actions.state import (
     control,
     control_view,
     initialize,
+    lock_submission_keys,
     open_stop,
     position_order,
     protect,
     queue_run,
     record,
-    run_row,
+    run_order,
     run_steps,
     run_view,
+    scoped_run,
 )
 from app.modules.external_actions.versions import stamp
 from app.modules.system.audit import audit
@@ -153,9 +158,9 @@ def control_history(
     if date_from and date_to and date_from > date_to:
         raise HTTPException(422, "开始时间不能晚于截止时间")
     if date_from:
-        result = result.where(ControlHistory.created_at >= date_from)
+        result = result.where(ControlHistory.created_at >= as_utc(date_from))
     if date_to:
-        result = result.where(ControlHistory.created_at <= date_to)
+        result = result.where(ControlHistory.created_at <= as_utc(date_to))
     total = db.scalar(select(func.count()).select_from(result.subquery()))
     items = db.scalars(result.order_by(ControlHistory.version.desc()).limit(limit).offset(offset))
     return {
@@ -226,9 +231,9 @@ def grants(
         if start and end and start > end:
             raise HTTPException(422, "开始时间不能晚于截止时间")
         if start:
-            query = query.where(column >= start)
+            query = query.where(column >= as_utc(start))
         if end:
-            query = query.where(column <= end)
+            query = query.where(column <= as_utc(end))
     if q:
         if "\x00" in q:
             raise HTTPException(422, "搜索条件无效")
@@ -291,7 +296,7 @@ def grant(form: GrantInput, request: Request, db: Database, context: Approver) -
             action=form.action,
             object_type=form.object_type,
             max_amount=form.amount(),
-            expires_at=form.expires_at,
+            expires_at=as_utc(form.expires_at),
             actor_id=actual.user_id,
             authority=protect(cipher(request), actual),
         )
@@ -338,15 +343,17 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
     try:
         if context.is_fde_admin:
             raise HTTPException(403, "外部动作须由企业账号提交")
+        limit_lock_wait(db)
         workspace = context.selected_workspace()
-        current = control(db, workspace, lock=True)
+        current = control(db, workspace)
+        policy_at_entry = control_view(current)
         if form.control_version is not None:
             version_is(current.version, form.control_version)
         if form.as_of is not None and (current.mode != "replay" or form.as_of > utc_now()):
             raise HTTPException(422, "回放截止时间必须位于过去，且只用于历史回放")
-        history = find_order(db, context, form.order_no, as_of=form.as_of) if form.as_of else None
-        source = history or require_order(db, context, form.order_no)
-        connectors = connectors_for(db, workspace, form.steps)
+        source = require_order(db, context, form.order_no, lock=False)
+        connectors = connectors_for(db, workspace, form.steps, lock=False)
+        past_targets: dict[int, ConnectorHistory] = {}
         if current.mode == "replay":
             if any(
                 (row := connectors.get(step.connector_id)) is None
@@ -354,6 +361,17 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
                 for step in form.steps
             ):
                 raise HTTPException(409, "找不到历史动作所引用的连接器")
+            past_targets = replay_targets(db, workspace, form.as_of, set(connectors))
+            step_keys = []
+            for step in form.steps:
+                past = past_targets.get(step.connector_id)
+                settings = past.snapshot.get("settings") if past and past.version == step.connector_version else None
+                identity = (
+                    settings_identity(connectors[step.connector_id].kind, settings)
+                    if isinstance(settings, dict)
+                    else ("historical", step.connector_id, step.connector_version)
+                )
+                step_keys.append(stamp([source.number, identity, operation_name(step.action)]))
         elif any(
             not valid_connector(
                 connectors.get(step.connector_id), step.connector_version, step.action
@@ -361,30 +379,39 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
             for step in form.steps
         ):
             raise HTTPException(409, "连接器未通过当前版本核验，或不支持所选动作")
-        step_keys = [
-            stamp(
-                [
-                    source.number,
-                    target_identity(connectors[step.connector_id]),
-                    operation_name(step.action),
-                ]
-            )
-            for step in form.steps
-        ]
+        else:
+            step_keys = [
+                stamp([source.number, target_identity(connectors[step.connector_id]), operation_name(step.action)])
+                for step in form.steps
+            ]
         if len(set(step_keys)) != len(step_keys):
             raise HTTPException(409, "同一业务原单的同目标动作不能重复登记")
-        if current.mode == "controlled":
-            aliases = {
-                stamp([source.number, target_identity(connectors[step.connector_id]), name])
-                for step in form.steps
-                for name in operation_aliases(step.action)
-            }
-            if db.scalar(
-                select(Step.id)
-                .where(Step.workspace_id == workspace, Step.business_key.in_(aliases))
-                .limit(1)
-            ):
-                raise HTTPException(409, "外部动作的请求键或业务意图已登记")
+        intent_basis: list[object] = [current.mode, source.number, sorted(step_keys)]
+        if current.mode == "replay":
+            intent_basis.append(as_utc(form.as_of).isoformat() if form.as_of else None)
+        intent = stamp(intent_basis)
+        lock_submission_keys(
+            db, workspace, form.idempotency_key, intent,
+            step_keys if current.mode == "controlled" else [],
+        )
+        # 业务键排队时，熔断、映射发布和目标编辑仍可提交。
+        current = control(db, workspace, lock=True)
+        if control_view(current) != policy_at_entry:
+            raise HTTPException(409, "放权配置已变更，请重新确认")
+        if require_order(db, context, form.order_no).version != source.version:
+            raise HTTPException(409, "订单已变化，请重新核算")
+        connectors = connectors_for(db, workspace, form.steps)
+        if current.mode == "replay":
+            locked_history = replay_targets(db, workspace, form.as_of, set(connectors))
+            if {key: row.id for key, row in locked_history.items()} != {
+                key: row.id for key, row in past_targets.items()
+            }:
+                raise HTTPException(409, "回放目标的历史证据发生变化，请重新选择")
+        elif any(
+            not valid_connector(connectors.get(step.connector_id), step.connector_version, step.action)
+            for step in form.steps
+        ):
+            raise HTTPException(409, "连接器未通过当前版本核验，或不支持所选动作")
         secret = cipher(request)
         reason = "工作空间已熔断，未派发的动作须人工拍板" if current.halted else None
         candidates: list[list[Grant]] = []
@@ -396,22 +423,28 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
                     reason = "连接器目标已变更，须人工拍板"
                     break
                 candidates.append(lock_grants(db, workspace, source.amount, step))
-        # 唯一键并发等待也必须早于最终身份锁。
-        run, steps = initialize(db, secret, context, current, source, form, step_keys)
         actual = actor(db, context, SUBMIT)
-        live = (
-            find_order(db, actual, form.order_no, as_of=form.as_of, lock=False)
-            if history
-            else require_order(db, actual, form.order_no, lock=False)
-        )
-        if live is None or live.version != source.version:
+        if require_order(db, actual, form.order_no, lock=False).version != source.version:
             raise HTTPException(409, "订单已变化，请重新核算")
+        if current.mode == "controlled":
+            aliases = {
+                stamp([source.number, target_identity(connectors[step.connector_id]), name])
+                for step in form.steps
+                for name in operation_aliases(step.action)
+            }
+            if db.scalar(
+                select(Step.id)
+                .where(Step.workspace_id == workspace, Step.business_key.in_(aliases))
+                .limit(1)
+            ) is not None:
+                raise HTTPException(409, "外部动作的请求键或业务意图已登记")
         if (
             current.mode != "replay"
             and reason is None
             and not all(grant_covers(db, secret, source, group) for group in candidates)
         ):
             reason = "动作超出可自动放行的额度、有效期或原单范围"
+        run, steps = initialize(db, secret, actual, current, source, form, step_keys, intent)
         if current.mode == "controlled":
             if reason is None:
                 queue_run(db, run)
@@ -427,6 +460,12 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
         result = run_view(run, steps)
         evaluation = None
         if current.mode == "replay":
+            history = (
+                find_order(db, actual, form.order_no, as_of=form.as_of, lock=False)
+                if form.as_of else None
+            )
+            if history and (history.owner, history.department) != (source.owner, source.department):
+                history = None
             evaluation = replay_snapshot(db, workspace, form.as_of, history, form.steps)
         elif current.mode == "shadow":
             evaluation = shadow_snapshot(source, step_keys, reason, utc_now())
@@ -438,6 +477,11 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
     except IntegrityError:
         denied(request, db, context)
         raise HTTPException(409, "外部动作的请求键或业务意图已登记") from None
+    except OperationalError as error:
+        if not lock_timed_out(error):
+            raise
+        denied(request, db, context)
+        raise HTTPException(409, "外部动作暂被占用，请刷新后重试") from None
     except HTTPException:
         denied(request, db, context)
         raise
@@ -467,17 +511,22 @@ def recover(
 ) -> JsonObject:
     """使用当前事实和身份重开拍板，只刷新已知未发步骤。"""
     try:
+        limit_lock_wait(db)
         workspace = context.selected_workspace()
-        run = run_row(db, workspace, run_id, lock=True)
-        version_is(run.version, form.version)
+        run = scoped_run(db, context, SUBMIT, run_id, lock=True)
         current = control(db, workspace, lock=True)
+        source = run_order(db, run, context, same_fact=False)
+        version_is(run.version, form.version)
         if current.mode != "controlled":
             raise HTTPException(409, "仅受控档接受外部动作重算")
         steps = run_steps(db, run)
         outstanding = recoverable_steps(run, steps)
         if not outstanding or len(form.steps) != len(outstanding):
             raise HTTPException(409, "只能重算全部已确认尚未发出的步骤")
-        source = require_order(db, context, run.order_no)
+        if any(step.status == "succeeded" for step in steps) and (
+            source.contract != run.contract_no or source.amount != run.amount
+        ):
+            raise HTTPException(409, "原单合同或金额已变更，已完成回执须先人工核对")
         connectors = connectors_for(db, workspace, form.steps)
         secret = cipher(request)
         for step, chosen in zip(outstanding, form.steps, strict=True):
@@ -496,7 +545,7 @@ def recover(
                 raise HTTPException(409, "重算必须保留原单、实际目标和业务操作")
             target_for(db, secret, connector, established=True)
         actual = actor(db, context, SUBMIT)
-        if require_order(db, actual, run.order_no, lock=False).version != source.version:
+        if run_order(db, run, actual, same_fact=False, lock_source=False).version != source.version:
             raise HTTPException(409, "订单已变化，请重新核算")
         for step, chosen in zip(outstanding, form.steps, strict=True):
             step.connector_id = chosen.connector_id
@@ -505,8 +554,8 @@ def recover(
             step.status = "pending"
             step.error = step.owner_id = step.owner_name = step.target_snapshot = None
             step.datasource_id = step.datasource_version = step.fingerprint = None
-        run.source_batch, run.source_position = source.batch, source.position
-        run.source_owner, run.source_department = source.owner, source.department
+            step.absence_confirmed_at = None
+        run.source_mapping_id, run.source_witness = source.mapping_id, source.witness
         run.source_version, run.amount, run.contract_no = (
             source.version,
             source.amount,
@@ -535,6 +584,11 @@ def recover(
         if isinstance(error, HTTPException):
             raise
         raise HTTPException(409, "连接器或数据源待重新核验") from None
+    except OperationalError as error:
+        if not lock_timed_out(error):
+            raise
+        denied(request, db, context, run_id)
+        raise HTTPException(409, "外部动作暂被占用，请刷新后重试") from None
 
 
 def list_runs(

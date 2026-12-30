@@ -10,7 +10,7 @@ import { ConnectorDetails, RunDetails, StepChain, VersionHistory, useAction } fr
 import { GrantEditor, RunEditor } from './ActionDialogs';
 import { ConnectorEditor } from './ConnectorEditor';
 import {
-  dateLabel, idOf, modes, options, permissions, root, runColor, runStatus, titleOf,
+  dateEnd, dateLabel, idOf, modes, options, permissions, root, runColor, runStatus, titleOf,
   type Connector, type ConnectorDetail, type Control, type Grant, type Mode, type Page, type Run, type Template,
 } from './api';
 import './external-actions.css';
@@ -113,12 +113,14 @@ function Workbench({ context, workspace }: { context: PageContext; workspace: nu
   const statuses = tab === 'grants' ? grantStates : tab === 'connectors' ? connectorStates : runStatus;
   if (status && Object.hasOwn(statuses, status)) listQuery.set('status', status);
   if (/^\d{4}-\d{2}-\d{2}$/.test(from)) listQuery.set('from', from + 'T00:00:00+08:00');
-  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) listQuery.set('to', to + 'T23:59:59+08:00');
+  const end = dateEnd(to);
+  if (end) listQuery.set('to', end);
   const expiresFrom = params.get(prefix + '.expires_from') ?? '';
   const expiresTo = params.get(prefix + '.expires_to') ?? '';
   if (tab === 'grants') {
     if (/^\d{4}-\d{2}-\d{2}$/.test(expiresFrom)) listQuery.set('expires_from', expiresFrom + 'T00:00:00+08:00');
-    if (/^\d{4}-\d{2}-\d{2}$/.test(expiresTo)) listQuery.set('expires_to', expiresTo + 'T23:59:59+08:00');
+    const expiryEnd = dateEnd(expiresTo);
+    if (expiryEnd) listQuery.set('expires_to', expiryEnd);
   }
   const runs = useResource<Page<Run>>(api, tab === 'runs' || tab === 'compensations' ? `${root}/${tab}?${listQuery}` : null,
     revision, false, true);

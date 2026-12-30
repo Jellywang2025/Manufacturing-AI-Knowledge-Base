@@ -5,19 +5,26 @@ import { errorMessage, type Api } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import { modes, post, root, titleOf, type Connector, type Control, type Page, type Run, type Template } from './api';
 
-type Selection = Pick<Connector, 'id' | 'version' | 'name' | 'kind' | 'target_label'>;
+type Selection = Pick<Connector, 'id' | 'version' | 'name' | 'kind' | 'target_label'> & { verified?: boolean };
 export type Choice = { target: Selection; action: string };
 type Submit = { order_no: string; as_of?: string; steps: Choice[] };
 type Grant = Choice & { max_amount: string; expires_at: string };
 const required = [{ required: true, message: '请填写此项' }];
 const PAGE_SIZE = 20;
 
-export async function confirmedSteps(api: Api, choices: Choice[]) {
+function replayTime(value: string | undefined) {
+  const time = value ? Date.parse(value) : NaN;
+  return time <= Date.now() ? new Date(time).toISOString() : undefined;
+}
+
+export async function confirmedSteps(api: Api, choices: Choice[], asOf?: string) {
+  const query = asOf ? '?' + new URLSearchParams({ as_of: asOf }) : '';
   return Promise.all(choices.map(async ({ target, action }) => {
     try {
-      const latest = await api<Connector>(`${root}/connectors/${target.id}/selection`);
+      const latest = await api<Connector>(`${root}/connectors/${target.id}/selection${query}`);
       if (latest.id === target.id && latest.version === target.version && latest.kind === target.kind
-        && latest.name === target.name && latest.target_label === target.target_label) {
+        && latest.name === target.name && latest.target_label === target.target_label
+        && (!asOf || latest.verified === target.verified)) {
         return { connector_id: target.id, connector_version: target.version, action };
       }
     } catch {
@@ -27,28 +34,35 @@ export async function confirmedSteps(api: Api, choices: Choice[]) {
   }));
 }
 
-function label(row: Selection) {
-  return [row.name, `版本 ${row.version}`, row.target_label].filter(Boolean).join(' · ');
+function label(row: Selection, historical: boolean) {
+  return [row.name, `版本 ${row.version}`, row.target_label, historical && !row.verified ? '当时未启用' : ''].filter(Boolean).join(' · ');
 }
 
-function ConnectorChoice({ api, value, onChange }: { api: Api; value?: Selection; onChange?: (row: Selection) => void }) {
+function ConnectorChoice({ api, value, onChange, replay, asOf }: {
+  api: Api; value?: Selection; onChange?: (row: Selection) => void; replay?: boolean; asOf?: string;
+}) {
   const [keyword, setKeyword] = useState('');
   const [page, setPage] = useState(0);
   const query = new URLSearchParams({ status: 'enabled', limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE), q: keyword });
-  const data = useResource<Page<Connector>>(api, `${root}/connectors?${query}`, 0, false, true);
+  if (asOf) {
+    query.delete('status');
+    query.set('as_of', asOf);
+  }
+  const data = useResource<Page<Connector>>(api, replay && !asOf ? null : `${root}/connectors?${query}`, 0, false, true);
   const rows = data.error ? [] : data.value?.items ?? [];
   const current = value && rows.find((row) => row.id === value.id);
   const identity = (row: Selection) => `${row.id}/${row.version}`;
-  const entries = [...rows];
   return <Space direction="vertical" className="external-actions-stack">
-    <Select aria-label="连接器" showSearch filterOption={false} searchValue={keyword} loading={data.pending}
-      placeholder="搜索连接器名称或编码" value={value ? { value: identity(value), label: label(value) } : undefined} labelInValue
+    <Select aria-label="连接器" showSearch filterOption={false} searchValue={keyword} loading={data.pending && (!replay || Boolean(asOf))}
+      disabled={replay && !asOf} placeholder={replay && !asOf ? '请先填写回放截止时间' : '搜索连接器名称或编码'}
+      value={value ? { value: identity(value), label: label(value, Boolean(replay)) } : undefined} labelInValue
       onSearch={(search) => { setKeyword(search.slice(0, 120)); setPage(0); }}
-      options={entries.map((row) => ({ value: identity(row), label: label(row) }))}
+      options={rows.map((row) => ({ value: identity(row), label: label(row, Boolean(replay)) }))}
       onChange={({ value: key }) => {
         const selected = rows.find((row) => identity(row) === key);
         if (selected) onChange?.({
-          id: selected.id, version: selected.version, name: selected.name, kind: selected.kind, target_label: selected.target_label,
+          id: selected.id, version: selected.version, name: selected.name, kind: selected.kind,
+          target_label: selected.target_label, verified: selected.verified,
         });
       }} />
     {data.error && <Typography.Text type="danger">{data.error}</Typography.Text>}
@@ -62,7 +76,9 @@ function ConnectorChoice({ api, value, onChange }: { api: Api; value?: Selection
   </Space>;
 }
 
-function StepFields({ index, api, templates }: { index?: number; api: Api; templates: Template[] }) {
+function StepFields({ index, api, templates, replay, asOf }: {
+  index?: number; api: Api; templates: Template[]; replay?: boolean; asOf?: string;
+}) {
   const form = Form.useFormInstance();
   const relative = (field: string) => index === undefined ? field : [index, field];
   const absolute = (field: string) => index === undefined ? field : ['steps', index, field];
@@ -74,7 +90,7 @@ function StepFields({ index, api, templates }: { index?: number; api: Api; templ
         form.setFieldValue(absolute('action'), undefined);
         return value;
       }}>
-      <ConnectorChoice api={api} />
+      <ConnectorChoice key={asOf ?? 'current'} api={api} replay={replay} asOf={asOf} />
     </Form.Item>
     <Form.Item name={relative('action')} label="动作" rules={required}>
       <Select disabled={!target} options={actions.map((value) => ({ value, label: titleOf(value) }))} />
@@ -90,6 +106,9 @@ export function RunEditor({ api, templates, close, orderNo, control, recovery, s
   const [form] = Form.useForm<Submit>();
   const key = useRef(crypto.randomUUID());
   const [policy] = useState(control);
+  const replay = !recovery && policy?.mode === 'replay';
+  const cutoff = Form.useWatch('as_of', form) as string | undefined;
+  const asOf = replay ? replayTime(cutoff) : undefined;
   const changed = Boolean(!recovery && policy && control?.version !== policy.version);
   const outstanding = recovery?.steps.filter((step) => step.status === 'pending' || step.status === 'failed') ?? [];
   return <GuardedDrawerForm<Submit> title={recovery ? '重新核算待派发步骤' : '提交外部动作'} form={form} onClosed={close}
@@ -101,13 +120,17 @@ export function RunEditor({ api, templates, close, orderNo, control, recovery, s
           setError('放权档位已变化，请关闭后重新确认提交');
           return false;
         }
-        const steps = await confirmedSteps(api, values.steps);
+        const confirmedTime = replay ? replayTime(values.as_of) : undefined;
+        if (replay && !confirmedTime) {
+          setError('请填写有效且不晚于当前的回放截止时间');
+          return false;
+        }
+        const steps = await confirmedSteps(api, values.steps, confirmedTime);
         if (recovery) {
           saved(await post<Run>(api, `/runs/${recovery.id}/recover`, { version: recovery.version, steps }));
         } else {
-          const asOf = policy?.mode === 'replay' && values.as_of ? new Date(values.as_of).toISOString() : undefined;
           saved(await post<Run>(api, '/runs', {
-            order_no: values.order_no, idempotency_key: key.current, steps, as_of: asOf, control_version: policy?.version,
+            order_no: values.order_no, idempotency_key: key.current, steps, as_of: confirmedTime, control_version: policy?.version,
           }));
         }
         return true;
@@ -127,7 +150,7 @@ export function RunEditor({ api, templates, close, orderNo, control, recovery, s
       {(fields, { add, remove, move }) => <Space direction="vertical" className="external-actions-stack">
         {fields.map((field, index) => <Card key={field.key} size="small"
           title={recovery ? titleOf(outstanding[index].action) : `步骤 ${index + 1}`}>
-          <StepFields index={field.name} api={api} templates={templates} />
+          <StepFields index={field.name} api={api} templates={templates} replay={replay} asOf={asOf} />
           {!recovery && <Space>
             <Button disabled={index === 0} onClick={() => move(index, index - 1)}>上移</Button>
             <Button disabled={index === fields.length - 1} onClick={() => move(index, index + 1)}>下移</Button>

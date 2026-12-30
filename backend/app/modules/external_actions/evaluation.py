@@ -2,16 +2,48 @@
 
 from datetime import datetime
 
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.external_actions.models import ConnectorHistory, Grant, Run, RunEvent
+from app.modules.external_actions.models import Connector, ConnectorHistory, Grant, Run, RunEvent
 from app.modules.external_actions.orders import Order, action_scope
 from app.modules.external_actions.schemas import StepInput
 from app.modules.external_actions.versions import stamp
 from app.modules.system.models import as_utc
 from app.spec07_ports import JsonObject
+
+
+def history_at(cutoff: datetime, workspace: int, connector_ids: set[int] | None = None):
+    ranking = select(
+        ConnectorHistory.id,
+        func.row_number()
+        .over(
+            partition_by=ConnectorHistory.connector_id,
+            order_by=(ConnectorHistory.version.desc(), ConnectorHistory.id.desc()),
+        )
+        .label("rank"),
+    ).where(
+        ConnectorHistory.created_at <= as_utc(cutoff),
+        ConnectorHistory.connector_id.in_(
+            select(Connector.id).where(Connector.workspace_id == workspace)
+        ),
+    )
+    if connector_ids is not None:
+        ranking = ranking.where(ConnectorHistory.connector_id.in_(connector_ids))
+    rows = ranking.subquery()
+    return select(ConnectorHistory).join(rows, rows.c.id == ConnectorHistory.id).where(rows.c.rank == 1)
+
+
+def replay_targets(
+    db: Session, workspace: int, cutoff: datetime | None, ids: set[int],
+) -> dict[int, ConnectorHistory]:
+    if cutoff is None:
+        return {}
+    return {
+        row.connector_id: row
+        for row in db.scalars(history_at(cutoff, workspace, ids))
+    }
 
 
 def replay_snapshot(
@@ -22,21 +54,21 @@ def replay_snapshot(
     steps: list[StepInput],
 ) -> JsonObject:
     if cutoff is None or order is None:
-        return {
+        missing: JsonObject = {
             "mode": "replay",
             "status": "missing",
             "message": "缺少指定时点的可核验原单或落仓证据",
         }
+        if cutoff is not None:
+            missing["as_of"] = as_utc(cutoff).isoformat()
+        return missing
+    cutoff = as_utc(cutoff)
     wanted = {(step.connector_id, step.connector_version) for step in steps}
-    verified = set(
-        db.execute(
-            select(ConnectorHistory.connector_id, ConnectorHistory.version).where(
-                tuple_(ConnectorHistory.connector_id, ConnectorHistory.version).in_(wanted),
-                ConnectorHistory.status == "verified",
-                ConnectorHistory.created_at <= cutoff,
-            )
-        ).tuples()
-    )
+    verified = {
+        (row.connector_id, row.version)
+        for row in db.scalars(history_at(cutoff, workspace, {step.connector_id for step in steps}))
+        if row.status == "verified"
+    }
     evidence: JsonObject = {
         "mode": "replay",
         "as_of": cutoff.isoformat(),
