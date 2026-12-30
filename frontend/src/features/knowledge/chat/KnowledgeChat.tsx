@@ -9,6 +9,7 @@ import { spacesPath, type LibraryTransfer, type Space } from '../library/api';
 import { questionsPath, type Answer, type Citation, type QuestionSummary } from './api';
 import { CitationDrawer, Correction } from './CitationDrawer';
 import { GuidePrompts } from './GuidePrompts';
+import { Exploration } from './Exploration';
 import type { QuestionStream } from './question-stream';
 import { streamPresentation } from './stream-presentation';
 import './knowledge-chat.css';
@@ -21,18 +22,22 @@ const historyTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', time
 
 const inboxQuestion = /待办|待.{0,2}拍板|高危|风险单|待审批|待激活/;
 
-export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead, canUseInbox = false, canUseGuides = false }: {
+export function KnowledgeChat({
+  api, transfer, stream, hasWorkspace, canRead, canUseInbox = false, canUseGuides = false,
+  canExplore = false, canSaveExploration = false, canRegisterGap = false, workspaceId,
+}: {
   api: Api; transfer: LibraryTransfer; stream: QuestionStream; hasWorkspace: boolean; canRead: boolean;
   canUseInbox?: boolean; canUseGuides?: boolean;
+  canExplore?: boolean; canSaveExploration?: boolean; canRegisterGap?: boolean; workspaceId?: number;
 }) {
   const [spaceId, setSpaceId] = useState('');
   const spaces = useResource<Space[]>(api, hasWorkspace && canRead ? spacesPath : null);
   const active = spaces.value?.some((space) => String(space.id) === spaceId);
   return <div className="page-stack">
-    <div className="page-heading"><h1>知识空间问答</h1></div>
+    <div className="page-heading"><h1>{canExplore ? '智能对话助手' : '知识空间问答'}</h1></div>
     {!hasWorkspace && <section className="panel empty-panel">请先选择企业工作空间。</section>}
-    {hasWorkspace && !canRead && !canUseInbox && <Feedback error="当前账号没有知识空间阅读权限。" />}
-    {hasWorkspace && canUseInbox && !active && <InboxPrompt api={api} />}
+    {hasWorkspace && !canExplore && !canRead && !canUseInbox && <Feedback error="当前账号没有知识空间阅读权限。" />}
+    {hasWorkspace && !canExplore && canUseInbox && !active && <InboxPrompt api={api} />}
     {hasWorkspace && canRead && <ResourceState state={spaces}>{(items) => items.length ? <>
       <section className="panel knowledge-space">
         <Field label="知识空间"><select value={spaceId} onChange={(event) => setSpaceId(event.target.value)}>
@@ -40,9 +45,17 @@ export function KnowledgeChat({ api, transfer, stream, hasWorkspace, canRead, ca
           {items.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
         </select></Field>
       </section>
-      {active && <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
+      {active && !canExplore && <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
         transfer={transfer} stream={stream} canUseInbox={canUseInbox} canUseGuides={canUseGuides} />}
+      {active && canExplore && <details>
+        <summary>知识空间原文问答与历史</summary>
+        <SpaceQuestions key={spaceId} path={questionsPath(Number(spaceId))} api={api}
+          transfer={transfer} stream={stream} canUseInbox={false} canUseGuides={false} />
+      </details>}
     </> : <section className="panel empty-panel">暂无可访问的知识空间。</section>}</ResourceState>}
+    {hasWorkspace && canExplore && <Exploration key={`${workspaceId ?? 'selected'}/${active ? spaceId : ''}`}
+      api={api} transfer={transfer} workspace={workspaceId} space={active ? Number(spaceId) : undefined}
+      canUseGuides={canUseGuides} canSave={canSaveExploration} canRegisterGap={canRegisterGap} />}
   </div>;
 }
 
@@ -79,8 +92,9 @@ function InboxPrompt({ api }: { api: Api }) {
   </>;
 }
 
-function SpaceQuestions({ path, api, transfer, stream, canUseInbox, canUseGuides }: {
+function SpaceQuestions({ path, api, transfer, stream, canUseInbox, canUseGuides, historyOnly = false }: {
   path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream; canUseInbox: boolean; canUseGuides: boolean;
+  historyOnly?: boolean;
 }) {
   const [revision, setRevision] = useState(0);
   const refreshHistory = useCallback(() => setRevision((value) => value + 1), []);
@@ -92,13 +106,15 @@ function SpaceQuestions({ path, api, transfer, stream, canUseInbox, canUseGuides
     </Panel>;
   }
   return <QuestionThread path={path} api={api} transfer={transfer} stream={stream}
-    history={history} refreshHistory={refreshHistory} canUseInbox={canUseInbox} canUseGuides={canUseGuides} />;
+    history={history} refreshHistory={refreshHistory} canUseInbox={canUseInbox} canUseGuides={canUseGuides}
+    historyOnly={historyOnly} />;
 }
 
-function QuestionThread({ path, api, transfer, stream, history, refreshHistory, canUseInbox, canUseGuides }: {
+function QuestionThread({ path, api, transfer, stream, history, refreshHistory, canUseInbox, canUseGuides, historyOnly }: {
   path: string; api: Api; transfer: LibraryTransfer; stream: QuestionStream;
   history: { value?: QuestionSummary[]; error?: string }; refreshHistory: () => void;
   canUseInbox: boolean; canUseGuides: boolean;
+  historyOnly: boolean;
 }) {
   const [question, setQuestion] = useState('');
   const [parent, setParent] = useState<number>();
@@ -226,7 +242,7 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory, 
 
   return <div className={citation ? 'knowledge-questions with-citation' : 'knowledge-questions'}>
     <div className="knowledge-thread">
-      <Panel title="提问">
+      {!historyOnly && <Panel title="提问">
         {canUseGuides && <GuidePrompts api={api} insert={(text) => setQuestion((draft) => draft ? draft + '\n' + text : text)} />}
         <form className="form-stack" onSubmit={submit}>
           <Field label="问题"><textarea value={question} onChange={(event) => setQuestion(event.target.value)}
@@ -240,7 +256,7 @@ function QuestionThread({ path, api, transfer, stream, history, refreshHistory, 
             }}>开始新对话</Button>}
           </div>
         </form>
-      </Panel>
+      </Panel>}
       {view?.kind === 'loading' && <p role="status" className="muted">
         {currentId === undefined
           ? '正在检索资料并准备回答。如果资料索引尚未就绪，可能需要等待片刻。'
