@@ -55,10 +55,11 @@ try {
   for (const [kind, label] of [['guide', '指导书'], ['monitor', '监控卡片']]) {
     const title = '华兴 · 华东损耗复核' + label;
     await button('保存为' + label).click();
-    await page.getByRole('textbox', { name: '名称' }).fill(title);
-    if (kind === 'monitor') await page.getByRole('checkbox', { name: /委托系统每日/ }).check();
+    const form = page.getByRole('dialog', { name: '保存' + label, exact: true });
+    await form.getByRole('textbox', { name: '名称', exact: true }).fill(title);
+    if (kind === 'monitor') await form.getByRole('checkbox', { name: /委托系统每日/ }).check();
     const started = performance.now();
-    const asset = await post('/exploration/assets', 201, () => button(/^保\s*存$/).click());
+    const asset = await post('/exploration/assets', 201, () => form.getByRole('button', { name: /^保\s*存$/ }).click());
     const detail = await page.request.get(new URL('/api/v1/exploration/assets/' + asset.id, origin).href, {
       headers: { Authorization: 'Bearer ' + token, 'X-Workspace-Id': String(workspace) },
     });
@@ -70,11 +71,14 @@ try {
   const proposal = receipt.proposal_id;
   assert(Number.isInteger(proposal));
   await page.getByRole('link', { name: '查看待人工确认的提案' }).click();
-  await button(/^批\s*准$/).waitFor();
+  await page.waitForURL((current) => current.pathname === '/business/inbox'
+    && current.searchParams.get('proposal') === String(proposal));
+  const approve = page.getByRole('region', { name: '拍板处置' }).getByRole('button', { name: /^批\s*准$/ });
+  await approve.waitFor();
   assert.equal(new URL(page.url()).searchParams.get('proposal'), String(proposal));
   await capture('pending');
   const decision = await post('/harness/proposals/' + proposal + '/decisions', 200,
-    () => button(/^批\s*准$/).click());
+    () => approve.click());
   assert.equal(decision.status, 'approved');
   assert(decision.event_id);
   await page.getByText(/已批准|已通过|已处置/).first().waitFor();

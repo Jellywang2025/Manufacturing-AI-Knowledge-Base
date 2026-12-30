@@ -103,7 +103,8 @@ const groups: Group[] = [
       authorize: (profile) => profile.is_fde_admin, workspaceLink: true },
     { path: paths.history, name: '变更与追溯总览', preload: loadHistory, Page: HistoryRoute,
       permissions: historyPermissions, authorize: historyAllowed, workspaceLink: true },
-    { path: paths.settings, name: '系统设置', Page: withHistory(governanceRoutes.settings, ['transfer_record']) },
+    { path: paths.settings, name: '系统设置', Page: withHistory(governanceRoutes.settings, ['transfer_record']),
+      workspaceLink: true },
   ] },
   { path: 'fde', name: 'FDE 入企治理', icon: Workflow, fde: true, routes: [
     { path: paths.fdeChecklist, name: '入企里程碑核对表', Page: governanceRoutes.checklist },
