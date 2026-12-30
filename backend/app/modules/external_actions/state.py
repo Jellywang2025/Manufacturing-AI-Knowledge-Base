@@ -191,9 +191,14 @@ def restore(
 
 
 def run_order(
-    db: Session, run: Run, context: PermissionContext, *, same_fact: bool = True
+    db: Session,
+    run: Run,
+    context: PermissionContext,
+    *,
+    same_fact: bool = True,
+    lock_source: bool = True,
 ) -> Order:
-    found = require_order(db, context, run.order_no)
+    found = require_order(db, context, run.order_no, lock=lock_source)
     if (found.batch, found.position) != (run.source_batch, run.source_position):
         raise HTTPException(404, "找不到可操作的原始销售订单")
     if same_fact and found.version != run.source_version:

@@ -148,6 +148,7 @@ def test_ac01_postgres_ledger_pages(case: Case) -> None:
         sql_count += 1
 
     event.listen(engine, "before_cursor_execute", before_execute)
+    over_budget: list[str] = []
     try:
         for route, start, status in (
             ("runs", rows, "completed"),
@@ -189,7 +190,8 @@ def test_ac01_postgres_ledger_pages(case: Case) -> None:
                     f"SQL={min(statements)}..{max(statements)}"
                 )
                 assert max(statements) <= 35
-                if rows == 100_000 and samples == 100:
-                    assert p95 <= 0.8 and p99 <= 0.95 and worst <= 1.0
+                if rows == 100_000 and samples == 100 and (p95 > 0.8 or p99 > 0.95 or worst > 1.0):
+                    over_budget.append(f"{route} {group} {p95:.3f}/{p99:.3f}/{worst:.3f} 秒")
     finally:
         event.remove(engine, "before_cursor_execute", before_execute)
+    assert not over_budget, "\n".join(over_budget)

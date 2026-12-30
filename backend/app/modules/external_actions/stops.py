@@ -8,7 +8,7 @@ from sqlalchemy.sql import ColumnElement
 from app.core.policy import PermissionContext, current_web_operation_condition
 from app.modules.external_actions.access import APPROVE, SUBMIT
 from app.modules.external_actions.models import Run
-from app.modules.external_actions.orders import snapshot_scope
+from app.modules.external_actions.orders import order_scope
 from app.modules.external_actions.policy import step_target
 from app.modules.external_actions.state import (
     control,
@@ -29,16 +29,20 @@ class ExternalStops:
         self.app = app
 
     def visible(
-        self, context: PermissionContext, object_id: ColumnElement[str]
+        self,
+        context: PermissionContext,
+        object_id: ColumnElement[str],
+        *,
+        db: Session | None = None,
     ) -> ColumnElement[bool]:
-        if context.is_fde_admin or not context.allows(APPROVE):
+        if db is None or context.is_fde_admin or not context.allows(APPROVE):
             return false()
         return (
             select(Run.id)
             .where(
                 Run.workspace_id == context.selected_workspace(),
                 cast(Run.id, String) == object_id,
-                snapshot_scope(context),
+                order_scope(db, context, require_unique=True),
                 current_web_operation_condition(context, APPROVE),
             )
             .correlate_except(Run)
@@ -62,10 +66,17 @@ class ExternalStops:
         ):
             return None
         try:
-            run = run_row(db, context.selected_workspace(), int(object_id), lock=lock)
+            workspace = context.selected_workspace()
+            identifier = int(object_id)
+            run = run_row(db, workspace, identifier)
             if run.status != "stop":
                 return None
-            run_order(db, run, context)
+            run_order(db, run, context, lock_source=False)
+            if lock:
+                run = run_row(db, workspace, identifier, lock=True)
+                if run.status != "stop":
+                    return None
+                run_order(db, run, context)
             steps = run_steps(db, run)
         except HTTPException:
             return None

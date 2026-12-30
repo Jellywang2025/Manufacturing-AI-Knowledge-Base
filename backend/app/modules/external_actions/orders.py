@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import false, func, or_, select, true, tuple_, union_all
+from sqlalchemy import false, func, or_, select, true, union_all
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 
@@ -21,7 +21,6 @@ from app.modules.knowledge.contract_list_queries import trim
 from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.otc.facts import decimal_value
-from app.modules.system.models import DataScope
 from otc_domain_pack.mapping_schemas import Draft
 
 
@@ -129,27 +128,21 @@ def find_order(
     return None
 
 
-def require_order(db: Session, context: PermissionContext, number: str) -> Order:
-    order = find_order(db, context, number)
+def require_order(
+    db: Session, context: PermissionContext, number: str, *, lock: bool = True
+) -> Order:
+    order = find_order(db, context, number, lock=lock)
     if order is None:
         raise HTTPException(404, "找不到可操作且金额可核对的销售订单")
     return order
 
 
-def snapshot_scope(context: PermissionContext) -> ColumnElement[bool]:
-    """拍板索引先按服务端保存的原单组织行域过滤，详情再重取当前源记录。"""
-    if context.data_scope == DataScope.ALL:
-        return true()
-    return or_(
-        false(),
-        Run.source_department.in_(context.allowed_dept_ids),
-        Run.source_owner == context.user_id
-        if context.include_self and context.user_id is not None
-        else false(),
-    )
-
-
-def order_scope(db: Session, context: PermissionContext) -> ColumnElement[bool]:
+def order_scope(
+    db: Session,
+    context: PermissionContext,
+    *,
+    require_unique: bool = False,
+) -> ColumnElement[bool]:
     """按当前映射批量核对批次和行号，在 SQL 分页前处理可见性。"""
     mapping = ontology_queries(db, context).active_mapping()
     if mapping is None:
@@ -195,33 +188,38 @@ def order_scope(db: Session, context: PermissionContext) -> ColumnElement[bool]:
                     ),
                 )
             )
-            # 列表只选身份字段，业务指纹按单查证。
+            # 台账关联的是已登记的物理原单，现有业务号是否唯一由单件查证守卫判断。
+            original = select(
+                raw.c.ingest_batch_id.label("batch"),
+                raw.c[ROW_NUMBER.value].label("position"),
+                number.label("number"),
+            )
             projections.append(
-                select(
-                    raw.c.ingest_batch_id.label("batch"),
-                    raw.c[ROW_NUMBER.value].label("position"),
-                    number.label("number"),
-                    visible.label("visible"),
-                )
+                original.add_columns(visible.label("visible"))
+                if require_unique
+                else original.where(visible)
             )
         if not projections:
             return false()
         rows = (projections[0] if len(projections) == 1 else union_all(*projections)).subquery()
-        unique = select(
-            rows, func.count().over(partition_by=rows.c.number).label("copies")
-        ).subquery()
+        if require_unique:
+            # 判重须覆盖全部组织，随后才按当前行域裁剪审批和计数。
+            rows = select(
+                rows, func.count().over(partition_by=rows.c.number).label("copies")
+            ).subquery()
+            filters = (rows.c.visible, rows.c.copies == 1)
+        else:
+            filters = ()
         return (
-            tuple_(
-                Run.source_batch,
-                Run.source_position,
-                func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1"),
+            select(rows.c.batch)
+            .where(
+                rows.c.batch == Run.source_batch,
+                rows.c.position == Run.source_position,
+                rows.c.number == func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1"),
+                *filters,
             )
-            .in_(
-                select(unique.c.batch, unique.c.position, unique.c.number).where(
-                    unique.c.visible, unique.c.copies == 1
-                ),
-            )
-            .is_(True)
+            .correlate(Run)
+            .exists()
         )
 
 

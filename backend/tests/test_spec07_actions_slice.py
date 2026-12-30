@@ -9,10 +9,16 @@ from typing import cast
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import literal, select
 
 from app import main
-from app.infra.worker_queue import Queue
+from app.core.policy import background_web_context
+from app.infra.raw_warehouse import RawWorkspace
+from app.infra.worker_queue import Queue, utc_now
 from app.modules.external_actions import assembly, worker
+from app.modules.external_actions.models import Run
+from app.modules.external_actions.stops import ExternalStops
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.sandbox import service as sandbox
 from tests.test_spec07_actions_protected_http import (
     DRAFT,
@@ -244,3 +250,51 @@ def test_ac01_real_pg_token_and_intent_deduplicate_single_and_multi_step(case: C
     assert case.read(winner["id"], chair)["status"] == "completed"
     assert len(case.target.writes()) == len(winner["steps"])
     case.no_dispatch()
+
+
+def test_ac01_stop_visibility_denies_current_duplicate_original_before_count(case: Case) -> None:
+    _, steps = configured(case)
+    chair = case.login("老板")
+    original = accepted(case.submit(chair, "s1-stop-visibility", steps), 202)
+    source = cast(ExternalStops, case.app.state.stop_sources["external"])
+    chair_id = case.accounts["老板"]["user_id"]
+    with case.app.state.session_factory.begin() as db:
+        run = db.get_one(Run, original["id"])
+        run.status = "stop"
+        token = str(run.id)
+        context = background_web_context(db, case.site, chair_id)
+        assert db.scalar(select(1).where(source.visible(context, literal(token)))) is None
+        assert db.scalar(select(1).where(source.visible(context, literal(token), db=db))) == 1
+        assert source.load(db, context, token, lock=True) is not None
+        prior = db.get_one(IngestionBatch, run.source_batch)
+        batch = IngestionBatch(
+            workspace_id=case.site,
+            target_table=prior.target_table,
+            source_system=prior.source_system,
+            sheet_name=prior.sheet_name,
+            status="completed",
+            row_count=1,
+        )
+        db.add(batch)
+        db.flush()
+        warehouse = RawWorkspace(db.connection(), case.site)
+        columns = tuple(warehouse.columns(prior.target_table))
+        values = {
+            "sales_order_no": run.order_no,
+            "contract_no": run.contract_no,
+            "order_quantity": "1",
+            "order_amount": str(run.amount),
+            "owner_user_id": str(case.accounts["销售专员"]["user_id"]),
+        }
+        warehouse.land(
+            prior.target_table,
+            columns,
+            batch.id,
+            prior.source_system,
+            utc_now(),
+            [
+                (tuple(values.get(column) for column in columns), run.order_no),
+            ],
+        )
+        assert db.scalar(select(1).where(source.visible(context, literal(token), db=db))) is None
+        assert source.load(db, context, token, lock=True) is None

@@ -45,8 +45,6 @@ from app.modules.external_actions.state import (
     protect,
     queue_run,
     record,
-    run_order,
-    run_row,
     run_steps,
     run_view,
 )
@@ -342,20 +340,27 @@ def list_runs(
         filters.append(Run.created_at >= date_from.astimezone(UTC))
     if date_to is not None:
         filters.append(Run.created_at <= date_to.astimezone(UTC))
-    page = db.execute(
-        select(Run, func.count(Run.id).over())
+    # 先对窄身份投影做授权计数和分页，再取本页回执。全表排序不携带凭据密文。
+    selected = (
+        select(
+            Run.id.label("run_id"),
+            Run.created_at.label("created_at"),
+            func.count().over().label("total"),
+        )
         .where(*filters)
         .order_by(Run.created_at.desc(), Run.id.desc())
         .limit(limit)
-        .offset(offset),
-    ).all()
-    total = (
-        page[0][1]
-        if page
-        else db.scalar(select(func.count(Run.id)).where(*filters))
-        if offset
-        else 0
+        .offset(offset)
+        .subquery()
     )
+    page = db.execute(
+        select(Run, selected.c.total)
+        .join(selected, selected.c.run_id == Run.id)
+        .order_by(selected.c.created_at.desc(), selected.c.run_id.desc()),
+    ).all()
+    total = page[0][1] if page else 0
+    if not page and offset:
+        total = db.scalar(select(func.count(Run.id)).where(*filters))
     rows = [row for row, _ in page]
     steps: dict[int, list[Step]] = defaultdict(list)
     if rows:
@@ -402,10 +407,12 @@ def compensations(
 
 
 def detail(db: Session, context: PermissionContext, run_id: int) -> Run:
-    run = run_row(db, context.selected_workspace(), run_id)
-    run_order(db, run, context, same_fact=False)
-    if db.scalar(select(1).where(current_web_operation_condition(context, READ))) is None:
+    current = WebAuthority.capture(context).recheck(db)
+    if not current.allows(READ):
         raise HTTPException(403, "当前账号缺少动作查看权限")
+    run = db.scalar(select(Run).where(Run.id == run_id, *action_scope(db, current)))
+    if run is None:
+        raise HTTPException(404, "找不到当前授权范围内的外部动作")
     return run
 
 
