@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from decimal import Decimal
 from ipaddress import ip_address
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, TypedDict
 
 from httpx import URL, InvalidURL
 from pydantic import (
@@ -18,6 +18,12 @@ from pydantic import (
 
 from app.modules.system.schemas import Code, Id, Input, Label
 from app.spec07_ports import JsonObject
+
+
+class CredentialScope(TypedDict):
+    account_id: str
+    idempotency_domain: str
+
 
 type Mode = Literal["replay", "shadow", "controlled"]
 type Action = Literal[

@@ -11,8 +11,8 @@ from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.orders import order_scope
 from app.modules.external_actions.policy import controlled_gate, step_target
 from app.modules.external_actions.state import (
+    clear_absence,
     control,
-    decode_target,
     encode_target,
     protect,
     queue_run,
@@ -23,8 +23,9 @@ from app.modules.external_actions.state import (
     run_row,
     run_steps,
     stop_version,
+    target_for_proven_absence,
 )
-from app.modules.external_actions.transport import Target, same_absence_destination
+from app.modules.external_actions.transport import Target
 from app.spec07_ports import StopFacts
 
 
@@ -135,11 +136,7 @@ class ExternalStops:
                     step_target(db, cipher, run, step)
                 elif reviewing_absence(step):
                     target, _ = step_target(db, cipher, run, step)
-                    if step.target_snapshot is None or not same_absence_destination(
-                        decode_target(cipher, step.target_snapshot), target
-                    ):
-                        raise HTTPException(409, "目标已变化，不能批准同键补办")
-                    retries.append((step, target))
+                    retries.append((step, target_for_proven_absence(cipher, step, target)))
             owner = restore(cipher, run.authority, db, SUBMIT)
             approver = actor(db, context, APPROVE)
             run_order(db, run, owner, lock_source=False)
@@ -152,7 +149,7 @@ class ExternalStops:
                     raise HTTPException(409, "缺少补办所引用的无效果证据")
                 for step, target in retries:
                     step.target_snapshot = encode_target(cipher, target)
-                    step.absence_confirmed_at = None
+                    clear_absence(step)
                     step.error = "已重新拍板，请按原外部号查证后单步补办"
                 run.status, run.stop_reason = "compensation", None
                 run.m6_review_required = False

@@ -66,9 +66,9 @@ from app.modules.external_actions.schemas import (
     operation_name,
 )
 from app.modules.external_actions.state import (
+    clear_absence,
     control,
     control_view,
-    decode_target,
     fresh_absence,
     initialize,
     lock_submission_keys,
@@ -83,8 +83,8 @@ from app.modules.external_actions.state import (
     run_steps,
     run_view,
     scoped_run,
+    target_for_proven_absence,
 )
-from app.modules.external_actions.transport import same_absence_destination
 from app.modules.external_actions.versions import stamp
 from app.modules.system.audit import audit
 from app.modules.system.models import as_utc
@@ -548,11 +548,8 @@ def recover(
             ):
                 raise HTTPException(409, "重算必须保留原单、实际目标和业务操作")
             target, _ = target_for(db, secret, connector, established=True)
-            if reviewing_absence(step) and (
-                step.target_snapshot is None
-                or not same_absence_destination(decode_target(secret, step.target_snapshot), target)
-            ):
-                raise HTTPException(409, "重算须保留原外部号的查证目标与字段映射")
+            if reviewing_absence(step):
+                target_for_proven_absence(secret, step, target)
         actual = actor(db, context, SUBMIT)
         if run_order(db, run, actual, same_fact=False, lock_source=False).version != source.version:
             raise HTTPException(409, "订单已变化，请重新核算")
@@ -568,15 +565,14 @@ def recover(
             step.status = "pending"
             step.error = step.owner_id = step.owner_name = step.target_snapshot = None
             step.datasource_id = step.datasource_version = step.fingerprint = None
-            step.absence_confirmed_at = None
+            clear_absence(step)
         run.source_mapping_id, run.source_witness = source.mapping_id, source.witness
         run.source_version, run.amount, run.contract_no = (
             source.version,
             source.amount,
             source.contract,
         )
-        if absence_review:
-            run.m6_review_required = True
+        run.m6_review_required = bool(absence_review)
         assert actual.user_id is not None
         run.authority, run.operator_id = protect(secret, actual), actual.user_id
         run.version += 1

@@ -24,7 +24,9 @@ from app.modules.external_actions.models import Connector, Run, Step
 from app.modules.external_actions.policy import release_step, valid_connector
 from app.modules.external_actions.schemas import ReconcileInput
 from app.modules.external_actions.state import (
+    clear_absence,
     decode_target,
+    encode_target,
     fresh_absence,
     hold_stop,
     operation,
@@ -41,8 +43,8 @@ from app.modules.external_actions.transport import (
     Outbound,
     Result,
     Target,
+    can_check_bound_target,
     invoke,
-    same_absence_destination,
 )
 from app.modules.external_actions.worker import apply_receipt
 from app.modules.system.models import as_utc
@@ -126,10 +128,10 @@ async def reconcile(
             app.state.stops.retire(db, run.workspace_id, "external", str(run.id))
             run.status = "compensation"
             run.proposal_id = run.approval = run.stop_reason = None
-            step.absence_confirmed_at = None
+            clear_absence(step)
         if step.dispatch_until is not None:
             step.status = "unknown"
-            step.absence_confirmed_at = None
+            clear_absence(step)
         step.dispatch_until = utc_now() + timedelta(seconds=BUDGET + 5)
         run.version += 1
         record(db, run, steps, "rechecking", current.user_id, step)
@@ -151,7 +153,7 @@ async def reconcile(
         if connector is not None and valid_connector(connector, connector.version, step.action):
             try:
                 target, _ = target_for(db, app.state.credential_cipher, connector, established=True)
-                if same_absence_destination(original, target):
+                if can_check_bound_target(original, target):
                     return target
             except (HTTPException, ValueError):
                 pass
@@ -159,6 +161,7 @@ async def reconcile(
 
     def fenced(
         db: Session, reservation: Reservation, *, absence: str | None = None,
+        destination: Target | None = None,
     ) -> None:
         run, _, step = locked_step(db, context, run_id, step_id)
         version_is(run.version, reservation.version)
@@ -176,7 +179,7 @@ async def reconcile(
             latest, _ = release_step(
                 db, app, run, step, before_control=lambda: check_actor(db, run, context)
             )
-            if latest != reservation.target:
+            if destination is None or latest != reservation.target or destination != latest:
                 raise HTTPException(409, "外部目标已变化")
         else:
             if lookup_target(db, run, step, reservation.target) != reservation.read_target:
@@ -186,6 +189,7 @@ async def reconcile(
         if as_utc(step.dispatch_until) <= utc_now():
             raise HTTPException(409, "等待授权期间核查登记已过期")
         if absence is not None:
+            assert destination is not None
             if not (
                 reservation.retryable
                 and (
@@ -196,7 +200,8 @@ async def reconcile(
                 raise HTTPException(409, "缺少有效的未发送证据，请重新查证")
             # 写前先提交未知登记。即使 HTTP 进程退出也只允许后续查证。
             step.status = "unknown"
-            step.absence_confirmed_at = None
+            clear_absence(step)
+            step.target_snapshot = encode_target(app.state.credential_cipher, destination)
             step.attempt += 1
             run.version += 1
             record(db, run, run_steps(db, run), "retrying", context.user_id, step)
@@ -219,9 +224,19 @@ async def reconcile(
         else:
             step.dispatch_until = None
             step.error = result.error
-            step.absence_confirmed_at = utc_now() if result.status == "absent" else None
+            if result.status == "absent":
+                step.absence_confirmed_at = utc_now()
+                step.absence_target_snapshot = encode_target(
+                    app.state.credential_cipher, reservation.read_target
+                )
+            else:
+                clear_absence(step)
         run.version += 1
-        if result.status == "succeeded" and any(entry.status == "pending" for entry in steps):
+        if (
+            result.status == "succeeded"
+            and not any(entry.status in {"failed", "unknown"} for entry in steps)
+            and any(entry.status == "pending" for entry in steps)
+        ):
             hold_stop(db, app.state.stops, run, steps, "异常步骤已核平，后续未派发步骤须重新拍板")
         record(
             db,
@@ -255,8 +270,10 @@ async def reconcile(
                 )
                 if resend:
 
-                    def write_fence() -> None:
-                        short_fence(app, lambda db: fenced(db, reservation, absence=evidence))
+                    def write_fence(destination: Target) -> None:
+                        short_fence(
+                            app, lambda db: fenced(db, reservation, absence=evidence, destination=destination)
+                        )
 
                     try:
                         result = await invoke(
@@ -264,7 +281,7 @@ async def reconcile(
                             reservation.target,
                             "send",
                             reservation.outbound,
-                            before_send=write_fence,
+                            before_dispatch=write_fence,
                         )
                     except HTTPException:
                         result = Result(evidence, error="核查后授权已变化，未安排补发")

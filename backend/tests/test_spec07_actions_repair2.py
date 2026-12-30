@@ -1,26 +1,42 @@
 """在真实 SQLite 业务表与 HTTP 入口复验来源、回放和 M6。共享身份端口用替身。"""
 
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from json import dumps, loads
+from os import getenv
 from pathlib import Path
 from shutil import copyfile
+from threading import Event
+from time import monotonic, sleep
+from uuid import uuid4
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, literal, select, true
+from sqlalchemy import create_engine, event, literal, select, text, true
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.crypto import CredentialCipher
 from app.core.policy import PermissionContext, get_web_context
+from app.infra.db import migrate
 from app.infra.raw_warehouse import RawWorkspace
-from app.infra.worker_queue import utc_now
-from app.modules.external_actions import access, connectors, policy, reconcile, runs, state, stops
+from app.infra.worker_queue import Queue, Task, utc_now
+from app.modules.external_actions import (
+    access,
+    connectors,
+    policy,
+    reconcile,
+    runs,
+    state,
+    stops,
+    worker,
+)
 from app.modules.external_actions.connector_service import target_identity
 from app.modules.external_actions.models import (
     Connector,
@@ -29,14 +45,27 @@ from app.modules.external_actions.models import (
     ControlHistory,
     Grant,
     Run,
+    RunEvent,
     Step,
 )
 from app.modules.external_actions.orders import find_order, order_scope
+from app.modules.external_actions.schemas import CredentialScope
 from app.modules.external_actions.transport import Target
 from app.modules.external_actions.versions import stamp
 from app.modules.ingestion.models import IngestionBatch
+from app.modules.knowledge.contract_projection_service import lock_mapping
 from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.system.models import AuditLog, DataScope
+from app.modules.system.models import (
+    AuditLog,
+    DataScope,
+    Department,
+    Permission,
+    Role,
+    RolePermission,
+    User,
+    UserRole,
+    Workspace,
+)
 from app.spec07_ports import Recheck, StopRef
 from app.web_authority import WebAuthority
 
@@ -50,6 +79,7 @@ SETTINGS = {
     "field_map": {"order_no": "order", "contract_no": "contract", "amount": "amount"},
 }
 IDENTITY = {"kind": "webhook", "operation": "gateway_notify", "target_id": "sales"}
+ACCOUNT_SCOPE = CredentialScope(account_id="A", idempotency_domain="ledger-a")
 
 
 def operator(department: int) -> PermissionContext:
@@ -102,10 +132,34 @@ class Case:
 
 
 @pytest.fixture
-def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Case]:
-    file = tmp_path / "business.db"
-    copyfile(empty_sqlite_schema, file)
-    engine = create_engine("sqlite+pysqlite:///" + file.as_posix())
+def case(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[Case]:
+    monkeypatch.setenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", "https://evidence.invalid")
+    postgres = getattr(request, "param", None) == "postgres"
+    if postgres:
+        source = getenv("MAKB_S1_REPAIR4_POSTGRES_URL")
+        if not source:
+            pytest.skip("须指定独占 S1 PostgreSQL 16 测试实例")
+        url = make_url(source)
+        assert url.get_backend_name() == "postgresql" and url.host == "127.0.0.1"
+        control_engine = create_engine(url, isolation_level="AUTOCOMMIT")
+        name = "makb_07_s1_r4_" + uuid4().hex
+        with control_engine.connect() as connection:
+            assert str(connection.scalar(text("SHOW server_version_num")))[:2] == "16"
+            connection.exec_driver_sql(f'CREATE DATABASE "{name}"')
+        engine = create_engine(url.set(database=name))
+
+        def drop_database() -> None:
+            engine.dispose()
+            with control_engine.connect() as connection:
+                connection.exec_driver_sql(f'DROP DATABASE "{name}"')
+            control_engine.dispose()
+
+        request.addfinalizer(drop_database)
+        migrate(engine)
+    else:
+        file = tmp_path / "business.db"
+        copyfile(request.getfixturevalue("empty_sqlite_schema"), file)
+        engine = create_engine("sqlite+pysqlite:///" + file.as_posix())
     factory = sessionmaker(engine)
     secret = CredentialCipher(Fernet.generate_key().decode("ascii"))
     app = FastAPI()
@@ -117,6 +171,20 @@ def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPa
     initial = operator(10)
     first = utc_now() - timedelta(days=3)
     with factory.begin() as db:
+        if postgres:
+            db.add(Workspace(id=1, code="r4-factory", name="锁故障合成工厂"))
+            db.flush()
+            db.add(Department(id=10, workspace_id=1, name="财务", ancestors="0"))
+            db.add(Role(id=10, workspace_id=1, code="r4-finance", name="财务", data_scope="DEPT_ONLY"))
+            db.flush()
+            db.add(User(id=10, workspace_id=1, dept_id=10, username="r4-finance", password_hash="!",
+                        auth_version=1))
+            for code in initial.permissions:
+                if db.get(Permission, code) is None:
+                    db.add(Permission(code=code, name=code))
+            db.flush()
+            db.add(UserRole(user_id=10, role_id=10))
+            db.add_all(RolePermission(role_id=10, permission_code=code) for code in initial.permissions)
         original = land(db, "raw_original", 10, first)
         publish(db, [original], first)
         found = find_order(db, initial, ORDER, lock=False)
@@ -125,8 +193,9 @@ def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPa
         db.add(Connector(
             id=1, workspace_id=1, code="sales-webhook", name="销售通知", kind="webhook",
             version=1, settings=SETTINGS, credentials=secret.encrypt(dumps({"token": "synthetic"})),
-            enabled=True, verified=True,
+            enabled=True, verified=True, credential_scope=ACCOUNT_SCOPE,
         ))
+        db.flush()
         db.add(ConnectorHistory(
             connector_id=1, version=1, status="verified", created_at=first,
             snapshot={"name": "销售通知", "kind": "webhook", "target_label": "sales", "settings": SETTINGS},
@@ -150,7 +219,9 @@ def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPa
             run_id=row.id, workspace_id=1, connector_id=1, connector_version=1, position=1,
             action="webhook_notify", external_no=KEY, status="unknown", attempt=1,
             business_key=stamp([ORDER, ("gateway_notice", "https://evidence.invalid", "sales"), "gateway_notify"]),
-            target_snapshot=state.encode_target(secret, Target("webhook", SETTINGS, {"token": "synthetic"})),
+            target_snapshot=state.encode_target(secret, Target(
+                "webhook", SETTINGS, {"token": "synthetic"}, credential_scope=ACCOUNT_SCOPE,
+            )),
         )
         db.add(step)
         db.flush()
@@ -161,11 +232,12 @@ def case(tmp_path: Path, empty_sqlite_schema: Path, monkeypatch: pytest.MonkeyPa
         # 只替换独立树缺席的共享身份入口，保留真实请求、原始行、状态和审计。
         for dependency in (access.async_web, get_web_context):
             app.dependency_overrides[dependency] = lambda: fixture.caller
-        monkeypatch.setattr(WebAuthority, "recheck", lambda self, db, **kwargs: operator(self.user_id))
-        monkeypatch.setattr(access, "require_fresh_web_authority", lambda *args: None)
-        monkeypatch.setattr(state, "require_fresh_web_authority", lambda *args: None)
-        for module in (connectors, runs, stops):
-            monkeypatch.setattr(module, "current_web_operation_condition", lambda *args: true())
+        if not postgres:
+            monkeypatch.setattr(WebAuthority, "recheck", lambda self, db, **kwargs: operator(self.user_id))
+            monkeypatch.setattr(access, "require_fresh_web_authority", lambda *args: None)
+            monkeypatch.setattr(state, "require_fresh_web_authority", lambda *args: None)
+            for module in (connectors, runs, stops):
+                monkeypatch.setattr(module, "current_web_operation_condition", lambda *args: true())
         yield fixture
     engine.dispose()
 
@@ -481,7 +553,7 @@ def test_ac01_unknown_retry_after_fresh_authoritative_absence_reuses_only_its_ke
             return httpx.Response(200, json={
                 "identity": IDENTITY, "field_map": SETTINGS["field_map"],
                 "can_write": True, "can_read_receipt": True, "unique_external_key": True,
-                "collaboration_only": True,
+                "collaboration_only": True, "credential_scope": ACCOUNT_SCOPE,
             })
         if request.method == "GET":
             assert request.url.path.endswith("/" + KEY)
@@ -573,3 +645,310 @@ def test_ac01_unknown_retry_after_fresh_authoritative_absence_reuses_only_its_ke
     assert retried.json()["status"] == "completed"
     assert [step["receipt_no"] for step in retried.json()["steps"]] == ["receipt-A", "receipt-B"]
     assert len(sent) == 1 and sent[0]["external_no"] == KEY
+
+
+class ApprovalPort:
+    def __init__(self) -> None:
+        self.opened: list[int] = []
+        self.retired: list[str] = []
+
+    def open(self, *args, **kwargs) -> StopRef:
+        proposal = 401 + len(self.opened)
+        self.opened.append(proposal)
+        return StopRef(proposal, 1, kwargs["fact_version"], "open")
+
+    def retire(self, db: Session, workspace: int, kind: str, object_id: str) -> None:
+        self.retired.append(object_id)
+
+
+def queue_outstanding(case: Case) -> tuple[Queue, int]:
+    queue = Queue(case.factory)
+    with case.factory.begin() as db:
+        row = db.get_one(Run, case.run_id)
+        step = db.get_one(Step, case.step_id)
+        step.status, step.target_snapshot, step.attempt = "pending", None, 0
+        state.queue_run(db, row)
+        assert row.task_id is not None
+        task_id = row.task_id
+    return queue, task_id
+
+
+@pytest.mark.system_postgres
+@pytest.mark.parametrize("case", ["postgres"], indirect=True)
+@pytest.mark.parametrize("phase", ["prepare", "receipt"])
+def test_ac01_pg_workspace_lock_does_not_rollback_external_terminal_state(case: Case, phase: str) -> None:
+    sent = []
+    posted, reply = Event(), Event()
+    starts_mapping, allow_mapping = Event(), Event()
+    worker_pids: list[int] = []
+
+    def observe_mapping(connection, cursor, statement, parameters, context, executemany):
+        if (
+            phase == "prepare" and "FOR SHARE" in statement
+            and "FROM sys_workspace" in statement and not worker_pids
+        ):
+            worker_pids.append(connection.connection.driver_connection.info.backend_pid)
+            starts_mapping.set()
+            assert allow_mapping.wait(6)
+
+    event.listen(case.factory.kw["bind"], "before_cursor_execute", observe_mapping)
+    class WorkspaceApprovalPort(ApprovalPort):
+        def open(self, db: Session, workspace: int, *args, **kwargs) -> StopRef:
+            lock_mapping(db, workspace)
+            return super().open(db, workspace, *args, **kwargs)
+
+    port = WorkspaceApprovalPort()
+    case.app.state.stops = port
+
+    def external(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={
+                "identity": IDENTITY, "field_map": SETTINGS["field_map"],
+                "can_write": True, "can_read_receipt": True,
+                "unique_external_key": True, "collaboration_only": True, "credential_scope": ACCOUNT_SCOPE,
+            })
+        sent.append(loads(request.content))
+        posted.set()
+        assert reply.wait(5)
+        return httpx.Response(200, json={"external_no": KEY, "status": "accepted", "receipt_no": "receipt-B"})
+
+    case.app.state.external_transport = httpx.MockTransport(external)
+    queue, task_id = queue_outstanding(case)
+    claim = queue.claim()
+    assert claim is not None and claim.id == task_id
+    version: int | None = None
+    future: Future[None] | None = None
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        case.factory.begin() as blocker,
+        case.factory() as observer,
+    ):
+        observer.execute(text("SELECT 1"))
+        if phase == "receipt":
+            future = pool.submit(worker.execute, case.app, queue, claim)
+            assert posted.wait(8)
+        holder = blocker.scalar(text("SELECT pg_backend_pid()"))
+        assert blocker.scalar(select(Workspace.id).where(Workspace.id == 1).with_for_update()) == 1
+        start = monotonic()
+        try:
+            if phase == "prepare":
+                future = pool.submit(worker.execute, case.app, queue, claim)
+                assert starts_mapping.wait(6)
+                worker_pid = worker_pids[0]
+                allow_mapping.set()
+                deadline = monotonic() + 2
+                while True:
+                    blockers = observer.scalar(text("SELECT pg_blocking_pids(:worker)"), {"worker": worker_pid})
+                    if holder in (blockers or ()):
+                        break
+                    assert monotonic() < deadline
+                    sleep(0.03)
+                print(f"PG16 workspace holder={holder} worker_blocked={worker_pid}")
+                halted = case.client.put(f"{ROOT}/control", json={
+                    "version": 1, "mode": "controlled", "halted": True,
+                })
+                assert halted.status_code == 200 and halted.json()["halted"], halted.text
+            else:
+                reply.set()
+            assert future is not None
+            future.result(timeout=8)
+            sleep(max(0, 0.9 - (monotonic() - start)))
+            print(f"PG16 phase={phase} workspace held {monotonic() - start:.3f}s")
+            with case.factory() as observer:
+                row = observer.get_one(Run, case.run_id)
+                task = observer.get_one(Task, task_id)
+                version_event = observer.scalars(
+                    select(RunEvent).where(RunEvent.run_id == row.id).order_by(RunEvent.version.desc())
+                ).first()
+                step = observer.get_one(Step, case.step_id)
+                assert row.task_id is None and task.state == "SUCCEEDED"
+                if phase == "prepare":
+                    assert row.status == "stop" and step.status == "pending" and not sent
+                    assert row.stop_reason and "暂被占用" in row.stop_reason
+                    assert row.proposal_id is None
+                    assert version_event is not None and version_event.event == "stopped"
+                    assert version_event.snapshot["order_no"] == ORDER and version_event.snapshot["stop_reason"]
+                    version = row.version
+                else:
+                    assert row.status == "completed" and step.receipt_no == "receipt-B"
+                    assert version_event is not None and version_event.event == "receipt"
+                    assert len(sent) == 1 and sent[0]["external_no"] == KEY
+        finally:
+            allow_mapping.set()
+            reply.set()
+    if phase == "prepare":
+        assert version is not None
+        recovered = case.client.post(f"{ROOT}/runs/{case.run_id}/recover", json={
+            "version": version,
+            "steps": [{"connector_id": 1, "connector_version": 1, "action": "webhook_notify"}],
+        })
+        assert recovered.status_code == 202, recovered.text
+        assert recovered.json()["status"] == "stop" and not sent
+
+
+@pytest.mark.parametrize("rotation", ["same", "other-account", "other-domain", "missing-scope"])
+def test_ac01_gateway_credential_rotation_requires_same_remote_account_and_domain(
+    case: Case, rotation: str,
+) -> None:
+    unsafe = rotation != "same"
+    stores: dict[str, dict[str, dict]] = {"A": {}, "B": {}}
+    posts = []
+    scope = {"A": ACCOUNT_SCOPE, "B": {
+        "account_id": "A" if rotation == "other-domain" else "B", "idempotency_domain": "ledger-b",
+    }}
+    accounts = {"Bearer synthetic": "A", "Bearer rotated": "A" if not unsafe else "B"}
+    revoked = False
+
+    def external(request: httpx.Request) -> httpx.Response:
+        if revoked and request.headers["Authorization"] == "Bearer synthetic":
+            return httpx.Response(401, json={})
+        account = accounts[request.headers["Authorization"]]
+        if request.url.path == "/makb/capabilities":
+            return httpx.Response(200, json={
+                "identity": IDENTITY, "field_map": SETTINGS["field_map"],
+                "can_write": True, "can_read_receipt": True, "unique_external_key": True,
+                "collaboration_only": True,
+                **({"credential_scope": scope[account]} if account == "A" or rotation != "missing-scope" else {}),
+            })
+        if request.method == "GET":
+            fields = stores[account].get(KEY)
+            return httpx.Response(200, json={
+                "identity": IDENTITY, "external_no": KEY,
+                **({"status": "accepted", "receipt_no": "A-effect", "fields": fields}
+                   if fields else {"status": "absent", "absence_final": True}),
+            })
+        posts.append(account)
+        payload = loads(request.content)
+        assert payload["external_no"] == KEY
+        if len(posts) == 1:
+            if unsafe:
+                stores[account][KEY] = payload["fields"]
+            raise httpx.ReadTimeout("response lost", request=request)
+        stores[account][KEY] = payload["fields"]
+        return httpx.Response(200, json={"external_no": KEY, "status": "accepted", "receipt_no": "A-effect"})
+
+    port = ApprovalPort()
+    case.app.state.stops = port
+    case.app.state.external_transport = httpx.MockTransport(external)
+    queue, _ = queue_outstanding(case)
+    claim = queue.claim()
+    assert claim is not None
+    worker.execute(case.app, queue, claim)
+    assert posts == ["A"]
+    prior_a = dict(stores["A"])
+    with case.factory.begin() as db:
+        row = db.get_one(Run, case.run_id)
+        assert row.status == "compensation"
+        version = row.version
+        connector = db.get_one(Connector, 1)
+        connector.version = 2
+        connector.credentials = case.app.state.credential_cipher.encrypt(dumps({"token": "rotated"}))
+        chosen_scope = scope["A" if rotation in {"same", "missing-scope"} else "B"]
+        connector.credential_scope = CredentialScope(
+            account_id=chosen_scope["account_id"], idempotency_domain=chosen_scope["idempotency_domain"],
+        )
+    revoked = True
+    path = f"{ROOT}/runs/{case.run_id}/steps/{case.step_id}/reconcile"
+    checked = case.client.post(path, json={"version": version, "action": "check"})
+    assert checked.status_code == 200, checked.text
+    recovery = case.client.post(f"{ROOT}/runs/{case.run_id}/recover", json={
+        "version": checked.json()["version"],
+        "steps": [{"connector_id": 1, "connector_version": 2, "action": "webhook_notify"}],
+    })
+    if unsafe:
+        assert recovery.status_code == 409, recovery.text
+        assert checked.json()["steps"][1]["status"] == "unknown" and not checked.json()["can_recover"]
+        assert posts == ["A"] and stores["A"] == prior_a and stores["B"] == {}
+        return
+    assert recovery.status_code == 202, recovery.text
+    source = stops.ExternalStops(case.app)
+    with case.factory.begin() as db:
+        facts = source.load(db, case.caller, str(case.run_id), lock=True)
+        assert facts is not None
+        source.decided(db, case.caller, str(case.run_id), port.opened[-1], approved=True,
+                       fact_version=facts.fact_version)
+        version = db.get_one(Run, case.run_id).version
+    checked = case.client.post(path, json={"version": version, "action": "check"})
+    assert checked.status_code == 200, checked.text
+    retried = case.client.post(path, json={"version": checked.json()["version"], "action": "retry"})
+    assert retried.status_code == 200 and retried.json()["status"] == "completed", retried.text
+    assert posts == ["A", "A"] and set(stores["A"]) == {KEY} and not stores["B"]
+
+
+@pytest.mark.parametrize("found_receipt", [False, True])
+def test_ac01_refresh_m6_card_reclassifies_the_remaining_third_step(case: Case, found_receipt: bool) -> None:
+    next_key = "74870ca9-a197-4795-bbc4-ec49eb22c176"
+    posts = []
+    refresh = False
+    port = ApprovalPort()
+    case.app.state.stops = port
+
+    def external(request: httpx.Request) -> httpx.Response:
+        identity = dict(request.url.params)
+        if request.url.path == "/makb/capabilities":
+            return httpx.Response(200, json={
+                "identity": identity, "field_map": SETTINGS["field_map"],
+                "can_write": True, "can_read_receipt": True, "unique_external_key": True,
+                "collaboration_only": True, "credential_scope": ACCOUNT_SCOPE,
+            })
+        if request.method == "GET":
+            assert request.url.path.endswith("/" + KEY)
+            return httpx.Response(200, json={
+                "identity": identity, "external_no": KEY,
+                **({"status": "accepted", "receipt_no": "refreshed-B",
+                    "fields": {"order": ORDER, "contract": "HT-61", "amount": "820.5"}}
+                   if refresh and found_receipt else {"status": "absent", "absence_final": not refresh}),
+            })
+        payload = loads(request.content)
+        posts.append(payload["external_no"])
+        return httpx.Response(200, json={
+            "external_no": payload["external_no"], "status": "accepted", "receipt_no": "new-C",
+        })
+
+    case.app.state.external_transport = httpx.MockTransport(external)
+    with case.factory.begin() as db:
+        current = db.get_one(Connector, 1)
+        second_target = Connector(
+            id=2, workspace_id=1, code="shipping-webhook", name="发运通知", kind="webhook",
+            version=1, settings=SETTINGS | {"target_id": "shipping"}, credentials=current.credentials,
+            enabled=True, verified=True, credential_scope=ACCOUNT_SCOPE,
+        )
+        db.add(second_target)
+        db.flush()
+        db.add(Step(
+            run_id=case.run_id, workspace_id=1, connector_id=2, connector_version=1, position=2,
+            action="webhook_notify", external_no=next_key, status="pending", attempt=0,
+            business_key=stamp([ORDER, target_identity(second_target), "gateway_notify"]),
+        ))
+    path = f"{ROOT}/runs/{case.run_id}/steps/{case.step_id}/reconcile"
+    proof = case.client.post(path, json={"version": 1, "action": "check"})
+    recovery = case.client.post(f"{ROOT}/runs/{case.run_id}/recover", json={
+        "version": proof.json()["version"],
+        "steps": [{"connector_id": i, "connector_version": 1, "action": "webhook_notify"} for i in (1, 2)],
+    })
+    assert recovery.status_code == 202, recovery.text
+    old_proposal = recovery.json()["proposal_id"]
+    refresh = True
+    refreshed = case.client.post(path, json={"version": recovery.json()["version"], "action": "check"})
+    assert refreshed.status_code == 200 and not posts, refreshed.text
+    assert len(port.retired) == 2
+    queue = Queue(case.factory)
+    if not found_receipt:
+        assert refreshed.json()["status"] == "compensation" and queue.claim() is None
+        return
+    new_proposal = refreshed.json()["proposal_id"]
+    assert refreshed.json()["status"] == "stop" and new_proposal != old_proposal
+    source = stops.ExternalStops(case.app)
+    with case.factory.begin() as db:
+        facts = source.load(db, case.caller, str(case.run_id), lock=True)
+        assert facts is not None and facts.facts["actions"] == ["webhook_notify"]
+        source.decided(db, case.caller, str(case.run_id), new_proposal, approved=True,
+                       fact_version=facts.fact_version)
+    claim = queue.claim()
+    assert claim is not None
+    worker.execute(case.app, queue, claim)
+    with case.factory() as db:
+        row = db.get_one(Run, case.run_id)
+        assert row.status == "completed" and not row.m6_review_required
+        assert [step.receipt_no for step in state.run_steps(db, row)] == ["receipt-A", "refreshed-B", "new-C"]
+    assert posts == [next_key]

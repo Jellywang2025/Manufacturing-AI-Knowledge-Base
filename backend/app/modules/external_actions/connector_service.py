@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.crypto import CredentialCipher
 from app.modules.external_actions.models import Connector, ConnectorHistory
 from app.modules.external_actions.schemas import BitableSettings, configuration
-from app.modules.external_actions.transport import Target
+from app.modules.external_actions.transport import NOTICE_TARGETS, Target
 from app.modules.ingestion.connectors_bitable import connection_ids
 from app.modules.ingestion.models import Datasource
 from app.modules.system.audit import audit
@@ -91,7 +91,8 @@ def target_for(
             version,
         ):
             raise HTTPException(409, "飞书数据源版本已变化，请重新核验")
-    return Target(row.kind, row.settings, secrets, fingerprint), version
+    scope = row.credential_scope if established and row.kind in NOTICE_TARGETS else None
+    return Target(row.kind, row.settings, secrets, fingerprint, scope), version
 
 
 def load_connector(
@@ -125,6 +126,8 @@ def view(row: Connector, *, settings: bool = False) -> JsonObject:
 
 
 def has_evidence_settings(row: Connector) -> bool:
+    if row.kind in NOTICE_TARGETS:
+        return row.credential_scope is not None
     if row.kind not in {"feishu_bitable", "feishu_approval", "wecom", "dingtalk"}:
         return True
     return bool(row.settings.get("evidence_url"))
@@ -134,6 +137,7 @@ def enabled_condition():
     return (
         Connector.enabled.is_(True)
         & Connector.verified.is_(True)
+        & or_(Connector.kind.not_in(NOTICE_TARGETS), Connector.credential_scope.is_not(None))
         & or_(
             Connector.kind.not_in(("feishu_bitable", "feishu_approval", "wecom", "dingtalk")),
             Connector.settings["evidence_url"].as_string().is_not(None),
@@ -161,6 +165,7 @@ def verification_failed(
     if row.version == version and (row.enabled or row.verified):
         row.version += 1
         row.enabled = row.verified = False
+        row.credential_scope = None
         connector_history(db, row, user, "verification_failed")
 
 

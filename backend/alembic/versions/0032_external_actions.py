@@ -45,6 +45,7 @@ def upgrade() -> None:
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("settings", sa.JSON(), nullable=False),
         sa.Column("credentials", sa.Text(), nullable=False),
+        sa.Column("credential_scope", sa.JSON(none_as_null=True), nullable=True),
         sa.Column("enabled", sa.Boolean(), nullable=False),
         sa.Column("verified", sa.Boolean(), nullable=False),
         sa.Column("datasource_id", sa.Integer(), nullable=True),
@@ -176,6 +177,7 @@ def upgrade() -> None:
         sa.Column("attempt", sa.Integer(), nullable=False),
         sa.Column("dispatch_until", sa.DateTime(timezone=True), nullable=True),
         sa.Column("absence_confirmed_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("absence_target_snapshot", sa.Text(), nullable=True),
         sa.ForeignKeyConstraint(
             ["connector_id"],
             ["external_connector.id"],

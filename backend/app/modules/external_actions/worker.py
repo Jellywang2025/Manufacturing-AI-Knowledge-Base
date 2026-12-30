@@ -23,16 +23,22 @@ from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.policy import release_step
 from app.modules.external_actions.state import (
     TASK_KIND,
+    clear_absence,
     encode_target,
     hold_stop,
+    mirror_audit,
     operation,
     record,
     run_row,
     run_steps,
 )
-from app.modules.external_actions.transport import BUDGET, Result, invoke
+from app.modules.external_actions.transport import (
+    BUDGET,
+    Result,
+    Target,
+    invoke,
+)
 from app.modules.knowledge.contract_projection_service import lock_mapping
-from app.modules.system.audit import audit
 from app.modules.system.models import as_utc
 
 
@@ -43,7 +49,9 @@ def apply_receipt(db: Session, run: Run, steps: list[Step], step: Step, result: 
     step.modified_at = result.modified_at
     step.fields = result.fields
     step.dispatch_until = None
-    step.absence_confirmed_at = None
+    clear_absence(step)
+    if not any(item.status in {"failed", "unknown"} for item in steps):
+        run.m6_review_required = False
     if result.status == "succeeded":
         step.owner_id = None
         step.owner_name = None
@@ -87,8 +95,8 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             limit_lock_wait(db)
             task = queue.owned(db, claim)
             if task is not None:
-                audit(db, None, claim.workspace_id, "external.denied")
                 finish(task, "FAILED", "外发事件缺少空间或原单键")
+                mirror_audit(db, None, claim.workspace_id, "external.denied")
         return
     identifier, number = event
     while True:
@@ -103,12 +111,12 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             try:
                 run = run_row(db, claim.workspace_id, identifier, lock=True)
             except HTTPException:
-                audit(db, None, claim.workspace_id, "external.denied", identifier)
                 finish(task, "FAILED", "外发事件原单不存在")
+                mirror_audit(db, None, claim.workspace_id, "external.denied", identifier)
                 return
             if run.order_no != number:
-                audit(db, None, claim.workspace_id, "external.denied", identifier)
                 finish(task, "FAILED", "外发事件原单不匹配")
+                mirror_audit(db, None, claim.workspace_id, "external.denied", identifier)
                 return
             if run.task_id != claim.id or run.status not in {"queued", "running"}:
                 finish(task, "SUCCEEDED")
@@ -138,7 +146,12 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 if isinstance(error, OperationalError) and not lock_timed_out(error):
                     raise
                 run.version += 1
-                hold_stop(db, app.state.stops, run, steps, "原会话、订单、目标授权或控制配置已变化")
+                reason = (
+                    "业务原单或目标暂被占用，当前步骤未派发"
+                    if isinstance(error, OperationalError)
+                    else "原会话、订单、目标授权或控制配置已变化"
+                )
+                hold_stop(db, app.state.stops, run, steps, reason)
                 record(db, run, steps, "stopped", None, step)
                 finish(task, "SUCCEEDED")
                 return
@@ -161,6 +174,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             outbound = operation(run, step)
 
         def fence(
+            destination: Target,
             step_id: int = step_id,
             attempt: int = attempt,
             reserved=target,
@@ -190,19 +204,19 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 ):
                     raise HTTPException(409, "派发登记已变更")
                 latest, latest_binding = release_step(db, app, row, entry)
-                if (latest, latest_binding) != (reserved, reserved_binding):
+                if (latest, latest_binding) != (reserved, reserved_binding) or destination != latest:
                     raise HTTPException(409, "目标授权已变化，请重新核验")
                 if (
                     as_utc(entry.dispatch_until) <= utc_now()
                     or not owns_event(queue.owned(db, claim), claim, identifier, number)
                 ):
                     raise HTTPException(409, "派发租约已失效")
-                entry.target_snapshot = encode_target(app.state.credential_cipher, latest)
+                entry.target_snapshot = encode_target(app.state.credential_cipher, destination)
 
             short_fence(app, check)
 
         try:
-            result = asyncio.run(invoke(app, target, "send", outbound, before_send=fence))
+            result = asyncio.run(invoke(app, target, "send", outbound, before_dispatch=fence))
         except HTTPException:
             result = None
 

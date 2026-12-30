@@ -17,10 +17,14 @@ from app.infra.worker_queue import enqueue, lock_timed_out, utc_now
 from app.modules.external_actions.models import Control, Run, RunEvent, Step
 from app.modules.external_actions.orders import Order, find_order
 from app.modules.external_actions.schemas import RunInput
-from app.modules.external_actions.transport import Outbound, Target
+from app.modules.external_actions.transport import (
+    Outbound,
+    Target,
+    can_check_bound_target,
+)
 from app.modules.external_actions.versions import stamp
 from app.modules.system.audit import audit
-from app.modules.system.models import as_utc
+from app.modules.system.models import Workspace, as_utc
 from app.spec07_ports import JsonObject, Recheck, StopPort
 from app.web_authority import WebAuthority
 
@@ -109,6 +113,7 @@ def step_view(step: Step, *, review_required: bool = False) -> JsonObject:
 def fresh_absence(step: Step) -> bool:
     return (
         step.absence_confirmed_at is not None
+        and step.absence_target_snapshot is not None
         and as_utc(step.absence_confirmed_at) + ABSENCE_WINDOW > utc_now()
     )
 
@@ -118,6 +123,7 @@ def reviewing_absence(step: Step) -> bool:
         step.status in {"failed", "unknown"}
         and step.target_snapshot is not None
         and step.absence_confirmed_at is not None
+        and step.absence_target_snapshot is not None
         and step.receipt_no is None
     )
 
@@ -180,7 +186,28 @@ def record(
             snapshot=snapshot,
         )
     )
-    audit(db, user, run.workspace_id, f"external.run.{event}", run.id)
+    mirror_audit(db, user, run.workspace_id, f"external.run.{event}", run.id)
+
+
+def mirror_audit(
+    db: Session, user: int | None, workspace: int, event: str, identifier: int | None = None,
+) -> None:
+    """RunEvent 或终态队列记录是同事务审计锚点，报表副本不等待映射写锁。"""
+    if db.get_bind().dialect.name != "postgresql":
+        audit(db, user, workspace, event, identifier)
+        return
+    db.flush()
+    try:
+        with db.begin_nested():
+            parent = db.scalar(
+                select(Workspace.id).where(Workspace.id == workspace)
+                .with_for_update(read=True, key_share=True, nowait=True)
+            )
+            if parent is not None:
+                audit(db, user, workspace, event, identifier)
+    except OperationalError as error:
+        if not lock_timed_out(error):
+            raise
 
 
 def initialize(
@@ -375,6 +402,7 @@ def encode_target(cipher: CredentialCipher, target: Target) -> str:
                 "settings": target.settings,
                 "credentials": target.credentials,
                 "fingerprint": target.fingerprint,
+                "credential_scope": target.credential_scope,
             }
         )
     )
@@ -382,6 +410,25 @@ def encode_target(cipher: CredentialCipher, target: Target) -> str:
 
 def decode_target(cipher: CredentialCipher, token: str) -> Target:
     return Target(**loads(cipher.decrypt(token)))
+
+
+def target_for_proven_absence(cipher: CredentialCipher, step: Step, chosen: Target) -> Target:
+    if not step.target_snapshot or not step.absence_target_snapshot:
+        raise HTTPException(409, "缺少原目标的有效无效果证据，请重新查证")
+    original = decode_target(cipher, step.target_snapshot)
+    proven = decode_target(cipher, step.absence_target_snapshot)
+    if (
+        not can_check_bound_target(original, proven)
+        or original.credential_scope != proven.credential_scope
+        or proven != chosen
+    ):
+        raise HTTPException(409, "重算须保留已查证的远端账户、操作与幂等域")
+    return proven
+
+
+def clear_absence(step: Step) -> None:
+    step.absence_confirmed_at = None
+    step.absence_target_snapshot = None
 
 
 def operation(run: Run, step: Step) -> Outbound:

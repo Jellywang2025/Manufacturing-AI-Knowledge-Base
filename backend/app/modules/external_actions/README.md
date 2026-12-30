@@ -17,6 +17,7 @@
 飞书多维表格、飞书审批、企微和钉钉需要由部署方在服务进程的 `MAKB_EXTERNAL_EVIDENCE_ORIGINS` 登记受信 HTTPS 原点，多个原点用逗号隔开。连接器填写相应的 `evidence_url`，独立配置仅有证据读取权限的 `evidence_token`。平台应用凭据仅发送到平台原点，证据令牌仅发送到已登记证据原点。
 
 - `GET /makb/capabilities` 用查询参数传 `kind`、规范 `operation` 和目标绑定字段。飞书多维表格绑定 `app_id`、`base_id`、`table_id`；办公平台绑定 `app_id`、`account_id`、`target_id`；通用通知网关绑定 `target_id`。响应中的 `identity` 必须逐项匹配已校验范围，`field_map` 必须匹配业务字段。启用与派发均要求 `can_write`、`can_read_receipt`、`unique_external_key`、`collaboration_only` 全为布尔真。飞书多维表格还须确认 `external_key_field`、`fingerprint_field` 与 `immutable_write_snapshot`。单纯的令牌、搜索或通讯录读取成功不能启用写入。
+- 通知网关在相同的受信 `base_url` 提供能力、回执和写出，部署方也将该地址登记到 `MAKB_EXTERNAL_EVIDENCE_ORIGINS`。能力响应的顶层 `credential_scope` 含 `account_id` 和 `idempotency_domain`，由网关使用当次实际业务 Bearer 独立确定。原派发、查证与补办绑定相同远端账户、幂等域、目标和操作。通知网关缺可信证据时不能确认或派发，办公适配沿用原凭据的查证。
 - 企微、钉钉及飞书审批通过证据网关的 `GET /makb/receipts/{external_no}` 查证，查询参数同能力核验。回执响应须含已验证的 `identity`、`external_no`、`status: "accepted"`、`receipt_no` 和可核对的 `fields`。确证未产生效果须返回同一身份及外部号，并附 `status: "absent"`、`absence_final: true`，回执号为空。财务可在证据记录后的五分钟内发起同键补办，补办时重新查询并核验写权限。能力不足的目标保持关闭。飞书多维表格与金蝶使用各自按外部号查证的既定专用协议。
 
 ## 回放、影子和重算
@@ -26,6 +27,8 @@
 在动作详情选择「重新核算待派发步骤」，重新确认相同目标和操作的已核验版本。系统以当前身份与原单事实重新开拍板卡，保留已完成回执和原有外部去重键。原单物理记录、部门和负责人必须一致。已完成步骤所用合同或金额发生变化时，先人工核对已有回执。存在未知步骤时先查证。
 
 若目标已经按原外部号明确证明未产生效果，放权换代或同目标换版后可根据当前原单重新开拍板卡。批准后仍回到异常补偿，由财务在当前目标重新查证，再手动补办本步。换版时须保留原外部号的命名空间和业务字段映射。若待拍板证据需要更新，财务可撤回该卡并按原号重新查证。普通空回读和过期结果不能作为未知步骤的补办凭证。
+
+动作历史中的版本事件随动作和队列状态落地。映射写锁占用时，工作台仍以已完整落库的动作历史核对操作者、原单、暂停原因和真实回执。
 
 ## 开发和验收入口
 

@@ -40,6 +40,7 @@ from app.modules.external_actions.schemas import (
     TEMPLATES,
     ConnectorCreate,
     ConnectorEdit,
+    CredentialScope,
     KingdeeSettings,
     NoticeSettings,
     VerifiedVendorSettings,
@@ -47,7 +48,7 @@ from app.modules.external_actions.schemas import (
     configuration,
     gateway_url,
 )
-from app.modules.external_actions.transport import Target, invoke
+from app.modules.external_actions.transport import NOTICE_TARGETS, Target, invoke
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
 from app.spec07_ports import JsonObject
@@ -262,6 +263,7 @@ def edit_connector(
         row.credentials = cipher(request).encrypt(dumps(secrets))
         row.version += 1
         row.enabled = row.verified = False
+        row.credential_scope = None
         # 已进入双向模式的数据源仍按回执继续判断入站回声。
         record(db, row, actual.user_id, "edited")
         data = view(row, settings=True)
@@ -305,7 +307,11 @@ async def verify_connector(
     if not context.is_fde_admin:
         raise HTTPException(403, "连接器管理需要实施权限")
 
-    def stage(db: Session, outcome: tuple[Target | None, int | None] | None = None):
+    def stage(
+        db: Session,
+        outcome: tuple[Target | None, int | None] | None = None,
+        credential_scope: CredentialScope | None = None,
+    ):
         row = load_connector(db, context.selected_workspace(), connector_id, lock=True)
         version_is(row.version, form.version)
         if TEMPLATES[row.kind].tier != 1:
@@ -317,12 +323,16 @@ async def verify_connector(
         actual = actor(db, context)
         if outcome is None and target is not None:
             return (target, binding_version), None
-        if target is None or outcome != (target, binding_version):
+        if (
+            target is None or outcome != (target, binding_version)
+            or (row.kind in NOTICE_TARGETS and credential_scope is None)
+        ):
             verification_failed(db, row.id, form.version, row.workspace_id, actual.user_id)
             db.commit()
             raise HTTPException(409, "目标授权或安全能力未通过核验")
         row.version += 1
         row.enabled = row.verified = True
+        row.credential_scope = credential_scope
         row.datasource_version = binding_version
         source_id = target.settings.get("datasource_id")
         row.datasource_id = source_id if isinstance(source_id, int) else None
@@ -342,6 +352,7 @@ async def verify_connector(
             lambda db: stage(
                 db,
                 prepared if result.status == "succeeded" else (None, None),
+                result.credential_scope,
             ),
         )
         assert data is not None

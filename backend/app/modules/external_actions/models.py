@@ -19,6 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infra.db import Base
+from app.modules.external_actions.schemas import CredentialScope
 from app.modules.system.models import utc_now
 from app.spec07_ports import JsonObject
 
@@ -64,6 +65,7 @@ class Connector(Base):
     version: Mapped[int]
     settings: Mapped[JsonObject] = mapped_column(JSON)
     credentials: Mapped[str] = mapped_column(Text)
+    credential_scope: Mapped[CredentialScope | None] = mapped_column(JSON(none_as_null=True))
     enabled: Mapped[bool]
     verified: Mapped[bool]
     datasource_id: Mapped[int | None] = mapped_column(ForeignKey("ingestion_datasource.id"))
@@ -188,6 +190,7 @@ class Step(Base):
     attempt: Mapped[int]
     dispatch_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     absence_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    absence_target_snapshot: Mapped[str | None] = mapped_column(Text)
 
 
 class RunEvent(Base):

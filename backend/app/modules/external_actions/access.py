@@ -94,6 +94,7 @@ def denied(
     db.rollback()
     try:
         with request.app.state.session_factory.begin() as ledger:
+            limit_lock_wait(ledger)
             audit(ledger, context.user_id, context.workspace_id, "external.denied", identifier)
     except SQLAlchemyError as error:
         logger.error("外部动作拒绝审计暂不可用 %s", type(error).__name__)

@@ -2,7 +2,7 @@
 
 from asyncio import timeout, to_thread
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from json import dumps, loads
 from os import getenv
@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from app.modules.external_actions.schemas import (
     TEMPLATES,
     BitableSettings,
+    CredentialScope,
     KingdeeSettings,
     MappingSettings,
     NoticeSettings,
@@ -40,6 +41,7 @@ class Target:
     settings: JsonObject
     credentials: dict[str, str] = field(repr=False)
     fingerprint: str | None = None
+    credential_scope: CredentialScope | None = None
 
 
 ABSENCE_TARGETS = frozenset({
@@ -47,14 +49,21 @@ ABSENCE_TARGETS = frozenset({
 })
 
 
-def same_absence_destination(original: Target, chosen: Target) -> bool:
-    """凭据可换代，外部号命名空间和业务字段映射仍须一致。"""
+NOTICE_TARGETS = frozenset({"openapi", "webhook", "kingdee_notice"})
+
+
+def can_check_bound_target(original: Target, chosen: Target) -> bool:
+    """仅筛选同一查证端点。带新凭据实际查询前仍须由远端证明域一致。"""
     return (
         original.kind in ABSENCE_TARGETS
         and original.kind == chosen.kind
         and original.fingerprint == chosen.fingerprint
-        and {k: v for k, v in original.settings.items() if k != "evidence_url"}
-        == {k: v for k, v in chosen.settings.items() if k != "evidence_url"}
+        and original.settings == chosen.settings
+        and original.credential_scope == chosen.credential_scope
+        and (
+            original.credentials == chosen.credentials
+            or (original.kind in NOTICE_TARGETS and original.credential_scope is not None)
+        )
     )
 
 
@@ -65,6 +74,7 @@ class Result:
     error: str | None = None
     modified_at: int | None = None
     fields: JsonObject | None = None
+    credential_scope: CredentialScope | None = None
 
 
 @dataclass(frozen=True)
@@ -484,7 +494,7 @@ class Gateway:
         )
         if not self.evidence_base or not token:
             raise Unconfirmed()
-        if isinstance(self.form, VerifiedVendorSettings):
+        if isinstance(self.form, (VerifiedVendorSettings, NoticeSettings)):
             trusted = {
                 origin.strip() for origin in getenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", "").split(",")
             }
@@ -498,7 +508,7 @@ class Gateway:
         action: str,
         *,
         writing: bool,
-    ) -> None:
+    ) -> CredentialScope | None:
         identity = self.proof_identity(form, action)
         capability = json_object(
             await self.request(
@@ -527,6 +537,18 @@ class Gateway:
             )
         ):
             raise Unconfirmed()
+        if not isinstance(form, NoticeSettings):
+            return None
+        values = json_object(capability.get("credential_scope"))
+        account, domain = values.get("account_id"), values.get("idempotency_domain")
+        if not isinstance(account, str) or not isinstance(domain, str):
+            raise Unconfirmed()
+        if not account.strip() or not domain.strip() or account != account.strip() or domain != domain.strip():
+            raise Unconfirmed()
+        scope = CredentialScope(account_id=identifier(account), idempotency_domain=identifier(domain))
+        if self.target.credential_scope is not None and scope != self.target.credential_scope:
+            raise Unconfirmed()
+        return scope
 
     async def verified_receipt(
         self,
@@ -534,6 +556,8 @@ class Gateway:
         action: Outbound,
         before_check: Callable[[], Awaitable[None]],
     ) -> Result:
+        if isinstance(form, NoticeSettings) and self.target.credential_scope is None:
+            raise Unconfirmed()
         await self.proof(form, action.action, writing=False)
         identity = self.proof_identity(form, action.action)
         endpoint = (
@@ -564,14 +588,15 @@ class Gateway:
             return Result("succeeded", identifier(data.get("receipt_no")))
         raise Unconfirmed()
 
-    async def verify(self) -> None:
+    async def verify(self) -> CredentialScope | None:
+        scope = None
         if isinstance(self.form, (VerifiedVendorSettings, NoticeSettings)):
             actions = TEMPLATES[self.target.kind].actions
             checked: set[str] = set()
             for action in actions:
                 name = operation_name(action)
                 if name not in checked:
-                    await self.proof(self.form, action, writing=True)
+                    scope = await self.proof(self.form, action, writing=True)
                     checked.add(name)
         if isinstance(self.form, BitableSettings):
             data = await self.bitable_search(self.form, await self.feishu_token(self.form.app_id))
@@ -587,20 +612,24 @@ class Gateway:
             await self.office_verify(self.form, await self.office_token(self.form))
         elif not isinstance(self.form, NoticeSettings):
             raise Unconfirmed()
+        return scope
 
-    async def send(self, action: Outbound, before_send: Callable[[], Awaitable[None]]) -> Result:
+    async def send(self, action: Outbound, before_send: Callable[[Target], Awaitable[None]]) -> Result:
         form = self.form
         if action.action not in TEMPLATES[self.target.kind].actions:
             raise Unconfirmed()
+        destination = self.target
         if isinstance(form, (VerifiedVendorSettings, NoticeSettings)):
-            await self.proof(form, action.action, writing=True)
+            scope = await self.proof(form, action.action, writing=True)
+            if isinstance(form, NoticeSettings):
+                destination = replace(self.target, credential_scope=scope)
         if isinstance(form, BitableSettings) and action.action == "bitable_write":
             headers = await self.feishu_token(form.app_id)
             fields = mapped(form, action.values) | {
                 form.external_key_field: action.key,
                 form.fingerprint_field: self.target.fingerprint,
             }
-            await before_send()
+            await before_send(destination)
             payload = api_result(
                 await self.request(
                     "POST",
@@ -618,7 +647,7 @@ class Gateway:
             )
         if isinstance(form, KingdeeSettings) and action.action == "kingdee_draft":
             await self.kingdee_verify(form)
-            await before_send()
+            await before_send(destination)
             payload = json_object(
                 await self.request(
                     "POST",
@@ -643,10 +672,10 @@ class Gateway:
         if isinstance(form, OfficeSettings):
             headers = await self.office_token(form)
             recipient = await self.office_verify(form, headers)
-            await before_send()
+            await before_send(destination)
             return await self.office_send(form, action, headers, recipient)
         if isinstance(form, NoticeSettings):
-            await before_send()
+            await before_send(destination)
             data = json_object(
                 await self.request(
                     "POST",
@@ -693,6 +722,7 @@ async def invoke(
     action: Outbound | None = None,
     *,
     before_send: Callable[[], None] | None = None,
+    before_dispatch: Callable[[Target], None] | None = None,
     before_check: Callable[[], None] | None = None,
 ) -> Result:
     transport: httpx.AsyncBaseTransport | None = getattr(app.state, "external_transport", None)
@@ -708,16 +738,18 @@ async def invoke(
         ):
             gateway = Gateway(client, target, injected=transport is not None)
             if operation == "verify":
-                await gateway.verify()
-                return Result("succeeded")
+                return Result("succeeded", credential_scope=await gateway.verify())
             if action is None:
                 raise ValueError("调用缺少业务动作")
             if operation == "send":
-                if before_send is None:
+                if before_send is None and before_dispatch is None:
                     raise ValueError("发送必须登记本地派发许可")
 
-                async def approved() -> None:
-                    await to_thread(before_send)
+                async def approved(destination: Target) -> None:
+                    if before_dispatch is not None:
+                        await to_thread(before_dispatch, destination)
+                    elif before_send is not None:
+                        await to_thread(before_send)
 
                 return await gateway.send(action, approved)
 

@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
-from app.modules.external_actions.schemas import operation_name
+from app.modules.external_actions.schemas import CredentialScope, operation_name
 from app.modules.external_actions.transport import Outbound, Target, invoke
 
 VENDOR_KEY = "62c8ba3c-c45b-41ab-848a-0fb82ecfca19"
@@ -17,6 +17,7 @@ OFFICE = {
     "feishu_approval": ("cli_test", "ou_test", "approval-code"),
 }
 FIELD_MAP = {"order_no": "order", "amount": "amount"}
+ACCOUNT_SCOPE = CredentialScope(account_id="fixture-account", idempotency_domain="fixture-notices")
 
 
 @pytest.mark.parametrize(
@@ -45,6 +46,7 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
     may_write = True
     receipt_valid = True
     absent: bool | None = None
+    with_scope = True
 
     def fence() -> None:
         nonlocal checked
@@ -72,6 +74,7 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
                     "unique_external_key": True,
                     "collaboration_only": True,
                     "field_map": FIELD_MAP,
+                    **({"credential_scope": ACCOUNT_SCOPE} if kind not in OFFICE and with_scope else {}),
                 },
             )
         if path.endswith("/" + VENDOR_KEY) and request.method == "GET":
@@ -167,6 +170,7 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
                 "field_map": dict(FIELD_MAP),
             },
             {"token": "synthetic-token"},
+            credential_scope=ACCOUNT_SCOPE,
         )
     app = FastAPI()
     app.state.external_transport = httpx.MockTransport(handle)
@@ -176,6 +180,12 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
     assert run(invoke(app, target, "send", outgoing, before_send=fence)).status != "succeeded"
     assert sent == checked == 0
     may_write = True
+    if kind not in OFFICE:
+        with_scope = False
+        assert run(invoke(app, target, "verify")).status != "succeeded"
+        assert run(invoke(app, target, "send", outgoing, before_send=fence)).status != "succeeded"
+        assert checked == sent == 0
+        with_scope = True
     assert run(invoke(app, target, "verify")).status == "succeeded"
     assert sent == 0
     receipt = run(invoke(app, target, "send", outgoing, before_send=fence))
