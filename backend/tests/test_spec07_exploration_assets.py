@@ -431,7 +431,7 @@ def test_unfiltered_delivery_stops_at_the_same_order_bound(site: Site, monkeypat
     monkeypatch.setattr(reads, "MAX_SCOPE_KEYS", 1)
     response = site.client.post(QUERY, headers=site.sign_in("老板"),
                                 json=site.question("查全厂订单数量和已交付量"))
-    assert_status(response, 200)
+    assert response.status_code == 200, response.json().get("detail")
     assert response.json()["status"] == "missing"
     assert not response.json()["evidence"] and not response.json()["metrics"]
 
