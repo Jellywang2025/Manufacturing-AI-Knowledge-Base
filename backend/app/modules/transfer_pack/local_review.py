@@ -5,6 +5,7 @@ from hashlib import sha256
 from json import dumps
 
 from fastapi import HTTPException
+from pydantic import JsonValue
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -29,7 +30,12 @@ from app.modules.transfer_pack.schemas import (
     ReviewSection,
     RuleTemplate,
 )
-from app.modules.transfer_pack.service import configuration_lock, fresh, guard_native_writers, workspace_for
+from app.modules.transfer_pack.service import (
+    configuration_lock,
+    fresh,
+    guard_native_writers,
+    workspace_for,
+)
 from app.spec07_ports import JsonObject
 from app.web_authority import WebAuthority
 from ontology_core.metric_evaluation import MetricFormula
@@ -349,7 +355,7 @@ def candidate_view(
             return None
         choice = next(item for item in payload.spec.candidates if item.code == payload.effective.candidate)
         view.update({"version": payload.effective.version, "effective_on": payload.effective.effective_on.isoformat(),
-                     "unit": payload.spec.unit, "formula": choice.expression, "matches": matched})
+                     "unit": payload.spec.unit, "formula": choice.expression, "matches": list[JsonValue](matched)})
     elif payload != simple_shape(row):
         return None
     return view

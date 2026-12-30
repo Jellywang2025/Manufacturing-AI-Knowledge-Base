@@ -45,11 +45,23 @@ def test_local_enum_and_relation_must_match_declared_semantics(transfer: Transfe
         bad = native_object(db, workspace, actor, "unrelated_form", [
             field("stage", "enum", ("未开始", "已完成")),
         ], related="contracts")
+        wrong_relation = native_object(db, workspace, actor, "unrelated_buyer", [
+            field("stage", "enum", ("合格", "本厂复测项")),
+        ], related="contracts")
+        wrong_enum = native_object(db, workspace, actor, "unrelated_state", [
+            field("stage", "enum", ("未开始", "已完成")),
+        ], related="customers")
         good = native_object(db, workspace, actor, "local_inspection", [
             field("stage", "enum", ("合格", "本厂复测项")),
         ], related="customers")
     package, download = exported(transfer.client, transfer.source.admin, ["ontology"])
-    expected = next(row for row in package["sections"]["ontology"] if row.get("needs_local_review"))
+    with transfer.source.sessions() as db:
+        code = db.execute(select(PortableAlias.code).where(
+            PortableAlias.workspace_id == transfer.source.workspace,
+            PortableAlias.kind == "object", PortableAlias.local_key == "source_inspection",
+        )).scalar_one()
+    [expected] = [row for row in package["sections"]["ontology"] if row["code"] == code]
+    assert expected["needs_local_review"] is True
     assert "源厂试验项目代号" not in download.text
     assert expected["fields"][0]["options"] == ["合格", "本地取值待核 2"]
     stage = preview(transfer.client, transfer.target, download.content)
@@ -58,8 +70,9 @@ def test_local_enum_and_relation_must_match_declared_semantics(transfer: Transfe
     assert_status(transfer.client.put(route + "/binding", headers=transfer.target, json={"target_id": bad}), 422)
     plan = {"fields": {expected["fields"][0]["code"]: "stage"},
             "relations": {expected["relations"][0]["code"]: "buyer"}}
-    assert_status(transfer.client.put(route + "/binding", headers=transfer.target,
-                                     json={"target_id": bad, **plan}), 422)
+    for target_id in (bad, wrong_relation, wrong_enum):
+        assert_status(transfer.client.put(route + "/binding", headers=transfer.target,
+                                         json={"target_id": target_id, **plan}), 422)
     detail = transfer.client.get(route, headers=transfer.target)
     assert_status(detail, 200)
     assert any(row["id"] == good for row in detail.json()["candidates"])
@@ -70,8 +83,17 @@ def test_local_enum_and_relation_must_match_declared_semantics(transfer: Transfe
     assert_status(transfer.client.delete(route + "/binding?version=1", headers=transfer.target), 409)
     assert_status(transfer.client.delete(route + "/binding", headers=transfer.target,
                                         params={"version": bound.json()["version"]}), 200)
-    assert next(row for row in transfer.client.get(REVIEW, headers=transfer.target).json()["items"]
-                if row["code"] == expected["code"])["occupied_id"] is None
+    released = next(row for row in transfer.client.get(REVIEW, headers=transfer.target).json()["items"]
+                    if row["code"] == expected["code"])
+    assert released["occupied_id"] is None
+    assert_status(transfer.client.put(route + "/binding", headers=transfer.target, json={
+        "target_id": good, "review_version": bound.json()["version"], **plan,
+    }), 409)
+    rebound = transfer.client.put(route + "/binding", headers=transfer.target, json={
+        "target_id": good, "review_version": released["version"], **plan,
+    })
+    assert_status(rebound, 200)
+    assert rebound.json()["bound_id"] == good
 
 
 def test_current_metric_version_must_match_fields_unit_and_effective_candidate(transfer: TransferCase) -> None:  # noqa: F811

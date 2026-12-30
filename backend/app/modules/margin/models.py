@@ -125,7 +125,17 @@ class History(Base):
     order_no: Mapped[str | None] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(24))
     snapshot_period: Mapped[date | None]
+    contract_key: Mapped[str | None] = mapped_column(String(120))
+    scope_revision: Mapped[str | None] = mapped_column(String(64))
     actor_id: Mapped[int | None] = mapped_column(ForeignKey("sys_user.id"))
     before: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON)
     after: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class HistoryAccess(Base):
+    __tablename__ = "margin_history_access"
+
+    history_id: Mapped[int] = mapped_column(ForeignKey("margin_history.id", ondelete="CASCADE"), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
+    department: Mapped[str] = mapped_column(String(128), primary_key=True)

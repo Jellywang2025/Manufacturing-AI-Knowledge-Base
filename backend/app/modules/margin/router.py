@@ -4,7 +4,8 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
+from sqlalchemy.orm import aliased
 
 from app.core.policy import WebContext
 from app.infra.db import Database
@@ -189,9 +190,17 @@ def list_history(
         rows = rows.where(History.created_at >= start)
     if end is not None:
         rows = rows.where(History.created_at <= end)
-    total = db.scalar(select(func.count()).select_from(rows.subquery())) or 0
-    page = db.scalars(rows.order_by(History.created_at.desc(), History.id.desc()).limit(limit).offset(offset))
-    return {"items": [view(row) for row in page], "total": total, "limit": limit, "offset": offset}
+    authorized = rows.cte()
+    totals = select(func.count().label("total")).select_from(authorized).subquery()
+    page = select(authorized).order_by(
+        authorized.c.created_at.desc(), authorized.c.id.desc(),
+    ).limit(limit).offset(offset).subquery()
+    event = aliased(History, page)
+    result = db.execute(select(event, totals.c.total).select_from(totals.outerjoin(page, true())).order_by(
+        page.c.created_at.desc(), page.c.id.desc(),
+    )).all()
+    return {"items": [view(row) for row, _ in result if row is not None],
+            "total": result[0].total, "limit": limit, "offset": offset}
 
 
 def view(row: History) -> HistoryView:

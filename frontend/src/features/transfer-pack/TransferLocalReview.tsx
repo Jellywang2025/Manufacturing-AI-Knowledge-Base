@@ -97,7 +97,10 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
   return <WorkbenchDrawer title={'本地复核 · ' + sections[item.section]} size="compare"
     onDismiss={mutation.pending ? undefined : onClose}>
     <Space direction="vertical" style={{ width: '100%' }}>
-      <a href={paths[item.section] + '?workspace=' + workspaceId}>打开目标厂配置</a>
+      <Space wrap>
+        <a href={paths[item.section] + '?workspace=' + workspaceId}>打开目标厂配置</a>
+        <Button size="small" disabled={mutation.pending || state.pending} onClick={refresh}>重新读取复核状态</Button>
+      </Space>
       {state.error && <Alert type="error" showIcon message={state.error} />}
       {state.pending && <Spin />}
       {detail && <>
@@ -109,7 +112,7 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
         ]} />
         {detail.occupied_id && <Alert type={detail.status === 'bound' ? 'info' : 'warning'} showIcon
           message={detail.status === 'bound' ? '已关联配置 #' + detail.occupied_id : '旧关联待复核 #' + detail.occupied_id}
-          action={<Button size="small" disabled={mutation.pending} onClick={() => void submit('DELETE')}>解除关联</Button>} />}
+          action={<Button size="small" disabled={mutation.pending || state.pending} onClick={() => void submit('DELETE')}>解除关联</Button>} />}
         <Input.Search aria-label="搜索目标配置" placeholder="按目标配置名称搜索" allowClear maxLength={120}
           defaultValue={search} onSearch={(value) => { setPage(1); setTarget(undefined); setSearch(value); }} />
         <Select aria-label="选择目标配置" placeholder="请选择本厂生效配置" value={available?.id}

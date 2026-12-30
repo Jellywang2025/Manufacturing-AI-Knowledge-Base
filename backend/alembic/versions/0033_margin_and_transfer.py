@@ -10,7 +10,7 @@ branch_labels = None
 depends_on = None
 
 _TABLES = (
-    "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_snapshot_access", "margin_history",
+    "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_snapshot_access", "margin_history", "margin_history_access",
     "transfer_pack_record", "transfer_connector_template", "transfer_portable_key",
     "transfer_portable_alias", "transfer_local_review",
 )
@@ -111,9 +111,16 @@ def upgrade() -> None:
     )
     op.create_table(
         "margin_history", sa.Column("id", sa.Integer(), primary_key=True), _workspace(), _order(),
-        sa.Column("status", sa.String(24), nullable=False), sa.Column("snapshot_period", sa.Date()), _actor(nullable=True),
+        sa.Column("status", sa.String(24), nullable=False), sa.Column("snapshot_period", sa.Date()),
+        sa.Column("contract_key", sa.String(120)), sa.Column("scope_revision", sa.String(64)), _actor(nullable=True),
         sa.Column("before", sa.JSON()), sa.Column("after", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_table(
+        "margin_history_access",
+        sa.Column("history_id", sa.Integer(), sa.ForeignKey("margin_history.id", ondelete="CASCADE"), primary_key=True),
+        sa.Column("owner", sa.String(128), primary_key=True),
+        sa.Column("department", sa.String(128), primary_key=True),
     )
     op.create_index("ix_margin_history_page", "margin_history", ["workspace_id", "created_at", "id"])
     op.create_index("ix_margin_history_order", "margin_history",

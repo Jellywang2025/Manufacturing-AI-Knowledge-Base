@@ -1,15 +1,15 @@
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, cast, func, literal, null, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext, current_web_operation_condition
-from app.modules.margin.models import History, Snapshot
-from app.modules.margin.query import warehouse
-from app.modules.margin.schemas import DECIDE, READ
-from app.modules.margin.sources import authority, orders, snapshot_access
-from app.modules.system.models import DataScope
+from app.core.policy import PermissionContext
+from app.modules.margin.models import History, HistoryAccess, Snapshot
+from app.modules.margin.query import company_finance_condition, warehouse
+from app.modules.margin.schemas import READ
+from app.modules.margin.service import current_stop_actor
+from app.modules.margin.sources import authority, orders, scope_access, snapshot_access
 
 HISTORY_DETAILS = {"margin_change": "/margin/history/{id}"}
 
@@ -17,25 +17,33 @@ HISTORY_DETAILS = {"margin_change": "/margin/history/{id}"}
 def history_rows(db: Session, context: PermissionContext, *, order_no: str | None = None):
     base = select(History).where(
         History.workspace_id == context.selected_workspace(), authority(context, READ),
+        or_(History.status != "revenue_source", company_finance_condition(context)),
     )
     with warehouse(db, context) as source:
         visible = orders(source, READ, number=order_no) if source is not None else None
-    if context.credential_type == "web" and context.data_scope == DataScope.ALL and context.allows(DECIDE):
-        base = base.where(or_(History.status != "revenue_source",
-                               and_(authority(context, DECIDE), current_web_operation_condition(context, DECIDE, all_company=True))))
-    else:
-        base = base.where(History.status != "revenue_source")
-    if visible is not None and source is not None:
-        allowed_snapshot = select(Snapshot.order_no).join(visible, visible.c.number == Snapshot.order_no).where(
-            Snapshot.workspace_id == History.workspace_id, Snapshot.order_no == History.order_no,
-            Snapshot.period == History.snapshot_period, Snapshot.contract_key == visible.c.contract,
-            visible.c.coherent == 1, snapshot_access(source),
-        ).correlate(History).exists()
-        base = base.where(or_(History.status != "snapshot", allowed_snapshot))
     if order_no is not None:
         base = base.where(History.order_no == order_no)
-    return base.where(History.order_no.is_(None) if visible is None else or_(
-        History.order_no.is_(None), History.order_no.in_(select(visible.c.number)),
+    if visible is None or source is None:
+        return base.where(History.order_no.is_(None))
+    allowed_snapshot = select(Snapshot.order_no).join(visible, visible.c.number == Snapshot.order_no).where(
+        Snapshot.workspace_id == History.workspace_id, Snapshot.order_no == History.order_no,
+        Snapshot.period == History.snapshot_period, Snapshot.contract_key == visible.c.contract,
+        visible.c.coherent == 1, snapshot_access(source),
+    ).correlate(History).exists()
+    original = select(visible.c.number).where(
+        visible.c.number == History.order_no, visible.c.contract == History.contract_key, visible.c.coherent == 1,
+    ).correlate(History).exists()
+    proof = select(HistoryAccess.history_id).where(HistoryAccess.history_id == History.id).correlate(History)
+    denied = proof.where(~scope_access(context, literal(1), HistoryAccess.owner, HistoryAccess.department)).exists()
+    all_scope = scope_access(context, literal(1), cast(null(), String), cast(null(), String))
+    regular_event = and_(
+        History.status.in_(("costs", "decided")), original, proof.exists(), ~denied,
+        or_(History.status == "costs", and_(
+            current_stop_actor(context), or_(History.scope_revision == source.scope_revision, all_scope),
+        )),
+    )
+    return base.where(or_(
+        History.order_no.is_(None), and_(History.status == "snapshot", allowed_snapshot), regular_event,
     ))
 
 

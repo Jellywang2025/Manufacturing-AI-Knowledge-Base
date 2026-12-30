@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
@@ -6,11 +7,12 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from pydantic import JsonValue
-from sqlalchemy import and_, case, false, func, select
+from sqlalchemy import and_, case, false, func, insert, select, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import CTE
 
 from app.core.policy import (
     PermissionContext,
@@ -20,8 +22,23 @@ from app.core.policy import (
 from app.decision_ports import fresh_actor
 from app.infra.worker_queue import enqueue
 from app.modules.analytics.overview_service import business_date
-from app.modules.margin.models import Cost, History, Policy, PolicyDraft, RevenueSource, Snapshot
-from app.modules.margin.query import company_finance, get_policy, one, posting_cutoff, report_rows, warehouse
+from app.modules.margin.models import (
+    Cost,
+    History,
+    HistoryAccess,
+    Policy,
+    PolicyDraft,
+    RevenueSource,
+    Snapshot,
+)
+from app.modules.margin.query import (
+    company_finance,
+    get_policy,
+    one,
+    posting_cutoff,
+    report_rows,
+    warehouse,
+)
 from app.modules.margin.schemas import (
     DECIDE,
     READ,
@@ -32,8 +49,15 @@ from app.modules.margin.schemas import (
     RevenueSourceCommand,
     SnapshotCommand,
 )
-from app.modules.margin.snapshots import BASES, book_digest, closing_book, closing_version, save_domains
+from app.modules.margin.snapshots import (
+    BASES,
+    book_digest,
+    closing_book,
+    closing_version,
+    save_domains,
+)
 from app.modules.margin.sources import (
+    MarginWarehouse,
     authority,
     cents,
     current_approvals,
@@ -101,16 +125,33 @@ def workspace_guard(db: Session, workspace: int, *, read: bool) -> None:
                .with_for_update(read=read, key_share=not read))
 
 
+@dataclass(frozen=True)
+class AuditOrigin:
+    contract_key: str
+    domains: frozenset[tuple[str, str]]
+    scope_revision: str | None
+
+
 def record(
     db: Session, context: PermissionContext, kind: str, number: str | None,
-    before: JsonObject | None, after: JsonObject, *, snapshot_period: date | None = None,
+    before: JsonObject | None, after: JsonObject, *,
+    snapshot_period: date | None = None, origin: AuditOrigin | None = None,
 ) -> None:
     workspace = context.selected_workspace()
-    db.add(History(workspace_id=workspace, order_no=number, status=kind,
-                   actor_id=context.user_id, before=before, after=after, snapshot_period=snapshot_period))
-    audit(db, context.user_id, workspace,
-          f"margin.{kind}",
-          after={"order_no": number, "status": kind})
+    event = History(
+        workspace_id=workspace, order_no=number, status=kind, actor_id=context.user_id,
+        before=before, after=after, snapshot_period=snapshot_period,
+        contract_key=origin.contract_key if origin else None, scope_revision=origin.scope_revision if origin else None,
+    )
+    db.add(event)
+    db.flush()
+    if origin and origin.domains:
+        db.execute(insert(HistoryAccess), [
+            {"history_id": event.id, "owner": owner, "department": department}
+            for owner, department in sorted(origin.domains)
+        ])
+    # 系统审计留操作和关联编号，业务事实只通过受行域限制的历史读取。
+    audit(db, context.user_id, workspace, f"margin.{kind}", resource_id=event.id, after={"status": kind})
 
 
 def save_policy(db: Session, initial: PermissionContext, form: PolicyCommand) -> PolicyView:
@@ -151,6 +192,38 @@ def current_stop_actor(context: PermissionContext):
     return and_(duty, *(authority(context, code) for code in STOP_OPERATIONS))
 
 
+def financial_access(source: MarginWarehouse, root: CTE, physical: CTE, basis: Revenue) -> CTE:
+    cutoff = posting_cutoff()
+    raw = invoices(source, scoped=False)
+    bills = ordered_invoices(source, root, raw, cutoff=cutoff) if raw is not None else None
+    ledger = bills if basis == "invoice" else None
+    if basis == "received" and bills is not None and raw is not None:
+        ledger = payments(source, root, bills, raw, scoped=False)
+    if ledger is not None:
+        ledger = period_rows(source, ledger, None, end=cutoff)
+    return required_access(physical, bills, ledger)
+
+
+def audit_origin(
+    db: Session, actor: PermissionContext, number: str, order_witness: str | None, *, decision: bool = False,
+) -> AuditOrigin:
+    with warehouse(db, actor) as source:
+        if source is not None and order_witness:
+            physical, _ = order_inputs(source, number=number, scoped=False)
+            root = orders(source, READ, number=number)
+            if physical is not None and root is not None:
+                scope = (financial_access(source, root, physical, get_policy(db, actor.selected_workspace()).basis)
+                         if decision else required_access(physical, None, None))
+                rows = db.execute(select(root.c.contract, scope.c.owner, scope.c.department).select_from(
+                    root.join(scope, true()),
+                ).where(root.c.coherent == 1, root.c.order_witness == order_witness, scope.c.scoped == 1).distinct()).all()
+                if rows:
+                    return AuditOrigin(rows[0].contract, frozenset(
+                        (row.owner or "", row.department or "") for row in rows
+                    ), source.scope_revision if decision else None)
+    raise HTTPException(409, "订单历史依据已变化，请刷新后重取")
+
+
 def recipient_context(db: Session, initial: PermissionContext, number: str) -> PermissionContext | None:
     workspace = initial.selected_workspace()
     with warehouse(db, initial) as source:
@@ -160,16 +233,8 @@ def recipient_context(db: Session, initial: PermissionContext, number: str) -> P
         root = order_scope(source, None, number=number)
         if physical is None or root is None:
             return None
-        policy = get_policy(db, workspace)
-        cutoff = posting_cutoff()
-        raw = invoices(source, scoped=False)
-        bills = ordered_invoices(source, root, raw, cutoff=cutoff) if raw is not None else None
-        ledger = bills if policy.basis == "invoice" else None
-        if policy.basis == "received" and bills is not None and raw is not None:
-            ledger = payments(source, root, bills, raw, scoped=False)
-        if ledger is not None:
-            ledger = period_rows(source, ledger, None, end=cutoff)
-        contributions = required_access(physical, bills, ledger)
+        basis = get_policy(db, workspace).basis
+        contributions = financial_access(source, root, physical, basis)
         required = STOP_OPERATIONS
         duties = select(
             UserRole.user_id.label("user_id"),
@@ -335,8 +400,9 @@ def save_cost(
     db.flush()
     after = one(db, actor, number)
     edited = {"cost", "expedite", "freight", "discount"}
-    record(db, actor, "costs", number,
-           before.model_dump(mode="json", include=edited), after.model_dump(mode="json", include=edited))
+    proof = audit_origin(db, actor, number, cost.source_witness)
+    record(db, actor, "costs", number, before.model_dump(mode="json", include=edited),
+           after.model_dump(mode="json", include=edited), origin=proof)
     return after
 
 
@@ -428,6 +494,9 @@ def closing_basis(
     book, amounts, witness, matched = closing_book(db, actor, number, period)
     if not company_finance(db, actor):
         raise HTTPException(403, "月末封存需要全厂数据范围")
+    _, current_origin = original_one(db, actor, number, READ)
+    if current_origin["order_witness"] != origin["order_witness"] or current_origin["contract"] != origin["contract"]:
+        raise HTTPException(409, "订单事实已变，请重取")
     return amounts, matched, closing_version(period, book, amounts, witness)
 
 
@@ -561,7 +630,8 @@ class MarginStopSource:
         cost = lock_cost(db, context.selected_workspace(), object_id)
         if source is None or source.fact_version != fact_version or cost is None or cost.proposal_id != proposal_id:
             raise HTTPException(409, "毛利依据已变化，请重取提案")
+        proof = audit_origin(db, context, object_id, cost.source_witness, decision=True)
         before = cost.follow_up
         cost.follow_up = "approved" if approved else "rejected"
         record(db, context, "decided", object_id, {"follow_up": before},
-               {"follow_up": cost.follow_up, "proposal_id": proposal_id, "fact_version": fact_version})
+               {"follow_up": cost.follow_up, "proposal_id": proposal_id, "fact_version": fact_version}, origin=proof)

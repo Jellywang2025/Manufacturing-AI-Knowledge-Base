@@ -97,10 +97,10 @@ def projection(
                         include_fingerprint=True)
     if raw is None:
         return None
-    values = {key: trim(raw.c[RawWorkspace.quality_field(name)], catalog.postgres, matching=True)
+    values: dict[str, Any] = {key: trim(raw.c[RawWorkspace.quality_field(name)], catalog.postgres, matching=True)
               for key, name in fields.items()}
     # 声明过行域字段的表若缺列，仍按显式行域处理，禁止退回继承。
-    for key in {"department_id", "owner_user_id"} & binding.fields.keys() - values.keys():
+    for key in ({"department_id", "owner_user_id"} & binding.fields.keys()) - values.keys():
         values[key] = cast(null(), String)
     return raw, values
 
@@ -132,9 +132,9 @@ def scope_access(context: PermissionContext, scoped: Any, owner: Any, department
             Role.is_active, Role.deleted_at.is_(None),
             or_(Role.data_scope == DataScope.ALL, and_(Role.data_scope == DataScope.CUSTOM_DEPT, custom)),
         ).correlate_except(Role).exists()
-        return inherited | and_(upper, current)
+        return (inherited | and_(upper, current)).is_(true())
     live = live_scope(context, owner, department)
-    return inherited | and_(upper, live)
+    return (inherited | and_(upper, live)).is_(true())
 
 
 def acl(fields: dict[str, Any], *, inherited: bool):
@@ -207,14 +207,14 @@ def live_scope(context: PermissionContext, owner: Any, department: Any):
 
 def snapshot_access(source: MarginWarehouse):
     context = source.context
-    denied = select(SnapshotAccess.order_no).where(
+    proof = select(SnapshotAccess.order_no).where(
         SnapshotAccess.workspace_id == Snapshot.workspace_id,
         SnapshotAccess.order_no == Snapshot.order_no, SnapshotAccess.period == Snapshot.period,
-        ~scope_access(context, literal(1), SnapshotAccess.owner, SnapshotAccess.department),
-    ).correlate(Snapshot).exists()
+    ).correlate(Snapshot)
+    denied = proof.where(~scope_access(context, literal(1), SnapshotAccess.owner, SnapshotAccess.department)).exists()
     return or_(
         scope_access(context, literal(1), cast(null(), String), cast(null(), String)),
-        and_(Snapshot.scope_complete, Snapshot.scope_revision == source.scope_revision, ~denied),
+        and_(Snapshot.scope_complete, Snapshot.scope_revision == source.scope_revision, proof.exists(), ~denied),
     )
 
 
@@ -370,6 +370,12 @@ def order_scope(
             authority(source.context, permission) if permission is not None else true()).cte()
 
 
+def identify_entries(physical: CTE) -> CTE:
+    entry = func.count().over(partition_by=physical.c.entry)
+    row = func.count().over(partition_by=(physical.c.origin, physical.c.batch, physical.c.position))
+    return select(*physical.c, case((and_(entry == 1, row == 1), 1), else_=2).label("copies")).cte()
+
+
 def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
     branches = []
     for binding in source.bindings("invoices"):
@@ -403,7 +409,7 @@ def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
     original = combine(branches)
     if original is None:
         return None
-    return select(*original.c, func.count().over(partition_by=original.c.entry).label("copies")).cte()
+    return identify_entries(original)
 
 
 def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff: date | None = None) -> CTE:
@@ -522,7 +528,7 @@ def payments(
     original = combine(branches)
     if original is None:
         return None
-    ranked = select(*original.c, func.count().over(partition_by=original.c.entry).label("copies")).cte()
+    ranked = identify_entries(original)
     # 先在相关合同的完整台账确定付款归属。看不到的其它订单也能证明付款确属其它订单。
     # 空号、找不到发票或原单歧义时，只向同合同相关单传播缺据，不传播金额或流水标识。
     related_bills = select(
@@ -533,17 +539,22 @@ def payments(
     if complete_orders is None:
         return None
     recipients = select(
-        ranked.c.origin, ranked.c.batch, ranked.c.position, ranked.c.contract,
-        complete_orders.c.number.label("number"),
+        ranked.c.origin, ranked.c.batch, ranked.c.position,
+        complete_orders.c.number, complete_orders.c.contract.label("actual_contract"),
     ).join(related_bills, and_(
-        related_bills.c.entry == ranked.c.invoice, related_bills.c.contract == ranked.c.contract,
+        related_bills.c.entry == ranked.c.invoice,
         linked_table(source, ranked.c.links, related_bills.c.origin),
     )).join(complete_orders, and_(
         complete_orders.c.number == related_bills.c.number, complete_orders.c.contract == related_bills.c.contract,
         complete_orders.c.coherent == 1, linked_table(source, related_bills.c.links, complete_orders.c.origin),
     )).cte()
     recipient_key = and_(recipients.c.origin == ranked.c.origin, recipients.c.batch == ranked.c.batch,
-                         recipients.c.position == ranked.c.position, recipients.c.contract == ranked.c.contract)
+                         recipients.c.position == ranked.c.position)
+    same_contract = func.coalesce(recipients.c.actual_contract == ranked.c.contract, false())
+    related_to_order = or_(
+        recipients.c.number == parent.c.number,
+        and_(parent.c.contract == ranked.c.contract, ~same_contract),
+    )
     return select(
         ranked.c.entry, ranked.c.origin, ranked.c.batch, ranked.c.position, ranked.c.cents, ranked.c.posted_on,
         ranked.c.owner, ranked.c.department, ranked.c.scoped, parent.c.number, invoice_table.c.entry.label("invoice"),
@@ -554,11 +565,8 @@ def payments(
         case((and_(ranked.c.copies == 1, ranked.c.visible == 1,
                     func.nullif(ranked.c.entry, "").is_not(None), invoice_table.c.usable == 1), 1), else_=0)
         .label("usable"),
-    ).select_from(ranked.outerjoin(recipients, recipient_key)).join(parent, and_(
-        parent.c.contract == ranked.c.contract,
-        or_(recipients.c.number == parent.c.number, recipients.c.number.is_(None)),
-    )).outerjoin(invoice_table, and_(
-        recipients.c.number == parent.c.number, invoice_table.c.number == parent.c.number,
+    ).select_from(ranked.outerjoin(recipients, recipient_key)).join(parent, related_to_order).outerjoin(invoice_table, and_(
+        same_contract, recipients.c.number == parent.c.number, invoice_table.c.number == parent.c.number,
         ranked.c.invoice == invoice_table.c.entry, ranked.c.contract == invoice_table.c.contract,
         linked_table(source, ranked.c.links, invoice_table.c.origin),
     )).cte()
