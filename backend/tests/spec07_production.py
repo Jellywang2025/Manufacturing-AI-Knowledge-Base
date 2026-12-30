@@ -1,5 +1,6 @@
 """隔离四容器华兴同案验收。仅显式运行，外部应答与安装版 Chrome 由运行环境提供。"""
 
+import asyncio
 import json
 import os
 import secrets
@@ -13,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from httpx import Client
+from test_mcp_enterprise_contract import PUBLICATION, READ_TOOLS, mcp_session, result_data
 from test_otc_sandbox import (
     activate_ruling,
     assert_case_export,
@@ -24,7 +26,7 @@ from test_otc_sandbox import (
     repair_signoff,
 )
 from test_spec07_huaxing import QUESTION
-from test_system_contract import API, assert_status, headers
+from test_system_contract import API, MCP_TOKENS, assert_status, headers, mcp_token_payload
 
 Auth = dict[str, str]
 Case = dict[str, Any]
@@ -56,6 +58,34 @@ def read(client: Client, auth: Auth, path: str) -> Any:
     response = client.get(f"{API}{path}", headers=auth)
     assert_status(response, 200)
     return response.json()
+
+
+def check_published_margin(client: Client, fde: Auth, chair: Auth, user: int, gate: Case) -> None:
+    assert gate["status"] == "yellow" and not gate["published"]
+    params = {"order_no": "SO-001", "basis": "contract"}
+    web = client.post(f"{API}/margin/query", headers=chair, json=params)
+    assert_status(web, 200)
+
+    async def compare(secret: str) -> None:
+        async with mcp_session("http-sse", os.environ["MAKB_07_URL"].rstrip("/"), secret) as session:
+            names = {item.name for item in (await session.list_tools()).tools}
+            assert names == READ_TOOLS | {"query_margin", "draft_stop", "explore_business"}
+            margin = await session.call_tool("query_margin", params)
+            assert result_data(margin) == web.json()
+            assert "missing_receipt_date" in str(margin.content)
+
+    publication = {"published": True, "confirm_warnings": True, "warning_revision": gate["warning_revision"]}
+    assert_status(client.put(PUBLICATION, headers=fde, json=publication), 204)
+    try:
+        issued = client.post(MCP_TOKENS, headers=fde, json=mcp_token_payload(user))
+        assert_status(issued, 201)
+        credential = issued.json()
+        try:
+            asyncio.run(compare(credential["plain_token"]))
+        finally:
+            assert_status(client.post(f"{MCP_TOKENS}/{credential['id']}/revoke", headers=fde), 200, 204)
+    finally:
+        assert_status(client.put(PUBLICATION, headers=fde, json={"published": False}), 204)
 
 
 def settlement(client: Client, chair: Auth, finance: Auth, before: Case, day: date) -> None:
@@ -138,6 +168,7 @@ def journey(client: Client, admin: str, folder: Path, record: Case) -> None:
     mark("C")
     status = read(client, fde, "/services/mcp/readiness")
     assert status["status"] == "yellow" and "HX-SH002" in str(status)
+    check_published_margin(client, fde, chair, accounts["老板"]["user_id"], status)
     settlement(client, chair, finance, details, day)
     drafts = read(client, fde, f"/workspaces/{workspace}/history?category=governance_drafts")
     assert {row["status"] for row in drafts["items"]} == {"PENDING", "CONFIRMED", "REJECTED"}
