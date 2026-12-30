@@ -4,13 +4,17 @@ import { Button, Feedback, Field, Panel, ResourceState } from '../../../componen
 import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
-import { assetsPath, post, workspaceUrl, type Asset, type Entry, type Page, type Result } from './exploration-api';
+import { assetsPath, post, workspaceUrl, type Asset, type Entry, type Observation, type Page, type Result } from './exploration-api';
 
 const statusNames: Record<string, string> = {
   active: '启用', disabled: '停用', pending: '待启用', returned: '已退回', declined: '未启用',
 };
 const pageSize = 10;
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+const observations: Record<string, string> = {
+  ok: '查证完成', partial: '部分已核实', reauthorize: '待重新授权', missing: '缺少依据',
+  changed: '事实已更新', restricted: '当前范围受限', timeout: '查证超时',
+};
 
 function calendarEdge(value: string, end = false) {
   if (!datePattern.test(value)) return undefined;
@@ -42,6 +46,7 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
   const offset = positive(route.get('explore.offset')) ?? 0;
   const [refresh, setRefresh] = useState(0);
   const [edit, setEdit] = useState<number>();
+  const [observe, setObserve] = useState<number>();
   const history = positive(route.get('explore.history'));
   const [pending, setPending] = useState<number>();
   const [error, setError] = useState('');
@@ -65,7 +70,9 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
     controller.current = request;
     setPending(id);
     setError('');
-    void post<Result>(api, `${assetsPath}/${id}/run`, {}, request.signal).then(onRun)
+    void post<Result>(api, `${assetsPath}/${id}/run`, {}, request.signal).then((result) => {
+      onRun(result); setRefresh((value) => value + 1);
+    })
       .catch((cause: unknown) => { if (!request.signal.aborted) setError(errorMessage(cause)); })
       .finally(() => { if (!request.signal.aborted) setPending(undefined); });
   }
@@ -89,13 +96,14 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
         <span>{item.title} · {item.kind === 'guide' ? '指导书' : '监控卡片'} · {statusNames[item.status] ?? item.status}</span>
         {item.last_run_at && <span>最近查证 <time dateTime={item.last_run_at}>
           {new Date(item.last_run_at).toLocaleString('zh-CN')}</time>
-          {(['ok', 'partial'].includes(item.last_run_status ?? '')) ? ' · 已完成' : ' · 待重新查证'}
+          {item.last_run_status && ' · ' + (observations[item.last_run_status] ?? item.last_run_status)}
         </span>}
         <div className="knowledge-actions">
           {item.kind === 'monitor' && <>
             {item.status === 'active' && <Button disabled={pending !== undefined} onClick={() => run(item.id)}>
               {pending === item.id ? '查证中…' : '重新查证'}</Button>}
             <Button onClick={() => setEdit(item.id)}>编辑</Button>
+            <Button onClick={() => setObserve(item.id)}>运行结果</Button>
           </>}
           {item.guide_id && <Link to={workspaceUrl('/knowledge/rule-assets', workspace, {
             ruleTab: 'guide', asset: String(item.guide_id),
@@ -109,6 +117,7 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
       setEdit(undefined); setRefresh((value) => value + 1);
     }} />}
     {history !== undefined && <AssetHistory key={history} api={api} id={history} close={() => change({ history: undefined })} />}
+    {observe !== undefined && <Observations key={observe} api={api} id={observe} close={() => setObserve(undefined)} />}
   </Panel>;
 }
 
@@ -132,9 +141,10 @@ function AssetForm({ api, row, close, changed }: {
 }) {
   const [title, setTitle] = useState(row.title);
   const [active, setActive] = useState(row.status === 'active');
+  const [reauthorize, setReauthorize] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const dirty = title !== row.title || active !== (row.status === 'active');
+  const dirty = title !== row.title || active !== (row.status === 'active') || reauthorize;
   const controller = useRef<AbortController>(null);
   useEffect(() => () => controller.current?.abort(), []);
 
@@ -147,7 +157,7 @@ function AssetForm({ api, row, close, changed }: {
     setError('');
     void api<Asset>(`${assetsPath}/${row.id}`, {
       method: 'PUT', signal: request.signal,
-      body: { version: row.version, title, status: active ? 'active' : 'disabled' },
+      body: { version: row.version, title, status: active ? 'active' : 'disabled', reauthorize },
     }).then(changed).catch((cause: unknown) => {
       if (!request.signal.aborted) setError(errorMessage(cause));
     }).finally(() => { if (!request.signal.aborted) setPending(false); });
@@ -158,10 +168,31 @@ function AssetForm({ api, row, close, changed }: {
       <Field label="名称"><input required maxLength={120} value={title}
         onChange={(event) => setTitle(event.target.value)} /></Field>
       <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用</label>
+      <label><input type="checkbox" checked={reauthorize}
+        onChange={(event) => setReauthorize(event.target.checked)} /> 用当前会话重新授权定期查证</label>
       {error && <Feedback error={error} />}
       <Button variant="primary" type="submit" disabled={!dirty || !title.trim() || pending}>保存</Button>
     </form>
   </FormDrawer>;
+}
+
+function Observations({ api, id, close }: { api: Api; id: number; close: () => void }) {
+  const [offset, setOffset] = useState(0);
+  const url = `${assetsPath}/${id}/observations?limit=${pageSize}&offset=${offset}`;
+  const records = useResource<Page<Observation> & { authorization?: string }>(api, url);
+  return <WorkbenchDrawer title="监控运行结果" onDismiss={close}>
+    <ResourceState state={records}>{(data) => <>
+      {data.authorization === 'reauthorize' && <p>请编辑卡片并用当前会话重新授权。</p>}
+      {data.items.length ? <ul>{data.items.map((entry) => <li key={entry.id}>
+        <time dateTime={entry.at}>{new Date(entry.at).toLocaleString('zh-CN')}</time>
+        {' · ' + (observations[entry.status] ?? entry.status)}
+        {entry.metrics.length > 0 && <dl className="exploration-metrics">{entry.metrics.map((metric) => <div key={metric.code}>
+          <dt>{metric.label}</dt><dd>{metric.value === null ? '待核' : `${metric.value} ${metric.unit}`}</dd>
+        </div>)}</dl>}
+      </li>)}</ul> : !data.authorization && <p>尚未产生监控结果。</p>}
+      <Pager offset={offset} total={data.total} change={setOffset} />
+    </>}</ResourceState>
+  </WorkbenchDrawer>;
 }
 
 function AssetHistory({ api, id, close }: { api: Api; id: number; close: () => void }) {

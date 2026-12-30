@@ -1,6 +1,7 @@
 from dataclasses import replace
 from typing import Literal
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
@@ -17,10 +18,19 @@ from app.modules.exploration.authority import (
     ExploreContext,
     asset_scope,
 )
-from app.modules.exploration.models import AssetEvent, ExplorationAsset
+from app.modules.exploration.models import AssetEvent, ExplorationAsset, MonitorObservation
+from app.modules.exploration.monitor import (
+    AUTH_REQUIRED,
+    audience,
+    epoch,
+    monitor_actor,
+    observe,
+    require_monitor_access,
+)
 from app.modules.exploration.planning import READ, SAVE, TOOLS, Plan
-from app.modules.exploration.reads import METRICS
-from app.modules.exploration.service import Exploration
+from app.modules.exploration.reads import METRICS, TIMEOUT, expired, statement_budget
+from app.modules.exploration.service import Exploration, left
+from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset as RuleAsset
 from app.modules.rule_assets.schemas import GuideContent, GuideStep, NewAsset
@@ -45,15 +55,33 @@ class UpdateInput(Input):
     version: Id
     title: Label
     status: State
+    reauthorize: bool = False
 
 
 def service(request: Request) -> Exploration:
     return request.app.state.exploration
 
 
+async def asset_transaction(request: Request, operation):
+    deadline = request.state.exploration_deadline
+
+    def invoke(db: Database):
+        with statement_budget(db, deadline):
+            return operation(db)
+
+    try:
+        with anyio.fail_after(left(deadline)):
+            async with db_session(request) as db:
+                return await run_in_threadpool(invoke, db)
+    except Exception as error:
+        if expired(error):
+            raise HTTPException(503, TIMEOUT) from None
+        raise
+
+
 def lookup(db: Database, context: PermissionContext, asset_id: int, *, lock: bool = False) -> ExplorationAsset:
     statement = select(ExplorationAsset).where(*asset_scope(context), ExplorationAsset.id == asset_id)
-    row = db.scalar(statement.with_for_update() if lock else statement)
+    row = db.scalar(statement.with_for_update().execution_options(populate_existing=True) if lock else statement)
     if row is None:
         raise HTTPException(404, "未找到可访问的查证资产")
     return row
@@ -92,18 +120,28 @@ def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan
         raise HTTPException(403, "当前账号没有场景指导书权限")
     risk = "receivable" if "receivables" in plan.route.tools else "commitment"
     # M4 可共享的模板只保留工具任务，不带私有原单键、金额、原文或模型内容。
-    terms = "，".join(TOOLS[tool][1] for tool in plan.route.tools)
-    route = plan.route
-    period = {"current": "本月", "previous": "上月"}.get(route.month or "", "当前业务日")
-    basis = {"contract": "签约收入", "invoice": "开票收入", "received": "实收"}.get(route.basis or "", "当前生效口径")
-    allocation = "按生效配置处理加急费"
-    if route.include_expedite is not None:
-        allocation = "分摊加急费" if route.include_expedite else "不分摊加急费"
-    scope = "，限本轮明确输入、当前可访问的原单号" if route.order_no else ""
-    scope += "，请重选当前被授权的地区" if route.region else ""
-    if route.compare:
-        scope += "，使用同一口径比较前一自然月与当期"
-    terms += f"。期间为{period}，{basis}，{allocation}{scope}。"
+    instructions = []
+    for tool in plan.route.tools:
+        instruction = TOOLS[tool][1]
+        if tool in {"receivables", "delivery", "margin"}:
+            route = plan.for_tool(tool)
+            period = {"current": "本月", "previous": "上月"}.get(route.month or "", "截至当前业务日")
+            instruction += f"，期间为{period}"
+            if route.order_no:
+                instruction += "，限本轮明确输入、当前可访问的原单号"
+            if route.region:
+                instruction += "，请重选当前被授权的地区"
+            if tool == "margin":
+                basis = {"contract": "签约收入", "invoice": "开票收入", "received": "实收"}
+                instruction += "，" + basis.get(route.basis or "", "按当前生效口径")
+                if route.include_expedite is None:
+                    instruction += "，按生效配置处理加急费"
+                else:
+                    instruction += "，分摊加急费" if route.include_expedite else "，不分摊加急费"
+                if route.compare:
+                    instruction += "，使用同一口径比较前一自然月与当期"
+        instructions.append(instruction)
+    terms = "；".join(instructions) + "。"
     metrics = checked.get("metrics")
     missing = [METRICS.get(str(item.get("code")), "未核指标") for item in metrics
                if isinstance(item, dict) and item.get("value") is None] if isinstance(metrics, list) else []
@@ -140,7 +178,9 @@ async def create(
     plan = replace(plan, route=route, action=None, customer=None, draft_order=None)
     authority = WebAuthority.capture(context)
     form_for_read = saved.form.model_copy(update={"follow_up": None})
-    callback = await exploration.prepare(context, form_for_read, recheck=authority.recheck, saved_plan=plan)
+    deadline = request.state.exploration_deadline
+    callback = await exploration.prepare(context, form_for_read, recheck=authority.recheck, saved_plan=plan,
+                                         deadline=deadline, permission=SAVE)
 
     def write(db: Database) -> JsonObject:
         check = callback(db)
@@ -156,18 +196,21 @@ async def create(
             workspace_id=workspace, actor_id=actor, guide_id=guide,
             title=form.title, kind=form.kind, status="pending" if guide else "active", version=1,
             path={"route": route.model_dump(mode="json"), "space_id": plan.space,
-                  "question": saved.form.question, "authority": authority.model_dump(mode="json")},
+                  "question": saved.form.question, "authority": authority.model_dump(mode="json"),
+                  "audience": audience(current), "epoch": 1,
+                  "scopes": {tool: scope.model_dump(mode="json") for tool, scope in (plan.scopes or {}).items()}},
             created_at=now, updated_at=now,
             next_run_at=next_business_day(now) if form.kind == "monitor" else None,
         )
         db.add(row)
         db.flush()
         event(db, row, None)
+        db.flush()
+        left(deadline)
         db.commit()
         return {"id": row.id, "version": row.version, "status": row.status, "guide_id": guide}
 
-    async with db_session(request) as db:
-        return await run_in_threadpool(write, db)
+    return await asset_transaction(request, write)
 
 
 @router.get("")
@@ -198,8 +241,16 @@ def detail(db: Database, response: Response, context: WebContext, asset_id: Id) 
 
 
 @router.put("/{asset_id}")
-def update(db: Database, response: Response, context: WebContext, asset_id: Id, form: UpdateInput) -> JsonObject:
+async def update(
+    response: Response, context: ExploreContext, request: Request, asset_id: Id, form: UpdateInput,
+) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
+    deadline = request.state.exploration_deadline
+    return await asset_transaction(request, lambda db: edit_monitor(db, context, asset_id, form, deadline))
+
+
+def edit_monitor(db: Database, context: PermissionContext, asset_id: Id, form: UpdateInput, deadline: float) -> JsonObject:
+    lock_contract_confirmation(db, context.selected_workspace())
     row = lookup(db, context, asset_id, lock=True)
     current = fresh_actor(db, context, SAVE, enterprise_only=True)
     if current.user_id != row.actor_id or not current.allows(READ):
@@ -211,8 +262,23 @@ def update(db: Database, response: Response, context: WebContext, asset_id: Id, 
     before = view(row)
     row.title, row.status, row.updated_at = form.title, form.status, utc_now()
     row.next_run_at = next_business_day(row.updated_at) if row.status == "active" else None
+    if form.reauthorize:
+        require_monitor_access(row, current)
+        previous = WebAuthority.model_validate(row.path.get("authority"))
+        renewed = WebAuthority.capture(current)
+        if previous.im_binding != renewed.im_binding and (
+            previous.im_binding is None or renewed.im_binding is None
+            or previous.im_binding[0] != renewed.im_binding[0]
+        ):
+            raise HTTPException(403, "请从原绑定身份重新授权")
+        row.path = dict(row.path, authority=renewed.model_dump(mode="json"), audience=audience(current), epoch=epoch(row) + 1)
+        row.last_run_at = row.last_run_status = None
+        if row.status == "active":
+            row.next_run_at = row.updated_at
     row.version += 1
     event(db, row, before)
+    db.flush()
+    left(deadline)
     db.commit()
     return view(row)
 
@@ -222,8 +288,9 @@ async def run_monitor(
     response: Response, context: ExploreContext, asset_id: Id, request: Request,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
-    async with db_session(request) as db:
-        row = await run_in_threadpool(lookup, db, context, asset_id)
+    if not context.allows(SAVE):
+        raise HTTPException(403, "当前账号不能更新监控卡片")
+    row = await asset_transaction(request, lambda db: lookup(db, context, asset_id))
     if row.kind != "monitor" or row.status != "active":
         raise HTTPException(409, "监控卡片当前未启用")
     # 时间筛选按本次业务日更新，固定参数仍须经过原授权。
@@ -232,20 +299,50 @@ async def run_monitor(
     # 已保存路径内没有命令工具，重跑也不能恢复被剔除的草案或待办。
     authority = WebAuthority.capture(context)
     version = row.version
-    callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan)
+    require_monitor_access(row, context)
+    deadline = request.state.exploration_deadline
+    callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan,
+                                         permission=SAVE, deadline=deadline)
 
     def deliver(db: Database) -> JsonObject:
-        latest = lookup(db, context, asset_id, lock=True)
-        if latest.version != version or latest.status != "active":
-            raise HTTPException(409, "监控卡片已更新，请重新读取")
-        value = callback(db)
-        latest.last_run_at = utc_now()
-        latest.last_run_status = str(value["status"])
-        db.commit()
-        return value
+        with statement_budget(db, deadline):
+            lock_contract_confirmation(db, context.selected_workspace())
+            latest = lookup(db, context, asset_id, lock=True)
+            if latest.version != version or latest.status != "active":
+                raise HTTPException(409, "监控卡片已更新，请重新读取")
+            monitor_actor(db, latest)
+            value = callback(db)
+            require_monitor_access(latest, exploration.after_lock(db, context, authority.recheck, SAVE))
+            observe(db, latest, utc_now(), str(value["status"]), value)
+            db.flush()
+            left(deadline)
+            db.commit()
+            return value
 
-    async with db_session(request) as db:
-        return await run_in_threadpool(deliver, db)
+    return await asset_transaction(request, deliver)
+
+
+@router.get("/{asset_id}/observations")
+def observations(
+    db: Database, response: Response, context: WebContext, asset_id: Id, page: ListPage,
+) -> JsonObject:
+    row = lookup(db, context, asset_id)
+    require_monitor_access(row, context)
+    try:
+        monitor_actor(db, row)
+    except (HTTPException, ValueError):
+        response.headers["Cache-Control"] = "private, no-store"
+        return {
+            "items": [], "total": 0, "limit": page.limit or 20, "offset": page.offset, "authorization": AUTH_REQUIRED,
+        }
+    statement = select(MonitorObservation).where(MonitorObservation.asset_id == row.id)
+    entries = page.scalars(db, statement, response, MonitorObservation.at.desc(),
+                           MonitorObservation.id.desc(), default_limit=20)
+    monitor_actor(db, row)
+    return result_page(response, page, [{
+        "id": entry.id, "at": as_utc(entry.at).isoformat(), "status": entry.status,
+        "metrics": entry.summary["metrics"] if entry.epoch == epoch(row) else [],
+    } for entry in entries])
 
 
 def project_event(row: AssetEvent) -> JsonObject:

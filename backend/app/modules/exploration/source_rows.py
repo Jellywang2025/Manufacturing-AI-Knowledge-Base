@@ -5,9 +5,17 @@ from sqlalchemy import case, false, func, literal, or_, select, union_all
 from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace, _encode
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.contract_list_queries import mapped_source, trim
 from otc_domain_pack.mapping_allocations import classifications
 from otc_domain_pack.mapping_templates import CONTRACT_PATHS
+
+
+def landed_batches(workspace: int):
+    # 完成是入仓批次的终态。数量随每次发布增加，包括编号较小的延后任务。
+    return select(func.count(IngestionBatch.id).label("published"), func.max(IngestionBatch.id).label("latest")).where(
+        IngestionBatch.workspace_id == workspace, IngestionBatch.status == "completed",
+    )
 
 
 def projected(source, binding, required, optional):
@@ -29,7 +37,7 @@ def combined(statements):
     return (statements[0] if len(statements) == 1 else union_all(*statements)).subquery()
 
 
-def current_orders(source: AnalyticsWarehouse):
+def current_orders(source: AnalyticsWarehouse, *, numbers: set[str] | None = None):
     active = source.draft.enabled_paths
     paths = CONTRACT_PATHS.intersection(active)
     codes = classifications(CONTRACT_PATHS, source.draft.path_values)
@@ -46,6 +54,7 @@ def current_orders(source: AnalyticsWarehouse):
         permitted = literal(True) if allowed is None else or_(
             false(), *(fields[entry.field].in_(tuple(map(_encode, entry.values))) for entry in allowed),
         )
+        links = []
         for parent in source.joins(binding, "contract_no", "contracts"):
             match = projected(source, parent, {"contract_no"}, {"contract_type"})
             if match is None:
@@ -56,18 +65,25 @@ def current_orders(source: AnalyticsWarehouse):
                 valid = values["contract_type"].in_([_encode(key) for key, path in codes.items() if path in enabled])
             else:
                 valid = literal(parent.declared_path in paths or (parent.declared_path is None and len(paths) == 1))
+            links.append(select(material.c.ingest_batch_id).where(
+                values["contract_no"] == fields["contract_no"], valid,
+            ).correlate(raw).exists())
             parents.append(select(
                 values["contract_no"].label("number"), material.c.ingest_batch_id.label("batch"),
                 material.c[ROW_NUMBER.value].label("position"),
                 literal(parent.source.table_name).label("table_name"),
                 case((valid, 1), else_=0).label("valid"),
             ))
+        number = fields["sales_order_no"]
+        filters = [number != ""]
+        if numbers is not None:
+            filters.append(number.in_([_encode(key) for key in sorted(numbers)]))
         sales.append(select(
             fields["sales_order_no"].label("number"), fields["contract_no"].label("contract"),
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             raw.c[FINGERPRINT.value].label("proof"), literal(binding.source.table_name).label("table_name"),
-            case((permitted, 1), else_=0).label("permitted"),
-        ).where(fields["sales_order_no"] != ""))
+            case((permitted & or_(false(), *links), 1), else_=0).label("permitted"),
+        ).where(*filters))
     if not sales or not parents:
         return None
 

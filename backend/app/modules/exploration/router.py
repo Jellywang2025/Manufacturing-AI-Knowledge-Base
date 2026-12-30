@@ -1,17 +1,17 @@
-from functools import partial
+from time import perf_counter
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import PermissionContext
-from app.decision_ports import fresh_actor
 from app.infra.db import db_session
 from app.modules.exploration.authority import DENIED, ExploreContext
-from app.modules.exploration.planning import DRAFT, READ
-from app.modules.exploration.reads import ROUND_SECONDS, TIMEOUT, expired, statement_budget
-from app.modules.exploration.service import Complete, Exploration
+from app.modules.exploration.planning import READ
+from app.modules.exploration.reads import TIMEOUT, expired, statement_budget
+from app.modules.exploration.service import Complete, Exploration, left
 from app.modules.system.audit import audit
 from app.spec07_ports import DraftInput, ExploreInput, JsonObject
 from app.web_authority import WebAuthority
@@ -28,8 +28,10 @@ def require(context: PermissionContext, permission: str) -> None:
         raise HTTPException(403, "当前账号缺少经营查证操作权限")
 
 
-def finalize(db: Session, callback: Complete) -> JsonObject:
+def finalize(db: Session, callback: Complete, deadline: float) -> JsonObject:
     result = callback(db)
+    db.flush()
+    left(deadline)
     db.commit()
     return result
 
@@ -42,7 +44,7 @@ async def plan(
     require(context, READ)
     authority = WebAuthority.capture(context)
     return await runtime(request).plan(
-        context, form, authority.recheck, deadline=request.state.exploration_started + 3,
+        context, form, authority.recheck, deadline=request.state.exploration_deadline,
     )
 
 
@@ -53,13 +55,13 @@ async def query(
     response.headers["Cache-Control"] = "private, no-store"
     require(context, READ)
     authority = WebAuthority.capture(context)
-    deadline = request.state.exploration_started + ROUND_SECONDS
+    deadline = request.state.exploration_deadline
     callback = await runtime(request).prepare(context, form, recheck=authority.recheck, deadline=deadline)
 
     def release(db: Session) -> JsonObject:
         try:
             with statement_budget(db, deadline):
-                return finalize(db, callback)
+                return finalize(db, callback, deadline)
         except Exception as error:
             if not expired(error):
                 raise
@@ -67,8 +69,13 @@ async def query(
             return {"status": "timeout", "plan": [], "answer": TIMEOUT, "metrics": [],
                     "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
 
-    async with db_session(request) as db:
-        return await run_in_threadpool(release, db)
+    try:
+        with anyio.fail_after(left(deadline)):
+            async with db_session(request) as db:
+                return await run_in_threadpool(release, db)
+    except TimeoutError:
+        return {"status": "timeout", "plan": [], "answer": TIMEOUT, "metrics": [],
+                "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
 
 
 @router.post("/drafts", status_code=201)
@@ -76,12 +83,12 @@ async def draft(
     request: Request, response: Response, context: ExploreContext, form: DraftInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
-    deadline = request.state.exploration_started + 1
+    deadline = request.state.exploration_deadline
 
     def write(db: Session, callback: Complete) -> JsonObject:
         try:
             with statement_budget(db, deadline):
-                return finalize(db, callback)
+                return finalize(db, callback, deadline)
         except DBAPIError as error:
             db.rollback()
             if expired(error):
@@ -94,16 +101,27 @@ async def draft(
             raise HTTPException(503, TIMEOUT) from None
 
     try:
-        require(context, DRAFT)
-        check = partial(fresh_actor, initial=context, permission=DRAFT, enterprise_only=True)
+        check = WebAuthority.capture(context).recheck
         callback = await runtime(request).prepare(context, form, recheck=check, deadline=deadline)
-        async with db_session(request) as db:
-            return await run_in_threadpool(write, db, callback)
+        with anyio.fail_after(left(deadline)):
+            async with db_session(request) as db:
+                return await run_in_threadpool(write, db, callback)
+    except TimeoutError:
+        raise HTTPException(503, TIMEOUT) from None
     except HTTPException:
         def record(db: Session) -> None:
-            audit(db, context.user_id, context.selected_workspace(), DENIED)
-            db.commit()
+            with statement_budget(db, deadline):
+                audit(db, context.user_id, context.selected_workspace(), DENIED)
+                db.flush()
+                left(deadline)
+                db.commit()
 
-        async with db_session(request) as db:
-            await run_in_threadpool(record, db)
+        if perf_counter() < deadline:
+            try:
+                with anyio.fail_after(left(deadline)):
+                    async with db_session(request) as db:
+                        await run_in_threadpool(record, db)
+            except (TimeoutError, DBAPIError) as error:
+                if not expired(error):
+                    raise
         raise

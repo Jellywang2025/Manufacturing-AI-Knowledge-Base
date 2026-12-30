@@ -24,6 +24,7 @@ RULES = "rules:read"
 
 type Tool = Literal["receivables", "delivery", "margin", "documents", "inbox", "rules", "draft_stop"]
 type Action = Literal["pause_shipment", "mark_high_risk"]
+BUSINESS_TOOLS: tuple[Tool, ...] = ("receivables", "delivery", "margin")
 
 TOOLS: dict[Tool, tuple[str, str]] = {
     "receivables": (RECEIVABLE, "按生效结算口径核对回款及到期未收"),
@@ -36,7 +37,10 @@ TOOLS: dict[Tool, tuple[str, str]] = {
 }
 ORDER = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Z]+(?:-[A-Z0-9]+)+|[A-Z]+[0-9]+)(?![A-Za-z0-9_-])")
 REGION = r"华[东南西北中]|东北|西北|西南"
-CLAUSES = re.compile(r"[，,。；？!！?+\n]")
+CLAUSES = re.compile(r"[，,。；？!！?+\n]|(?:同时|并且)(?=请?(?:起草|拟定|核对|查询))")
+COMMAND = re.compile(r"起草|拟定|提案草稿|拟.{0,5}提案")
+RECEIPTS = re.compile(r"回款|未收|应收|逾期金额|收款|欠款|已收|收了多少|付款额")
+PROFIT = re.compile(r"毛利|加急费.{0,5}分摊|切到实收|红字.{0,8}核")
 DOCUMENT = re.compile(r"条款|原文|补充协议|凭证编号|合同.{0,10}(?:约定|依据|付款节点)|(?:查询|查找).{0,5}文档")
 DELIVERY = re.compile(r"交付.{0,5}(?:多少|数量|进展|进度|情况)|已交|下单多少|订单.{0,6}(?:件|数量)|发了多少|签收|剩余.{0,5}件|欠多少件")
 UNSAFE = re.compile(
@@ -66,6 +70,17 @@ class Plan:
     customer: str | None = None
     restricted: bool = False
     draft_order: str | None = None
+    scopes: dict[Tool, Route] | None = None
+    policy_version: int | None = None
+
+    def for_tool(self, tool: Tool) -> Route:
+        return self.scopes.get(tool, self.route) if self.scopes is not None else self.route
+
+    def previous_period(self) -> date | None:
+        period = self.margin().period
+        if self.for_tool("margin").compare and period:
+            return (period - timedelta(days=1)).replace(day=1)
+        return None
 
     def steps(self) -> list[JsonObject]:
         steps: list[JsonObject] = []
@@ -73,24 +88,28 @@ class Plan:
             step: JsonObject = {"tool": tool, "label": TOOLS[tool][1], "business_date": self.day.isoformat()}
             if tool == "draft_stop":
                 step.update({"order_no": self.draft_order, "customer": self.customer})
-            if tool in {"margin", "delivery", "receivables"}:
-                period = self.margin().period if tool == "margin" else month_start(self.day, self.route.month)
-                step.update({"order_no": self.route.order_no, "region": self.route.region,
+            if tool in BUSINESS_TOOLS:
+                criteria = self.for_tool(tool)
+                period = self.margin().period if tool == "margin" else month_start(self.day, criteria.month)
+                step.update({"order_no": criteria.order_no, "region": criteria.region,
                              "period": period.isoformat() if period else None})
             if tool == "documents":
                 step["space_id"] = self.space
             if tool == "margin":
-                step.update({"basis": self.route.basis, "include_expedite": self.route.include_expedite,
-                             "comparison": self.route.compare})
+                query = self.margin()
+                previous = self.previous_period()
+                step.update({"basis": query.basis, "include_expedite": query.include_expedite,
+                             "policy_version": self.policy_version, "comparison": self.for_tool("margin").compare,
+                             "comparison_period": previous.isoformat() if previous else None})
             steps.append(step)
         return steps
 
     def margin(self) -> MarginQuery:
-        route = self.route
+        route = self.for_tool("margin")
         period = month_start(self.day, route.month or ("current" if route.compare else None))
         return MarginQuery(
             order_no=route.order_no, region=route.region, period=period,
-            basis=route.basis, include_expedite=route.include_expedite,
+            basis=route.basis, include_expedite=route.include_expedite, policy_version=self.policy_version,
         )
 
 
@@ -104,6 +123,8 @@ def month_start(day: date, month: str | None) -> date | None:
 def explicit_intent(question: str) -> tuple[Action | None, str | None]:
     if not re.search(r"起草|提案草稿|拟.{0,5}提案", question):
         return None, None
+    if re.search(r"(不要|无需|先不|禁止|别)\s*(?:起草|拟定)", question):
+        return None, None
     command = re.search(r"(?:起草|拟定)([^，。；+]+)", question)
     phrase = command[1] if command else question
     pause = "暂停发货" in phrase
@@ -116,20 +137,56 @@ def explicit_intent(question: str) -> tuple[Action | None, str | None]:
 
 
 def command_order(question: str) -> str | None:
-    command = next((part for part in CLAUSES.split(question) if re.search(r"起草|拟定|提案草稿", part)), "")
-    keys = set(order_candidates(command))
+    keys = {key for part in CLAUSES.split(question) if COMMAND.search(part) for key in order_candidates(part)}
     return next(iter(keys)) if len(keys) == 1 else None
+
+
+def business_tools(part: str) -> list[Tool]:
+    if COMMAND.search(part):
+        return []
+    tools: list[Tool] = []
+    if RECEIPTS.search(part):
+        tools.append("receivables")
+    if DELIVERY.search(part) and not DOCUMENT.search(part):
+        tools.append("delivery")
+    if PROFIT.search(part):
+        tools.append("margin")
+    return tools
+
+
+def operating_parts(question: str, tools: list[Tool]) -> dict[Tool, str]:
+    phrases: dict[Tool, list[str]] = {tool: [] for tool in tools}
+    active: list[Tool] = []
+    pending: list[str] = []
+    previous = ""
+    for part in filter(str.strip, CLAUSES.split(question)):
+        if COMMAND.search(part) or DOCUMENT.search(part) and not business_tools(part):
+            active, pending = [], []
+            continue
+        if re.search(r"只能看|仅可看|只可查", part) and not business_tools(part):
+            continue
+        selected: list[Tool] = [tool for tool in business_tools(part) if tool in phrases]
+        if selected:
+            if part.strip().startswith(("加上", "连同")) and not re.search(REGION, part):
+                shared = re.search(REGION, previous)
+                if shared:
+                    part = shared[0] + part
+            active = selected
+        for tool in active:
+            phrases[tool].extend([*pending, part])
+        if active:
+            pending.clear()
+        else:
+            pending.append(part)
+        previous = part
+    if len(tools) == 1 and not phrases[tools[0]]:
+        phrases[tools[0]].extend(pending)
+    return {tool: "，".join(parts) for tool, parts in phrases.items()}
 
 
 def local_route(question: str, action: Action | None) -> Route:
     """本地模型模式只识别公开业务术语，所选工具仍执行真实授权读取。"""
-    tools: list[Tool] = []
-    if re.search(r"回款|未收|应收|逾期金额|收款|欠款|已收|收了多少|付款额", question):
-        tools.append("receivables")
-    if any(DELIVERY.search(part) and not DOCUMENT.search(part) for part in CLAUSES.split(question)):
-        tools.append("delivery")
-    if re.search(r"毛利|加急费.{0,5}分摊|切到实收|红字.{0,8}核", question):
-        tools.append("margin")
+    tools: list[Tool] = list(dict.fromkeys(tool for part in CLAUSES.split(question) for tool in business_tools(part)))
     if not re.search(r"不用查合同|不查合同|无需引用", question) and DOCUMENT.search(question):
         tools.append("documents")
     if re.search(r"待办|待我拍板|待审批", question):
@@ -151,11 +208,11 @@ def local_route(question: str, action: Action | None) -> Route:
     )
     expedited = (
         False if re.search(r"(?:取消|去掉|不分摊|不含|剔除).{0,5}加急", question) else
-        True if re.search(r"含加急|分摊加急", question) else None
+        True if re.search(r"(?:含|分摊|保留|计入).{0,3}加急", question) else None
     )
     return Route(
         tools=tools, order_no=numbers[0] if len(set(numbers)) == 1 else None,
-        region=region, month="previous" if previous else "current" if current else None,
+        region=region, month="current" if current else "previous" if previous else None,
         basis=basis, include_expedite=expedited,
         compare=bool(re.search(r"环比|比上月|对照月|下滑|下降|变动|变差", question)),
     )
@@ -210,7 +267,7 @@ async def model_route(
 
 
 def authorize_plan(
-    context: PermissionContext, form: ExploreInput, route: Route, day: date, *, prior: Route | None = None,
+    context: PermissionContext, form: ExploreInput, route: Route, day: date, *, prior: Plan | Route | None = None,
 ) -> Plan:
     action, customer = explicit_intent(form.question)
     if UNSAFE.search(form.question):
@@ -218,33 +275,53 @@ def authorize_plan(
     if any(not context.allows(TOOLS[tool][0]) for tool in route.tools):
         return Plan(Route(tools=[]), day, form.space_id, restricted=True)
     # 模型只能摘录明示原单或区域。模型输出永远不能自行创建命令或扩大读取条件。
-    explicit = local_route(form.question, action)
+    business: list[Tool] = [tool for tool in BUSINESS_TOOLS if tool in route.tools]
+    parts = operating_parts(form.question, business)
+    prior_routes = {
+        tool: prior.for_tool(tool) if isinstance(prior, Plan) and tool in prior.route.tools else
+        prior if isinstance(prior, Route) and tool in prior.tools else None
+        for tool in business
+    }
     allowed_orders = set(order_candidates(form.question))
-    if prior and prior.order_no and not action and not allowed_orders:
-        allowed_orders.add(prior.order_no)
+    allowed_orders.update(item.order_no for item in prior_routes.values() if item and item.order_no)
     if route.order_no and route.order_no not in allowed_orders:
         return Plan(Route(tools=[]), day, form.space_id, restricted=True)
-    if route.region and route.region not in form.question and (
-        action or explicit.region is not None or prior is None or route.region != prior.region
+    if route.region and route.region not in form.question and not any(
+        item and item.region == route.region for item in prior_routes.values()
     ):
         return Plan(Route(tools=[]), day, form.space_id, restricted=True)
-    route = route.model_copy(update={
-        field: getattr(explicit, field)
-        for field in ("order_no", "region", "month", "basis", "include_expedite", "compare")
-        if getattr(explicit, field) is not None and (field != "compare" or explicit.compare)
-    })
-    if prior and not action:
-        route = route.model_copy(update={
-            field: getattr(prior, field)
-            for field in ("order_no", "region", "month", "basis", "include_expedite")
-            if getattr(route, field) is None
-            and not (field == "order_no" and explicit.region is not None)
-            and not (field == "region" and explicit.order_no is not None)
-        })
+    scopes = {}
+    for tool, part in parts.items():
+        scope = local_route(part, None)
+        keys = set(order_candidates(part))
+        regions = set(re.findall(REGION, part))
+        if len(keys) > 1 or len(regions) > 1:
+            return Plan(Route(tools=[]), day, form.space_id, restricted=True)
+        previous = prior_routes[tool]
+        if previous:
+            scope = scope.model_copy(update={
+                field: getattr(previous, field)
+                for field in ("order_no", "region", "month", "basis", "include_expedite")
+                if getattr(scope, field) is None
+                and not (field == "order_no" and scope.region is not None)
+                and not (field == "region" and scope.order_no is not None)
+            })
+        scopes[tool] = scope.model_copy(update={"tools": [tool]})
     tools = list(dict.fromkeys(tool for tool in route.tools if tool != "draft_stop"))
     if action:
-        if context.is_fde_admin or context.user_id is None or not context.allows(DRAFT):
+        if not can_draft(context):
             return Plan(Route(tools=[]), day, form.space_id, restricted=True)
         tools.append("draft_stop")
-    return Plan(route.model_copy(update={"tools": tools}), day, form.space_id, action, customer,
-                draft_order=command_order(form.question) if action else None)
+    default = next(iter(scopes.values()), Route(tools=[]))
+    return Plan(default.model_copy(update={"tools": tools}), day, form.space_id, action, customer,
+                draft_order=command_order(form.question) if action else None, scopes=scopes)
+
+
+def can_draft(context: PermissionContext) -> bool:
+    return (not context.is_fde_admin and context.user_id is not None
+            and context.allows(DRAFT) and context.allows(OVERVIEW))
+
+
+def same_authority(initial: PermissionContext, current: PermissionContext) -> bool:
+    return (current == initial and current.web_auth_version == initial.web_auth_version
+            and current.web_session_id == initial.web_session_id and current.im_binding == initial.im_binding)

@@ -1,20 +1,21 @@
 """按公司业务日通过既有队列重查有效监控卡，不使用原会话令牌或执行命令。"""
 
+from time import perf_counter
+
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import select
 
 from app.infra.worker_queue import Claim, Queue, enqueue, finish
 from app.modules.exploration.asset_paths import next_business_day, saved_input
 from app.modules.exploration.models import ExplorationAsset
-from app.modules.exploration.planning import READ, SAVE
-from app.modules.exploration.reads import expired
+from app.modules.exploration.monitor import AUTH_REQUIRED, monitor_actor, observe
+from app.modules.exploration.planning import SAVE
+from app.modules.exploration.reads import ROUND_SECONDS, expired, statement_budget
 from app.modules.exploration.service import Exploration
 from app.modules.ingestion.quality_values import BUSINESS_TZ
-from app.modules.system.audit import audit
-from app.web_authority import WebAuthority
+from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 
 KIND = "exploration_monitor"
-AUDIT_ACTION = "exploration.monitor.run"
 
 
 def schedule(app: FastAPI, queue: Queue) -> None:
@@ -35,7 +36,8 @@ async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
         queue.fail(claim, "INVALID_MONITOR", retryable=False)
         return
     now = queue.clock()
-    status = "restricted"
+    deadline = perf_counter() + ROUND_SECONDS
+    callback = None
     prepared = None
     with queue.factory() as db:
         row = db.get(ExplorationAsset, asset_id)
@@ -44,40 +46,48 @@ async def check_monitor(app: FastAPI, queue: Queue, claim: Claim) -> None:
             return
         assert row is not None
         try:
-            authority = WebAuthority.model_validate(row.path.get("authority"))
-            if authority.workspace_id != row.workspace_id or authority.user_id != row.actor_id:
-                raise HTTPException(403, "当前监控授权无效")
-            context = authority.recheck(db)
-            if not context.allows(READ) or not context.allows(SAVE):
-                raise HTTPException(403, "经营监控授权已变化")
+            context = monitor_actor(db, row)
             form, plan = saved_input(row, now.astimezone(BUSINESS_TZ).date())
         except (HTTPException, ValueError):
             pass
         else:
-            prepared = (authority, context, form, plan)
+            prepared = (context, form, plan)
     if prepared is not None:
-        authority, context, form, plan = prepared
-        try:
-            exploration: Exploration = app.state.exploration
-            callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan)
-            with queue.factory() as db:
-                value = callback(db)
-                status = str(value["status"])
-        except HTTPException as error:
-            status = "restricted" if error.status_code in {401, 403, 404} else "changed"
-        except Exception as error:
-            if not expired(error):
-                raise
-            status = "timeout"
+        context, form, plan = prepared
+        exploration: Exploration = app.state.exploration
+
+        def recheck(db):
+            current = db.get(ExplorationAsset, asset_id, populate_existing=True)
+            if current is None or not current_asset(current, claim, version):
+                raise HTTPException(409, "监控卡片已更新")
+            return monitor_actor(db, current)
+
+        callback = await exploration.prepare(context, form, recheck=recheck, saved_plan=plan,
+                                             permission=SAVE, deadline=deadline)
     with queue.factory.begin() as db:
         task = queue.owned(db, claim)
         if task is None:
             return
+        lock_contract_confirmation(db, claim.workspace_id)
         row = db.get(ExplorationAsset, asset_id, with_for_update=True)
         if row is not None and current_asset(row, claim, version):
-            row.last_run_at = now
-            row.last_run_status = status
-            audit(db, row.actor_id, row.workspace_id, AUDIT_ACTION, row.id, after={"status": status})
+            value = None
+            status = AUTH_REQUIRED
+            if callback is not None:
+                try:
+                    with db.begin_nested(), statement_budget(db, deadline):
+                        monitor_actor(db, row)
+                        value = callback(db)
+                        monitor_actor(db, row)
+                        status = str(value["status"])
+                except HTTPException as error:
+                    if error.status_code not in {401, 403, 404}:
+                        status = "changed"
+                except Exception as error:
+                    if not expired(error):
+                        raise
+                    status = "timeout"
+            observe(db, row, now, status, value)
         finish(task, "SUCCEEDED")
 
 

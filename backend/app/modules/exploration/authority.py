@@ -1,6 +1,7 @@
 from time import perf_counter
 from typing import Annotated
 
+import anyio
 from fastapi import Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
@@ -23,19 +24,27 @@ ASSET_UPDATED = "exploration.asset.update"
 async def current_context(request: Request, credentials: Bearer) -> PermissionContext:
     # 入站身份事务和 SQLite 会话门闩均须在模型调用前释放。
     request.state.exploration_started = perf_counter()
-    deadline = request.state.exploration_started + (3 if request.url.path.endswith("/plan") else ROUND_SECONDS)
+    path = request.url.path.rstrip("/")
+    if request.method in {"POST", "PUT"} and (path.endswith(("/drafts", "/assets", "/reauthorize")) or request.method == "PUT"):
+        seconds = 1
+    elif path.endswith("/plan"):
+        seconds = 3
+    else:
+        seconds = ROUND_SECONDS
+    deadline = request.state.exploration_deadline = request.state.exploration_started + seconds
 
     def authenticate(db):
         with statement_budget(db, deadline):
             return get_readonly_web_context(request, db, credentials)
 
-    async with db_session(request) as db:
-        try:
-            return await run_in_threadpool(authenticate, db)
-        except Exception as error:
-            if expired(error):
-                raise HTTPException(503, TIMEOUT) from None
-            raise
+    try:
+        with anyio.fail_after(max(0, deadline - perf_counter())):
+            async with db_session(request) as db:
+                return await run_in_threadpool(authenticate, db)
+    except Exception as error:
+        if expired(error):
+            raise HTTPException(503, TIMEOUT) from None
+        raise
 
 
 ExploreContext = Annotated[PermissionContext, Depends(current_context)]

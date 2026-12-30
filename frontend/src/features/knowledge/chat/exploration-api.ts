@@ -8,6 +8,7 @@ export type Ask = { question: string; space_id?: number; follow_up?: string };
 export type Step = {
   tool: string; label: string; business_date?: string; order_no?: string; region?: string; customer?: string;
   period?: string; basis?: string; include_expedite?: boolean | null; comparison?: boolean; space_id?: number;
+  policy_version?: number | null; comparison_period?: string | null;
 };
 export type Gap = { type: 'data_gap'; label: string; needed?: string[] };
 export type Plan = { plan: Step[]; limitations: string[]; follow_up: string | null; guidance?: Gap | null };
@@ -51,6 +52,7 @@ export type Entry = {
   before: Asset | null; after: Asset;
 };
 export type Page<T> = { items: T[]; total: number; offset: number; limit: number };
+export type Observation = { id: number; at: string; status: string; metrics: (Metric & { label: string })[] };
 
 export function post<T>(api: Api, path: string, body: object, signal?: AbortSignal) {
   return api<T>(path, { method: 'POST', body, signal });

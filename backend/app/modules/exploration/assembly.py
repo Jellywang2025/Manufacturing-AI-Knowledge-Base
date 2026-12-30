@@ -2,11 +2,12 @@ from fastapi import FastAPI
 
 from app.modules.exploration.assets import router as assets_router
 from app.modules.exploration.authority import ASSET_CREATED, ASSET_UPDATED, DENIED
+from app.modules.exploration.monitor import AUDIT_ACTION as MONITOR_RUN
+from app.modules.exploration.monitor import AUDIT_DENIED as MONITOR_DENIED
 from app.modules.exploration.orders import DRAFT_CREATED, AssistantStopSource
 from app.modules.exploration.planning import DRAFT, READ, SAVE
 from app.modules.exploration.router import router
 from app.modules.exploration.service import Exploration
-from app.modules.exploration.worker import AUDIT_ACTION as MONITOR_RUN
 
 ROUTERS = (router, assets_router)
 PERMISSIONS = {
@@ -20,6 +21,7 @@ AUDIT_ACTIONS = {
     ASSET_CREATED: "保存经营查证路径",
     ASSET_UPDATED: "修改经营监控卡片",
     MONITOR_RUN: "定期重查经营监控卡片",
+    MONITOR_DENIED: "经营监控需要重新授权",
 }
 
 

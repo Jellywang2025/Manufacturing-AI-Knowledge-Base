@@ -2,8 +2,8 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from functools import partial
 from secrets import token_urlsafe
 from threading import Lock
@@ -14,12 +14,14 @@ from fastapi import FastAPI, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.decision_ports import fresh_actor
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics.overview_service import business_date
-from app.modules.exploration.orders import open_draft, require_draft
+from app.modules.exploration.orders import open_draft, original, require_draft
 from app.modules.exploration.planning import (
     MARGIN_READ,
     READ,
+    SAVE,
     TOOLS,
     UNSAFE,
     Plan,
@@ -28,6 +30,7 @@ from app.modules.exploration.planning import (
     explicit_intent,
     local_route,
     model_route,
+    same_authority,
 )
 from app.modules.exploration.reads import (
     ROUND_SECONDS,
@@ -36,6 +39,7 @@ from app.modules.exploration.reads import (
     business_read,
     data_stamp,
     expired,
+    margin_stamp,
     proposal_versions,
     read_session,
     rule_versions,
@@ -44,10 +48,7 @@ from app.modules.exploration.reads import (
 )
 from app.modules.knowledge import qa_index, qa_material
 from app.modules.knowledge import service as knowledge
-from app.modules.knowledge.contract_projection_service import (
-    lock_contract_confirmation,
-    lock_mapping,
-)
+from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.ontology.facade import ontology_queries
 from app.modules.system.service import effective_model
 from app.spec07_ports import (
@@ -56,6 +57,7 @@ from app.spec07_ports import (
     JsonObject,
     MarginPort,
     MarginQuery,
+    MarginResult,
     Recheck,
     StopPort,
 )
@@ -71,6 +73,15 @@ def left(deadline: float, *, reserve: float = 0) -> float:
     return remaining
 
 
+def margin_plan(plan: Plan, result: MarginResult) -> Plan:
+    scope = plan.for_tool("margin")
+    if result.items:
+        item = result.items[0]
+        scope = scope.model_copy(update={"basis": item.basis, "include_expedite": item.include_expedite})
+    scopes = (plan.scopes or {}) | {"margin": scope}
+    return replace(plan, scopes=scopes, policy_version=result.policy_version)
+
+
 @dataclass(frozen=True)
 class SavedPath:
     context: PermissionContext
@@ -81,10 +92,7 @@ class SavedPath:
 
     def authorizes(self, context: PermissionContext) -> bool:
         return (
-            self.until > monotonic() and self.context == context
-            and self.context.web_auth_version == context.web_auth_version
-            and self.context.web_session_id == context.web_session_id
-            and self.context.im_binding == context.im_binding
+            self.until > monotonic() and same_authority(self.context, context)
         )
 
 
@@ -115,7 +123,7 @@ class Exploration:
     @staticmethod
     def check(db: Session, initial: PermissionContext, recheck: Recheck, permission: str) -> PermissionContext:
         context = recheck(db)
-        if context != initial or not context.allows(permission) or context.is_fde_admin:
+        if not same_authority(initial, context) or not context.allows(permission) or context.is_fde_admin:
             raise HTTPException(403, "当前授权已变化，请重新查证")
         return context
 
@@ -168,10 +176,24 @@ class Exploration:
         prior = None
         if previous and previous.verified and previous.form.space_id == form.space_id:
             # 延续先前明示的原单、地区和口径。高敏意图每次单独确认。
-            prior = previous.plan.route
+            prior = previous.plan
             if not route.tools and explicit_intent(form.question)[0] is None:
-                route = route.model_copy(update={"tools": [tool for tool in prior.tools if tool != "draft_stop"]})
+                route = route.model_copy(update={"tools": [tool for tool in prior.route.tools if tool != "draft_stop"]})
         return authorize_plan(context, form, route, day, prior=prior), config, limitation
+
+    def confirm_margin_plan(self, context: PermissionContext, plan: Plan, deadline: float) -> Plan:
+        margin: MarginPort = self.app.state.margin
+        with read_session(self.factory, deadline) as db:
+            query = plan.margin()
+            # 查询授权的当前策略版本及其实际参数，覆盖无业务行而策略仍生效的情况。
+            probe = query.model_copy(update={"period": None, "limit": 1})
+            try:
+                result = margin.query(db, context, probe)
+            except HTTPException as error:
+                if error.status_code == 404:
+                    raise HTTPException(404, "未找到当前授权的销售订单") from None
+                raise
+        return margin_plan(plan, result)
 
     async def plan(
         self, context: PermissionContext, form: ExploreInput, recheck: Recheck, *, deadline: float | None = None,
@@ -180,7 +202,13 @@ class Exploration:
         try:
             with anyio.fail_after(left(deadline)):
                 plan, _, limitation = await self.planning(context, form, recheck, deadline=deadline)
+                if "margin" in plan.route.tools:
+                    plan = await anyio.to_thread.run_sync(
+                        self.confirm_margin_plan, context, plan, deadline, abandon_on_cancel=True,
+                    )
         except Exception as error:
+            if isinstance(error, HTTPException) and error.status_code in {403, 404}:
+                return {"plan": [], "limitations": ["当前权限不能查证所问范围。"], "follow_up": None}
             if not expired(error):
                 raise
             return {"plan": [], "limitations": [TIMEOUT], "follow_up": None}
@@ -206,11 +234,12 @@ class Exploration:
 
     async def prepare(
         self, context: PermissionContext, form: Command, *, recheck: Recheck,
-        deadline: float | None = None, saved_plan: Plan | None = None,
+        deadline: float | None = None, saved_plan: Plan | None = None, permission: str = READ,
     ) -> Complete:
-        budget = 3 if context.credential_type == "mcp" or isinstance(form, MarginQuery) else ROUND_SECONDS
+        budget = 1 if isinstance(form, DraftInput) else (
+            3 if context.credential_type == "mcp" or isinstance(form, MarginQuery) else ROUND_SECONDS
+        )
         deadline = deadline if deadline is not None else perf_counter() + budget
-        permission = READ
         if isinstance(form, DraftInput):
             require_draft(context)
             stops: StopPort = self.app.state.stops
@@ -224,6 +253,7 @@ class Exploration:
             raise HTTPException(403, "当前账号没有经营查证权限")
         plan = Plan(Route(tools=[]), form.business_date or business_date(), form.space_id)
         config = None
+        analytical_deadline = deadline
         try:
             with anyio.fail_after(left(deadline)):
                 if saved_plan is None:
@@ -235,11 +265,15 @@ class Exploration:
                         self.model_config, context, form, recheck, deadline, abandon_on_cancel=True,
                     )
                     plan, limitation = saved_plan, None
-                result = await anyio.to_thread.run_sync(
-                    self.read, context, form, plan, config, deadline, abandon_on_cancel=True,
-                )
+                analytical_deadline = min(deadline, perf_counter() + 3)
+                with anyio.fail_after(left(analytical_deadline)):
+                    result = await anyio.to_thread.run_sync(
+                        self.read, context, form, plan, config, analytical_deadline, abandon_on_cancel=True,
+                    )
                 if limitation:
                     result.limitations.append(limitation)
+                if result.margin_reads and plan.policy_version is None:
+                    plan = margin_plan(plan, result.margin_reads[0][1])
         except HTTPException as error:
             if expired(error):
                 return lambda db: shell("timeout", plan, TIMEOUT)
@@ -252,10 +286,10 @@ class Exploration:
             return lambda db: shell("timeout", plan, TIMEOUT)
 
         def deliver(db: Session) -> JsonObject:
-            left(deadline)
-            with statement_budget(db, deadline):
+            with statement_budget(db, analytical_deadline):
                 return self.release(db, context=context, form=form, plan=plan, result=result,
-                                    recheck=recheck, deadline=deadline, config=config if not result.restricted else None)
+                                    recheck=recheck, deadline=analytical_deadline, permission=permission,
+                                    config=config if not result.restricted else None)
         return deliver
 
     async def prepare_margin(
@@ -269,11 +303,11 @@ class Exploration:
             with self.factory() as db, statement_budget(db, deadline):
                 self.check(db, context, recheck, MARGIN_READ)
             with read_session(self.factory, deadline) as db:
-                return margin.query(db, context, form)
+                return margin_stamp(db, context.selected_workspace()), margin.query(db, context, form)
 
         try:
             with anyio.fail_after(left(deadline)):
-                result = await anyio.to_thread.run_sync(load, abandon_on_cancel=True)
+                witness, result = await anyio.to_thread.run_sync(load, abandon_on_cancel=True)
         except Exception as error:
             if not expired(error):
                 raise
@@ -281,37 +315,54 @@ class Exploration:
 
         def deliver(db: Session) -> JsonObject:
             with statement_budget(db, deadline):
-                current = self.check(db, context, recheck, MARGIN_READ)
-                lock_contract_confirmation(db, current.selected_workspace())
-                self.verify_margin(db, current, [(form, result)], deadline)
+                current = self.locked_authority(db, context, recheck, MARGIN_READ)
+                self.verify_margin(db, current, witness, [(form, result)])
+                self.check(db, context, recheck, MARGIN_READ)
                 left(deadline)
                 return result.model_dump(mode="json")
 
         return deliver
 
-    def verify_margin(self, transaction: Session, current: PermissionContext, reads, deadline: float) -> None:
-        if reads:
-            with (read_session(self.factory, deadline) if transaction.get_bind().dialect.name == "postgresql"
-                  else nullcontext(transaction)) as db:
-                for query, result in reads:
-                    latest = self.app.state.margin.query(
-                        db, current, query.model_copy(update={"policy_version": result.policy_version}),
-                    )
-                    if latest != result:
-                        raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
+    def locked_authority(
+        self, db: Session, context: PermissionContext, recheck: Recheck, permission: str,
+    ) -> PermissionContext:
+        lock_contract_confirmation(db, context.selected_workspace())
+        return self.after_lock(db, context, recheck, permission)
+
+    def after_lock(
+        self, db: Session, context: PermissionContext, recheck: Recheck, permission: str,
+    ) -> PermissionContext:
+        if context.credential_type == "web" and context.web_session_id:
+            fresh_actor(db, context, permission, enterprise_only=True)
+        current = self.check(db, context, recheck, permission)
+        if permission == SAVE and not current.allows(READ):
+            raise HTTPException(403, "当前账号没有经营查证权限")
+        return current
+
+    def verify_margin(
+        self, db: Session, current: PermissionContext, stamp: tuple[int | None, ...] | None,
+        reads: list[tuple[MarginQuery, MarginResult]],
+    ) -> None:
+        if stamp is not None and stamp != margin_stamp(db, current.selected_workspace()):
+            raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
+        if db.get_bind().dialect.name == "sqlite":
+            for query, result in reads:
+                latest = self.app.state.margin.query(db, current, query)
+                if latest != result:
+                    raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
 
     def release(
         self, db: Session, *, context: PermissionContext, form: ExploreInput,
         plan: Plan, result: Verified, recheck: Recheck, deadline: float, config: ModelConfig | None,
+        permission: str = READ,
     ) -> JsonObject:
-        current = self.check(db, context, recheck, READ)
-        workspace = current.selected_workspace()
+        workspace = context.selected_workspace()
+        lock_contract_confirmation(db, workspace)
+        for space, stamps in sorted(result.anchors.items()):
+            qa_material.lock_material(db, workspace, space, set(stamps))
+        current = self.after_lock(db, context, recheck, permission)
         if plan.space is not None and not (plan.restricted or result.restricted):
             knowledge.space_for(db, current, plan.space)
-        if result.data_stamp is not None or result.margin_reads:
-            lock_contract_confirmation(db, workspace)
-        elif result.mapping_id is not None:
-            lock_mapping(db, workspace)
         if result.data_stamp is not None and result.data_stamp != data_stamp(db, workspace):
             raise HTTPException(409, "原单批次或结算依据已更新，请重新查证")
         if result.mapping_id is not None:
@@ -322,7 +373,7 @@ class Exploration:
                 ruling = ontology_queries(db, current).effective_ruling(mapping.id, result.ruling_day)
                 if (ruling.id if ruling else None) != result.ruling_id:
                     raise HTTPException(409, "交付裁决已更新，请重新查证")
-        self.verify_margin(db, current, result.margin_reads, deadline)
+        self.verify_margin(db, current, result.margin_stamp, result.margin_reads)
         if (
             result.proposals is not None and result.proposals != proposal_versions(db, current, plan.day)
             or result.rules is not None and result.rules != rule_versions(db, current)
@@ -333,11 +384,14 @@ class Exploration:
         )[0]:
             raise HTTPException(409, "资料索引模型已更新，请重新查证")
         for space, stamps in sorted(result.anchors.items()):
-            qa_material.lock_material(db, workspace, space, set(stamps))
             if qa_index.source_stamps(db, workspace, set(stamps), current, space) != stamps:
                 raise HTTPException(409, "资料原文或授权已更新，请重新查证")
         if result.draft is not None:
             require_draft(current)
+            latest = original(db, current, plan.draft_order, result.draft.action, customer=plan.customer)
+            if latest is None or latest.version != result.draft.fact_version:
+                raise HTTPException(409, "提案预览对应的原单已变化，请重新查证")
+        self.check(db, context, recheck, permission)
         left(deadline)
         follow_up = None
         if (

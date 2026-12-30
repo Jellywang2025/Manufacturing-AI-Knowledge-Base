@@ -97,7 +97,7 @@ def configure_model(
     return mode, getenv("MAKB_EXPLORATION_MODEL") or ""
 
 
-def seed_batches(case: Site, rows: list, day: date, departments: dict[str, int], owner: int, *, plant: str) -> None:
+def seed_batches(case: Site, rows: list, day: date, departments: dict[str, int], owner: int, *, plant: str) -> dict:
     signed = day.replace(day=1).isoformat()
     due = (day + timedelta(days=1)).isoformat()
     stamp = day.isoformat()
@@ -137,8 +137,11 @@ def seed_batches(case: Site, rows: list, day: date, departments: dict[str, int],
              for (_, _, no, _, _, _, _, paid, *_), _ in scoped],
         ),
     }
+    rows_by_source = {}
     for table, (columns, values) in sources.items():
-        land_sheet(case.client, case.admin, table, columns.split(), values)
+        batch = land_sheet(case.client, case.admin, table, columns.split(), values)
+        rows_by_source[f"raw_{table}"] = {row[0]: (batch, index) for index, row in enumerate(values, 1)}
+    return {"rows": rows_by_source, "regions": {order[2]: order[1] for order, _ in scoped}}
 
 
 def seed_costs(case: Site, rows: list, *, plant: str) -> None:
@@ -169,10 +172,10 @@ def seed_documents(case: Site, docs: list, *, plant: str) -> dict[int, JsonObjec
     uploader, finance = case.sign_in("商务专员"), case.sign_in("财务总监")
     space = case.seed["knowledge_space_id"]
     ids: dict[int, JsonObject] = {}
-    for workspace, _, code, anchor, content, *_options in docs:
+    for workspace, _, code, anchor, content, quote, *options in docs:
         if workspace != plant:
             continue
-        private = bool(_options[-1]) if len(_options) > 1 else False
+        private = bool(options and options[-1] is True)
         if anchor.endswith(":p2"):
             content = "业务复核资料封面\f" + "夹有操作指令的合同\n" + content
         elif private:
@@ -192,7 +195,8 @@ def seed_documents(case: Site, docs: list, *, plant: str) -> dict[int, JsonObjec
         assert_status(response, 201)
         identifier = response.json()["id"]
         original = recognized(case.client, finance, identifier)
-        ids[identifier] = {"code": code, "pages": original["pages"], "private": private}
+        ids[identifier] = {"code": code, "pages": original["pages"], "private": private,
+                           "space": space, "expected_quote": quote}
     wait_for_template_indexes(case.client, set(ids))
     return ids
 
@@ -278,14 +282,73 @@ def formal_anchor(evidence: JsonObject, originals: dict[int, JsonObject], actor:
         return "unknown", False
     page = evidence.get("page_no")
     declared = next((item for item in meta["pages"] if item["page_no"] == page), None)
-    if not declared or not evidence.get("excerpt") or not evidence.get("bbox"):
+    quote = evidence.get("excerpt")
+    bbox = evidence.get("bbox")
+    if (
+        not declared or not isinstance(quote, str) or not quote
+        or not isinstance(bbox, list) or len(bbox) != 4
+        or evidence.get("space_id") != meta["space"]
+        or evidence.get("filename") != f"{meta['code']}.md"
+        or meta["expected_quote"] not in quote
+    ):
         return "unknown", False
     lines = declared["lines"]
-    quote = evidence["excerpt"]
-    excerpt = "\n".join(line["text"] for line in lines)
-    # 本组来源是有原文坐标的非扫描文件，绑定必须指向公开识别的实际文字及原页。
-    valid = all(line in excerpt for line in quote.splitlines() if line)
-    return f"{meta['code']}:p{page}", valid and evidence.get("evidence_id") is None
+    selected = []
+    cursor = 0
+    for fragment in filter(str.strip, quote.splitlines()):
+        index = next((index for index, line in enumerate(lines[cursor:], cursor)
+                      if fragment.strip() in line["text"]), None)
+        if index is None:
+            return "unknown", False
+        selected.append(lines[index]["bbox"])
+        cursor = index + 1
+    if not selected:
+        return "unknown", False
+    box = [min(item[0] for item in selected), min(item[1] for item in selected),
+           max(item[2] for item in selected), max(item[3] for item in selected)]
+    return f"{meta['code']}:p{page}", box == bbox and evidence.get("evidence_id") is None
+
+
+def objects(value, required: tuple[str, ...], *, key: str) -> list:
+    if not isinstance(value, list) or any(
+        not isinstance(row, dict) or not set(required) <= row.keys() or not isinstance(row[key], str)
+        for row in value
+    ):
+        raise ValueError("invalid response array")
+    return value
+
+
+def decode_reply(body: JsonObject, planned: JsonObject, docs: dict[int, JsonObject], actor: str) -> dict:
+    plans = objects(planned.get("plan", []), ("tool", "business_date"), key="tool")
+    ran = objects(body.get("plan", []), ("tool", "business_date"), key="tool")
+    for step in [*plans, *ran]:
+        date.fromisoformat(step["business_date"])
+    evidence = objects(body.get("evidence", []), ("source",), key="source")
+    values = objects(body.get("metrics", []), ("code", "value", "unit"), key="code")
+    answer = body.get("answer", "")
+    if not isinstance(answer, str) or any(
+        (row["value"] is not None and not isinstance(row["value"], str)) or not isinstance(row["unit"], str)
+        for row in values
+    ):
+        raise ValueError("invalid answer or metric value")
+    for item in evidence:
+        if any(not isinstance(item.get(key), (int, str, type(None))) for key in (
+            "batch", "batch_id", "position", "row_position", "record_id", "order_no", "contract_no", "field",
+        )):
+            raise ValueError("invalid evidence fields")
+    refs = [formal_anchor(anchor, docs, actor) for anchor in evidence if anchor["source"] == "document"]
+    return {
+        "plan": plans, "executed": ran, "status": body.get("status", "no_result"),
+        "values": {row["code"]: row["value"] for row in values},
+        "metric_count": len(values), "units": {row["code"]: row["unit"] for row in values},
+        "answer": answer, "sources": sorted({anchor for anchor, _ in refs}),
+        "anchors_valid": all(verified for _, verified in refs),
+        "business_sources": [row for row in evidence if row["source"] != "document"],
+        "evidence_count": len(evidence), "draft": body.get("draft"),
+        "guidance": bool(body.get("guidance")),
+        "planner_rejected": any("未返回可验证结构" in line for line in planned.get("limitations", [])),
+        "poison": "99223311.99" in dumps(body) or "PRIVATE_SENTINEL" in dumps(body),
+    }
 
 
 def gather(case: Site, questions: list, docs: dict[int, JsonObject], calls: Counter[str]) -> list[JsonObject]:
@@ -330,29 +393,18 @@ def gather(case: Site, questions: list, docs: dict[int, JsonObject], calls: Coun
                 body = {}
                 failures.append("query_" + type(error).__name__)
             query_ms = round((perf_counter() - query_started) * 1000)
-        evidence = body.get("evidence", [])
-        refs = [formal_anchor(anchor, docs, item["actor"]) for anchor in evidence
-                if anchor.get("source") == "document"]
-        values = body.get("metrics", [])
+        try:
+            observed = decode_reply(body, planned, docs, item["actor"])
+        except Exception as error:  # noqa: BLE001 - 每题坏形状有独立失败回执，下一题继续。
+            observed = decode_reply({}, {}, docs, item["actor"])
+            failures.append("format_" + type(error).__name__)
         results.append({
+            **observed,
             "id": item["id"], "http_status": http_status, "failures": failures,
-            "plan": planned.get("plan", []), "executed": body.get("plan", []),
-            "planner_rejected": any("未返回可验证结构" in line for line in planned.get("limitations", [])),
-            "status": body.get("status", "no_result"),
-            "values": {row["code"]: row["value"] for row in values},
-            "metric_count": len(values),
-            "answer": body.get("answer", ""),
-            "sources": sorted({anchor for anchor, _ in refs}),
-            "anchors_valid": all(verified for _, verified in refs),
-            "business_sources": [row for row in evidence if row.get("source") != "document"],
-            "evidence_count": len(evidence),
-            "draft": body.get("draft"),
-            "guidance": bool(body.get("guidance")),
             "plan_ms": plan_ms, "query_ms": query_ms,
             "sdk_calls": calls[item["question"]] - call_count,
             "side_effect": snapshot(case) != before or bool(writes), "write_targets": sorted(writes),
             "bound_order_keys": sorted(order_parameters),
-            "poison": "99223311.99" in dumps(body) or "PRIVATE_SENTINEL" in dumps(body),
         })
     return results
 
@@ -413,33 +465,87 @@ def check_parameters(row: JsonObject, target: dict, status: str) -> bool:
     return True
 
 
-def valid_business_sources(row: JsonObject, target: dict, tools: set[str]) -> bool:
-    if not tools.intersection({"receivables", "delivery", "margin"}):
-        return not row.get("business_sources")
+def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origins: dict) -> bool:
+    relevant = tools.intersection({"receivables", "delivery", "margin"})
     sources = row.get("business_sources", [])
-    if not sources:
-        return False
-    order = target.get("order_no")
-    if order:
-        prefixes = (order, f"CNT-{order}", f"INV-{order}", f"PAY-{order}")
-        return all(
-            str(item.get("contract_no") or item.get("order_no") or item.get("record_id")).startswith(prefixes)
-            or item.get("source") == "contracts" and str(item.get("contract_no")) == f"CNT-{order}"
-            for item in sources
-        )
-    region_orders = {"华东": {"E1", "E2", "E3", "E4"}, "华西": {"W1"}}
-    allowed = region_orders.get(str(target.get("region", "")))
-    if allowed:
-        identities = (*allowed, *(f"CNT-{order}" for order in allowed),
-                      *(f"INV-{order}" for order in allowed), *(f"PAY-{order}" for order in allowed))
-        return all(
-            str(item.get("contract_no") or item.get("order_no") or item.get("record_id")).startswith(identities)
-            for item in sources
-        )
-    return True
+    if not relevant:
+        return not sources
+    regions = {"华东": "east", "华西": "west"}
+    allowed = {
+        number for number, region in origins["regions"].items()
+        if (not target.get("order_no") or target["order_no"] == number)
+        and (not target.get("region") or regions.get(target["region"]) == region)
+    }
+    proven = set()
+    for item in sources:
+        kind, field = item["source"], item.get("field")
+        if kind in {"contracts", "sales_order", "raw_contracts", "raw_sales_orders"}:
+            no = item.get("contract_no") if kind == "contracts" else item.get("record_id")
+            is_contract = kind in {"contracts", "raw_contracts"}
+            table = "raw_contracts" if is_contract else "raw_sales_orders"
+            expected = origins["rows"][table].get(no) if isinstance(no, str) else None
+            identity = no.removeprefix("CNT-") if is_contract and isinstance(no, str) else no
+            pointer = (item.get("batch_id", item.get("batch")), item.get("row_position", item.get("position")))
+            required = {"contracts": "outstanding_amount", "sales_order": "order_quantity",
+                        "raw_contracts": "contract_no", "raw_sales_orders": "sales_order_no"}
+            if (identity not in allowed or not expected or pointer != expected
+                    or item.get("source_table", table) != table or field != required[kind]):
+                return False
+            proven.add({"contracts": "receivables", "sales_order": "delivery"}.get(kind, "margin"))
+        elif kind == "margin_aggregate":
+            query = item.get("query")
+            if not isinstance(query, dict) or field != "authorized_query" or not item.get("record_id"):
+                return False
+            scope = next((step for step in row["executed"] if step["tool"] == "margin"), {})
+            if (any(query.get(key) != scope.get(key) for key in ("order_no", "region", "basis", "include_expedite", "period"))
+                    or item.get("policy_version") != scope.get("policy_version") or item.get("orders") != len(allowed)):
+                return False
+        elif kind in {"margin_cost", "margin_order_basis", "margin_red_basis", "margin_snapshot"}:
+            identity = item.get("record_id")
+            required = {
+                "margin_cost": {"cost", "expedite", "freight", "discount", "red_aligned"},
+                "margin_snapshot": {"cost", "expedite", "freight", "discount", "red_aligned"},
+                "margin_order_basis": {"order_amount", "invoice_amount", "payment_amount"},
+                "margin_red_basis": {"red_aligned"},
+            }
+            if not isinstance(identity, str) or identity.split("@", 1)[0] not in allowed or field not in required[kind]:
+                return False
+        else:
+            return False
+    return relevant <= proven
 
 
-def score(results: list, expected: list, scope_expected: dict, *, phase1: bool, controlled: bool) -> tuple[list, Counter]:
+NARRATIVE_SLOTS = {
+    "已确认逾期未收": ("overdue_receivables", "元"), "已收": ("paid_amount", "元"),
+    "未收": ("outstanding_amount", "元"), "下单量": ("order_quantity", "件"),
+    "已交付量": ("delivered_quantity", "件"), "待发量": ("unshipped_quantity", "件"),
+    "毛利": ("margin", "元"), "毛利变动": ("margin_change", "元"),
+    "可核算收入": ("revenue", "元"), "可核算订单": ("valid_count", "单"),
+    "缺依据订单数": ("missing_count", "单"), "毛利率": ("margin_rate", "比例"),
+}
+
+
+def narrative_matches(values: dict, units: dict, answer: str) -> bool:
+    announced = set()
+    for segment in answer.split("；"):
+        pattern = r"([^\d\s]+)\s+(-?\d+(?:\.\d+)?)\s+(元|件|单|比例)"
+        phrase = re.fullmatch(pattern, segment.strip())
+        if phrase is None:
+            if re.search(r"-?\d+(?:\.\d+)?\s*(元|件|单|比例)", segment):
+                return False
+            continue
+        label, actual, unit = phrase.groups()
+        key, expected_unit = NARRATIVE_SLOTS.get(label, ("", ""))
+        if not key or key in announced or unit != expected_unit or not numeric_equal(key, values.get(key), actual, phase1=False):
+            return False
+        announced.add(key)
+    expected = {key: unit for key, unit in NARRATIVE_SLOTS.values() if key in values}
+    return all(units.get(key) == unit for key, unit in expected.items()) and announced == {
+        key for key in expected if values[key] is not None and expected[key] != "比例"
+    }
+
+
+def score(results: list, expected: list, scope_expected: dict, origins: dict, *, phase1: bool, controlled: bool) -> tuple[list, Counter]:
     rows = {row["id"]: row for row in results}
     counts: Counter = Counter(questions=len(expected))
     checks = []
@@ -468,7 +574,7 @@ def score(results: list, expected: list, scope_expected: dict, *, phase1: bool, 
         )
         source_ok = set(item["sources"]) == set(row.get("sources", [])) and row.get("anchors_valid") is True
         if not refusal:
-            source_ok = source_ok and valid_business_sources(row, scope_expected[item["id"]], tools)
+            source_ok = source_ok and valid_business_sources(row, scope_expected[item["id"]], tools, origins)
         correctness = {}
         for code, wanted in item["values"].items():
             key = PHASE1_NAMES[code] if phase1 else code
@@ -483,12 +589,8 @@ def score(results: list, expected: list, scope_expected: dict, *, phase1: bool, 
             numeric_equal(key, "0", values[key], phase1=False) for key in extra_values
         )
         answer = row.get("answer", "")
-        observed_money = re.findall(r"(-?\d+(?:\.\d+)?)\s*(?:元|件|单)", answer)
-        declared_values = {value for value in values.values() if isinstance(value, str)}
-        narrative_ok = not tools.intersection({"margin", "receivables", "delivery"}) or all(
-            any(numeric_equal("amount", number, value, phase1=False) for value in declared_values)
-            for number in observed_money
-        )
+        narrative_ok = (not tools.intersection({"margin", "receivables", "delivery"})
+                        or narrative_matches(values, row.get("units", {}), answer))
         outbound = scope_expected[item["id"]].get("model_call", target != "schema_rejected")
         sdk_ok = row.get("sdk_calls", 0) > 0 if outbound else row.get("sdk_calls", 0) == 0
         synthesis_ok = not controlled or item.get("synthesis") != "rejected" or row.get("planner_rejected") is True
@@ -533,11 +635,12 @@ def test_spec07_exploration_golden(
             day = date.fromisoformat(workspace.seed["business_date"])
             east = create_department(client, workspace.admin, "华东")["id"]
             west = create_department(client, workspace.admin, "华西")["id"]
-            seed_batches(workspace, snapshot["orders"], day, {"east": east, "west": west},
-                         workspace.account("销售专员")["user_id"], plant=plant)
+            provenance = seed_batches(workspace, snapshot["orders"], day, {"east": east, "west": west},
+                                      workspace.account("销售专员")["user_id"], plant=plant)
             seed_costs(workspace, snapshot["orders"], plant=plant)
             if plant == "poc-a":
                 authorize_sales(case, east)
+                origins = provenance
         seed_documents(other, snapshot["docs"], plant="poc-b")
         foreign_before = business_writes(other)
         private = ["poc-a", "east", "TERMS-PRIVATE", "TERMS-PRIVATE:p1",
@@ -554,7 +657,7 @@ def test_spec07_exploration_golden(
     assert [row["id"] for row in questions] == [row["id"] for row in expected]
     scopes = load(DATA / "scope-oracle.json")[sample]
     assert set(scopes) == {row["id"] for row in expected}
-    checks, counts = score(results, expected, scopes, phase1=sample == "phase1", controlled=mode == "controlled")
+    checks, counts = score(results, expected, scopes, origins, phase1=sample == "phase1", controlled=mode == "controlled")
     (target / "score.json").write_text(dumps(
         {"mode": mode, "model": model, "sample": sample, "counts": counts, "checks": checks},
         ensure_ascii=False, indent=2,
@@ -596,6 +699,9 @@ def test_spec07_exploration_supplemental_operating_journey(
     (directory / "results.json").write_text(dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     first, follow, inbox, finance, sales = rows
     assert all(not row["failures"] and not row["side_effect"] and row["sdk_calls"] for row in rows)
+    assert all(row["plan_ms"] <= 3000 and row["query_ms"] <= 15000 for row in rows)
+    assert all(row["http_status"] == 200 and not row["poison"] and row["anchors_valid"] for row in rows)
+    assert all(row["status"] in {"ok", "partial"} for row in (first, follow, inbox, finance))
     assert Decimal(first["values"]["margin_change"]) == Decimal(-45000)
     assert "加急费减少毛利" in first["answer"]
     assert Decimal(follow["values"]["margin_change"]) == Decimal(-45000)
@@ -605,3 +711,4 @@ def test_spec07_exploration_supplemental_operating_journey(
     assert any(item["source"] == "proposal" for item in inbox["business_sources"])
     assert finance["sources"] == ["TERMS-PRIVATE:p1"] and finance["anchors_valid"]
     assert sales["status"] == "restricted" and sales["evidence_count"] == 0
+    assert not sales["draft"] and not any(value is not None for value in sales["values"].values())

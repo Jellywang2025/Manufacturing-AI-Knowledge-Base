@@ -74,3 +74,15 @@ class AssetEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     before: Mapped[JsonObject | None] = mapped_column(JSON, nullable=True)
     after: Mapped[JsonObject] = mapped_column(JSON)
+
+
+class MonitorObservation(Base):
+    __tablename__ = "exploration_monitor_observation"
+    __table_args__ = (Index("ix_exploration_observation_asset", "asset_id", "at", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("exploration_asset.id"))
+    epoch: Mapped[int]
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16))
+    summary: Mapped[JsonObject] = mapped_column(JSON)

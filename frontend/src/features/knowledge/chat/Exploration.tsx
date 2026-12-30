@@ -243,8 +243,9 @@ function PlanScope({ step }: { step: Step }) {
     step.period && '期间 ' + step.period.slice(0, 7), step.business_date && '业务日 ' + step.business_date,
     step.tool === 'documents' && (step.space_id ? '知识空间 ' + step.space_id : '搜索可访问的知识空间'),
     step.tool === 'margin' && (step.basis ? bases[step.basis] : '使用生效的毛利口径'),
+    step.policy_version && '毛利口径第 ' + step.policy_version + ' 版',
     step.include_expedite != null && (step.include_expedite ? '分摊加急费' : '不分摊加急费'),
-    step.comparison && '与前一自然月比较',
+    step.comparison_period && '对照期 ' + step.comparison_period.slice(0, 7),
   ].filter(Boolean);
   return parameters.length ? <p className="muted">{parameters.join(' · ')}</p> : null;
 }

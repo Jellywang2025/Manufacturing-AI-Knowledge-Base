@@ -1,22 +1,32 @@
 """保存、重取、停用及授权证明都从真实 Web 入口校验。"""
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import partial
 
 import pytest
 from anyio import run
 from fastapi import HTTPException
-from sqlalchemy import literal, select
+from sqlalchemy import delete, literal, select
 
 from app.core.policy import background_web_context
 from app.infra.worker_queue import Queue
-from app.modules.exploration.models import DraftSource
+from app.modules.exploration.models import DraftSource, ExplorationAsset, MonitorObservation
+from app.modules.exploration.monitor import AUDIT_DENIED, AUTH_REQUIRED
 from app.modules.exploration.orders import AssistantStopSource, original
 from app.modules.exploration.worker import KIND, execute, schedule
+from app.modules.ingestion.models import IngestionBatch
 from app.modules.ontology.catalog import active_mapping_record
-from app.modules.system.models import utc_now
-from app.spec07_ports import ExploreInput
+from app.modules.system.models import (
+    AuditLog,
+    RolePermission,
+    WebSessionRevocation,
+    as_utc,
+    utc_now,
+)
+from app.spec07_ports import ExploreInput, MarginQuery, MarginResult
 from tests.test_ontology_mapping_contract import land_sheet
 from tests.test_spec07_exploration_protected import (
     ORDER,
@@ -28,7 +38,7 @@ from tests.test_spec07_exploration_protected import (
 from tests.test_spec07_exploration_protected import (
     site as protected_site,
 )
-from tests.test_system_contract import API, assert_status
+from tests.test_system_contract import API, assert_status, create_department
 
 ASSETS = f"{API}/exploration/assets"
 site = protected_site
@@ -196,6 +206,31 @@ def test_release_rejects_changed_landed_batch_after_verified_read(site: Site) ->
     assert blocked.value.status_code == 409
 
 
+def test_old_batch_publishing_after_newer_batch_invalidates_original_and_financial_receipt(site: Site) -> None:
+    actor = site.account("老板")["user_id"]
+
+    def recheck(db):
+        return background_web_context(db, site.id, actor)
+
+    batch_id = land_sheet(site.client, site.admin, "sales_orders",
+                         ["sales_order_no", "contract_no", "order_quantity"], [(ORDER, "HX-HT001", 18)])
+    land_sheet(site.client, site.admin, "customers", ["customer_no", "customer_name"], [("LATER-CUSTOMER", "样例客户")])
+    with site.app.state.session_factory.begin() as db:
+        db.get(IngestionBatch, batch_id).status = "processing"
+        context = recheck(db)
+    completed = [
+        run(partial(site.app.state.exploration.prepare, context,
+                    ExploreInput.model_validate(site.question(question)), recheck=recheck))
+        for question in (RECEIVABLE_QUESTION, f"请起草 {ORDER} 的暂停发货提案")
+    ]
+    with site.app.state.session_factory.begin() as db:
+        db.get(IngestionBatch, batch_id).status = "completed"
+    for deliver in completed:
+        with site.app.state.session_factory() as db, pytest.raises(HTTPException) as blocked:
+            deliver(db)
+        assert blocked.value.status_code == 409
+
+
 def test_draft_resolves_exact_consignee_with_order_scope_and_deduplication(site: Site) -> None:
     order = "TEST-CONSIGNEE-01"
     consignee = "样例华南设备"
@@ -231,3 +266,127 @@ def test_draft_resolves_exact_consignee_with_order_scope_and_deduplication(site:
     land_sheet(site.client, site.admin, "sales_orders", columns,
                [("TEST-CONSIGNEE-03", "HX-HT001", "HX-C01", "样例物流收货")])
     assert lookup(chair, "样例物流收货") is None
+
+
+def test_monitor_observations_require_current_grant_and_explicit_reauthorization(site: Site) -> None:
+    chair = site.sign_in("老板")
+    answer = site.client.post(QUERY, headers=chair, json=site.question(RECEIVABLE_QUESTION))
+    assert_status(answer, 200)
+    save = site.client.post(ASSETS, headers=chair, json={
+        "kind": "monitor", "title": "监控续权", "follow_up": answer.json()["follow_up"],
+    })
+    assert_status(save, 201)
+    asset_id = save.json()["id"]
+    url = f"{ASSETS}/{asset_id}"
+    assert_status(site.client.post(f"{url}/run", headers=chair), 200)
+    first = site.client.get(f"{url}/observations", headers=chair)
+    assert_status(first, 200)
+    [entry] = first.json()["items"]
+    assert entry["metrics"] and entry["status"] in {"ok", "partial"}
+
+    with site.app.state.session_factory.begin() as db:
+        asset = db.get(ExplorationAsset, asset_id)
+        grant = asset.path["authority"]
+        due = as_utc(asset.next_run_at)
+        db.add(WebSessionRevocation(identifier=grant["session_id"], expires_at=utc_now() + timedelta(days=1)))
+
+    queue = Queue(site.app.state.session_factory, clock=lambda: due + timedelta(minutes=1))
+    schedule(site.app, queue)
+    claim = queue.claim(kinds=(KIND,))
+    assert claim is not None
+    execute(site.app, queue, claim)
+    with site.app.state.session_factory() as db:
+        state = db.get(ExplorationAsset, asset_id)
+        assert state.last_run_status == AUTH_REQUIRED and state.next_run_at is None
+        assert db.scalar(select(AuditLog.id).where(AuditLog.action == AUDIT_DENIED, AuditLog.resource_id == asset_id))
+
+    new_session = site.sign_in("老板")
+    assert_status(site.client.post(f"{url}/run", headers=new_session), 401, 403)
+    unbound = site.client.get(f"{url}/observations", headers=new_session)
+    assert_status(unbound, 200)
+    assert unbound.json()["authorization"] == AUTH_REQUIRED and not unbound.json()["items"]
+    edited = site.client.put(url, headers=new_session, json={
+        "title": "监控续权", "version": 1, "status": "active", "reauthorize": True,
+    })
+    assert_status(edited, 200)
+    next_run = site.client.post(f"{url}/run", headers=new_session)
+    assert_status(next_run, 200)
+    observed = site.client.get(f"{url}/observations", headers=new_session)
+    assert_status(observed, 200)
+    entries = observed.json()["items"]
+    assert len(entries) == 3 and sum(bool(item["metrics"]) for item in entries) == 1
+
+    with site.app.state.session_factory.begin() as db:
+        db.execute(delete(RolePermission).where(RolePermission.role_id.in_(grant["role_ids"]),
+                                                RolePermission.permission_code == "exploration:save"))
+    denied = site.client.post(f"{url}/run", headers=new_session)
+    assert_status(denied, 403)
+    with site.app.state.session_factory() as db:
+        entries = db.scalars(select(MonitorObservation).where(MonitorObservation.asset_id == asset_id)).all()
+        assert len(entries) == 3
+
+
+def test_shared_contract_is_not_reported_as_regional_total(site: Site) -> None:
+    chair = site.sign_in("老板")
+    east = create_department(site.client, site.admin, "华东")["id"]
+    west = create_department(site.client, site.admin, "华西")["id"]
+    day = site.seed["business_date"]
+    land_sheet(site.client, site.admin, "contracts", [
+        "contract_no", "contract_type", "customer_no", "signed_date", "contract_amount",
+        "payment_node", "payment_trigger_date", "payment_due_date", "receivable_amount", "department_id",
+    ], [
+        ("TEST-CNT-COVERED", "direct", "HX-C01", day, 100, "验收后付款", day, day, 100, east),
+        ("TEST-CNT-SHARED", "direct", "HX-C01", day, 200, "验收后付款", day, day, 200, east),
+    ])
+    land_sheet(site.client, site.admin, "sales_orders",
+               ["sales_order_no", "contract_no", "department_id", "order_quantity"], [
+                   ("TEST-ORDER-A", "TEST-CNT-COVERED", east, 1),
+                   ("TEST-ORDER-B", "TEST-CNT-SHARED", east, 1),
+                   ("TEST-ORDER-C", "TEST-CNT-SHARED", west, 1),
+               ])
+    land_sheet(site.client, site.admin, "payments",
+               ["payment_no", "contract_no", "payment_date", "payment_amount"], [
+                   ("TEST-PAY-COVERED", "TEST-CNT-COVERED", day, 25),
+                   ("TEST-PAY-SHARED", "TEST-CNT-SHARED", day, 150),
+               ])
+    response = site.client.post(QUERY, headers=chair, json=site.question("请核华东本月回款和未收"))
+    assert_status(response, 200)
+    values = {item["code"]: item["value"] for item in response.json()["metrics"]}
+    assert response.json()["status"] == "partial"
+    assert values["paid_amount"] is None and values["outstanding_amount"] is None
+    assert values["covered_contract_count"] == values["unallocated_contract_count"] == "1"
+    assert Decimal(values["verified_paid_amount"]) == 25 and Decimal(values["verified_outstanding_amount"]) == 75
+
+
+def test_margin_revalidation_preserves_original_query_in_evidence(site: Site) -> None:
+    class EchoPort:
+        version = 2
+
+        def query(self, _db, _context, query):
+            return MarginResult(
+                items=[], total=0, limit=query.limit, offset=query.offset,
+                valid_count=0, missing_count=0, margin=None, margin_rate=None, breakdown=[],
+                evidence=[{"source": "margin_aggregate", "query": query.model_dump(mode="json")}],
+                policy_version=self.version,
+            )
+
+    port = EchoPort()
+    site.app.state.margin = port
+    actor = site.account("老板")["user_id"]
+
+    def recheck(db):
+        current = background_web_context(db, site.id, actor)
+        # 本片独立装配尚无 S2 权限注册，仅补缺席的共享授权。
+        return replace(current, permissions=current.permissions | {"margin:read"})
+
+    with site.app.state.session_factory() as db:
+        context = recheck(db)
+    form = MarginQuery(order_no=ORDER)
+    prepare = site.app.state.exploration.prepare
+    deliver = run(partial(prepare, context, form, recheck=recheck))
+    with site.app.state.session_factory() as db:
+        assert deliver(db)["evidence"][0]["query"] == form.model_dump(mode="json")
+    port.version = 3
+    with site.app.state.session_factory() as db, pytest.raises(HTTPException) as blocked:
+        deliver(db)
+    assert blocked.value.status_code == 409

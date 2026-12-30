@@ -71,7 +71,7 @@ def list_tools(context: PermissionContext) -> list[Tool]:
         )
         for name, (permission, form) in TOOL_ACCESS.items()
         if context.allows(permission) and (
-            name != "draft_stop" or (context.user_id is not None and not context.is_fde_admin)
+            name != "draft_stop" or (context.user_id is not None and not context.is_fde_admin and context.allows(READ))
         )
     ]
 

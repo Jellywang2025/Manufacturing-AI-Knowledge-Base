@@ -12,18 +12,20 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.policy import PermissionContext
+from app.decision_ports import fresh_actor
 from app.infra.raw_warehouse import _ESCAPE, _encode
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.exploration.models import DraftSource
-from app.modules.exploration.planning import DRAFT, OVERVIEW, Action
-from app.modules.exploration.source_rows import current_orders
+from app.modules.exploration.planning import DRAFT, OVERVIEW, Action, can_draft, same_authority
+from app.modules.exploration.source_rows import current_orders, landed_batches
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.locks import lock_sqlite
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.system.audit import audit
-from app.modules.system.models import DataScope, utc_now
+from app.modules.system.models import DataScope, Workspace, utc_now
 from app.spec07_ports import DraftInput, JsonObject, Recheck, StopFacts, StopPort
 
 DRAFT_CREATED = "exploration.draft.create"
@@ -47,6 +49,7 @@ class Original:
         return {
             "source": "sales_order", "order_no": self.number, "contract_no": self.contract,
             "record_id": self.record, "batch_id": self.batch, "mapping_version_id": self.mapping,
+            "row_position": self.position,
         }
 
 
@@ -108,9 +111,12 @@ def original(
         if (
             not order or not contract or not isinstance(batch, int) or not isinstance(position, int)
             or not isinstance(proof, str)
-            or order not in source.related_keys("sales_orders", "sales_order_no", {order})
-            or contract not in source.enabled_order_contracts({contract})
         ):
+            return None
+        valid = current_orders(source, numbers={order})
+        if valid is None or not db.scalar(select(select(valid.c.number).where(
+            valid.c.batch == batch, valid.c.position == position, valid.c.proof == proof,
+        ).exists())):
             return None
         version = sha256(dumps(
             [context.selected_workspace(), mapping.id, action, order, batch, record, position, proof],
@@ -134,10 +140,14 @@ class AssistantStopSource:
         if context.is_fde_admin or not context.allows(OVERVIEW):
             return false()
         workspace = context.selected_workspace()
+        mapping = select(func.max(MappingVersion.id)).where(MappingVersion.workspace_id == workspace).scalar_subquery()
         if db is not None:
             current = ontology_queries(db, context).active_mapping()
             if current is None:
                 return false()
+            publication = landed_batches(workspace)
+            count, latest = db.execute(publication).one()
+            head = publication.subquery()
             with read_landed_catalog(db, context) as catalog:
                 originals = current_orders(AnalyticsWarehouse(catalog, context, current))
             if originals is None:
@@ -148,9 +158,11 @@ class AssistantStopSource:
               & (originals.c.position == DraftSource.source_position)
               & (originals.c.proof == DraftSource.source_proof)).where(
                 DraftSource.workspace_id == workspace, DraftSource.mapping_id == current.id,
+                DraftSource.mapping_id == mapping,
+                select(head.c.published).scalar_subquery() == count,
+                select(head.c.latest).scalar_subquery().is_not_distinct_from(latest),
                 cast(DraftSource.id, String) == object_id,
             ).correlate_except(DraftSource, originals).exists()
-        mapping = select(func.max(MappingVersion.id)).where(MappingVersion.workspace_id == workspace).scalar_subquery()
         scope = [] if context.data_scope == DataScope.ALL else [or_(
             DraftSource.dept_id.in_(context.allowed_dept_ids),
             DraftSource.owner_id == context.user_id if context.include_self and context.user_id else false(),
@@ -203,7 +215,7 @@ def action_of(row: DraftSource) -> Action:
 
 
 def require_draft(context: PermissionContext) -> None:
-    if context.is_fde_admin or context.user_id is None or not context.allows(DRAFT):
+    if not can_draft(context):
         raise HTTPException(403, "当前账号不能起草此类提案")
 
 
@@ -212,6 +224,8 @@ def open_draft(
 ) -> JsonObject:
     require_draft(initial)
     workspace = initial.selected_workspace()
+    if db.get_bind().dialect.name == "sqlite":
+        lock_sqlite(db, Workspace, (Workspace.id == workspace,))
     source = original(db, initial, form.order_no, form.action)
     if source is None:
         raise HTTPException(404, "找不到可操作的订单")
@@ -234,8 +248,12 @@ def open_draft(
 
     def verify(tx: Session) -> PermissionContext:
         lock_contract_confirmation(tx, workspace)
+        if initial.credential_type == "web" and initial.web_session_id:
+            fresh_actor(tx, initial, DRAFT, enterprise_only=True)
         current = recheck(tx)
         require_draft(current)
+        if not same_authority(initial, current):
+            raise HTTPException(403, "当前授权已变化，请重新查证")
         latest = original(tx, current, form.order_no, form.action)
         if latest is None:
             raise HTTPException(404, "找不到可操作的订单")

@@ -9,7 +9,7 @@ down_revision = "0033_margin_and_transfer"
 branch_labels = None
 depends_on = None
 
-TABLES = ("exploration_asset_event", "exploration_asset", "exploration_stop")
+TABLES = ("exploration_monitor_observation", "exploration_asset_event", "exploration_asset", "exploration_stop")
 
 
 def upgrade() -> None:
@@ -71,6 +71,16 @@ def upgrade() -> None:
         sa.UniqueConstraint("asset_id", "version"),
     )
     op.create_index("ix_exploration_event_asset", "exploration_asset_event", ["asset_id", "at", "id"])
+    op.create_table(
+        "exploration_monitor_observation",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("asset_id", sa.Integer, sa.ForeignKey("exploration_asset.id"), nullable=False),
+        sa.Column("epoch", sa.Integer, nullable=False),
+        sa.Column("at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("status", sa.String(16), nullable=False),
+        sa.Column("summary", sa.JSON, nullable=False),
+    )
+    op.create_index("ix_exploration_observation_asset", "exploration_monitor_observation", ["asset_id", "at", "id"])
 
 
 def downgrade() -> None:
