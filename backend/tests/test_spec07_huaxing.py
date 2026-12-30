@@ -46,7 +46,8 @@ def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
     with open_client() as client:
         site = web.sandbox(client, admin_token(client, isolated_env), "hx-story-seven")
         chair, sales = site.sign_in("老板"), site.sign_in("销售专员")
-        space, document = site.seed["knowledge_space_id"], site.seed["document_ids"]["terms"]
+        space, document = site.seed["knowledge_space_id"], site.seed["document_ids"]["penalty"]
+        assert document != site.seed["document_ids"]["terms"]
         original = recognized(client, chair, document)
         wait_for_template_indexes(client, {document})
         initial = web.business_writes(site)

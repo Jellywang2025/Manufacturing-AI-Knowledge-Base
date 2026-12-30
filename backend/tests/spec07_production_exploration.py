@@ -64,7 +64,7 @@ def test_exploration_groups(lab: Lab, name: str, question: str) -> None:  # noqa
             else:
                 assert values["margin_change"] == -45000 and "加急" in body["answer"]
                 assert body["draft"]["order_no"] == "HX-SO-CASH-A"
-                assert any(item.get("document_id") == seed["document_ids"]["terms"]
+                assert any(item.get("document_id") == seed["document_ids"]["penalty"]
                            and "万分之五" in item["excerpt"] and item["page_no"] > 0 and len(item["bbox"]) == 4
                            for item in body["evidence"])
             for kind in ("guide", "monitor"):

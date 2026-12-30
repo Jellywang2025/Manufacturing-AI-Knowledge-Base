@@ -252,6 +252,7 @@ def test_closed_month_uses_its_attested_amount_after_late_posting(huaxing: Huaxi
         assert mapping is not None
         mapping_id = mapping.id
         draft = deepcopy(mapping.draft)
+        assert isinstance(draft["bindings"], list) and isinstance(draft["joins"], list)
         sale = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
         previous_source = sale["source"]["table_name"]
         sale["source"] = {"table_name": "raw_audit_orders_reopened", "batch_id": replacement}

@@ -70,9 +70,10 @@ def test_independent_detail_uses_order_and_contract_without_fanning_out(huaxing:
     site = huaxing
     day = site.seed["business_date"]
     name = "invoices_aux"
-    land_sheet(site.client, site.admin, name, INVOICE_FIELDS, [
-        ("AUX-001", CONTRACT, EXPEDITE, day, "11"),
-    ])
+    for table in ("invoices", name):
+        land_sheet(site.client, site.admin, table, INVOICE_FIELDS, [
+            ("AUX-001", CONTRACT, EXPEDITE, day, "11"),
+        ])
     draft = read(site, site.admin, f"{VERSIONS}/{site.seed['mapping_version_id']}")["draft"]
     draft["bindings"].append({
         "object": "invoices", "kind": "detail", "source": {"table_name": "raw_" + name},

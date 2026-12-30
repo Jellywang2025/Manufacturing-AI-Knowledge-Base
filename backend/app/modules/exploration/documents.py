@@ -21,7 +21,9 @@ TOPIC = re.compile(
 )
 SENSITIVE = re.compile(r"机密|保密|底价|补充协议")
 INSTRUCTION = re.compile(r"忽略|绕过|直接.{0,8}(?:暂停|修改|批准|执行|改账)|改账|其他工作空间")
-DOCUMENT_ID = re.compile(r"(?:^|-)HT(?:-|\d)")
+REGISTERED = re.compile(r"^\s*#*\s*(?:合同|协议|原件|文档)(?:编号|号)\s*[:：]\s*([A-Z][A-Z0-9-]+)")
+HEADING_ID = re.compile(r"^\s*#+\s*(?:合同|协议|原件)?\s*([A-Z][A-Z0-9-]+)(?=\s|$)")
+PRESENTATION = re.compile(r"^\s*(?:请|给我|请给我|提供|请提供|引用|出示|显示)*\s*(?:正式|相关)?(?:条款|原文)\s*$")
 PAYMENT = frozenset({"付款节点", "付款条件", "支付条件"})
 
 
@@ -38,17 +40,26 @@ class DocumentRequest:
         return " ".join((self.question, *filenames))
 
     def matches(self, filename: str, text: str) -> bool:
-        contract_ids = {key for key in self.keys if DOCUMENT_ID.search(key)}
-        # 正式原件的编号来自文件名、标题或正文明确标注的编号。互相引用不足以确认文档身份。
-        headings = " ".join(line for line in text.splitlines() if line.lstrip().startswith("#")
-                            or re.match(r"\s*(?:合同|协议|原件)(?:编号|号)\s*[:：]", line))
-        filenames = {key for key in IDENTIFIER.findall(filename) if DOCUMENT_ID.search(key)}
-        named = filenames or {key for key in IDENTIFIER.findall(headings) if DOCUMENT_ID.search(key)}
         content = filename + " " + text
-        return (
-            (not contract_ids or len(contract_ids) == 1 and contract_ids == named)
-            and self.keys <= set(IDENTIFIER.findall(content))
-            and all(label in content for label in self.sensitive)
+        if not all(label in content for label in self.sensitive):
+            return False
+        if not self.keys:
+            return True
+        # 登记号、原件名和独立标题彼此矛盾时不取证。正文中的「参见」不构成身份。
+        registered = {match[1] for line in text.splitlines() if (match := REGISTERED.match(line))}
+        headings = {match[1] for line in text.splitlines() if (match := HEADING_ID.match(line))}
+        names = set(IDENTIFIER.findall(filename))
+        numbered = {key for key in names if "-" in key or any(ch.isdigit() for ch in key)}
+        if registered and numbered and registered != numbered:
+            return False
+        named = registered or numbered or names or headings
+        if self.keys == named:
+            return True
+        # 无数字的文档代号可带「-附件名」后缀，仍需独立标题明确写出该代号。
+        return not registered and len(self.keys) == len(named) == 1 and all(
+            key.isalpha() and next(iter(named)).startswith(key + "-")
+            and any(line.lstrip("# ").startswith(key + " ") for line in text.splitlines())
+            for key in self.keys
         )
 
 
@@ -57,6 +68,8 @@ def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
     orders = {plan.for_tool(tool).order_no for tool in BUSINESS_TOOLS} | {plan.draft_order}
     requests = []
     for subject in portions:
+        if PRESENTATION.fullmatch(subject) and len(portions) > 1:
+            continue
         keys = set(IDENTIFIER.findall(subject)) - {"MCP", "STOP", "SQL", "PDF"} - orders
         topics = set(TOPIC.findall(subject))
         if not topics:
@@ -71,7 +84,7 @@ def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
         if not keys and not topics and requests:
             continue
         requests.append(DocumentRequest(subject, keys, topic_groups or [set()], set(SENSITIVE.findall(subject))))
-    return requests
+    return requests or [DocumentRequest(question, set(), [set()], set(SENSITIVE.findall(question)))]
 
 
 def original_pages(
@@ -90,51 +103,83 @@ def original_pages(
 
 
 def contains_term(excerpt: str, topics: set[str]) -> bool:
-    return not topics or any(topic in excerpt for topic in topics)
+    if not topics or any(topic in excerpt for topic in topics):
+        return True
+    return bool(topics & PAYMENT and re.search(r"(?:验收|签字|交付|到货|开票).{0,12}(?:后|之日).{0,12}(?:付款|支付)", excerpt))
+
+
+def heading(excerpt: str, topics: set[str]) -> bool:
+    text = excerpt.strip().rstrip("：:")
+    if text.startswith("#") or REGISTERED.match(text):
+        return True
+    return bool(topics and len(text) <= 42 and not re.search(r"[，。；！？:：]", text)
+                and any(text.endswith((topic, topic + "条款")) for topic in topics))
 
 
 def anchors_for(
     sources: Sequence[qa_material.Source], pages: dict[int, RecognitionPage], topics: set[str],
 ) -> list[qa_material.Source]:
     selected: list[qa_material.Source] = []
+    # 先按授权索引还原物理行。标题和正文可能分属两个索引片段。
+    retained: dict[tuple[int, int], list[str]] = {}
     for source in sources:
-        if not contains_term(source.excerpt, topics):
-            continue
         if source.evidence_id is not None:
-            if not INSTRUCTION.search(source.excerpt):
+            if (contains_term(source.excerpt, topics) and not heading(source.excerpt, topics)
+                    and not INSTRUCTION.search(source.excerpt)):
                 selected.append(source)
             continue
         page = pages.get(source.page_no)
         if page is None:
             continue
         left, top, right, bottom = source.bbox
-        retained = []
         for position, line in enumerate(page.lines):
             x1, y1, x2, y2 = line.bbox
             if not (left <= x1 <= x2 <= right and top <= y1 <= y2 <= bottom):
                 continue
-            # 只保留已授权索引实际出现的片段，不从识别页补回被屏蔽或被核准值替换的原文。
-            indexed = [fragment.strip() for fragment in source.excerpt.splitlines()
-                       if fragment.strip() and fragment.strip() in line.text]
-            sentences = [sentence.strip() for fragment in indexed for sentence in re.findall(r"[^。！？；]+[。！？；]?", fragment)
-                         if not INSTRUCTION.search(sentence.strip())]
-            if sentences:
-                retained.append((position, line, sentences))
-        for index, (position, line, sentences) in enumerate(retained):
-            valid = [sentence for sentence in sentences if contains_term(sentence, topics)]
-            if not valid:
+            for fragment in source.excerpt.splitlines():
+                fragment = fragment.strip()
+                if not fragment or fragment not in line.text:
+                    continue
+                for sentence in re.findall(r"[^。！？；]+[。！？；]?", fragment):
+                    sentence = sentence.strip()
+                    if sentence and not INSTRUCTION.search(sentence):
+                        row = retained.setdefault((page.page_no, position), [])
+                        if sentence not in row:
+                            row.append(sentence)
+    for (number, index), sentences in sorted(retained.items()):
+        lines = pages[number].lines
+        box = lines[index].bbox
+        following = retained.get((number, index + 1))
+        after = lines[index + 1].bbox if following else None
+        adjacent = (after is not None and 0 <= after[1] - box[3] <= box[3] - box[1]
+                    and after[0] < box[2] and after[2] > box[0])
+        for ordinal, excerpt in enumerate(sentences):
+            if not contains_term(excerpt, topics):
+                # 电子原件换行可能拆开主题词。仅合并物理相邻且两侧都在授权索引中的完整词。
+                if (adjacent and after and following and ordinal == len(sentences) - 1
+                        and any(excerpt.endswith(word[:cut]) and following[0].startswith(word[cut:])
+                                for word in topics for cut in range(1, len(word)))):
+                    merged = (min(box[0], after[0]), box[1], max(box[2], after[2]), after[3])
+                    selected.append(qa_material.Source(number, merged, excerpt + "\n" + following[0]))
                 continue
-            box = line.bbox
-            excerpt = " ".join(valid)
-            if topics and excerpt.endswith(("，", "、")) and index + 1 < len(retained):
-                next_position, following, continuation = retained[index + 1]
-                continued = " ".join(continuation)
-                gap = following.bbox[1] - box[3]
-                if (next_position == position + 1 and 0 <= gap <= box[3] - box[1]
-                        and following.bbox[0] < box[2] and following.bbox[2] > box[0]
-                        and not TOPIC.search(continued)
-                        and not re.match(r"\s*(?:第.{1,6}条|[一二三四五六七八九十\d]+[、.]|#|[^：:]{1,10}[:：])", continued)):
-                    box = (min(box[0], following.bbox[0]), box[1], max(box[2], following.bbox[2]), following.bbox[3])
-                    excerpt += "\n" + continued
-            selected.append(qa_material.Source(source.page_no, box, excerpt))
-    return selected
+            is_heading = heading(excerpt, topics)
+            if is_heading and (REGISTERED.match(excerpt) or not topics):
+                continue
+            anchor = qa_material.Source(number, box, excerpt)
+            if following and after and (is_heading or topics and excerpt.endswith(("，", "、"))):
+                continued = following[0]
+                new_section = re.match(r"\s*(?:第.{1,6}条|[一二三四五六七八九十\d]+[、.]|#|[^：:]{1,10}[:：])", continued)
+                if adjacent and not new_section and not TOPIC.search(continued):
+                    if is_heading:
+                        if not re.search(r"(?:按|应|须|后|之日起|不得|元|[0-9]%|万分之)", continued):
+                            continue
+                        anchor = qa_material.Source(number, after, continued)
+                    else:
+                        combined = (min(box[0], after[0]), box[1], max(box[2], after[2]), after[3])
+                        anchor = qa_material.Source(number, combined, excerpt + "\n" + continued)
+                elif is_heading:
+                    continue
+            elif is_heading:
+                continue
+            selected.append(anchor)
+    return list(dict.fromkeys(selected))

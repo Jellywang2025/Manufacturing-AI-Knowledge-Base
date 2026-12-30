@@ -202,9 +202,11 @@ class Exploration:
             except ModelUnavailable:
                 limitation = "模型规划未返回可验证结构，本轮采用可识别的固定业务术语。"
         prior = None
-        if previous and previous.verified and previous.form.space_id == form.space_id:
-            # 延续先前明示的原单、地区和口径。高敏意图每次单独确认。
-            prior = previous.verified.plan
+        if previous:
+            if previous.form.space_id != form.space_id:
+                raise HTTPException(409, "资料空间已切换，请重新指定查证范围")
+            # path 已复核会话、主体与岗位。追问沿用放行范围，资产仍只允许保存有证据的工具。
+            prior = previous.plan
             if not route.tools and explicit_intent(form.question)[0] is None:
                 route = route.model_copy(update={"tools": [tool for tool in prior.route.tools if tool != "draft_stop"]})
         return authorize_plan(context, form, route, day, prior=prior), config, limitation

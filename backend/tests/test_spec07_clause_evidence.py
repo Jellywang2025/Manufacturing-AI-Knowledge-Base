@@ -1,0 +1,42 @@
+"""标题与正文、登记编号与正文互引必须分开识别。"""
+
+from datetime import date
+
+import pytest
+
+from app.modules.exploration.documents import PAYMENT, anchors_for, requested_terms
+from app.modules.exploration.planning import Plan, Route
+from app.modules.knowledge.qa_material import Source
+from app.modules.knowledge.review_types import RecognitionPage
+
+PLAN = Plan(Route(tools=["documents"]), date(2026, 12, 1), 1)
+
+
+def test_number_and_subject_survive_presentation_request() -> None:
+    [subject] = requested_terms("查 TERMS 约定的付款节点，给我正式条款。", PLAN)
+    assert subject.keys == {"TERMS"} and subject.topics == [PAYMENT]
+    [contract] = requested_terms("查 PACT-001 的违约金条款", PLAN)
+    assert contract.matches("附件.md", "合同编号：PACT-001\n违约金按日计收。")
+    assert contract.matches("PACT-001.md", "参见 PACT-002")
+    assert not contract.matches("PACT-002.md", "合同编号：PACT-002\n参见 PACT-001")
+    assert not contract.matches("PACT-001.md", "合同编号：PACT-002\n参见 PACT-001")
+    assert not contract.matches("附件.md", "# 其他依据参见 PACT-001\n违约金按日计收。")
+
+
+@pytest.mark.parametrize(("title", "body", "topic"), [
+    ("合同约定的付款节点", "验收签字后付款。", "付款节点"),
+    ("TERMS 机密补充协议保密底价", "保密底价验收专用锚点 731.25 元/件。", "保密底价"),
+    ("# 违约金", "逾期按日收取万分之三。", "违约金"),
+])
+def test_heading_is_not_a_clause(title: str, body: str, topic: str) -> None:
+    box = (0.1, 0.2, 0.7, 0.3)
+    page = RecognitionPage.model_validate({"page_no": 1, "source": "ELECTRONIC", "lines": [
+        {"text": title, "bbox": [0.1, 0.1, 0.4, 0.2], "confidence": 1.0, "page_no": 1},
+        {"text": body, "bbox": box, "confidence": 1.0, "page_no": 1},
+    ]})
+    heading = Source(1, (0.1, 0.1, 0.4, 0.2), title)
+    content = Source(1, box, body)
+    assert not anchors_for([heading], {1: page}, {topic})
+    assert anchors_for([heading, content], {1: page}, {topic}) == [content]
+    joined = Source(1, (0.1, 0.1, 0.7, 0.3), title + "\n" + body)
+    assert anchors_for([joined], {1: page}, {topic}) == [content]

@@ -182,17 +182,33 @@ def source_proof(context: PermissionContext):
     return constraints
 
 
-def proposal_scope(db: Session, context: PermissionContext, *, decide: bool = False) -> Select[tuple[Proposal]]:
+def proposal_scope(
+    db: Session, context: PermissionContext, *, decide: bool = False, proposal_id: int | None = None,
+) -> Select[tuple[Proposal]]:
     permission = DECIDE if decide else READ
     reportable = Proposal.assignee_id == context.user_id
     if not decide:
         reportable = or_(reportable, Proposal.escalated_to_id == context.user_id)
+    base = select(Proposal).where(
+        Proposal.workspace_id == context.selected_workspace(), reportable,
+        current_web_operation_condition(context, permission), false() if context.is_fde_admin else true(),
+    )
+    # 单卡先在当前授权下定位类型，只构造该类原单的行域。所有后续查询仍核同一类型和完整权限。
+    target = None
+    if proposal_id is not None:
+        base = base.where(Proposal.id == proposal_id)
+        target = db.scalar(base.with_only_columns(Proposal.risk))
+        if target is None:
+            return base.where(false())
+        base = base.where(Proposal.risk == target)
     risks: list[ColumnElement[bool]] = [
         (Proposal.risk == risk) & current_web_operation_condition(context, operation)
         for risk, operation in facts.SOURCE_PERMISSIONS.items()
-        if context.allows(operation)
+        if (target is None or target == risk) and context.allows(operation)
     ]
     for kind, source in sources(db).items():
+        if target is not None and target != kind:
+            continue
         required = (READ, DECIDE, *STOP_ACCESS[kind])
         if all(context.allows(code) for code in required):
             risks.append(and_(
@@ -200,11 +216,7 @@ def proposal_scope(db: Session, context: PermissionContext, *, decide: bool = Fa
                 *(current_web_operation_condition(context, code) for code in required if code != permission),
                 source.visible(context, Proposal.object_id.expression, db=db),
             ))
-    return select(Proposal).where(
-        Proposal.workspace_id == context.selected_workspace(), reportable,
-        current_web_operation_condition(context, permission), or_(false(), *risks),
-        false() if context.is_fde_admin else true(),
-    )
+    return base.where(or_(false(), *risks))
 
 
 def original_scope(db: Session, query: Select[tuple[Proposal]], context: PermissionContext, day: date):
@@ -238,9 +250,7 @@ def original_scope(db: Session, query: Select[tuple[Proposal]], context: Permiss
 def scope(
     db: Session, context: PermissionContext, day: date, *, proposal_id: int | None = None,
 ) -> Select[tuple[Proposal]]:
-    query = proposal_scope(db, context)
-    if proposal_id is not None:
-        query = query.where(Proposal.id == proposal_id)
+    query = proposal_scope(db, context, proposal_id=proposal_id)
     own = Proposal.assignee_id == context.user_id
     copied = (Proposal.escalated_to_id == context.user_id) & ~own
     copy_scope, _ = original_scope(db, query.where(copied), context, day)
@@ -253,10 +263,8 @@ def history_scope(
     db: Session, context: PermissionContext, day: date, proposal_id: int | None = None,
 ) -> Select[tuple[Proposal]]:
     # 历史可见性使用当前原单，风险结清、规则变化或卡片关闭后仍然可追溯。
-    query = proposal_scope(db, context)
-    if proposal_id is not None:
-        query = query.where(Proposal.id == proposal_id)
-    elif context.allows(COMMITMENT_READ):
+    query = proposal_scope(db, context, proposal_id=proposal_id)
+    if proposal_id is None and context.allows(COMMITMENT_READ):
         # 登记后的承诺原单不可换绑。映射发布和落仓变更在同一事务内使来源版本失效。
         # 仅责任人、相同行域、当前来源版本复用收件箱证明，仍在本次查询核对原单。
         epoch = select(Publication.delivery_epoch).where(
@@ -569,7 +577,7 @@ class Decisions:
         try:
             if not context.allows(DECIDE) or context.is_fde_admin:
                 raise HTTPException(403, "当前账号没有提案处置权限")
-            query = proposal_scope(db, context, decide=True).where(Proposal.id == proposal_id)
+            query = proposal_scope(db, context, decide=True, proposal_id=proposal_id)
             identity = db.execute(query.with_only_columns(Proposal.risk, Proposal.object_id)).one_or_none()
             if identity is None:
                 raise HTTPException(404, "未找到可访问的提案")

@@ -129,7 +129,7 @@ def documents(client: Client, seed: Case, chair: Auth, finance: Auth, sales: Aut
 def browser(seed: Case, token: str, folder: Path) -> Case:
     # 凭据仅经本机匿名管道输入，避免进入参数、日志与回执。
     payload = {"workspace": seed["workspace"]["id"], "token": token, "question": QUESTION,
-               "space": seed["knowledge_space_id"], "terms": seed["document_ids"]["terms"]}
+               "space": seed["knowledge_space_id"], "terms": seed["document_ids"]["penalty"]}
     proc = subprocess.run(["node", str(FRONTEND), str(folder)], encoding="utf-8",
                           input=json.dumps(payload), stdout=subprocess.PIPE,
                           timeout=100, check=True)

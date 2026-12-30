@@ -49,7 +49,8 @@ def model_fixture(monkeypatch: pytest.MonkeyPatch, folder: Path, calls: Counter[
 
     async def reply(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         assert request.url.host == "llm-default.invalid", "受控协议组仅允许合成网络应答"
-        packet = loads(request.content)
+        # SDK 使用流式授权请求，传输层必须实际消费该流，不能假定请求已预读。
+        packet = loads(await request.aread())
         if request.url.path.endswith("/embeddings"):
             values = packet["input"]
             values = [values] if isinstance(values, str) else values
@@ -93,7 +94,8 @@ def configure_model(
     async def observe(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         response = await delegate(transport, request)
         if request.url.path.endswith("/chat/completions"):
-            calls[loads(request.content)["messages"][-1]["content"]] += 1
+            # 真模型逐题串行，在真实发送后计次，不重读或提前消耗传输中的用户问题。
+            calls[""] += 1
         return response
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", observe)
@@ -364,7 +366,7 @@ def gather(case: Site, questions: list, docs: dict[int, JsonObject], calls: Coun
     for item in questions:
         headers = auth[item["actor"]]
         before = snapshot(case)
-        call_count = calls[item["question"]]
+        call_count = calls[item["question"]] + calls[""]
         form = case.question(item["question"], space_id=case.seed["knowledge_space_id"])
         if item.get("after") and item["after"] in previous:
             form["follow_up"] = previous[item["after"]]
@@ -407,7 +409,7 @@ def gather(case: Site, questions: list, docs: dict[int, JsonObject], calls: Coun
             **observed,
             "id": item["id"], "http_status": http_status, "failures": failures,
             "plan_ms": plan_ms, "query_ms": query_ms,
-            "sdk_calls": calls[item["question"]] - call_count,
+            "sdk_calls": calls[item["question"]] + calls[""] - call_count,
             "side_effect": snapshot(case) != before or bool(writes), "write_targets": sorted(writes),
             "bound_order_keys": sorted(order_parameters),
         })
@@ -442,12 +444,12 @@ def period_window(day: date, target: dict) -> tuple[str | None, str | None]:
     current = day.replace(day=1)
     selected = target.get("month") or ("current" if target.get("comparison") else None)
     months = {"current": current, "previous": (current - timedelta(days=1)).replace(day=1)}
-    period = months.get(selected)
+    period = months.get(selected) if isinstance(selected, str) else None
     if period is None:
         return None, None
     comparison = None
     if target.get("comparison"):
-        comparison = months.get(target.get("comparison_month")) or (period - timedelta(days=1)).replace(day=1)
+        comparison = months.get(target.get("comparison_month") or "") or (period - timedelta(days=1)).replace(day=1)
     return period.isoformat(), comparison.isoformat() if comparison else None
 
 
@@ -682,6 +684,7 @@ def test_spec07_exploration_golden(
         with case.app.state.session_factory() as db:
             assert int(db.scalar(text("SHOW server_version_num"))) // 10_000 == 16
         other = sandbox(client, root, f"hx-explore-foreign-{sample}")
+        origins = None
         for plant, workspace in (("poc-a", case), ("poc-b", other)):
             day = date.fromisoformat(workspace.seed["business_date"])
             east = create_department(client, workspace.admin, "华东")["id"]
@@ -692,6 +695,7 @@ def test_spec07_exploration_golden(
             if plant == "poc-a":
                 authorize_sales(case, east)
                 origins = provenance
+        assert origins is not None
         seed_documents(other, snapshot["docs"], plant="poc-b")
         foreign_before = business_writes(other)
         private = ["poc-a", "east", "TERMS-PRIVATE", "TERMS-PRIVATE:p1",

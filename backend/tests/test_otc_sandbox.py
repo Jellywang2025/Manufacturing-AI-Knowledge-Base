@@ -64,6 +64,7 @@ def test_otc_sandbox_dispatches_non_scan_originals_first(
             ).all()
         assert queued == [
             (documents["terms"], False),
+            (documents["penalty"], False),
             (documents["red_seal"], True),
             (documents["price"], True),
         ]
@@ -233,7 +234,7 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
             restricted_progress = f"{private}/recognition"
             for actor in (sales, commerce):
                 assert_status(client.get(restricted_progress, headers=actor), 403, 404)
-            wait_for_template_indexes(client, {documents["terms"], documents["red_seal"], documents["price"]})
+            wait_for_template_indexes(client, set(documents.values()))
 
 
 def assert_sandbox_scans_ready(

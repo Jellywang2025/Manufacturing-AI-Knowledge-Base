@@ -9,7 +9,7 @@ from app.modules.exploration.planning import Route, authorize_plan, local_route
 from app.modules.exploration.reads import Verified, compare_margin
 from app.modules.mcp_server.enterprise_tools import list_tools, response_with_warnings
 from app.modules.mcp_server.schemas import Warning
-from app.spec07_ports import ExploreInput, MarginQuery, MarginResult
+from app.spec07_ports import ExploreInput, JsonObject, MarginQuery, MarginResult
 
 DAY = date(2026, 12, 30)
 ACTOR = PermissionContext(
@@ -190,15 +190,15 @@ def test_mixed_evidence_preserves_all_tools_and_exact_clause_boxes():
     ]})
     [bounded] = anchors_for([guarded], {2: physical}, {"违约金"})
     assert bounded.excerpt == "违约金经核定，" and bounded.bbox == (0, 0, 1, 0.1)
-    receipts = [{"source": "contracts", "record_id": index} for index in range(16)]
-    other = [
+    receipts: list[JsonObject] = [{"source": "contracts", "record_id": index} for index in range(16)]
+    other: list[list[JsonObject]] = [
         [{"source": "sales_order", "record_id": "delivery"}],
         [{"source": "margin_aggregate", "record_id": "current"}, {"source": "margin_aggregate", "record_id": "previous"}],
         [{"source": "document", "record_id": "legal-clause"}],
     ]
     result = balance_evidence([receipts, *other])
     assert len(result) == 15
-    assert {item["record_id"] for group in other for item in group} <= {item["record_id"] for item in result}
+    assert all(item in result for group in other for item in group)
 
 
 def test_independent_scoring_requires_physical_lines_and_named_slots():
@@ -272,7 +272,10 @@ def test_two_period_witnesses_survive_unexplained_variance():
     earlier, current = result("2026-11", "75"), result("2026-12", "70")
     combined = Verified(evidence=list(current.evidence))
     compare_margin(combined, earlier, current, MarginQuery(period=date(2026, 12, 1)))
-    assert {row["record_id"] for row in combined.evidence} == {"2026-11", "2026-12"}
+    assert sorted(row["record_id"] for row in combined.evidence if isinstance(row["record_id"], str)) == [
+        "2026-11", "2026-12",
+    ]
+    assert len(combined.evidence) == 2
     assert combined.metrics[-1]["value"] == "-5"
     assert not combined.notes and any("差额暂未" in note for note in combined.limitations)
 

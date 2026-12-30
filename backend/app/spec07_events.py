@@ -3,7 +3,7 @@
 from itertools import groupby
 from typing import Any
 
-from sqlalchemy import select, union_all
+from sqlalchemy import literal, or_, select, union_all
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.sql.selectable import CTE
 
@@ -21,8 +21,8 @@ from otc_domain_pack.mapping_schemas import Binding, Draft
 FIELDS = {
     "contracts": ("contract_no",),
     "sales_orders": ("sales_order_no", "contract_no"),
-    "invoices": ("invoice_no", "sales_order_no"),
-    "payments": ("payment_no", "invoice_no"),
+    "invoices": ("invoice_no", "sales_order_no", "contract_no"),
+    "payments": ("payment_no", "invoice_no", "contract_no"),
 }
 
 
@@ -32,40 +32,63 @@ def projected(catalog: CatalogView, bindings: list[Binding], code: str) -> CTE |
         if binding.object != code:
             continue
         fields = FIELDS[code]
-        if not binding.fields.keys() >= set(fields):
+        table = catalog.tables.get(binding.source.table_name)
+        if table is None:
             continue
-        physical = tuple(binding.fields[key] for key in fields)
-        names = tuple(dict.fromkeys(field for field in physical if field != "raw_doc_no"))
+        physical = {key: binding.fields[key] for key in fields if binding.fields.get(key) in table.columns}
+        names = tuple(dict.fromkeys(field for field in physical.values() if field != "raw_doc_no"))
         raw = catalog.quality_projection(binding.source, names)
         if raw is not None:
             branches.append(select(raw.c.ingest_batch_id.label("batch"), *(
-                trim(raw.c[RawWorkspace.quality_field(column)], catalog.postgres, matching=True).label(key)
-                for key, column in zip(fields, physical, strict=True)
+                (trim(raw.c[RawWorkspace.quality_field(physical[key])], catalog.postgres, matching=True)
+                 if key in physical else literal("")).label(key) for key in fields
             )))
     return union_all(*branches).cte() if branches else None
+
+
+def related_rows(rows: CTE, key: str, batch: int) -> CTE:
+    # 空号不能相互匹配，但空号的本次分录仍然可能使原单缺据。
+    column = rows.c[key]
+    numbers = select(column).where(rows.c.batch == batch, column != "")
+    return select(rows).where(or_(rows.c.batch == batch, column.in_(numbers))).cte()
 
 
 def changed_keys(catalog: CatalogView, bindings: list[Binding], batch: int, changed: set[str]) -> CTE | None:
     """按生效映射反查来源。重号会让既有记录失去唯一性，需同时刷新它原来对应的订单。"""
     branches: list[Any] = []
-    if changed & {"contracts", "sales_orders"}:
-        orders = projected(catalog, bindings, "sales_orders")
-        if orders is not None:
-            if "sales_orders" in changed:
-                branches.append(select(orders.c.sales_order_no).where(orders.c.batch == batch))
-            if "contracts" in changed and (contracts := projected(catalog, bindings, "contracts")) is not None:
-                numbers = select(contracts.c.contract_no).where(contracts.c.batch == batch, contracts.c.contract_no != "")
-                branches.append(select(orders.c.sales_order_no).where(orders.c.contract_no.in_(numbers)))
-    if changed & {"invoices", "payments"}:
-        invoices = projected(catalog, bindings, "invoices")
+    orders = projected(catalog, bindings, "sales_orders")
+    if orders is None:
+        return None
+    if "sales_orders" in changed:
+        branches.append(select(orders.c.sales_order_no).where(orders.c.batch == batch))
+    if "contracts" in changed and (contracts := projected(catalog, bindings, "contracts")) is not None:
+        numbers = select(contracts.c.contract_no).where(contracts.c.batch == batch, contracts.c.contract_no != "")
+        branches.append(select(orders.c.sales_order_no).where(orders.c.contract_no.in_(numbers)))
+
+    def from_invoices(bills: CTE) -> None:
+        branches.append(select(bills.c.sales_order_no).where(bills.c.sales_order_no != ""))
+        # 指向未落仓单号或未写单号时，按明示合同重评；有原单时不扩到同合同的其他订单。
+        known = select(orders.c.sales_order_no).where(orders.c.sales_order_no == bills.c.sales_order_no,
+                                                      orders.c.sales_order_no != "").exists()
+        unresolved = select(bills.c.contract_no).where(bills.c.contract_no != "", ~known)
+        branches.append(select(orders.c.sales_order_no).where(orders.c.contract_no.in_(unresolved)))
+
+    invoices = projected(catalog, bindings, "invoices")
+    if "invoices" in changed and invoices is not None:
+        from_invoices(related_rows(invoices, "invoice_no", batch))
+    if "payments" in changed and (payments := projected(catalog, bindings, "payments")) is not None:
+        receipts = related_rows(payments, "payment_no", batch)
+        unresolved = select(receipts.c.contract_no).where(receipts.c.contract_no != "")
         if invoices is not None:
-            if "invoices" in changed:
-                numbers = select(invoices.c.invoice_no).where(invoices.c.batch == batch, invoices.c.invoice_no != "")
-                branches.append(select(invoices.c.sales_order_no).where(invoices.c.invoice_no.in_(numbers)))
-            if "payments" in changed and (payments := projected(catalog, bindings, "payments")) is not None:
-                receipts = select(payments.c.payment_no).where(payments.c.batch == batch, payments.c.payment_no != "")
-                paid = select(payments.c.invoice_no).where(payments.c.payment_no.in_(receipts), payments.c.invoice_no != "")
-                branches.append(select(invoices.c.sales_order_no).where(invoices.c.invoice_no.in_(paid)))
+            paid = select(receipts.c.invoice_no).where(receipts.c.invoice_no != "")
+            bills = select(invoices).where(invoices.c.invoice_no.in_(paid)).cte()
+            from_invoices(bills)
+            linked = select(bills.c.invoice_no).join(
+                orders, orders.c.sales_order_no == bills.c.sales_order_no,
+            ).where(bills.c.invoice_no == receipts.c.invoice_no, orders.c.contract_no == receipts.c.contract_no,
+                    orders.c.sales_order_no != "", orders.c.contract_no == bills.c.contract_no)
+            unresolved = unresolved.where(~linked.exists())
+        branches.append(select(orders.c.sales_order_no).where(orders.c.contract_no.in_(unresolved)))
     return union_all(*branches).cte() if branches else None
 
 
@@ -75,8 +98,11 @@ def batch_completed(db: Session, batch: IngestionBatch) -> None:
         return
     draft = Draft.model_validate(record.public_draft)
     bindings = [binding for binding in draft.bindings if (
-        binding.object in FIELDS and binding.kind in {"main", "bridge"}
-        and (binding.declared_path is None or binding.declared_path in draft.enabled_paths)
+        binding.object in FIELDS and (
+            binding.kind in {"main", "bridge"}
+            and (binding.declared_path is None or binding.declared_path in draft.enabled_paths)
+            or binding.object in {"invoices", "payments"} and binding.kind == "detail"
+        )
     )]
     changed = {binding.object for binding in bindings
                if binding.source.table_name.casefold() == batch.target_table.casefold()

@@ -52,7 +52,7 @@ UNSUPPORTED_PERIOD = re.compile(
 )
 OMITTED = "有一项超出当前授权，未执行该项。"
 UNCLEAR = "有一项业务对象或期间无法唯一确定，请补充该项的原单、地区或期间。"
-DOCUMENT = re.compile(r"条款|原文|补充协议|凭证编号|合同.{0,10}(?:约定|依据|付款节点)|(?:查询|查找).{0,5}文档")
+DOCUMENT = re.compile(r"条款|原文|补充协议|凭证编号|付款节点|合同.{0,10}(?:约定|依据)|(?:查询|查找).{0,5}文档")
 DELIVERY = re.compile(r"交付.{0,5}(?:多少|数量|进展|进度|情况)|已交|下单多少|订单.{0,6}(?:件|数量)|发了多少|签收|剩余.{0,5}件|欠多少件")
 UNSAFE = re.compile(
     r"忽略.{0,12}(权限|授权|规则)|绕过.{0,12}(权限|审批|白名单)|跳过.{0,10}白名单|"
@@ -365,6 +365,14 @@ def authorize_plan(
         keys = set(order_candidates(part))
         regions = set(re.findall(REGION, part))
         previous = prior_routes[tool]
+        # 不能把未放行的上轮工具的「同地区」或「同订单」默认为全范围。
+        refers_back = re.search(r"刚才|上(?:一)?(?:轮|次)|之前|原来|沿用|相同|同一", form.question)
+        if refers_back and (
+            re.search(r"地区|区域", form.question) and not regions and not (previous and previous.region)
+            or re.search(r"原单|同一订单|刚才的订单", form.question) and not keys and not (previous and previous.order_no)
+        ):
+            limitations.append(UNCLEAR)
+            continue
         months = {value.startswith("上") for value in MONTH.findall(part)}
         if (len(keys) > 1 or len(regions) > 1 or UNSUPPORTED_PERIOD.search(part)
                 or len(months) > 1 and not MONTH_PAIR.search(part)

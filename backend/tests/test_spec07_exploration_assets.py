@@ -157,7 +157,7 @@ def test_monitor_worker_rejects_a_malformed_queue_claim(site: Site) -> None:
     assert claim is not None
     execute(site.app, queue, claim)
     with queue.factory() as db:
-        task = db.get(Task, claim.id)
+        task = db.get_one(Task, claim.id)
         assert task.state == "FAILED" and task.error == "INVALID_MONITOR"
 
 
@@ -353,12 +353,15 @@ def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked
     east = create_department(site.client, site.admin, "华东")["id"]
     west = create_department(site.client, site.admin, "华西")["id"]
     day = site.seed["business_date"]
+    prior = (date.fromisoformat(day).replace(day=1) - timedelta(days=1)).isoformat()
     land_sheet(site.client, site.admin, "contracts", [
         "contract_no", "contract_type", "customer_no", "signed_date", "contract_amount",
         "payment_node", "payment_trigger_date", "payment_due_date", "receivable_amount", "department_id",
     ], [
         ("TEST-CNT-COVERED", "direct", "HX-C01", day, 100, "验收后付款", day, day, 100, east),
         ("TEST-CNT-SHARED", "direct", "HX-C01", day, 200, "验收后付款", day, day, 200, east),
+        ("PRIOR-E", "direct", "HX-C01", prior, 150, "验收后付款", prior, prior, 150, east),
+        ("PRIOR-W", "direct", "HX-C01", prior, 800, "验收后付款", prior, prior, 800, west),
     ])
     land_sheet(site.client, site.admin, "sales_orders",
                ["sales_order_no", "contract_no", "department_id", "order_quantity"], [
@@ -366,11 +369,15 @@ def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked
                    ("TEST-ORDER-B", "UNAVAILABLE-CNT" if linked == "missing" else "TEST-CNT-SHARED", east, 1),
                    ("TEST-ORDER-B" if linked == "duplicate" else "TEST-ORDER-C", "TEST-CNT-SHARED",
                     east if linked == "duplicate" else west, 2),
+                   ("PRIOR-E-ORDER", "PRIOR-E", east, 3),
+                   ("PRIOR-W-ORDER", "PRIOR-W", west, 4),
                ])
     land_sheet(site.client, site.admin, "payments",
                ["payment_no", "contract_no", "payment_date", "payment_amount"], [
                    ("TEST-PAY-COVERED", "TEST-CNT-COVERED", day, 25),
                    ("TEST-PAY-SHARED", "TEST-CNT-SHARED", day, 150),
+                   ("PRIOR-PAY-E", "PRIOR-E", prior, 42),
+                   ("PRIOR-PAY-W", "PRIOR-W", prior, 720),
                ])
     response = site.client.post(QUERY, headers=chair, json=site.question("请核华东本月回款和未收"))
     assert_status(response, 200)
@@ -383,6 +390,18 @@ def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked
     else:
         assert "UNAVAILABLE-CNT" not in response.text and "unallocated_contract_count" not in values
     assert Decimal(values["verified_paid_amount"]) == 25 and Decimal(values["verified_outstanding_amount"]) == 75
+    if linked == "duplicate":
+        for question in ("请核华东本月回款和未收", "请核华东本月回款和未收；查待办"):
+            partial = site.client.post(QUERY, headers=chair, json=site.question(question))
+            assert_status(partial, 200)
+            body = partial.json()
+            assert "receivables" not in body["saveable"] and body["follow_up"]
+            follow = site.client.post(QUERY, headers=chair, json={
+                **site.question("还是按刚才的地区查上月回款"), "follow_up": body["follow_up"],
+            })
+            assert_status(follow, 200)
+            paid = {row["code"]: row["value"] for row in follow.json()["metrics"]}
+            assert Decimal(paid["paid_amount"]) == 42
     if linked in {"missing", "duplicate"}:
         delivered = site.client.post(QUERY, headers=chair, json=site.question("核华东本月订单数量和交付数量"))
         assert_status(delivered, 200)
@@ -573,6 +592,8 @@ def check_document_requests(site: Site) -> None:
     seed_documents(site, [
         ["poc-a", "east", "HT-419-A", "HT-419-A:p1", "合同编号：HT-419-A\n付款条件为到货后验收。", "付款条件为到货后验收。", False],
         ["poc-a", "east", "HT-419-B", "HT-419-B:p1", "合同编号：HT-419-B\n质保期限三年。", "质保期限三年。", True],
+        ["poc-a", "east", "PACT-002", "PACT-002:p1",
+         "合同编号：PACT-002\n其他依据参见 PACT-001\n违约金按日计收。", "违约金按日计收。", False],
     ], plant="poc-a")
     endpoint = site.seed["knowledge_space_id"]
     wrong = site.question("查 HT-419-A 质保条款；查 HT-419-B 付款节点条款", space_id=endpoint)
@@ -590,6 +611,14 @@ def check_document_requests(site: Site) -> None:
     assert_status(limited, 200)
     assert {row["filename"] for row in limited.json()["evidence"]} == {"HT-419-A.md"}
     assert not limited.json().get("saveable")
+    for number in ("PACT-001", "PACT-002"):
+        answer = site.client.post(QUERY, headers=finance, json=site.question(
+            f"查 {number} 的违约金条款", space_id=endpoint,
+        ))
+        assert_status(answer, 200)
+        assert [item["excerpt"] for item in answer.json()["evidence"]] == (
+            ["违约金按日计收。"] if number == "PACT-002" else []
+        )
 
 
 def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(
