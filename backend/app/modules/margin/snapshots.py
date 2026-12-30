@@ -111,7 +111,7 @@ def closing_book(
                 add_domain(domains, row)
                 add_domain(domains, row, "original_")
             evidence["red"] = [ledger_anchor(source, row, "invoice", red=True, private=True)
-                               for row in credits if row["visible"] == 1 and row["copies"] == 1]
+                               for row in credits if row["attributed"] == 1 and row["visible"] == 1 and row["copies"] == 1]
         evidence["scope_revision"] = source.scope_revision
         evidence["domains"] = [[owner, department] for owner, department in sorted(domains)]
     return evidence, totals, red_witness, matched

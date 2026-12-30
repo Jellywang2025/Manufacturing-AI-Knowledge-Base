@@ -34,6 +34,8 @@ from app.modules.margin.models import (
 from app.modules.margin.query import (
     company_finance,
     get_policy,
+    ledger_anchor,
+    money,
     one,
     posting_cutoff,
     report_rows,
@@ -51,6 +53,8 @@ from app.modules.margin.schemas import (
 )
 from app.modules.margin.snapshots import (
     BASES,
+    ENTRY_LIMIT,
+    add_domain,
     book_digest,
     closing_book,
     closing_version,
@@ -69,6 +73,7 @@ from app.modules.margin.sources import (
     orders,
     payments,
     period_rows,
+    red_totals,
     required_access,
     role_scope,
 )
@@ -222,6 +227,66 @@ def audit_origin(
                         (row.owner or "", row.department or "") for row in rows
                     ), source.scope_revision if decision else None)
     raise HTTPException(409, "订单历史依据已变化，请刷新后重取")
+
+
+def cost_red_evidence(
+    db: Session, actor: PermissionContext, number: str, red: JsonObject | None,
+) -> tuple[list[JsonValue], AuditOrigin | None]:
+    witness = red.get("witness") if red else None
+    if not isinstance(witness, str):
+        return [], None
+    with warehouse(db, actor) as source:
+        root = orders(source, READ, number=number) if source is not None else None
+        raw = invoices(source) if source is not None else None
+        if source is not None and root is not None and raw is not None:
+            bills = ordered_invoices(source, root, raw, cutoff=posting_cutoff())
+            stamp = red_totals(source, bills)
+            rows = db.execute(select(
+                bills, bills.c.day.label("business_day"),
+            ).join(stamp, stamp.c.number == bills.c.number).where(
+                stamp.c.witness == witness, stamp.c.visible == 1, bills.c.credit == 1,
+                bills.c.attributed == 1, bills.c.copies == 1, bills.c.visible == 1,
+            ).order_by(bills.c.origin, bills.c.batch, bills.c.position).limit(ENTRY_LIMIT + 1)).mappings().all()
+            if len(rows) > ENTRY_LIMIT:
+                raise HTTPException(422, "红字依据超出单次核对容量")
+            if rows:
+                domains: set[tuple[str, str]] = set()
+                points: list[JsonValue] = []
+                for row in rows:
+                    add_domain(domains, row)
+                    add_domain(domains, row, "original_")
+                    points.append(ledger_anchor(source, row, "invoice", red=True, private=True))
+                return points, AuditOrigin(rows[0]["contract"], frozenset(domains), source.scope_revision)
+    raise HTTPException(409, "红字历史依据已变化，请刷新后重取")
+
+
+def cost_revision(
+    cost: Cost, row: MarginRow, *, red_evidence: list[JsonValue], redline: Decimal,
+) -> JsonObject:
+    return {
+        "version": cost.version, "fact_version": row.fact_version, "mapping_id": cost.mapping_id,
+        "policy_version": row.policy_version, "basis": row.basis, "include_expedite": row.include_expedite,
+        "redline": str(redline), "status": row.status,
+        "region": cost.region, "cost": str(money(cost.cost)) if cost.cost is not None else None,
+        "expedite": str(money(cost.expedite)), "freight": str(money(cost.freight)), "discount": str(money(cost.discount)),
+        "red_aligned": cost.red_aligned, "red_witness": cost.red_witness, "reference": cost.evidence,
+        "source": {"table": cost.source_table, "batch": cost.source_batch,
+                   "position": cost.source_position, "witness": cost.source_witness},
+        "red_evidence": red_evidence,
+    }
+
+
+def previous_cost_revision(
+    db: Session, cost: Cost, contract: str,
+) -> tuple[History | None, frozenset[tuple[str, str]]]:
+    event = db.scalar(select(History).where(
+        History.workspace_id == cost.workspace_id, History.order_no == cost.order_no,
+        History.status == "costs", History.contract_key == contract,
+    ).order_by(History.created_at.desc(), History.id.desc()).limit(1))
+    if event is None or event.after.get("version") != cost.version:
+        return None, frozenset()
+    domains = db.execute(select(HistoryAccess.owner, HistoryAccess.department).where(HistoryAccess.history_id == event.id))
+    return event, frozenset((owner, department) for owner, department in domains)
 
 
 def recipient_context(db: Session, initial: PermissionContext, number: str) -> PermissionContext | None:
@@ -382,6 +447,20 @@ def save_cost(
     red = next((point for point in before.evidence if point["source"] == "margin_red_basis"), None)
     if form.red_aligned and red is not None and red.get("originals_matched") is not True:
         raise HTTPException(422, "红字必须先通过来源映射关联当前订单的唯一原票")
+    red_evidence, red_origin = cost_red_evidence(db, actor, number, red)
+    redline = get_policy(db, workspace).redline
+    attached = (cost.source_table, cost.source_batch, cost.source_position) == (
+        origin["origin"], origin["batch"], origin["position"],
+    ) and cost.source_witness in (None, origin["order_witness"])
+    previous, previous_domains = previous_cost_revision(db, cost, origin["contract"]) if attached else (None, frozenset())
+    if previous is not None:
+        old_image = previous.after
+    elif attached:
+        # 种子或首次补录只有已存字段。当前红票不能冒充此前签认过的物理明细。
+        old_image = cost_revision(cost, before, red_evidence=[], redline=redline)
+        old_image["red_witness"] = None
+    else:
+        old_image = None
     facts = COST.validate_form({
         "sales_order_no": number, "cost": str(form.cost) if form.cost is not None else None,
         "expedite": str(form.expedite), "discount": str(form.discount), "freight": str(form.freight),
@@ -399,10 +478,19 @@ def save_cost(
     refresh(db, stops, cost, recheck=recheck)
     db.flush()
     after = one(db, actor, number)
-    edited = {"cost", "expedite", "freight", "discount"}
+    after_red = next((point for point in after.evidence if point["source"] == "margin_red_basis"), None)
+    if red != after_red or before.policy_version != after.policy_version:
+        raise HTTPException(409, "毛利口径或红字依据已变化，请刷新后重取")
     proof = audit_origin(db, actor, number, cost.source_witness)
-    record(db, actor, "costs", number, before.model_dump(mode="json", include=edited),
-           after.model_dump(mode="json", include=edited), origin=proof)
+    if red_origin is not None and proof.contract_key != red_origin.contract_key:
+        raise HTTPException(409, "订单历史依据已变化，请刷新后重取")
+    revisions = {item.scope_revision for item in (previous, red_origin) if item is not None and item.scope_revision is not None}
+    domains = proof.domains | previous_domains | (red_origin.domains if red_origin else frozenset())
+    # 两次历史记录使用不同的票款行域映射时，保留原证据，限现有全厂权限回读。
+    scope_revision = "" if len(revisions) > 1 else next(iter(revisions), None)
+    image = cost_revision(cost, after, red_evidence=red_evidence, redline=redline)
+    image["submitted_fact_version"] = form.fact_version
+    record(db, actor, "costs", number, old_image, image, origin=AuditOrigin(proof.contract_key, domains, scope_revision))
     return after
 
 

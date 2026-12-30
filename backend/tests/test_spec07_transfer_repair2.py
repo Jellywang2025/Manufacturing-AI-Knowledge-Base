@@ -86,9 +86,14 @@ def test_unportable_milestone_stays_in_review_and_requires_a_real_local_binding(
         target_id = local.id
     root = "/api/v1/transfer-pack/local-review"
     path = root + f"/milestones/{code}/binding"
-    assert_status(client.put(path, headers=transfer.source.admin, json={"target_id": target_id}), 404)
-    assert_status(client.put(path, headers=transfer.target, json={"target_id": target_id + 10000}), 422)
-    bound = client.put(path, headers=transfer.target, json={"target_id": target_id})
+    fetched = client.get(path.removesuffix("/binding"), headers=transfer.target)
+    assert_status(fetched, 200)
+    detail = fetched.json()
+    candidate = next(item for item in detail["candidates"] if item["id"] == target_id)
+    form = {"target_id": target_id, "review_version": detail["version"], "revision": candidate["revision"]}
+    assert_status(client.put(path, headers=transfer.source.admin, json=form), 404)
+    assert_status(client.put(path, headers=transfer.target, json={**form, "target_id": target_id + 10000}), 422)
+    bound = client.put(path, headers=transfer.target, json=form)
     assert_status(bound, 200)
     assert bound.json()["status"] == "bound"
     with transfer.source.sessions.begin() as db:

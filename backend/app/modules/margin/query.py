@@ -560,7 +560,7 @@ def evidence_page(
                     ledger = period_rows(source, ledger, period, start=start, end=cutoff)
                 allowed = ledger.c.credit == 1 if kind == "red" else ledger.c.usable == 1
                 if kind == "red":
-                    allowed = and_(allowed, ledger.c.visible == 1, ledger.c.copies == 1)
+                    allowed = and_(allowed, ledger.c.attributed == 1, ledger.c.visible == 1, ledger.c.copies == 1)
                 fields = select(
                     ledger, business_day(source, ledger.c.posted_on).label("business_day"),
                 ).where(allowed).subquery()
@@ -579,7 +579,11 @@ def evidence_page(
 
 
 def published_point(value: JsonValue, *, private: bool) -> JsonValue:
-    if private or not isinstance(value, dict):
+    if private:
+        return value
+    if isinstance(value, list):
+        return [published_point(field, private=False) for field in value]
+    if not isinstance(value, dict):
         return value
     return {key: published_point(field, private=False) for key, field in value.items()
             if key not in {"signed_by", "reference"}}

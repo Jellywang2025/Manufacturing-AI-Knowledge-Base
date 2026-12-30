@@ -14,6 +14,7 @@ type Page = { items: Review[]; total: number };
 type Field = { code: string; name: string; kind?: string; options?: string[]; target?: string };
 type Choice = { id: number; name: string; revision: string; occupied_by?: string | null; version?: number;
   fields?: Field[]; relations?: Field[]; effective_on?: string; unit?: string; formula?: string; matches?: string[] };
+type Selection = Pick<Choice, 'id' | 'revision'> & { reviewVersion: number };
 type Mapping = { fields: Record<string, string>; relations: Record<string, string>; candidate?: string };
 type Detail = Review & { definition: { name?: string; title?: string; label?: string; unit?: string;
   object_code?: string; fields?: Field[]; relations?: Field[]; candidates?: { code: string; label: string; expression: string }[] };
@@ -43,7 +44,7 @@ export function TransferLocalReview({ api, workspaceId, revision, refresh }: {
           ? <Tag color="green">已关联本地配置</Tag> : <Tag>{row.occupied_id ? '旧关联待复核' : '待本地补齐'}</Tag> },
         { title: '操作', render: (_, row) => <Button type="link" onClick={() => choose(row)}>核对本地配置</Button> },
       ]} />
-    {selected && <ReviewDrawer key={selected.code} api={api} workspaceId={workspaceId} item={selected}
+    {selected && <ReviewDrawer key={workspaceId + ':' + selected.section + ':' + selected.code} api={api} workspaceId={workspaceId} item={selected}
       revision={revision} refresh={refresh} onClose={() => choose(undefined)} />}
   </Card>;
 }
@@ -53,14 +54,16 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
 }) {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
-  const [target, setTarget] = useState<Choice>();
+  const [target, setTarget] = useState<Selection>();
   const [mapping, setMapping] = useState<Mapping>(empty);
   const mutation = useMutation();
   const path = reviewPath(item);
   const query = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize), q: search });
   const state = useResource<Detail>(api, path + '?' + query, revision, false, true);
   const detail = state.error ? undefined : state.value;
-  const available = detail?.candidates.find((row) => row.id === target?.id && row.revision === target.revision);
+  const available = target && detail?.version === target.reviewVersion
+    ? detail.candidates.find((row) => row.id === target.id && row.revision === target.revision)
+    : undefined;
   const complete = Boolean(detail && available && !available.occupied_by && !state.pending && (
     item.section === 'ontology' ? (detail.definition.fields ?? []).every((field) => mapping.fields[field.code])
       && (detail.definition.relations ?? []).every((relation) => mapping.relations[relation.code])
@@ -68,13 +71,15 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
   ));
 
   function selectTarget(id: number) {
-    const selected = detail?.candidates.find((row) => row.id === id);
-    setTarget(selected);
-    const saved = detail?.occupied_id === id ? detail.saved_mapping : undefined;
+    if (!detail || state.pending) return;
+    const selected = detail.candidates.find((row) => row.id === id);
+    if (!selected) return;
+    setTarget({ id: selected.id, revision: selected.revision, reviewVersion: detail.version });
+    const saved = detail.occupied_id === id ? detail.saved_mapping : undefined;
     setMapping(saved ? {
       fields: saved.fields, relations: saved.relations,
-      candidate: selected?.matches?.includes(saved.candidate ?? '') ? saved.candidate : undefined,
-    } : { ...empty(), candidate: selected?.matches?.length === 1 ? selected.matches[0] : undefined });
+      candidate: selected.matches?.includes(saved.candidate ?? '') ? saved.candidate : undefined,
+    } : { ...empty(), candidate: selected.matches?.length === 1 ? selected.matches[0] : undefined });
   }
 
   function update(axis: 'fields' | 'relations', code: string, targetCode: string) {
@@ -82,11 +87,11 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
   }
 
   async function submit(method: 'PUT' | 'DELETE') {
-    if (!detail || (method === 'PUT' && (!complete || !available))) return;
+    if (!detail || state.pending || (method === 'PUT' && (!complete || !target))) return;
     await mutation.run(async () => {
       if (method === 'DELETE') await api(path + '/binding?version=' + detail.version, { method });
       else await api(path + '/binding', { method, body: {
-        target_id: available!.id, revision: available!.revision, review_version: detail.version, ...mapping,
+        target_id: target!.id, revision: target!.revision, review_version: target!.reviewVersion, ...mapping,
       } });
       setTarget(undefined);
       setMapping(empty());
@@ -115,8 +120,9 @@ function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {
           action={<Button size="small" disabled={mutation.pending || state.pending} onClick={() => void submit('DELETE')}>解除关联</Button>} />}
         <Input.Search aria-label="搜索目标配置" placeholder="按目标配置名称搜索" allowClear maxLength={120}
           defaultValue={search} onSearch={(value) => { setPage(1); setTarget(undefined); setSearch(value); }} />
-        <Select aria-label="选择目标配置" placeholder="请选择本厂生效配置" value={available?.id}
-          loading={state.pending} onChange={selectTarget} style={{ width: '100%' }}
+        {!state.pending && target && !available && <Alert type="warning" showIcon message="复核单或候选已变化，请重新选择并核对" />}
+        <Select aria-label="选择目标配置" placeholder="请选择本厂生效配置" value={available?.id ?? null}
+          loading={state.pending} disabled={state.pending} onChange={selectTarget} style={{ width: '100%' }}
           options={detail.candidates.map((row) => ({
             value: row.id, disabled: Boolean(row.occupied_by),
             label: row.name + ' #' + row.id + (row.version ? ' · v' + row.version : '')

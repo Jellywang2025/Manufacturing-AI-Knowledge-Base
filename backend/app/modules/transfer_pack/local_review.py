@@ -27,6 +27,7 @@ from app.modules.transfer_pack.schemas import (
     Milestone,
     OntologyTemplate,
     ReviewBind,
+    ReviewPlan,
     ReviewSection,
     RuleTemplate,
 )
@@ -173,21 +174,21 @@ def mapping_is_complete(mapping: dict[str, str], source: set[str], target: set[s
     return set(mapping) == source and len(set(mapping.values())) == len(source) and set(mapping.values()) == target
 
 
-def identity_plan(expected: OntologyTemplate, identifier: int) -> ReviewBind:
-    return ReviewBind(target_id=identifier, fields={field.code: field.code for field in expected.fields},
+def identity_plan(expected: OntologyTemplate, identifier: int) -> ReviewPlan:
+    return ReviewPlan(target_id=identifier, fields={field.code: field.code for field in expected.fields},
                       relations={relation.code: relation.code for relation in expected.relations})
 
 
 def target_object(
     code: str, directory: ObjectDirectory,
-) -> tuple[ObjectTarget, OntologyTemplate | None, ReviewBind | None] | None:
+) -> tuple[ObjectTarget, OntologyTemplate | None, ReviewPlan | None] | None:
     planned = directory.planned.get(code)
     if planned is not None:
         expected = OntologyTemplate.model_validate(planned.definition)
         if planned.bound_id is not None and planned.binding is not None:
             actual = directory.by_id.get(planned.bound_id)
             if actual is not None:
-                return actual, expected, ReviewBind.model_validate(planned.binding)
+                return actual, expected, ReviewPlan.model_validate(planned.binding)
         # 循环关系可使用按便携编码创建并已原生启用的对象。仍逐字段验证。
         actual = directory.by_code.get(code)
         return (actual, expected, identity_plan(expected, actual.id)) if actual is not None else None
@@ -196,7 +197,7 @@ def target_object(
 
 
 def object_proof(
-    expected: OntologyTemplate, actual: ObjectTarget, plan: ReviewBind, directory: ObjectDirectory,
+    expected: OntologyTemplate, actual: ObjectTarget, plan: ReviewPlan, directory: ObjectDirectory,
 ) -> str | None:
     # 一次遍历同一依赖图，防止循环或共享依赖造成重复读取及递归失控。
     seen: dict[str, tuple[int, str]] = {}
@@ -297,7 +298,7 @@ def simple_shape(row: LocalReview) -> tuple[object, ...]:
 
 
 def binding_witness(
-    row: LocalReview, target: Target, plan: ReviewBind, directory: ObjectDirectory | None,
+    row: LocalReview, target: Target, plan: ReviewPlan, directory: ObjectDirectory | None,
 ) -> str | None:
     payload = target.payload
     if isinstance(payload, ObjectTarget):
@@ -313,7 +314,7 @@ def binding_witness(
 
 def as_item(row: LocalReview, targets: dict[int, Target], directory: ObjectDirectory | None) -> JsonObject:
     target = targets.get(row.bound_id) if row.bound_id is not None else None
-    plan = ReviewBind.model_validate(row.binding) if target is not None and row.binding is not None else None
+    plan = ReviewPlan.model_validate(row.binding) if target is not None and row.binding is not None else None
     valid = target is not None and plan is not None and row.bound_witness is not None and (
         binding_witness(row, target, plan, directory) == row.bound_witness
     )
@@ -400,7 +401,9 @@ def bind_review(
     if row is None:
         raise HTTPException(404, "没有找到待补的本地配置")
     version = plan.review_version if plan is not None else expected_version
-    if version is not None and row.version != version:
+    if version is None:
+        raise HTTPException(422, "缺少复核单版本，请重新读取")
+    if row.version != version:
         raise HTTPException(409, "本地复核已变化，请刷新后核对")
     if plan is None:
         previous = row.bound_id
@@ -413,11 +416,11 @@ def bind_review(
     directory = object_directory(db, workspace) if section in {"ontology", "metrics"} else None
     targets = approved_targets(db, workspace, section, {plan.target_id}, directory=directory)
     target = targets.get(plan.target_id)
-    if target is not None and plan.revision is not None and plan.revision != target.witness:
-        raise HTTPException(409, "候选目标已变化，请刷新后核对")
     proof = binding_witness(row, target, plan, directory) if target is not None else None
-    if proof is None:
+    if target is None or proof is None:
         raise HTTPException(422, "目标配置未就绪，或字段、关系及生效口径与清单不符")
+    if plan.revision != target.witness:
+        raise HTTPException(409, "候选目标已变化，请刷新后核对")
     if row.bound_id == plan.target_id and row.bound_witness == proof:
         return as_item(row, targets, directory)
     row.bound_id, row.bound_witness = plan.target_id, proof

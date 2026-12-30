@@ -67,17 +67,25 @@ def test_local_enum_and_relation_must_match_declared_semantics(transfer: Transfe
     stage = preview(transfer.client, transfer.target, download.content)
     assert_status(apply(transfer.client, transfer.target, stage), 200)
     route = f"{REVIEW}/ontology/{expected['code']}"
-    assert_status(transfer.client.put(route + "/binding", headers=transfer.target, json={"target_id": bad}), 422)
+    detail = transfer.client.get(route, headers=transfer.target)
+    assert_status(detail, 200)
+    revisions = {row["id"]: row["revision"] for row in detail.json()["candidates"]}
+    review_version = detail.json()["version"]
+    assert_status(transfer.client.put(route + "/binding", headers=transfer.target, json={
+        "target_id": bad, "revision": revisions[bad], "review_version": review_version,
+    }), 422)
     plan = {"fields": {expected["fields"][0]["code"]: "stage"},
             "relations": {expected["relations"][0]["code"]: "buyer"}}
     for target_id in (bad, wrong_relation, wrong_enum):
         assert_status(transfer.client.put(route + "/binding", headers=transfer.target,
-                                         json={"target_id": target_id, **plan}), 422)
+                                         json={"target_id": target_id, "revision": revisions[target_id],
+                                               "review_version": review_version, **plan}), 422)
     detail = transfer.client.get(route, headers=transfer.target)
     assert_status(detail, 200)
     assert any(row["id"] == good for row in detail.json()["candidates"])
     assert_status(transfer.client.get(route, headers=transfer.source.admin), 404)
-    bound = transfer.client.put(route + "/binding", headers=transfer.target, json={"target_id": good, **plan})
+    form = {"target_id": good, "revision": revisions[good], "review_version": review_version, **plan}
+    bound = transfer.client.put(route + "/binding", headers=transfer.target, json=form)
     assert_status(bound, 200)
     assert bound.json()["status"] == "bound"
     assert_status(transfer.client.delete(route + "/binding?version=1", headers=transfer.target), 409)
@@ -87,10 +95,10 @@ def test_local_enum_and_relation_must_match_declared_semantics(transfer: Transfe
                     if row["code"] == expected["code"])
     assert released["occupied_id"] is None
     assert_status(transfer.client.put(route + "/binding", headers=transfer.target, json={
-        "target_id": good, "review_version": bound.json()["version"], **plan,
+        **form, "review_version": bound.json()["version"],
     }), 409)
     rebound = transfer.client.put(route + "/binding", headers=transfer.target, json={
-        "target_id": good, "review_version": released["version"], **plan,
+        **form, "review_version": released["version"],
     })
     assert_status(rebound, 200)
     assert rebound.json()["bound_id"] == good
@@ -130,12 +138,21 @@ def test_current_metric_version_must_match_fields_unit_and_effective_candidate(t
             db.add(MetricVersion(card_id=identifier, version=1, candidate="verified", effective_on=business_date(),
                                  confirmed_by=actor, confirmed_by_name="核对人"))
     route = REVIEW + "/metrics/portable_cost_report@1/binding"
-    assert_status(transfer.client.put(route, headers=transfer.target, json={"target_id": base + 1}), 422)
-    binding = {"target_id": base + 2, "candidate": "approved_total"}
-    assert_status(transfer.client.put(route, headers=transfer.target, json=binding), 200)
+    response = transfer.client.get(route.removesuffix("/binding"), headers=transfer.target)
+    assert_status(response, 200)
+    detail = response.json()
+    [candidate] = detail["candidates"]
+    assert candidate["id"] == base + 2
+    binding = {"target_id": base + 2, "candidate": "approved_total",
+               "review_version": detail["version"], "revision": candidate["revision"]}
+    assert_status(transfer.client.put(route, headers=transfer.target, json={**binding, "target_id": base + 1}), 422)
+    bound = transfer.client.put(route, headers=transfer.target, json=binding)
+    assert_status(bound, 200)
     with transfer.source.sessions.begin() as db:
         db.add(MetricVersion(card_id=base + 2, version=2, candidate="alternative", effective_on=business_date(),
                              confirmed_by=actor, confirmed_by_name="核对人"))
     [result] = transfer.client.get(REVIEW, headers=transfer.target).json()["items"]
     assert result["status"] == "pending" and result["occupied_id"] == base + 2
-    assert_status(transfer.client.put(route, headers=transfer.target, json=binding), 422)
+    assert_status(transfer.client.put(route, headers=transfer.target, json={
+        **binding, "review_version": bound.json()["version"],
+    }), 422)

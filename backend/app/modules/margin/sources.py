@@ -55,6 +55,14 @@ class MarginWarehouse(AnalyticsWarehouse):
     approvals: dict[tuple[Revenue, str], JsonObject]
     scope_revision: str
 
+    def bindings(self, object_code: str) -> list[Binding]:
+        primary = super().bindings(object_code)
+        if object_code not in {"invoices", "payments"}:
+            return primary
+        # 票款的独立落仓明细也进入归属和重复检查。连接仍须符合生效映射。
+        return [*primary, *(binding for binding in self.draft.bindings if binding.object == object_code
+                            and binding.kind == "detail")]
+
 
 def cents(value: Decimal) -> int:
     return int(value * 100)
@@ -381,21 +389,21 @@ def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
     for binding in source.bindings("invoices"):
         origin = binding.source.table_name
         sales = source.joins(binding, "sales_order_no", "sales_orders")
-        if not sales:
-            continue
         fields = approved(source, "invoice", origin)
         if red := source.red_references.get(origin):
             fields["red_ref"] = red
         mapped = projection(
-            source, binding, {"sales_order_no", "contract_no", "invoice_no"},
-            {"invoice_amount", "invoice_date", "department_id", "owner_user_id"}, fields,
+            source, binding, set(),
+            {"sales_order_no", "contract_no", "invoice_no", "invoice_amount", "invoice_date",
+             "department_id", "owner_user_id"}, fields,
         )
         if mapped is None:
             continue
         raw, value = mapped
         branch = select(
-            value["invoice_no"].label("entry"), value["sales_order_no"].label("number"),
-            value["contract_no"].label("contract"), literal(origin).label("origin"),
+            value.get("invoice_no", cast(null(), String)).label("entry"),
+            value.get("sales_order_no", cast(null(), String)).label("number"),
+            value.get("contract_no", cast(null(), String)).label("contract"), literal(origin).label("origin"),
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
             amount(source, value.get("invoice_amount", null())).label("posted"),
@@ -406,26 +414,44 @@ def invoices(source: MarginWarehouse, *, scoped: bool = True) -> CTE | None:
             literal("," + ",".join(sorted({item.source.table_name for item in sales})) + ",").label("links"),
         )
         branches.append(branch)
-    original = combine(branches)
-    if original is None:
+    if not branches:
         return None
-    return identify_entries(original)
+    return identify_entries((branches[0] if len(branches) == 1 else union_all(*branches)).cte())
+
+
+def invoice_assignments(source: MarginWarehouse, parent: CTE, table: CTE, cutoff: date | None) -> CTE:
+    day = business_day(source, table.c.posted_on)
+    if cutoff is not None:
+        table = select(*table.c, day.label("day")).where(
+            day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()),
+        ).cte()
+    else:
+        table = select(*table.c, day.label("day")).cte()
+    fields = [column.name for column in table.c if column.name != "number"]
+    belongs = and_(parent.c.coherent == 1, parent.c.contract == table.c.contract,
+                   linked_table(source, table.c.links, parent.c.origin))
+    direct = select(
+        *(table.c[key] for key in fields), parent.c.number, parent.c.origin.label("order_origin"),
+        case((belongs, 1), else_=0).label("attributed"),
+    ).join(parent, parent.c.number == table.c.number)
+    # 已知销售单优先。不明销售单的合同声明仅标记潜在缺据。
+    possible = select(*table.c, parent.c.number.label("target_number"), parent.c.origin.label("order_origin")).join(
+        parent, parent.c.contract == table.c.contract,
+    ).where(parent.c.number.is_distinct_from(table.c.number)).cte()
+    known = order_scope(source, None, candidates=select(possible.c.number).where(possible.c.number.is_not(None)))
+    resolved_elsewhere = select(known.c.number).where(
+        known.c.number == possible.c.number, known.c.coherent == 1,
+    ).correlate(possible).exists() if known is not None else false()
+    unresolved = select(
+        *(possible.c[key] for key in fields), possible.c.target_number.label("number"), possible.c.order_origin,
+        literal(0).label("attributed"),
+    ).where(~resolved_elsewhere)
+    return union_all(direct, unresolved).cte()
 
 
 def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff: date | None = None) -> CTE:
     original = table.alias("red_original")
-    associated = select(
-        *table.c,
-        business_day(source, table.c.posted_on).label("day"),
-        parent.c.origin.label("order_origin"),
-    ).join(parent, and_(
-        parent.c.number == table.c.number, parent.c.contract == table.c.contract,
-        linked_table(source, table.c.links, parent.c.origin),
-    ))
-    if cutoff is not None:
-        day = business_day(source, table.c.posted_on)
-        associated = associated.where(day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()))
-    bills = associated.cte()
+    bills = invoice_assignments(source, parent, table, cutoff)
     known_number = func.nullif(bills.c.entry, "").is_not(None)
     # 认定冲红优先采用财务签认的净额方向。通用金额只作交叉核对与缺签认时的风险提示。
     negative = or_(bills.c.cents < 0, bills.c.posted < 0)
@@ -444,7 +470,8 @@ def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff
         or_(bills.c.cents < 0, func.nullif(bills.c.red_ref, "").is_not(None)),
     ).group_by(bills.c.red_ref, bills.c.number, bills.c.contract, bills.c.order_origin).having(
         func.count() == func.count(case((and_(
-            bills.c.visible == 1, bills.c.copies == 1, known_number, ~unresolved, bills.c.cents < 0,
+            bills.c.attributed == 1, bills.c.visible == 1, bills.c.copies == 1,
+            known_number, ~unresolved, bills.c.cents < 0,
         ), bills.c.day))),
     ).cte()
     blue_day = business_day(source, original.c.posted_on)
@@ -470,7 +497,8 @@ def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff
         linked.c.day.label("original_day"), linked.c.scoped.label("original_scoped"),
         linked.c.owner.label("original_owner"), linked.c.department.label("original_department"),
         case((and_(~unresolved, linked.c.witness.is_not(None)), 1), else_=0).label("red_linked"),
-        case((and_(known_number, bills.c.copies == 1, bills.c.visible == 1, ~unresolved), 1), else_=0).label("usable"),
+        case((and_(bills.c.attributed == 1, known_number, bills.c.copies == 1,
+                   bills.c.visible == 1, ~unresolved), 1), else_=0).label("usable"),
     ).outerjoin(linked, and_(
         linked.c.entry == bills.c.red_ref, linked.c.number == bills.c.number, linked.c.contract == bills.c.contract,
     )).cte()
@@ -507,17 +535,16 @@ def payments(
     for binding in source.bindings("payments"):
         origin = binding.source.table_name
         related = source.joins(binding, "invoice_no", "invoices")
-        if not related:
-            continue
-        mapped = projection(source, binding, {"invoice_no", "contract_no", "payment_no"},
-                            {"payment_date", "owner_user_id", "department_id"},
+        mapped = projection(source, binding, set(),
+                            {"invoice_no", "contract_no", "payment_no", "payment_date", "owner_user_id", "department_id"},
                             approved(source, "received", origin))
         if mapped is None:
             continue
         raw, value = mapped
         branches.append(select(
-            value["payment_no"].label("entry"), value["invoice_no"].label("invoice"),
-            value["contract_no"].label("contract"), literal(origin).label("origin"),
+            value.get("payment_no", cast(null(), String)).label("entry"),
+            value.get("invoice_no", cast(null(), String)).label("invoice"),
+            value.get("contract_no", cast(null(), String)).label("contract"), literal(origin).label("origin"),
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
             value.get("payment_date", null()).label("posted_on"), line_witness(raw, origin).label("witness"),
@@ -525,50 +552,63 @@ def payments(
             case((scope(source, value, inherited=True), 1), else_=0).label("visible") if scoped else literal(1).label("visible"),
             literal("," + ",".join(sorted({item.source.table_name for item in related})) + ",").label("links"),
         ))
-    original = combine(branches)
-    if original is None:
+    if not branches:
         return None
-    ranked = identify_entries(original)
-    # 先在相关合同的完整台账确定付款归属。看不到的其它订单也能证明付款确属其它订单。
-    # 空号、找不到发票或原单歧义时，只向同合同相关单传播缺据，不传播金额或流水标识。
+    ranked = identify_entries((branches[0] if len(branches) == 1 else union_all(*branches)).cte())
+    # 先确定候选归属，再确认合同、来源及票号唯一性。账务归属在完整台账内判定。
     related_bills = select(
         raw_invoices.c.entry, raw_invoices.c.contract, raw_invoices.c.number, raw_invoices.c.origin, raw_invoices.c.links,
-    ).where(raw_invoices.c.copies == 1, func.nullif(raw_invoices.c.entry, "").is_not(None),
-            raw_invoices.c.contract.in_(select(parent.c.contract))).cte()
+        raw_invoices.c.copies,
+    ).where(func.nullif(raw_invoices.c.entry, "").is_not(None), or_(
+        raw_invoices.c.number.in_(select(parent.c.number)),
+        raw_invoices.c.contract.in_(select(parent.c.contract)),
+    )).cte()
     complete_orders = order_scope(source, None, candidates=select(related_bills.c.number))
     if complete_orders is None:
         return None
-    recipients = select(
-        ranked.c.origin, ranked.c.batch, ranked.c.position,
-        complete_orders.c.number, complete_orders.c.contract.label("actual_contract"),
-    ).join(related_bills, and_(
-        related_bills.c.entry == ranked.c.invoice,
+    confirmed = and_(
+        related_bills.c.copies == 1, complete_orders.c.coherent == 1,
+        complete_orders.c.contract == related_bills.c.contract, complete_orders.c.contract == ranked.c.contract,
+        linked_table(source, related_bills.c.links, complete_orders.c.origin),
         linked_table(source, ranked.c.links, related_bills.c.origin),
-    )).join(complete_orders, and_(
-        complete_orders.c.number == related_bills.c.number, complete_orders.c.contract == related_bills.c.contract,
-        complete_orders.c.coherent == 1, linked_table(source, related_bills.c.links, complete_orders.c.origin),
-    )).cte()
+    )
+    payment_key = (ranked.c.origin, ranked.c.batch, ranked.c.position)
+    by_order = select(*payment_key, complete_orders.c.number, case((confirmed, 1), else_=0).label("confirmed")).join(
+        related_bills, related_bills.c.entry == ranked.c.invoice,
+    ).join(complete_orders, complete_orders.c.number == related_bills.c.number)
+    by_claim = select(*payment_key, invoice_table.c.number, literal(0).label("confirmed")).join(
+        invoice_table, and_(invoice_table.c.entry == ranked.c.invoice, invoice_table.c.attributed == 0),
+    )
+    possible = union_all(by_order, by_claim).cte()
+    recipient_keys = (possible.c.origin, possible.c.batch, possible.c.position, possible.c.number)
+    recipients = select(*recipient_keys, func.max(possible.c.confirmed).label("confirmed")).group_by(*recipient_keys).cte()
     recipient_key = and_(recipients.c.origin == ranked.c.origin, recipients.c.batch == ranked.c.batch,
                          recipients.c.position == ranked.c.position)
-    same_contract = func.coalesce(recipients.c.actual_contract == ranked.c.contract, false())
-    related_to_order = or_(
-        recipients.c.number == parent.c.number,
-        and_(parent.c.contract == ranked.c.contract, ~same_contract),
+    candidates = select(*ranked.c, parent.c.number, recipients.c.confirmed).select_from(
+        ranked.join(recipients, recipient_key).join(parent, parent.c.number == recipients.c.number),
     )
+    # 有确证归属就不扩散到同合同的其它单。没有确证归属时保留付款声明合同这一线索。
+    covered = select(recipients.c.number).where(recipient_key, or_(
+        recipients.c.number == parent.c.number, recipients.c.confirmed == 1,
+    )).correlate(ranked, parent).exists()
+    unresolved = select(*ranked.c, parent.c.number, literal(0).label("confirmed")).select_from(
+        ranked.join(parent, parent.c.contract == ranked.c.contract),
+    ).where(~covered)
+    assigned = union_all(candidates, unresolved).cte()
     return select(
-        ranked.c.entry, ranked.c.origin, ranked.c.batch, ranked.c.position, ranked.c.cents, ranked.c.posted_on,
-        ranked.c.owner, ranked.c.department, ranked.c.scoped, parent.c.number, invoice_table.c.entry.label("invoice"),
+        assigned.c.entry, assigned.c.origin, assigned.c.batch, assigned.c.position, assigned.c.cents, assigned.c.posted_on,
+        assigned.c.owner, assigned.c.department, assigned.c.scoped, assigned.c.number, invoice_table.c.entry.label("invoice"),
         invoice_table.c.origin.label("invoice_origin"), invoice_table.c.batch.label("invoice_batch"),
         invoice_table.c.position.label("invoice_position"), invoice_table.c.scoped.label("invoice_scoped"),
         invoice_table.c.owner.label("invoice_owner"), invoice_table.c.department.label("invoice_department"),
-        func.concat(ranked.c.witness, ":", invoice_table.c.witness).label("witness"),
-        case((and_(ranked.c.copies == 1, ranked.c.visible == 1,
-                    func.nullif(ranked.c.entry, "").is_not(None), invoice_table.c.usable == 1), 1), else_=0)
+        func.concat(assigned.c.witness, ":", invoice_table.c.witness).label("witness"),
+        case((and_(assigned.c.copies == 1, assigned.c.visible == 1,
+                    func.nullif(assigned.c.entry, "").is_not(None), invoice_table.c.usable == 1), 1), else_=0)
         .label("usable"),
-    ).select_from(ranked.outerjoin(recipients, recipient_key)).join(parent, related_to_order).outerjoin(invoice_table, and_(
-        same_contract, recipients.c.number == parent.c.number, invoice_table.c.number == parent.c.number,
-        ranked.c.invoice == invoice_table.c.entry, ranked.c.contract == invoice_table.c.contract,
-        linked_table(source, ranked.c.links, invoice_table.c.origin),
+    ).select_from(assigned).outerjoin(invoice_table, and_(
+        assigned.c.confirmed == 1, invoice_table.c.number == assigned.c.number,
+        assigned.c.invoice == invoice_table.c.entry, assigned.c.contract == invoice_table.c.contract,
+        invoice_table.c.attributed == 1, linked_table(source, assigned.c.links, invoice_table.c.origin),
     )).cte()
 
 
@@ -629,5 +669,6 @@ def red_totals(source: MarginWarehouse, rows: CTE) -> CTE:
         witnesses(source, func.concat(rows.c.witness, ":", rows.c.red_link, ":", source.invoice_revision),
                   rows.c.origin, rows.c.batch, rows.c.position).label("witness"),
         func.min(case((and_(rows.c.usable == 1, rows.c.red_linked == 1), 1), else_=0)).label("linked"),
-        func.min(rows.c.visible).label("visible"),
+        func.min(case((and_(rows.c.attributed == 1, rows.c.visible == 1, rows.c.copies == 1), 1),
+                      else_=0)).label("visible"),
     ).where(rows.c.credit == 1).group_by(rows.c.number).cte()

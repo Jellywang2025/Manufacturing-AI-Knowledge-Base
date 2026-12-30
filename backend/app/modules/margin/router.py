@@ -1,6 +1,6 @@
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime
@@ -11,7 +11,16 @@ from app.core.policy import WebContext
 from app.infra.db import Database
 from app.modules.margin.history_projection import history_rows
 from app.modules.margin.models import History, PolicyDraft
-from app.modules.margin.query import Margin, evidence_page, get_policy, get_result, money, one
+from app.modules.margin.query import (
+    Margin,
+    company_finance_condition,
+    evidence_page,
+    get_policy,
+    get_result,
+    money,
+    one,
+    published_point,
+)
 from app.modules.margin.schemas import (
     DECIDE,
     READ,
@@ -196,26 +205,33 @@ def list_history(
         authorized.c.created_at.desc(), authorized.c.id.desc(),
     ).limit(limit).offset(offset).subquery()
     event = aliased(History, page)
-    result = db.execute(select(event, totals.c.total).select_from(totals.outerjoin(page, true())).order_by(
+    finance = company_finance_condition(context).label("private_evidence")
+    result = db.execute(select(event, totals.c.total, finance).select_from(totals.outerjoin(page, true())).order_by(
         page.c.created_at.desc(), page.c.id.desc(),
     )).all()
-    return {"items": [view(row) for row, _ in result if row is not None],
+    return {"items": [view(row, private=private) for row, _, private in result if row is not None],
             "total": result[0].total, "limit": limit, "offset": offset}
 
 
-def view(row: History) -> HistoryView:
+def view(row: History, *, private: bool) -> HistoryView:
     from app.modules.system.models import as_utc
 
+    before, after = row.before, row.after
+    if row.status == "costs" and not private:
+        before = cast(JsonObject | None, published_point(before, private=False))
+        after = cast(JsonObject, published_point(after, private=False))
     return HistoryView.model_validate({
         "id": row.id, "order_no": row.order_no, "status": row.status, "actor_id": row.actor_id,
-        "before": row.before, "after": row.after, "created_at": as_utc(row.created_at),
+        "before": before, "after": after, "created_at": as_utc(row.created_at),
     })
 
 
 @router.get("/history/{event_id}")
 def read_history(event_id: Id, context: WebContext, db: Database) -> HistoryView:
     require(context, READ)
-    row = db.scalar(history_rows(db, context).where(History.id == event_id))
-    if row is None:
+    statement = history_rows(db, context).where(History.id == event_id).add_columns(company_finance_condition(context))
+    result = db.execute(statement).one_or_none()
+    if result is None:
         raise HTTPException(404, "没有找到可见毛利历史")
-    return view(row)
+    row, private = result
+    return view(row, private=private)

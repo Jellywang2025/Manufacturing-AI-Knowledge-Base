@@ -105,13 +105,16 @@ class ApplyCommand(Input):
 type ReviewSection = Literal["ontology", "metrics", "guides", "milestones"]
 
 
-class ReviewBind(Input):
+class ReviewPlan(Input):
     target_id: Id
-    revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
     fields: dict[ObjectCode, ObjectCode] = Field(default_factory=dict, max_length=100)
     relations: dict[ObjectCode, ObjectCode] = Field(default_factory=dict, max_length=200)
     candidate: ObjectCode | None = None
-    review_version: Id | None = None
+
+
+class ReviewBind(ReviewPlan):
+    revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    review_version: Id
 
 
 class ConnectorBind(Input):

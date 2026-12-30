@@ -36,11 +36,13 @@ def history_rows(db: Session, context: PermissionContext, *, order_no: str | Non
     proof = select(HistoryAccess.history_id).where(HistoryAccess.history_id == History.id).correlate(History)
     denied = proof.where(~scope_access(context, literal(1), HistoryAccess.owner, HistoryAccess.department)).exists()
     all_scope = scope_access(context, literal(1), cast(null(), String), cast(null(), String))
+    current_domains = or_(History.scope_revision == source.scope_revision, all_scope)
     regular_event = and_(
         History.status.in_(("costs", "decided")), original, proof.exists(), ~denied,
-        or_(History.status == "costs", and_(
-            current_stop_actor(context), or_(History.scope_revision == source.scope_revision, all_scope),
-        )),
+        or_(
+            and_(History.status == "costs", or_(History.scope_revision.is_(None), current_domains)),
+            and_(History.status == "decided", current_stop_actor(context), current_domains),
+        ),
     )
     return base.where(or_(
         History.order_no.is_(None), and_(History.status == "snapshot", allowed_snapshot), regular_event,
