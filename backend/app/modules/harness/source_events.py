@@ -38,9 +38,10 @@ def changes_for(db: Session, row: object) -> list[Change]:
             select(BankReceipt.workspace_id).join(BankClaim, BankClaim.receipt_id == BankReceipt.id)
             .where(BankClaim.id == row.claim_id)
         )
-        return [(workspace, "receivable", None)] if workspace is not None else []
+        return [(workspace, "receivable", row.contract_id)] if workspace is not None else []
     if isinstance(row, SettlementRevision):
-        return [(row.workspace_id, "receivable", None)]
+        record_id = inspect(row).info.get("source_record_id")
+        return [(row.workspace_id, "receivable", record_id)] if record_id else []
     if isinstance(row, IngestionBatch) and (
         row.status == "completed" or row in db.deleted
         or "completed" in inspect(row).attrs.status.history.deleted
@@ -54,6 +55,10 @@ def changes_for(db: Session, row: object) -> list[Change]:
             query = query.where(select(FormalEvidence.id).where(FormalEvidence.document_id == document).exists())
         workspace = connection.scalar(query)
         if workspace is not None:
+            if isinstance(row, ContractLink):
+                # 换绑需要同时撤回旧单依据，已读取的旧键由 ORM 属性历史提供。
+                affected = {row.record_id, *inspect(row).attrs.record_id.history.deleted}
+                return [(workspace, "receivable", key) for key in affected if key]
             return [(workspace, "receivable", None)]
     return []
 

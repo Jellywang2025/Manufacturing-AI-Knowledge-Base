@@ -1,6 +1,8 @@
 """AC-03 的实际 S1/S2 判定与合成历史对照。"""
 
+import json
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy.orm import Session
@@ -14,7 +16,7 @@ im_app = _protected_app
 
 
 @pytest.mark.parametrize("mode", ["replay", "shadow"])
-def test_ac03_reports_expert_groups_and_uses_live_submission_guards(im_app: App, mode: str) -> None:
+def test_ac03_reports_expert_groups_and_uses_live_submission_guards(im_app: App, mode: str, tmp_path: Path) -> None:
     app = im_app
     site = workspace(app, "im-golden-source")
     response = app.client.post(f"{IM}/replay", headers=app.auth(site), json={"mode": mode})
@@ -32,6 +34,9 @@ def test_ac03_reports_expert_groups_and_uses_live_submission_guards(im_app: App,
     report = app.client.get(f"{IM}/history/{summary['report_id']}", headers=app.auth(site))
     assert_status(report, 200)
     detail = report.json()["detail"]
+    (tmp_path / f"hitl-{mode}.json").write_text(
+        json.dumps({"summary": summary, "detail": detail}, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
     assert detail["mode"] == mode
     rows = detail["cases"]
     assert rows["RC-2801"]["simulation_accepted"] == 1
