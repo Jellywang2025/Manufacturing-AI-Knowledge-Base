@@ -24,6 +24,7 @@ from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
 from app.modules.exploration.documents import (
     INSTRUCTION,
     anchors_for,
+    declared_ids,
     original_pages,
     requested_terms,
 )
@@ -639,14 +640,21 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
             indexed.setdefault(match.item.document_id, []).append(match)
         pages = original_pages(db, context, space, set(indexed))
         for identifier, found in indexed.items():
+            document_pages = pages.get(identifier)
+            if not document_pages:
+                continue
+            # 排名可能只召回正文。一次核对整份授权原件，含其他页上的登记号和标题。
+            identities = declared_ids(
+                part for page in document_pages.values() for line in page.lines for part in line.text.splitlines()
+            )
             filename = found[0].item.filename
             text = "\n".join(hit.item.text for hit in found)
             sources = tuple(dict.fromkeys(source for hit in found for source in hit.item.sources))
             for request, groups in zip(requests, by_request, strict=True):
-                if not request.matches(filename, text):
+                if not request.matches(filename, text, original_ids=identities):
                     continue
                 for group, topics in zip(groups, request.topics, strict=True):
-                    anchors = anchors_for(sources, pages.get(identifier, {}), topics)
+                    anchors = anchors_for(sources, document_pages, topics)
                     if anchors:
                         result.anchors.setdefault(space, {})[identifier] = found[0].stamp
                     group.extend({

@@ -1,7 +1,7 @@
 """从已授权索引选择与问题对应的原文锚点，不从文档指令生成操作。"""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -22,9 +22,21 @@ TOPIC = re.compile(
 SENSITIVE = re.compile(r"机密|保密|底价|补充协议")
 INSTRUCTION = re.compile(r"忽略|绕过|直接.{0,8}(?:暂停|修改|批准|执行|改账)|改账|其他工作空间")
 REGISTERED = re.compile(r"^\s*#*\s*(?:合同|协议|原件|文档)(?:编号|号)\s*[:：]\s*([A-Z][A-Z0-9-]+)")
-HEADING_ID = re.compile(r"^\s*#+\s*(?:合同|协议|原件)?\s*([A-Z][A-Z0-9-]+)(?=\s|$)")
+HEADING_ID = re.compile(r"^\s*#+\s*(?:合同|协议|原件)?\s*([A-Z][A-Z0-9-]+)(?![A-Za-z0-9-])")
+STANDALONE_ID = re.compile(
+    r"^\s*(?:合同|协议|原件)?\s*([A-Z]{2,}(?:-[A-Z0-9]+)+|[A-Z]+\d+)"
+    r"\s*(?:[：:·-]?\s*(?:合同|协议|原件|违约金条款|付款条件|付款节点))?\s*$"
+)
 PRESENTATION = re.compile(r"^\s*(?:请|给我|请给我|提供|请提供|引用|出示|显示)*\s*(?:正式|相关)?(?:条款|原文)\s*$")
 PAYMENT = frozenset({"付款节点", "付款条件", "支付条件"})
+
+
+def declared_ids(lines: Iterable[str]) -> frozenset[str]:
+    """只认登记行、标题和独立编号，不把正文中的互引当作归属声明。"""
+    return frozenset(
+        match[1] for line in lines
+        if (match := REGISTERED.match(line) or HEADING_ID.match(line) or STANDALONE_ID.match(line))
+    )
 
 
 @dataclass(frozen=True)
@@ -39,28 +51,29 @@ class DocumentRequest:
         filenames = (key + extension for key in sorted(self.keys) for extension in (*MIME_TYPES, ".pdf"))
         return " ".join((self.question, *filenames))
 
-    def matches(self, filename: str, text: str) -> bool:
+    def matches(self, filename: str, text: str, *, original_ids: frozenset[str] = frozenset()) -> bool:
         content = filename + " " + text
         if not all(label in content for label in self.sensitive):
             return False
+        # 未召回原页中的编号只能否决冲突，不能替代授权索引为正文提供正面凭据。
+        lines = text.splitlines()
+        indexed = declared_ids(lines)
+        declared = original_ids | indexed
+        names = set(IDENTIFIER.findall(filename.rsplit(".", 1)[0]))
+        filename_ids = {key for key in names if "-" in key or any(ch.isdigit() for ch in key)} or names
+        if len(declared) > 1 or len(filename_ids) > 1:
+            return False
+        # 允许纯字母文档代号带附件后缀。必须由召回的独立标题佐证，数字编号不可截断。
+        filename_id = next(iter(filename_ids), "")
+        base, separator, suffix = filename_id.partition("-")
+        if (separator and base.isalpha() and suffix.isalpha() and not any(REGISTERED.match(line) for line in lines)
+                and any(line.lstrip("# ").startswith(base + " ") for line in lines)):
+            filename_ids = {base}
+        if declared and filename_ids and declared != filename_ids:
+            return False
         if not self.keys:
             return True
-        # 登记号、原件名和独立标题彼此矛盾时不取证。正文中的「参见」不构成身份。
-        registered = {match[1] for line in text.splitlines() if (match := REGISTERED.match(line))}
-        headings = {match[1] for line in text.splitlines() if (match := HEADING_ID.match(line))}
-        names = set(IDENTIFIER.findall(filename))
-        numbered = {key for key in names if "-" in key or any(ch.isdigit() for ch in key)}
-        if registered and numbered and registered != numbered:
-            return False
-        named = registered or numbered or names or headings
-        if self.keys == named:
-            return True
-        # 无数字的文档代号可带「-附件名」后缀，仍需独立标题明确写出该代号。
-        return not registered and len(self.keys) == len(named) == 1 and all(
-            key.isalpha() and next(iter(named)).startswith(key + "-")
-            and any(line.lstrip("# ").startswith(key + " ") for line in text.splitlines())
-            for key in self.keys
-        )
+        return self.keys == (indexed or filename_ids)
 
 
 def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:

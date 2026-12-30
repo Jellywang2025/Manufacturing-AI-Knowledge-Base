@@ -12,11 +12,32 @@ from app.modules.knowledge.review_types import RecognitionPage
 PLAN = Plan(Route(tools=["documents"]), date(2026, 12, 1), 1)
 
 
+@pytest.mark.parametrize(("filename", "identity"), [
+    ("PACT-001.md", "# PACT-002"),
+    ("PACT-001.md", "## 合同 PACT-002：违约金条款"),
+    ("PACT-001.pdf", "PACT-002"),
+    ("PACT-001.md", "合同编号：PACT-001\n# PACT-002"),
+    ("附件.md", "协议编号：PACT-001\n# PACT-002"),
+    ("附件.md", "# PACT-001\n# PACT-002"),
+    ("HT-419-A.md", "# HT-419-B 违约金条款"),
+])
+def test_conflicting_title_cannot_supply_a_clause(filename: str, identity: str) -> None:
+    key = "HT-419-A" if filename.startswith("HT") else "PACT-001"
+    [request] = requested_terms(f"查 {key} 的违约金条款", PLAN)
+    assert not request.matches(filename, identity + "\n违约金按日计收。")
+
+
 def test_number_and_subject_survive_presentation_request() -> None:
     [subject] = requested_terms("查 TERMS 约定的付款节点，给我正式条款。", PLAN)
     assert subject.keys == {"TERMS"} and subject.topics == [PAYMENT]
+    assert subject.matches("TERMS-PRIVATE.md", "# TERMS 付款节点\n验收后付款。")
+    assert not subject.matches("TERMS-001.md", "# TERMS 付款节点\n验收后付款。")
+    assert not subject.matches("OTHER.md", "# TERMS 付款节点\n验收后付款。")
+    assert not subject.matches("TERMS.md", "验收后付款。", original_ids=frozenset({"OTHER"}))
     [contract] = requested_terms("查 PACT-001 的违约金条款", PLAN)
     assert contract.matches("附件.md", "合同编号：PACT-001\n违约金按日计收。")
+    assert contract.matches("PACT-001.md", "# PACT-001\n合同编号：PACT-001\n详见 PACT-002。")
+    assert contract.matches("附件.md", "# PACT-001\n违约金按日计收。")
     assert contract.matches("PACT-001.md", "参见 PACT-002")
     assert not contract.matches("PACT-002.md", "合同编号：PACT-002\n参见 PACT-001")
     assert not contract.matches("PACT-001.md", "合同编号：PACT-002\n参见 PACT-001")

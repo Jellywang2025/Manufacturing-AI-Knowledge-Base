@@ -594,6 +594,8 @@ def check_document_requests(site: Site) -> None:
         ["poc-a", "east", "HT-419-B", "HT-419-B:p1", "合同编号：HT-419-B\n质保期限三年。", "质保期限三年。", True],
         ["poc-a", "east", "PACT-002", "PACT-002:p1",
          "合同编号：PACT-002\n其他依据参见 PACT-001\n违约金按日计收。", "违约金按日计收。", False],
+        ["poc-a", "east", "PACT-003", "PACT-003:p1",
+         "# PACT-004\f违约金按日计收千分之九。", "违约金按日计收千分之九。", False],
     ], plant="poc-a")
     endpoint = site.seed["knowledge_space_id"]
     wrong = site.question("查 HT-419-A 质保条款；查 HT-419-B 付款节点条款", space_id=endpoint)
@@ -611,7 +613,7 @@ def check_document_requests(site: Site) -> None:
     assert_status(limited, 200)
     assert {row["filename"] for row in limited.json()["evidence"]} == {"HT-419-A.md"}
     assert not limited.json().get("saveable")
-    for number in ("PACT-001", "PACT-002"):
+    for number in ("PACT-001", "PACT-002", "PACT-003", "PACT-004"):
         answer = site.client.post(QUERY, headers=finance, json=site.question(
             f"查 {number} 的违约金条款", space_id=endpoint,
         ))
@@ -619,6 +621,9 @@ def check_document_requests(site: Site) -> None:
         assert [item["excerpt"] for item in answer.json()["evidence"]] == (
             ["违约金按日计收。"] if number == "PACT-002" else []
         )
+        if number != "PACT-002":
+            assert not answer.json().get("saveable")
+            assert "千分之九" not in answer.json()["answer"]
 
 
 def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(
