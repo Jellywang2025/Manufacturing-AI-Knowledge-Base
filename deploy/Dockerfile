@@ -31,6 +31,8 @@ RUN apt-get update \
 COPY --from=pg-client /pg-client /opt/pg-client
 RUN LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_dump --version \
     && LD_LIBRARY_PATH=/opt/pg-client/lib /opt/pg-client/bin/pg_restore --version
+# Worker 的隔离子进程和只读运行用户共享构建时生成的 Python 字节码。
+RUN --network=none uv sync --locked --offline --no-dev --no-install-project --compile-bytecode
 COPY backend/app/ ./app/
 COPY backend/ontology_core/ ./ontology_core/
 COPY backend/otc_domain_pack/ ./otc_domain_pack/
@@ -38,6 +40,7 @@ COPY backend/margin_domain_pack/ ./margin_domain_pack/
 COPY backend/evals/im_hitl/facts.json backend/evals/im_hitl/expert.json ./evals/im_hitl/
 COPY backend/alembic.ini ./
 COPY backend/alembic/ ./alembic/
+RUN --network=none python -m compileall -q -j 2 app ontology_core otc_domain_pack margin_domain_pack alembic
 COPY --from=frontend /build/dist /srv/frontend/dist
 RUN useradd --uid 10001 --create-home app \
     && install -d -o app -g app /data /data/duckdb /data/objects /backups \
